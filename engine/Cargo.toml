@@ -108,7 +108,7 @@ base64 = "0.22.1"
 getrandom = "0.3.4"
 flate2 = "1.1.11"
 # Anti-aliased rasteriser of the boot spider (spidair-tui boot::raster): pure Rust, BSD-3-Clause; no PNG codec
-tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std"] }
 similar = "2.7.0"
 # content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
 regex = "1.12"
