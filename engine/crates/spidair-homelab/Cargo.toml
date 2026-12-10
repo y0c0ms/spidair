@@ -1,0 +1,23 @@
+[package]
+name = "spidair-homelab"
+description = "Homelab status for the side panel: a Prometheus client, the snapshot of nodes, unhealthy pods, firing alerts, usage, PVCs and GPUs, and a refresh worker off the UI thread"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+wiremock.workspace = true

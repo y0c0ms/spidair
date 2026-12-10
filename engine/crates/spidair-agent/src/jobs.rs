@@ -1,0 +1,387 @@
+//! Background jobs (LEAN-CORE.md "Background tool calls"): the registry, delivery of results as `custom`
+//! messages, and the built-in `job` tool.
+//!
+//! The receipt of a job that went to the background names the job id and the `job` tool, and its result arrives as its
+//! own message: nothing about a job goes into the system prompt, which is part of the cached prefix and must not move
+//! when a job starts or ends (docs/CACHE-BUSTS.md C8).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use spidair_types::{
+    AgentEvent, BoxFuture, CancelToken, ContentBlock, CustomMessage, Extra, Job, JobProgress, Message, Preempt, Result,
+    Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserContent, ids,
+};
+use tokio::sync::watch;
+
+use crate::agent::{Agent, Inner, State};
+
+/// `customType` of the message that delivers a job result.
+pub const JOB_RESULT_TYPE: &str = "job_result";
+/// Name of the built-in tool that waits for, checks or cancels jobs.
+pub const JOB_TOOL_NAME: &str = "job";
+/// How long `job wait` waits without a `timeout` argument.
+const DEFAULT_WAIT_SECS: f64 = 60.0;
+
+/// Where a job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    /// Still running.
+    Running,
+    /// Finished with a result.
+    Done,
+    /// Finished with an error result.
+    Failed,
+    /// Cancelled (by the model, the user or shutdown).
+    Cancelled,
+}
+
+impl JobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A background job as the UI sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobInfo {
+    /// Job id (`job-xxxxxxxx`).
+    pub id: String,
+    /// The call that started it.
+    pub tool_call_id: String,
+    /// The tool that started it.
+    pub tool_name: String,
+    /// The receipt (what runs).
+    pub summary: String,
+    /// Where it stands.
+    pub status: JobStatus,
+    /// Files that grow while it runs (see [`Job::logs`]).
+    pub logs: Vec<PathBuf>,
+}
+
+pub(crate) struct JobEntry {
+    pub(crate) info: JobInfo,
+    pub(crate) cancel: CancelToken,
+    result: watch::Sender<Option<ToolOutput>>,
+    /// `job wait` calls waiting now: they take the result, so it is not delivered again.
+    waiters: usize,
+    /// The model cancelled it through the `job` tool: no delivery.
+    claimed: bool,
+}
+
+/// Registers `job` started by `call` and returns the receipt result of the call.
+pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
+    let Job {
+        id,
+        receipt,
+        result,
+        cancel,
+        logs,
+        progress,
+    } = job;
+    let log = logs.first().cloned();
+    let info = JobInfo {
+        id: id.clone(),
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        summary: receipt.clone(),
+        status: JobStatus::Running,
+        logs,
+    };
+    agent.with(|st| {
+        st.emit(&AgentEvent::JobStarted {
+            job_id: id.clone(),
+            tool_call_id: call.id.clone(),
+            summary: receipt.clone(),
+            log,
+        });
+        st.jobs.push(JobEntry {
+            info,
+            cancel: cancel.clone(),
+            result: watch::Sender::new(None),
+            waiters: 0,
+            claimed: false,
+        });
+    });
+    if let Some(mut lines) = progress {
+        let relay = agent.clone();
+        let job_id = id.clone();
+        tokio::spawn(async move {
+            while let Some(report) = lines.recv().await {
+                let event = match report {
+                    JobProgress::Pid(pid) => AgentEvent::JobPid {
+                        job_id: job_id.clone(),
+                        pid,
+                    },
+                    JobProgress::LastLine(last_line) => AgentEvent::JobProgress {
+                        job_id: job_id.clone(),
+                        last_line,
+                    },
+                };
+                relay.with(|st| st.emit(&event));
+            }
+        });
+    }
+    let watcher = agent.clone();
+    let job_id = id.clone();
+    tokio::spawn(async move {
+        let out = tokio::select! {
+            biased;
+            r = result => r.ok(),
+            () = cancel.cancelled() => None,
+        };
+        // A cancelled tool may drop its completer instead of answering.
+        let (out, cancelled) = match out {
+            Some(out) => (out, false),
+            None if cancel.is_cancelled() => (ToolOutput::error("job cancelled"), true),
+            None => (ToolOutput::error("job ended without a result"), false),
+        };
+        finish(&watcher, &mut watcher.lock(), &job_id, out, cancelled);
+    });
+    ToolOutput::text(format!(
+        "{receipt}\n[background job {id}: the result arrives as a message; use the `job` tool to wait, check or cancel]"
+    ))
+    .with_details(json!({"jobId": id}))
+}
+
+/// Waits up to `grace` for `job` to end: its result, or the job (still running) to register. A job whose tool dropped
+/// it without a result in that time ends as an error, and a cancelled one as cancelled, as [`register`] would say.
+pub(crate) async fn await_grace(mut job: Job, grace: Duration) -> std::result::Result<ToolOutput, Job> {
+    if grace.is_zero() {
+        return Err(job);
+    }
+    tokio::select! {
+        biased;
+        r = &mut job.result => Ok(r.unwrap_or_else(|_| {
+            ToolOutput::error(if job.cancel.is_cancelled() { "job cancelled" } else { "job ended without a result" })
+        })),
+        () = tokio::time::sleep(grace) => Err(job),
+    }
+}
+
+/// Takes back the delivery of job `id` that is queued and not yet sent: the `job` tool is returning that result, and
+/// the queued copy reached the model a second time after it (a job that ended before `job wait` was called).
+fn drop_pending_delivery(st: &mut State, id: &str) {
+    st.deliveries.retain(|m| {
+        !matches!(m, Message::Custom(c) if c.custom_type == JOB_RESULT_TYPE
+            && c.details.as_ref().and_then(|d| d.get("jobId")).and_then(Value::as_str) == Some(id))
+    });
+}
+
+/// Records the end of job `id` (no-op when it already ended): `job_finished`, then delivery unless a waiter took
+/// the result or the model cancelled it.
+pub(crate) fn finish(agent: &Agent, st: &mut State, id: &str, out: ToolOutput, cancelled: bool) {
+    let hook = st.cfg.tool_hook.clone();
+    let Some(job) = st
+        .jobs
+        .iter_mut()
+        .find(|j| j.info.id == id && j.info.status == JobStatus::Running)
+    else {
+        return;
+    };
+    let out = match hook {
+        Some(hook) => hook.after(&job.info.tool_name, out),
+        None => out,
+    };
+    job.cancel.cancel();
+    job.info.status = if cancelled {
+        JobStatus::Cancelled
+    } else if out.is_error {
+        JobStatus::Failed
+    } else {
+        JobStatus::Done
+    };
+    job.result.send_replace(Some(out.clone()));
+    let message = (job.waiters == 0 && !job.claimed).then(|| delivery(&job.info, &out));
+    st.emit(&AgentEvent::JobFinished {
+        job_id: id.to_owned(),
+        exit_code: exit_code(&out),
+        cancelled,
+        result: out,
+    });
+    if let Some(message) = message {
+        agent.start_or_deliver(st, message);
+    }
+}
+
+/// The exit code a tool reports for its process in the result's `details` (`exitCode`), if it has one.
+fn exit_code(out: &ToolOutput) -> Option<i32> {
+    let code = out.details.as_ref()?.get("exitCode")?.as_i64()?;
+    i32::try_from(code).ok()
+}
+
+/// The `custom` message that hands a job result to the model: the job id, the tool that ran it and how it ended, then
+/// the result on its own line. The raw tool-call id stays in `details` (the UI's link to the call) and out of the text
+/// the model reads: it named nothing the model could use.
+fn delivery(info: &JobInfo, out: &ToolOutput) -> Message {
+    let mut content = vec![ContentBlock::text(format!(
+        "Background job {} ({}) {}:\n",
+        info.id,
+        info.tool_name,
+        info.status.as_str()
+    ))];
+    content.extend(out.content.iter().cloned());
+    Message::Custom(CustomMessage {
+        custom_type: JOB_RESULT_TYPE.to_owned(),
+        content: UserContent::Blocks(content),
+        display: true,
+        details: Some(json!({
+            "jobId": info.id,
+            "toolCallId": info.tool_call_id,
+            "toolName": info.tool_name,
+            "isError": out.is_error,
+        })),
+        timestamp: ids::now_ms(),
+        extra: Extra::new(),
+    })
+}
+
+/// The `job` tool bound to `agent`'s job registry: waits for, checks or cancels a background job.
+///
+/// The engine builds it once per run and hands it to the dormant-tool registry, so `job` is declared only after a
+/// prompt or `enable_tools` loads it.
+pub fn job_tool(agent: &Agent) -> Arc<dyn Tool> {
+    Arc::new(JobTool(agent.downgrade()))
+}
+
+/// The built-in `job` tool.
+pub(crate) struct JobTool(pub(crate) Weak<Inner>);
+
+impl Tool for JobTool {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: JOB_TOOL_NAME.to_owned(),
+            description: "Wait for, check or cancel a background job started by another tool call.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["wait", "status", "cancel"]},
+                    "id": {"type": "string", "description": "Job id (job-...)"},
+                    "timeout": {"type": "number", "description": "wait: seconds to wait (default 60)"},
+                },
+                "required": ["action", "id"],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            let Some(agent) = Agent::from_weak(&self.0) else {
+                return Ok(ToolOutcome::Done(ToolOutput::error("agent is gone")));
+            };
+            let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+            let out = match args.get("action").and_then(Value::as_str) {
+                Some("status") => status(&agent, id),
+                Some("cancel") => cancel(&agent, id),
+                Some("wait") => {
+                    let secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(DEFAULT_WAIT_SECS);
+                    let mut preempt = ctx.updates.preempt();
+                    wait(
+                        &agent,
+                        id,
+                        Duration::from_secs_f64(secs.clamp(0.0, 3600.0)),
+                        &ctx.cancel,
+                        &mut preempt,
+                    )
+                    .await
+                }
+                _ => ToolOutput::error("action must be wait, status or cancel"),
+            };
+            Ok(ToolOutcome::Done(out))
+        })
+    }
+}
+
+fn unknown(id: &str) -> ToolOutput {
+    ToolOutput::error(format!("no job {id:?}"))
+}
+
+/// `Job x <status>` followed by the result when there is one.
+fn report(id: &str, status: JobStatus, result: Option<&ToolOutput>) -> ToolOutput {
+    let mut content = vec![ContentBlock::text(format!("Job {id} {}", status.as_str()))];
+    if let Some(r) = result {
+        content.extend(r.content.iter().cloned());
+    }
+    ToolOutput {
+        content,
+        details: Some(json!({"jobId": id, "status": status.as_str()})),
+        is_error: result.is_some_and(|r| r.is_error),
+    }
+}
+
+fn status(agent: &Agent, id: &str) -> ToolOutput {
+    let mut st = agent.lock();
+    let out = match st.jobs.iter().find(|j| j.info.id == id) {
+        Some(j) => report(id, j.info.status, j.result.borrow().as_ref()),
+        None => return unknown(id),
+    };
+    drop_pending_delivery(&mut st, id);
+    out
+}
+
+fn cancel(agent: &Agent, id: &str) -> ToolOutput {
+    let mut st = agent.lock();
+    let Some(job) = st.jobs.iter_mut().find(|j| j.info.id == id) else {
+        return unknown(id);
+    };
+    if job.info.status != JobStatus::Running {
+        let out = report(id, job.info.status, job.result.borrow().as_ref());
+        drop_pending_delivery(&mut st, id);
+        return out;
+    }
+    job.claimed = true;
+    finish(agent, &mut st, id, ToolOutput::error("job cancelled"), true);
+    report(id, JobStatus::Cancelled, None)
+}
+
+/// Waits for job `id` up to `timeout`, until `cancel`, or until the operator's steer is queued (`preempt`): then the wait
+/// returns with the job still running, and its result arrives as a message when it ends, as for a job nobody waited on.
+async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, preempt: &mut Preempt) -> ToolOutput {
+    let mut rx = {
+        let mut st = agent.lock();
+        let Some(job) = st.jobs.iter_mut().find(|j| j.info.id == id) else {
+            return unknown(id);
+        };
+        if job.info.status != JobStatus::Running {
+            let out = report(id, job.info.status, job.result.borrow().as_ref());
+            drop_pending_delivery(&mut st, id);
+            return out;
+        }
+        job.waiters += 1;
+        job.result.subscribe()
+    };
+    let mut interrupted = false;
+    tokio::select! {
+        biased;
+        _ = rx.wait_for(Option::is_some) => {}
+        () = preempt.requested() => interrupted = true,
+        () = tokio::time::sleep(timeout) => {}
+        () = cancel.cancelled() => {}
+    }
+    // Read the outcome under the lock: a result that arrived during a timeout is not lost.
+    let mut st = agent.lock();
+    let Some(job) = st.jobs.iter_mut().find(|j| j.info.id == id) else {
+        return unknown(id);
+    };
+    job.waiters -= 1;
+    let running = job.info.status == JobStatus::Running;
+    let out = if interrupted && running {
+        ToolOutput::text(format!(
+            "Wait interrupted: a message from the operator arrived. Job {id} is still running; its result arrives as a \
+             message when it ends."
+        ))
+        .with_details(json!({"jobId": id, "status": JobStatus::Running.as_str()}))
+    } else {
+        report(id, job.info.status, job.result.borrow().as_ref())
+    };
+    drop_pending_delivery(&mut st, id);
+    out
+}

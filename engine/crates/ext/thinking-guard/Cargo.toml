@@ -1,0 +1,15 @@
+[package]
+name = "ext-thinking-guard"
+description = "Converter pilot: hand-finished port of the Pi `thinking-guard` extension (ext-port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spidair-ext = { workspace = true }
+serde_json.workspace = true

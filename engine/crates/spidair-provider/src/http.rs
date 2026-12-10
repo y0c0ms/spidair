@@ -1,0 +1,516 @@
+//! The request driver shared by the wire APIs: send with retries (Pi's `provider-retry.js`), decode SSE, hand the
+//! events to the API's handler, and end the stream with exactly one `Done` or `Error`.
+
+use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::time::Duration;
+
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Response};
+use spidair_types::{AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, StopReason, Usage};
+use tokio::sync::mpsc;
+
+use crate::convert::calculate_cost;
+use crate::sse::{SseDecoder, SseEvent};
+use crate::stats::{CacheTicket, CacheUsage};
+
+/// Retries of a failed request before any content arrived (429, 5xx, overload, network).
+pub const MAX_RETRIES: u32 = 3;
+/// Longest server requested retry delay that is waited for (Pi's default); longer ones fail at once.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Longest error body kept in the error message.
+const MAX_ERROR_BODY: usize = 4000;
+
+/// One HTTP request of a model API.
+#[derive(Debug)]
+pub(crate) struct HttpRequest {
+    /// Full URL.
+    pub(crate) url: String,
+    /// Headers (auth marked sensitive).
+    pub(crate) headers: HeaderMap,
+    /// JSON body.
+    pub(crate) body: Vec<u8>,
+    /// Where the usage of the response is recorded for the prompt-cache report.
+    pub(crate) cache: Option<CacheTicket>,
+    /// Replaces the request when the server rejects it (none for most requests).
+    pub(crate) on_reject: Option<OnReject>,
+}
+
+impl HttpRequest {
+    /// A request to `url` with JSON `body` and `headers` (later pairs win; empty names skipped).
+    pub(crate) fn new<'a>(
+        url: String,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        auth: Option<(&str, &str)>,
+        body: &serde_json::Value,
+    ) -> spidair_types::Result<Self> {
+        let bad = |e: String| spidair_types::Error::Config(format!("bad header: {e}"));
+        let mut map = HeaderMap::new();
+        map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some((name, value)) = auth {
+            let mut v = HeaderValue::from_str(value).map_err(|_| bad(format!("{name} value")))?;
+            v.set_sensitive(true);
+            map.insert(
+                HeaderName::from_bytes(name.as_bytes()).map_err(|e| bad(e.to_string()))?,
+                v,
+            );
+        }
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| bad(format!("{name}: {e}")))?;
+            let value = HeaderValue::from_str(value).map_err(|e| bad(format!("{name}: {e}")))?;
+            map.insert(name, value);
+        }
+        Ok(Self {
+            url,
+            headers: map,
+            body: serde_json::to_vec(body)?,
+            cache: None,
+            on_reject: None,
+        })
+    }
+}
+
+/// The hook of a request that may be rejected and replaced: called with the status and the trimmed body text of every
+/// failed response (it checks them itself). A `Some` request is sent in place of the rejected one, whose cache ticket
+/// is withdrawn; the replacement carries no hook, so the replacement is sent at most once.
+pub(crate) struct OnReject(pub(crate) Hook);
+
+/// The replacement decision of an [`OnReject`] hook: status and body text in, the request to send instead out.
+pub(crate) type Hook = Box<dyn FnMut(u16, &str) -> Option<HttpRequest> + Send>;
+
+impl fmt::Debug for OnReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnReject")
+    }
+}
+
+/// Turns one API's SSE events into [`AssistantEvent`]s.
+pub(crate) trait Handler: Send {
+    /// Handles one SSE event; `Err` ends the stream with that error message.
+    fn on_event(&mut self, ev: SseEvent, cx: &mut Cx) -> Result<(), String>;
+    /// The body ended: close open blocks and make sure a stop reason is set.
+    fn finish(&mut self, cx: &mut Cx) -> Result<(), String>;
+}
+
+/// The message being built and the events not yet sent.
+pub(crate) struct Cx {
+    acc: AssistantAccumulator,
+    model: Model,
+    out: Vec<AssistantEvent>,
+}
+
+impl Cx {
+    pub(crate) fn new(model: &Model) -> Self {
+        Self {
+            acc: AssistantAccumulator::new(model),
+            model: model.clone(),
+            out: Vec::new(),
+        }
+    }
+
+    /// Applies `ev` to the message and queues it.
+    pub(crate) fn emit(&mut self, ev: AssistantEvent) {
+        self.acc.apply(&ev);
+        self.out.push(ev);
+    }
+
+    /// The message so far.
+    pub(crate) fn msg(&mut self) -> &mut AssistantMessage {
+        self.acc.message_mut()
+    }
+
+    /// The model of the request.
+    pub(crate) fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Prices `usage` with the model's cost and emits it.
+    pub(crate) fn usage(&mut self, mut usage: Usage) {
+        calculate_cost(&self.model, &mut usage);
+        self.emit(AssistantEvent::Usage { usage });
+    }
+
+    /// Sets the stop reason, and the error text for error stops.
+    pub(crate) fn stop(&mut self, raw: &str, reason: StopReason, error: Option<String>) {
+        let m = self.msg();
+        m.raw_stop_reason = Some(raw.to_owned());
+        m.stop_reason = reason;
+        if error.is_some() {
+            m.error_message = error;
+        }
+    }
+}
+
+/// Why a request failed.
+#[derive(Debug)]
+struct Fail {
+    message: String,
+    retryable: bool,
+    retry_after: Option<Duration>,
+    aborted: bool,
+}
+
+impl Fail {
+    fn new(message: String, retryable: bool) -> Self {
+        Self {
+            message,
+            retryable,
+            retry_after: None,
+            aborted: false,
+        }
+    }
+
+    fn stream(message: String) -> Self {
+        let retryable = is_retryable_message(&message);
+        Self::new(message, retryable)
+    }
+
+    fn network(e: &reqwest::Error) -> Self {
+        let mut message = format!("Connection error: {e}");
+        let mut source = std::error::Error::source(e);
+        while let Some(s) = source {
+            let text = s.to_string();
+            if !message.contains(&text) {
+                message = format!("{message}: {text}");
+            }
+            source = s.source();
+        }
+        Self::new(message, true)
+    }
+
+    fn aborted() -> Self {
+        Self {
+            aborted: true,
+            ..Self::new("Request was aborted".to_owned(), false)
+        }
+    }
+}
+
+/// Starts `built` on the tokio runtime; a request that could not be built ends at once with an `Error` event.
+pub(crate) fn start<H: Handler + 'static>(
+    client: &Client,
+    built: spidair_types::Result<(HttpRequest, H)>,
+    model: Model,
+    cancel: CancelToken,
+) -> mpsc::Receiver<AssistantEvent> {
+    let (tx, rx) = mpsc::channel(64);
+    match built {
+        Ok((req, handler)) => {
+            tokio::spawn(run(client.clone(), req, handler, model, cancel, tx));
+        }
+        Err(e) => {
+            let mut message = AssistantAccumulator::new(&model).into_message();
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some(e.to_string());
+            let _ = tx.try_send(AssistantEvent::Error {
+                reason: StopReason::Error,
+                message: Box::new(message),
+                retryable: false,
+            });
+        }
+    }
+    rx
+}
+
+/// Runs `req`, streaming its events into `tx`; ends with one `Done` or `Error`.
+pub(crate) async fn run(
+    client: Client,
+    mut req: HttpRequest,
+    mut handler: impl Handler,
+    model: Model,
+    cancel: CancelToken,
+    tx: mpsc::Sender<AssistantEvent>,
+) {
+    let mut cx = Cx::new(&model);
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Some(Fail::aborted())),
+        r = stream(&client, &mut req, &mut handler, &mut cx, &tx) => r,
+    };
+    // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).
+    if let Some(ticket) = req.cache.take() {
+        let u = &cx.acc.message().usage;
+        ticket.finish(CacheUsage {
+            input: u.input,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+        });
+    }
+    let last = match result {
+        Ok(()) => {
+            let message = Box::new(cx.acc.message().clone());
+            AssistantEvent::Done {
+                reason: message.stop_reason,
+                message,
+            }
+        }
+        Err(None) => return,
+        Err(Some(fail)) => {
+            let reason = if fail.aborted || cancel.is_cancelled() {
+                StopReason::Aborted
+            } else {
+                StopReason::Error
+            };
+            let mut message = cx.acc.message().clone();
+            message.stop_reason = reason;
+            message.error_message = Some(fail.message);
+            AssistantEvent::Error {
+                reason,
+                message: Box::new(message),
+                retryable: fail.retryable && reason == StopReason::Error,
+            }
+        }
+    };
+    let _ = tx.send(last).await;
+}
+
+/// `Err(None)`: the receiver is gone, nobody to report to.
+async fn stream(
+    client: &Client,
+    req: &mut HttpRequest,
+    handler: &mut impl Handler,
+    cx: &mut Cx,
+    tx: &mpsc::Sender<AssistantEvent>,
+) -> Result<(), Option<Fail>> {
+    let mut resp = send(client, req).await?;
+    cx.emit(AssistantEvent::Start);
+    flush(cx, tx).await?;
+    let mut sse = SseDecoder::default();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| Fail::network(&e))? {
+        for ev in sse.push(&chunk) {
+            handler.on_event(ev, cx).map_err(Fail::stream)?;
+            flush(cx, tx).await?;
+        }
+    }
+    if let Some(ev) = sse.finish() {
+        handler.on_event(ev, cx).map_err(Fail::stream)?;
+    }
+    handler.finish(cx).map_err(Fail::stream)?;
+    flush(cx, tx).await
+}
+
+async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Option<Fail>> {
+    for ev in cx.out.drain(..) {
+        tx.send(ev).await.map_err(|_| None)?;
+    }
+    Ok(())
+}
+
+/// Sends `req`, retrying retryable failures up to [`MAX_RETRIES`] times with backoff (or the server's
+/// `retry-after`). A failed response first goes to the request's [`OnReject`] hook, which may replace `req`; that is
+/// not a retry.
+async fn send(client: &Client, req: &mut HttpRequest) -> Result<Response, Fail> {
+    let mut attempt = 0;
+    loop {
+        let sent = client
+            .post(&req.url)
+            .headers(req.headers.clone())
+            .body(req.body.clone())
+            .send()
+            .await;
+        let fail = match sent {
+            Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp) => {
+                let (status, body, fail) = http_failure(resp).await;
+                if replace_rejected(req, status, &body) {
+                    continue;
+                }
+                fail
+            }
+            Err(e) => Fail::network(&e),
+        };
+        if attempt >= MAX_RETRIES || !fail.retryable {
+            return Err(fail);
+        }
+        let delay = match fail.retry_after {
+            Some(d) if d > MAX_RETRY_DELAY => {
+                let message = format!(
+                    "Server requested {}s retry delay (max: {}s). {}",
+                    d.as_secs_f64().ceil(),
+                    MAX_RETRY_DELAY.as_secs(),
+                    fail.message
+                );
+                return Err(Fail::new(message, true));
+            }
+            Some(d) => d,
+            None => backoff(attempt),
+        };
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
+
+/// Replaces `req` with the request its [`OnReject`] hook gives for a failed response (true when it did). The rejected
+/// request's cache ticket is withdrawn: the replacement records its own.
+fn replace_rejected(req: &mut HttpRequest, status: u16, body: &str) -> bool {
+    let Some(OnReject(hook)) = req.on_reject.as_mut() else {
+        return false;
+    };
+    let Some(next) = hook(status, body) else {
+        return false;
+    };
+    let rejected = std::mem::replace(req, next);
+    if let Some(ticket) = rejected.cache {
+        ticket.withdraw();
+    }
+    true
+}
+
+/// The SDKs' backoff: 0.5 s doubling up to 8 s, minus up to 25 % jitter.
+fn backoff(attempt: u32) -> Duration {
+    let base = (0.5 * 2f64.powi(i32::try_from(attempt.min(8)).unwrap_or(8))).min(8.0);
+    #[expect(clippy::cast_precision_loss, reason = "jitter only needs a rough fraction")]
+    let jitter = (RandomState::new().hash_one(attempt) % 1000) as f64 / 1000.0;
+    Duration::from_secs_f64(base * (1.0 - jitter * 0.25))
+}
+
+/// A failed response: its status, its trimmed body text, and the failure it makes.
+async fn http_failure(resp: Response) -> (u16, String, Fail) {
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let raw = resp.text().await.unwrap_or_default();
+    let body = raw.trim();
+    let message = if body.is_empty() {
+        format!("{status} status code (no body)")
+    } else {
+        let cut = body.char_indices().nth(MAX_ERROR_BODY).map_or(body.len(), |(i, _)| i);
+        format!("{status} {}", &body[..cut])
+    };
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let retryable = match header("x-should-retry") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => matches!(status, 408 | 409 | 429) || status >= 500,
+    } && !is_limit_message(&message);
+    let fail = Fail {
+        retry_after: retry_after(header("retry-after-ms"), header("retry-after")).or_else(|| google_retry_delay(body)),
+        ..Fail::new(message, retryable)
+    };
+    (status, body.to_owned(), fail)
+}
+
+/// The server's requested delay: `retry-after-ms`, or `retry-after` in seconds.
+fn retry_after(ms: Option<&str>, secs: Option<&str>) -> Option<Duration> {
+    let parse = |v: Option<&str>, scale: f64| {
+        v.and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| Duration::from_secs_f64(v * scale))
+    };
+    parse(ms, 0.001).or_else(|| parse(secs, 1.0))
+}
+
+/// Google's `error.details[].retryDelay` (`"37s"`, `"0.5s"`) of an error body, when it has one.
+fn google_retry_delay(body: &str) -> Option<Duration> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let delay = v["error"]["details"]
+        .as_array()?
+        .iter()
+        .find_map(|d| d["retryDelay"].as_str())?;
+    retry_after(None, delay.trim().strip_suffix('s'))
+}
+
+/// Account limits that do not clear in seconds (Pi's `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`, shortened).
+fn is_limit_message(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "insufficient_quota",
+        "quota exceeded",
+        "out of budget",
+        "billing",
+        "usage limit",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
+/// True when an error text looks transient (Pi's `isRetryableAssistantError`, the common patterns).
+/// Feeds SSE chunks through a handler the way [`run`] does and returns the number of events it accepted.
+pub(crate) fn decode_chunks(handler: &mut impl Handler, model: &Model, chunks: &[&[u8]]) -> Result<usize, String> {
+    let mut cx = Cx::new(model);
+    let mut sse = SseDecoder::default();
+    let mut events = 0;
+    for chunk in chunks {
+        for ev in sse.push(chunk) {
+            handler.on_event(ev, &mut cx)?;
+            events += 1;
+        }
+    }
+    if let Some(ev) = sse.finish() {
+        handler.on_event(ev, &mut cx)?;
+        events += 1;
+    }
+    handler.finish(&mut cx)?;
+    Ok(events)
+}
+
+pub(crate) fn is_retryable_message(message: &str) -> bool {
+    const PATTERNS: [&str; 22] = [
+        "overloaded",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "server_busy",
+        "\"api_error\"",
+        "internal error",
+        "internal_error",
+        "server error",
+        "service unavailable",
+        "temporarily unavailable",
+        "connection error",
+        "connection reset",
+        "connection closed",
+        "timed out",
+        "timeout",
+        "socket hang up",
+        "ended without",
+        "stream ended before",
+        "provider finish_reason: error",
+        "try again",
+        "retry your request",
+    ];
+    if is_limit_message(message) {
+        return false;
+    }
+    let m = message.to_lowercase();
+    PATTERNS.iter().any(|p| m.contains(p))
+        || m.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| matches!(t, "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_classification() {
+        assert!(is_retryable_message("Overloaded"));
+        assert!(is_retryable_message(
+            "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"
+        ));
+        assert!(is_retryable_message("upstream said 503."));
+        assert!(!is_retryable_message("request id 15030"));
+        assert!(!is_retryable_message("429 insufficient_quota"));
+        assert!(!is_retryable_message("invalid_request_error: bad schema"));
+        assert_eq!(retry_after(Some("1500"), Some("9")), Some(Duration::from_millis(1500)));
+        assert_eq!(retry_after(None, Some(" 2 ")), Some(Duration::from_secs(2)));
+        let google = r#"{"error":{"code":429,"details":[{"@type":"x"},{"retryDelay":"0.5s"}]}}"#;
+        assert_eq!(google_retry_delay(google), Some(Duration::from_millis(500)));
+        assert_eq!(google_retry_delay("not json"), None);
+        assert_eq!(retry_after(Some("x"), Some("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        for a in 0..6 {
+            let d = backoff(a);
+            assert!(d <= Duration::from_secs(8) && d >= Duration::from_millis(375), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn bad_headers_are_config_errors() {
+        let body = serde_json::json!({});
+        assert!(HttpRequest::new("u".into(), [("bad name", "v")], None, &body).is_err());
+        assert!(HttpRequest::new("u".into(), [("x", "v\n")], None, &body).is_err());
+        assert!(HttpRequest::new("u".into(), [], Some(("x-api-key", "a\nb")), &body).is_err());
+        let ok = HttpRequest::new("u".into(), [("x", "1")], Some(("x-api-key", "k")), &body).unwrap();
+        assert!(ok.headers["x-api-key"].is_sensitive());
+        assert_eq!(ok.body, b"{}");
+    }
+}

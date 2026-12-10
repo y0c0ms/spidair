@@ -1,0 +1,17 @@
+[package]
+name = "spidair-skills"
+description = "Skill loading and skill injection for the spidair engine (BM25 match, body after the user message)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+yaml-rust2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

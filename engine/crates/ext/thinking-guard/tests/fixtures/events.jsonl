@@ -1,0 +1,367 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"length"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"length"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"thinking_level_select","payload":{"previous":null,"level":"medium"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"thinking_level_select","payload":{"previous":"medium","level":"high"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"aborted"}}}
+{"event":"agent_settled","payload":{"aborted":true},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"aborted"}}}
+{"event":"agent_settled","payload":{"aborted":true},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"Let me re-read the config and check it again. "}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"aborted"}}}
+{"event":"agent_settled","payload":{"aborted":true},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"user"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-c889f8b25be1","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"toolCall","id":"id-7f45797af1a1","name":"find","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx","limit":20}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-0a652d7164ea","name":"ls","arguments":{"path":"xxxxxxxx"}},{"type":"toolCall","id":"id-ff1cf721239a","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-84bfb2e3be0e","name":"ls","arguments":{"path":"xxxxxxxx"}},{"type":"toolCall","id":"id-12f349755577","name":"ls","arguments":{"path":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-ebe75726a385","name":"ls","arguments":{"path":"xxxxxxxx"}},{"type":"toolCall","id":"id-4793e66d7028","name":"ls","arguments":{"path":"xxxxxxxx"}},{"type":"toolCall","id":"id-7a29585f0439","name":"ls","arguments":{"path":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"toolCall","id":"id-ad411fe866e1","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}},{"type":"toolCall","id":"id-0533736ee82c","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-28e5da8fd012","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}},{"type":"toolCall","id":"id-6f08979d2913","name":"ls","arguments":{"path":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-431b172504f6","name":"grep","arguments":{"pattern":"xxxxxx","path":"xxxxxxxx","glob":"xxxxxx"}},{"type":"toolCall","id":"id-04ff3de40440","name":"ls","arguments":{"path":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-b41e593d4102","name":"grep","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx","glob":"xxxxxxxx","limit":40}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-0d76053d4a84","name":"subagent","arguments":{"action":"xxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-93c94874a927","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}},{"type":"toolCall","id":"id-84feb82cab35","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-e30bfe8f697d","name":"grep","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx","glob":"xxxx","limit":30}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-57ecb1a5e743","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-1498638a8a7d","name":"subagent","arguments":{"tasks":[{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"}],"async":false}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-846f1fd18687","name":"subagent","arguments":{"tasks":[{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"}],"async":false}},{"type":"toolCall","id":"id-7c634fe4f5a2","name":"subagent","arguments":{"tasks":[{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"},{"agent":"xxxxxxxx","task":"xxxxxxxx","cwd":"xxxxxxxx"}],"async":false}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"user"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[],"stopReason":"error","provider":"anthropic","model":"claude-opus-5-5"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"user"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-8c61dae52fd0","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-9c1113f40ea4","name":"find","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx"}},{"type":"toolCall","id":"id-157c9b5c2dac","name":"find","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx"}},{"type":"toolCall","id":"id-b302935853da","name":"ls","arguments":{"path":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-a5efb6ad0bf2","name":"grep","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx","context":0}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-1a0d5ee62b20","name":"grep","arguments":{"pattern":"xxxxxxxx","path":"xxxxxxxx","glob":"xxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"toolCall","id":"id-6f9d64369c34","name":"read","arguments":{"path":"xxxxxxxx","offset":null,"limit":null}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-8d2492dfc200","name":"ls","arguments":{"path":"xxxxxxxx"}},{"type":"toolCall","id":"id-731a20086c22","name":"find","arguments":{"pattern":"x","path":"xxxxxxxx","limit":5}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-6ec89864353d","name":"subagent","arguments":{"agent":"xxxxxx","model":"anthropic/claude-haiku-5-5","async":false,"options":{"timeoutMs":2147483647},"task":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"before_agent_start","payload":{"messageType":"user"}}
+{"event":"message_start","payload":{"message":{"role":"user"}}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-77789db778d0","name":"contact_supervisor","arguments":{"reason":"progress_update","message":"xxxxxxxx"}},{"type":"toolCall","id":"id-ffdca66aca27","name":"subagent","arguments":{"agent":"xxxxxx","model":"anthropic/claude-haiku-5-5","async":false,"options":{"timeoutMs":2147483647},"task":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_end"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"xxxxxxxx","thinkingSignature":"xxxxxxxx"},{"type":"toolCall","id":"id-6ecfb876e85e","name":"subagent","arguments":{"agent":"xxxxxx","model":"anthropic/claude-haiku-5-5","async":false,"options":{"timeoutMs":2147483647},"task":"xxxxxxxx"}}],"stopReason":"toolUse","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"message_start","payload":{"message":{"role":"toolResult"}}}
+{"event":"message_end","payload":{"message":{"role":"toolResult","content":[{"type":"text","text":"xxxxxxxx"}]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[],"stopReason":"aborted","provider":"anthropic","model":"claude-haiku-5-5"}}}
+{"event":"agent_settled","payload":{"aborted":true},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}

@@ -1,0 +1,1781 @@
+//! The `subagent` and `contact_supervisor` tools.
+//!
+//! `subagent` launches runs (single, parallel or a chain), waits for their segments in the foreground while streaming
+//! the run tree, or in the background as a job, and controls runs (`action`). `contact_supervisor` is registered in
+//! child processes; the parent sees the call in the child's events.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spidair_budget::Limits;
+use spidair_types::{
+    BoxFuture, CancelToken, Job, Model, Result, SubagentModel as _, ThinkingLevel, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, supported_thinking_levels,
+};
+use tokio::time::Instant;
+
+use crate::agents;
+use crate::model::{AgentDef, RunId, RunStatus, Segment};
+use crate::runner::{LaunchRequest, Runner};
+use crate::tree::render;
+
+/// Minimum time between two progress updates.
+const THROTTLE: Duration = Duration::from_millis(200);
+
+const USAGE: &str = "Give exactly one of: action, task (single run), tasks (parallel runs) or chain (sequential runs).";
+
+/// What the parent run has left, read when a call launches runs (see [`SubagentTool::with_budget`]).
+pub type Remaining = Arc<dyn Fn() -> Limits + Send + Sync>;
+
+/// The catalogue a call's model check reads ([`SubagentTool::with_catalogue`]): the host's live list, which a refresh
+/// replaces under the tool, so a fetch that lands after startup (the start's own, or Ctrl+R) is what the pty path
+/// judges a child's model against — not only what the `/model` panel shows.
+pub type Catalogue = Arc<RwLock<Vec<Model>>>;
+
+/// A [`Catalogue`] holding `models`, the host's starting list.
+#[must_use]
+pub fn catalogue(models: Vec<Model>) -> Catalogue {
+    Arc::new(RwLock::new(models))
+}
+
+/// Where the check reads the catalogue: [`SubagentTool::with_models`]'s fixed list, or the shared [`Catalogue`].
+type ModelSource = Arc<dyn Fn() -> Vec<Model> + Send + Sync>;
+
+/// The `subagent` tool.
+pub struct SubagentTool {
+    runner: Arc<Runner>,
+    remaining: Option<Remaining>,
+    /// The host's catalogue, for the model check of a call ([`SubagentTool::with_models`], [`SubagentTool::with_catalogue`]):
+    /// the capability metadata (`subagent: false` in `models.json`, a provider's `/models` answer or a discovery
+    /// override). Empty: no check, as a host that offers no catalogue has no metadata to judge by.
+    models: ModelSource,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    List,
+    Status,
+    Reply,
+    Steer,
+    Interrupt,
+    Stop,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    agent: Option<String>,
+    task: String,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    worktree: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Args {
+    agent: Option<String>,
+    task: Option<String>,
+    tasks: Option<Vec<Step>>,
+    chain: Option<Vec<Step>>,
+    #[serde(rename = "async", default)]
+    background: bool,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    #[serde(default)]
+    worktree: bool,
+    action: Option<Action>,
+    id: Option<String>,
+    message: Option<String>,
+}
+
+/// What a call waits for: runs already launched, then chain steps still to launch (each after the previous is done).
+struct Plan {
+    launched: Vec<RunId>,
+    rest: Vec<LaunchRequest>,
+    chain: bool,
+    /// Read again for each chain step: the steps before it may have spent the parent's budget.
+    remaining: Option<Remaining>,
+}
+
+/// The parent's remainder at this moment; no remainder means no limits from the parent.
+/// The error for an agent name no definition has, listing the valid names.
+fn unknown_agent(name: &str, defs: &[AgentDef]) -> String {
+    let valid: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    format!("unknown agent {name}; valid: {}", valid.join(", "))
+}
+
+/// How many model ids a refusal names at most: the refusal is read by the model, and a long list is noise.
+const REFUSAL_LIST_MAX: usize = 8;
+
+/// The models a rejected call is pointed at, `provider/id`, at most [`REFUSAL_LIST_MAX`] and then `+N more`: the ones
+/// the operator marked `[sub]`, which are the only ones [`spidair_types::subagent_may_run`] lets run, so the tool's
+/// hint and the picker agree. With none marked it says how to mark one.
+fn capable_models(models: &[Model]) -> String {
+    let shown = allowed_models(models, None);
+    if shown.is_empty() {
+        // Written for the model that reads it: "mark one with Ctrl+D" asked it for a key press only the user can make,
+        // and it retried (Opus 5.5 feedback, 2026-12-03).
+        return "none is marked, so subagents are off in this session: do the work yourself (only the user can mark a model, with Ctrl+D in /model)".to_owned();
+    }
+    let mut list: Vec<String> = shown.iter().take(REFUSAL_LIST_MAX).map(|m| m.full_id()).collect();
+    if let Some(more) = shown.len().checked_sub(REFUSAL_LIST_MAX).filter(|n| *n > 0) {
+        list.push(format!("+{more} more"));
+    }
+    list.join(", ")
+}
+
+/// The levels named in a refusal, `off, low, ...`.
+fn level_names(levels: &[ThinkingLevel]) -> String {
+    levels.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// The models a call may name for `agent`, in catalogue order: the capable ones, narrowed to the agent's
+/// `subagentModels:` when it has one. This is what the tool accepts, and what `/model --subagent` offers (see the
+/// contract test in `spidair`), because both are [`spidair_types::subagent_may_run`].
+pub fn allowed_models<'a>(models: &'a [Model], agent: Option<&AgentDef>) -> Vec<&'a Model> {
+    spidair_types::subagent_capable(models, agent.and_then(|a| a.subagent_models.as_deref()))
+}
+
+/// The model `requested` names (`provider/id` or a bare id, case-insensitive), when one model matches.
+fn find_model<'a>(models: &'a [Model], requested: &str) -> Option<&'a Model> {
+    models
+        .iter()
+        .find(|m| spidair_types::reference_names(requested, m.subagent_key()))
+}
+
+/// The provider and id `reference` names: split at the first `/`, a bare id having an empty provider.
+fn split_reference(reference: &str) -> (&str, &str) {
+    reference.split_once('/').unwrap_or(("", reference))
+}
+
+/// Why a spawn of `requested` at `thinking` may not run for `agent`, `None` when it may. The model must carry the
+/// operator's `[sub]` mark (`subagent: true`) and, when the agent names `subagentModels`, be one of those. The level
+/// must be one the model supports: a subagent is not clamped to a level it lacks. An empty catalogue judges nothing.
+fn model_rejection(
+    models: &[Model],
+    agent: Option<&AgentDef>,
+    requested: &str,
+    thinking: ThinkingLevel,
+) -> Option<String> {
+    let model = find_model(models, requested);
+    if !models.is_empty() && !model.is_some_and(|m| spidair_types::subagent_may_run(m, None)) {
+        let id = model.map_or_else(|| requested.to_owned(), Model::full_id);
+        return Some(format!(
+            "model {id} is not marked [sub], so it cannot run a subagent; marked: {}",
+            capable_models(models)
+        ));
+    }
+    if let Some(agent) = agent
+        && let Some(allowed) = agent.subagent_models.as_deref()
+    {
+        let key = model.map_or_else(|| split_reference(requested), Model::subagent_key);
+        if !allowed.iter().any(|r| spidair_types::reference_names(r, key)) {
+            let id = model.map_or_else(|| requested.to_owned(), Model::full_id);
+            let list = if allowed.is_empty() {
+                "no model (subagentModels is empty)".to_owned()
+            } else {
+                allowed.join(", ")
+            };
+            return Some(format!(
+                "model {id} is not in {}'s subagentModels; it may use: {list}",
+                agent.name
+            ));
+        }
+    }
+    let model = model?;
+    let levels = supported_thinking_levels(model);
+    if levels.contains(&thinking) {
+        return None;
+    }
+    Some(format!(
+        "model {} supports thinking levels: {}; thinking {} is not one of them",
+        model.full_id(),
+        level_names(&levels),
+        thinking.as_str()
+    ))
+}
+
+fn parent_remaining(remaining: Option<&Remaining>) -> Limits {
+    remaining.map_or(Limits::NONE, |remaining| remaining())
+}
+
+impl SubagentTool {
+    /// The tool, launching through `runner`. Children get the limits of their agent without a parent remainder.
+    pub fn new(runner: Arc<Runner>) -> Self {
+        Self {
+            runner,
+            remaining: None,
+            models: Arc::new(Vec::new),
+        }
+    }
+
+    /// The tool, launching through `runner`; each call narrows its children by `remaining()`, what the parent's run
+    /// has left (the parent's `Budget::remaining` of its run limits).
+    pub fn with_budget(runner: Arc<Runner>, remaining: Remaining) -> Self {
+        Self {
+            runner,
+            remaining: Some(remaining),
+            models: Arc::new(Vec::new),
+        }
+    }
+
+    /// The tool, checking a call's model against the host's catalogue: a model the metadata marks
+    /// `subagent: false` is rejected (see [`model_rejection`]), as is one an agent's `subagentModels` leaves out. The
+    /// list is read once and kept; a host whose catalogue can still change hands over [`SubagentTool::with_catalogue`]
+    /// instead.
+    #[must_use]
+    pub fn with_models(mut self, models: Vec<Model>) -> Self {
+        self.models = Arc::new(move || models.clone());
+        self
+    }
+
+    /// The tool, checking a call's model against `catalogue`, the host's live list: a refresh that lands after
+    /// startup (the start's own fetch, or Ctrl+R) replaces what this tool reads, so the child is judged by the list the
+    /// panel shows and not by the one the process started with.
+    #[must_use]
+    pub fn with_catalogue(mut self, catalogue: &Catalogue) -> Self {
+        let catalogue = Arc::clone(catalogue);
+        self.models = Arc::new(move || catalogue.read().unwrap_or_else(PoisonError::into_inner).clone());
+        self
+    }
+
+    /// The catalogue as it is now, for one call.
+    fn models(&self) -> Vec<Model> {
+        (self.models)()
+    }
+
+    async fn call(&self, args: Value, ctx: ToolContext) -> ToolOutcome {
+        let args: Args = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return done_err(format!("bad arguments: {e}. {USAGE}")),
+        };
+        let modes = [
+            args.action.is_some(),
+            args.task.is_some(),
+            args.tasks.is_some(),
+            args.chain.is_some(),
+        ];
+        if modes.iter().filter(|m| **m).count() != 1 {
+            return done_err(USAGE);
+        }
+        let background = args.background;
+        let plan = match self.plan(args, &ctx).await {
+            Ok(plan) => plan,
+            Err(outcome) => return outcome,
+        };
+        let runner = Arc::clone(&self.runner);
+        if !background {
+            return foreground(runner, plan, ctx).await;
+        }
+        let agents: Vec<String> = plan.launched.iter().map(|id| agent_of(&runner, id)).collect();
+        let receipt = format!(
+            "Started {} ({}). The result arrives as a message. Control: subagent action=status|steer|reply|interrupt|stop \
+             id=<id>.",
+            plan.launched.join(", "),
+            agents.join(", ")
+        );
+        let (mut job, completer) = Job::new(receipt);
+        // Each run's session file grows as its child works: the watchdog reads it as the job's progress.
+        job.logs = plan
+            .launched
+            .iter()
+            .filter_map(|id| runner.registry().get(id))
+            .map(|node| node.session_file())
+            .collect();
+        tokio::spawn(async move {
+            let out = finish(runner, plan, Arc::default(), completer.cancel.clone()).await;
+            completer.complete(out);
+        });
+        ToolOutcome::Pending(job)
+    }
+
+    /// Runs an action or launches the runs of a call; `Err` is the finished outcome.
+    async fn plan(&self, args: Args, ctx: &ToolContext) -> std::result::Result<Plan, ToolOutcome> {
+        let cwd = args.cwd.clone().unwrap_or_else(|| ctx.cwd.clone());
+        let req = |s: Step| LaunchRequest {
+            agent: s.agent.or_else(|| args.agent.clone()),
+            task: s.task,
+            cwd: s.cwd.unwrap_or_else(|| cwd.clone()),
+            worktree: s.worktree.unwrap_or(args.worktree),
+            model: s.model,
+            thinking: s.thinking,
+        };
+        let (reqs, chain): (Vec<LaunchRequest>, bool) = match (args.action, args.task, args.tasks, args.chain) {
+            (Some(action), ..) => return self.action(action, args.id, args.message).await,
+            (_, Some(task), ..) => {
+                let step = Step {
+                    task,
+                    model: args.model.clone(),
+                    thinking: args.thinking,
+                    ..Step::default()
+                };
+                (vec![req(step)], false)
+            }
+            (_, _, Some(tasks), _) => (tasks.into_iter().map(req).collect(), false),
+            (.., Some(steps)) => (steps.into_iter().map(req).collect(), true),
+            _ => return Err(done_err(USAGE)),
+        };
+        if reqs.is_empty() {
+            return Err(done_err(format!("no tasks given. {USAGE}")));
+        }
+        self.launch(reqs, chain).await
+    }
+
+    /// Checks the agents, reserves the spawns (all or nothing) and launches the first chain step or all runs. When a
+    /// launch fails, the runs already launched are stopped and the unused spawns are released.
+    async fn launch(&self, mut reqs: Vec<LaunchRequest>, chain: bool) -> std::result::Result<Plan, ToolOutcome> {
+        for name in reqs.iter().filter_map(|r| r.agent.as_deref()) {
+            agents::find(self.runner.agents(), name)
+                .map_err(|_| done_err(unknown_agent(name, self.runner.agents())))?;
+        }
+        let models = self.models();
+        for r in &reqs {
+            let def = r
+                .agent
+                .as_deref()
+                .and_then(|n| agents::find(self.runner.agents(), n).ok());
+            // A spawn names its own model and thinking level: an agent's `model:`/`thinking:` only documents its
+            // defaults and never decides for a call.
+            let Some(model) = r.model.as_deref() else {
+                return Err(done_err(format!(
+                    "model is required for a spawn; marked models: {}",
+                    capable_models(&models)
+                )));
+            };
+            let Some(thinking) = r.thinking else {
+                return Err(done_err(format!(
+                    "thinking is required for a spawn; levels: {}",
+                    level_names(&ThinkingLevel::ALL)
+                )));
+            };
+            if let Some(reason) = model_rejection(&models, def, model, thinking) {
+                return Err(done_err(reason));
+            }
+        }
+        let n = count(reqs.len());
+        self.runner.budget().reserve(n).map_err(|e| done_err(e.to_string()))?;
+        let rest = if chain { reqs.split_off(1) } else { Vec::new() };
+        let parent = parent_remaining(self.remaining.as_ref());
+        let mut launched = Vec::new();
+        let launch = reqs
+            .into_iter()
+            .try_for_each(|r| self.runner.launch_with(r, parent).map(|id| launched.push(id)));
+        if let Err(e) = launch {
+            for id in &launched {
+                let _ = self.runner.stop(id).await;
+            }
+            self.runner.budget().release(n - count(launched.len()));
+            return Err(done_err(format!("launch failed: {e}")));
+        }
+        Ok(Plan {
+            launched,
+            rest,
+            chain,
+            remaining: self.remaining.clone(),
+        })
+    }
+
+    async fn action(
+        &self,
+        action: Action,
+        id: Option<String>,
+        message: Option<String>,
+    ) -> std::result::Result<Plan, ToolOutcome> {
+        let registry = self.runner.registry();
+        let Some(id) = id else {
+            return Err(match action {
+                Action::List => done(ToolOutput::text(self.agent_list(true))),
+                Action::Status => done(ToolOutput::text(status_all(&registry.snapshot()))),
+                _ => done_err(format!("action {action:?} needs id")),
+            });
+        };
+        let Some(node) = registry.get(&id) else {
+            return Err(done_err(format!("unknown run {id}")));
+        };
+        let needs_message = matches!(action, Action::Reply | Action::Steer);
+        let message = message.unwrap_or_default();
+        if needs_message && message.is_empty() {
+            return Err(done_err(format!("action {action:?} needs message")));
+        }
+        let r = &self.runner;
+        let (result, verb) = match action {
+            Action::List => return Err(done(ToolOutput::text(self.agent_list(true)))),
+            Action::Status => {
+                let (tree, path) = (render(std::slice::from_ref(&node)), node.output.display());
+                return Err(done(ToolOutput::text(format!("{tree}Output: {path}"))));
+            }
+            Action::Reply => {
+                r.reply(&id, &message).await.map_err(|e| done_err(e.to_string()))?;
+                return Ok(Plan {
+                    launched: vec![id],
+                    rest: Vec::new(),
+                    chain: false,
+                    remaining: None,
+                });
+            }
+            Action::Steer => (r.steer(&id, &message).await, "Steered"),
+            Action::Interrupt => (r.interrupt(&id).await, "Interrupted"),
+            Action::Stop => (r.stop(&id).await, "Stopped"),
+        };
+        // The run tree goes with the result: the parent keeps it as this child's subtree, so it must show the state
+        // this action left (a stopped run is not running any more).
+        Err(match result {
+            Ok(()) => {
+                done(ToolOutput::text(format!("{verb} {id}.")).with_details(json!({"runs": registry.snapshot()})))
+            }
+            Err(e) => done_err(e.to_string()),
+        })
+    }
+
+    /// `- name: description`, with the aliases it also answers to, and its tools and model when `detailed`.
+    fn agent_list(&self, detailed: bool) -> String {
+        let mut out = String::new();
+        for a in self.runner.agents() {
+            let _ = write!(out, "- {}: {}", a.name, a.description);
+            let mut notes: Vec<String> = Vec::new();
+            if !a.aliases.is_empty() {
+                notes.push(format!("aliases: {}", a.aliases.join(", ")));
+            }
+            if detailed {
+                let tools = a.tools.as_ref().map_or_else(|| "default".to_owned(), |t| t.join(", "));
+                let model = a.model.as_deref().unwrap_or("default");
+                notes.push(format!("tools: {tools}"));
+                notes.push(format!("model: {model}"));
+            }
+            if !notes.is_empty() {
+                let _ = write!(out, " ({})", notes.join("; "));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// The `model` property of a spawn: an enum of the subagent-marked models when there are any (the model sees only
+/// those as options), else a plain string that the call refuses with the reason.
+fn model_property(marked: &[String]) -> Value {
+    let mut schema = json!({
+        "type": "string",
+        "description": "Model the run uses (provider/id), required for every spawn: one of the models marked for subagents in this session"
+    });
+    if !marked.is_empty() {
+        schema["enum"] = json!(marked);
+    }
+    schema
+}
+
+/// The `thinking` property of a spawn: the engine's levels. A model supports only some of them; a call asking for one
+/// it lacks is refused, and the refusal lists the levels it has.
+fn thinking_property() -> Value {
+    json!({
+        "type": "string",
+        "enum": ThinkingLevel::ALL.map(ThinkingLevel::as_str),
+        "description": "Thinking level the run uses, required for every spawn. A model supports only some levels; a level it lacks is refused, and the refusal lists its levels"
+    })
+}
+
+impl Tool for SubagentTool {
+    fn definition(&self) -> ToolDef {
+        // Read per call, so a mark changed in `/model` (Ctrl+D) shows in the next schema the model is sent.
+        let marked: Vec<String> = allowed_models(&self.models(), None)
+            .iter()
+            .map(|m| m.full_id())
+            .collect();
+        let model = model_property(&marked);
+        let thinking = thinking_property();
+        let step = json!({
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string"}, "task": {"type": "string"}, "cwd": {"type": "string"},
+                "model": model, "thinking": thinking, "worktree": {"type": "boolean"}
+            },
+            "required": ["task", "model", "thinking"]
+        });
+        let link = json!({
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string"},
+                "task": {"type": "string", "description": "{previous} is replaced by the previous step's result"},
+                "model": model, "thinking": thinking
+            },
+            "required": ["task", "model", "thinking"]
+        });
+        ToolDef {
+            name: "subagent".into(),
+            description: format!(
+                "Delegate work to subagents: separate spidair processes with their own context. Give one task, \
+                 parallel tasks or a chain; async=true returns at once and the result arrives later as a message. \
+                 Every spawn names its model and thinking level. action controls runs (list, status, reply, steer, \
+                 interrupt, stop); reply revives a finished run from its session.\n\nAgents:\n{}",
+                self.agent_list(false)
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "description": "Agent name or one of its aliases (default: delegate)"},
+                    "task": {"type": "string", "description": "Task for a single run"},
+                    "tasks": {"type": "array", "items": step, "description": "Tasks run in parallel"},
+                    "chain": {"type": "array", "items": link, "description": "Steps run in order"},
+                    "async": {"type": "boolean", "default": false, "description": "Return at once; result arrives later"},
+                    "cwd": {"type": "string", "description": "Working directory (default: the session's)"},
+                    "model": model,
+                    "thinking": thinking,
+                    "worktree": {"type": "boolean", "description": "Run in a new git worktree"},
+                    "action": {"type": "string", "enum": ["list", "status", "reply", "steer", "interrupt", "stop"]},
+                    "id": {"type": "string", "description": "Run id for actions"},
+                    "message": {"type": "string", "description": "Text for reply and steer. A reply to a finished (done or failed) run revives it: its session continues with this message, under the same id"}
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move { Ok(self.call(args, ctx).await) })
+    }
+}
+
+/// How a synchronous call's wait ended (see [`foreground`]).
+enum Ended {
+    /// The plan finished: its result.
+    Work(ToolOutput),
+    /// The operator's steer is queued: the runs go on in the background.
+    Preempted,
+}
+
+/// Waits for the plan while sending the call's runs as progress on every registry change, at most every [`THROTTLE`].
+/// A queued steer of the operator detaches the wait: the runs keep going as an async call's do, and the call returns a
+/// job whose result arrives as a message (the same run ids).
+async fn foreground(runner: Arc<Runner>, plan: Plan, ctx: ToolContext) -> ToolOutcome {
+    let ids: Arc<Mutex<Vec<RunId>>> = Arc::new(Mutex::new(plan.launched.clone()));
+    let mut changes = runner.registry().subscribe();
+    // The job's cancel stops the runs, and so does the call's abort (forwarded until the call returns).
+    let (mut job, completer) = Job::new(String::new());
+    let work = finish(Arc::clone(&runner), plan, Arc::clone(&ids), completer.cancel.clone());
+    let mut work = Box::pin(work);
+    let mut preempt = ctx.updates.preempt();
+    let mut next = Instant::now();
+    let mut aborted = false;
+    let ended = loop {
+        tokio::select! {
+            out = &mut work => break Ended::Work(out),
+            Ok(()) = changes.changed() => {
+                tokio::select! {
+                    out = &mut work => break Ended::Work(out),
+                    () = tokio::time::sleep_until(next) => {}
+                }
+                ctx.updates.send(progress(&runner, &ids));
+                next = Instant::now() + THROTTLE;
+            }
+            () = ctx.cancel.cancelled(), if !aborted => {
+                aborted = true;
+                completer.cancel.cancel();
+            }
+            () = preempt.requested() => break Ended::Preempted,
+        }
+    };
+    match ended {
+        Ended::Work(out) => {
+            // The last update shows the runs' final state.
+            ctx.updates.send(progress(&runner, &ids));
+            ToolOutcome::Done(out)
+        }
+        Ended::Preempted => {
+            let runs = lock(&ids).clone();
+            let named = if runs.len() == 1 { "run" } else { "runs" };
+            job.receipt = format!(
+                "Moved to background as {named} {} because the operator sent a message; it keeps running. Its result \
+                 arrives as a message when it ends. Control: subagent action=status|steer|reply|interrupt|stop id=<id>.",
+                runs.join(", ")
+            );
+            job.logs = runs
+                .iter()
+                .filter_map(|id| runner.registry().get(id))
+                .map(|node| node.session_file())
+                .collect();
+            tokio::spawn(async move {
+                completer.complete(work.await);
+            });
+            ToolOutcome::Pending(job)
+        }
+    }
+}
+
+/// The call's runs as a rendered tree, with all runs in the details.
+fn progress(runner: &Runner, ids: &Mutex<Vec<RunId>>) -> ToolOutput {
+    let nodes: Vec<_> = lock(ids).iter().filter_map(|id| runner.registry().get(id)).collect();
+    ToolOutput::text(render(&nodes)).with_details(json!({"runs": runner.registry().snapshot()}))
+}
+
+/// Waits for the plan's segments, launching the remaining chain steps; `cancel` stops the call's runs.
+async fn finish(runner: Arc<Runner>, plan: Plan, ids: Arc<Mutex<Vec<RunId>>>, cancel: CancelToken) -> ToolOutput {
+    let steps = plan.launched.len() + plan.rest.len();
+    let mut segments = Vec::new();
+    for id in &plan.launched {
+        segments.push(wait(&runner, id, &cancel).await);
+    }
+    let mut note = String::new();
+    let mut unused = plan.rest.len();
+    let remaining = plan.remaining;
+    for mut req in plan.rest {
+        let Some(prev) = segments.last().filter(|s| s.status == RunStatus::Done) else {
+            break;
+        };
+        if cancel.is_cancelled() {
+            break;
+        }
+        req.task = req.task.replace("{previous}", &prev.text);
+        match runner.launch_with(req, parent_remaining(remaining.as_ref())) {
+            Ok(id) => {
+                unused -= 1;
+                lock(&ids).push(id.clone());
+                segments.push(wait(&runner, &id, &cancel).await);
+            }
+            Err(e) => {
+                let step = segments.len() + 1;
+                note = format!("Chain step {step} of {steps} failed to launch: {e}");
+                break;
+            }
+        }
+    }
+    runner.budget().release(count(unused));
+    if plan.chain
+        && note.is_empty()
+        && let Some(last) = segments.last().filter(|s| s.status != RunStatus::Done)
+    {
+        let (step, ended) = (segments.len(), name(last.status));
+        note = format!("Chain stopped at step {step} of {steps}: it ended {ended}.");
+    }
+    result(&runner, &segments, &note)
+}
+
+/// The segment of `id`; stops the run when `cancel` fires first.
+async fn wait(runner: &Runner, id: &str, cancel: &CancelToken) -> Segment {
+    let seg = tokio::select! {
+        seg = runner.wait(id) => seg,
+        () = cancel.cancelled() => {
+            let _ = runner.stop(id).await;
+            runner.wait(id).await
+        }
+    };
+    seg.unwrap_or_else(|e| Segment {
+        id: id.to_owned(),
+        status: RunStatus::Failed,
+        text: e.to_string(),
+    })
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// One section per run (header, output file, report), then `note`; an error when any run failed.
+fn result(runner: &Runner, segments: &[Segment], note: &str) -> ToolOutput {
+    let mut text = String::new();
+    for s in segments {
+        let run = runner.registry().get(&s.id);
+        let agent = run.as_ref().map(|n| n.agent.as_str()).unwrap_or_default();
+        let _ = writeln!(text, "### {} {agent} {}", s.id, name(s.status));
+        if let Some(n) = &run {
+            let _ = writeln!(text, "output: {}", n.output.display());
+        }
+        let _ = write!(text, "\n{}\n\n", s.text);
+    }
+    text.push_str(note);
+    // The whole run tree, as the progress updates carry it: the parent keeps the last one it saw as this child's
+    // subtree, so a later call (reply, stop) must not shrink it to its own runs.
+    // Each run's segment as data (its status and its report, question or error), so a host shows the exchange without
+    // reading the text back.
+    let segment_details: Vec<Value> = segments
+        .iter()
+        .map(|s| {
+            let agent = runner.registry().get(&s.id).map(|n| n.agent).unwrap_or_default();
+            json!({"id": s.id, "agent": agent, "status": name(s.status), "text": s.text})
+        })
+        .collect();
+    let details = json!({ "runs": runner.registry().snapshot(), "segments": segment_details });
+    let mut out = ToolOutput::text(text.trim_end()).with_details(details);
+    out.is_error = segments.iter().any(|s| s.status == RunStatus::Failed);
+    out
+}
+
+/// The whole run tree, or `No runs.`.
+fn status_all(nodes: &[crate::model::RunNode]) -> String {
+    if nodes.is_empty() {
+        "No runs.".to_owned()
+    } else {
+        render(nodes)
+    }
+}
+
+fn agent_of(runner: &Runner, id: &str) -> String {
+    runner.registry().get(id).map(|n| n.agent).unwrap_or_default()
+}
+
+fn name(status: RunStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn lock(ids: &Mutex<Vec<RunId>>) -> std::sync::MutexGuard<'_, Vec<RunId>> {
+    ids.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn done(out: ToolOutput) -> ToolOutcome {
+    ToolOutcome::Done(out)
+}
+
+fn done_err(text: impl Into<String>) -> ToolOutcome {
+    ToolOutcome::Done(ToolOutput::error(text))
+}
+
+/// The `contact_supervisor` tool of child processes.
+pub struct ContactSupervisorTool;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    NeedDecision,
+    InterviewRequest,
+    ProgressUpdate,
+}
+
+#[derive(Deserialize)]
+struct ContactArgs {
+    reason: Reason,
+    #[expect(
+        dead_code,
+        reason = "the parent reads it from the child's tool_execution_start event"
+    )]
+    message: String,
+}
+
+impl Tool for ContactSupervisorTool {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "contact_supervisor".into(),
+            description: "Contact your supervisor: need_decision or interview_request when blocked (then end your \
+                          turn), progress_update for news that changes the plan."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "enum": ["need_decision", "interview_request", "progress_update"]},
+                    "message": {"type": "string"},
+                    "interview": {"type": "object"}
+                },
+                "required": ["reason", "message"]
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _call_id: String, args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let out = match serde_json::from_value::<ContactArgs>(args) {
+            Err(e) => ToolOutput::error(format!("bad arguments: {e}")),
+            Ok(a) => match a.reason {
+                Reason::NeedDecision | Reason::InterviewRequest => ToolOutput::text(
+                    "Sent to your supervisor. End your turn now; the answer arrives as your next message.",
+                ),
+                Reason::ProgressUpdate => ToolOutput::text("Noted."),
+            },
+        };
+        Box::pin(std::future::ready(Ok(ToolOutcome::Done(out))))
+    }
+}
+
+/// The subagent tools: `subagent`, plus `contact_supervisor` in child processes.
+pub fn tools(runner: Arc<Runner>, child: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(SubagentTool::new(runner))];
+    if child {
+        tools.push(Arc::new(ContactSupervisorTool));
+    }
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child::tests::fake_program;
+    use crate::settings::Settings;
+    use spidair_budget::Limits;
+    use spidair_types::{ToolUpdates, blocks_text};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn runner(dir: &Path, cap: u32) -> Arc<Runner> {
+        let worker = AgentDef {
+            name: "worker".into(),
+            description: "Does work".into(),
+            tools: Some(vec!["read".into(), "bash".into()]),
+            model: Some("a/m".into()),
+            ..AgentDef::default()
+        };
+        runner_with(dir, cap, vec![worker])
+    }
+
+    fn runner_with(dir: &Path, cap: u32, agents: Vec<AgentDef>) -> Arc<Runner> {
+        let settings = Settings {
+            max_spawns_per_session: cap,
+            child_command: fake_program("rpc"),
+            ..Settings::default()
+        };
+        Runner::new(settings, agents, dir.join("runs"), 0, None)
+    }
+
+    /// A model: only `subagent: Some(true)` is the `[sub]` mark that lets it run a subagent.
+    fn model(provider: &str, id: &str, subagent: Option<bool>) -> Model {
+        Model {
+            provider: provider.into(),
+            id: id.into(),
+            name: id.into(),
+            subagent,
+            ..Model::default()
+        }
+    }
+
+    /// The host's catalogue, with two marked models and one that is not (its metadata is silent).
+    fn catalogue() -> Vec<Model> {
+        vec![
+            model("a", "m", Some(true)),
+            model("a", "tiny", None),
+            model("b", "big", Some(true)),
+        ]
+    }
+
+    /// A call naming a model that is not marked `[sub]` is refused, and the message lists the models that would have
+    /// worked (the style of `unknown agent ...; valid: ...`).
+    #[tokio::test]
+    async fn an_incapable_model_is_rejected_with_the_capable_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        let message = text(&out);
+        assert_eq!(
+            message,
+            "model a/tiny is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
+        );
+        // A capable model still launches.
+        for ok in ["a/m", "b/big"] {
+            let out = done(
+                &tool,
+                json!({"model": ok, "thinking": "off", "task": "x"}),
+                ctx(dir.path()),
+            )
+            .await;
+            assert!(!out.is_error, "{ok}: {}", text_of(&out));
+        }
+    }
+
+    /// The hint names the first few marked models and counts the rest instead of pasting them all into the model's
+    /// context; with none marked it says subagents are off and who can turn them on.
+    #[test]
+    fn the_refusal_hint_is_bounded() {
+        assert_eq!(
+            capable_models(&[model("p", "tiny", None)]),
+            "none is marked, so subagents are off in this session: do the work yourself (only the user can mark a model, with Ctrl+D in /model)"
+        );
+        let mut models: Vec<Model> = (0..20).map(|i| model("p", &format!("m{i}"), Some(true))).collect();
+        models.push(model("p", "tiny", None));
+        let hint = capable_models(&models);
+        assert_eq!(hint, "p/m0, p/m1, p/m2, p/m3, p/m4, p/m5, p/m6, p/m7, +12 more");
+        models.truncate(REFUSAL_LIST_MAX);
+        assert!(
+            !capable_models(&models).contains("more"),
+            "exactly the cap needs no tail"
+        );
+    }
+
+    /// The pty path's check reads the host's live catalogue, not the list the process started with: a refresh that lands
+    /// after the tool was built (the start's own fetch, or Ctrl+R) decides what a call may name.
+    #[tokio::test]
+    async fn a_catalogue_a_refresh_replaces_is_what_the_check_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = crate::tool::catalogue(vec![model("a", "only", Some(false))]);
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_catalogue(&live);
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/only"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error, "the list the start had refuses it: {}", text_of(&out));
+
+        // The refresh lands: models.dev lists the model as one a subagent may run, and adds one more.
+        *live.write().unwrap() = vec![model("a", "only", Some(true)), model("a", "fresh", Some(true))];
+        for ok in ["a/only", "a/fresh"] {
+            let out = done(
+                &tool,
+                json!({"model": "a/m", "task": "x", "thinking": "off", "model": ok}),
+                ctx(dir.path()),
+            )
+            .await;
+            assert!(!out.is_error, "{ok} after the refresh: {}", text_of(&out));
+        }
+    }
+
+    /// An agent's `subagentModels` narrows the capability further: a capable model outside its list is refused, and a
+    /// model in the list is accepted. The agent comes from the front matter of a markdown file, as the runner loads it,
+    /// so the loader and the tool are checked together.
+    #[tokio::test]
+    async fn an_agents_subagent_models_restricts_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let picky = agents::parse(
+            "---\nname: picky\ndescription: Only one model\nsubagentModels: b/big\n---\nYou are picky.\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(picky.subagent_models, Some(vec!["b/big".to_owned()]));
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![picky])).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"task": "x", "agent": "picky", "thinking": "off", "model": "a/m"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "model a/m is not in picky's subagentModels; it may use: b/big"
+        );
+        let out = done(
+            &tool,
+            json!({"task": "x", "agent": "picky", "thinking": "off", "model": "b/big"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        // A bare id in the list names the model too, and a model the list leaves out is refused even when a separate
+        // `subagentModels:` line is all that says so.
+        let bare = agents::parse(
+            "---\nname: bare\ndescription: A bare id\nsubagentModels: big\n---\nx\n",
+            None,
+        )
+        .unwrap();
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![bare])).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"task": "x", "agent": "bare", "thinking": "off", "model": "b/big"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "a bare id names b/big: {}", text_of(&out));
+        // An empty list allows no model at all.
+        let none = agents::parse(
+            "---\nname: none\ndescription: No model at all\nsubagentModels:\n---\nx\n",
+            None,
+        )
+        .unwrap();
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![none])).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"task": "x", "agent": "none", "thinking": "off", "model": "b/big"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert_eq!(
+            text(&out),
+            "model b/big is not in none's subagentModels; it may use: no model (subagentModels is empty)"
+        );
+        // The agent's own `model:` is checked too when the call names none.
+        let own = agents::parse(
+            "---\nname: own\ndescription: Its model is incapable\nmodel: a/tiny\n---\nx\n",
+            None,
+        )
+        .unwrap();
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![own])).with_models(catalogue());
+        // The call's model wins: the agent's `model: a/tiny` documents a default and is not checked for this call.
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "x", "agent": "own"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text_of(&out));
+    }
+
+    /// A spawn names its model and its thinking level: a call without either is refused before anything starts, and
+    /// the refusal says what to pass. An agent's own `model:` decides nothing for a call. Actions need neither.
+    #[tokio::test]
+    async fn a_spawn_without_model_or_thinking_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let out = done(&tool, json!({"task": "x", "thinking": "off"}), ctx(dir.path())).await;
+        assert!(out.is_error);
+        assert_eq!(text(&out), "model is required for a spawn; marked models: a/m, b/big");
+        let out = done(&tool, json!({"task": "x", "model": "a/m"}), ctx(dir.path())).await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "thinking is required for a spawn; levels: off, minimal, low, medium, high, xhigh, max"
+        );
+        // Every entry of `tasks` and of `chain` carries its own pair: the top level does not stand in for them.
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "tasks": [{"task": "a", "model": "a/m", "thinking": "off"}, {"task": "b", "thinking": "off"}]}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(
+            text(&out).starts_with("model is required for a spawn"),
+            "{}",
+            text(&out)
+        );
+        let out = done(
+            &tool,
+            json!({"chain": [{"task": "a", "model": "a/m", "thinking": "off"}, {"task": "b {previous}", "model": "a/m"}]}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(
+            text(&out).starts_with("thinking is required for a spawn"),
+            "{}",
+            text(&out)
+        );
+    }
+
+    /// The run a spawn starts keeps the model and the thinking level the call named: the run record (what the Agents
+    /// row and the run tab show) and the child's `--thinking` (see `child::command_for`) both come from the call.
+    #[tokio::test]
+    async fn a_spawn_records_the_model_and_thinking_it_runs_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text_of(&out));
+        let run = &runs(&out)[0];
+        assert_eq!(run["model"], json!("a/m"));
+        assert_eq!(run["thinking"], json!("off"));
+    }
+
+    /// The `model` of a spawn is an enum of the marked models, on the call and on each `tasks` and `chain` entry; a
+    /// mark changed in `/model` (the catalogue the tool reads) shows in the next schema. `thinking` is the engine's
+    /// levels. With none marked the enum is left out, and the call is refused with the reason.
+    #[test]
+    fn the_spawn_schema_offers_only_the_marked_models() {
+        let live = crate::tool::catalogue(catalogue());
+        let tool = SubagentTool::new(runner(Path::new("/w"), 0)).with_catalogue(&live);
+        let params = tool.definition().parameters;
+        let marked = json!(["a/m", "b/big"]);
+        assert_eq!(params["properties"]["model"]["enum"], marked);
+        assert_eq!(
+            params["properties"]["tasks"]["items"]["properties"]["model"]["enum"],
+            marked
+        );
+        assert_eq!(
+            params["properties"]["chain"]["items"]["properties"]["model"]["enum"],
+            marked
+        );
+        assert_eq!(
+            params["properties"]["thinking"]["enum"],
+            json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(
+            params["properties"]["tasks"]["items"]["required"],
+            json!(["task", "model", "thinking"])
+        );
+        assert_eq!(
+            params["properties"]["chain"]["items"]["required"],
+            json!(["task", "model", "thinking"])
+        );
+        // `/model` Ctrl+D marks the tiny model and unmarks `b/big`: the next schema follows.
+        *live.write().unwrap() = vec![model("a", "tiny", Some(true)), model("b", "big", Some(false))];
+        let params = tool.definition().parameters;
+        assert_eq!(params["properties"]["model"]["enum"], json!(["a/tiny"]));
+        *live.write().unwrap() = vec![model("a", "tiny", None)];
+        let params = tool.definition().parameters;
+        assert!(params["properties"]["model"].get("enum").is_none(), "{params}");
+    }
+
+    /// A level the model does not support is refused, and the refusal lists the levels the model supports: a
+    /// subagent is not clamped to the nearest one. `medium` is mapped to `null` (unsupported) and `xhigh` is mapped.
+    #[tokio::test]
+    async fn an_unsupported_thinking_level_is_refused_with_the_supported_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reasoning = model("a", "think", Some(true));
+        reasoning.reasoning = true;
+        reasoning.thinking_level_map = Some(
+            [
+                ("medium".to_owned(), None),
+                ("xhigh".to_owned(), Some("xhigh".to_owned())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(vec![reasoning]);
+        let out = done(
+            &tool,
+            json!({"model": "a/think", "thinking": "medium", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "model a/think supports thinking levels: off, minimal, low, high, xhigh; thinking medium is not one of them"
+        );
+        let out = done(
+            &tool,
+            json!({"model": "a/think", "thinking": "xhigh", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text_of(&out));
+        // A model that does not reason has only `off`.
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "high", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert_eq!(
+            text(&out),
+            "model a/m supports thinking levels: off; thinking high is not one of them"
+        );
+    }
+
+    /// The model is judged for the child that will run on it: an id the catalogue does not list is refused as one not
+    /// marked, and a host with no catalogue judges nothing (no metadata to judge by).
+    #[tokio::test]
+    async fn an_unlisted_model_is_refused_as_unmarked() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let out = done(
+            &tool,
+            json!({"model": "nowhere/x", "thinking": "off", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert_eq!(
+            text(&out),
+            "model nowhere/x is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
+        );
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let out = done(
+            &tool,
+            json!({"model": "nowhere/x", "thinking": "high", "task": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text_of(&out));
+    }
+
+    fn ctx(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_path_buf(),
+            ..ToolContext::default()
+        }
+    }
+
+    async fn call(tool: &dyn Tool, args: Value, ctx: ToolContext) -> ToolOutcome {
+        tokio::time::timeout(LONG, tool.execute("c1".into(), args, ctx))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn done(tool: &dyn Tool, args: Value, ctx: ToolContext) -> ToolOutput {
+        match call(tool, args, ctx).await {
+            ToolOutcome::Done(out) => out,
+            ToolOutcome::Pending(_) => panic!("expected Done"),
+        }
+    }
+
+    /// `text`, for tests that also bind a local `text`.
+    fn text_of(out: &ToolOutput) -> String {
+        text(out)
+    }
+
+    fn text(out: &ToolOutput) -> String {
+        blocks_text(&out.content)
+    }
+
+    fn runs(out: &ToolOutput) -> Vec<Value> {
+        out.details.as_ref().unwrap()["runs"].as_array().unwrap().clone()
+    }
+
+    /// The id of the run that is waiting for its supervisor in a result (the result carries the whole run tree).
+    fn waiting_id(out: &ToolOutput) -> String {
+        runs(out)
+            .iter()
+            .find(|r| r["status"] == "waiting")
+            .and_then(|r| r["id"].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn definition_lists_agents_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = tools(runner(dir.path(), 0), true);
+        let names: Vec<String> = all.iter().map(|t| t.definition().name).collect();
+        assert_eq!(names, ["subagent", "contact_supervisor"]);
+        assert_eq!(tools(runner(dir.path(), 0), false).len(), 1);
+        let def = all[0].definition();
+        assert!(
+            def.description
+                .contains("- delegate: Lightweight subagent that inherits the parent model"),
+            "{}",
+            def.description
+        );
+        assert!(def.description.contains("- worker: Does work\n"));
+        let props = &def.parameters["properties"];
+        for key in [
+            "agent", "task", "tasks", "chain", "async", "cwd", "model", "worktree", "action", "id", "message",
+        ] {
+            assert!(props.get(key).is_some(), "{key}");
+        }
+        assert_eq!(props["action"]["enum"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            props["tasks"]["items"]["required"],
+            json!(["task", "model", "thinking"])
+        );
+    }
+
+    #[tokio::test]
+    async fn argument_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        for (args, want) in [
+            (json!({}), "exactly one"),
+            (
+                json!({"task": "a", "chain": [{"model": "a/m", "thinking": "off", "task": "b"}]}),
+                "exactly one",
+            ),
+            (json!({"model": "a/m", "thinking": "off", "task": 3}), "bad arguments"),
+            (json!({"model": "a/m", "thinking": "off", "tasks": []}), "no tasks"),
+            (json!({"action": "steer"}), "needs id"),
+            (json!({"action": "reply", "id": "x"}), "unknown run x"),
+            (
+                json!({"model": "a/m", "thinking": "off", "task": "a", "agent": "nope"}),
+                "unknown agent nope",
+            ),
+        ] {
+            let out = done(&tool, args.clone(), ctx(dir.path())).await;
+            assert!(out.is_error, "{args}");
+            assert!(text(&out).contains(want), "{args}: {}", text(&out));
+        }
+        let ToolOutcome::Done(out) = call(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello"}),
+            ctx(dir.path()),
+        )
+        .await
+        else {
+            panic!()
+        };
+        let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        for action in ["reply", "steer"] {
+            let out = done(&tool, json!({"action": action, "id": id}), ctx(dir.path())).await;
+            assert!(text(&out).contains("needs message"), "{}", text(&out));
+        }
+        let out = done(
+            &tool,
+            json!({"action": "steer", "id": id, "message": "x"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error && text(&out).contains("not working"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn an_optional_argument_may_be_null() {
+        // A model that fills every property of the schema sends `null` for an optional one it has no value for: the
+        // call is the one without them, and it runs (a Haiku session's `action: null` was refused). The two plain
+        // booleans (`async`, `worktree`) read null only through the engine, which drops the nulls before any tool runs.
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let out = done(
+            &tool,
+            json!({
+                "action": null,
+                "task": "hello",
+                "tasks": null,
+                "chain": null,
+                "agent": null,
+                "cwd": null,
+                "model": "a/m",
+                "thinking": "off",
+                "id": null,
+                "message": null,
+            }),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text_of(&out));
+        let runs = runs(&out);
+        assert_eq!(runs.len(), 1, "the run started: {}", text_of(&out));
+        assert_eq!(runs[0]["status"].as_str(), Some("done"), "{}", text_of(&out));
+    }
+
+    #[tokio::test]
+    async fn single_foreground_streams_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let (updates, mut rx) = ToolUpdates::channel();
+        let c = ToolContext {
+            updates,
+            ..ctx(dir.path())
+        };
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
+            c,
+        )
+        .await;
+        assert!(!out.is_error);
+        let runs = runs(&out);
+        let id = runs[0]["id"].as_str().unwrap();
+        assert_eq!(
+            (runs[0]["status"].as_str(), runs[0]["agent"].as_str()),
+            (Some("done"), Some("worker"))
+        );
+        let output = runs[0]["output"].as_str().unwrap();
+        assert_eq!(
+            text(&out),
+            format!("### {id} worker done\noutput: {output}\n\ndone: hello"),
+        );
+        let mut updates = Vec::new();
+        while let Some(u) = rx.recv().await {
+            updates.push(u);
+        }
+        let first = &updates[0];
+        assert!(first.details.as_ref().unwrap()["runs"].is_array());
+        assert!(blocks_text(&first.content).contains(id));
+        let last = updates.last().unwrap();
+        assert_eq!(last.details.as_ref().unwrap()["runs"][0]["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn parallel_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let args = json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "one"}, {"task": "fail", "agent": "worker", "thinking": "off", "model": "a/b"}]});
+        let out = done(&tool, args, ctx(dir.path())).await;
+        assert_eq!(runs(&out).len(), 2);
+        let t = text(&out);
+        assert!(
+            t.contains("delegate done\noutput: ") && t.contains("\n\ndone: one") && t.contains("worker failed\n"),
+            "{t}"
+        );
+        assert!(out.is_error);
+    }
+
+    #[tokio::test]
+    async fn chain_passes_previous_and_stops_at_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let out = done(
+            &tool,
+            json!({"chain": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b {previous}"}]}),
+            ctx(dir.path()),
+        )
+        .await;
+        let t = text(&out);
+        assert!(t.contains("done: b done: a"), "{t}");
+        assert!(
+            !t.contains("Output:"),
+            "the output path does not leak into the next step: {t}"
+        );
+        assert_eq!(runs(&out).len(), 2);
+
+        let args = json!({"chain": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "fail"}, {"model": "a/m", "thinking": "off", "task": "never"}]});
+        let out = done(&tool, args, ctx(dir.path())).await;
+        let t = text(&out);
+        assert!(out.is_error);
+        // The result carries the whole run tree: the first chain's two runs and this chain's two.
+        assert_eq!(runs(&out).len(), 4);
+        assert!(t.ends_with("Chain stopped at step 2 of 3: it ended failed."), "{t}");
+        assert_eq!(r.budget().spawned(), 4, "the step that never ran is released");
+    }
+
+    #[tokio::test]
+    async fn launch_by_name_delegate_and_unknown_lists_valid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let ToolOutcome::Pending(job) = call(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "delegate", "async": true}),
+            ctx(dir.path()),
+        )
+        .await
+        else {
+            panic!("expected Pending")
+        };
+        assert!(job.receipt.contains("(delegate)"), "{}", job.receipt);
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("done: hello"), "{}", text(&out));
+
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "a", "agent": "nope"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "unknown agent nope; valid: delegate, worker",
+            "{}",
+            text(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn async_job_result_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let ToolOutcome::Pending(job) = call(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "async": true}),
+            ctx(dir.path()),
+        )
+        .await
+        else {
+            panic!("expected Pending")
+        };
+        assert!(
+            job.receipt.starts_with("Started run-") && job.receipt.contains("(delegate)"),
+            "{}",
+            job.receipt
+        );
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("done: hello"));
+
+        let ToolOutcome::Pending(job) = call(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "slow", "async": true}),
+            ctx(dir.path()),
+        )
+        .await
+        else {
+            panic!("expected Pending")
+        };
+        job.cancel.cancel();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("delegate stopped"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn question_then_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "ask"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        assert!(text(&out).contains(&format!("{id} delegate waiting")), "{}", text(&out));
+        assert!(text(&out).contains("asks: which one?"));
+        let out = done(
+            &tool,
+            json!({"action": "reply", "id": id, "message": "left"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(text(&out).contains("\n\ndone: left"), "{}", text(&out));
+
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "ask"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = waiting_id(&out);
+        let args = json!({"action": "reply", "id": id, "message": "right", "async": true});
+        let ToolOutcome::Pending(job) = call(&tool, args, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("done: right"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn reply_on_a_finished_run_revives_it_and_returns_its_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        let out = done(
+            &tool,
+            json!({"action": "reply", "id": id, "message": "again"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        assert!(text(&out).contains("done: again"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let c = || ctx(dir.path());
+        assert_eq!(text(&done(&tool, json!({"action": "status"}), c()).await), "No runs.");
+        let list = text(&done(&tool, json!({"action": "list"}), c()).await);
+        assert!(
+            list.contains("- worker: Does work (tools: read, bash; model: a/m)"),
+            "{list}"
+        );
+        assert!(list.contains(
+            "- delegate: Lightweight subagent that inherits the parent model with no default reads (tools: read, grep, \
+             find, ls, bash, edit, write, contact_supervisor; model: default)"
+        ));
+        assert_eq!(list.matches("- delegate:").count(), 1, "{list}");
+
+        let ToolOutcome::Pending(job) = call(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "slow", "async": true}),
+            c(),
+        )
+        .await
+        else {
+            panic!()
+        };
+        let id = r.registry().snapshot()[0].id.clone();
+        let mut rx = r.registry().subscribe();
+        let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        let all = text(&done(&tool, json!({"action": "status"}), c()).await);
+        assert!(all.contains(&id), "{all}");
+        let one = text(&done(&tool, json!({"action": "status", "id": id}), c()).await);
+        assert!(one.contains("Output: ") && one.contains("output.md"), "{one}");
+        let list = text(&done(&tool, json!({"action": "list", "id": id}), c()).await);
+        assert!(list.contains("- worker"));
+
+        let out = done(&tool, json!({"action": "interrupt", "id": id}), c()).await;
+        assert_eq!(text(&out), format!("Interrupted {id}."));
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+
+        let ToolOutcome::Pending(job) = call(
+            &tool,
+            json!({"action": "reply", "id": id, "message": "slow", "async": true}),
+            c(),
+        )
+        .await
+        else {
+            panic!()
+        };
+        let out = done(&tool, json!({"action": "steer", "id": id, "message": "go"}), c()).await;
+        assert_eq!(text(&out), format!("Steered {id}."));
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("steered: go"), "{}", text(&out));
+        let out = done(&tool, json!({"action": "stop", "id": id}), c()).await;
+        assert_eq!(text(&out), format!("Stopped {id}."));
+    }
+
+    #[tokio::test]
+    async fn with_budget_narrows_the_children_by_the_parent_remainder() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+        let remaining: Remaining = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Limits {
+                max_turns: Some(2),
+                ..Limits::NONE
+            }
+        });
+        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining);
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "read once per launching call");
+        assert_eq!(r.child_limits(&id).unwrap().max_turns, Some(2));
+    }
+
+    #[tokio::test]
+    async fn budget_refuses_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let out = done(&tool, json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b"}]}), ctx(dir.path())).await;
+        assert!(out.is_error);
+        assert!(text(&out).contains("session spawn cap 1 reached"), "{}", text(&out));
+        assert_eq!(r.registry().snapshot().len(), 0);
+        assert_eq!(r.budget().spawned(), 0);
+    }
+
+    #[tokio::test]
+    async fn foreground_cancel_stops_the_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let c = ctx(dir.path());
+        let cancel = c.cancel.clone();
+        let mut rx = r.registry().subscribe();
+        let task = tokio::spawn(async move {
+            done(&tool, json!({"chain": [{"model": "a/m", "thinking": "off", "task": "slow"}, {"model": "a/m", "thinking": "off", "task": "x"}]}), c).await
+        });
+        let running = rx.wait_for(|_| {
+            r.registry()
+                .snapshot()
+                .first()
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        cancel.cancel();
+        let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
+        assert!(text(&out).contains("delegate stopped"), "{}", text(&out));
+        assert!(
+            text(&out).ends_with("Chain stopped at step 1 of 2: it ended stopped."),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(r.registry().snapshot().len(), 1);
+        assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
+    }
+
+    #[tokio::test]
+    async fn launch_failure_releases_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let runs_dir = dir.path().join("runs");
+        std::fs::write(&runs_dir, "not a dir").unwrap();
+        let out = done(&tool, json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b"}]}), ctx(dir.path())).await;
+        assert!(out.is_error && text(&out).contains("launch failed"), "{}", text(&out));
+        assert_eq!(r.budget().spawned(), 0);
+
+        // A chain step that fails to launch is released too.
+        std::fs::remove_file(&runs_dir).unwrap();
+        let c = ctx(dir.path());
+        let mut rx = r.registry().subscribe();
+        let task = tokio::spawn(async move {
+            done(&tool, json!({"chain": [{"model": "a/m", "thinking": "off", "task": "slow"}, {"model": "a/m", "thinking": "off", "task": "x"}]}), c).await
+        });
+        let running = rx.wait_for(|_| {
+            r.registry()
+                .snapshot()
+                .first()
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        let id = r.registry().snapshot()[0].id.clone();
+        std::fs::rename(&runs_dir, dir.path().join("moved")).unwrap();
+        std::fs::write(&runs_dir, "not a dir").unwrap();
+        r.steer(&id, "go").await.unwrap();
+        let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
+        assert!(
+            text(&out).contains("Chain step 2 of 2 failed to launch"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(r.budget().spawned(), 1);
+    }
+
+    /// A synchronous call that the operator's steer detaches: the runs keep going as an async call's do, the call returns
+    /// its job at once, and the run's result arrives as the job's result.
+    #[tokio::test]
+    async fn a_queued_steer_detaches_a_synchronous_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_models(catalogue());
+        let (steering, flag) = tokio::sync::watch::channel(false);
+        let (updates, _partials) = ToolUpdates::channel();
+        let c = ToolContext {
+            updates: updates.with_preempt(flag),
+            ..ctx(dir.path())
+        };
+        let mut rx = r.registry().subscribe();
+        let call_task =
+            tokio::spawn(
+                async move { call(&tool, json!({"model": "a/m", "thinking": "off", "task": "slow"}), c).await },
+            );
+        let running = rx.wait_for(|_| {
+            r.registry()
+                .snapshot()
+                .first()
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        steering.send_replace(true);
+        let ToolOutcome::Pending(job) = tokio::time::timeout(LONG, call_task).await.unwrap().unwrap() else {
+            panic!("expected Pending")
+        };
+        let id = r.registry().snapshot()[0].id.clone();
+        assert!(
+            job.receipt.starts_with(&format!(
+                "Moved to background as run {id} because the operator sent a message"
+            )),
+            "{}",
+            job.receipt
+        );
+        r.steer(&id, "go").await.unwrap();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("steered: go"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn contact_supervisor_texts() {
+        let tool = ContactSupervisorTool;
+        assert_eq!(tool.definition().parameters["required"], json!(["reason", "message"]));
+        let c = ToolContext::default();
+        for (reason, want) in [
+            (
+                "need_decision",
+                "Sent to your supervisor. End your turn now; the answer arrives as your next message.",
+            ),
+            (
+                "interview_request",
+                "Sent to your supervisor. End your turn now; the answer arrives as your next message.",
+            ),
+            ("progress_update", "Noted."),
+        ] {
+            let out = done(
+                &tool,
+                json!({"reason": reason, "message": "m", "interview": {}}),
+                c.clone(),
+            )
+            .await;
+            assert_eq!((text(&out).as_str(), out.is_error), (want, false));
+        }
+        assert!(
+            done(&tool, json!({"reason": "other", "message": "m"}), c)
+                .await
+                .is_error
+        );
+    }
+}

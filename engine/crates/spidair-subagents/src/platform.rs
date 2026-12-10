@@ -1,0 +1,157 @@
+//! Process-group handling per OS: a child runs in its own process group, so stopping it also stops what it started.
+//! Also the file rules for run files, which differ on Windows.
+
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use spidair_proctree::ProcessTree;
+
+/// The JSON-lines event log of a run. Windows refuses to rename a directory while any file under it is open, even
+/// one opened with `FILE_SHARE_DELETE`, so there the log holds no handle between lines and opens the file per line.
+/// Elsewhere one handle stays open, as before.
+pub(crate) struct EventLog {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl EventLog {
+    /// Creates the log file at `path` (appending to an existing one) and keeps it open where that does not block
+    /// renaming the run directory.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let file = open_append(path)?;
+        let held = (!cfg!(windows)).then_some(file);
+        Ok(Self {
+            path: path.to_owned(),
+            file: held,
+        })
+    }
+
+    /// Appends `line` and a newline (unless it has one already).
+    pub(crate) fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let newline: &[u8] = if line.ends_with(b"\n") { b"" } else { b"\n" };
+        let write = |file: &mut File| file.write_all(line).and_then(|()| file.write_all(newline));
+        match &mut self.file {
+            Some(file) => write(file),
+            None => write(&mut open_append(&self.path)?),
+        }
+    }
+}
+
+/// Opens `path` for appending, creating it. The handle lets the file be deleted while it is open, as on Unix:
+/// Windows needs `FILE_SHARE_DELETE` for that.
+fn open_append(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+/// Starts the process started by `cmd` in its own session, with no controlling terminal (as the bash tool does, Node's
+/// `detached: true`), leading its own process group, so [`kill_group`] still ends the whole tree.
+#[cfg(unix)]
+pub(crate) fn own_group(cmd: &mut tokio::process::Command) {
+    spidair_proctree::new_session(cmd);
+}
+
+/// Puts the process started by `cmd` into a new process group.
+#[cfg(windows)]
+pub(crate) fn own_group(cmd: &mut tokio::process::Command) {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Whether a process with `pid` exists (a signal-0 probe). A pid that cannot be probed counts as alive.
+#[cfg(unix)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+/// Whether a process with `pid` exists. The Win32 probe lives in `spidair-proctree`, the crate that holds the Win32
+/// process FFI.
+#[cfg(windows)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    spidair_proctree::pid_alive(pid)
+}
+
+/// Asks the process group led by `pid` to exit (SIGTERM). A group that is already gone is not an error.
+#[cfg(unix)]
+pub(crate) fn term_group(pid: u32) {
+    signal_group(pid, nix::sys::signal::Signal::SIGTERM);
+}
+
+/// Kills the process group led by `pid` (SIGKILL). A group that is already gone is not an error.
+#[cfg(unix)]
+pub(crate) fn kill_group(pid: u32, _tree: &ProcessTree) {
+    signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
+    }
+}
+
+/// Asks the process tree of `pid` to close with `taskkill /T`, the closest Windows has to SIGTERM. Windows has no
+/// signals: a console process without a window ignores this, and [`kill_group`] ends it after the grace period.
+/// Blocks; call it off the async runtime.
+#[cfg(windows)]
+pub(crate) fn term_group(pid: u32) {
+    taskkill(pid, &[]);
+}
+
+/// Ends the process tree of `pid`: the tree ends the child and everything it started, including a grandchild whose
+/// parent already exited, which `taskkill /T` alone cannot reach. Blocks; call it off the async runtime.
+#[cfg(windows)]
+pub(crate) fn kill_group(_pid: u32, tree: &ProcessTree) {
+    tree.kill();
+}
+
+/// Runs `taskkill /T <extra> /PID <pid>`. A tree that is already gone is not an error.
+#[cfg(windows)]
+fn taskkill(pid: u32, extra: &[&str]) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .arg("/T")
+        .args(extra)
+        .args(["/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_file_does_not_block_renaming_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let mut log = EventLog::open(&run.join("events.jsonl")).unwrap();
+        log.write_line(b"{}").unwrap();
+        log.write_line(b"{\"n\":2}\n").unwrap();
+        // Works on every OS: a log that is open (or was) must not keep its run directory from being renamed.
+        std::fs::rename(&run, dir.path().join("moved")).unwrap();
+        drop(log);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("moved/events.jsonl")).unwrap(),
+            "{}\n{\"n\":2}\n"
+        );
+    }
+}

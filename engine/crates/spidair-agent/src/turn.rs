@@ -1,0 +1,475 @@
+//! One run of the agent loop (Pi's `runLoop`): turns, streaming, tool batches.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use spidair_types::{
+    AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Error, Message, StopReason,
+    StreamRequest, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput, ToolResultMessage, ToolUpdates, Usage,
+    convert_to_llm, without_nulls,
+};
+use tokio::task::JoinHandle;
+
+use crate::agent::Agent;
+use crate::hook::ToolHook;
+use crate::jobs::{self, JobTool};
+use crate::lazy;
+use crate::usage_wait;
+
+/// Runs turns until the model stops and nothing is queued, the run is aborted, or a request fails. Then the usage
+/// wait looks at the end: a run that ended on a usage limit schedules its resume.
+pub(crate) async fn run(agent: Agent, initial: Vec<Message>, cancel: CancelToken) {
+    let limit = run_turns(agent.clone(), initial, cancel).await;
+    usage_wait::after_run(&agent, limit);
+}
+
+/// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
+async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
+    agent.with(|st| st.emit(&AgentEvent::AgentStart));
+    let mut added: Vec<Message> = Vec::new();
+    let mut pending = initial;
+    let mut turn = 0;
+    loop {
+        turn += 1;
+        agent.with(|st| {
+            st.emit(&AgentEvent::TurnStart);
+            for message in pending.drain(..) {
+                st.add_message(message.clone());
+                added.push(message);
+            }
+        });
+        // The hook hears of the turn here, in order with its calls; the TurnStart event above reaches subscribers
+        // asynchronously and is not a reliable boundary for a hook's per-turn state.
+        if let Some(hook) = agent.with(|st| st.cfg.tool_hook.clone()) {
+            hook.turn_start();
+        }
+        let message = stream_response(&agent, &cancel, turn).await;
+        added.push(Message::Assistant(message.clone()));
+        if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            return end_failed_turn(&agent, message, &added, &cancel).await;
+        }
+        let calls = without_null_arguments(message.tool_calls().cloned().collect());
+        response_ended(&agent, turn, &message.usage, calls.is_empty());
+        let results = if calls.is_empty() {
+            Vec::new()
+        } else {
+            execute_batch(&agent, &calls, &cancel, message.stop_reason == StopReason::Length).await
+        };
+        agent.with(|st| {
+            for result in &results {
+                st.add_message(result.clone().into());
+                added.push(result.clone().into());
+            }
+            st.emit(&AgentEvent::TurnEnd {
+                message: Box::new(Message::Assistant(message)),
+                tool_results: results,
+            });
+        });
+        // The restart tool asks the run to end here: this turn's results are recorded (above) and the engine hands the
+        // session over, so no model request is started for the hand-over to cut off.
+        if agent.take_stop_after_turn() {
+            agent.settle_events(&cancel).await;
+            agent.with(|st| agent.end_run(st, &added));
+            return None;
+        }
+        pending = next_turn_messages(&agent, &added, &cancel, calls.is_empty()).await?;
+    }
+}
+
+/// The messages that start the next turn once a response's tool batch is done: `last` is the response without tool calls,
+/// which ends the run unless something is queued (`None`). The turn's `turn_end` handlers may steer, so the steers are
+/// queued before the decision (see [`Agent::settle_events`]).
+async fn next_turn_messages(
+    agent: &Agent,
+    added: &[Message],
+    cancel: &CancelToken,
+    last: bool,
+) -> Option<Vec<Message>> {
+    agent.settle_events(cancel).await;
+    if last {
+        agent.auto_compact(cancel).await;
+        return agent.next_or_finish(added, cancel);
+    }
+    if agent.checks_each_response() {
+        agent.auto_compact(cancel).await;
+    }
+    Some(steering_for_next_turn(agent, cancel))
+}
+
+/// Ends the run after a response that errored or was aborted: its `turn_end` event, then the settle, then `agent_end`.
+/// Returns the usage limit the response hit, if any (see `usage_wait`).
+async fn end_failed_turn(
+    agent: &Agent,
+    message: AssistantMessage,
+    added: &[Message],
+    cancel: &CancelToken,
+) -> Option<String> {
+    let limit = agent.with(|st| usage_wait::limit_of(st, &message));
+    agent.with(|st| {
+        st.emit(&AgentEvent::TurnEnd {
+            message: Box::new(Message::Assistant(message)),
+            tool_results: Vec::new(),
+        });
+    });
+    agent.settle_events(cancel).await;
+    agent.with(|st| agent.end_run(st, added));
+    limit
+}
+
+/// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be
+/// aborted before it starts, and the queued message would be shown as that aborted turn's. They stay queued for the
+/// next run.
+fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    agent.with(crate::agent::State::take_steering)
+}
+
+/// Ends the response in `acc` with `reason` and `error`.
+fn fail(acc: &mut AssistantAccumulator, reason: StopReason, error: String) {
+    let message = acc.message_mut();
+    message.stop_reason = reason;
+    message.error_message = Some(error);
+}
+
+/// Tells the lifecycle hooks that the response of turn `turn` is final: `after_response` for every response, then
+/// `turn_end` when it has no tool calls (`last`).
+fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
+    let hooks = agent.with(|st| st.cfg.lifecycle_hooks.clone());
+    for hook in &hooks {
+        hook.after_response(turn, usage);
+    }
+    if last {
+        for hook in &hooks {
+            hook.turn_end(turn, usage);
+        }
+    }
+}
+
+/// Streams one response; emits `message_start` / `message_update` / `message_end` and appends the final message.
+/// `turn` is the 1-based number of the turn within the run.
+async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> AssistantMessage {
+    let started = Instant::now();
+    let (mut req, messages, provider, hook) = agent.with(|st| {
+        let cfg = &st.cfg;
+        let mut tools: Vec<_> = cfg.tools.iter().map(|t| t.definition()).collect();
+        if cfg.job_tool {
+            tools.push(JobTool(agent.downgrade()).definition());
+        }
+        tools.extend(lazy::declared(cfg).iter().map(|t| t.definition()));
+        let req = StreamRequest {
+            system_prompt: cfg.system_prompt.clone(),
+            tools,
+            thinking: cfg.thinking,
+            max_tokens: cfg.max_tokens,
+            session_id: cfg.session_id.clone(),
+            ..StreamRequest::new(cfg.model.clone())
+        };
+        (req, st.messages.clone(), cfg.provider.clone(), cfg.context_hook.clone())
+    });
+    // The message records the configured level; a request-level override (the effort ladder) changes only the request.
+    let configured = req.thinking;
+    let hooks = agent.with(|st| st.cfg.lifecycle_hooks.clone());
+    req.thinking = hooks
+        .iter()
+        .fold(configured, |level, hook| hook.request_thinking(level));
+    let mut acc = AssistantAccumulator::new(&req.model);
+    acc.message_mut().thinking_level = Some(configured.as_str().to_owned());
+    let mut start_sent = false;
+    if let Err(reason) = hooks.iter().try_for_each(|hook| hook.before_turn(turn)) {
+        fail(&mut acc, StopReason::Error, reason);
+    } else {
+        let messages = match hook {
+            Some(hook) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::Aborted),
+                r = hook.transform(messages, cancel.clone()) => r,
+            },
+            None => Ok(messages),
+        };
+        match messages {
+            _ if cancel.is_cancelled() => fail(&mut acc, StopReason::Aborted, Error::Aborted.to_string()),
+            Err(e) => fail(&mut acc, StopReason::Error, e.to_string()),
+            Ok(messages) => {
+                req.messages = convert_to_llm(&messages);
+                stream_into(agent, &provider, req, cancel, &mut acc, &mut start_sent).await;
+            }
+        }
+    }
+    let mut message = acc.into_message();
+    message.duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    agent.with(|st| {
+        if !start_sent {
+            st.emit(&AgentEvent::MessageStart {
+                message: Box::new(Message::Assistant(message.clone())),
+            });
+        }
+        st.emit(&AgentEvent::MessageEnd {
+            message: Box::new(Message::Assistant(message.clone())),
+        });
+        st.messages.push(Message::Assistant(message.clone()));
+    });
+    message
+}
+
+/// Feeds the provider's events into `acc` until `done` / `error`, an early end of the stream, or abort.
+async fn stream_into(
+    agent: &Agent,
+    provider: &Arc<dyn spidair_types::Provider>,
+    req: StreamRequest,
+    cancel: &CancelToken,
+    acc: &mut AssistantAccumulator,
+    start_sent: &mut bool,
+) {
+    let thinking_level = acc.message().thinking_level.clone();
+    let mut rx = provider.stream(req, cancel.clone());
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                fail(acc, StopReason::Aborted, Error::Aborted.to_string());
+                return;
+            }
+            ev = rx.recv() => ev,
+        };
+        let Some(event) = event else {
+            fail(
+                acc,
+                StopReason::Error,
+                "provider stream ended without a result".to_owned(),
+            );
+            return;
+        };
+        if !*start_sent {
+            *start_sent = true;
+            let message = Box::new(Message::Assistant(acc.message().clone()));
+            agent.with(|st| st.emit(&AgentEvent::MessageStart { message }));
+        }
+        acc.apply(&event);
+        match event {
+            AssistantEvent::Done { .. } | AssistantEvent::Error { .. } => {
+                acc.message_mut().thinking_level = thinking_level;
+                return;
+            }
+            AssistantEvent::Start => {}
+            other => agent.with(|st| {
+                st.emit(&AgentEvent::MessageUpdate {
+                    assistant_message_event: other,
+                });
+            }),
+        }
+    }
+}
+
+/// A call of the batch: already decided, or running on its own task.
+enum Slot {
+    Ready(ToolOutput),
+    Running(JoinHandle<(ToolOutput, Option<u64>)>),
+}
+
+/// The calls with a `null` argument read as absent (`spidair_types::without_nulls`). A model that fills every
+/// property of a tool's schema (a strict schema requires them all and allows `null` for the optional ones) sends `null`
+/// for an optional property it has no value for, and every reader -- the tool, the hook gate, the dispatcher's schema
+/// check -- takes the schema's own meaning of absence. The assistant message keeps the call as the model sent it.
+fn without_null_arguments(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+    calls
+        .into_iter()
+        .map(|call| ToolCall {
+            arguments: without_nulls(call.arguments),
+            ..call
+        })
+        .collect()
+}
+
+/// Runs the calls of one response in parallel; results come back in call order.
+async fn execute_batch(
+    agent: &Agent,
+    calls: &[ToolCall],
+    cancel: &CancelToken,
+    truncated: bool,
+) -> Vec<ToolResultMessage> {
+    let (tools, lazy_tools, cwd, job_tool, hook) = agent.with(|st| {
+        (
+            st.cfg.tools.clone(),
+            lazy::declared(&st.cfg),
+            st.cfg.cwd.clone(),
+            st.cfg.job_tool,
+            st.cfg.tool_hook.clone(),
+        )
+    });
+    let mut slots = Vec::with_capacity(calls.len());
+    for call in calls {
+        agent.with(|st| {
+            st.emit(&AgentEvent::ToolExecutionStart {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                args: call.arguments.clone(),
+            });
+        });
+        // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
+        // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it
+        // used.
+        let declared = || tools.iter().chain(&lazy_tools);
+        let tool: Option<Arc<dyn Tool>> = declared()
+            .find(|t| t.definition().name == call.name)
+            .or_else(|| {
+                let engine = spidair_lazy::engine_tool(&call.name)?;
+                declared().find(|t| t.definition().name == engine)
+            })
+            .cloned()
+            .or_else(|| {
+                (job_tool && call.name == jobs::JOB_TOOL_NAME)
+                    .then(|| Arc::new(JobTool(agent.downgrade())) as Arc<dyn Tool>)
+            });
+        let mut immediate = refusal(call, tool.is_some(), truncated, cancel);
+        if let (None, Some(hook)) = (&immediate, &hook) {
+            immediate = gate_then_before(hook.as_ref(), call, cancel).await;
+        }
+        let slot = match (immediate, tool) {
+            (None, Some(tool)) => {
+                let ctx = ToolContext {
+                    cwd: cwd.clone(),
+                    cancel: cancel.child_token(),
+                    updates: ToolUpdates::default(),
+                };
+                Slot::Running(tokio::spawn(run_call(agent.clone(), tool, call.clone(), ctx)))
+            }
+            (text, _) => {
+                let out = ToolOutput::error(text.unwrap_or_default());
+                emit_end(agent, call, &out, None);
+                Slot::Ready(out)
+            }
+        };
+        slots.push(slot);
+    }
+    let mut outs = Vec::with_capacity(calls.len());
+    let mut durations = Vec::with_capacity(calls.len());
+    for (call, slot) in calls.iter().zip(slots) {
+        let (out, duration_ms) = match slot {
+            Slot::Ready(out) => (out, None),
+            Slot::Running(task) => task.await.unwrap_or_else(|e| {
+                let out = ToolOutput::error(format!("tool {} failed: {e}", call.name));
+                emit_end(agent, call, &out, None);
+                (out, None)
+            }),
+        };
+        outs.push(out);
+        durations.push(duration_ms);
+    }
+    if let Some(hook) = &hook {
+        hook.after_batch(calls, &mut outs, cancel).await;
+    }
+    let mut results = Vec::with_capacity(calls.len());
+    for ((call, out), duration_ms) in calls.iter().zip(outs).zip(durations) {
+        if let Some(hook) = &hook {
+            hook.after_call(&call.id, &call.name, &out);
+        }
+        let mut message = out.into_message(call.id.clone(), call.name.clone());
+        message.duration_ms = duration_ms;
+        results.push(message);
+    }
+    results
+}
+
+/// Why `call` must not run, before any hook: the response was cut off, the run is aborted, the arguments are invalid,
+/// or the tool does not exist. `None`: the call may run.
+fn refusal(call: &ToolCall, known: bool, truncated: bool, cancel: &CancelToken) -> Option<String> {
+    if truncated {
+        Some(format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            call.name
+        ))
+    } else if cancel.is_cancelled() {
+        Some("Operation aborted".to_owned())
+    } else if let Some(err) = &call.arguments_error {
+        Some(format!("Invalid arguments for tool {}: {err}", call.name))
+    } else if !call.arguments.is_object() {
+        Some(format!(
+            "Invalid arguments for tool {}: expected a JSON object",
+            call.name
+        ))
+    } else if !known {
+        Some(format!("Tool {} not found", call.name))
+    } else {
+        None
+    }
+}
+
+/// The hook's checks of a call that may run: `gate` (cut short by the run's abort), then `before_call`.
+async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelToken) -> Option<String> {
+    let gated = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Some("Operation aborted".to_owned()),
+        verdict = hook.gate(&call.id, &call.name, &call.arguments) => verdict.err(),
+    };
+    gated.or_else(|| hook.before_call(&call.id, &call.name, &call.arguments).err())
+}
+
+fn emit_end(agent: &Agent, call: &ToolCall, out: &ToolOutput, duration_ms: Option<u64>) {
+    agent.with(|st| {
+        st.emit(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            result: out.clone(),
+            duration_ms,
+        });
+    });
+}
+
+/// Runs one call, forwarding its partial output as `tool_execution_update`.
+async fn run_call(
+    agent: Agent,
+    tool: Arc<dyn Tool>,
+    call: ToolCall,
+    mut ctx: ToolContext,
+) -> (ToolOutput, Option<u64>) {
+    let started = Instant::now();
+    let (updates, mut rx) = ToolUpdates::channel();
+    ctx.updates = updates.with_preempt(agent.preempt_flag());
+    let hook = agent.with(|st| st.cfg.tool_hook.clone());
+    let forward = |partial: ToolOutput| {
+        let partial = match &hook {
+            Some(hook) => hook.after(&call.name, partial),
+            None => partial,
+        };
+        agent.with(|st| {
+            st.emit(&AgentEvent::ToolExecutionUpdate {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                partial_result: partial,
+            });
+        });
+    };
+    let mut fut = tool.execute(call.id.clone(), call.arguments.clone(), ctx);
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(partial) = rx.recv() => forward(partial),
+            r = &mut fut => break r,
+        }
+    };
+    while let Ok(partial) = rx.try_recv() {
+        forward(partial);
+    }
+    drop(rx);
+    let out = match result {
+        Ok(ToolOutcome::Done(out)) => out,
+        Ok(ToolOutcome::Pending(job)) => {
+            let grace = agent.with(|st| st.cfg.job_grace);
+            match jobs::await_grace(job, grace).await {
+                Ok(out) => out,
+                Err(job) => jobs::register(&agent, job, &call),
+            }
+        }
+        Err(Error::Aborted) => ToolOutput::error("Operation aborted"),
+        Err(e) => ToolOutput::error(e.to_string()),
+    };
+    let out = match hook {
+        Some(hook) => hook.after(&call.name, out),
+        None => out,
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    emit_end(&agent, &call, &out, duration_ms);
+    (out, duration_ms)
+}

@@ -1,0 +1,269 @@
+//! What the model sees of a session: Pi's `buildSessionProjection` over the entries of the active path.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use spidair_types::ids::parse_iso_timestamp;
+use spidair_types::{
+    BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, SystemMessage, UserContent,
+};
+
+use crate::entry::Entry;
+
+/// The model of the active path: the last model change or assistant message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRef {
+    /// Provider name.
+    pub provider: String,
+    /// Model id.
+    pub model_id: String,
+}
+
+/// The resumable state of a session (Pi's `SessionContext`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Context {
+    /// Messages for the agent, compaction and context edits applied.
+    pub messages: Vec<Message>,
+    /// Thinking level of the active path, as Pi stores it: `off` when the path has no thinking change, `null` when
+    /// the last change set `null`.
+    pub thinking_level: Option<String>,
+    /// Model of the active path, when one was used.
+    pub model: Option<ModelRef>,
+}
+
+/// Unix ms of an ISO entry timestamp (0 when it does not parse).
+pub(crate) fn iso_ms(ts: &str) -> u64 {
+    parse_iso_timestamp(ts).unwrap_or(0)
+}
+
+/// A message entry as stored, with `null` content repaired like Pi does for hand-edited files.
+fn stored_message(message: &Message) -> Message {
+    let Message::Other(v) = message else {
+        return message.clone();
+    };
+    let empty = match v.get("role").and_then(Value::as_str) {
+        Some("system") => Value::String(String::new()),
+        Some("user" | "assistant" | "toolResult") => Value::Array(Vec::new()),
+        _ => return message.clone(),
+    };
+    if v.get("content").is_some_and(|c| !c.is_null()) {
+        return message.clone();
+    }
+    let mut fixed = v.clone();
+    fixed["content"] = empty;
+    serde_json::from_value(fixed).unwrap_or_else(|_| message.clone())
+}
+
+/// The messages one entry contributes (Pi's `sessionEntryToContextMessages`).
+pub(crate) fn entry_messages(entry: &Entry) -> Vec<Message> {
+    match entry {
+        Entry::Message(e) => vec![stored_message(&e.message)],
+        Entry::CustomMessage(e) => vec![Message::Custom(CustomMessage {
+            custom_type: e.custom_type.clone(),
+            content: e.content.clone().unwrap_or(UserContent::Blocks(Vec::new())),
+            display: e.display.unwrap_or(false),
+            details: e.details.clone(),
+            timestamp: iso_ms(&e.timestamp),
+            extra: Extra::new(),
+        })],
+        Entry::BranchSummary(e) if !e.summary.is_empty() => vec![Message::BranchSummary(BranchSummaryMessage {
+            summary: e.summary.clone(),
+            from_id: e.from_id.clone(),
+            timestamp: iso_ms(&e.timestamp),
+            extra: Extra::new(),
+        })],
+        Entry::Compaction(e) => {
+            let summary = Message::CompactionSummary(CompactionSummaryMessage {
+                summary: e.summary.clone(),
+                tokens_before: e.tokens_before,
+                timestamp: iso_ms(&e.timestamp),
+                extra: Extra::new(),
+            });
+            e.system_message.iter().cloned().chain([summary]).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Applies a context edit's replacement to the messages of its target (Pi's `projectContextEntry`).
+fn apply_edit(messages: Vec<Message>, replacement: Option<&Value>) -> Vec<Message> {
+    let Some(content) = replacement.map(|r| r.get("content")) else {
+        return Vec::new();
+    };
+    let Some(user) = content.and_then(|c| serde_json::from_value::<UserContent>(c.clone()).ok()) else {
+        return messages;
+    };
+    messages
+        .into_iter()
+        .map(|message| match message {
+            Message::User(mut m) => {
+                m.content = user.clone();
+                Message::User(m)
+            }
+            Message::Custom(mut m) => {
+                m.content = user.clone();
+                Message::Custom(m)
+            }
+            Message::Assistant(mut m) => {
+                m.content = user.to_blocks();
+                Message::Assistant(m)
+            }
+            Message::ToolResult(mut m) => {
+                m.content = user.to_blocks();
+                Message::ToolResult(m)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// The model messages of the context entries (the newest compaction first, if any), context edits applied.
+pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
+    let edits: HashMap<&str, Option<&Value>> = entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::ContextEdit(c) => Some((c.target_id.as_str(), c.replacement.as_ref())),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 && matches!(entry, Entry::Compaction(_)) {
+            continue;
+        }
+        let messages = entry_messages(entry);
+        match edits.get(entry.id()) {
+            Some(rep) => out.extend(apply_edit(messages, *rep)),
+            None => out.extend(messages),
+        }
+    }
+    out
+}
+
+/// Applies a `sections` patch: `null` removes a section, anything else sets it.
+fn patch_sections(sections: &mut Map<String, Value>, patch: &Map<String, Value>) {
+    for (name, value) in patch {
+        sections.remove(name);
+        if !value.is_null() {
+            sections.insert(name.clone(), value.clone());
+        }
+    }
+}
+
+/// Replays every system message into one (Pi's `getCurrentSystemMessage`): content appended, `sections` patched
+/// by name, tools resolved by name.
+pub(crate) fn current_system_message(messages: &[Message]) -> Option<SystemMessage> {
+    let mut content = Vec::new();
+    let mut sections = Map::new();
+    let mut tools: Vec<(String, Value)> = Vec::new();
+    let mut timestamp = None;
+    for m in messages {
+        let Message::System(s) = m else { continue };
+        timestamp.get_or_insert(s.timestamp);
+        let text = s.content.text();
+        if !text.is_empty() {
+            content.push(text);
+        }
+        if let Some(Value::Object(patch)) = s.extra.get("sections") {
+            patch_sections(&mut sections, patch);
+        }
+        let named = |key: &str| s.extra.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let name_of = |t: &Value| t.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        for t in named("toolsRemoved") {
+            tools.retain(|(n, _)| *n != name_of(&t));
+        }
+        for t in named("toolsAdded") {
+            let name = name_of(&t);
+            tools.retain(|(n, _)| *n != name);
+            tools.push((name, t));
+        }
+    }
+    if timestamp.is_none() && tools.is_empty() {
+        return None;
+    }
+    let mut extra = Extra::new();
+    if !sections.is_empty() {
+        extra.insert("sections".into(), Value::Object(sections));
+    }
+    if !tools.is_empty() {
+        extra.insert("toolsAdded".into(), tools.into_iter().map(|(_, t)| t).collect());
+    }
+    Some(SystemMessage {
+        content: UserContent::Text(content.join("\n\n")),
+        timestamp: timestamp.unwrap_or(0),
+        extra,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(v: Value) -> Entry {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn null_content_is_repaired() {
+        let e = entry(json!({"type": "message", "id": "a", "parentId": null, "timestamp": "",
+            "message": {"role": "user", "content": null, "timestamp": 1}}));
+        let m = entry_messages(&e);
+        assert_eq!(
+            serde_json::to_value(&m[0]).unwrap(),
+            json!({"role": "user", "content": [], "timestamp": 1})
+        );
+        let e = entry(json!({"type": "message", "id": "a", "message": {"role": "system", "timestamp": 1}}));
+        assert_eq!(entry_messages(&e)[0].role(), "system");
+        let e = entry(json!({"type": "message", "id": "a", "message": {"role": "weird", "timestamp": 1}}));
+        assert!(matches!(entry_messages(&e)[0], Message::Other(_)));
+    }
+
+    #[test]
+    fn edits_replace_or_drop() {
+        let user = json!({"type": "message", "id": "u", "message": {"role": "user", "content": "old", "timestamp": 1}});
+        let asst = json!({"type": "message", "id": "a", "message": {"role": "assistant", "content": [],
+            "api": "x", "provider": "p", "model": "m", "stopReason": "stop", "timestamp": 2}});
+        let entries = [
+            entry(user),
+            entry(asst),
+            entry(json!({"type": "context_edit", "id": "e1", "targetId": "u", "replacement": {"content": "new"}})),
+            entry(json!({"type": "context_edit", "id": "e2", "targetId": "a", "replacement": {"content": "txt"}})),
+        ];
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let out = project(&refs);
+        assert_eq!(out.len(), 2);
+        let Message::User(u) = &out[0] else { panic!() };
+        assert_eq!(u.content.text(), "new");
+        let Message::Assistant(a) = &out[1] else { panic!() };
+        assert_eq!(spidair_types::blocks_text(&a.content), "txt");
+        let drop = [
+            entries[0].clone(),
+            entry(json!({"type": "context_edit", "id": "e", "targetId": "u", "replacement": null})),
+        ];
+        let refs: Vec<&Entry> = drop.iter().collect();
+        assert_eq!(project(&refs).len(), 0);
+    }
+
+    #[test]
+    fn system_messages_replay() {
+        let sys = |v: Value| serde_json::from_value::<Message>(v).unwrap();
+        let msgs = vec![
+            sys(json!({"role": "system", "content": "base", "timestamp": 5,
+                "sections": {"a": "1", "b": "2"}, "toolsAdded": [{"name": "read"}, {"name": "bash"}]})),
+            sys(json!({"role": "user", "content": "x", "timestamp": 6})),
+            sys(json!({"role": "system", "content": "", "timestamp": 7,
+                "sections": {"a": null}, "toolsRemoved": [{"name": "read"}], "toolsAdded": [{"name": "edit"}]})),
+        ];
+        let s = current_system_message(&msgs).unwrap();
+        assert_eq!(
+            serde_json::to_value(Message::System(s)).unwrap(),
+            json!({"role": "system", "content": "base", "timestamp": 5, "sections": {"b": "2"},
+                "toolsAdded": [{"name": "bash"}, {"name": "edit"}]})
+        );
+        assert!(current_system_message(&msgs[1..2]).is_none());
+    }
+}

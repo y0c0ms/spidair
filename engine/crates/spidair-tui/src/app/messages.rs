@@ -1,0 +1,485 @@
+//! The messages between the UI and its host: [`AppCommand`] (what the app asks of the agent or the host, read from
+//! [`App::run`]'s `out` channel), [`UiRequest`] (what the host asks of the UI) and [`Handover`] (the hand-over to
+//! another build of the engine). The app re-exports them, so `crate::app::AppCommand` and its siblings stay.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+
+use ratatui::text::Line;
+use serde_json::Value;
+use spidair_ask::AskRequest;
+use spidair_subagents::RunNode;
+use spidair_todo::TodoState;
+use spidair_types::{AgentEvent, ThinkingLevel};
+use tokio::sync::oneshot;
+
+use super::ApprovalId;
+use crate::boot::welcome_data::Recent;
+use crate::commands::{CommandData, SwarmMode};
+use crate::footer::FooterData;
+use crate::panel::browser_feed::BrowserRequest;
+use crate::settings::SaveKey;
+use crate::widgets::{Level, Placement};
+
+/// What the app asks of the agent (or the host): read from the `out` channel of [`App::run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppCommand {
+    /// Enter while idle: start a run with this prompt.
+    Prompt(String),
+    /// Enter while the agent runs: steer it (delivered after the current tool calls).
+    Steer(String),
+    /// Alt+Enter while the agent runs: queue for after the run.
+    FollowUp(String),
+    /// Alt+Up: the queued messages leave the queue and come back into the editor (the host answers with
+    /// [`UiRequest::Dequeued`]).
+    Dequeue,
+    /// The run an agent-requested restart continues with: the engine's message, not the operator's (so it is not the
+    /// operator's input for away mode or for a running command).
+    Continuation(String),
+    /// Esc while the agent runs.
+    Abort,
+    /// Ctrl+C twice or Ctrl+D on an empty editor; [`App::run`] returns right after sending it.
+    Quit,
+    /// `/model`: switch to this model of the host's catalogue, as the rpc `set_model` does.
+    SetModel {
+        /// Provider of the model.
+        provider: String,
+        /// Model id.
+        model_id: String,
+    },
+    /// Enter in the `/model` panel's subagent list: the model subagents run on when neither the call nor the agent's
+    /// `model:` names one (`subagents.defaultModel`). It takes effect at the next session, like `/swarm`; the chat's
+    /// model is not touched.
+    SetSubagentModel {
+        /// Provider of the model.
+        provider: String,
+        /// Model id.
+        model_id: String,
+    },
+    /// Ctrl+D or Alt+D in the `/model` panel: the highlighted model becomes (or stops being) a model a subagent may
+    /// run on. The host saves the flag in `models.json` (`providers.<provider>.modelOverrides.<id>.subagent`), the
+    /// file the registry already reads, and notices once; the panel stays open.
+    SetSubagentCapability {
+        /// Provider of the model.
+        provider: String,
+        /// Model id.
+        model_id: String,
+        /// The new capability: `true` lets a subagent run on the model, `false` refuses it.
+        subagent: bool,
+    },
+    /// Ctrl+R in the `/model` panel: re-run the model sources (the discovery providers, `models.json` and
+    /// models.dev) off the UI thread. The answer comes back as [`UiRequest::ModelsRefreshed`]; the panel shows
+    /// `refreshing…` until then.
+    RefreshModels,
+    /// `/thinking`: set the thinking level (the host clamps it to the model).
+    SetThinking(ThinkingLevel),
+    /// `/swarm` and `/leads`: the subagent swarm mode.
+    SetSwarm(SwarmMode),
+    /// `/loop [count|duration] [--while|--until '<cmd>'] [prompt]`: loop mode in the host (also `/loop resume`,
+    /// `/loop off`); the argument text is parsed there with `spidair_loop::parse`.
+    Loop(String),
+    /// `/fork`: fork the session from a previous user message.
+    Fork,
+    /// `/clone`: duplicate the session at the current position.
+    Clone,
+    /// `/rename <name>`: set the session's display name.
+    Name(String),
+    /// The Jobs tab's `x` on a background job, after its confirm: the job is cancelled.
+    CancelJob(String),
+    /// The Jobs tab's `x` on a subagent run, after its confirm: the run is stopped for good.
+    StopRun(String),
+    /// The Jobs tab's `r`: the text goes to the subagent run, as a reply when it waits for one, else as a steering
+    /// message.
+    ReplyRun {
+        /// The run's id.
+        id: String,
+        /// The text the operator typed.
+        text: String,
+    },
+    /// The Inbox tab's answer to question `id` (see [`crate::panel::side::inbox`]): the host records it and sends the
+    /// answer to the agent as the operator's message.
+    AnswerQuestion {
+        /// The question's inbox id.
+        id: String,
+        /// The option picked, or the text written.
+        answer: String,
+    },
+    /// The Inbox tab's `d`: the thread or question `id` is done.
+    InboxDone(String),
+    /// The progress milestones `ids` were shown: they are seen.
+    InboxSeen(Vec<String>),
+    /// A reply the operator sent with the thread's chip: the host links `text` to the thread `thread` (its question and
+    /// earlier answer go with the message) and sends it as a prompt.
+    ReplyThread {
+        /// The thread's inbox id.
+        thread: String,
+        /// The text the operator typed.
+        text: String,
+    },
+    /// `/reload`: reload keybindings, extensions, skills, prompts, themes and context files.
+    Reload,
+    /// `/restart [path]`: hand the session over to a rebuilt engine binary (the argument is the candidate; empty is
+    /// the binary this process was started from). The host preflights it, then the UI thread restores the terminal
+    /// and runs it; the session resumes in the same terminal.
+    Restart(String),
+    /// A hand-over that could not start the new build (the `exec` failed): the error, and this engine is still running
+    /// with the same session. The host shows it, records it for away's report, and wakes the agent while it is away.
+    RestartFailed(String),
+    /// `/session`: show the session's info and stats.
+    SessionInfo,
+    /// `/export [path]`: export the session; the argument is the output path, or empty for the default.
+    Export(String),
+    /// `/share`: share the session.
+    Share,
+    /// `/copy`: copy the last agent message to the clipboard.
+    Copy,
+    /// `/settings` panel: save one setting. The host writes `value` where `save` names (settings.json, or
+    /// web-search.json for a search provider); the panel stays open and the change is at once in its rows.
+    SaveSetting {
+        /// Where the change is written.
+        save: SaveKey,
+        /// The new value.
+        value: Value,
+    },
+    /// `/login <provider>`: configure provider authentication for one provider (bare `/login` opens the panel, which
+    /// sends the provider it chose).
+    Login(String),
+    /// `/logout [provider]`: remove provider authentication; empty asks which provider.
+    Logout(String),
+    /// Open the editor's text in the external editor and take back what it saves.
+    ExternalEditor,
+    /// `/new`: a fresh session for this directory; the transcript and the conversation start over.
+    NewSession,
+    /// `/resume`: switch to the session with this id.
+    Resume(String),
+    /// `/resume`: read the sessions (of this folder, of the machine) and sesync's, and send them back as
+    /// [`UiRequest::SetResume`]. The panel asks as it opens.
+    ResumeData,
+    /// `/resume`, Ctrl+D on a row: delete the session with this id, whose transcript is `path` — that file, its
+    /// checkpoints and its index. The path is the row's own file, so a copy of the session in another folder with the
+    /// same id stays. The answer is [`UiRequest::ResumeDeleted`].
+    DeleteSession {
+        /// The session id.
+        id: String,
+        /// The transcript the row was read from.
+        path: PathBuf,
+    },
+    /// `/resume`, Ctrl+R on a row: give the session at `path` (with this `id`) the name `name`, by appending a
+    /// `session_info` entry to its file as `/name` does. The answer is [`UiRequest::ResumeRenamed`].
+    RenameSession {
+        /// The session id.
+        id: String,
+        /// The transcript the row was read from.
+        path: PathBuf,
+        /// The new name, trimmed and not empty.
+        name: String,
+    },
+    /// `/resume`: the highlighted row's preview. The host reads the tail of `path` (for a sesync row, `tool` wrote it and
+    /// the host reads its converted copy) and answers with [`UiRequest::SetResumePreview`].
+    ResumePreview {
+        /// The transcript the row was read from.
+        path: PathBuf,
+        /// The tool that wrote a sesync row's file; `None` for this store's own sessions.
+        tool: Option<String>,
+    },
+    /// `/resume` sesync tab, Ctrl+D on a row: delete the other tool's session file at `path` (and the folder of the
+    /// same name beside it, its subagent runs). The host deletes only a file sesync lists as an openable session. The
+    /// answer is [`UiRequest::ResumeDeleted`].
+    DeleteSesyncSession {
+        /// The session file.
+        path: PathBuf,
+    },
+    /// `/resume` on the sesync tab: copy the session file at `path` (written by `tool`) into spidair's store in
+    /// spidair's format, then open it.
+    ResumeImport {
+        /// The session file sesync knows.
+        path: PathBuf,
+        /// The tool that wrote it (`spidair`, `pi`, `omp`, `claude`).
+        tool: String,
+    },
+    /// `/edit [path]`: open this file in the edit view (the main area's pane) at `line`. The UI runs it and never sends
+    /// it to the host. No path is the last file the pane showed, else the session's first changed file.
+    OpenEditView {
+        /// The file (`~` already expanded, relative to the session's cwd); `None` for the last file, else the first
+        /// changed one.
+        path: Option<PathBuf>,
+        /// The line to put the cursor on (1-based), from `/edit src/main.rs:42`; `None` for the top of the file.
+        line: Option<u32>,
+    },
+    /// `/tree`: ask the user which user message of this branch to return to (the host opens the choice).
+    Tree,
+    /// The choice of `/tree`: continue the conversation from just before this user message (by entry id).
+    TreeTo(String),
+    /// `/compact`: compact the conversation now.
+    Compact,
+    /// `/rewind`: put the files back as they were before an earlier turn (the host shows the turns and the dialogs).
+    Rewind,
+    /// `/trust`: the project trust decision for this folder (the host shows the choice and saves it).
+    Trust,
+    /// Alt+S in the `/model` panel: the model becomes a favourite (`favorite`) or stops being one. The host saves the
+    /// favourites and the Ctrl+P list; the panel stays open.
+    SetFavorite {
+        /// Provider of the model.
+        provider: String,
+        /// Model id.
+        model_id: String,
+        /// `true` to star the model, `false` to unstar it.
+        favorite: bool,
+    },
+    /// `/changelog`: show the changelog entries.
+    Changelog,
+    /// `/bug [description]`: report a bug (the host asks what went wrong, and where the report goes). Empty when no
+    /// description was given.
+    Bug(String),
+    /// `/todo [clear|collapse|expand]`: the argument after the name (trimmed); the host shows or clears the list.
+    Todo(String),
+    /// `/afk [note|off]`: the argument after the name (trimmed); the host's away extension turns away mode on or off
+    /// (`away`'s `afk` command; Node's `/afk`).
+    Afk(String),
+    /// An inline `/afk` token in a typed single-line prompt: the same as [`AppCommand::Afk`], with the source the away
+    /// record names (`inline-token`). The argument is the rest of the line.
+    AfkInline(String),
+    /// `/auto-compact [size|off|status]`: the argument after the name (trimmed); the host saves and shows the threshold.
+    AutoCompact(String),
+    /// `/usage`: the quotas and balances of the connected providers (the host fetches them and shows the report).
+    Usage,
+    /// `/update [check|rollback]`: the argument after the name (trimmed). The host checks for a newer signed release,
+    /// shows it with its notes and, when confirmed, installs it under `~/.local/lib/spidair` (or rolls back).
+    Update(String),
+    /// A side panel divider drag ended: the panel's width in percent of the screen (see
+    /// [`PanelSettings::width_pct`](crate::panel::settings::PanelSettings)). The host persists it as
+    /// `panel.widthPct`; the app has already applied it for the rest of the session.
+    SetPanelWidth(u16),
+    /// The URL bar was used with no browser running: open the browser (the host's `browser_view open`) with this URL, the
+    /// address the operator typed, already normalised. The view navigates to it on the stream's `hello`; a failed open is
+    /// reported with `BrowserRequest::OpenFailed`.
+    OpenBrowser(String),
+    /// `/import-providers` panel: a step for the host (detect, read one harness, apply). The answer comes back as
+    /// [`UiRequest::ImportProviders`].
+    ImportProviders(crate::overlay::import::ImportRequest),
+}
+
+/// Extension UI calls (Pi's `ctx.ui`), sent to the app on the `ui` channel of [`App::run`]. Dialogs queue and show
+/// one at a time in place of the editor; their answer goes back on `reply` (`None`/`false` when cancelled).
+#[derive(Debug)]
+pub enum UiRequest {
+    /// A prompt-cache bust (the warning of cache-control): a warning notice that fades, and a warning line in the
+    /// transcript that stays until it scrolls away, so the cost is not missed.
+    CacheBust {
+        /// The warning text.
+        text: String,
+    },
+    /// `ui.notify(message, type)`.
+    Notify {
+        /// The message.
+        text: String,
+        /// Info, warning or error.
+        level: Level,
+    },
+    /// The approval `id` nobody answered in time: take that dialog down and no other. The bridge has already denied
+    /// the call, so the dialog's own buttons are dead and a late click must find nothing; an id whose question was
+    /// already answered matches no dialog and shows nothing.
+    ApproveExpired {
+        /// The approval that timed out (see [`ApprovalId`]).
+        id: ApprovalId,
+    },
+    /// `ui.select(title, items)`: the index of the chosen item.
+    Select {
+        /// Title line.
+        title: String,
+        /// The choices.
+        items: Vec<String>,
+        /// Index into `items`, `None` when cancelled.
+        reply: oneshot::Sender<Option<usize>>,
+    },
+    /// A text to read, not to pick from: its lines are shown as they are (no filter, no highlight), and Esc closes it.
+    /// Nothing is answered.
+    Report {
+        /// Title line.
+        title: String,
+        /// The lines, in order.
+        lines: Vec<String>,
+    },
+    /// `ui.input(title, placeholder)`: a line of text.
+    Input {
+        /// Title line.
+        title: String,
+        /// Shown dimmed while empty.
+        placeholder: Option<String>,
+        /// Shows every character as a bullet (a secret such as an API key). The value is only sent on `reply`: it is
+        /// never shown, echoed or logged.
+        masked: bool,
+        /// The text, `None` when cancelled.
+        reply: oneshot::Sender<Option<String>>,
+    },
+    /// An input with a description below the title (e.g. a sign-in URL and what to paste). The dialog closes by
+    /// itself when the requester stops waiting (drops the receiver), e.g. a login the browser completed.
+    InputDescribed {
+        /// Title line.
+        title: String,
+        /// Text below the title (wrapped).
+        description: String,
+        /// Shown dimmed while empty.
+        placeholder: Option<String>,
+        /// The text, `None` when cancelled.
+        reply: oneshot::Sender<Option<String>>,
+    },
+    /// `ui.confirm(title, message)`: yes or no.
+    Confirm {
+        /// Title line.
+        title: String,
+        /// Explanation below the title (may be empty).
+        message: String,
+        /// `true` for yes; cancelling answers `false`.
+        reply: oneshot::Sender<bool>,
+    },
+    /// As [`UiRequest::Confirm`], with "No" highlighted first: Enter answers no (`/rewind`'s overwrite prompt).
+    ConfirmDefaultNo {
+        /// Title line.
+        title: String,
+        /// Explanation below the title (may be empty).
+        message: String,
+        /// `true` for yes; cancelling answers `false`.
+        reply: oneshot::Sender<bool>,
+    },
+    /// The `ask_user_question` tool's questionnaire: shown as a dialog; its answers (`None` when abandoned) go back
+    /// to the tool.
+    Ask(AskRequest),
+    /// A tool call that needs approval (the modes ask, cached and write): the approval dialog shows `request` (its
+    /// detail is the command or the diff); the answer goes back on `reply`, where the approval gate waits for it.
+    Approve {
+        /// The question's id: its expiry names it, so a timeout takes down its own dialog only.
+        id: ApprovalId,
+        /// The question: the tool, what the call does and the detail.
+        request: spidair_approve::AskRequest,
+        /// The user's answer. A dropped reply is a Deny.
+        reply: oneshot::Sender<spidair_approve::Answer>,
+    },
+    /// `ui.setWidget(key, lines, {placement})`; `None` removes the widget.
+    SetWidget {
+        /// Widget key.
+        key: String,
+        /// Its lines.
+        lines: Option<Vec<Line<'static>>>,
+        /// Above or below the editor.
+        placement: Placement,
+    },
+    /// The agent's runs (the subagent registry's snapshot) for the Agents view of the side panel. An empty list is an
+    /// empty Agents view: the column is drawn only while some view has something to show.
+    SetRuns(Vec<RunNode>),
+    /// The session's inbox items (see `spidair_session::InboxItem`) for the Inbox view of the side panel: a snapshot,
+    /// sent after the session changed.
+    SetInbox(Vec<spidair_session::InboxItem>),
+    /// `ui.setStatus(key, text)`: an item of the footer's second line; `None` removes it.
+    SetStatus {
+        /// Status key (items show in key order).
+        key: String,
+        /// Its text.
+        text: Option<String>,
+    },
+    /// `ui.setFooter`: lines replacing the footer; `None` restores it.
+    SetFooter(Option<Vec<Line<'static>>>),
+    /// `ui.setHeader`: lines at the top of the screen; `None` removes them.
+    SetHeader(Option<Vec<Line<'static>>>),
+    /// `ui.setWorkingMessage`: the message while the agent runs; `None` restores `Working...`.
+    SetWorking(Option<String>),
+    /// New footer values (model, tokens, cost, ...). Job count and statuses stay the app's own.
+    SetFooterData(Box<FooterData>),
+    /// The current model's runtime state (a local llama-swap model that is starting or stopping); `None` clears it.
+    SetModelState(Option<crate::prompt_frame::ModelState>),
+    /// The earlier sessions of this folder for the welcome's Resume list, read by the caller in the background.
+    SetRecent(Box<Recent>),
+    /// The `/resume` panel's data: this folder's sessions, the machine's, and sesync's (`None` when it is absent).
+    SetResume(Box<crate::overlay::resume::ResumeData>),
+    /// The answer to the `/resume` panel's delete: `Ok` removed the session, `Err` says why it is still there.
+    ResumeDeleted {
+        /// The transcript the delete was asked about (the row it removes).
+        path: PathBuf,
+        /// What the delete did.
+        result: Result<(), String>,
+    },
+    /// The answer to the `/resume` panel's rename: `Ok` names the session, `Err` says why it kept its name.
+    ResumeRenamed {
+        /// The transcript the rename was asked about (the row it renames).
+        path: PathBuf,
+        /// The name that was asked for.
+        name: String,
+        /// What the rename did.
+        result: Result<(), String>,
+    },
+    /// The answer to the `/resume` panel's preview request: the read's facts, or why there is no preview.
+    SetResumePreview {
+        /// The transcript the request was about.
+        path: PathBuf,
+        /// What the read found.
+        result: Result<crate::overlay::resume_preview::PreviewBody, String>,
+    },
+    /// `ui.setHiddenThinkingLabel`: label of hidden thinking blocks; `None` restores the default.
+    SetThinkingLabel(Option<String>),
+    /// The budget segment of the footer's second line (for example `turns 3/10`); `None` hides it.
+    SetBudget(Option<String>),
+    /// The data slash commands show (models, current model, thinking level, sessions).
+    SetCommandData(Box<CommandData>),
+    /// The answer to [`AppCommand::RefreshModels`]: the catalogue as it is now and one error per source that failed.
+    /// The open `/model` panel takes it (its list, `refreshing…` cleared) and keeps the highlighted model when it
+    /// still exists; a panel that is not open leaves the data for the next `/model`.
+    ModelsRefreshed(Box<crate::commands::ModelRefresh>),
+    /// The todo list the Todo tab shows. The tool writes it into the session; the host reads the newest tool result
+    /// and pushes it here, so the tab follows the agent without a second source of truth.
+    SetTodo(Box<TodoState>),
+    /// Replaces the transcript with these events (a new or resumed session, a tree navigation); the events are shown
+    /// as a live run would have shown them.
+    ReplaceTranscript(Vec<AgentEvent>),
+    /// Appends the events of a session's history to the transcript (see [`App::load_history`]): a resume reads its file
+    /// in chunks, so the screen fills in and draws while the rest is still being read.
+    AppendHistory(Vec<AgentEvent>),
+    /// Puts `text` in the editor when the editor is empty (Pi's editor text after a tree navigation).
+    PrefillEditor(String),
+    /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
+    Dequeued(Vec<String>),
+    /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored
+    /// before the host shuts the agent down.
+    Stop,
+    /// The browser tool's request: open, close or report the browser view in the side panel (see [`BrowserRequest`]).
+    /// The answer is the status line the tool shows the model.
+    Browser {
+        /// What to do.
+        request: BrowserRequest,
+        /// The answer, sent once the request is applied.
+        reply: oneshot::Sender<String>,
+    },
+    /// The answer to an [`AppCommand::ImportProviders`] step, for the open `/import-providers` panel (dropped when
+    /// that panel is closed).
+    ImportProviders(crate::overlay::import::ImportUpdate),
+    /// The engine hands over to another build of itself: the terminal is restored and the program runs in this
+    /// process's place. A hand-over that cannot start takes the terminal back and shows why; the app keeps running.
+    Handover(Handover),
+}
+
+/// The engine's hand-over to another build of itself: what to run, and the environment it starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handover {
+    /// The binary to start in this process's place.
+    pub program: PathBuf,
+    /// Its arguments (the session to resume is one of them).
+    pub args: Vec<OsString>,
+    /// Variables set or removed (`None`) in its environment; everything else is inherited, the MALLOC_* tuning
+    /// included.
+    pub env: Vec<(OsString, Option<OsString>)>,
+}
+
+impl Handover {
+    /// The command that starts the candidate.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        command
+    }
+}

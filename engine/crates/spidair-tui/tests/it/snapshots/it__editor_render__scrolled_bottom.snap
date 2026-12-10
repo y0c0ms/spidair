@@ -1,0 +1,20 @@
+---
+source: crates/spidair-tui/tests/it/editor_render.rs
+expression: buf
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 24, height: 6 },
+    content: [
+        "─────── ↑ 5 more ───────",
+        "line 6                  ",
+        "line 7                  ",
+        "line 8                  ",
+        "line 9                  ",
+        "────────────────────────",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 5, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}

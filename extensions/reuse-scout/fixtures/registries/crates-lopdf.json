@@ -1,0 +1,27 @@
+{
+  "crate": {
+    "name": "lopdf",
+    "updated_at": "2026-11-04T02:14:10.293460Z",
+    "created_at": "2016-12-23T07:06:53.691819Z",
+    "downloads": 33651490,
+    "description": "A Rust library for PDF document manipulation.",
+    "repository": "https://github.com/J-F-Liu/lopdf.git",
+    "newest_version": "0.47.0",
+    "max_version": "0.47.0",
+    "max_stable_version": "0.47.0"
+  },
+  "versions": [
+    {
+      "num": "0.47.0",
+      "license": "MIT",
+      "created_at": "2026-11-04T02:14:10.293460Z",
+      "yanked": false
+    },
+    {
+      "num": "0.46.0",
+      "license": "MIT",
+      "created_at": "2026-10-21T06:34:06.266650Z",
+      "yanked": false
+    }
+  ]
+}

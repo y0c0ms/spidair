@@ -1,0 +1,149 @@
+//! The read-only classifier for shell commands. A command is read-only only when every simple command is on the
+//! allowlist and none of them writes. Unknown programs, redirects, substitutions, wrappers (`sudo`, `xargs`, `env`),
+//! `eval`, `sh -c` and anything unparsable are not read-only: when unsure, the answer is no.
+
+/// Programs that never write (given the argument checks in [`args_read_only`]).
+const PROGRAMS: &[&str] = &[
+    "cat", "head", "tail", "ls", "grep", "rg", "find", "wc", "sort", "uniq", "cut", "tr", "echo", "printf", "pwd",
+    "which", "stat", "file", "du", "df", "tree",
+];
+/// `git` subcommands that never write (`branch` only without a name, see [`git_read_only`]).
+const GIT: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "branch",
+];
+
+/// The simple commands of `command`: the parts between `|`, `;`, `&` (covers `&&` and `||`) and newlines, trimmed,
+/// empty parts dropped.
+fn segments(command: &str) -> Vec<&str> {
+    command
+        .split(['|', ';', '&', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether `command` only reads: every simple command is allowlisted and none redirects or substitutes.
+pub fn is_read_only(command: &str) -> bool {
+    if command.contains(['`', '<', '>']) || command.contains("$(") {
+        return false;
+    }
+    let segs = segments(command);
+    !segs.is_empty()
+        && segs
+            .iter()
+            .all(|s| shlex::split(s).is_some_and(|tokens| simple_read_only(&tokens)))
+}
+
+/// The approval key pattern of a bash command: the program of its first command when it is a single simple command,
+/// else the whole command text (so a grant for `ls` never covers `ls && rm`).
+pub(crate) fn pattern(command: &str) -> String {
+    let segs = segments(command);
+    match segs.as_slice() {
+        [only] => first_word(only),
+        _ => command.to_owned(),
+    }
+}
+
+fn first_word(segment: &str) -> String {
+    match shlex::split(segment) {
+        Some(tokens) => tokens.into_iter().next().unwrap_or_default(),
+        None => segment.split_whitespace().next().unwrap_or_default().to_owned(),
+    }
+}
+
+fn simple_read_only(tokens: &[String]) -> bool {
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if args.iter().any(|a| a.contains(['>', '<'])) {
+        return false;
+    }
+    if program == "git" {
+        return git_read_only(args);
+    }
+    PROGRAMS.contains(&program.as_str()) && args_read_only(program, args)
+}
+
+/// Per-program argument checks: flags that write a file or run another program.
+fn args_read_only(program: &str, args: &[String]) -> bool {
+    let writes = args.iter().any(|a| match program {
+        "find" => {
+            matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls")
+                || a.starts_with("-fprint")
+        }
+        "sort" => a.starts_with("-o") || a.starts_with("--output") || a.starts_with("--compress-program"),
+        "tree" => short_flags(a).any(|c| c == 'o' || c == 'R'),
+        "file" => a == "-C" || a.starts_with("--compile"),
+        "rg" => a == "--pre" || a.starts_with("--pre="),
+        _ => false,
+    });
+    if writes {
+        return false;
+    }
+    if program == "uniq" {
+        // `uniq IN OUT` writes OUT
+        return args.iter().filter(|a| !a.starts_with('-')).count() <= 1;
+    }
+    true
+}
+
+/// The letters of a short-flag cluster (`-aR` gives `a`, `R`); none for long flags and operands.
+fn short_flags(arg: &str) -> impl Iterator<Item = char> + '_ {
+    let cluster = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+        .unwrap_or("");
+    cluster.chars()
+}
+
+/// `git SUB ARGS`: `SUB` must be allowlisted (no global options before it); no flag that deletes, moves, copies or
+/// writes to a file; `branch` with no name (listing only).
+fn git_read_only(args: &[String]) -> bool {
+    let Some((sub, rest)) = args.split_first() else {
+        return false;
+    };
+    if !GIT.contains(&sub.as_str()) {
+        return false;
+    }
+    let writes = rest.iter().any(|a| {
+        a.starts_with("--output")
+            || a.starts_with("--delete")
+            || a.starts_with("--move")
+            || a.starts_with("--copy")
+            || a.starts_with("--edit-description")
+            || short_flags(a).any(|c| matches!(c, 'd' | 'D' | 'm' | 'c'))
+    });
+    if writes {
+        return false;
+    }
+    sub != "branch" || rest.iter().all(|a| a.starts_with('-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_split_on_separators() {
+        assert_eq!(
+            segments("a && b || c | d; e & f\ng"),
+            ["a", "b", "c", "d", "e", "f", "g"]
+        );
+        assert_eq!(segments("  "), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn pattern_is_program_for_single_commands_and_text_for_compound() {
+        assert_eq!(pattern("cargo build --release"), "cargo");
+        assert_eq!(pattern("ls -la"), "ls");
+        assert_eq!(pattern("ls && rm x"), "ls && rm x");
+        assert_eq!(pattern(""), "");
+    }
+}

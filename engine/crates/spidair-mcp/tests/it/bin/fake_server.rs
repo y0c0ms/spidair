@@ -1,0 +1,162 @@
+//! Fake MCP server used by the client tests (stdio and streamable HTTP).
+//!
+//! Speaks MCP over stdio (newline-delimited JSON-RPC on stdin/stdout, built on rmcp's server side). Only protocol
+//! messages go to stdout; nothing is logged. Tools:
+//! - `echo {text}`: the text back.
+//! - `add {a, b}`: the sum, as text.
+//! - `fail {}`: a tool error (`isError: true`), not a protocol error.
+//! - `slow {ms}`: sleeps `ms` milliseconds, stops when the client cancels, then answers `slept <ms>`.
+//! - `image {}`: one 1x1 PNG image block.
+//!
+//! Any other tool name is a JSON-RPC error (invalid params).
+
+use std::{future::Future, sync::Arc, time::Duration};
+
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+    transport::stdio,
+};
+use serde_json::{Value, json};
+
+/// 1x1 transparent PNG, base64.
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+#[derive(Clone, Copy, Default)]
+struct FakeServer;
+
+/// Object schema from a `json!` literal.
+fn schema(value: Value) -> Arc<JsonObject> {
+    Arc::new(match value {
+        Value::Object(map) => map,
+        _ => JsonObject::new(),
+    })
+}
+
+fn tools() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            "echo",
+            "Echo the text back",
+            schema(json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            })),
+        ),
+        Tool::new(
+            "add",
+            "Add two numbers",
+            schema(json!({
+                "type": "object",
+                "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                "required": ["a", "b"]
+            })),
+        ),
+        Tool::new(
+            "fail",
+            "Always fails",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+        Tool::new(
+            "slow",
+            "Sleep, then answer",
+            schema(json!({
+                "type": "object",
+                "properties": {"ms": {"type": "integer", "minimum": 0}},
+                "required": ["ms"]
+            })),
+        ),
+        Tool::new(
+            "image",
+            "Return a small image",
+            schema(json!({"type": "object", "properties": {}})),
+        ),
+    ]
+}
+
+fn text_result(text: impl Into<String>) -> CallToolResponse {
+    CallToolResult::success(vec![ContentBlock::text(text)]).into()
+}
+
+/// Argument `name` as a number, or an invalid-params error.
+fn number_arg(args: &JsonObject, name: &str) -> Result<f64, ErrorData> {
+    args.get(name)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| ErrorData::invalid_params(format!("argument `{name}` must be a number"), None))
+}
+
+/// Milliseconds for `slow`: a non-negative integer.
+fn ms_arg(args: &JsonObject) -> Result<u64, ErrorData> {
+    args.get("ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ErrorData::invalid_params("argument `ms` must be a non-negative integer", None))
+}
+
+/// Sleep for `ms`, unless the client cancels first. A cancelled call sends no result (rmcp drops it).
+async fn slow(ms: u64, cancelled: impl Future<Output = ()>) -> Result<CallToolResponse, ErrorData> {
+    tokio::select! {
+        () = cancelled => Err(ErrorData::internal_error("cancelled", None)),
+        () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(text_result(format!("slept {ms}"))),
+    }
+}
+
+impl ServerHandler for FakeServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new(
+            "spidair-mcp-fake-server",
+            env!("CARGO_PKG_VERSION"),
+        ))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(ListToolsResult {
+            tools: tools(),
+            ..Default::default()
+        }))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = request.arguments.unwrap_or_default();
+        match request.name.as_ref() {
+            "echo" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("argument `text` must be a string", None))?;
+                Ok(text_result(text))
+            }
+            "add" => {
+                let sum = number_arg(&args, "a")? + number_arg(&args, "b")?;
+                Ok(text_result(sum.to_string()))
+            }
+            "fail" => Ok(CallToolResult::error(vec![ContentBlock::text("deliberate failure")]).into()),
+            "slow" => {
+                let ms = ms_arg(&args)?;
+                slow(ms, context.ct.cancelled()).await
+            }
+            "image" => Ok(CallToolResult::success(vec![ContentBlock::image(PNG_1X1, "image/png")]).into()),
+            other => Err(ErrorData::invalid_params(format!("unknown tool `{other}`"), None)),
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let running = FakeServer.serve(stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}

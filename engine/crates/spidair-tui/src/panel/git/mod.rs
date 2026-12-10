@@ -1,0 +1,775 @@
+//! The Git tab of the side panel: the branch and its ahead/behind, one primary button whose verb follows the state
+//! (`Stage all` → `Commit` → `Push ↑N`), the staged, changed and untracked files, the branch tree, and the two boxes
+//! the writes use (commit, push/pull). Reads go through [`status`] and [`branches`], writes only ever come from the
+//! operator's own keypresses ([`act`]); the agent keeps reading through `panel/changes`.
+//!
+//! Git's two letters are read XY: the index letter is what STAGED lists, the worktree letter what CHANGES lists, so a
+//! file staged and modified again is in both, each with its own counts, and an untracked file sits only under
+//! UNTRACKED. A group header always keeps its row (`STAGED (0) nothing staged`), so the list does not jump.
+//!
+//! The rows and the drawing are in `view.rs`, on the same view; this file keeps the state, the keys, the read and write
+//! plumbing and the side panel's hooks. Reads run on their own thread (`status::read` then `branches::read`), writes on
+//! another one at a time
+//! ([`act::spawn`]); [`GitView::tick`] drains both channels, so no keypress and no refresh ever blocks the caller.
+//! [`GitView::refresh`] is called when the tab is shown, after any bash call and after each of the tab's own actions;
+//! a 2 s poll runs **only** while the tab is on screen — the `shown` flag of [`GitView::tick`] and
+//! [`GitView::next_deadline`] is exactly that, and `next_deadline` answers `None` when the tab is not shown.
+//!
+//! Keys: `j k ↑ ↓ home end` move, `space` stages or unstages the row (on a group header, the whole group), `a`/`u`
+//! stage and unstage everything, `x` discards the file, the group or the untracked files after a confirm box (`y` or
+//! `enter` runs it, `n` or `esc` drops it), `c` the commit box (`alt+a` amend, `alt+s` sign-off, `ctrl+enter` commit and
+//! push), `P` the push box and `p` the pull box (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor,
+//! `b` focuses the branch tree (`l` expands the remote, `esc` back), `g` focuses the graph pane (below),
+//! `enter` or `o` on a file row opens the whole file in the main view with its changes marked (a double click too), `r`
+//! refreshes, `/` filters and `esc` goes back and then unfocuses. `tab` moves the focus between this tab and the main
+//! view (in `app::input`). The wheel scrolls, a click selects a row (the button runs its verb, a group header acts like
+//! `space`).
+//!
+//! The commit graph ([`graph`], [`graph_view`]): `g` focuses the pane at the foot of the tab (`j`/`k` move, `enter` opens
+//! the commit's diff in the main view, `m` the commit menu, `F` the filter all/current/mine, `/` a search of the loaded
+//! commits), `+` and `-` size it (also a drag of its rule with the mouse), and the wheel scrolls it. A page is 200 commits;
+//! scrolling to the last loaded row reads the next.
+//!
+//! The branch and stash verbs ([`branch_ops`]): `enter` or a click on a branch row opens the compare view of that
+//! branch, a double click or `S` checks it out (a dirty tree asks: stash and switch, or carry the changes), `m` or a
+//! right click opens the branch menu (checkout, compare, merge, rebase, push, rename, delete), `B` or a click on the
+//! branch name in the header opens the branch picker (`enter` checks out, a new-branch row starts the name prompt).
+//! The STASHES group lists the stashes: `space` on its header stashes everything, `enter` or `m` on a stash opens its
+//! menu (apply, pop, drop).
+
+pub(crate) mod act;
+mod branch_ops;
+#[cfg(test)]
+mod branch_tests;
+pub(crate) mod branches;
+pub(crate) mod compare;
+pub(crate) mod graph;
+mod graph_image;
+#[cfg(test)]
+mod graph_tests;
+pub mod graph_trial;
+mod graph_view;
+mod keys;
+mod menu;
+mod outside;
+#[cfg(test)]
+mod repo_tests;
+pub(crate) mod repos;
+mod side_view;
+pub(crate) mod stash;
+pub(crate) mod status;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ratatui::layout::Rect;
+
+use crate::overlay::git_commit::GitBox;
+use crate::panel::image::ImageView;
+use crate::panel::side::ViewRequest;
+use crate::prompt_frame::icons::IconMode;
+
+/// How often the tab re-reads while it is on screen.
+pub(crate) const POLL: Duration = Duration::from_secs(2);
+/// How soon the view wants a tick while a read or a write is in flight, so its channel is drained.
+const DRAIN: Duration = Duration::from_millis(50);
+/// The longest gap between two clicks of a double click (the usual desktop default).
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// Columns a path keeps before the line counts are dropped to make room for it.
+const MIN_PATH: usize = 4;
+/// The hint rows at the foot of the tab: it keys the whole map, so the eye learns one place. One convention across the
+/// tabs (see `panel::side::foot_row`): `key action`, lowercase keys, `P` for a shifted key as it prints, `esc` last.
+const HINTS: [&str; 3] = [
+    "space stage · a all · u unstage · c commit",
+    "P push · p pull · b branch · g graph",
+    "/ filter · enter open · r reload · esc back",
+];
+
+/// A group of file rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// The index side: what a commit would take.
+    Staged,
+    /// The worktree side.
+    Changed,
+    /// Files git does not track.
+    Untracked,
+}
+
+impl Group {
+    /// The group header as the tab prints it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Staged => "STAGED",
+            Self::Changed => "CHANGES",
+            Self::Untracked => "UNTRACKED",
+        }
+    }
+}
+
+/// One row of the middle list, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// A group header (`STAGED (2)`): a target for `space`, which takes the whole group.
+    Header(Group),
+    /// A file row of a group.
+    File {
+        /// The group the row belongs to.
+        group: Group,
+        /// The row's index in that group's entries.
+        index: usize,
+    },
+    /// The `BRANCHES (n)` header: a label, not a target.
+    Branches,
+    /// A local branch, by index.
+    Branch(usize),
+    /// The remote group row (`▸ origin (3)`).
+    Origin {
+        /// The remote's index.
+        remote: usize,
+    },
+    /// A remote branch, by remote and index.
+    Remote {
+        /// The remote's index.
+        remote: usize,
+        /// The branch's index in that remote.
+        index: usize,
+    },
+    /// The `STASHES (n)` header: a label, and `space` stashes everything the tree holds.
+    Stashes,
+    /// A stash, by index.
+    Stash(usize),
+    /// The picker's first row: a new branch from the current one (named by the picker's filter).
+    NewBranch,
+    /// A row of the branch picker: a local branch, by index.
+    Pick(usize),
+    /// A blank row between the groups and the branch tree.
+    Blank,
+    /// A row of the repository list: a repository below the active folder, by index.
+    Repo(usize),
+}
+
+impl Row {
+    /// Whether the cursor may stand on this row.
+    fn selectable(self) -> bool {
+        !matches!(self, Self::Branches | Self::Blank)
+    }
+
+    /// Whether this row belongs to the branch tree.
+    fn tree(self) -> bool {
+        matches!(self, Self::Branch(_) | Self::Origin { .. } | Self::Remote { .. })
+    }
+}
+
+/// What the primary button says, and what pressing it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    /// Nothing staged and something changed: `Stage all`.
+    StageAll,
+    /// Something staged: `Commit`.
+    Commit,
+    /// Nothing staged and the branch is ahead: `Push ↑N`.
+    Push(u32),
+    /// A clean tree: the button is a spacer.
+    Blocked,
+    /// A write is in flight: `working…`.
+    Working,
+}
+
+/// One finished read of the tab's data.
+#[derive(Debug, Clone)]
+struct Read {
+    status: status::Status,
+    branches: branches::Branches,
+    /// The stash list, newest first.
+    stashes: Vec<stash::Stash>,
+    /// The last commit of the branch, for the line under the header.
+    last: Option<status::Commit>,
+    /// The graph's page, newest first.
+    graph: Vec<graph::Commit>,
+    /// The commit the page starts at (0 for a fresh read; the commits shown before it for a page on scroll).
+    graph_from: usize,
+    /// The page is full: more commits may follow it.
+    graph_more: bool,
+    /// The repositories below the session's folder, when this read scanned them (see [`Scan`]).
+    repos: Option<Scan>,
+}
+
+/// A write waiting for the operator's answer: the question the confirm box names and the choices it offers. A
+/// destructive write has one choice (`y`); a checkout of a dirty tree has two (stash, or carry).
+#[derive(Debug)]
+struct Confirm {
+    /// The question, as the box says it (`discard the changes to a.rs`).
+    question: String,
+    /// The keys that run a write, in the order the box names them.
+    options: Vec<Choice>,
+}
+
+/// One answer of the confirm box: the key that gives it, what the box calls it and the write it runs.
+#[derive(Debug)]
+struct Choice {
+    /// The key (`y`, `s`, `c`).
+    key: char,
+    /// What the box calls the answer (`deletes it`).
+    label: &'static str,
+    /// The write the answer runs.
+    act: act::Act,
+}
+
+/// The repositories below the session's folder, with the folder they were found in.
+type Scan = (PathBuf, Vec<PathBuf>);
+
+/// What a read thread found: the repository's read, or the active folder outside any repository (with the scan of the
+/// session's folder when this read made one).
+#[derive(Debug)]
+enum Landed {
+    Repo(Box<Read>),
+    Outside { dir: PathBuf, repos: Option<Scan> },
+}
+
+/// What a read thread sends back.
+type ReadResult = Result<Landed, String>;
+
+/// The Git tab. See the [module docs](self).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the tab's flags are independent one-bit states, each named after what it gates"
+)]
+pub struct GitView {
+    /// The folders the repository is resolved from (see [`repos`]); `None` until the session's folder is given.
+    sources: Option<repos::Sources>,
+    /// The repository the operator picked from the list, remembered for the session: it wins over the folders.
+    picked: Option<PathBuf>,
+    /// The active folder, when no repository holds it: the empty state names it and `I` makes a repository there.
+    outside: Option<PathBuf>,
+    /// The repositories below the session's folder, as the last scan found them (the list the picker shows).
+    repos: Vec<PathBuf>,
+    /// The folder `repos` was scanned in: the scan is kept until `R` or a change of the session's folder.
+    repos_of: Option<PathBuf>,
+    /// `R` asked for a fresh scan: the next read makes one.
+    rescan: bool,
+    /// The repository list is open (`R`) in a repository too: its rows replace the tab's.
+    repo_list_open: bool,
+    /// The last status read, `None` until one lands.
+    status: Option<status::Status>,
+    /// The last branches read.
+    branches: Option<branches::Branches>,
+    /// The red row: the last failed read or write, until the next action.
+    error: Option<String>,
+    /// The commit that just landed (`✓ committed a1b2c3d subject`), until the next action.
+    commit: Option<status::Commit>,
+    /// Set when a commit write lands: the next read fills [`GitView::commit`] in.
+    pending_commit: bool,
+    /// The stash list as last read.
+    stashes: Vec<stash::Stash>,
+    /// The open box.
+    boxed: Option<GitBox>,
+    /// The write waiting for the operator's answer, when the confirm box is up.
+    confirm: Option<Confirm>,
+    /// The branch or stash menu, open under its row.
+    menu: Option<menu::Menu<branch_ops::Action>>,
+    /// The branch picker, open from the header's branch name.
+    picker: Option<branch_ops::Picker>,
+    /// The name prompt (a new branch or a rename), open in the foot.
+    prompt: Option<branch_ops::Prompt>,
+    /// The header's branch chip at the last render, for the mouse.
+    chip: Rect,
+    /// The commit box was confirmed with `ctrl+enter`: its commit is followed by a push.
+    push_after_commit: bool,
+    /// The filter text, matched against the paths and the branch names.
+    filter: String,
+    /// The filter row has the keys (`/`), so typing goes there.
+    typing: bool,
+    /// The cursor's index into [`GitView::rows`].
+    cursor: usize,
+    /// The row the last left click landed on, and when: a second click on it soon after is a double click.
+    last_click: Option<(Row, Instant)>,
+    /// The cursor is in the branch tree (`b`).
+    branches_focus: bool,
+    /// The remote groups are expanded (`l`/`enter` on the group row).
+    remote_open: bool,
+    /// The first visible middle row.
+    scroll: usize,
+    /// The cursor must be shown at the next render (set by moves, not by the wheel).
+    follow: bool,
+    /// The rows the last render drew, with their screen row, for the mouse.
+    hits: Vec<(u16, Row)>,
+    /// The primary button's rectangle at the last render.
+    button: Rect,
+    /// The middle list's rectangle at the last render: where a menu is drawn and clicked.
+    list: Rect,
+    /// The commits the graph has read, newest first, as the pages landed.
+    graph_commits: Vec<graph::Commit>,
+    /// The commits laid out in lanes, one per `graph_commits` entry.
+    graph: Vec<graph::Node>,
+    /// The graph's filter (`F` cycles it).
+    graph_filter: graph::Filter,
+    /// The branch whose history the graph lights: a branch click sets it, a second click on it clears it. The commits
+    /// outside it are dimmed; the filter still applies.
+    graph_lit: Option<String>,
+    /// More commits follow the loaded page.
+    graph_more: bool,
+    /// A page after the loaded commits was asked for and has not landed.
+    graph_loading: bool,
+    /// The next read asks for the page after the loaded commits (set by the scroll, taken by the read).
+    graph_want_more: bool,
+    /// The graph has the keys (`g`): its cursor moves, `enter` opens a commit.
+    graph_focus: bool,
+    /// The search text of the graph, matched against the subject, the author and the hashes.
+    graph_search: String,
+    /// The search row has the keys (`/` in the graph).
+    graph_typing: bool,
+    /// The glyph set of the tab's marks (the chip, the graph's dots and rule), from the strip's icon mode.
+    icons: IconMode,
+    /// The graph's cursor, an index into the shown commits.
+    graph_cursor: usize,
+    /// The first shown graph row.
+    graph_scroll: usize,
+    /// The graph block's height in rows (its rule included), remembered for the session; 0 is the default share.
+    graph_rows: u16,
+    /// The split rule is being dragged with the mouse.
+    dragging: bool,
+    /// The graph block's rectangle at the last render, for the mouse and the wheel.
+    graph_area: Rect,
+    /// The rows the last render drew for the graph, with their screen row: the index is into the shown commits.
+    graph_hits: Vec<(u16, usize)>,
+    /// The picture the commit column draws through, when `SPIDAIR_GIT_GRAPH=image` asked for it and the terminal shows
+    /// kitty or sixel pictures (see [`GitView::set_graph_images`]).
+    graph_image: Option<ImageView>,
+    /// What the picture on screen was drawn for (see `graph_image::picture_key`).
+    graph_image_key: Option<u64>,
+    /// Whether `SPIDAIR_GIT_GRAPH=image` asks for the image graph, read once when the view is made.
+    graph_image_wanted: bool,
+    /// The request a key left for the app ([`ViewRequest`]).
+    request: Option<ViewRequest>,
+    read_tx: Sender<ReadResult>,
+    read_rx: Receiver<ReadResult>,
+    /// A read thread runs.
+    reading: bool,
+    /// Another read was asked for while one ran.
+    again: bool,
+    done_tx: Sender<act::Done>,
+    done_rx: Receiver<act::Done>,
+    /// The write in flight (one at a time).
+    running: Option<act::Act>,
+    /// The push or pull summary read of the open box.
+    summary: Option<Receiver<Result<status::Summary, String>>>,
+    /// When the 2 s poll next fires.
+    poll_at: Option<Instant>,
+}
+
+impl GitView {
+    /// An empty view: nothing read, no folder, no box.
+    #[must_use]
+    pub fn new() -> Self {
+        let (read_tx, read_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        Self {
+            sources: None,
+            picked: None,
+            outside: None,
+            repos: Vec::new(),
+            repos_of: None,
+            rescan: false,
+            repo_list_open: false,
+            status: None,
+            branches: None,
+            error: None,
+            commit: None,
+            pending_commit: false,
+            stashes: Vec::new(),
+            boxed: None,
+            confirm: None,
+            menu: None,
+            picker: None,
+            prompt: None,
+            chip: Rect::default(),
+            push_after_commit: false,
+            filter: String::new(),
+            typing: false,
+            cursor: 0,
+            last_click: None,
+            branches_focus: false,
+            remote_open: false,
+            scroll: 0,
+            follow: true,
+            hits: Vec::new(),
+            button: Rect::default(),
+            list: Rect::default(),
+            graph_commits: Vec::new(),
+            graph: Vec::new(),
+            graph_filter: graph::Filter::All,
+            graph_lit: None,
+            graph_more: false,
+            graph_loading: false,
+            graph_want_more: false,
+            graph_focus: false,
+            graph_search: String::new(),
+            graph_typing: false,
+            icons: IconMode::Unicode,
+            graph_cursor: 0,
+            graph_scroll: 0,
+            graph_rows: 0,
+            dragging: false,
+            graph_area: Rect::default(),
+            graph_hits: Vec::new(),
+            graph_image: None,
+            graph_image_key: None,
+            graph_image_wanted: std::env::var(graph_image::GRAPH_ENV).is_ok_and(|value| value == "image"),
+            request: None,
+            read_tx,
+            read_rx,
+            reading: false,
+            again: false,
+            done_tx,
+            done_rx,
+            running: None,
+            summary: None,
+            poll_at: None,
+        }
+    }
+
+    /// The folders the repository is resolved from. A change re-reads; a new session folder forgets the picked
+    /// repository. The read that lands decides what the tab shows (see [`GitView::apply_read`]).
+    pub(crate) fn set_sources(&mut self, sources: repos::Sources) {
+        if self.sources.as_ref() == Some(&sources) {
+            return;
+        }
+        if self.sources.as_ref().is_none_or(|old| old.session != sources.session) {
+            self.picked = None;
+        }
+        self.sources = Some(sources);
+        // The next poll (or the tab's own refresh when it is shown) reads the new folders.
+        self.poll_at = None;
+    }
+
+    /// Queues a read of the status and the branches: it runs on a thread and lands in [`GitView::tick`]. Never blocks;
+    /// nothing happens without a folder.
+    pub fn refresh(&mut self) {
+        self.poll_at = None;
+        if self.sources.is_none() {
+            return;
+        }
+        if self.reading {
+            self.again = true;
+        } else {
+            self.start_read();
+        }
+    }
+
+    /// Advances the view to `now`: drains the read and write channels, applies what landed, starts the 2 s poll while
+    /// the tab is `shown`, and reports whether the screen must be drawn again.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
+        let mut redraw = self.drain_reads(now);
+        redraw |= self.drain_summary();
+        redraw |= self.drain_writes();
+        self.start_pending();
+        redraw | self.poll(now, shown)
+    }
+
+    /// When the view next wants a tick at `now` while its tab is `shown`: the 2 s poll deadline, or a short one while a
+    /// read or a write is in flight (its result waits for the next tick). `None` when the tab is not shown.
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        if !shown || self.sources.is_none() {
+            return None;
+        }
+        if self.in_flight() {
+            return Some(now + DRAIN);
+        }
+        Some(self.poll_at.unwrap_or(now + POLL).max(now))
+    }
+
+    /// How many files are changed (staged, changed or untracked, each counted once): the tab is wanted when it has
+    /// content.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.status.as_ref().map_or(0, status::Status::changed_files)
+    }
+
+    /// Whether a read or a write is in flight.
+    fn in_flight(&self) -> bool {
+        self.reading || self.again || self.running.is_some() || self.summary.is_some()
+    }
+
+    /// Starts a read of the folders, if there are any.
+    fn start_read(&mut self) {
+        let Some(sources) = self.sources.clone() else {
+            return;
+        };
+        self.reading = true;
+        self.again = false;
+        let query = self.graph_query();
+        let picked = self.picked.clone();
+        let scan_due = self.rescan || self.repos_of.as_ref() != Some(&sources.session);
+        let list_open = self.repo_list_open;
+        let tx = self.read_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(read_all(&sources, picked.as_deref(), scan_due, list_open, &query));
+        });
+    }
+
+    /// Starts a read that was asked for while one was in flight.
+    fn start_pending(&mut self) {
+        if self.again && !self.reading && self.sources.is_some() {
+            self.start_read();
+        }
+    }
+
+    /// Drains the read channel; reports whether anything landed.
+    fn drain_reads(&mut self, now: Instant) -> bool {
+        let mut redraw = false;
+        while let Ok(result) = self.read_rx.try_recv() {
+            self.reading = false;
+            self.poll_at = Some(now + POLL);
+            redraw |= match result {
+                Ok(Landed::Repo(read)) => self.apply_read(*read),
+                Ok(Landed::Outside { dir, repos }) => self.apply_outside(dir, repos),
+                Err(error) => {
+                    let changed = self.error.as_ref() != Some(&error);
+                    self.error = Some(error);
+                    changed
+                }
+            };
+        }
+        redraw
+    }
+
+    /// Whether the tab shows `read` already: a poll that found the same repository, branches, stashes, last commit and
+    /// graph page changes nothing on screen, so it is not drawn again.
+    fn shows(&self, read: &Read) -> bool {
+        self.outside.is_none()
+            && self.status.as_ref() == Some(&read.status)
+            && self.branches.as_ref() == Some(&read.branches)
+            && self.stashes == read.stashes
+            && (!self.pending_commit || self.commit == read.last)
+            && read.repos.is_none()
+            && !self.graph_loading
+            && self.graph_more == read.graph_more
+            && if read.graph_from == 0 {
+                self.graph_commits == read.graph
+            } else {
+                read.graph.is_empty()
+            }
+    }
+
+    /// Applies a read of a repository; a failed read keeps what was there. A different repository than the one shown
+    /// starts its cursor, graph and scroll afresh. True when the tab must be drawn again.
+    fn apply_read(&mut self, read: Read) -> bool {
+        let changed = !self.shows(&read);
+        if self.pending_commit {
+            self.commit = read.last;
+            self.pending_commit = false;
+        }
+        self.outside = None;
+        self.adopt_scan(read.repos);
+        if self.status.as_ref().map(|status| &status.repo) != Some(&read.status.repo) {
+            self.cursor = 0;
+            self.scroll = 0;
+            self.graph_commits.clear();
+            self.graph_cursor = 0;
+            self.graph_scroll = 0;
+        }
+        self.status = Some(read.status);
+        self.branches = Some(read.branches);
+        self.stashes = read.stashes;
+        // A page on scroll lands after the commits it continues; one that no longer fits the loaded list is stale.
+        if read.graph_from == 0 {
+            self.graph_commits = read.graph;
+        } else if read.graph_from == self.graph_commits.len() {
+            self.graph_commits.extend(read.graph);
+        }
+        self.graph = graph::layout(&self.graph_commits);
+        self.graph_more = read.graph_more;
+        self.graph_loading = false;
+        changed
+    }
+
+    /// Applies a read that found no repository: the empty state names `dir` and lists `repos`. True when the tab must
+    /// be drawn again (the empty state was not shown already).
+    fn apply_outside(&mut self, dir: PathBuf, repos: Option<Scan>) -> bool {
+        let changed = repos.is_some()
+            || self.outside.as_ref() != Some(&dir)
+            || self.status.is_some()
+            || self.branches.is_some()
+            || !self.stashes.is_empty()
+            || self.commit.is_some()
+            || self.pending_commit
+            || !self.graph_commits.is_empty()
+            || self.graph_more
+            || self.graph_loading;
+        if let Some(scan) = repos {
+            self.adopt_scan(Some(scan));
+        }
+        self.status = None;
+        self.branches = None;
+        self.stashes.clear();
+        self.commit = None;
+        self.pending_commit = false;
+        self.graph_commits.clear();
+        self.graph.clear();
+        self.graph_more = false;
+        self.graph_loading = false;
+        self.outside = Some(dir);
+        changed
+    }
+
+    /// Takes a scan of the session's folder: the picker lists it until the next `R` or folder change.
+    fn adopt_scan(&mut self, scan: Option<Scan>) {
+        if let Some((folder, repos)) = scan {
+            self.repos = repos;
+            self.repos_of = Some(folder);
+            self.rescan = false;
+        }
+    }
+
+    /// Drains the box's summary read, if one is open.
+    fn drain_summary(&mut self) -> bool {
+        let Some(rx) = self.summary.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                if let Some(boxed) = &mut self.boxed {
+                    boxed.set_summary(result);
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => {
+                self.summary = Some(rx);
+                false
+            }
+            Err(TryRecvError::Disconnected) => true,
+        }
+    }
+
+    /// Drains the write channel; reports whether anything landed.
+    fn drain_writes(&mut self) -> bool {
+        let mut redraw = false;
+        while let Ok(done) = self.done_rx.try_recv() {
+            self.running = None;
+            redraw = true;
+            if let Some(boxed) = &mut self.boxed {
+                boxed.set_working(false);
+            }
+            match done.result {
+                Ok(_) => self.write_landed(&done.act),
+                Err(message) => self.write_failed(&done.act, &message),
+            }
+        }
+        redraw
+    }
+
+    /// A write succeeded: the box closes, the next read shows the new state (and the commit that landed).
+    fn write_landed(&mut self, act: &act::Act) {
+        self.boxed = None;
+        self.pending_commit = matches!(act, act::Act::Commit { .. });
+        if self.pending_commit && std::mem::take(&mut self.push_after_commit) {
+            self.start(Some(act::Act::Push));
+        }
+        self.again = true;
+    }
+
+    /// A write failed: the state stays as it was, the red row and the open box both carry the message.
+    fn write_failed(&mut self, act: &act::Act, message: &str) {
+        let text = format!("`git {}` failed: {message}", act.name());
+        self.error = Some(text.clone());
+        if let Some(boxed) = &mut self.boxed {
+            boxed.set_error(text);
+        }
+    }
+
+    /// Starts the 2 s poll when it is due and the tab is `shown` and idle. True only when the screen changes: a read
+    /// that starts draws nothing but the first load's shimmer (the landed read says whether anything changed).
+    fn poll(&mut self, now: Instant, shown: bool) -> bool {
+        if !shown || self.sources.is_none() || self.in_flight() {
+            return false;
+        }
+        if self.poll_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.poll_at = Some(now + POLL);
+        self.start_read();
+        self.status.is_none()
+    }
+}
+
+/// Reads everything the tab shows, in the order the calls need: the status names the repository the branches and the
+/// last commit are read in. Outside any repository it finds nothing but the folder's repositories.
+fn read_all(
+    sources: &repos::Sources,
+    picked: Option<&Path>,
+    scan_due: bool,
+    list_open: bool,
+    query: &graph::Query,
+) -> ReadResult {
+    let Some(repo) = repos::resolve(sources, picked) else {
+        return Ok(Landed::Outside {
+            dir: sources.active().to_path_buf(),
+            repos: scan_due.then(|| scan_of(sources)),
+        });
+    };
+    let status = status::read(&repo)?;
+    let branches = branches::read(&status.repo).unwrap_or_default();
+    let stashes = stash::read(&status.repo).unwrap_or_default();
+    let last = status::last_commit(&status.repo);
+    let remotes: Vec<String> = branches.remotes.iter().map(|remote| remote.name.clone()).collect();
+    let page = graph::read(&status.repo, query, &remotes).unwrap_or_default();
+    let graph_more = page.len() == query.count;
+    let repos = (scan_due && list_open).then(|| scan_of(sources));
+    Ok(Landed::Repo(Box::new(Read {
+        status,
+        branches,
+        stashes,
+        last,
+        graph: page,
+        graph_from: query.skip,
+        graph_more,
+        repos,
+    })))
+}
+
+/// The commit graph of the repository at `repo` (its first `rows` commits, all branches) as PNG bytes: one lane of
+/// `cell.0` pixels per column and one row of `cell.1` pixels per commit (see [`graph_image`]). The trial's `--png`.
+///
+/// # Errors
+///
+/// When git fails to list the commits or the PNG cannot be encoded.
+pub fn graph_png(repo: &Path, rows: usize, cell: (u32, u32)) -> Result<Vec<u8>, String> {
+    let remotes: Vec<String> = branches::read(repo)
+        .unwrap_or_default()
+        .remotes
+        .iter()
+        .map(|remote| remote.name.clone())
+        .collect();
+    let query = graph::Query {
+        filter: graph::Filter::All,
+        count: rows,
+        skip: 0,
+        lit: None,
+    };
+    let commits = graph::read(repo, &query, &remotes)?;
+    let nodes = graph::layout(&commits);
+    let rows: Vec<&graph::Node> = nodes.iter().collect();
+    graph_image::encode_png(&graph_image::render(
+        &rows,
+        graph_image::lane_count(&nodes),
+        cell.0,
+        cell.1,
+    ))
+}
+
+impl Default for GitView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The repositories below the session's folder, as a scan of it.
+fn scan_of(sources: &repos::Sources) -> Scan {
+    (sources.session.clone(), repos::child_repos(&sources.session))
+}

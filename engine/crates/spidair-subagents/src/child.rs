@@ -1,0 +1,1227 @@
+//! One child `spidair` process speaking Pi's RPC JSON-lines protocol.
+//!
+//! Commands go to the child's stdin as JSON lines; events and responses come back on stdout. A reader task turns them
+//! into [`ChildEvent`]s, answers extension dialogs with "cancelled" (a child has no user to ask) and reports the exit.
+//! A writer task owns stdin, so no caller ever blocks on a child that does not read.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Deserialize as _;
+use serde_json::{Value, json};
+use spidair_proctree::ProcessTree;
+use spidair_types::ThinkingLevel;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::model::{AgentDef, ChildEvent, Error, PromptMode, Result, RunNode};
+use crate::platform;
+
+/// Bytes of stderr kept for [`ChildEvent::Exited`].
+const STDERR_TAIL: usize = 2048;
+/// How long [`Child::stop`] waits for a clean exit before it sends SIGTERM to the process group.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long [`Child::stop`] waits after SIGTERM before it kills the process group.
+const TERM_GRACE: Duration = Duration::from_secs(1);
+/// How long stdout and stderr are still read after the process exited (a descendant may hold them open).
+const DRAIN: Duration = Duration::from_millis(200);
+/// Extension UI methods that wait for an answer; all others are fire-and-forget.
+const DIALOGS: [&str; 4] = ["select", "confirm", "input", "editor"];
+
+/// How to start a child: program, arguments, extra environment and working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCommand {
+    /// The executable.
+    pub program: PathBuf,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Extra environment variables.
+    pub env: Vec<(String, String)>,
+    /// Working directory.
+    pub cwd: PathBuf,
+}
+
+/// This executable, for starting children. When the binary was replaced on disk while this process runs (a rebuild
+/// installed over it), Linux reports `<path> (deleted)`: the children then start from `/proc/self/exe`, the running
+/// binary's own inode, so they are the same version as their parent and still start at all (2026-11-29: every spawn of
+/// a long lead failed with "cannot start .../spidair-rust (deleted)" after a rebuild).
+pub fn self_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(running_exe(exe, Path::new("/proc/self/exe")))
+}
+
+/// `exe`, or `proc_exe` when `exe` is a replaced binary (`... (deleted)`) and `proc_exe` exists.
+fn running_exe(exe: PathBuf, proc_exe: &Path) -> PathBuf {
+    let replaced = exe.to_string_lossy().ends_with(" (deleted)");
+    if cfg!(target_os = "linux") && replaced && proc_exe.exists() {
+        proc_exe.to_owned()
+    } else {
+        exe
+    }
+}
+
+/// Whether `name` is one of herdr's pane variables (`HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`, ...).
+fn is_herdr_var(name: &str) -> bool {
+    name.starts_with("HERDR_")
+}
+
+/// The command line for a child running `agent` in RPC mode.
+///
+/// `program` is the executable followed by leading arguments (e.g. `["node", "cli.js"]`); empty means this
+/// executable. `model` overrides the agent's model. Project context files are disabled with Pi's `--no-context-files`.
+/// The child keeps its conversation in `session` (`--session`, created on first use, reopened on a later run), so a
+/// finished run can be revived from it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the child's command line is its agent, model, thinking level, cwd, environment and session"
+)]
+pub fn command_for(
+    program: &[String],
+    agent: &AgentDef,
+    model: Option<&str>,
+    thinking: Option<ThinkingLevel>,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    session: &Path,
+) -> Result<ChildCommand> {
+    let (program, mut args) = match program.split_first() {
+        Some((first, rest)) => (PathBuf::from(first), rest.to_vec()),
+        None => (self_exe()?, Vec::new()),
+    };
+    args.extend(["--mode", "rpc"].map(String::from));
+    let mut flag = |name: &str, value: &str| args.extend([name.to_owned(), value.to_owned()]);
+    flag("--session", &session.to_string_lossy());
+    if let Some(model) = model.or(agent.model.as_deref()) {
+        flag("--model", model);
+    }
+    if let Some(thinking) = thinking {
+        flag("--thinking", thinking.as_str());
+    }
+    if let Some(tools) = &agent.tools {
+        flag("--tools", &tools.join(","));
+    }
+    // Every child's prompt starts with the `<active_agent>` tag (Node's `taggedPrompt`); the role-bash guard reads it.
+    let tagged = format!(
+        "<active_agent name=\"{}\"/>\n\n{}",
+        escape_xml_attr(&agent.name),
+        agent.prompt
+    );
+    match agent.system_prompt_mode {
+        PromptMode::Replace => flag("--system-prompt", &tagged),
+        PromptMode::Append => flag("--append-system-prompt", &tagged),
+    }
+    if !agent.inherit_skills {
+        args.push("--no-skills".into());
+    }
+    if !agent.inherit_project_context {
+        args.push("--no-context-files".into());
+    }
+    Ok(ChildCommand {
+        program,
+        args,
+        env,
+        cwd: cwd.to_path_buf(),
+    })
+}
+
+/// Escapes an attribute value exactly as Node's `escapeXmlAttr` (pi-subagents `child-launch.js`) does.
+fn escape_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Exit code once the process has exited (`Some(None)` when killed by a signal).
+type ExitState = Option<Option<i32>>;
+
+/// A running child process. Dropping it kills the child's process group.
+#[derive(Debug)]
+pub struct Child {
+    /// Lines for the writer task; `None` once stdin is closed.
+    commands: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    pid: u32,
+    exit: watch::Receiver<ExitState>,
+    /// The child's process tree: killed on stop or drop, released when the child exits on its own.
+    tree: Arc<Mutex<ProcessTree>>,
+    /// Dropped with the `Child`: tells the wait task to kill the group.
+    _kill: oneshot::Sender<()>,
+}
+
+impl Child {
+    /// Starts the child in its own process group. Events arrive on the returned receiver, ending with
+    /// [`ChildEvent::Exited`]. Every stdout line is appended to `events_log` when given.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "spawns tasks, so callers must be on a tokio runtime"
+    )]
+    pub async fn spawn(
+        cmd: ChildCommand,
+        events_log: Option<PathBuf>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
+        // A missing working directory fails the spawn with the OS error on the binary, which blames the wrong file.
+        if !cmd.cwd.is_dir() {
+            return Err(Error::Child(format!(
+                "working directory does not exist: {}",
+                cmd.cwd.display()
+            )));
+        }
+        let mut command = Command::new(&cmd.program);
+        command
+            .args(&cmd.args)
+            .envs(cmd.env.iter().filter(|(k, _)| !is_herdr_var(k)).map(|(k, v)| (k, v)))
+            .current_dir(&cmd.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // The inherited HERDR_* variables name the parent's pane: a child must not report to it or release it.
+        for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(is_herdr_var)) {
+            command.env_remove(key);
+        }
+        platform::own_group(&mut command);
+        let mut process = command
+            .spawn()
+            .map_err(|e| Error::Child(format!("cannot start {}: {e}", cmd.program.display())))?;
+        let (Some(pid), Some(stdin), Some(stdout), Some(stderr)) = (
+            process.id(),
+            process.stdin.take(),
+            process.stdout.take(),
+            process.stderr.take(),
+        ) else {
+            return Err(Error::Child("child has no pid or stdio".into()));
+        };
+        let tree = Arc::new(Mutex::new(ProcessTree::assign(Some(pid))));
+        let log = events_log.map(|path| platform::EventLog::open(&path)).transpose()?;
+        let (commands, lines) = mpsc::unbounded_channel();
+        tokio::spawn(write(stdin, lines));
+        let (exit_tx, exit) = watch::channel(None);
+        let (kill, killed) = oneshot::channel();
+        tokio::spawn(wait(process, pid, killed, exit_tx, Arc::clone(&tree)));
+        let (tail_tx, tail) = watch::channel(Vec::new());
+        tokio::spawn(stderr_tail(stderr, tail_tx));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reader = Reader {
+            replies: commands.downgrade(),
+            log,
+            tx,
+            last: None,
+        };
+        tokio::spawn(reader.run(stdout, tail, exit.clone()));
+        let child = Self {
+            commands: Mutex::new(Some(commands)),
+            pid,
+            exit,
+            tree,
+            _kill: kill,
+        };
+        Ok((child, rx))
+    }
+
+    /// Stops the child: abort, close stdin and wait up to [`STOP_GRACE`] for it to exit; then SIGTERM its process
+    /// group, and SIGKILL it after another [`TERM_GRACE`].
+    pub async fn stop(&self) {
+        let _ = self.send(&json!({"type": "abort"}));
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut exit = self.exit.clone();
+        if exited(&mut exit, STOP_GRACE).await {
+            return;
+        }
+        signal(platform::term_group, self.pid).await;
+        if exited(&mut exit, TERM_GRACE).await {
+            return;
+        }
+        kill_tree(self.pid, &self.tree).await;
+        let _ = exit.wait_for(Option::is_some).await;
+    }
+
+    /// Process id (also the process group id on unix).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Queues one JSON line for the child's stdin.
+    fn send(&self, value: &Value) -> Result<()> {
+        let commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+        let sent = commands.as_ref().map(|c| c.send(line(value)));
+        sent.and_then(std::result::Result::ok)
+            .ok_or_else(|| Error::Child("stdin is closed".into()))
+    }
+}
+
+#[expect(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    reason = "async API: commands are queued, callers await them"
+)]
+impl Child {
+    /// Sends a prompt.
+    pub async fn prompt(&self, text: &str) -> Result<()> {
+        self.send(&json!({"type": "prompt", "message": text}))
+    }
+
+    /// Sends a steering message for the running turn.
+    pub async fn steer(&self, text: &str) -> Result<()> {
+        self.send(&json!({"type": "steer", "message": text}))
+    }
+
+    /// Aborts the running turn; the child stays alive.
+    pub async fn abort(&self) -> Result<()> {
+        self.send(&json!({"type": "abort"}))
+    }
+}
+
+/// `value` as one JSON line.
+fn line(value: &Value) -> String {
+    let mut line = value.to_string();
+    line.push('\n');
+    line
+}
+
+/// Writes queued lines to the child's stdin; closes it when all senders are gone or a write fails.
+async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<String>) {
+    while let Some(line) = lines.recv().await {
+        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs a blocking group signal off the async runtime.
+async fn signal(send: fn(u32), pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || send(pid)).await;
+}
+
+/// Kills the child's tree off the async runtime (unix: SIGKILL to the group; Windows: the Job Object).
+async fn kill_tree(pid: u32, tree: &Arc<Mutex<ProcessTree>>) {
+    let tree = Arc::clone(tree);
+    let _ = tokio::task::spawn_blocking(move || {
+        platform::kill_group(pid, &tree.lock().unwrap_or_else(PoisonError::into_inner));
+    })
+    .await;
+}
+
+/// The child exited on its own: what it left behind keeps running, as on unix.
+fn release(tree: &Mutex<ProcessTree>) {
+    tree.lock().unwrap_or_else(PoisonError::into_inner).release();
+}
+
+/// Waits for the process to exit, or kills its group when the [`Child`] is dropped first.
+async fn wait(
+    mut process: tokio::process::Child,
+    pid: u32,
+    killed: oneshot::Receiver<()>,
+    exit: watch::Sender<ExitState>,
+    tree: Arc<Mutex<ProcessTree>>,
+) {
+    let status = tokio::select! {
+        status = process.wait() => {
+            release(&tree);
+            status
+        }
+        _ = killed => {
+            kill_tree(pid, &tree).await;
+            process.wait().await
+        }
+    };
+    exit.send_replace(Some(status.ok().and_then(|s| s.code())));
+}
+
+/// Reads stderr to the end, keeping its last [`STDERR_TAIL`] bytes in `tail`.
+async fn stderr_tail(mut stderr: ChildStderr, tail: watch::Sender<Vec<u8>>) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+        tail.send_modify(|tail| {
+            tail.extend_from_slice(&buf[..n]);
+            let excess = tail.len().saturating_sub(STDERR_TAIL);
+            tail.drain(..excess);
+        });
+    }
+}
+
+/// Whether the process exits within `grace`.
+async fn exited(exit: &mut watch::Receiver<ExitState>, grace: Duration) -> bool {
+    tokio::time::timeout(grace, exit.wait_for(Option::is_some))
+        .await
+        .is_ok()
+}
+
+/// The exit code once the process has exited.
+async fn exit_code(exit: &mut watch::Receiver<ExitState>) -> Option<i32> {
+    exit.wait_for(Option::is_some).await.ok().and_then(|s| (*s).flatten())
+}
+
+/// Turns the child's stdout into events.
+struct Reader {
+    /// Queue to the child's stdin; weak, so that it does not keep stdin open.
+    replies: mpsc::WeakUnboundedSender<String>,
+    log: Option<platform::EventLog>,
+    tx: mpsc::UnboundedSender<ChildEvent>,
+    /// Last assistant message of the run's final `agent_end`, reported on `agent_settled`.
+    last: Option<Value>,
+}
+
+impl Reader {
+    /// Reads stdout until EOF, or until the process exited and [`DRAIN`] passed (a descendant may keep stdout open),
+    /// then reports the exit.
+    async fn run(
+        mut self,
+        stdout: ChildStdout,
+        mut tail: watch::Receiver<Vec<u8>>,
+        mut exit: watch::Receiver<ExitState>,
+    ) {
+        let mut stdout = BufReader::new(stdout);
+        let code = {
+            let mut read = std::pin::pin!(self.read(&mut stdout));
+            let exited = tokio::select! {
+                () = &mut read => None,
+                code = exit_code(&mut exit) => Some(code),
+            };
+            match exited {
+                Some(code) => {
+                    let _ = tokio::time::timeout(DRAIN, read).await;
+                    code
+                }
+                None => exit_code(&mut exit).await,
+            }
+        };
+        let _ = tokio::time::timeout(DRAIN, async { while tail.changed().await.is_ok() {} }).await;
+        let stderr_tail = String::from_utf8_lossy(&tail.borrow()).into_owned();
+        self.emit(ChildEvent::Exited { code, stderr_tail });
+    }
+
+    async fn read(&mut self, stdout: &mut BufReader<ChildStdout>) {
+        let mut line = Vec::new();
+        while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+            self.line(&line);
+            line.clear();
+        }
+    }
+
+    fn line(&mut self, raw: &[u8]) {
+        if let Some(log) = &mut self.log {
+            let _ = log.write_line(raw);
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        if let (Some(reply), Some(replies)) = (self.handle(&value), self.replies.upgrade()) {
+            let _ = replies.send(line(&reply));
+        }
+    }
+
+    fn emit(&self, event: ChildEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    /// Emits the events for one stdout message; returns the reply to send, if any.
+    fn handle(&mut self, v: &Value) -> Option<Value> {
+        match v["type"].as_str()? {
+            "tool_execution_start" => self.tool_start(v["toolName"].as_str().unwrap_or_default(), &v["args"]),
+            "tool_execution_update" if v["toolName"] == "subagent" => self.subtree(&v["partialResult"]),
+            "tool_execution_end" if v["toolName"] == "subagent" => self.subtree(&v["result"]),
+            "message_end" if v["message"]["role"] == "assistant" => {
+                // This message's tokens: the tree adds them up (a running total here was added again there). The cost
+                // is output, fresh input and cache writes; cache reads are counted apart.
+                let usage = &v["message"]["usage"];
+                let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+                let tokens = count("output") + count("input") + count("cacheWrite");
+                self.emit(ChildEvent::Usage {
+                    tokens,
+                    cache_read: count("cacheRead"),
+                });
+                let text = text(&v["message"]);
+                if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                    self.emit(ChildEvent::Activity(clip(first, 120)));
+                }
+            }
+            "turn_end" => self.emit(ChildEvent::TurnEnd),
+            // One prompt can end several agent runs (auto-retry, compaction, queued messages); the last one counts.
+            "agent_end" if v["willRetry"] != true => self.last = last_assistant(&v["messages"]),
+            "agent_settled" => {
+                let last = self.last.take();
+                self.emit(idle(last));
+            }
+            "response" if v["success"] == false => {
+                let error = v["error"].as_str().unwrap_or_default();
+                match v["command"].as_str() {
+                    Some("prompt") => self.emit(ChildEvent::Idle {
+                        text: error.to_owned(),
+                        is_error: true,
+                    }),
+                    Some("steer") => self.emit(ChildEvent::Activity(format!("steer rejected: {error}"))),
+                    _ => {}
+                }
+            }
+            // A prompt handled at once (e.g. an extension command) starts no run, so no agent_settled follows.
+            "response" if v["command"] == "prompt" && v["data"]["disposition"] == "handled" => self.emit(idle(None)),
+            "extension_ui_request" if DIALOGS.contains(&v["method"].as_str().unwrap_or_default()) => {
+                return Some(json!({"type": "extension_ui_response", "id": v["id"], "cancelled": true}));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Emits the run tree in the `details.runs` of a `subagent` tool result, if any.
+    fn subtree(&self, result: &Value) {
+        if let Ok(runs) = Vec::<RunNode>::deserialize(&result["details"]["runs"]) {
+            self.emit(ChildEvent::Subtree(runs));
+        }
+    }
+
+    fn tool_start(&self, tool: &str, args: &Value) {
+        self.emit(ChildEvent::ToolCall);
+        self.emit(ChildEvent::Activity(format!("{tool} {}", clip(&args.to_string(), 80))));
+        let asks = matches!(args["reason"].as_str(), Some("need_decision" | "interview_request"));
+        if tool == "contact_supervisor" && asks {
+            let message = args["message"].as_str().unwrap_or_default();
+            self.emit(ChildEvent::Question(message.to_owned()));
+        }
+    }
+}
+
+/// The last assistant message in an `agent_end`'s messages.
+fn last_assistant(messages: &Value) -> Option<Value> {
+    let messages = messages.as_array()?;
+    messages.iter().rev().find(|m| m["role"] == "assistant").cloned()
+}
+
+/// The idle event for a settled run: the last assistant message's text and whether it ended in an error.
+fn idle(last: Option<Value>) -> ChildEvent {
+    let Some(last) = last else {
+        return ChildEvent::Idle {
+            text: String::new(),
+            is_error: false,
+        };
+    };
+    let is_error = last["stopReason"] == "error";
+    let mut text = text(&last);
+    if is_error && text.is_empty() {
+        last["errorMessage"].as_str().unwrap_or_default().clone_into(&mut text);
+    }
+    ChildEvent::Idle { text, is_error }
+}
+
+/// Text blocks of a message, joined with newlines.
+fn text(message: &Value) -> String {
+    let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let texts: Vec<&str> = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    texts.join("\n")
+}
+
+/// At most `max` chars of `s`.
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_starts_children_from_the_running_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_exe = dir.path().join("exe");
+        std::fs::write(&proc_exe, "x").unwrap();
+        let live = PathBuf::from("/opt/spidair");
+        assert_eq!(running_exe(live.clone(), &proc_exe), live);
+        let gone = PathBuf::from("/opt/spidair (deleted)");
+        let want = if cfg!(target_os = "linux") {
+            proc_exe.clone()
+        } else {
+            gone.clone()
+        };
+        assert_eq!(running_exe(gone, &proc_exe), want);
+        let missing = PathBuf::from("/opt/x (deleted)");
+        assert_eq!(running_exe(missing.clone(), &dir.path().join("none")), missing);
+    }
+    use std::io::BufRead as _;
+    use std::time::Instant;
+
+    fn agent() -> AgentDef {
+        AgentDef {
+            name: "w".into(),
+            prompt: "be brief".into(),
+            inherit_project_context: true,
+            inherit_skills: true,
+            ..AgentDef::default()
+        }
+    }
+
+    fn args(program: &[&str], agent: &AgentDef, model: Option<&str>, thinking: Option<ThinkingLevel>) -> Vec<String> {
+        let program: Vec<String> = program.iter().map(|s| (*s).to_owned()).collect();
+        command_for(
+            &program,
+            agent,
+            model,
+            thinking,
+            Path::new("/w"),
+            vec![],
+            Path::new("/s.jsonl"),
+        )
+        .unwrap()
+        .args
+    }
+
+    #[test]
+    fn command_for_default_agent() {
+        let cmd = command_for(
+            &[],
+            &agent(),
+            None,
+            None,
+            Path::new("/w"),
+            vec![("A".into(), "1".into())],
+            Path::new("/s.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(cmd.program, std::env::current_exe().unwrap());
+        assert_eq!(cmd.cwd, PathBuf::from("/w"));
+        assert_eq!(cmd.env, vec![("A".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            cmd.args,
+            [
+                "--mode",
+                "rpc",
+                "--session",
+                "/s.jsonl",
+                "--append-system-prompt",
+                "<active_agent name=\"w\"/>\n\nbe brief"
+            ]
+        );
+    }
+
+    #[test]
+    fn command_for_all_flags() {
+        let a = AgentDef {
+            model: Some("a/m1".into()),
+            tools: Some(vec!["read".into(), "bash".into()]),
+            system_prompt_mode: PromptMode::Replace,
+            inherit_project_context: false,
+            inherit_skills: false,
+            ..agent()
+        };
+        let got = args(&["node", "cli.js"], &a, None, Some(ThinkingLevel::High));
+        let want = [
+            "cli.js",
+            "--mode",
+            "rpc",
+            "--session",
+            "/s.jsonl",
+            "--model",
+            "a/m1",
+            "--thinking",
+            "high",
+            "--tools",
+            "read,bash",
+            "--system-prompt",
+            "<active_agent name=\"w\"/>\n\nbe brief",
+            "--no-skills",
+            "--no-context-files",
+        ];
+        assert_eq!(got, want);
+        let cmd = command_for(
+            &["node".into()],
+            &a,
+            None,
+            None,
+            Path::new("/w"),
+            vec![],
+            Path::new("/s.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(cmd.program, PathBuf::from("node"));
+        assert_eq!(args(&["x"], &a, Some("b/m2"), None)[5], "b/m2", "explicit model wins");
+    }
+
+    #[test]
+    fn command_for_append_with_prompt_tags_it() {
+        let got = args(&["x"], &agent(), None, None);
+        let value = &got[got.len() - 1];
+        assert_eq!(got[got.len() - 2], "--append-system-prompt");
+        assert!(value.starts_with("<active_agent name=\"w\"/>\n\n"), "{value}");
+        assert!(value.ends_with("be brief"), "{value}");
+    }
+
+    #[test]
+    fn command_for_append_with_empty_prompt_still_passes_the_tag() {
+        let a = AgentDef {
+            prompt: String::new(),
+            ..agent()
+        };
+        assert_eq!(
+            args(&["x"], &a, None, None),
+            [
+                "--mode",
+                "rpc",
+                "--session",
+                "/s.jsonl",
+                "--append-system-prompt",
+                "<active_agent name=\"w\"/>\n\n"
+            ]
+        );
+    }
+
+    #[test]
+    fn command_for_replace_tags_the_prompt() {
+        let a = AgentDef {
+            system_prompt_mode: PromptMode::Replace,
+            ..agent()
+        };
+        let got = args(&["x"], &a, None, None);
+        assert_eq!(got[4], "--system-prompt");
+        assert!(got[5].starts_with("<active_agent name=\"w\"/>\n\n"), "{}", got[5]);
+        assert!(got[5].ends_with("be brief"));
+    }
+
+    #[test]
+    fn command_for_escapes_the_agent_name_like_node() {
+        let a = AgentDef {
+            name: "a&b\"c<d>e".into(),
+            ..agent()
+        };
+        assert_eq!(
+            args(&["x"], &a, None, None)[5],
+            "<active_agent name=\"a&amp;b&quot;c&lt;d&gt;e\"/>\n\nbe brief"
+        );
+    }
+
+    fn reader() -> (Reader, mpsc::UnboundedReceiver<ChildEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reader = Reader {
+            replies: mpsc::unbounded_channel().0.downgrade(),
+            log: None,
+            tx,
+            last: None,
+        };
+        (reader, rx)
+    }
+
+    fn events(lines: &[Value]) -> (Vec<ChildEvent>, Vec<Value>) {
+        let (mut r, mut rx) = reader();
+        let replies = lines.iter().filter_map(|l| r.handle(l)).collect();
+        drop(r);
+        let mut got = vec![];
+        while let Ok(e) = rx.try_recv() {
+            got.push(e);
+        }
+        (got, replies)
+    }
+
+    fn assistant(text: &str, stop: &str, tokens: u64) -> Value {
+        json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}],
+               "usage": {"output": tokens}, "stopReason": stop, "errorMessage": "boom"})
+    }
+
+    #[test]
+    fn maps_events() {
+        let long = "y".repeat(200);
+        let runs = json!([{"id": "run-1", "agent": "a", "task": "t", "status": "running", "depth": 1, "cwd": "/",
+                           "output": "/o", "startedMs": 1, "turns": 0, "toolCalls": 0, "tokens": 0, "activity": ""}]);
+        let (got, replies) = events(&[
+            json!({"type": "message_end", "message": assistant(&format!("\n{long}\nmore"), "toolUse", 10)}),
+            json!({"type": "message_end", "message": {"role": "user", "content": "hi"}}),
+            json!({"type": "message_end", "message": assistant("", "stop", 5)}),
+            json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                   "args": {"reason": "progress_update", "message": "fyi"}}),
+            json!({"type": "tool_execution_update", "toolName": "subagent",
+                   "partialResult": {"details": {"runs": runs}}}),
+            json!({"type": "tool_execution_update", "toolName": "subagent", "partialResult": {"details": {}}}),
+            json!({"type": "tool_execution_update", "toolName": "bash", "partialResult": {"details": {"runs": []}}}),
+            json!({"type": "tool_execution_end", "toolName": "subagent", "result": {"details": {"runs": []}}}),
+            json!({"type": "tool_execution_end", "toolName": "bash", "result": {"details": {"runs": []}}}),
+            json!({"type": "turn_end"}),
+            json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}),
+            json!({"type": "response", "command": "steer", "success": false, "error": "x"}),
+            json!({"type": "response", "command": "abort", "success": false, "error": "y"}),
+            json!({"type": "response", "command": "steer", "success": true, "data": {"disposition": "handled"}}),
+            json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "handled"}}),
+            json!({"no": "type"}),
+        ]);
+        let ChildEvent::Subtree(nodes) = &got[5] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(nodes[0].id, "run-1");
+        let want = vec![
+            ChildEvent::Usage {
+                tokens: 10,
+                cache_read: 0,
+            },
+            ChildEvent::Activity("y".repeat(120)),
+            ChildEvent::Usage {
+                tokens: 5,
+                cache_read: 0,
+            },
+            ChildEvent::ToolCall,
+            ChildEvent::Activity(r#"contact_supervisor {"message":"fyi","reason":"progress_update"}"#.into()),
+            got[5].clone(),
+            ChildEvent::Subtree(vec![]),
+            ChildEvent::TurnEnd,
+            ChildEvent::Activity("steer rejected: x".into()),
+            idle("", false),
+        ];
+        assert_eq!(got, want);
+        assert_eq!(replies, Vec::<Value>::new());
+    }
+
+    #[test]
+    fn agent_end_variants() {
+        let settled = json!({"type": "agent_settled", "aborted": false});
+        let idle = |messages: Value| events(&[json!({"type": "agent_end", "messages": messages}), settled.clone()]).0;
+        let one = |text: &str, is_error| {
+            vec![ChildEvent::Idle {
+                text: text.into(),
+                is_error,
+            }]
+        };
+        assert_eq!(
+            idle(json!([assistant("a", "stop", 1), {"role": "user"}])),
+            one("a", false)
+        );
+        assert_eq!(idle(json!([assistant("", "error", 1)])), one("boom", true));
+        assert_eq!(idle(json!([assistant("partial", "error", 1)])), one("partial", true));
+        assert_eq!(idle(json!([assistant("", "aborted", 1)])), one("", false));
+        assert_eq!(idle(json!([])), one("", false));
+        assert_eq!(idle(json!(null)), one("", false));
+        assert_eq!(
+            events(std::slice::from_ref(&settled)).0,
+            one("", false),
+            "settled without a run"
+        );
+        let end = |text: &str, stop: &str, retry: bool| json!({"type": "agent_end", "messages": [assistant(text, stop, 0)], "willRetry": retry});
+        let (got, _) = events(&[end("a", "stop", false), end("", "error", true), end("b", "stop", false)]);
+        assert_eq!(got, [], "agent_end alone ends no run");
+        let (got, _) = events(&[
+            end("", "error", true),
+            end("ok", "stop", false),
+            settled.clone(),
+            settled,
+        ]);
+        assert_eq!(
+            got,
+            [one("ok", false), one("", false)].concat(),
+            "the last agent_end counts once"
+        );
+    }
+
+    #[test]
+    fn long_tool_args_are_clipped() {
+        let (got, _) = events(&[json!({"type": "tool_execution_start", "toolName": "bash",
+                                       "args": {"command": "z".repeat(300)}})]);
+        let ChildEvent::Activity(a) = &got[1] else { panic!() };
+        assert_eq!(a.chars().count(), "bash ".len() + 80);
+    }
+
+    #[test]
+    fn dialogs_get_cancelled_others_ignored() {
+        let req = |method: &str| json!({"type": "extension_ui_request", "id": method, "method": method});
+        let (got, replies) = events(&["select", "confirm", "input", "editor", "notify", "setStatus"].map(req));
+        assert_eq!(got, []);
+        let ids: Vec<&str> = replies.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["select", "confirm", "input", "editor"]);
+        assert_eq!(
+            replies[0],
+            json!({"type": "extension_ui_response", "id": "select", "cancelled": true})
+        );
+    }
+
+    // ---- process tests: the test binary re-executes itself as a scripted RPC child ----
+
+    /// Slack over the grace periods for the kill and its teardown on a busy machine.
+    const KILL_SLACK: Duration = Duration::from_secs(2);
+
+    /// The child program for [`command_for`]: this test binary running only [`fake_child_main`] with `scenario`.
+    /// The flags `command_for` appends land after `--`, where libtest takes them as name filters that match nothing.
+    pub(crate) fn fake_program(scenario: &str) -> Vec<String> {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let args = [
+            "child::tests::fake_child_main",
+            "--exact",
+            "--nocapture",
+            "--ignored",
+            "--",
+        ];
+        let mut program = vec![exe];
+        program.extend(args.map(String::from));
+        program.push(format!("fake-child={scenario}"));
+        program
+    }
+
+    fn fake(scenario: &str) -> ChildCommand {
+        let session = std::env::temp_dir().join("spidair-fake-child.jsonl");
+        command_for(
+            &fake_program(scenario),
+            &agent(),
+            None,
+            None,
+            &std::env::temp_dir(),
+            vec![],
+            &session,
+        )
+        .unwrap()
+    }
+
+    /// Events up to and including the next `Idle` or `Exited`.
+    async fn until_idle(rx: &mut mpsc::UnboundedReceiver<ChildEvent>) -> Vec<ChildEvent> {
+        let mut got = vec![];
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let end = matches!(e, ChildEvent::Idle { .. } | ChildEvent::Exited { .. });
+            got.push(e);
+            if end {
+                return got;
+            }
+        }
+    }
+
+    fn last(events: &[ChildEvent]) -> &ChildEvent {
+        events.last().unwrap()
+    }
+
+    fn idle(text: &str, is_error: bool) -> ChildEvent {
+        ChildEvent::Idle {
+            text: text.into(),
+            is_error,
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_reports_usage_question_and_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let (child, mut rx) = Child::spawn(fake("rpc"), Some(log.clone())).await.unwrap();
+        assert!(child.pid() > 0);
+        child.prompt("ask").await.unwrap();
+        let got = until_idle(&mut rx).await;
+        assert!(
+            got.contains(&ChildEvent::Usage {
+                tokens: 100,
+                cache_read: 0
+            }),
+            "{got:?}"
+        );
+        assert!(got.contains(&ChildEvent::Activity("hello".into())));
+        assert!(got.contains(&ChildEvent::Question("which one?".into())));
+        assert!(got.contains(&ChildEvent::TurnEnd));
+        assert_eq!(last(&got), &idle("asking", false));
+        let start = Instant::now();
+        child.stop().await;
+        assert!(start.elapsed() < STOP_GRACE, "a cooperative child exits on EOF");
+        assert_eq!(until_idle(&mut rx).await, [idle("", false)], "stop aborts first");
+        assert!(matches!(
+            last(&until_idle(&mut rx).await),
+            ChildEvent::Exited { code: Some(0), .. }
+        ));
+        assert!(child.prompt("again").await.is_err(), "stdin is closed");
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("running 1 test"), "non-JSON lines are logged raw");
+        assert!(log.lines().any(|l| l.contains("\"agent_end\"")));
+    }
+
+    #[tokio::test]
+    async fn steer_abort_and_failed_prompt() {
+        let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
+        child.abort().await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("", false));
+        child.steer("left").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("steered: left", false));
+        child.prompt("reject").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("no model", true));
+        child.prompt("fail").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("boom", true));
+        child.prompt("retry").await.unwrap();
+        assert_eq!(
+            until_idle(&mut rx).await,
+            [idle("recovered", false)],
+            "a retried error is no error"
+        );
+        child.prompt("handled").await.unwrap();
+        assert_eq!(
+            until_idle(&mut rx).await,
+            [idle("", false)],
+            "a handled prompt starts no run"
+        );
+        child.prompt("go").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("done: go", false));
+    }
+
+    #[tokio::test]
+    async fn extension_dialog_is_cancelled() {
+        let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
+        child.prompt("ui").await.unwrap();
+        let ChildEvent::Idle { text, .. } = last(&until_idle(&mut rx).await).clone() else {
+            panic!()
+        };
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply,
+            json!({"type": "extension_ui_response", "id": "u1", "cancelled": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_code_and_stderr_tail() {
+        let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
+        child.prompt("exit").await.unwrap();
+        let ChildEvent::Exited { code, stderr_tail } = last(&until_idle(&mut rx).await).clone() else {
+            panic!()
+        };
+        assert_eq!(code, Some(3));
+        assert_eq!(stderr_tail.len(), STDERR_TAIL);
+        assert!(stderr_tail.ends_with("xTAIL"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_leads_its_own_session_and_stop_still_ends_it() {
+        let (child, mut rx) = Child::spawn(fake("session"), None).await.unwrap();
+        assert_eq!(until_idle(&mut rx).await, [idle("session leader: true", false)]);
+        child.stop().await;
+        assert!(matches!(last(&until_idle(&mut rx).await), ChildEvent::Exited { .. }));
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_child_that_ignores_eof() {
+        let (child, mut rx) = Child::spawn(fake("stubborn"), None).await.unwrap();
+        assert_eq!(until_idle(&mut rx).await, [idle("ready", false)]);
+        child.prompt(&"x".repeat(1 << 20)).await.unwrap();
+        let start = Instant::now();
+        child.stop().await;
+        assert!(start.elapsed() >= STOP_GRACE);
+        // A full stdin pipe does not block stop. Unix ends the child with SIGTERM; Windows has no signals, so the
+        // child is killed after the same grace (a console child ignores the close request).
+        assert!(
+            start.elapsed() < STOP_GRACE + TERM_GRACE + KILL_SLACK,
+            "stop took {:?}",
+            start.elapsed()
+        );
+        let ChildEvent::Exited { code, .. } = last(&until_idle(&mut rx).await).clone() else {
+            panic!()
+        };
+        if cfg!(unix) {
+            assert_eq!(code, None, "SIGTERM ends the child, no exit code");
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_is_reported_while_a_grandchild_holds_stdout() {
+        let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
+        let start = Instant::now();
+        child.prompt("orphan").await.unwrap();
+        let got = until_idle(&mut rx).await;
+        let tree = ProcessTree::assign(Some(child.pid()));
+        platform::kill_group(child.pid(), &tree);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(got.contains(&ChildEvent::Activity("before exit".into())), "{got:?}");
+        assert!(
+            matches!(last(&got), ChildEvent::Exited { code: Some(5), .. }),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_child_kills_it() {
+        let (child, mut rx) = Child::spawn(fake("stubborn"), None).await.unwrap();
+        until_idle(&mut rx).await;
+        drop(child);
+        let ChildEvent::Exited { code, .. } = last(&until_idle(&mut rx).await).clone() else {
+            panic!()
+        };
+        // A kill is SIGKILL on Unix (no exit code) and TerminateProcess on Windows (an exit code).
+        assert_eq!(code.is_none(), cfg!(unix), "{code:?}");
+    }
+
+    #[tokio::test]
+    async fn a_child_gets_no_herdr_variables() {
+        // The parent's pane is not the child's: a HERDR_* variable given to the child, or inherited from this process,
+        // must not reach it.
+        let mut cmd = fake("env");
+        cmd.env = vec![
+            ("HERDR_PANE_ID".into(), "w5:p2J".into()),
+            ("HERDR_ENV".into(), "1".into()),
+            ("SPIDAIR_TEST".into(), "1".into()),
+        ];
+        let (child, mut rx) = Child::spawn(cmd, None).await.unwrap();
+        child.prompt("env").await.unwrap();
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("env:PATH,SPIDAIR_TEST", false));
+    }
+
+    #[tokio::test]
+    async fn spawn_error_names_the_program() {
+        let mut cmd = fake("rpc");
+        cmd.program = PathBuf::from("/nonexistent/spidair");
+        let err = Child::spawn(cmd, None).await.unwrap_err();
+        assert!(err.to_string().contains("/nonexistent/spidair"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_working_directory_is_named_not_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("worktree-not-created");
+        let mut cmd = fake("rpc");
+        cmd.cwd = gone.clone();
+        let err = Child::spawn(cmd, None).await.unwrap_err();
+        let text = err.to_string();
+        assert_eq!(
+            text,
+            format!("child: working directory does not exist: {}", gone.display())
+        );
+        assert!(!text.contains("cannot start"), "{text}");
+    }
+
+    fn out(v: &Value) {
+        println!("{v}");
+    }
+
+    /// One run ending with `text`: `agent_end`, then `agent_settled`.
+    fn agent_end(text: &str, stop: &str) {
+        out(&json!({"type": "agent_end", "messages": [{"role": "user", "content": "x"}, assistant(text, stop, 0)]}));
+        out(&json!({"type": "agent_settled", "aborted": stop == "aborted"}));
+    }
+
+    /// Starts a `sleeper` fake child that inherits stdin, stdout and stderr and outlives its parent. It ends when its
+    /// stdin closes, which happens when the test drops its [`Child`]. A sleep would instead hold the test's inherited
+    /// stdio for the whole sleep.
+    #[expect(clippy::zombie_processes, reason = "the grandchild must outlive its parent")]
+    fn spawn_sleeper() {
+        let scenario = |a: String| {
+            if a.starts_with("fake-child=") {
+                "fake-child=sleeper".to_owned()
+            } else {
+                a
+            }
+        };
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(std::env::args().skip(1).map(scenario))
+            .spawn()
+            .unwrap();
+    }
+
+    /// The fake child's answer to a prompt, chosen by its text.
+    #[expect(clippy::exit, reason = "the fake child must exit with a chosen code")]
+    fn fake_prompt(message: &str) {
+        match message {
+            "reject" => out(&json!({"type": "response", "command": "prompt", "success": false, "error": "no model"})),
+            "ui" => {
+                out(&json!({"type": "extension_ui_request", "id": "n1", "method": "notify", "message": "hi"}));
+                out(
+                    &json!({"type": "extension_ui_request", "id": "u1", "method": "select", "title": "?",
+                            "options": ["a"]}),
+                );
+            }
+            "exit" => {
+                eprint!("{}TAIL", "x".repeat(3000));
+                std::process::exit(3);
+            }
+            "ask" => {
+                out(&json!({"type": "message_end", "message": assistant("hello\nworld", "toolUse", 100)}));
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "need_decision", "message": "which one?"}}),
+                );
+                out(&json!({"type": "turn_end"}));
+                agent_end("asking", "stop");
+            }
+            "fail" => agent_end("", "error"),
+            "retry" => {
+                out(&json!({"type": "agent_end", "messages": [assistant("", "error", 0)], "willRetry": true}));
+                agent_end("recovered", "stop");
+            }
+            "handled" => out(&json!({"type": "response", "command": "prompt", "success": true,
+                                      "data": {"disposition": "handled"}})),
+            "orphan" => {
+                spawn_sleeper();
+                out(&json!({"type": "message_end", "message": assistant("before exit", "stop", 0)}));
+                std::process::exit(5);
+            }
+            // reports which of the watched variables it sees, sorted and comma-joined: PATH and SPIDAIR_TEST must reach
+            // it, the HERDR_* ones must not
+            "env" => {
+                let mut keys: Vec<String> = std::env::vars()
+                    .map(|(k, _)| k)
+                    .filter(|k| matches!(k.as_str(), "PATH" | "SPIDAIR_TEST" | "HERDR_ENV" | "HERDR_PANE_ID"))
+                    .collect();
+                keys.sort();
+                agent_end(&format!("env:{}", keys.join(",")), "stop");
+            }
+            // works until steered or aborted
+            "slow" => out(&json!({"type": "message_end", "message": assistant("thinking", "toolUse", 7)})),
+            _ => {
+                out(&json!({"type": "response", "command": "prompt", "success": true}));
+                out(&json!({"type": "message_end", "message": assistant(&format!("done: {message}"), "stop", 10)}));
+                out(&json!({"type": "turn_end"}));
+                agent_end(&format!("done: {message}"), "stop");
+            }
+        }
+    }
+
+    fn touch(path: Option<&str>) {
+        if let Some(path) = path {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        }
+    }
+
+    /// The scripted RPC child. Runs only when started by [`fake_program`] (argument `fake-child=<scenario>`):
+    /// `stubborn` ignores stdin and EOF, `sleeper` exits at EOF of stdin, any other scenario answers commands, prompts
+    /// by their text.
+    #[test]
+    #[ignore = "fake RPC child for the process tests"]
+    fn fake_child_main() {
+        let Some(scenario) = std::env::args().find_map(|a| a.strip_prefix("fake-child=").map(str::to_owned)) else {
+            return;
+        };
+        if scenario == "session" {
+            // A child in its own session: its session id is its own pid, so it leads a new session.
+            // Windows has no sessions; the session test itself only runs on unix.
+            #[cfg(unix)]
+            let leader = nix::unistd::getsid(None).is_ok_and(|sid| sid == nix::unistd::getpid());
+            #[cfg(not(unix))]
+            let leader = false;
+            agent_end(&format!("session leader: {leader}"), "stop");
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            return;
+        }
+        if scenario == "sleeper" {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            return;
+        }
+        if scenario == "stubborn" {
+            agent_end("ready", "stop");
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        // The session file a real child writes on its first prompt (`--session <path>`): created here so a run can be
+        // revived from it.
+        let args: Vec<String> = std::env::args().collect();
+        let session = args.windows(2).find(|w| w[0] == "--session").map(|w| w[1].clone());
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let cmd: Value = serde_json::from_str(&line).unwrap();
+            let message = cmd["message"].as_str().unwrap_or_default();
+            match cmd["type"].as_str().unwrap() {
+                "prompt" => {
+                    touch(session.as_deref());
+                    fake_prompt(message);
+                }
+                "steer" => agent_end(&format!("steered: {message}"), "stop"),
+                "abort" => agent_end("", "aborted"),
+                "extension_ui_response" => agent_end(&line, "stop"),
+                _ => {}
+            }
+        }
+    }
+}

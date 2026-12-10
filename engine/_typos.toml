@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["Cargo.lock", "target", "vendor/**", "mutants.out*", "tools/scip/scip.proto", "crates/spidair-tui/tests/golden/**", "crates/spidair-tui/tests/it/snapshots/it__login_panel__login_panel_80x24.snap", "crates/spidair-tui/src/panel/side/snapshots/spidair_tui__panel__side__agents__tests__agents_empty_60.snap", "crates/spidair-tui/src/panel/side/snapshots/spidair_tui__panel__side__inbox__tests__*.snap", "crates/spidair-homelab/tests/fixtures/**"]
+
+[default.extend-words]
+ratatui = "ratatui"
+FO = "FO"  # tasklist's output-format switch (/FO CSV), in the Windows process lookup

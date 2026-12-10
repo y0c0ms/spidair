@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Install the spidair Rust engine as a **release install**: the layout `spidair update` maintains, created here once so
+# there is a managed binary to update from. No toolchain is needed.
+#
+#   engine/tools/install.sh                     # the newest stable release of y0c0ms/spidair on GitHub
+#   engine/tools/install.sh --version 0.1.1     # one release
+#   engine/tools/install.sh --from dist/spidair-0.1.1-x86_64-unknown-linux-gnu.tar.gz
+#   engine/tools/install.sh --from target/release          # a build's binary (a directory or the file)
+#
+# Layout (docs/engine/UPDATE.md):
+#   ~/.local/lib/spidair/versions/<version>/spidair   the real binaries
+#   ~/.local/lib/spidair/current -> versions/<version> the active one (swapped by rename)
+#   ~/.local/lib/spidair/previous -> versions/<version> the rollback target, kept for `spidair update --rollback`
+#   ~/.local/bin/spidair -> ../lib/spidair/current/spidair
+#   ~/.local/bin/spidair-node -> <this checkout>/bin/spidair.mjs (the Node launcher, if it is there)
+#
+# Verification: a download is checked against SHA384SUMS from the same server (sha384sum). The ML-DSA-65 signature over
+# SHA384SUMS is verified by the engine (`spidair update` and every later install), which has the release public key
+# compiled in; this script cannot check it, so a bootstrap trusts the server it reads (GitHub over TLS, or the Forgejo named by SPIDAIR_UPDATE_URL).
+# The private repository needs a token: SPIDAIR_UPDATE_TOKEN, or `update.token` in the engine's settings.json.
+set -euo pipefail
+
+BASE_URL=${SPIDAIR_UPDATE_URL:-https://github.com}
+REPO=${SPIDAIR_UPDATE_REPO:-y0c0ms/spidair}
+VERSION=
+FROM=
+PRUNE=1
+KEEP=3
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { echo "install.sh: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) FROM=${2:?--from needs a path}; shift 2 ;;
+    --version) VERSION=${2:?--version needs a version}; shift 2 ;;
+    --base-url) BASE_URL=${2:?--base-url needs a URL}; shift 2 ;;
+    --no-prune) PRUNE=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument $1 (--from, --version, --base-url, --no-prune)" ;;
+  esac
+done
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+home=${HOME:?HOME is not set}
+lib="$home/.local/lib/spidair"
+bin="$home/.local/bin"
+mkdir -p "$lib/versions" "$bin"
+
+# The token for the private releases API: the environment first, else the engine's settings.json (`update.token`).
+# It is never printed; the API and the downloads need it.
+token=${SPIDAIR_UPDATE_TOKEN:-}
+if [ -z "$token" ] && [ -f "$home/.config/spidair/agent/settings.json" ]; then
+  token=$(python3 - "$home/.config/spidair/agent/settings.json" <<'PY'
+import json, sys
+try:
+    block = json.load(open(sys.argv[1])).get("update") or {}
+except Exception:
+    block = {}
+print(block.get("token") or "")
+PY
+)
+fi
+
+# work <archive-or-binary> <version>: stage, preflight, place, swap. The archive is already verified.
+place() {
+  local source=$1 version=$2 staging tmp
+  staging="$lib/versions/.install-$version.$$"
+  rm -rf "$staging"; mkdir -p "$staging"
+  case "$source" in
+    *.tar.gz) tar -xzf "$source" -C "$staging" ;;
+    *.zip) python3 -m zipfile -e "$source" "$staging" ;;
+    *) cp "$source" "$staging/spidair" ;;
+  esac
+  # The archive holds `spidair` at its root (release.yml builds it so); a directory build is found too.
+  local candidate
+  candidate=$(find "$staging" -type f -name spidair -perm -u+x | head -1)
+  [ -n "$candidate" ] || candidate=$(find "$staging" -type f -name spidair | head -1)
+  [ -n "$candidate" ] || die "the archive has no spidair binary"
+  chmod 755 "$candidate"
+  local reported
+  reported=$("$candidate" --version 2>/dev/null | awk 'NR==1 {print $2}') || die "the new binary does not run"
+  [ "$reported" = "$version" ] || die "the archive reports spidair $reported, expected $version"
+  local target="$lib/versions/$version"
+  if [ -e "$target" ]; then
+    # Replacing an installed version (a repair): it must not be the one running.
+    rm -rf "$target"
+  fi
+  mv "$staging" "$target"
+  local old tmp_link
+  old=$(readlink "$lib/current" 2>/dev/null | sed 's#^versions/##' || true)
+  tmp_link="$lib/.current.tmp.$$"
+  ln -s "versions/$version" "$tmp_link"
+  mv -T "$tmp_link" "$lib/current"
+  if [ -n "$old" ] && [ "$old" != "$version" ] && [ -d "$lib/versions/$old" ]; then
+    local prev_link="$lib/.previous.tmp.$$"
+    ln -s "versions/$old" "$prev_link"
+    mv -T "$prev_link" "$lib/previous"
+  fi
+  ln -sfn ../lib/spidair/current/spidair "$bin/spidair"
+  if [ -f "$repo/bin/spidair.mjs" ]; then
+    ln -sfn "$repo/bin/spidair.mjs" "$bin/spidair-node"
+  fi
+  if [ "$old" = "$version" ]; then
+    echo "reinstalled spidair $version"
+  else
+    echo "installed spidair $version (previous: ${old:-none})"
+  fi
+  echo "  $lib/versions/$version/spidair"
+  echo "  $bin/spidair -> current"
+  case ":$PATH:" in
+    *":$bin:"*) ;;
+    *) echo "note: $bin is not on PATH; add it to use \`spidair\` and \`spidair-node\`" ;;
+  esac
+}
+
+prune() {
+  [ "$PRUNE" = 1 ] || return 0
+  python3 - "$lib" "$KEEP" <<'PY'
+import os, sys
+lib, keep = sys.argv[1], int(sys.argv[2])
+versions = os.path.join(lib, "versions")
+current = os.path.realpath(os.path.join(lib, "current"))
+previous = os.path.realpath(os.path.join(lib, "previous"))
+def key(name):
+    return tuple(int(part) for part in name.split("."))
+names = sorted((n for n in os.listdir(versions) if n[0].isdigit()), key=key, reverse=True)
+keep_paths = {os.path.join(versions, n) for n in names[:keep]}
+keep_paths |= {current, previous}
+for name in names:
+    path = os.path.join(versions, name)
+    if path not in keep_paths:
+        print("removing old version " + name, file=sys.stderr)
+        import shutil; shutil.rmtree(path)
+PY
+}
+
+# The newest stable release (or the named one) from the API: prints "<version> <asset name> <asset path>".
+pick_release() {
+  python3 - "$BASE_URL" "$REPO" "$token" "$VERSION" <<'PY'
+import json, sys, urllib.request
+base, repo, token, wanted = sys.argv[1:5]
+if base.rstrip("/") == "https://github.com":
+    listing = f"https://api.github.com/repos/{repo}/releases?per_page=50"
+else:
+    listing = base.rstrip("/") + f"/api/v1/repos/{repo}/releases?limit=50"
+request = urllib.request.Request(listing)
+if token:
+    request.add_header("Authorization", "token " + token)
+releases = json.load(urllib.request.urlopen(request, timeout=30))
+def version_of(release):
+    tag = (release.get("tag_name") or "").removeprefix("v")
+    try:
+        return tuple(int(part) for part in tag.split("."))
+    except ValueError:
+        return None
+stable = [r for r in releases if not r.get("draft") and not r.get("prerelease") and version_of(r)]
+if not stable:
+    sys.exit("no stable release in " + repo)
+release = max(stable, key=version_of)
+if wanted:
+    wanted_key = tuple(int(part) for part in wanted.removeprefix("v").split("."))
+    matches = [r for r in stable if version_of(r) == wanted_key]
+    if not matches:
+        sys.exit("no stable release v" + wanted)
+    release = matches[0]
+version = release["tag_name"].removeprefix("v")
+assets = {asset["name"]: asset for asset in release.get("assets") or []}
+name = next((n for n in assets if n.startswith(f"spidair-{version}-") and n.endswith(".tar.gz")), None)
+if not name:
+    sys.exit(f"release v{version} has no spidair-{version}-*.tar.gz")
+# The API answers with the instance's ROOT_URL host; the caller asked this base URL, so only the path is used.
+path = assets[name]["browser_download_url"].split("://", 1)[-1]
+path = "/" + path.split("/", 1)[1] if "/" in path else path
+print(version, name, path)
+PY
+}
+
+if [ -n "$FROM" ]; then
+  # A directory is the binary it holds: `--from dist` and `--from target/release`.
+  [ -d "$FROM" ] && FROM="$FROM/spidair"
+  [ -f "$FROM" ] || die "no such file: $FROM"
+  case "$FROM" in
+    *.tar.gz|*.zip) version=${VERSION:-${FROM##*/spidair-}}; version=${version%%-*} ;;
+    *) version=${VERSION:-$("$FROM" --version | awk 'NR==1 {print $2}')} ;;
+  esac
+  [ -n "$version" ] || die "cannot tell the version; pass --version"
+  place "$FROM" "$version"
+  prune
+  exit 0
+fi
+
+read -r version asset path <<<"$(pick_release)"
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+echo "downloading spidair $version from $BASE_URL"
+auth=()
+if [ -n "$token" ]; then
+  auth=(-H "Authorization: token $token" )
+fi
+curl -fsS --proto '=http,https' "${auth[@]}" -o "$work/$asset" "$BASE_URL$path"
+curl -fsS --proto '=http,https' "${auth[@]}" -o "$work/SHA384SUMS" "$BASE_URL$(dirname "$path")/SHA384SUMS"
+( cd "$work" && grep "  $asset\$" SHA384SUMS | sha384sum -c - ) || die "the archive does not match SHA384SUMS"
+place "$work/$asset" "$version"
+prune

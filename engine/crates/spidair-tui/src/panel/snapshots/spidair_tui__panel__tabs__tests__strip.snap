@@ -1,0 +1,15 @@
+---
+source: crates/spidair-tui/src/panel/tabs.rs
+expression: "format!(\"{wide}\\n--\\n{medium}\\n--\\n{narrow}\\n--\\n{tiny}\")"
+---
+ 󱇪 Agent 󰈙 Cargo.toml                                       
+--
+ 󱇪 Agent 󰈙 Cargo.toml × 󰈙 src/main.rs                       
+--
+ 󱇪 Agent 󰈙 Cargo.toml 󰈙 src/main.rs ● 󰚩 run design ×                                                                    
+--
+ ✳ Agent ▤ Cargo.toml ▤ src/main.rs ● ◉ run design ×        
+--
+ ✳ Age… ▤ Car… ▤ sr… ● ◉ ru… ×
+--
+ *  F  F  ●

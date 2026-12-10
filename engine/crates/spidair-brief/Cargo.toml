@@ -1,0 +1,18 @@
+[package]
+name = "spidair-brief"
+description = "Workspace brief: file tree and small files appended to the first user message"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ignore.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

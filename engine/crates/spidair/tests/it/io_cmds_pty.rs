@@ -1,0 +1,605 @@
+//! The I/O commands and the interactive startup, end to end: the `spidair` binary in a pseudo-terminal, against the
+//! Anthropic mock. `/export` writes what the session says, `/settings` changes `settings.json` on disk, `/copy`
+//! reports an empty reply, and the subagent problems of an interactive start stay off stderr (they go to the log and
+//! to a notice on the screen).
+//!
+//! Unix only (pseudo-terminals). Each test has its own temp dirs; the child's environment has no credentials.
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
+
+use crate::support::IsolateState;
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde_json::{Value, json};
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
+
+const COLS: u16 = 120;
+const ROWS: u16 = 36;
+const WAIT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(20);
+/// The built-in model the footer shows: the marker that the startup screen is up.
+const READY: &str = "claude-sonnet-4-5";
+/// Not a secret: the mock does not check it.
+const DUMMY_KEY: &str = "mock-key-not-a-secret";
+const ENTER: &[u8] = b"\r";
+const ESC: &[u8] = b"\x1b";
+const CTRL_C: &[u8] = b"\x03";
+
+/// A temp home, agent dir and working dir, and the mock with its script.
+struct Harness {
+    root: tempfile::TempDir,
+    cwd: PathBuf,
+    agent: PathBuf,
+    mock: MockAnthropic,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Harness {
+    fn new(script: Vec<Reply>) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mock = runtime.block_on(MockAnthropic::start(script));
+        let root = tempfile::Builder::new().prefix("io-cmds-pty").tempdir().unwrap();
+        let (home, agent, cwd) = (
+            root.path().join("home"),
+            root.path().join("agent"),
+            root.path().join("cwd"),
+        );
+        for dir in [&home, &agent, &cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let cwd = cwd.canonicalize().unwrap();
+        let models = json!({"providers": {"anthropic": {"baseUrl": mock.base_url(), "apiKey": DUMMY_KEY}}});
+        std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
+        let settings = json!({"defaultProvider": "anthropic", "defaultModel": "claude-sonnet-4-5"});
+        std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
+        Self {
+            root,
+            cwd,
+            agent,
+            mock,
+            _runtime: runtime,
+        }
+    }
+
+    /// Starts `spidair` with `args` and the extra environment `env`, in the working dir.
+    fn spawn(&self, args: &[&str], env: &[(&str, &str)]) -> Term {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(
+            &*std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()),
+        );
+        cmd.args(args);
+        cmd.cwd(&self.cwd);
+        cmd.env("HOME", self.root.path().join("home"));
+        cmd.isolate_state(&self.root.path().join("home"));
+        cmd.env("SPIDAIR_AGENT_DIR", &self.agent);
+        cmd.env("TERM", "xterm-256color");
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "SPIDAIR_CONFIG",
+            "SPIDAIR_SUBAGENT_DEPTH",
+            "SPIDAIR_BOOT",
+            "SPIDAIR_CODING_AGENT_SESSION_DIR",
+            "TERM_PROGRAM",
+            "HERDR_ENV",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            NonZeroU16::new(ROWS).unwrap(),
+            NonZeroU16::new(COLS).unwrap(),
+            0,
+        )));
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let output = pair.master.try_clone_reader().unwrap();
+        let (pump_screen, pump_raw, pump_input) = (Arc::clone(&screen), Arc::clone(&raw), Arc::clone(&input));
+        thread::spawn(move || pump(output, &pump_screen, &pump_raw, &pump_input));
+        Term {
+            child,
+            input,
+            _master: pair.master,
+            screen,
+            raw,
+        }
+    }
+}
+
+/// A running `spidair` in a pty: its input, its screen as the terminal parser sees it, and every byte it wrote.
+struct Term {
+    child: Box<dyn Child + Send + Sync>,
+    input: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Kept open: dropping the master ends the pty.
+    _master: Box<dyn MasterPty + Send>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Term {
+    fn screen(&self) -> String {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
+            .contents()
+    }
+
+    fn raw(&self) -> Vec<u8> {
+        self.raw.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        write_input(&self.input, bytes);
+    }
+
+    /// Types `text` and presses Enter.
+    fn type_line(&mut self, text: &str) {
+        self.send(text.as_bytes());
+        thread::sleep(POLL);
+        self.send(ENTER);
+    }
+
+    /// Waits until the screen shows `text`; panics with the screen when it does not within [`WAIT`].
+    fn wait_for(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let screen = self.screen();
+            if screen.contains(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{text:?} not on the screen within {WAIT:?}:\n{screen}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Waits until the screen no longer shows `text`.
+    fn wait_gone(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        while self.screen().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "{text:?} still on the screen:\n{}",
+                self.screen()
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Ctrl+C twice on an idle app: it exits with status 0.
+    fn quit(&mut self) {
+        self.send(CTRL_C);
+        self.wait_for("ctrl+c again to quit");
+        self.send(CTRL_C);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "exit status {status:?}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "still running:\n{}", self.screen());
+            thread::sleep(POLL);
+        }
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        // After a clean exit this fails harmlessly; after a failed test it stops the child.
+        let _ = self.child.kill();
+    }
+}
+
+/// Reads the pty's output until it ends: into the screen and the raw bytes, and the terminal's answers to the queries
+/// in it into `input`.
+fn pump(
+    mut output: Box<dyn Read + Send>,
+    screen: &Mutex<vt100::Parser>,
+    raw: &Mutex<Vec<u8>>,
+    input: &Mutex<Box<dyn Write + Send>>,
+) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = output.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        raw.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(&buf[..n]);
+        let reply = {
+            let mut parser = screen.lock().unwrap_or_else(PoisonError::into_inner);
+            parser.process(&buf[..n]);
+            terminal_answers(&buf[..n], parser.screen())
+        };
+        if !reply.is_empty() {
+            write_input(input, &reply);
+        }
+    }
+}
+
+fn write_input(input: &Mutex<Box<dyn Write + Send>>, bytes: &[u8]) {
+    let mut input = input.lock().unwrap_or_else(PoisonError::into_inner);
+    input.write_all(bytes).unwrap();
+    input.flush().unwrap();
+}
+
+/// The answers crossterm waits for at startup: the cursor position (`ESC [ 6 n`) and primary device attributes.
+fn terminal_answers(chunk: &[u8], screen: &vt100::Screen) -> Vec<u8> {
+    let contains = |needle: &[u8]| chunk.windows(needle.len()).any(|w| w == needle);
+    let mut reply = Vec::new();
+    if contains(b"\x1b[6n") {
+        let (row, col) = screen.cursor_position();
+        reply.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+    }
+    if contains(b"\x1b[c") {
+        reply.extend_from_slice(b"\x1b[?62c");
+    }
+    reply
+}
+
+/// The first `.jsonl` under `dir` (the session file), searched recursively.
+fn find_session_file(dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_session_file(&path) {
+                return Some(found);
+            }
+        } else if path.extension().is_some_and(|e| e == "jsonl") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Waits until `path` exists.
+fn wait_file(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} was not written", path.display());
+        thread::sleep(POLL);
+    }
+}
+
+/// Waits until a session file with a message in it exists, and returns it.
+fn wait_for_session(agent: &Path) -> PathBuf {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found = find_session_file(agent);
+        if let Some(file) = found.filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("\"message\""))) {
+            return file;
+        }
+        assert!(Instant::now() < deadline, "no session file with a message");
+        thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn an_unported_agent_tool_goes_to_the_log_and_not_to_the_screen() {
+    let h = Harness::new(vec![]);
+    let agents = h.agent.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    // `teleport` is not an engine tool: the definition loads, the tool name is dropped with a problem line.
+    std::fs::write(
+        agents.join("spidair-lead.md"),
+        "---\nname: lead\ndescription: test\ntools: read, teleport\n---\nYou lead.\n",
+    )
+    .unwrap();
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    thread::sleep(Duration::from_millis(500));
+    term.quit();
+    let raw = String::from_utf8_lossy(&term.raw()).into_owned();
+    assert!(
+        !raw.contains("not in the Rust engine"),
+        "a known unported tool is not shown at every start:\n{raw}"
+    );
+    let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap();
+    assert!(
+        log.contains("spidair: agent tools: lead: tool teleport is not in the Rust engine; dropped"),
+        "{log}"
+    );
+}
+
+#[test]
+fn export_writes_the_html_page_and_the_session_copy() {
+    let h = Harness::new(vec![Reply::Text("Answer one & two".into())]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("hello <there>");
+    term.wait_for("Answer one & two");
+    let session = wait_for_session(&h.agent);
+
+    term.type_line("/export report.html");
+    wait_file(&h.cwd.join("report.html"));
+    let html = std::fs::read_to_string(h.cwd.join("report.html")).unwrap();
+    assert!(html.contains("hello &lt;there&gt;"), "the user message is in the page");
+    assert!(
+        html.contains("Answer one &amp; two"),
+        "the reply is in the page, escaped"
+    );
+    assert!(html.starts_with("<!DOCTYPE html>"));
+
+    term.type_line("/export copy.jsonl");
+    wait_file(&h.cwd.join("copy.jsonl"));
+    assert_eq!(
+        std::fs::read(h.cwd.join("copy.jsonl")).unwrap(),
+        std::fs::read(&session).unwrap(),
+        "the JSONL export is the session file"
+    );
+    term.quit();
+}
+
+/// Tab: the settings list takes the focus from the group list.
+const TAB: &[u8] = b"\t";
+
+#[test]
+fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("/settings");
+    term.wait_for("Boot animation");
+    // The first setting is the boot animation: Tab moves to the settings, Enter flips it, and the notice says when it
+    // takes effect.
+    term.send(TAB);
+    term.send(ENTER);
+    term.wait_for("Saved tui.bootAnimation: false. Takes effect at the next start.");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["tui"]["bootAnimation"], json!(false));
+    assert_eq!(saved["defaultProvider"], json!("anthropic"), "other keys are kept");
+    // The panel stays open after a change; Esc closes it.
+    term.wait_for("saved to settings.json");
+    term.send(ESC);
+    term.wait_gone("saved to settings.json");
+    term.quit();
+
+    // A new start reads the file back, and the panel says SPIDAIR_BOOT overrides the setting.
+    let mut term = h.spawn(&[], &[("SPIDAIR_BOOT", "1")]);
+    term.wait_for(READY);
+    term.type_line("/settings");
+    term.wait_for("SPIDAIR_BOOT, when set, overrides it");
+    term.send(ESC);
+    term.wait_gone("saved to settings.json");
+    term.quit();
+}
+
+#[test]
+fn settings_opens_a_centred_panel_over_the_chat() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    // A notice in the chat, so there is text behind the panel to see at its edges.
+    term.type_line("/copy");
+    term.wait_for("No agent messages to copy yet.");
+    term.type_line("/settings");
+    term.wait_for("Boot animation");
+    term.wait_for("esc close");
+    let screen = term.screen();
+    let lines: Vec<Vec<char>> = screen.lines().map(|line| line.chars().collect()).collect();
+    // The title row: the box's left border, the title, and the right border.
+    let title_row = lines
+        .iter()
+        .position(|line| line.iter().collect::<String>().contains("│Settings"))
+        .unwrap_or_else(|| panic!("no panel title on the screen:\n{screen}"));
+    let line = &lines[title_row];
+    let left = line.iter().position(|c| *c == '│').expect("left border");
+    let right = line.iter().rposition(|c| *c == '│').expect("right border");
+    // The bottom border: the first row below the title with a corner at the left border.
+    let bottom_row = (title_row + 1..lines.len())
+        .find(|&y| lines[y].get(left) == Some(&'╰'))
+        .unwrap_or_else(|| panic!("no bottom border:\n{screen}"));
+    let top_row = title_row - 1;
+    assert_eq!(
+        lines[top_row].get(left),
+        Some(&'╭'),
+        "the top border is above the title"
+    );
+
+    // Centred: the margins left and right, and above and below, differ by at most one cell or line.
+    let width = usize::from(COLS);
+    let height = usize::from(ROWS);
+    let (left_margin, right_margin) = (left, width - 1 - right);
+    let (top_margin, bottom_margin) = (top_row, height - 1 - bottom_row);
+    assert!(
+        left_margin.abs_diff(right_margin) <= 1,
+        "left {left_margin} right {right_margin}:\n{screen}"
+    );
+    assert!(
+        top_margin.abs_diff(bottom_margin) <= 1,
+        "top {top_margin} bottom {bottom_margin}:\n{screen}"
+    );
+    // The chat is still there around it: the notice of the chat below the panel, and the footer at the bottom.
+    let below: String = lines[bottom_row + 1..]
+        .iter()
+        .map(|line| line.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        below.contains("No agent messages to copy yet."),
+        "the chat below the panel:\n{screen}"
+    );
+    assert!(
+        screen.contains(READY),
+        "the footer behind the panel is visible:\n{screen}"
+    );
+    term.send(ESC);
+    term.wait_gone("esc close");
+    term.quit();
+}
+
+#[test]
+fn copy_before_any_reply_says_there_is_nothing_to_copy() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("/copy");
+    term.wait_for("No agent messages to copy yet.");
+    term.quit();
+}
+
+#[test]
+fn trust_saves_the_decision_to_the_trust_store_and_shows_it_next_time() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("/trust");
+    term.wait_for("Project trust · saved decision: none");
+    // Typing filters the choices: "Do not trust" is the only one with "do not" in it.
+    term.type_line("do not");
+    term.wait_for("Saved trust decision: untrusted. Restart spidair for this to take effect.");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("trust.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved[h.cwd.to_str().unwrap()],
+        json!(false),
+        "keyed by the folder, as Pi's store"
+    );
+    // The next /trust starts from the saved decision.
+    term.type_line("/trust");
+    term.wait_for(&format!("untrusted ({})", h.cwd.display()));
+    term.send(ESC);
+    term.wait_gone("Project trust");
+    term.quit();
+}
+
+#[test]
+fn changelog_lists_the_entries_of_the_named_file_and_esc_closes_it() {
+    let h = Harness::new(vec![]);
+    let file = h.root.path().join("CHANGELOG.md");
+    std::fs::write(
+        &file,
+        "# Changelog\n\n## [1.2.0] - 2026-01-02\n\n- shipped the widget\n\n## [1.1.0] - 2026-01-01\n\n- first release\n",
+    )
+    .unwrap();
+    let mut term = h.spawn(&[], &[("SPIDAIR_CHANGELOG", file.to_str().unwrap())]);
+    term.wait_for(READY);
+    term.type_line("/changelog");
+    term.wait_for("What's New (esc to close)");
+    term.wait_for("shipped the widget");
+    term.wait_for("## [1.1.0] - 2026-01-01");
+    term.send(ESC);
+    term.wait_gone("What's New");
+    term.quit();
+}
+
+#[test]
+fn the_saved_model_list_drives_ctrl_p_from_the_start() {
+    // `enabledModels` is what the `/model` panel's favourites save. A start reads it: the session starts on the first
+    // listed model (the saved default is not in the list), and Ctrl+P walks the list from there.
+    let h = Harness::new(vec![]);
+    let file = h.agent.join("settings.json");
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    settings["enabledModels"] = json!(["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"]);
+    std::fs::write(&file, settings.to_string()).unwrap();
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for("claude-opus-4-6");
+    term.send(b"\x10");
+    term.wait_for("Model: anthropic/claude-sonnet-4-6");
+    term.quit();
+}
+
+#[test]
+fn bug_offline_upload_says_to_export_instead() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[("PI_OFFLINE", "1")]);
+    term.wait_for(READY);
+    term.type_line("/bug it broke");
+    term.wait_for("Include the session transcript?");
+    term.send(ENTER);
+    term.wait_for("Upload Report");
+    term.send(ENTER);
+    term.wait_for("Uploading bug reports requires online mode. Use Export as Zip instead.");
+    let zips = std::fs::read_dir(&h.cwd).unwrap().flatten().count();
+    assert_eq!(zips, 0, "an offline upload writes nothing into the working dir");
+    term.quit();
+}
+
+#[test]
+fn bug_export_zips_the_session_transcript_into_the_working_dir() {
+    let h = Harness::new(vec![Reply::Text("Answer for the report".into())]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("hello");
+    term.wait_for("Answer for the report");
+    wait_for_session(&h.agent);
+
+    term.type_line("/bug it broke");
+    term.wait_for("Include the session transcript?");
+    term.send(ENTER);
+    term.wait_for("Export as Zip");
+    term.send(b"\x1b[B");
+    term.send(ENTER);
+    term.wait_for("Bug report exported to:");
+    let zip = std::fs::read_dir(&h.cwd)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("pi-bug-report-"))
+        })
+        .expect("the archive is in the working dir");
+    let bytes = std::fs::read(&zip).unwrap();
+    for name in ["report.json", "diagnostics.json", "session.jsonl"] {
+        assert!(
+            bytes.windows(name.len()).any(|w| w == name.as_bytes()),
+            "{name} is in the archive"
+        );
+    }
+    term.quit();
+}
+
+/// `/loop 2` on the real binary: the first round starts at once with the loop prompt, the second follows the first's
+/// end with nothing typed, and the count ends it with the notice; the model sees exactly two requests. The footer's
+/// loop segment shows while it runs and is gone after.
+#[test]
+fn loop_runs_its_rounds_and_stops_at_the_count() {
+    let h = Harness::new(vec![
+        Reply::Text("Round one done".into()),
+        Reply::Text("Round two done".into()),
+        Reply::Text("A third round must not run".into()),
+    ]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("/loop 2 count the rounds");
+    term.wait_for("Loop mode enabled");
+    term.wait_for("Round one done");
+    term.wait_for("Round two done");
+    term.wait_for("Loop limit reached. Loop mode disabled.");
+    // Give a wrongly scheduled third round the time to show up before counting.
+    thread::sleep(Duration::from_millis(600));
+    let screen = term.screen();
+    assert!(!screen.contains("A third round must not run"), "{screen}");
+    assert!(
+        !screen.contains("\u{21bb} loop"),
+        "the footer segment is gone after the stop:\n{screen}"
+    );
+    term.quit();
+    let requests = h.mock.requests();
+    assert_eq!(requests.len(), 2, "two rounds, two model requests");
+    let first = requests[0].to_string();
+    assert!(
+        first.contains("count the rounds"),
+        "the loop prompt carries the operator's text: {first}"
+    );
+}

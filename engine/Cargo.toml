@@ -1,0 +1,219 @@
+[workspace]
+members = ["crates/spidair*", "crates/ext/*"]
+# vendor/crossterm is a patched copy of crossterm 0.29.0 (see vendor/VENDORED.md); not a workspace member.
+exclude = ["vendor"]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+spidair-types = { path = "crates/spidair-types" }
+spidair-session = { path = "crates/spidair-session" }
+spidair-provider = { path = "crates/spidair-provider" }
+spidair-agent = { path = "crates/spidair-agent" }
+spidair-tools = { path = "crates/spidair-tools" }
+spidair-anim = { path = "crates/spidair-anim" }
+spidair-text = { path = "crates/spidair-text" }
+spidair-subagents = { path = "crates/spidair-subagents" }
+spidair-rpc = { path = "crates/spidair-rpc" }
+spidair-search = { path = "crates/spidair-search" }
+spidair-tui = { path = "crates/spidair-tui" }
+spidair-boot = { path = "crates/spidair-boot" }
+spidair-theme = { path = "crates/spidair-theme" }
+spidair-config = { path = "crates/spidair-config" }
+spidair-ask = { path = "crates/spidair-ask" }
+spidair-testkit = { path = "crates/spidair-testkit" }
+spidair-compact = { path = "crates/spidair-compact" }
+spidair-guard = { path = "crates/spidair-guard" }
+spidair-approve = { path = "crates/spidair-approve" }
+spidair-lazy = { path = "crates/spidair-lazy" }
+spidair-loop = { path = "crates/spidair-loop" }
+spidair-browser-view = { path = "crates/spidair-browser-view" }
+spidair-ext = { path = "crates/spidair-ext" }
+spidair-extmgr = { path = "crates/spidair-extmgr" }
+ext-builtin = { path = "crates/ext/builtin" }
+spidair-userexts = { path = "crates/spidair-userexts" }
+ext-away = { path = "crates/ext/away" }
+ext-thinking-guard = { path = "crates/ext/thinking-guard" }
+ext-loop-guard = { path = "crates/ext/loop-guard" }
+ext-feedback = { path = "crates/ext/feedback" }
+ext-herdr = { path = "crates/ext/herdr" }
+spidair-skills = { path = "crates/spidair-skills" }
+spidair-todo = { path = "crates/spidair-todo" }
+spidair-brief = { path = "crates/spidair-brief" }
+spidair-usage = { path = "crates/spidair-usage" }
+spidair-models = { path = "crates/spidair-models" }
+spidair-mcp = { path = "crates/spidair-mcp" }
+spidair-checkpoint = { path = "crates/spidair-checkpoint" }
+spidair-sesync = { path = "crates/spidair-sesync" }
+spidair-rolebash = { path = "crates/spidair-rolebash" }
+spidair-import = { path = "crates/spidair-import" }
+spidair-proctree = { path = "crates/spidair-proctree" }
+spidair-homelab = { path = "crates/spidair-homelab" }
+spidair-update = { path = "crates/spidair-update" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+tracing = "0.1.44"
+thiserror = "2.0.12"
+tokio = { version = "1.47", default-features = false, features = ["sync"] }
+tokio-util = { version = "0.7.16", default-features = false }
+unicode-normalization = "0.1.25"
+tempfile = "3.27.0"
+# Counts the allocations of a frame in the render bench (dev only; the crate forbids unsafe, so the allocator is this crate's).
+stats_alloc = "0.1.10"
+# Property tests (dev only, spidair-testkit::hostile): PROPTEST_CASES raises the default 64 cases per property.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+# content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
+sha2 = "0.11"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "string"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+# Multi-line editor widget for the edit pane, the notes input row and the commit box: ropey-backed, native ratatui.
+# Only crates/spidair-tui/src/editor/area.rs names it; no features (no cli-clipboard, the crate has its own).
+rat-text = { version = "3.1", default-features = false }
+# The TUI's unix event loop (spidair-tui app/run/inbox): one poll over the terminal input, a SIGWINCH self-pipe and a
+# waker. Both are already in the lock file through crossterm and tokio; no new packages.
+mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
+signal-hook = "0.3.18"
+unicode-width = "0.2.3"
+# browser view stream client (spidair-browser-view): localhost ws:// only, no TLS feature; reuses tungstenite 0.28 from the lock
+tokio-tungstenite = { version = "0.28.0", default-features = false }
+# Mermaid to Unicode text (MIT, pure Rust); the panel renders once per fence and gates on width (reuse_scout: BORROW)
+mermaid-text = "=0.58.0"
+unicode-segmentation = "1.13.3"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# Code block highlighting (spidair-tui): tree-sitter runtime and the fixed grammar set (all MIT). Queries are the
+# grammars' own highlights.scm; no regex engine, no bincode.
+tree-sitter = "0.26.13"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-bash = "0.25.1"
+tree-sitter-diff = "0.1.0"
+tree-sitter-md = "0.5.4"
+insta = "1.49.0"
+ignore = "0.4.25"
+globset = "0.4.18"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+nix = { version = "0.31", default-features = false }
+vte = "0.15.0"
+base64 = "0.22.1"
+getrandom = "0.3.4"
+flate2 = "1.1.11"
+# Anti-aliased rasteriser of the boot spider (spidair-tui boot::raster): pure Rust, BSD-3-Clause; no PNG codec
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+similar = "2.7.0"
+# content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
+regex = "1.12"
+aho-corasick = "1.1.5"
+shlex = "1.3.0"
+strsim = "0.11.1"
+# usage-limit wait: RFC 3339 reset times and the local clock time of the status line (no tz database)
+time = { version = "0.3", default-features = false, features = ["parsing", "local-offset"] }
+# HTTP: rustls with the aws-lc-rs provider (reqwest 0.13 `rustls` = aws-lc-rs), no OpenSSL, no ring
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json", "gzip", "query", "form"] }
+dom_smoothie = "0.20.0"
+dom_query = "0.30.0"
+htmd = "0.6.1"
+chromiumoxide = { version = "0.9.1", default-features = false }
+futures = { version = "0.3.31", default-features = false, features = ["std"] }
+wiremock = "0.6.5"
+# PDF text (fetch_content): pure Rust, no C, MIT; default features off (no rayon, no chrono)
+lopdf = { version = "0.47.0", default-features = false }
+# JSON Schema check of dormant tool arguments (spidair-lazy); reuse_scout: BORROW, MIT
+jsonschema = { version = "0.63.2", default-features = false }
+# Panel image decode (JPEG, PNG only; no GIF/WebP/TIFF codecs): reuse_scout BORROW, MIT OR Apache-2.0
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Release-based updates (`/update`, `spidair update`): the Forgejo releases API goes over the existing reqwest; the
+# release signature is ML-DSA-65 (FIPS 204, crypto-policy) from the RustCrypto crate (reuse_scout: BORROW ml-dsa; the
+# crate is unaudited, which the docs state); SHA-384 is the sha2 crate already in the workspace (BORROW). tar/zip only
+# extract the one engine binary (reuse_scout: KITBASH tar, zip).
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+tar = { version = "0.4.46", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+# SKILL.md frontmatter (YAML, as Pi's skill loader): maintained, MIT OR Apache-2.0, pure Rust (serde_yml is archived)
+yaml-rust2 = "0.13.0"
+# MCP client protocol and transports (official SDK, Apache-2.0); rustls via reqwest, aws-lc-rs
+rmcp = { version = "3.12", default-features = false, features = ["client", "server", "auth", "transport-child-process", "transport-io", "transport-streamable-http-client-reqwest"] }
+# OAuth types and the credential-store trait (rmcp re-exports oauth2 only in part; expiry needs its TokenResponse)
+oauth2 = { version = "5.0", default-features = false }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+# Extension manifests (spidair-extmgr): TOML parse (serde, no display), semver ranges, JSON Schema for settings.
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+semver = { version = "1.0.28", features = ["serde"] }
+
+# read-only open of omp's agent.db for /import-providers (MIT; bundled so Windows needs no system sqlite)
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+
+# crossterm 0.29.0 with one fix (vendor/crossterm.patch): the tty reader returned after the first parsed event and left the
+# rest of the input unread under edge-triggered polling, so a burst of input stalled until the next key.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# cargo mutants (mutants-night.sh --profile mutants -- --lib): no debug info; docs/engine/BUILD-SPEED-MEASURE.md
+[profile.mutants]
+inherits = "dev"
+debug = 0
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"            # public items of library crates are documented
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unreachable_pub = "warn"         # keep the public surface minimal
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Embark v6 set (those not already in all/pedantic)
+dbg_macro = "warn"
+exit = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+todo = "warn"
+unimplemented = "warn"
+string_add = "warn"
+verbose_file_reads = "warn"
+fallible_impl_from = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+mutex_integer = "warn"
+path_buf_push_overwrite = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+# Lean code: keep functions and types small, no needless ceremony
+too_many_lines = "warn"          # threshold in clippy.toml
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+too_many_arguments = "warn"
+fn_params_excessive_bools = "warn"
+large_enum_variant = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+manual_let_else = "warn"
+unwrap_used = "warn"             # errors are handled or propagated, not unwrapped (tests excepted)
+expect_used = "warn"
+allow_attributes = "warn"           # use #[expect(..., reason)] so stale exceptions fail
+allow_attributes_without_reason = "warn"
+# pedantic lints that only add noise for us
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

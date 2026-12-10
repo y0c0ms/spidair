@@ -1,0 +1,132 @@
+{
+  "projection": {
+    "files": [
+      [
+        {
+          "modelId": "parity-reasoner",
+          "provider": "anthropic",
+          "type": "model_change"
+        },
+        {
+          "thinkingLevel": "medium",
+          "type": "thinking_level_change"
+        },
+        {
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "thinkingLevel": "high",
+          "type": "thinking_level_change"
+        },
+        {
+          "modelId": "parity-plain",
+          "provider": "anthropic",
+          "type": "model_change"
+        },
+        {
+          "thinkingLevel": "off",
+          "type": "thinking_level_change"
+        },
+        {
+          "modelId": "parity-reasoner",
+          "provider": "anthropic",
+          "type": "model_change"
+        }
+      ]
+    ],
+    "requests": 1,
+    "responses": [
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "medium"
+        },
+        "success": true
+      },
+      {
+        "command": "prompt",
+        "success": true
+      },
+      {
+        "command": "set_thinking_level",
+        "success": true
+      },
+      {
+        "command": "set_model",
+        "data": {
+          "id": "parity-plain",
+          "provider": "anthropic"
+        },
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-plain",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "off"
+        },
+        "success": true
+      },
+      {
+        "command": "set_model",
+        "error": "Model not found: anthropic/no-such-model",
+        "success": false
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-plain",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "off"
+        },
+        "success": true
+      },
+      {
+        "command": "set_model",
+        "data": {
+          "id": "parity-reasoner",
+          "provider": "anthropic"
+        },
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "off"
+        },
+        "success": true
+      }
+    ]
+  },
+  "recordedFrom": "pi 1.6.1 (node v22.23.1)"
+}

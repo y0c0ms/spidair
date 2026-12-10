@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/src/panel/side/jobs_tests.rs
+expression: "screen(&mut p, 60, 14, t0)"
+---
+║  1·❯ Jobs  3 running                                 ❯3 » 
+║ ──────────────────────────────────────────────────────────
+║ ▌● job-1a2b3c4d running 1m                                
+║  cargo test --workspace --all-features                    
+║  ↳ test result: running 42 tests · 1m ago · /tmp/spidair-…
+║  ● run-a1 running 3m                                      
+║  explore anthropic/sonnet high · map the panel tree       
+║  ↳ reading src/panel.rs · 1m ago · /tmp/out/run-a1.md     
+║  ◐ run-b2 waiting 3m                                      
+║  review anthropic/sonnet high · check the diff            
+║  ↳ asks: which branch? · 1m ago · /tmp/out/run-b2.md      
+║ ↑↓ · enter open · x stop · r reply · / filter · f finished
+║ ──────────────────────────────────────────────────────────
+║ esc back to prompt · alt+1-9 tabs · alt+\ hide

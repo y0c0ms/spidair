@@ -1,0 +1,41 @@
+---
+source: crates/spidair-tui/tests/boot_glyph.rs
+expression: "describe(&spider(40, 12), 40, 12, GlyphMode::Quadrant)"
+---
+glyphs:
+   ⣠⠟⠁  ⠙⢷⣴⠛⠁      ⢸⡇      ⠈⠛⣦⡾⠋  ⠈⠻⣄
+  ⣰⠏    ⣴⠏⠙⢷⣄ ⢀⣠⡴⠖⠚⢻⡟⠓⠲⢦⣄⡀ ⣠⡾⠋⠹⣦    ⠹⣆
+ ⢰⡏   ⢀⣾⠃   ⢙⣷⣟⠁   ▐▌   ⠈⣻⣾⡋   ⠘⣷⡀   ⢹⡆
+ ⣾    ⣼⠃   ⢠⡟ ▟▙⣄▟▀▜▛▀▙⣠▟▄ ⢻⡄   ⠘⣧    ⣷
+⢰⡇   ⢠⡏   ⢀▛▟▜▄█▀▜▙▀▀▟▛▀█▄▛▙▜⡀   ⢹⡄   ⢸⡆
+⣼⣧⣤⣤⣤⣼⣧⣤⣤⣤▟▄▄▜▄▟▀▟████▙▀▙▄▛▄▟▄⣤⣤⣤⣼⣧⣤⣤⣤⣼⣧
+⢸⡇   ⢸⡇   ▝▀▄▜█▟▟█▛▀▀▜█▙▙█▛▄▜▘   ⢸⡇   ⢸⡇
+⠈⣧    ⣷   ▗▚▙▀ ▐███▌▌███▌ ▀▟▚▖   ⣾    ⣼⠁
+ ⢹⡄   ⠸⣧   ▟▀⣦⡾▀▌██▙▟██▌▀⢷⣴▀▙   ⣼⠇   ⢠⡏
+ ⠈⢷⡀   ⠙⣧⡀ ▗⡾⠋⠻⢦▟▀▀▜▛▀▀▄⡴⠟⠙⢷▖ ⢀⣼⠋   ⢀⡾⠁
+  ⠈⢷⡀   ⠈⣳⣾⠋    ⠈⠉⠙⢻⡟⠋⠉⠁    ⠙⣷⣞⠁   ⢀⡾⠁
+    ⠻⣆ ⣠⡾⠋⠈⠻⢦⣄     ⢸⡇     ⣠⡴⠟⠁⠙⢷⣄ ⣰⠟
+fg:
+...WWW..wwwww......wt......wwwww..WWW
+..WW....wwwww.wwwwwwtwwwww.wwwww....WW
+.WW...www...wwww...wt...wwww...www...WW
+.W....ww...ww.LwwbbbbbbwwL.ww...ww....W
+WW...ww...wwLLLLLbbbbbbLLLLLww...ww...WW
+WWwwwwwwwwwwLLLLLbbbbbbLLLLLwwwwwwwwwwWW
+WW...ww...wLLLLebbbbbbbbeLLLLw...ww...WW
+WW....w...LwLL.ebbbbRbbbe.LLLL...w....WW
+.WW...ww...LLwwwebbbbbbbewwwL...ww...WW
+.WWW...www.wwwwwwebbbbbwwwwww.www...WWW
+..WWW...wwww....wwwwwwww....wwww...WWW
+....WW.wwwwwww.....ww.....wwwwwww.WW
+bg:
+
+
+
+..................iiii...w
+...........L.....LieeiL.....L
+...........L.w..ee....ee..w..L
+...........w....e.RRRR.e
+...........L.......Rb.......w
+................b..RR..e
+..................eeee.e

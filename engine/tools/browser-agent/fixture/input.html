@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<!--
+  Input fixture for input-e2e.mjs. Everything is fixed-position, so the CSS coordinates are known in the first
+  screen (viewport 1280 px wide, the fixed items are all within its top 320 px, so any height from 320 px works;
+  the frame's cssWidth/cssHeight give the viewport the centres are checked against). The coordinates are CSS px from the
+  viewport's top-left corner:
+    button#go     left 100, top 100, width 200, height 60   -> centre (200, 130)
+    input#name    left 100, top 200, width 300, height 40   -> centre (250, 220)
+    #result line  left 100, top 280                          (text: "clicked N" / "submitted <value>")
+  The title mirrors the result line, so a view frame's title shows the effect of an input.
+-->
+<head>
+<meta charset="utf-8">
+<title>Browser agent input fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; font-family: sans-serif; }
+  button#go { position: fixed; left: 100px; top: 100px; width: 200px; height: 60px; font-size: 20px; }
+  input#name { position: fixed; left: 100px; top: 200px; width: 300px; height: 40px; box-sizing: border-box;
+               font-size: 20px; }
+  #result { position: fixed; left: 100px; top: 280px; font-size: 20px; }
+</style>
+</head>
+<body>
+  <button id="go" type="button">Go</button>
+  <input id="name" type="text" autocomplete="off" aria-label="name">
+  <div id="result"></div>
+<script>
+  let clicks = 0;
+  const result = document.getElementById("result");
+  function show(line) {
+    result.textContent = line;
+    document.title = line;
+  }
+  document.getElementById("go").addEventListener("click", () => {
+    clicks++;
+    show(`clicked ${clicks}`);
+  });
+  const name = document.getElementById("name");
+  name.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") show(`submitted ${name.value}`);
+  });
+</script>
+</body>
+</html>

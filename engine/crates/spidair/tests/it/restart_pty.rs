@@ -1,0 +1,308 @@
+//! The engine restart end to end, in a pty against the Anthropic mock: `/restart` and the `restart_engine` tool hand
+//! the session over to a second build of the binary, and the same session keeps working in the same terminal.
+//!
+//! Unix only (pseudo-terminals). The "second build" is a copy of the built `spidair` (another file on disk, so the
+//! candidate check accepts it); a real session rebuilds the binary in place instead.
+
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use spidair_testkit::mock_anthropic::Reply;
+
+use crate::interactive_pty::{Harness, MODEL, user_texts};
+
+/// How long the restart (preflight, exec, the new engine's first frame) may take.
+const RESTART_WAIT: Duration = Duration::from_secs(30);
+/// How often the restart's answer is read.
+const POLL: Duration = Duration::from_millis(50);
+
+/// The session files of the harness's agent dir, sorted.
+fn session_files(h: &Harness) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&h.agent.join("sessions"), &mut out);
+    out.sort();
+    out
+}
+
+/// The one session file of this harness; panics when there is none or several.
+fn only_session(h: &Harness) -> PathBuf {
+    let files = session_files(h);
+    assert_eq!(files.len(), 1, "one session file, got {files:?}");
+    files[0].clone()
+}
+
+/// Waits until a request to the mock carries `needle` in one of its user messages.
+fn a_request_carries(h: &Harness, needle: &str) -> String {
+    let deadline = Instant::now() + RESTART_WAIT;
+    loop {
+        for body in h.mock.requests() {
+            let texts = user_texts(&body);
+            if let Some(text) = texts.iter().find(|text| text.contains(needle)) {
+                return text.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no request carried {needle:?}; the requests so far: {:#?}",
+            h.mock.requests()
+        );
+        thread::sleep(POLL);
+    }
+}
+
+/// `/restart <second build>`: the terminal is restored, the new engine resumes the same session, writes its entry
+/// and keeps taking prompts.
+#[test]
+fn the_operator_restarts_into_a_second_build_and_the_session_continues() {
+    let h = Harness::new(vec![
+        Reply::Text("first answer".into()),
+        Reply::Text("second answer".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("hello");
+    term.wait_for("first answer");
+    let session = only_session(&h);
+    let before = std::fs::read_to_string(&session).unwrap();
+
+    let next = h.second_build();
+    term.type_line(&format!("/restart {}", next.display()));
+    term.wait_for("engine restarted:");
+    assert!(
+        term.screen().contains("preflight"),
+        "the line names the preflight:\n{}",
+        term.screen()
+    );
+
+    // The same session file, still the only one, now holding the restart entry and the earlier conversation.
+    let files = session_files(&h);
+    assert_eq!(files, vec![session.clone()], "the session did not change");
+    // No second session directory: the new engine's identity is the resumed file's, its checkpoints under that folder.
+    let folder = session.parent().expect("session folder");
+    let dirs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .expect("session folder")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(
+        dirs,
+        vec![session.with_extension("")],
+        "the restart made no other session directory"
+    );
+    let after = std::fs::read_to_string(&session).unwrap();
+    assert!(
+        after.contains("\"engine_restart\""),
+        "the new engine writes the restart entry:\n{after}"
+    );
+    assert!(after.contains("first answer"), "the conversation carried over");
+    assert!(after.len() > before.len(), "the restart entry was appended");
+
+    // The resumed engine is live: a prompt typed now is answered on the same pty.
+    term.type_line("second prompt");
+    term.wait_for("second answer");
+    assert_eq!(
+        session_files(&h),
+        vec![session],
+        "still one session: the restart resumed it, it did not fork"
+    );
+    term.quit();
+}
+
+/// The agent's `restart_engine`: the tool's result is saved, the engine restarts at the end of the turn, and the new
+/// engine continues the run by itself with the line and the reason.
+#[test]
+fn the_agent_restarts_the_engine_and_the_run_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = dir.path().join("spidair-next");
+    std::fs::copy(crate::interactive_pty::binary(), &next).unwrap();
+    let h = Harness::new(vec![
+        Reply::ToolUse {
+            id: "toolu_restart_1".into(),
+            // The mock's model is not a native-tool-change model, so a loaded tool is called through `use_tool`.
+            name: "use_tool".into(),
+            input: json!({
+                "name": "restart_engine",
+                "arguments": {"path": next.display().to_string(), "reason": "the parser fix is built"},
+            }),
+            then_text: "restarting".into(),
+        },
+        Reply::Text("continued after the restart".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    // The prompt loads the dormant `restart` bundle, so the model's call reaches a declared tool.
+    term.type_line("restart the engine into the new build, the parser fix is built");
+    term.wait_for("engine restarted:");
+
+    // The new engine starts a run by itself: a request carries the line and the agent's reason, with nothing typed.
+    let continuation = a_request_carries(&h, "engine restarted:");
+    assert!(
+        continuation.contains("the parser fix is built"),
+        "the continuation carries the reason: {continuation}"
+    );
+
+    let session = only_session(&h);
+    let text = std::fs::read_to_string(&session).unwrap();
+    assert!(
+        text.contains("\"engine_restart\""),
+        "the new engine writes the restart entry:\n{text}"
+    );
+    // The tool's result was saved before the hand-over: the new engine resumes a session that has it.
+    assert!(
+        text.contains("restart scheduled"),
+        "the tool result is in the session before the restart:\n{text}"
+    );
+    term.wait_for("restarting");
+    term.quit();
+}
+
+/// A candidate that fails its preflight keeps the old engine running: the refusal carries its output, nothing is
+/// handed over, and the session keeps taking prompts.
+#[test]
+fn a_candidate_that_cannot_start_keeps_the_old_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(vec![
+        Reply::Text("still here".into()),
+        Reply::Text("after the refusal".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("hello");
+    term.wait_for("still here");
+    let bad = h.cwd.join("bad-spidair");
+    std::fs::write(&bad, "#!/bin/sh\necho 'models.json: broken' >&2\nexit 3\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+    term.type_line(&format!("/restart {}", bad.display()));
+    term.wait_for("restart refused");
+    // No hand-over happened: the same engine answers the next prompt on the same pty.
+    term.type_line("are you still there?");
+    term.wait_for("after the refusal");
+    assert!(
+        !term.screen().contains("engine restarted:"),
+        "the failed preflight did not restart:\n{}",
+        term.screen()
+    );
+    term.quit();
+}
+
+/// A bare start (no session file yet), then `/resume` of a session the folder already has, in the same process: the
+/// recall tool reads the switched file, the herdr pane file names it, and the checkpoints go under its folder, not the
+/// folder of the session the process started with (which never gets a directory, having no turn).
+#[test]
+fn a_session_switched_in_the_process_is_the_one_recall_checkpoints_and_the_pane_file_follow() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(vec![
+        Reply::Text("the zebra answer".into()),
+        Reply::ToolUse {
+            id: "toolu_write".into(),
+            name: "write".into(),
+            input: json!({"path": "note.txt", "content": "switched"}),
+            then_text: "noted".into(),
+        },
+        Reply::ToolUse {
+            id: "toolu_recall".into(),
+            name: "use_tool".into(),
+            input: json!({"name": "recall", "arguments": {"query": "zebra"}}),
+            then_text: "recalled".into(),
+        },
+    ]);
+    let mut first = h.spawn(&[]);
+    first.wait_for(MODEL);
+    first.type_line("the zebra prompt");
+    first.wait_for("the zebra answer");
+    first.quit();
+    let old = only_session(&h);
+
+    let state = h.agent.join("xdg-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let herdr = h.agent.join("herdr");
+    std::fs::write(&herdr, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (herdr, state) = (herdr.display().to_string(), state.display().to_string());
+    let mut bare = h.spawn_with(
+        &[],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_BIN_PATH", herdr.as_str()),
+            ("HERDR_PANE_ID", "w9:p1"),
+            ("XDG_STATE_HOME", state.as_str()),
+        ],
+    );
+    bare.wait_for(MODEL);
+    // `/resume` lists the folder's sessions; the bare start has no file, so the first row is the old one.
+    bare.type_line("/resume");
+    bare.wait_for("the zebra prompt");
+    bare.send(b"\r");
+    bare.wait_for("the zebra answer");
+
+    // The pane file names the switched session's file.
+    wait_for_pane_file(&PathBuf::from(&state).join("spidair/herdr-panes/w9_p1.json"), &old);
+
+    // A write in the switched session: its turn lands under the old session's folder, and no other folder appears.
+    bare.type_line("write the note");
+    bare.wait_for("noted");
+    let folder = old.parent().unwrap();
+    let dirs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(dirs, vec![old.with_extension("")], "a checkpoint folder went elsewhere");
+    let turns = std::fs::read_dir(old.with_extension("").join("checkpoints/turns"))
+        .unwrap()
+        .count();
+    assert!(
+        turns >= 2,
+        "the write's turn is not under the switched session: {turns} turns"
+    );
+
+    // Recall reads the switched file: a recall that still named the bare start's file answers "cannot read".
+    bare.type_line("recall the zebra");
+    bare.wait_for("recalled");
+    assert!(
+        !h.mock
+            .requests()
+            .iter()
+            .any(|body| body.to_string().contains("recall cannot read the session")),
+        "recall read the file the process started with"
+    );
+    bare.quit();
+}
+
+/// Waits until the pane file at `pane` names `session` as its `sessionFile`.
+fn wait_for_pane_file(pane: &Path, session: &Path) {
+    let deadline = Instant::now() + RESTART_WAIT;
+    loop {
+        let record = std::fs::read_to_string(pane)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if record
+            .as_ref()
+            .is_some_and(|r| r["sessionFile"] == json!(session.display().to_string()))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pane file does not name the switched session: {record:?}"
+        );
+        thread::sleep(POLL);
+    }
+}

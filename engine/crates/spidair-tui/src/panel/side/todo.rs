@@ -1,0 +1,196 @@
+//! The todo list as a side view: the example of a view an extension writes.
+//!
+//! How to write a side view, in short:
+//! 1. A struct holds what the view shows (here the todo state and a scroll offset).
+//! 2. `impl SideView`: `id` (stable, unique), `title` and `icon` (a [`ViewIcon`]) are the only required methods
+//!    besides `render`, `as_any` and `as_any_mut`.
+//! 3. Optional: `meta` (short text after the title), `badge` (a count or a dot), `loading` (a shimmer) and
+//!    `wanted_width` (a width on a given screen).
+//! 4. `render` draws into `area` with the colours of `cx.theme`; it runs every frame, so keep it cheap.
+//! 5. `on_key` and `on_mouse` return `true` for what they use; the panel passes on the rest.
+//! 6. `as_any` / `as_any_mut` return `self`, so the host reaches the view with [`SidePanel::view_mut`].
+//! 7. The host builds the panel with the view in it and pushes data with `view_mut(..).set_state(..)`.
+//! 8. An extension adds its view after the built-ins with [`SidePanel::register`]: it takes the next `alt+N` number
+//!    and the built-ins keep theirs. The id must be unused (a duplicate is refused with `None`).
+//!
+//! This Todo tab is built in: `side_panel()` in `app/side.rs` puts it in the panel with the other views. Nothing calls
+//! [`SidePanel::register`] in the app yet, since Node has no side-tab registration API; step 8 is the hook for a
+//! future extension bridge. The unit tests in `panel/side/tests.rs` cover `register`.
+//!
+//! ```ignore
+//! panel.register(Box::new(MyView::default()));
+//! ```
+
+use std::any::Any;
+
+use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use spidair_todo::TodoState;
+
+use super::{Badge, RenderCtx, SideView, ViewIcon};
+use crate::panel::wheel::Wheel;
+use crate::text;
+use crate::theme::Token;
+use crate::todo_widget;
+
+/// The todo list, scrollable with `Up`/`Down` and the wheel. See the [module docs](self).
+#[derive(Debug, Default)]
+pub struct TodoView {
+    state: Option<TodoState>,
+    /// The first line shown (of the tab's lines, see [`todo_widget::panel_lines`]).
+    offset: usize,
+    /// The lines of the last render, and the body height it had.
+    len: usize,
+    height: u16,
+    /// The rows built at a width, which depend on the state and the width only (the theme is fixed for the session):
+    /// `None` until the first render, and again after `set_state`.
+    rows: Option<(u16, Option<Vec<Line<'static>>>)>,
+    /// How many times the rows were built: the tests count them.
+    #[cfg(test)]
+    builds: usize,
+}
+
+/// The tab's key legend, on its last row: the only key the list itself answers (the panel's foot says the rest).
+const HINT: &str = "↑↓ scroll";
+/// Shortest body that keeps a list row above the legend.
+const LEGEND_MIN_HEIGHT: u16 = 3;
+
+/// The body's line while the list is empty: it names what fills it (the agent's `todo` tool), as the browser tab's
+/// idle line names the key that opens a page.
+const EMPTY: &str = "no items · the agent adds them with its todo tool";
+
+impl TodoView {
+    /// Shows `state` from now on (the scroll offset is kept, clamped at the next render).
+    pub fn set_state(&mut self, state: TodoState) {
+        self.state = Some(state);
+        self.rows = None;
+    }
+
+    /// The items not done yet, 0 without a list.
+    fn open(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.open_items().count())
+    }
+
+    /// The largest offset that still fills the body.
+    fn max_offset(&self) -> usize {
+        self.len.saturating_sub(usize::from(self.height))
+    }
+
+    /// Moves the list one line down (`true`) or up, within the lines of the last render.
+    /// `rows` rows down or up, within the list.
+    fn scroll(&mut self, rows: usize, down: bool) {
+        self.offset = if down {
+            (self.offset + rows).min(self.max_offset())
+        } else {
+            self.offset.saturating_sub(rows)
+        };
+    }
+}
+
+impl SideView for TodoView {
+    fn id(&self) -> &'static str {
+        "todo"
+    }
+
+    fn title(&self) -> &'static str {
+        "Todo"
+    }
+
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Todo
+    }
+
+    fn meta(&self) -> String {
+        match &self.state {
+            Some(s) if !s.items.is_empty() => format!("{} open", self.open()),
+            _ => String::new(),
+        }
+    }
+
+    fn badge(&self) -> Badge {
+        match self.open() {
+            0 => Badge::None,
+            n => Badge::Count(u32::try_from(n).unwrap_or(u32::MAX)),
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        // The last row is the tab's own key legend; the list gets the rows above it. A column too short for both keeps
+        // the list.
+        let legend = area.height >= LEGEND_MIN_HEIGHT;
+        let area = Rect {
+            height: area.height.saturating_sub(u16::from(legend)),
+            ..area
+        };
+        self.height = area.height;
+        if self.rows.as_ref().is_none_or(|(width, _)| *width != area.width) {
+            let rows = self
+                .state
+                .as_ref()
+                .and_then(|s| todo_widget::panel_lines(s, cx.theme, area.width));
+            self.rows = Some((area.width, rows));
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        let rows = self.rows.as_ref().and_then(|(_, rows)| rows.as_ref());
+        match rows {
+            None => {
+                self.len = 0;
+                self.offset = 0;
+                let none = Line::styled(EMPTY, cx.theme.fg(Token::Dim));
+                let cut = text::truncate(&none, usize::from(area.width), "…");
+                buf.set_line(area.x, area.y, &cut, area.width);
+            }
+            Some(rows) => {
+                self.len = rows.len();
+                self.offset = self.offset.min(self.max_offset());
+                for (i, line) in rows.iter().skip(self.offset).take(usize::from(area.height)).enumerate() {
+                    let y = area.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
+                    buf.set_line(area.x, y, line, area.width);
+                }
+            }
+        }
+        if legend {
+            let legend = Rect {
+                y: area.bottom(),
+                height: 1,
+                ..area
+            };
+            super::foot(legend, buf, cx.theme, &[HINT]);
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Up => self.scroll(1, false),
+            KeyCode::Down => self.scroll(1, true),
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.scroll(usize::from(wheel.rows), false),
+            MouseEventKind::ScrollDown => self.scroll(usize::from(wheel.rows), true),
+            _ => return false,
+        }
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[cfg(test)]
+#[path = "todo_tests.rs"]
+mod tests;

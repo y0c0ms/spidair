@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/tests/it/app.rs
+expression: "screen(&mut app, 100, 30)"
+---
+                                                                      ░║  ◇ Diagrams  ◉  ◇  ▤  +5 »
+ ╭─ ● bash  $ cargo nextest run ─────────────────────────────────────╮░║ ───────────────────────────
+ │ Started job job-1: cargo nextest run                              │░║ [image: image/png, 70 B] ·
+ ╰───────────────────────────────────────────────────────────────────╯░║
+                                                                      ░║
+ · job job-1 started: cargo nextest run                               ░║
+                                                                      ░║
+ ● job job-1 finished                                                 ░║
+   Summary: 42 tests run: 42 passed, 0 skipped                        ░║
+                                                                      ░║
+ Workspace overview                                                   ░║
+                                                                      █║
+ The engine is a Cargo workspace with seven crates:                   █║
+                                                                      █║
+ - spidair-types: the shared contract (messages, events)              █║
+ - spidair-tui: this terminal UI                                      █║
+ - spidair-agent, spidair-provider, spidair-tools: still stubs        █║
+                                                                      █║
+ The logo is a single pixel. All 42 tests passed in the background    █║
+ job:                                                                 █║
+                                                                      █║
+   cargo nextest run                                                  █║
+   # Summary: 42 tests run: 42 passed                                 █║
+ ────────────────────────────────────                                 █║
+                                                                      █║ ←/→ other diagrams · o ope…
+ See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █║ ───────────────────────────
+ for the plan.                                                        █║ alt+0 focus · alt+1-9 tabs…
+╭─ claude-demo › ⌂ ~/src/spidair › $0.000 ─────────────────────────────────────────────────────────╮
+│                                                                                                  │
+╰─ ◷ 7s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────╯

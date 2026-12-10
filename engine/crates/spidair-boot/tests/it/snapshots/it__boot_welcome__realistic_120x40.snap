@@ -1,0 +1,19 @@
+---
+source: crates/spidair-boot/tests/it/boot_welcome.rs
+expression: "text(&painted(120, 40, &realistic()))"
+---
+ ##################################
+ ##################################    s p i d a i r
+ ##################################    ─────────────
+ ##################################    v0.1.0  ·  claude-opus-4-1
+ ##################################    3 extensions  ·  2 context files
+ ##################################
+ ##################################    /hotkeys  ·  ctrl+p model  ·  esc interrupt  ·  alt+\ panel  ·  alt+1-3 resume
+ ##################################
+ ##################################    ─ Resume ────────────────  ─ Todo  2/5 done ────────  ─ Usage  cached 4m ──────
+ ##################################    alt+1 fix the boot scene…  ◐ wire the welcome into …  Anthropic
+ ##################################          2m · claude-opus-4…  ○ snapshot review          5h ████░░░░░░░  40% 4h
+ ##################################    alt+2 how does the parse…  ○ check the small termin…  wk █░░░░░░░░░░  12% 6d
+ ##################################          3h · gpt-5                                      mo ···········    —
+ ##################################    alt+3 usage cache refact…                             OpenAI
+ ##################################          2d · claude-sonnet…                             balance $4.20

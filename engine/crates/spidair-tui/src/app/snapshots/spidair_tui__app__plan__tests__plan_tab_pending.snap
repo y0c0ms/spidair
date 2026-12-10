@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/src/app/plan.rs
+expression: "screen_of(&mut app, 100, 30)"
+---
+ ✳ Agent ≡ Plan
+awaiting your decision
+
+ Migrate the store
+
+ 1. read the schema
+ 2. edit store.rs
+
+ ┌──────┬──────┐
+ │ step │ done │
+ ├──────┼──────┤
+ │ read │ no   │
+ └──────┴──────┘
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Plan ready for your decision
+
+ The plan is in the Plan tab. Accept leaves plan mode.
+
+ → Accept
+   Deny
+   Comment
+
+ a accept  d deny  c comment  esc dismiss
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+PLAN

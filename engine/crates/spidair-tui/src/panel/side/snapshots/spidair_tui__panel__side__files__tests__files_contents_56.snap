@@ -1,0 +1,19 @@
+---
+source: crates/spidair-tui/src/panel/side/files.rs
+expression: "screen(&render(&mut v, 56, 15))"
+---
+ p  /work/spidair-dev/engine
+⌕ needs_approval  contents                    sort: name
+────────────────────────────────────────────────────────
+⠋ searching contents… 312 files · 3 matches
+
+src/app/approval.rs:118
+  pub fn needs_approval(call: &ToolCall) -> bool {
+src/app/approval.rs:204
+  if needs_approval(call) && !self.allow_all {
+src/panel/git/act.rs:61
+  // push is a write gate on needs_approval
+
+
+tab name · esc name · esc esc close
+esc stops the search mid-stream

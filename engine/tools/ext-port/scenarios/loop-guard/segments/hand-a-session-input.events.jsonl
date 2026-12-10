@@ -1,0 +1,16 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}
+{"event":"input","payload":{"text":"/loop","source":"extension"}}
+{"event":"input","payload":{"text":"fix the parser","source":"interactive"}}
+{"event":"input","payload":{"text":"plan","source":"rpc"}}
+{"event":"turn_start","payload":{}}
+{"event":"message_start","payload":{"message":{"role":"user","content":[]}}}
+{"event":"message_start","payload":{"message":{"role":"assistant","content":[]}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"thinking_delta","delta":"hmm, weighing it"}}}
+{"event":"message_update","payload":{"assistantMessageEvent":{"type":"text_delta","delta":"Reading the parser now."}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"Reading the parser now."}]},"toolResults":[]}}
+{"event":"agent_settled","payload":{"aborted":false}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"user","content":[]},"toolResults":[]}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"   "}]},"toolResults":[]}}
+{"event":"agent_settled","payload":{"aborted":false}}
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}

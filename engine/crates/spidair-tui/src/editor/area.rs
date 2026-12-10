@@ -1,0 +1,904 @@
+//! The edit buffer: the crate's single seam onto `rat-text`.
+//!
+//! [`Area`] wraps a `rat_text::text_area::TextAreaState` — a ropey text buffer with a grapheme cursor, a selection
+//! and an undo stack — and is what the edit pane, the notes input row and the commit box all edit through. One
+//! dependency surface is the point: the area hands out `usize` lines and columns, our own [`KeyOutcome`] and
+//! [`AreaStyle`] and plain ratatui types, so no caller ever names a rat-text type and replacing the widget is a
+//! change to this file only.
+//!
+//! The mapping onto rat-text 3.x: [`Area::new`] / [`Area::with_text`] → `TextAreaState::new` + `set_text` (which
+//! drops the undo stack and the scroll position), [`Area::line_count`] → `rope().len_lines` (the rope's own count,
+//! which counts the empty row a final newline starts; [`Area::text_lines`] is the count the operator sees),
+//! [`Area::cursor_line`] /
+//! [`Area::cursor_column`] → `cursor().y` / `.x` (a grapheme index within the line, not a byte offset),
+//! [`Area::handle_key`] → `handle_events`, or `handle_readonly_events` while the area is read-only,
+//! [`Area::scroll_by`] / [`Area::scroll_top`] → the vertical part of `offset` / `set_offset`,
+//! [`Area::select_span`] → `set_selection` (byte offsets in, grapheme columns), [`Area::cursor_screen`]
+//! → `pos_to_screen` of the layout the last [`Area::render`] cached, and [`Area::render`] → the `TextArea` widget
+//! with a line-number gutter of our own. `TextAreaState` keeps a focus flag and handles keys only while it is set,
+//! so a new area turns it on; the area is always the focused widget when a caller routes keys to it.
+//!
+//! The cursor is drawn as a reverse-video cell (`cursor::CursorType::RenderedCursor`) rather than moving the
+//! terminal cursor, which stays with the prompt. Text does not soft-wrap: one row is one line and a long line is
+//! clipped at the right edge. The line ending is `\n` on every platform, so text read from a file and written back
+//! is byte-identical, whatever the platform.
+//!
+//! **Syntax colours** ([`Area::set_language`]) come from the same engine as the transcript's code blocks
+//! (`crate::highlight`). The buffer owns the parse tree and keeps it current from one edit to the next (`set_text`,
+//! `handle_key`, `handle_paste`, `undo`/`redo`, `edit_line` all mark the text stale), and a frame colours only the rows
+//! it draws: [`Area::render`] asks the syntax for the byte range of the visible rows, hands rat-text one style range
+//! per coloured run (`TextAreaState::set_styles`) and the widget patches those styles onto the text's own, so the
+//! selection and the cursor keep the styles they have.
+
+use std::ops::Range;
+
+use crossterm::event::{Event, KeyCode, KeyEvent};
+use rat_text::TextPosition;
+use rat_text::TextRange;
+use rat_text::cursor::{CursorType, set_cursor_type};
+use rat_text::event::TextOutcome;
+use rat_text::text_area::{TextArea, TextAreaState, TextWrap, handle_events, handle_readonly_events};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use ratatui::widgets::StatefulWidget;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::highlight::{Plain, Syntax};
+use crate::theme::{Theme, Token};
+
+/// Columns a tab occupies in a new area.
+const TAB_WIDTH: u32 = 4;
+/// The narrowest line-number gutter: one digit and the space after it.
+const MIN_GUTTER: u16 = 2;
+
+/// What a key did to an [`Area`], so the caller knows whether to redraw and mark its buffer dirty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// The area does not know the key; the caller's own binding still applies.
+    Ignored,
+    /// The area consumed the key without changing anything visible.
+    Used,
+    /// The text, the selection or the cursor changed: redraw and mark the buffer dirty.
+    Edited,
+}
+
+/// What an [`Area`] draws with: the text, the cursor, the selection and the line-number gutter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaStyle {
+    /// The text itself.
+    pub text: Style,
+    /// The cursor cell; reverse video, so the line's own colour shows through.
+    pub cursor: Style,
+    /// The selection; patched onto [`text`](Self::text).
+    pub selection: Style,
+    /// Draw a line-number gutter left of the text.
+    pub line_numbers: bool,
+    /// The numbers in that gutter.
+    pub line_number_style: Style,
+}
+
+impl AreaStyle {
+    /// The styles of `theme`: `text` for the text, `muted` for the line numbers, `selectedBg` for the selection and
+    /// reverse video for the cursor. No colour is invented here and none is hard-coded.
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            text: theme.fg(Token::Text),
+            cursor: Style::new().add_modifier(Modifier::REVERSED),
+            selection: theme.bg(Token::SelectedBg),
+            line_numbers: true,
+            line_number_style: theme.fg(Token::Muted),
+        }
+    }
+}
+
+impl Default for AreaStyle {
+    /// The built-in theme's styles; the notes input row and the commit box turn the gutter off.
+    fn default() -> Self {
+        Self::from_theme(&Theme::default())
+    }
+}
+
+/// A multi-line edit buffer — or, with [`set_single_line`](Self::set_single_line), one line. See the
+/// [module docs](self).
+#[derive(Debug)]
+pub struct Area {
+    state: TextAreaState,
+    read_only: bool,
+    single_line: bool,
+    /// The syntax colours of the text; plain until [`Area::set_language`].
+    syntax: Syntax,
+    /// The buffer changed since the syntax last took its text.
+    stale: bool,
+    /// Bumped by every change to the text, so a frame can tell whether the styles it set are still the right ones.
+    generation: u64,
+    /// The generation, the first line and the rows of the styles the state holds now; `None`: set them again.
+    painted: Option<(u64, usize, u16)>,
+    /// The colours those styles refer to, by index: what the widget is told to draw them with.
+    colours: Vec<Color>,
+}
+
+impl Area {
+    /// An empty area with the cursor at the start, the undo stack ready and `\n` line endings.
+    pub fn new() -> Self {
+        // The pane never takes the terminal cursor from the prompt, so the cursor is a rendered cell.
+        set_cursor_type(CursorType::RenderedCursor);
+        let mut state = TextAreaState::new();
+        state.set_newline("\n");
+        state.set_tab_width(TAB_WIDTH);
+        state.focus.set(true);
+        Self {
+            state,
+            read_only: false,
+            single_line: false,
+            syntax: Syntax::new(None, ""),
+            stale: false,
+            generation: 0,
+            painted: None,
+            colours: Vec::new(),
+        }
+    }
+
+    /// An area holding `text`, with the cursor at the start.
+    pub fn with_text(text: &str) -> Self {
+        let mut area = Self::new();
+        area.set_text(text);
+        area
+    }
+
+    /// Replaces the whole text: the undo stack and the scroll position are dropped and the cursor goes to the start.
+    pub fn set_text(&mut self, text: &str) {
+        self.state.set_text(text);
+        self.changed();
+    }
+
+    /// Colours the text as `lang` from now on: a grammar name or a file extension (`rs`, `py`, `ts`, `md`, `sh`,
+    /// `diff`, `json`). `None` leaves it plain, as does a name no grammar knows. Only foreground colours are taken, and
+    /// only of the rows a frame draws ([`Area::render`]).
+    pub fn set_language(&mut self, lang: Option<&str>) {
+        self.syntax = Syntax::new(lang, &self.state.text());
+        self.stale = false;
+        self.touched();
+    }
+
+    /// What the pane should say about a text that is drawn plain because of its size (`plain: large file`); `None`
+    /// when it is coloured, or plain for a name no grammar knows (there is nothing to say then).
+    pub fn plain_note(&self) -> Option<&'static str> {
+        self.syntax.plain().and_then(Plain::note)
+    }
+
+    /// How many times the syntax parsed the text: one per change and none per frame. For the tests.
+    #[cfg(test)]
+    pub(crate) fn parses(&self) -> usize {
+        self.syntax.parses
+    }
+
+    /// The text changed: the syntax takes it again before the next frame, which sets the styles again.
+    fn changed(&mut self) {
+        self.stale = true;
+        self.touched();
+    }
+
+    /// The styles of the state are out of date: the next frame sets them again for the rows it draws.
+    fn touched(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.painted = None;
+    }
+
+    /// The whole text, byte for byte as it was set or typed.
+    pub fn text(&self) -> String {
+        self.state.text()
+    }
+
+    /// A counter of the changes to the text: two reads of it are the same text exactly when it did not move.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Selects the text from byte `start` to byte `end` of `line` (0-based, one line), with the cursor at its start and
+    /// the line scrolled into view; false when the line is not there. Byte offsets are the caller's (a search knows
+    /// them); the grapheme positions the buffer works in are taken here.
+    pub fn select_span(&mut self, line: usize, start: usize, end: usize) -> bool {
+        let row = u32::try_from(line).unwrap_or(u32::MAX);
+        if row >= self.state.len_lines() {
+            return false;
+        }
+        let line = self.state.rope().line(row as usize).to_string();
+        let (Ok(from), Ok(to)) = (
+            u32::try_from(graphemes(line.get(..start.min(line.len())).unwrap_or_default())),
+            u32::try_from(graphemes(line.get(..end.min(line.len())).unwrap_or_default())),
+        ) else {
+            return false;
+        };
+        self.state
+            .set_selection(TextPosition::new(to, row), TextPosition::new(from, row))
+    }
+
+    /// Replaces line `line` with what `edit` returns for its text, keeping the cursor where it was and one undo step;
+    /// false when the area is read-only, the line is not there, or `edit` declines (or returns the text unchanged).
+    /// The line's text — indentation included, its line break not — is what `edit` sees, and its result takes the
+    /// line's place with the line break kept.
+    pub fn edit_line(&mut self, line: usize, edit: impl FnOnce(&str) -> Option<String>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let row = u32::try_from(line).unwrap_or(u32::MAX);
+        if row >= self.state.len_lines() {
+            return false;
+        }
+        // `line_at` keeps the line break at the end; the caller edits the text the operator sees, and the selection
+        // below covers that text alone, so the break stays where it is.
+        let raw = self.state.line_at(row).into_owned();
+        let body = raw.strip_suffix('\n').unwrap_or(&raw);
+        let Some(new) = edit(body) else {
+            return false;
+        };
+        if new == body {
+            return false;
+        }
+        let cursor = self.state.cursor();
+        let width = self.state.line_width(row);
+        self.state.set_selection((0, row), (width, row));
+        let changed = self.state.insert_str(new);
+        self.state.set_cursor(cursor, false);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    /// The number of lines of the rope, in O(1): a trailing `\n` ends the last line and also starts an empty one, so
+    /// text with a final newline counts one more here than the lines the operator sees ([`Area::text_lines`]).
+    ///
+    /// This is the count the clamps use, since the cursor can be put on that empty last row; [`Area::text_lines`] is
+    /// the one the pane's foot and the gutter take.
+    pub fn line_count(&self) -> usize {
+        self.state.rope().len_lines()
+    }
+
+    /// The number of lines the operator sees, in O(1): text that ends in `\n` does not add an empty line past its
+    /// last one (`"a\n"` is one line, not two; an empty area is one empty line). A last line that is empty for
+    /// another reason — `"a\n\n"` — is a line like any other. This is what the pane's foot reports and what the
+    /// gutter numbers.
+    pub fn text_lines(&self) -> usize {
+        let lines = self.line_count();
+        // The last row is empty exactly when the text ends in a newline (an empty area is that one row itself).
+        let after_a_newline = lines > 1 && self.state.rope().line(lines - 1).len_chars() == 0;
+        if after_a_newline { lines - 1 } else { lines }
+    }
+
+    /// The cursor's line, 0-based.
+    pub fn cursor_line(&self) -> usize {
+        self.state.cursor().y as usize
+    }
+
+    /// The cursor's column, a 0-based grapheme index in the line (not a byte offset).
+    pub fn cursor_column(&self) -> usize {
+        self.state.cursor().x as usize
+    }
+
+    /// Puts the cursor at `line` and `column`, both clamped into the text; the next render scrolls it into view.
+    pub fn set_cursor(&mut self, line: usize, column: usize) {
+        // rat-text panics on a line past the last one, hence the clamp to `line_count - 1`.
+        let line = u32::try_from(line.min(self.line_count().saturating_sub(1))).unwrap_or(u32::MAX);
+        let column = u32::try_from(column).unwrap_or(u32::MAX);
+        self.state.set_cursor((column, line), false);
+    }
+
+    /// Puts the cursor at the start of `line`, clamped to the last line, and scrolls it into view.
+    pub fn goto_line(&mut self, line: usize) {
+        self.set_cursor(line, 0);
+    }
+
+    /// A read-only area takes no text: its keys only move the cursor and the selection.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// A single-line area (a notes row, the commit box) does not consume `enter`, so the caller reads it as submit.
+    pub fn set_single_line(&mut self, single_line: bool) {
+        self.single_line = single_line;
+    }
+
+    /// Columns a tab occupies, when typed, pasted or drawn; 0 is taken as 1.
+    pub fn set_tab_width(&mut self, tabs: usize) {
+        let tabs = u32::try_from(tabs.max(1)).unwrap_or(TAB_WIDTH);
+        self.state.set_tab_width(tabs);
+    }
+
+    /// One undo step; `false` when there is nothing left to undo.
+    pub fn undo(&mut self) -> bool {
+        let undone = self.state.undo();
+        if undone {
+            self.changed();
+        }
+        undone
+    }
+
+    /// One redo step; `false` when there is nothing left to redo.
+    pub fn redo(&mut self) -> bool {
+        let redone = self.state.redo();
+        if redone {
+            self.changed();
+        }
+        redone
+    }
+
+    /// Puts the cursor and the selection anchor back on a position the text has. rat-text's Right at the end of a
+    /// text without a final newline moves the cursor onto a row past its last line (rat-text counts one more line
+    /// than the rope holds there), and its `insert_tab` then panics on that position. The cursor goes to the end of
+    /// the last line and the selection is dropped, since the anchor may be off the text too.
+    fn clamp_cursor(&mut self) {
+        if self.on_text(self.state.cursor()) && self.on_text(self.state.anchor()) {
+            return;
+        }
+        let last = self.line_count().saturating_sub(1);
+        let last = u32::try_from(last).unwrap_or(u32::MAX);
+        let end = self.state.line_width(last);
+        self.state.set_cursor((end, last), false);
+    }
+
+    /// Whether `pos` is a grapheme column of a line the rope holds (the end of a line included).
+    fn on_text(&self, pos: TextPosition) -> bool {
+        usize::try_from(pos.y).is_ok_and(|row| row < self.line_count()) && pos.x <= self.state.line_width(pos.y)
+    }
+
+    /// Runs `key` through the buffer and says what it did.
+    ///
+    /// Everything rat-text binds is consumed here: typing, backspace/delete, the word motions, home/end, the page
+    /// keys, `ctrl+z` undo and `ctrl+shift+z` redo; a read-only area gets the motions only. `enter` in single-line
+    /// mode is [`KeyOutcome::Ignored`] before the buffer sees it, so the caller can read it as submit.
+    pub fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if self.single_line && key.code == KeyCode::Enter {
+            return KeyOutcome::Ignored;
+        }
+        self.clamp_cursor();
+        let event = Event::Key(key);
+        let outcome = if self.read_only {
+            handle_readonly_events(&mut self.state, true, &event)
+        } else {
+            handle_events(&mut self.state, true, &event)
+        };
+        self.clamp_cursor();
+        match outcome {
+            TextOutcome::Continue => KeyOutcome::Ignored,
+            TextOutcome::Unchanged => KeyOutcome::Used,
+            TextOutcome::Changed | TextOutcome::TextChanged => {
+                self.changed();
+                KeyOutcome::Edited
+            }
+        }
+    }
+
+    /// Inserts a pasted block at the cursor; `false` when a read-only area or an empty paste takes nothing.
+    ///
+    /// Line breaks stay line breaks in a multi-line area and become spaces in a single-line one, so a paste cannot
+    /// smuggle a newline into a one-line field.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.read_only || text.is_empty() {
+            return false;
+        }
+        let inserted = if self.single_line {
+            let one_line = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+            self.state.insert_str(one_line)
+        } else {
+            self.state.insert_str(text)
+        };
+        if inserted {
+            self.changed();
+        }
+        inserted
+    }
+
+    /// Scrolls the text by `rows`, negative upwards, clamped to the text.
+    pub fn scroll_by(&mut self, rows: i32) {
+        let steps = rows.unsigned_abs() as usize;
+        let top = if rows < 0 {
+            self.scroll_top().saturating_sub(steps)
+        } else {
+            self.scroll_top().saturating_add(steps)
+        };
+        self.set_scroll_top(top);
+    }
+
+    /// The first line drawn at the top of the area, 0-based.
+    pub fn scroll_top(&self) -> usize {
+        self.state.offset().1 as usize
+    }
+
+    /// Scrolls so that `top` is the first line drawn, clamped to the last line.
+    pub fn set_scroll_top(&mut self, top: usize) {
+        let top = u32::try_from(top.min(self.line_count().saturating_sub(1))).unwrap_or(u32::MAX);
+        self.state.set_offset((0, top));
+    }
+
+    /// Where the cursor is on screen, given the rect the area was last rendered into.
+    ///
+    /// `None` before the first render, or when the cursor is scrolled out of `rect`; it is what the pane reports to
+    /// the footer and what `$EDITOR`'s `+line` uses.
+    pub fn cursor_screen(&self, rect: Rect) -> Option<Position> {
+        let (x, y) = self.state.pos_to_screen(self.state.cursor())?;
+        let pos = Position::new(x, y);
+        rect.contains(pos).then_some(pos)
+    }
+
+    /// Draws the line-number gutter of `style`, then the text, its selection and its cursor, into `rect`. The rows
+    /// drawn are coloured by the text's syntax ([`Area::set_language`]); the selection keeps its own style over them
+    /// and the cursor keeps its own, so only foreground colours come from the syntax.
+    pub fn render(&mut self, rect: Rect, buf: &mut Buffer, style: &AreaStyle) {
+        let rect = rect.intersection(buf.area);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let gutter = if style.line_numbers {
+            gutter_width(self.text_lines()).min(rect.width)
+        } else {
+            0
+        };
+        let text_rect = Rect {
+            x: rect.x + gutter,
+            width: rect.width - gutter,
+            ..rect
+        };
+        if text_rect.width == 0 {
+            return;
+        }
+        self.paint(text_rect.height);
+        // Long lines wrap at word boundaries to the pane's width: a line wider than the pane is never cut off, and a
+        // narrower pane (a wider side panel) re-wraps it. `Shift` scrolled the text sideways instead, hiding the rest.
+        TextArea::new()
+            .style(style.text)
+            .select_style(style.selection)
+            .cursor_style(style.cursor)
+            .text_wrap(TextWrap::Word(WRAP_MARGIN))
+            .text_style(self.colours.iter().map(|c| Style::new().fg(*c)))
+            .render(text_rect, buf, &mut self.state);
+        // After the text: its layout of this frame says which screen row starts which line.
+        if gutter > 0 {
+            self.render_gutter(Rect { width: gutter, ..rect }, buf, style);
+        }
+    }
+
+    /// Sets the state's text styles for the `height` rows from the top one, from the syntax: only those rows are
+    /// queried and coloured, so a frame costs the page, not the file. Nothing is done when neither the text nor the
+    /// window changed since the last call (the state keeps the styles).
+    fn paint(&mut self, height: u16) {
+        let top = self.scroll_top();
+        let key = (self.generation, top, height);
+        if self.painted == Some(key) {
+            return;
+        }
+        self.painted = Some(key);
+        self.colours.clear();
+        if self.stale {
+            self.stale = false;
+            let text = self.state.text();
+            self.syntax.set_text(&text);
+        }
+        let ranges = self.style_ranges(top, height);
+        self.state.set_styles(ranges);
+    }
+
+    /// The byte ranges of the `height` rows from `top` that the syntax colours, as the state's styles: one range per
+    /// coloured run, by index into [`Area::colours`].
+    fn style_ranges(&mut self, top: usize, height: u16) -> Vec<(Range<usize>, usize)> {
+        let last = top.saturating_add(usize::from(height)).min(self.line_count());
+        let (Ok(top_line), Ok(last_line)) = (u32::try_from(top), u32::try_from(last)) else {
+            return Vec::new();
+        };
+        let window = self
+            .state
+            .try_bytes_at_range(TextRange::new((0, top_line), (0, last_line)));
+        let Ok(window) = window else {
+            return Vec::new();
+        };
+        let Some(rows) = self.syntax.rows(window.start, window.end, last - top) else {
+            return Vec::new();
+        };
+        let mut ranges = Vec::new();
+        let mut at = window.start;
+        for row in &rows {
+            self.row_ranges(row, &mut at, &mut ranges);
+            // The row was split off at a line break, which the text of the spans does not carry.
+            at += 1;
+        }
+        ranges
+    }
+
+    /// The coloured runs of one row, appended to `ranges` and `at` moved past the row's text.
+    fn row_ranges(&mut self, row: &[Span<'static>], at: &mut usize, ranges: &mut Vec<(Range<usize>, usize)>) {
+        for span in row {
+            if let Some(colour) = span.style.fg {
+                let index = self.colour_index(colour);
+                ranges.push((*at..*at + span.content.len(), index));
+            }
+            *at += span.content.len();
+        }
+    }
+
+    /// The index of `colour` in the table the widget is given, added when it is not there yet.
+    fn colour_index(&mut self, colour: Color) -> usize {
+        if let Some(index) = self.colours.iter().position(|c| *c == colour) {
+            return index;
+        }
+        self.colours.push(colour);
+        self.colours.len() - 1
+    }
+
+    /// Draws each visible line's number on the first row it takes in the gutter `rect`; the rows a long line wraps onto
+    /// stay blank. Reads the layout of the text's last render.
+    fn render_gutter(&self, rect: Rect, buf: &mut Buffer, style: &AreaStyle) {
+        let width = usize::from(rect.width).saturating_sub(1);
+        for row in 0..rect.height {
+            let Some(pos) = i16::try_from(row)
+                .ok()
+                .and_then(|r| self.state.relative_screen_to_pos((0, r)))
+            else {
+                break;
+            };
+            if pos.x != 0 || usize::try_from(pos.y).map_or(true, |line| line >= self.text_lines()) {
+                continue;
+            }
+            let number = format!("{:>width$} ", pos.y + 1);
+            buf.set_string(rect.x, rect.y + row, number, style.line_number_style);
+        }
+    }
+}
+
+impl Default for Area {
+    /// An empty area, as [`Area::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The number of graphemes in `text`: the unit rat-text's columns (and so its cursor) count.
+fn graphemes(text: &str) -> usize {
+    text.graphemes(true).count()
+}
+
+/// The width of the line-number gutter for `lines` lines: the digits of the last number and the space after it.
+fn gutter_width(lines: usize) -> u16 {
+    let digits = lines.max(1).ilog10() + 1;
+    u16::try_from(digits)
+        .unwrap_or(u16::MAX)
+        .saturating_add(1)
+        .max(MIN_GUTTER)
+}
+
+/// rat-text's word-wrap margin: a space in the last this-many columns breaks the line there (8 is its recommended value).
+const WRAP_MARGIN: u16 = 8;
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyEventKind, KeyModifiers};
+
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .filter_map(|x| buf.cell(Position::new(x, y)).map(|c| c.symbol().to_owned()))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn text_round_trips_and_the_trailing_newline_is_a_line() {
+        let source = "fn main() {\n    println!(\"héllo\");\n}\n";
+        let mut area = Area::with_text(source);
+        assert_eq!(area.text(), source, "the text comes back byte for byte");
+        assert_eq!(
+            area.line_count(),
+            4,
+            "the rope counts the empty row after the last newline"
+        );
+        assert_eq!(area.text_lines(), 3, "the operator sees the three lines of the file");
+
+        area.set_text("one\ntwo");
+        assert_eq!(area.text(), "one\ntwo");
+        assert_eq!(area.line_count(), 2);
+        assert_eq!(area.text_lines(), 2, "no final newline, no row after it");
+        assert_eq!(gutter_width(area.text_lines()), 2);
+        assert_eq!(gutter_width(1234), 5, "four digits and the space after them");
+    }
+
+    #[test]
+    fn text_lines_are_the_rows_the_operator_sees_with_or_without_a_trailing_newline() {
+        let with = Area::with_text("one\ntwo\n");
+        assert_eq!(with.line_count(), 3, "the rope adds the row the newline starts");
+        assert_eq!(with.text_lines(), 2, "the file has two lines");
+
+        let without = Area::with_text("one\ntwo");
+        assert_eq!(without.line_count(), 2);
+        assert_eq!(without.text_lines(), 2, "the same two lines without the newline");
+
+        assert_eq!(Area::new().text_lines(), 1, "an empty area is one empty line");
+        assert_eq!(Area::with_text("a\n\n").text_lines(), 2, "a blank last line is a line");
+        assert_eq!(
+            Area::with_text("a\n").text_lines(),
+            1,
+            "a file of one line and its newline"
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_restore_the_text() {
+        let mut area = Area::with_text("abc");
+        assert_eq!(area.handle_key(key(KeyCode::Char('x'))), KeyOutcome::Edited);
+        assert_eq!(area.text(), "xabc");
+
+        assert!(area.undo(), "the typed character is undone");
+        assert_eq!(area.text(), "abc");
+        assert!(area.redo(), "and put back");
+        assert_eq!(area.text(), "xabc");
+    }
+
+    #[test]
+    fn a_read_only_area_keeps_the_text_but_moves_the_cursor() {
+        let mut area = Area::with_text("abc");
+        area.set_read_only(true);
+
+        assert_eq!(area.handle_key(key(KeyCode::Char('x'))), KeyOutcome::Ignored);
+        assert_eq!(area.text(), "abc", "typing is refused");
+        assert!(!area.handle_paste("x"));
+
+        assert_eq!(area.handle_key(key(KeyCode::Right)), KeyOutcome::Edited);
+        assert_eq!(area.cursor_column(), 1, "the cursor still moves");
+    }
+
+    #[test]
+    fn a_single_line_area_leaves_enter_to_the_caller() {
+        let mut area = Area::new();
+        area.set_single_line(true);
+
+        assert_eq!(area.handle_key(key(KeyCode::Enter)), KeyOutcome::Ignored);
+        assert_eq!(area.line_count(), 1);
+        assert_eq!(area.handle_key(key(KeyCode::Char('n'))), KeyOutcome::Edited);
+        assert_eq!(area.text(), "n");
+    }
+
+    #[test]
+    fn a_paste_inserts_a_multi_line_block() {
+        let mut area = Area::new();
+        assert!(area.handle_paste("one\ntwo\nthree"));
+        assert_eq!(area.text(), "one\ntwo\nthree");
+        assert_eq!(area.line_count(), 3);
+        assert_eq!(area.cursor_line(), 2);
+        assert!(!area.handle_paste(""));
+
+        let mut row = Area::new();
+        row.set_single_line(true);
+        assert!(row.handle_paste("a\nb"));
+        assert_eq!(row.text(), "a b", "a one-line field takes no newline");
+    }
+
+    #[test]
+    fn goto_line_clamps_past_the_end() {
+        let mut area = Area::with_text("one\ntwo");
+
+        area.set_cursor(1, 2);
+        assert_eq!(area.cursor_line(), 1);
+        assert_eq!(area.cursor_column(), 2);
+
+        area.goto_line(99);
+        assert_eq!(area.cursor_line(), 1, "clamped to the last line");
+        assert_eq!(area.cursor_column(), 0);
+    }
+
+    #[test]
+    fn scrolling_is_clamped_to_the_text() {
+        let mut area = Area::with_text("a\nb\nc");
+        area.scroll_by(10);
+        assert_eq!(area.scroll_top(), 2, "clamped to the last line");
+        area.scroll_by(-10);
+        assert_eq!(area.scroll_top(), 0, "and back to the first");
+        area.set_scroll_top(1);
+        assert_eq!(area.scroll_top(), 1);
+    }
+
+    #[test]
+    fn render_puts_the_first_lines_in_the_buffer_with_the_cursor_reversed() {
+        let mut area = Area::with_text("alpha\nbeta\ngamma");
+        let rect = Rect::new(0, 0, 12, 3);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+
+        area.render(rect, &mut buf, &style);
+        assert_eq!(row(&buf, 0), "alpha");
+        assert_eq!(row(&buf, 1), "beta");
+        assert_eq!(row(&buf, 2), "gamma");
+
+        area.set_cursor(1, 1);
+        area.render(rect, &mut buf, &style);
+        let cursor = buf.cell(Position::new(1, 1)).map(|c| c.modifier);
+        assert!(
+            cursor.is_some_and(|m| m.contains(Modifier::REVERSED)),
+            "the cursor cell is reverse video"
+        );
+        assert_eq!(area.cursor_screen(rect), Some(Position::new(1, 1)));
+        assert_eq!(area.cursor_screen(Rect::new(0, 0, 1, 1)), None, "outside the rect");
+    }
+
+    #[test]
+    fn render_draws_the_line_numbers_in_their_gutter() {
+        let mut area = Area::with_text("alpha\nbeta");
+        let rect = Rect::new(0, 0, 12, 2);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle::default();
+
+        area.render(rect, &mut buf, &style);
+        assert_eq!(row(&buf, 0), "1 alpha");
+        assert_eq!(row(&buf, 1), "2 beta");
+    }
+
+    #[test]
+    fn the_gutter_leaves_the_row_after_a_final_newline_unumbered() {
+        // A file of one line and its newline: the rope holds a second, empty row, and it has no number.
+        let mut area = Area::with_text("alpha\n");
+        let rect = Rect::new(0, 0, 12, 2);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle::default();
+
+        area.render(rect, &mut buf, &style);
+        assert_eq!(row(&buf, 0), "1 alpha");
+        assert_eq!(row(&buf, 1), "", "no number for the row that is not a line");
+
+        // A file of two real lines and its newline numbers both, and nothing past them.
+        let mut area = Area::with_text("alpha\nbeta\n");
+        let mut buf = Buffer::empty(rect);
+        area.render(rect, &mut buf, &style);
+        assert_eq!(row(&buf, 0), "1 alpha");
+        assert_eq!(row(&buf, 1), "2 beta");
+    }
+
+    #[test]
+    fn an_unfocused_key_event_kind_is_not_a_typing_key() {
+        let mut area = Area::new();
+        let release = KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(area.handle_key(release), KeyOutcome::Used);
+        assert_eq!(area.text(), "");
+    }
+
+    /// A plain-styled area over `text` coloured as `lang`, drawn into a buffer `width` by `height`.
+    fn drew(text: &str, lang: &str, width: u16, height: u16) -> (Area, Buffer) {
+        let mut area = Area::with_text(text);
+        area.set_language(Some(lang));
+        let rect = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        area.render(rect, &mut buf, &style);
+        (area, buf)
+    }
+
+    #[test]
+    fn the_syntax_colours_the_cells_and_the_cursor_keeps_its_own_style() {
+        let (mut area, buf) = drew("fn main() {}\nlet x = 1;\n", "rs", 20, 4);
+        let text_fg = AreaStyle::default().text.fg.expect("the text style has a colour");
+        // Cells without a colour of their own carry `Color::Reset` here, and the cursor sits on the first one until
+        // it is moved.
+        assert!(
+            buf[(0, 0)].modifier.contains(Modifier::REVERSED),
+            "the cursor is on `f`"
+        );
+        let keyword = buf[(1, 0)].fg;
+        assert_ne!(keyword, Color::Reset, "`fn` is coloured");
+        assert_ne!(keyword, text_fg, "the keyword is not the plain text colour");
+        assert_eq!(buf[(2, 0)].fg, text_fg, "punctuation keeps the text colour");
+        assert_eq!(
+            buf[(0, 0)].fg,
+            Color::Reset,
+            "the cursor takes no colour from the syntax"
+        );
+
+        // The cursor cell is the reversed cell of the buffer and takes no colour from the syntax.
+        area.set_cursor(1, 0);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 4));
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        area.render(Rect::new(0, 0, 20, 4), &mut buf, &style);
+        assert!(
+            buf[(0, 1)].modifier.contains(Modifier::REVERSED),
+            "the cursor is its own style, not the syntax's"
+        );
+        assert_eq!(buf[(0, 1)].fg, Color::Reset, "the cursor takes no colour");
+    }
+
+    #[test]
+    fn a_selection_keeps_its_background_over_the_syntax_colours() {
+        let (mut area, _) = drew("fn main() {}\n", "rs", 20, 2);
+        area.state.set_selection((0, 0), (2, 0));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        area.render(Rect::new(0, 0, 20, 2), &mut buf, &style);
+        assert_eq!(
+            buf[(1, 0)].bg,
+            style.selection.bg.expect("the selection style has a background"),
+            "the selected cell keeps the selection's background"
+        );
+        // rat-text patches the selection on top of the base style, so inside a selection the foreground is the text
+        // style's: the background is what the syntax never touches.
+        assert_eq!(buf[(1, 0)].fg, style.text.fg.expect("a text colour"));
+    }
+
+    #[test]
+    fn a_frame_colours_only_the_rows_it_draws() {
+        // 500 lines, 8 rows: the styles of the state stay inside the drawn rows' bytes, and a later frame with nothing
+        // changed parses nothing at all.
+        let text = "fn main() {}\n".repeat(500);
+        let (area, _) = drew(&text, "rs", 40, 8);
+        let styles: Vec<_> = area.state.styles().expect("styles were set").collect();
+        assert!(!styles.is_empty(), "the drawn rows are coloured");
+        let page_end = 8 * "fn main() {}\n".len();
+        assert!(
+            styles.iter().all(|(range, _)| range.end <= page_end),
+            "no style past the page: {:?}",
+            styles.iter().map(|(r, _)| r.end).max()
+        );
+        assert_eq!(area.parses(), 1, "one parse for the whole file, none per frame");
+    }
+
+    #[test]
+    fn a_scrolled_window_is_coloured_for_the_rows_it_shows() {
+        let text = "fn main() {}\n".repeat(300);
+        let mut area = Area::with_text(&text);
+        area.set_language(Some("rs"));
+        let rect = Rect::new(0, 0, 40, 6);
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        let mut buf = Buffer::empty(rect);
+        area.render(rect, &mut buf, &style);
+        let top: Vec<(Range<usize>, usize)> = area.state.styles().expect("styles").collect();
+
+        area.set_scroll_top(200);
+        let mut buf = Buffer::empty(rect);
+        area.render(rect, &mut buf, &style);
+        let scrolled: Vec<(Range<usize>, usize)> = area.state.styles().expect("styles").collect();
+        assert!(!scrolled.is_empty(), "the rows drawn after a scroll are coloured");
+        let window = 200 * "fn main() {}\n".len();
+        assert!(scrolled.iter().all(|(range, _)| range.start >= window), "{scrolled:?}");
+        assert_ne!(top, scrolled, "the styles follow the scroll, not the old rows");
+    }
+
+    #[test]
+    fn a_change_reparses_once_and_an_unknown_extension_is_plain() {
+        let mut area = Area::with_text("fn main() {}\n");
+        area.set_language(Some("rs"));
+        assert_eq!(area.parses(), 1, "the text is parsed once when the language is set");
+        assert_eq!(area.handle_key(key(KeyCode::Char('/'))), KeyOutcome::Edited);
+        let rect = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(rect);
+        let style = AreaStyle {
+            line_numbers: false,
+            ..AreaStyle::default()
+        };
+        area.render(rect, &mut buf, &style);
+        assert_eq!(area.parses(), 2, "the next frame reparses the text once");
+        area.render(rect, &mut buf, &style);
+        assert_eq!(area.parses(), 2, "a frame with nothing changed parses nothing");
+        assert!(area.plain_note().is_none(), "a small rust file is coloured");
+
+        let mut plain = Area::with_text("fn main() {}\n");
+        plain.set_language(Some("txt"));
+        assert_eq!(plain.parses(), 0, "no grammar, no parse");
+        assert!(plain.plain_note().is_none(), "an unknown extension says nothing");
+    }
+}

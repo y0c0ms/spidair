@@ -1,0 +1,7 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 80, 4)"
+---
+
+ ▸ spidair-worker · haiku-5-5  Fix the effort ladder.  (+1 lines · ctrl+o)
+ └ Running

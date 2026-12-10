@@ -1,0 +1,15 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 60, 14)"
+---
+
+ ● grep  "todo" in src
+ ✗ no such path
+   searched 0 files
+
+ ● grep  "fn"
+   1
+   2
+   ┄ 2 lines hidden · ctrl+o to expand ┄
+   5
+   6

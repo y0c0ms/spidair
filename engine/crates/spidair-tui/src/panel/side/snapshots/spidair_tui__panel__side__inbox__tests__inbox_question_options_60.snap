@@ -1,0 +1,21 @@
+---
+source: crates/spidair-tui/src/panel/side/inbox_tests.rs
+assertion_line: 239
+expression: options_question_at(60)
+---
+answers¹  questions²  progress¹
+────────  ━━━━━━━━━━  ─────────
+● answers for idle prompts too?
+  19:58
+● install the herdr fork: how?
+  ○ live handoff
+  ○ restart
+  ● later
+  [send] [write] [dismiss]
+  16:40 · default if no answer: later
+
+
+
+· 1 answered — f to show
+← → pick · enter send
+e write · d dismiss

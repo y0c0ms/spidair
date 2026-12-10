@@ -1,0 +1,588 @@
+{
+ "status": "success",
+ "data": {
+  "alerts": [
+   {
+    "labels": {
+     "alertname": "KubePodNotReady",
+     "job": "kube-state-metrics",
+     "namespace": "acmeshop",
+     "pod": "acmeshop-db-0",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Pod acmeshop/acmeshop-db-0 has been in a non-ready state for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodnotready",
+     "summary": "Pod has been in a non-ready state for more than 15 minutes."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubePodNotReady",
+     "job": "kube-state-metrics",
+     "namespace": "omniroute",
+     "pod": "omniroute-6bd5fc5c79-zhnwp",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Pod omniroute/omniroute-6bd5fc5c79-zhnwp has been in a non-ready state for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodnotready",
+     "summary": "Pod has been in a non-ready state for more than 15 minutes."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubePodNotReady",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "pod": "gpu-energy-go-c76968647-2z78n",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Pod monitoring/gpu-energy-go-c76968647-2z78n has been in a non-ready state for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodnotready",
+     "summary": "Pod has been in a non-ready state for more than 15 minutes."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeDeploymentReplicasMismatch",
+     "container": "kube-state-metrics",
+     "deployment": "omniroute",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "omniroute",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Deployment omniroute/omniroute has not matched the expected number of replicas for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubedeploymentreplicasmismatch",
+     "summary": "Deployment has not matched the expected number of replicas."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeDeploymentReplicasMismatch",
+     "container": "kube-state-metrics",
+     "deployment": "gpu-energy-go",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Deployment monitoring/gpu-energy-go has not matched the expected number of replicas for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubedeploymentreplicasmismatch",
+     "summary": "Deployment has not matched the expected number of replicas."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeStatefulSetReplicasMismatch",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "acmeshop",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning",
+     "statefulset": "acmeshop-db"
+    },
+    "annotations": {
+     "description": "StatefulSet acmeshop/acmeshop-db has not matched the expected number of replicas for longer than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubestatefulsetreplicasmismatch",
+     "summary": "StatefulSet has not matched the expected number of replicas."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "0e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeDaemonSetRolloutStuck",
+     "container": "kube-state-metrics",
+     "daemonset": "kube-prom-prometheus-node-exporter",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "DaemonSet monitoring/kube-prom-prometheus-node-exporter has not finished or progressed for at least 15m on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubedaemonsetrolloutstuck",
+     "summary": "DaemonSet rollout is stuck."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "3e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeDaemonSetRolloutStuck",
+     "container": "kube-state-metrics",
+     "daemonset": "node-diag",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "DaemonSet monitoring/node-diag has not finished or progressed for at least 15m on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubedaemonsetrolloutstuck",
+     "summary": "DaemonSet rollout is stuck."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T19:05:48.527429889Z",
+    "value": "3e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeDaemonSetRolloutStuck",
+     "container": "kube-state-metrics",
+     "daemonset": "kepler",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "kepler",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "DaemonSet kepler/kepler has not finished or progressed for at least 15m on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubedaemonsetrolloutstuck",
+     "summary": "DaemonSet rollout is stuck."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-image-freshness-29918010",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-image-freshness-29918010 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-watchdog-29889885",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-watchdog-29889885 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "explo-discover-29935140",
+     "namespace": "music",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job music/explo-discover-29935140 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "lb-feedback-sync-29891910",
+     "namespace": "music",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job music/lb-feedback-sync-29891910 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-image-freshness-29916570",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-image-freshness-29916570 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "lb-feedback-sync-29893350",
+     "namespace": "music",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job music/lb-feedback-sync-29893350 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-watchdog-29898315",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-watchdog-29898315 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-image-freshness-29922330",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-image-freshness-29922330 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeJobFailed",
+     "condition": "true",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "job_name": "homelab-watchdog-29889880",
+     "namespace": "ai",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "Job ai/homelab-watchdog-29889880 failed to complete. Removing failed job after investigation should clear this alert on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubejobfailed",
+     "summary": "Job failed to complete."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubePdbNotEnoughHealthyPods",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "omniroute",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "poddisruptionbudget": "omniroute",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "PDB /omniroute/omniroute expects 1 more healthy pods. The desired number of healthy pods has not been met for at least 15m.",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepdbnotenoughhealthypods",
+     "summary": "PDB does not have enough healthy pods."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:48.527429889Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "TargetDown",
+     "job": "monitoring/node-diag",
+     "namespace": "monitoring",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "50% of the monitoring/node-diag/ targets in monitoring namespace are down.",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/general/targetdown",
+     "summary": "One or more targets are unreachable."
+    },
+    "state": "firing",
+    "activeAt": "2026-11-20T11:00:07Z",
+    "value": "5e+01"
+   },
+   {
+    "labels": {
+     "alertname": "TargetDown",
+     "job": "node-exporter",
+     "namespace": "monitoring",
+     "service": "kube-prom-prometheus-node-exporter",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "25% of the node-exporter/kube-prom-prometheus-node-exporter targets in monitoring namespace are down.",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/general/targetdown",
+     "summary": "One or more targets are unreachable."
+    },
+    "state": "firing",
+    "activeAt": "2026-11-21T08:48:07Z",
+    "value": "2.5e+01"
+   },
+   {
+    "labels": {
+     "alertname": "TargetDown",
+     "job": "kubelet",
+     "namespace": "kube-system",
+     "service": "kube-prom-kube-prometheus-kubelet",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "20% of the kubelet/kube-prom-kube-prometheus-kubelet targets in kube-system namespace are down.",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/general/targetdown",
+     "summary": "One or more targets are unreachable."
+    },
+    "state": "firing",
+    "activeAt": "2026-11-21T08:48:07Z",
+    "value": "2e+01"
+   },
+   {
+    "labels": {
+     "alertname": "Watchdog",
+     "severity": "none"
+    },
+    "annotations": {
+     "description": "This is an alert meant to ensure that the entire alerting pipeline is functional.\nThis alert is always firing, therefore it should always be firing in Alertmanager\nand always fire against a receiver. There are integrations with various notification\nmechanisms that send a notification when this alert is not firing. For example the\n\"DeadMansSnitch\" integration in PagerDuty.\n",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/general/watchdog",
+     "summary": "An alert that should always be firing to certify that Alertmanager is working properly."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T00:04:07.817327446Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "CPUThrottlingHigh",
+     "container": "kepler",
+     "instance": "203.0.113.202:10250",
+     "namespace": "kepler",
+     "pod": "kepler-nqbq4",
+     "service": "kube-prom-kube-prometheus-kubelet",
+     "severity": "info"
+    },
+    "annotations": {
+     "description": "59.32% throttling of CPU in namespace kepler for container kepler in pod kepler-nqbq4 on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/cputhrottlinghigh",
+     "summary": "Processes experience elevated CPU throttling."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T00:51:05.571937467Z",
+    "value": "5.931758530183727e-01"
+   },
+   {
+    "labels": {
+     "alertname": "KubeVersionMismatch",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "There are 2 different semantic versions of Kubernetes components running on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubeversionmismatch",
+     "summary": "Different semantic versions of Kubernetes components running."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T00:44:41.14857341Z",
+    "value": "2e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeNodeNotReady",
+     "condition": "Ready",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "node": "node00fedora",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning",
+     "status": "true"
+    },
+    "annotations": {
+     "description": "node00fedora has been unready for more than 15 minutes on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubenodenotready",
+     "summary": "Node is not ready."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:45.750137489Z",
+    "value": "0e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeNodePressure",
+     "condition": "DiskPressure",
+     "container": "kube-state-metrics",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "namespace": "monitoring",
+     "node": "node00main",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "info",
+     "status": "true"
+    },
+    "annotations": {
+     "description": "node00main on cluster  has active Condition DiskPressure. This is caused by resource usage exceeding eviction thresholds.",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubenodepressure",
+     "summary": "Node has as active Condition."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:45.750137489Z",
+    "value": "1e+00"
+   },
+   {
+    "labels": {
+     "alertname": "KubeNodeUnreachable",
+     "container": "kube-state-metrics",
+     "effect": "NoSchedule",
+     "endpoint": "http",
+     "instance": "10.42.0.227:8080",
+     "job": "kube-state-metrics",
+     "key": "node.kubernetes.io/unreachable",
+     "namespace": "monitoring",
+     "node": "node00fedora",
+     "pod": "kube-prom-kube-state-metrics-d6f8789c7-hgb6q",
+     "service": "kube-prom-kube-state-metrics",
+     "severity": "warning"
+    },
+    "annotations": {
+     "description": "node00fedora is unreachable and some workloads may be rescheduled on cluster .",
+     "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubenodeunreachable",
+     "summary": "Node is unreachable."
+    },
+    "state": "firing",
+    "activeAt": "2026-12-06T01:19:45.750137489Z",
+    "value": "1e+00"
+   }
+  ]
+ }
+}

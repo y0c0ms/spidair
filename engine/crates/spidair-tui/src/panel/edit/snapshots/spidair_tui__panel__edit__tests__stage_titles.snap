@@ -1,0 +1,12 @@
+---
+source: crates/spidair-tui/src/panel/edit/tests.rs
+expression: "format!(\"{view_stage}\\n--\\n{edit_stage}\\n--\\n{diff_stage}\")"
+---
+ VIEW a.txt    diff  file    not a changed file        reloaded 0s ago
+2 lines · 100% · i edit · t diff · [ ] next file · esc to prompt
+--
+ EDIT a.txt    diff  file    not a changed file        reloaded 0s ago
+2 lines · 100% · ctrl+s save · esc stop editing
+--
+ DIFF a.txt    diff  file    not a changed file        reloaded 0s ago
+0 lines · 100% · b base · t file · [ ] next file · esc to prompt

@@ -1,0 +1,48 @@
+---
+source: crates/spidair-tui/tests/it/transcript.rs
+expression: "screen(&mut t, 80, 80)"
+---
+
+
+ ❯ What is in this repo? Also show me the logo, and run the tests.
+
+
+ · thought · The user wants an overview. · ctrl+t
+
+ Let me look at the workspace first.
+
+ ╭─ ● bash  $ ls -1 crates && wc -l crates/*/src/lib.rs ───────────────────────╮
+ │ spidair                                                                     │
+ │ spidair-agent                                                               │
+ │ ┄ 7 lines hidden · ctrl+o to expand ┄                                       │
+ │ 33 crates/spidair-types/src/lib.rs                                          │
+ │    36 total                                                                 │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ ● read  docs/logo.png
+
+ ╭─ ● bash  $ cargo nextest run ───────────────────────────────────────────────╮
+ │ Started job job-1: cargo nextest run                                        │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ · job job-1 started: cargo nextest run
+
+ ● job job-1 finished
+   Summary: 42 tests run: 42 passed, 0 skipped
+
+ Workspace overview
+
+ The engine is a Cargo workspace with seven crates:
+
+ - spidair-types: the shared contract (messages, events)
+ - spidair-tui: this terminal UI
+ - spidair-agent, spidair-provider, spidair-tools: still stubs
+
+ The logo is a single pixel. All 42 tests passed in the background job:
+
+   cargo nextest run
+   # Summary: 42 tests run: 42 passed
+ ────────────────────────────────────
+
+ See the design notes (https://example.com/docs/engine/LEAN-CORE.md) for the
+ plan.

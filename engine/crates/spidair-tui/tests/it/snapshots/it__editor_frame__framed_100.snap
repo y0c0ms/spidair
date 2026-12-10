@@ -1,0 +1,33 @@
+---
+source: crates/spidair-tui/tests/it/editor_frame.rs
+expression: buf
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 100, height: 4 },
+    content: [
+        "╭─ model-x › ~/src/spidair › ⎇ main ───────────────────────────────────────────────────────────────╮",
+        "│  hello framed editor, with some text that wraps                                                  │",
+        "│  second line                                                                                     │",
+        "╰─ $0.01 › ctx 12% › 漢字 tokens ──────────────────────────────────────────────────────────────────╯", // hidden by multi-width symbols: [(22, " "), (24, " ")]
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 0, fg: Indexed(12), bg: Reset, underline: Reset, modifier: BOLD,
+        x: 10, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 13, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 26, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 29, y: 0, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 31, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 35, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 98, y: 1, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 98, y: 2, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 3, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 11, y: 3, fg: Indexed(3), bg: Reset, underline: Reset, modifier: NONE,
+        x: 18, y: 3, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 21, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 32, y: 3, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}

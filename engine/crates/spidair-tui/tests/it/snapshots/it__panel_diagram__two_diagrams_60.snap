@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/tests/it/panel_diagram.rs
+expression: screen(&rows)
+---
+║  ◇ Diagrams  1/2                                     ◇  »
+║ ──────────────────────────────────────────────────────────
+║     ╭─Engine─────────────────────╮
+║     │                            │
+║     │  ┌───────────────┐     ╭───│────────╮
+║     │  │ spidair-types │     (  Operator  )
+║     │  └───────────────┘     ╰───│────────╯
+║     │          │                 │  │
+║     │          │                 │  │
+║     │          │                 │  │
+║     │          │                 │  │
+║ ←/→ other diagrams · enter full screen
+║ ──────────────────────────────────────────────────────────
+║ alt+0 focus · alt+1-9 tabs · alt+\ hide

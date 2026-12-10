@@ -1,0 +1,3887 @@
+[
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "register_command",
+        "name": "thinking-guard"
+      }
+    ]
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "notify",
+        "level": "warning",
+        "message": "thinking-guard: the response hit the output limit with only thinking (857 thinking tokens, estimate) and no text or tool call. Steering the model once."
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_user_message",
+        "text": "Your reasoning is repeating. Decide the next step now and call a tool.",
+        "deliver_as": null
+      }
+    ]
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "notify",
+        "level": "warning",
+        "message": "thinking-guard: the response hit the output limit with only thinking (857 thinking tokens, estimate) and no text or tool call. Not steering again this turn. Send a message to continue."
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "thinking_level_select",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "thinking_level_select",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 13,
+          "perSecond": 0,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 26,
+          "perSecond": 26,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 39,
+          "perSecond": 19.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 53,
+          "perSecond": 17.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 66,
+          "perSecond": 16.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 79,
+          "perSecond": 15.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 92,
+          "perSecond": 15.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 105,
+          "perSecond": 15,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 118,
+          "perSecond": 14.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 131,
+          "perSecond": 14.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 145,
+          "perSecond": 14.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 158,
+          "perSecond": 14.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 171,
+          "perSecond": 14.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 184,
+          "perSecond": 14.2,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 197,
+          "perSecond": 14.1,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 210,
+          "perSecond": 14,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 223,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 237,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 250,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 263,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 276,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 289,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 302,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 315,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 329,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 342,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 355,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 368,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 381,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 394,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 407,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 421,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 434,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 447,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 460,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 473,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 486,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 499,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 513,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 526,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 539,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 552,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 565,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 578,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      },
+      {
+        "kind": "abort"
+      },
+      {
+        "kind": "notify",
+        "level": "warning",
+        "message": "thinking-guard: a 46-character block repeats at the end. Stopped and steering the model."
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 591,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 605,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 618,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 631,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 644,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.1,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_user_message",
+        "text": "Your reasoning is repeating. Decide the next step now and call a tool.",
+        "deliver_as": null
+      }
+    ]
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 13,
+          "perSecond": 0,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 26,
+          "perSecond": 26,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 39,
+          "perSecond": 19.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 53,
+          "perSecond": 17.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 66,
+          "perSecond": 16.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 79,
+          "perSecond": 15.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 92,
+          "perSecond": 15.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 105,
+          "perSecond": 15,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 118,
+          "perSecond": 14.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 131,
+          "perSecond": 14.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 145,
+          "perSecond": 14.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 158,
+          "perSecond": 14.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 171,
+          "perSecond": 14.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 184,
+          "perSecond": 14.2,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 197,
+          "perSecond": 14.1,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 210,
+          "perSecond": 14,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 223,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 237,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 250,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 263,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 276,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 289,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 302,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 315,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 329,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 342,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 355,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 368,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 381,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 394,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 407,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 421,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 434,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 447,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 460,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 473,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 486,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 499,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 513,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 526,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 539,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 552,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 565,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 578,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      },
+      {
+        "kind": "abort"
+      },
+      {
+        "kind": "notify",
+        "level": "warning",
+        "message": "thinking-guard: a 46-character block repeats at the end. Stopped and steering the model."
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 591,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 605,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 618,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 631,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 644,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.1,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "send_user_message",
+        "text": "Your reasoning is repeating. Decide the next step now and call a tool.",
+        "deliver_as": null
+      }
+    ]
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 13,
+          "perSecond": 0,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 26,
+          "perSecond": 26,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 39,
+          "perSecond": 19.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 53,
+          "perSecond": 17.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 66,
+          "perSecond": 16.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 79,
+          "perSecond": 15.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 92,
+          "perSecond": 15.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 105,
+          "perSecond": 15,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 118,
+          "perSecond": 14.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 131,
+          "perSecond": 14.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 145,
+          "perSecond": 14.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 158,
+          "perSecond": 14.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 171,
+          "perSecond": 14.3,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 184,
+          "perSecond": 14.2,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 197,
+          "perSecond": 14.1,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 210,
+          "perSecond": 14,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 223,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 237,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 250,
+          "perSecond": 13.9,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 263,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 276,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 289,
+          "perSecond": 13.8,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 302,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 315,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 329,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 342,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 355,
+          "perSecond": 13.7,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 368,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 381,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 394,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 407,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 421,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 434,
+          "perSecond": 13.6,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 447,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 460,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 473,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 486,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 499,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 513,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 526,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 539,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 552,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 565,
+          "perSecond": 13.5,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 578,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      },
+      {
+        "kind": "abort"
+      },
+      {
+        "kind": "notify",
+        "level": "warning",
+        "message": "thinking-guard: a 46-character block repeats at the end. Stopped. The 2 interventions for this turn are used up. Send a message to continue."
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 591,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 605,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 618,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 631,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 644,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.4,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 657,
+          "perSecond": 13.1,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 17,
+          "perSecond": 0,
+          "active": true,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 17,
+          "perSecond": 17,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 17,
+          "perSecond": 17,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_shutdown",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "session_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "before_agent_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_update",
+    "returns": [],
+    "effects": [
+      {
+        "kind": "events_emit",
+        "channel": "spidair:thinking",
+        "data": {
+          "tokens": 0,
+          "perSecond": 0,
+          "active": false,
+          "estimate": true
+        }
+      }
+    ]
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_start",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "message_end",
+    "returns": [],
+    "effects": []
+  },
+  {
+    "event": "agent_settled",
+    "returns": [],
+    "effects": []
+  }
+]

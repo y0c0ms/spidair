@@ -1,0 +1,461 @@
+//! The `subagents` config namespace and the spawn budget.
+//!
+//! [`Settings::from_json`] reads the namespace like the Node harness does (`lib/subagents/config.mjs`): each key is
+//! checked on its own and a missing or bad value falls back to its default. [`Budget`] enforces the depth limit, the
+//! session spawn cap and the number of runs active at the same time.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+use spidair_budget::Limits;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::model::{Error, Result};
+
+/// Environment variable with the spawn depth of the current process (unset in the top-level session).
+pub const DEPTH_ENV: &str = "SPIDAIR_SUBAGENT_DEPTH";
+/// Environment variable with the run id of the current child process.
+pub const RUN_ENV: &str = "SPIDAIR_SUBAGENT_RUN";
+/// Environment variable with the MCP broker socket of the current child process. Set for every child by its parent
+/// (empty when the parent gave it none), so a child never inherits its parent's socket.
+pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
+
+/// Environment variable with the budget of the current child run: JSON `{"maxTurns", "maxTokens", "maxCost"}`, the
+/// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
+pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
+
+/// Swarm mode: decides the default depth limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Children may not spawn children (depth limit 1).
+    #[default]
+    Flat,
+    /// Manager, leads and workers (depth limit 3).
+    Lead,
+}
+
+/// The `subagents` config namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Swarm mode.
+    pub mode: Mode,
+    /// Explicit depth limit; 0 = by mode (see [`Settings::depth_limit`]).
+    pub max_depth: u32,
+    /// Spawns allowed in one session; 0 = no cap.
+    pub max_spawns_per_session: u32,
+    /// Runs active at the same time; 0 = no cap.
+    pub max_active_runs: usize,
+    /// Time limit of a child run in minutes; 0 = no limit.
+    pub timeout_minutes: u64,
+    /// Command that starts a child; empty = the current executable.
+    pub child_command: Vec<String>,
+    /// Days a finished worktree is kept before it is pruned when it has no commit outside its base; 0 = never by age.
+    pub worktree_retain_days: u32,
+    /// The model a child runs on when neither the call nor its agent names one (`provider/id`), as the `/model` panel's
+    /// subagent list sets it. `None`: the child picks its own default. Applied at the next session (the tools of a
+    /// running session were built at start).
+    pub default_model: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Flat,
+            max_depth: 0,
+            max_spawns_per_session: 0,
+            max_active_runs: 4,
+            timeout_minutes: 0,
+            child_command: Vec::new(),
+            worktree_retain_days: 7,
+            default_model: None,
+        }
+    }
+}
+
+/// The integer at `key` when it lies in `0..=max`.
+fn int_in<T: TryFrom<u64>>(v: &Value, key: &str, max: u64) -> Option<T> {
+    v.get(key)?.as_u64().filter(|n| *n <= max)?.try_into().ok()
+}
+
+impl Settings {
+    /// Settings from the raw namespace value. Bad or missing keys fall back to their defaults.
+    pub fn from_json(v: &Value) -> Settings {
+        let d = Settings::default();
+        let mode = match v.get("mode").and_then(Value::as_str) {
+            Some("flat") => Mode::Flat,
+            Some("lead") => Mode::Lead,
+            _ => d.mode,
+        };
+        let child_command = v
+            .get("childCommand")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .map(|s| s.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or(d.child_command);
+        Settings {
+            mode,
+            max_depth: int_in(v, "maxDepth", 3).unwrap_or(d.max_depth),
+            max_spawns_per_session: int_in(v, "maxSpawnsPerSession", 100_000).unwrap_or(d.max_spawns_per_session),
+            max_active_runs: int_in(v, "maxActiveRuns", 1000).unwrap_or(d.max_active_runs),
+            timeout_minutes: int_in(v, "timeoutMinutes", 35_791).unwrap_or(d.timeout_minutes),
+            child_command,
+            worktree_retain_days: int_in(v, "worktreeRetainDays", 36_500).unwrap_or(d.worktree_retain_days),
+            default_model: v
+                .get("defaultModel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    /// The spawn depth limit: `max_depth` when set, else 1 in flat mode and 3 in lead mode.
+    pub fn depth_limit(&self) -> u32 {
+        match (self.max_depth, self.mode) {
+            (0, Mode::Flat) => 1,
+            (0, Mode::Lead) => 3,
+            (n, _) => n,
+        }
+    }
+
+    /// The time limit of a child run, `None` for no limit.
+    pub fn timeout(&self) -> Option<Duration> {
+        (self.timeout_minutes > 0).then(|| Duration::from_secs(self.timeout_minutes * 60))
+    }
+}
+
+/// The settings in the `subagents` namespace of the config file at `path`. A missing, unreadable or invalid file, a
+/// non-object file or one without the namespace: the defaults.
+pub fn from_file(path: &Path) -> Settings {
+    let namespace = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .and_then(|config| config.get("subagents").cloned());
+    namespace.map_or_else(Settings::default, |ns| Settings::from_json(&ns))
+}
+
+impl Settings {
+    /// Which subagent tools a process at spawn depth `depth` offers, as `(subagent, contact_supervisor)`: `subagent`
+    /// below the depth limit (a process at the limit cannot spawn), `contact_supervisor` in any child.
+    pub fn offered(&self, depth: u32) -> (bool, bool) {
+        (depth < self.depth_limit(), depth > 0)
+    }
+}
+
+/// The spawn depth of this process from [`DEPTH_ENV`]; 0 when unset or bad.
+pub fn depth_from_env() -> u32 {
+    parse_depth(std::env::var(DEPTH_ENV).ok().as_deref())
+}
+
+/// The limits of this child run from [`BUDGET_ENV`]: no limits when unset.
+///
+/// # Errors
+/// The JSON is not a valid [`Limits`] (unknown key, zero or bad cost): a child must not run with a limit it cannot read.
+pub fn budget_from_env() -> std::result::Result<Limits, serde_json::Error> {
+    std::env::var(BUDGET_ENV).map_or(Ok(Limits::NONE), |v| serde_json::from_str(&v))
+}
+
+fn parse_depth(v: Option<&str>) -> u32 {
+    v.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The spawn budget of one session: depth limit, session spawn cap and active-run slots.
+#[derive(Debug)]
+pub struct Budget {
+    depth: u32,
+    limit: u32,
+    cap: u32,
+    spawned: AtomicU32,
+    slots: Arc<Semaphore>,
+}
+
+impl Budget {
+    /// A budget for a process at spawn depth `depth`.
+    pub fn new(settings: &Settings, depth: u32) -> Self {
+        let permits = match settings.max_active_runs {
+            0 => Semaphore::MAX_PERMITS,
+            n => n,
+        };
+        Self {
+            depth,
+            limit: settings.depth_limit(),
+            cap: settings.max_spawns_per_session,
+            spawned: AtomicU32::new(0),
+            slots: Arc::new(Semaphore::new(permits)),
+        }
+    }
+
+    /// Reserves `n` spawns, all or nothing. Fails at the depth limit or when the session cap would be exceeded.
+    pub fn reserve(&self, n: u32) -> Result<()> {
+        if self.depth + 1 > self.limit {
+            return Err(Error::Budget(format!("depth limit {} reached", self.limit)));
+        }
+        let cap = self.cap;
+        let mut s = self.spawned.load(Ordering::SeqCst);
+        loop {
+            let next = s
+                .checked_add(n)
+                .filter(|next| cap == 0 || *next <= cap)
+                .ok_or_else(|| {
+                    Error::Budget(format!("session spawn cap {cap} reached ({s} spawned, {n} requested)"))
+                })?;
+            match self
+                .spawned
+                .compare_exchange_weak(s, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => s = now,
+            }
+        }
+    }
+
+    /// Gives back `n` reserved spawns that were never launched (saturating at zero).
+    pub fn release(&self, n: u32) {
+        let mut s = self.spawned.load(Ordering::SeqCst);
+        while let Err(now) =
+            self.spawned
+                .compare_exchange_weak(s, s.saturating_sub(n), Ordering::SeqCst, Ordering::SeqCst)
+        {
+            s = now;
+        }
+    }
+
+    /// Waits for a free active-run slot; the run holds the permit until it ends.
+    pub async fn slot(&self) -> OwnedSemaphorePermit {
+        let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await else {
+            unreachable!("the budget semaphore is never closed")
+        };
+        permit
+    }
+
+    /// Spawns reserved so far.
+    pub fn spawned(&self) -> u32 {
+        self.spawned.load(Ordering::SeqCst)
+    }
+
+    /// The spawn depth of this process.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn from_json_reads_good_values() {
+        let s = Settings::from_json(&json!({
+            "mode": "lead", "maxDepth": 2, "maxSpawnsPerSession": 100_000, "maxActiveRuns": 0,
+            "timeoutMinutes": 35791, "childCommand": ["spidair", "--rpc"], "worktreeRetainDays": 0,
+            "defaultModel": "anthropic/claude-sonnet-4"
+        }));
+        assert_eq!(
+            s,
+            Settings {
+                mode: Mode::Lead,
+                max_depth: 2,
+                max_spawns_per_session: 100_000,
+                max_active_runs: 0,
+                timeout_minutes: 35_791,
+                child_command: vec!["spidair".into(), "--rpc".into()],
+                worktree_retain_days: 0,
+                default_model: Some("anthropic/claude-sonnet-4".into()),
+            }
+        );
+        assert_eq!(Settings::from_json(&json!({"mode": "flat"})).mode, Mode::Flat);
+    }
+
+    #[test]
+    fn from_json_falls_back_per_key() {
+        let d = Settings::default();
+        assert_eq!(Settings::from_json(&json!(null)), d);
+        assert_eq!(Settings::from_json(&json!([1, 2])), d);
+        assert_eq!(Settings::from_json(&json!({})), d);
+        let bad = [
+            json!({"mode": "deep"}),
+            json!({"mode": 1}),
+            json!({"maxDepth": 4}),
+            json!({"maxDepth": -1}),
+            json!({"maxDepth": 1.5}),
+            json!({"maxDepth": "2"}),
+            json!({"maxSpawnsPerSession": 100_001}),
+            json!({"maxActiveRuns": 1001}),
+            json!({"timeoutMinutes": 35_792}),
+            json!({"childCommand": "spidair"}),
+            json!({"childCommand": ["spidair", ""]}),
+            json!({"childCommand": ["spidair", 1]}),
+            json!({"worktreeRetainDays": 36_501}),
+            json!({"worktreeRetainDays": -1}),
+        ];
+        for v in bad {
+            assert_eq!(Settings::from_json(&v), d, "{v}");
+        }
+        let s = Settings::from_json(&json!({"mode": "x", "maxDepth": 3}));
+        assert_eq!((s.mode, s.max_depth), (Mode::Flat, 3));
+    }
+
+    #[test]
+    fn depth_limit_by_mode_or_explicit() {
+        let mut s = Settings::default();
+        assert_eq!(s.depth_limit(), 1);
+        s.mode = Mode::Lead;
+        assert_eq!(s.depth_limit(), 3);
+        s.max_depth = 2;
+        assert_eq!(s.depth_limit(), 2);
+    }
+
+    #[test]
+    fn worktree_retain_days_default_and_zero() {
+        assert_eq!(Settings::default().worktree_retain_days, 7);
+        assert_eq!(
+            Settings::from_json(&json!({"worktreeRetainDays": 0})).worktree_retain_days,
+            0
+        );
+        assert_eq!(
+            Settings::from_json(&json!({"worktreeRetainDays": 30})).worktree_retain_days,
+            30
+        );
+    }
+
+    #[test]
+    fn timeout_zero_is_none() {
+        let mut s = Settings::default();
+        assert_eq!(s.timeout(), None);
+        s.timeout_minutes = 2;
+        assert_eq!(s.timeout(), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn parse_depth_values() {
+        assert_eq!(parse_depth(None), 0);
+        assert_eq!(parse_depth(Some("")), 0);
+        assert_eq!(parse_depth(Some("x")), 0);
+        assert_eq!(parse_depth(Some("-1")), 0);
+        assert_eq!(parse_depth(Some(" 2 ")), 2);
+        // The test process is not a child; the variable is unset or a valid depth.
+        let _ = depth_from_env();
+    }
+
+    #[test]
+    fn reserve_fails_at_depth_limit() {
+        let s = Settings::default();
+        let b = Budget::new(&s, 0);
+        assert_eq!(b.depth(), 0);
+        b.reserve(5).unwrap();
+        assert_eq!(b.spawned(), 5);
+        let child = Budget::new(&s, 1);
+        let err = child.reserve(1).unwrap_err();
+        assert!(err.to_string().contains("depth limit 1 reached"), "{err}");
+        assert_eq!(child.spawned(), 0);
+    }
+
+    #[test]
+    fn reserve_session_cap_all_or_nothing() {
+        let s = Settings {
+            max_spawns_per_session: 3,
+            ..Settings::default()
+        };
+        let b = Budget::new(&s, 0);
+        b.reserve(2).unwrap();
+        assert!(matches!(b.reserve(2), Err(Error::Budget(_))));
+        assert_eq!(b.spawned(), 2);
+        b.reserve(1).unwrap();
+        assert_eq!(b.spawned(), 3);
+        assert!(b.reserve(1).is_err());
+        let open = Budget::new(&Settings::default(), 0);
+        open.reserve(u32::MAX).unwrap();
+        assert!(open.reserve(1).is_err(), "overflow is refused");
+    }
+
+    #[test]
+    fn release_gives_back_saturating() {
+        let s = Settings {
+            max_spawns_per_session: 3,
+            ..Settings::default()
+        };
+        let b = Budget::new(&s, 0);
+        b.reserve(3).unwrap();
+        b.release(2);
+        assert_eq!(b.spawned(), 1);
+        b.reserve(2).unwrap();
+        b.release(10);
+        assert_eq!(b.spawned(), 0);
+    }
+
+    #[tokio::test]
+    async fn slot_limits_active_runs() {
+        let s = Settings {
+            max_active_runs: 1,
+            ..Settings::default()
+        };
+        let b = Budget::new(&s, 0);
+        let first = b.slot().await;
+        let wait = Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, b.slot()).await.is_err(), "second slot waits");
+        drop(first);
+        assert!(tokio::time::timeout(wait, b.slot()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn slot_unlimited_when_zero() {
+        let s = Settings {
+            max_active_runs: 0,
+            ..Settings::default()
+        };
+        let b = Budget::new(&s, 0);
+        let _a = b.slot().await;
+        let _b = b.slot().await;
+    }
+
+    #[test]
+    fn settings_come_from_the_subagents_namespace_of_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spidair.config.json");
+        std::fs::write(&file, r#"{"subagents": {"mode": "lead", "maxActiveRuns": 2}}"#).unwrap();
+        let s = from_file(&file);
+        assert_eq!(s.mode, Mode::Lead);
+        assert_eq!(s.max_active_runs, 2);
+        assert_eq!(s.depth_limit(), 3);
+    }
+
+    #[test]
+    fn missing_bad_or_non_object_config_gives_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.json");
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        let array = dir.path().join("array.json");
+        std::fs::write(&array, r#"[{"subagents": {"mode": "lead"}}]"#).unwrap();
+        let no_namespace = dir.path().join("other.json");
+        std::fs::write(&no_namespace, r#"{"models": {}}"#).unwrap();
+        for path in [missing, bad, array, no_namespace] {
+            assert_eq!(from_file(&path), Settings::default(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn depth_decides_which_subagent_tools_are_offered() {
+        let flat = Settings::default();
+        let lead = Settings {
+            mode: Mode::Lead,
+            ..Settings::default()
+        };
+        assert_eq!(flat.offered(0), (true, false), "top level: spawn, no supervisor");
+        assert_eq!(flat.offered(1), (false, true), "flat child: at the limit");
+        assert_eq!(lead.offered(1), (true, true), "lead child may spawn");
+        assert_eq!(lead.offered(3), (false, true), "at the lead limit");
+        let capped = Settings {
+            max_depth: 2,
+            ..Settings::default()
+        };
+        assert_eq!(capped.offered(1), (true, true));
+    }
+}

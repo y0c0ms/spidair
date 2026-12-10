@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/src/panel/git/repo_tests.rs
+expression: rendered
+---
+/definitely/not/a/repo is not
+inside a git repository.
+
+I  git init here (asks first)

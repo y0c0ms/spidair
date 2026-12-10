@@ -1,0 +1,120 @@
+{
+  "projection": {
+    "files": [
+      [
+        {
+          "modelId": "parity-reasoner",
+          "provider": "anthropic",
+          "type": "model_change"
+        },
+        {
+          "thinkingLevel": "medium",
+          "type": "thinking_level_change"
+        },
+        {
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "thinkingLevel": "high",
+          "type": "thinking_level_change"
+        }
+      ],
+      [
+        {
+          "modelId": "parity-reasoner",
+          "provider": "anthropic",
+          "type": "model_change"
+        },
+        {
+          "thinkingLevel": "medium",
+          "type": "thinking_level_change"
+        },
+        {
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "role": "assistant",
+          "type": "message"
+        }
+      ]
+    ],
+    "requests": 2,
+    "responses": [
+      {
+        "command": "prompt",
+        "success": true
+      },
+      {
+        "command": "set_thinking_level",
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "high"
+        },
+        "success": true
+      },
+      {
+        "command": "new_session",
+        "data": {
+          "cancelled": false
+        },
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "medium"
+        },
+        "success": true
+      },
+      {
+        "command": "get_messages",
+        "data": {
+          "roles": []
+        },
+        "success": true
+      },
+      {
+        "command": "prompt",
+        "success": true
+      },
+      {
+        "command": "get_state",
+        "data": {
+          "hasSessionFile": true,
+          "model": {
+            "id": "parity-reasoner",
+            "provider": "anthropic"
+          },
+          "sessionId": "uuid-v7",
+          "sessionName": null,
+          "thinkingLevel": "medium"
+        },
+        "success": true
+      }
+    ]
+  },
+  "recordedFrom": "pi 1.6.1 (node v22.23.1)"
+}

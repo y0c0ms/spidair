@@ -1,0 +1,370 @@
+{
+  "ext": "away",
+  "sourceLines": 335,
+  "sourceFiles": [
+    "index.ts"
+  ],
+  "piCalls": [
+    {
+      "name": "events.on",
+      "count": 3,
+      "mapped": false,
+      "translated": 0
+    },
+    {
+      "name": "sendMessage",
+      "count": 5,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "on",
+      "count": 6,
+      "mapped": true,
+      "translated": 6
+    },
+    {
+      "name": "registerTool",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "registerCommand",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    }
+  ],
+  "ctxCalls": [
+    {
+      "name": "sessionManager.getBranch",
+      "count": 1,
+      "mapped": false,
+      "translated": 0
+    },
+    {
+      "name": "ui.setStatus",
+      "count": 1,
+      "mapped": true,
+      "translated": 0
+    },
+    {
+      "name": "isIdle",
+      "count": 1,
+      "mapped": false,
+      "translated": 0
+    },
+    {
+      "name": "ui.notify",
+      "count": 4,
+      "mapped": true,
+      "translated": 0
+    }
+  ],
+  "tsEvents": [
+    "agent_settled",
+    "input",
+    "message_end",
+    "session_shutdown",
+    "session_start",
+    "tool_call"
+  ],
+  "unknownEvents": [],
+  "todoLines": 227,
+  "todoCount": 227,
+  "todoPercent": 67.8,
+  "todoStatements": 76,
+  "autoMappedCount": 13,
+  "effectsMapped": 2,
+  "effectsUnsupported": 3,
+  "unsupportedDetails": {
+    "pi.events.on": 3
+  },
+  "returnsMapped": 0,
+  "stateFields": 0,
+  "stateFieldNames": [],
+  "handlers": 6,
+  "commands": [
+    "afk"
+  ],
+  "safetyItems": [
+    {
+      "event": "tool_call",
+      "line": 291,
+      "text": "if (!st?.active || !ASK_TOOLS.includes(event.toolName)) return undefined;",
+      "kind": "fail-closed tool_call block"
+    }
+  ],
+  "handTodo": [
+    {
+      "reason": "helper not translated: return type not translatable; untranslated return, throw or await",
+      "statements": 6,
+      "lines": 48,
+      "at": [
+        225,
+        155,
+        169,
+        69,
+        80,
+        86
+      ]
+    },
+    {
+      "reason": "after an untranslated return, throw or await",
+      "statements": 15,
+      "lines": 30,
+      "at": [
+        244,
+        245,
+        246,
+        275,
+        279,
+        281,
+        282,
+        305,
+        309,
+        313,
+        314,
+        320,
+        321,
+        322,
+        326
+      ]
+    },
+    {
+      "reason": "helper not translated: untranslated return, throw or await",
+      "statements": 3,
+      "lines": 26,
+      "at": [
+        178,
+        193,
+        204
+      ]
+    },
+    {
+      "reason": "import from \"./logic.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 22,
+      "at": [
+        23
+      ]
+    },
+    {
+      "reason": "factory declaration not translated",
+      "statements": 14,
+      "lines": 20,
+      "at": [
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        127,
+        139,
+        140,
+        141
+      ]
+    },
+    {
+      "reason": "helper not translated: parameter form not translated; untranslated return, throw or await",
+      "statements": 2,
+      "lines": 16,
+      "at": [
+        147,
+        213
+      ]
+    },
+    {
+      "reason": "tool body (execute, parameters) not ported: spidair-ext has no tool hook yet",
+      "statements": 1,
+      "lines": 14,
+      "at": [
+        249
+      ]
+    },
+    {
+      "reason": "after return, break or continue (dead code)",
+      "statements": 3,
+      "lines": 8,
+      "at": [
+        292,
+        293,
+        294
+      ]
+    },
+    {
+      "reason": "if with an untranslated branch",
+      "statements": 1,
+      "lines": 6,
+      "at": [
+        269
+      ]
+    },
+    {
+      "reason": "module-level statement (not translated)",
+      "statements": 2,
+      "lines": 5,
+      "at": [
+        55,
+        110
+      ]
+    },
+    {
+      "reason": "helper not translated: return type not translatable; expression body not translatable",
+      "statements": 3,
+      "lines": 5,
+      "at": [
+        153,
+        67,
+        91
+      ]
+    },
+    {
+      "reason": "helper not translated: expression body not translatable; a path has no return",
+      "statements": 4,
+      "lines": 5,
+      "at": [
+        85,
+        175,
+        93,
+        95
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: st",
+      "statements": 4,
+      "lines": 4,
+      "at": [
+        243,
+        291,
+        304,
+        319
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: ctxRef",
+      "statements": 2,
+      "lines": 2,
+      "at": [
+        236,
+        267
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: stopTicks",
+      "statements": 2,
+      "lines": 2,
+      "at": [
+        209,
+        210
+      ]
+    },
+    {
+      "reason": "helper not translated: expression body not translatable",
+      "statements": 2,
+      "lines": 2,
+      "at": [
+        52,
+        53
+      ]
+    },
+    {
+      "reason": "import from \"node:fs\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        16
+      ]
+    },
+    {
+      "reason": "import from \"node:path\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        17
+      ]
+    },
+    {
+      "reason": "import from \"typebox\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        19
+      ]
+    },
+    {
+      "reason": "import from \"../_shared/config.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        20
+      ]
+    },
+    {
+      "reason": "import from \"../subagents-tree/model.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        21
+      ]
+    },
+    {
+      "reason": "import from \"../todo/list.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        22
+      ]
+    },
+    {
+      "reason": "import from \"./watch.ts\" (another module, not ported)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        45
+      ]
+    },
+    {
+      "reason": "reads untranslated state or binding: __spidairAway, hook",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        134
+      ]
+    },
+    {
+      "reason": "call of a helper that is not translated: setStatus",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        237
+      ]
+    },
+    {
+      "reason": "return in factory body (not translated)",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        329
+      ]
+    },
+    {
+      "reason": "helper not translated: parameter form not translated; return type not translatable; expression body not translatable",
+      "statements": 1,
+      "lines": 1,
+      "at": [
+        146
+      ]
+    }
+  ],
+  "fixtures": [
+    "events.jsonl",
+    "expected.json"
+  ]
+}

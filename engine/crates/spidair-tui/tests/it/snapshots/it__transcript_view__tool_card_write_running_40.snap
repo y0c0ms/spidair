@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut write, 40, 8)"
+---
+
+ ╭─ ⠋ write  notes.txt  1 lines ───────╮
+ │ (no output yet: piped output arriv… │
+ ╰─ running 12s · ctrl+o to expand ────╯

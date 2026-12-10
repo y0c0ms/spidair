@@ -1,0 +1,286 @@
+//! The icons of the side panel's views: one single-colour line glyph per [`ViewIcon`], in the three [`IconMode`]s.
+//!
+//! Nerd Font glyphs ([`IconMode::Nerd`]) are the default look; the unicode set uses plain single-cell symbols that
+//! no terminal draws as colour emoji; ascii is for fonts without either. Nerd and unicode glyphs are one cell wide,
+//! ascii ones up to three.
+
+use unicode_width::UnicodeWidthStr;
+
+use crate::prompt_frame::icons::IconMode;
+
+/// The icon of one side-panel view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewIcon {
+    /// Subagent runs (the default view).
+    Agents,
+    /// Diagrams and images.
+    Diagram,
+    /// The agent's browser page.
+    Browser,
+    /// Files changed in the session.
+    Files,
+    /// Todo list (extension example).
+    Todo,
+    /// Test runs (extension).
+    Tests,
+    /// Git log and diff (extension).
+    Git,
+    /// The operator's notes (`<cwd>/.spidair/notes/`, one file per note).
+    Notes,
+    /// Quota windows and cost (extension).
+    Usage,
+    /// Job and tool output (extension).
+    Logs,
+    /// Everything running in the session: background jobs and subagent runs (the Jobs tab).
+    Jobs,
+    /// What the agent asked, answered and reported: answers, questions and progress (the Inbox tab).
+    Inbox,
+    /// The homelab's health from Prometheus (the Homelab tab).
+    Homelab,
+}
+
+/// The glyph of `icon` in `mode`: one cell wide, no emoji.
+#[must_use]
+pub fn glyph(icon: ViewIcon, mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Nerd => nerd(icon),
+        IconMode::Unicode => unicode(icon),
+        IconMode::Ascii => ascii(icon),
+    }
+}
+
+/// The glyph of the collapse button in the expanded header: a double chevron pointing right (the panel goes to the
+/// right edge). Nerd `nf-md-chevron_double_right` (U+F013E), unicode `»`, ascii `>>`.
+#[must_use]
+pub fn collapse_glyph(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Nerd => "\u{F013E}",
+        IconMode::Unicode => "»",
+        IconMode::Ascii => ">>",
+    }
+}
+
+/// The glyph of the expand button at the foot of the rail: a double chevron pointing left (the panel comes back).
+/// Nerd `nf-md-chevron_double_left` (U+F013D), unicode `«`, ascii `<<`.
+#[must_use]
+pub fn expand_glyph(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Nerd => "\u{F013D}",
+        IconMode::Unicode => "«",
+        IconMode::Ascii => "<<",
+    }
+}
+
+/// Columns of the collapse and expand glyphs of `mode` (both are as wide as each other).
+#[must_use]
+pub fn button_width(mode: IconMode) -> u16 {
+    u16::try_from(collapse_glyph(mode).width().max(expand_glyph(mode).width())).unwrap_or(1)
+}
+
+/// Columns of the widest glyph of `mode`: the cells a header slot reserves for the glyph.
+#[must_use]
+pub fn cell_width(mode: IconMode) -> u16 {
+    ALL.iter()
+        .map(|&icon| u16::try_from(glyph(icon, mode).width()).unwrap_or(1))
+        .max()
+        .unwrap_or(1)
+}
+
+/// Every view icon.
+pub const ALL: [ViewIcon; 13] = [
+    ViewIcon::Agents,
+    ViewIcon::Diagram,
+    ViewIcon::Browser,
+    ViewIcon::Files,
+    ViewIcon::Todo,
+    ViewIcon::Tests,
+    ViewIcon::Git,
+    ViewIcon::Notes,
+    ViewIcon::Usage,
+    ViewIcon::Logs,
+    ViewIcon::Jobs,
+    ViewIcon::Inbox,
+    ViewIcon::Homelab,
+];
+
+/// Nerd Font glyphs (Material Design set `nf-md-*`, plus `nf-dev-git_branch`). Each code point is the one the Nerd
+/// Fonts cheat sheet gives for the name in the comment; the test `nerd_codepoints_match_the_cheat_sheet` pins them.
+/// The approved mock (`side-tabs/v2.html`) matches these since P7; its glyphs for diagram, todo, git and logs had
+/// been wrong.
+fn nerd(icon: ViewIcon) -> &'static str {
+    match icon {
+        ViewIcon::Agents => "\u{F06A9}",  // nf-md-robot
+        ViewIcon::Browser => "\u{F059F}", // nf-md-web
+        ViewIcon::Files => "\u{F0256}",   // nf-md-folder_outline
+        ViewIcon::Diagram => "\u{F1049}", // nf-md-graph
+        ViewIcon::Todo => "\u{F0135}",    // nf-md-checkbox_marked_outline
+        ViewIcon::Tests => "\u{F0096}",   // nf-md-flask_outline
+        ViewIcon::Git => "\u{F02A2}",     // nf-md-git
+        ViewIcon::Notes => "\u{F11D7}",   // nf-md-note_text_outline
+        ViewIcon::Usage => "\u{F0128}",   // nf-md-chart_bar
+        ViewIcon::Logs => "\u{F021A}",    // nf-md-text_box
+        ViewIcon::Jobs => "\u{F018D}",    // nf-md-console
+        ViewIcon::Inbox => "\u{F01EE}",   // nf-md-email
+        ViewIcon::Homelab => "\u{F048B}", // nf-md-server
+    }
+}
+
+/// Plain single-cell symbols, none of them an emoji by default.
+fn unicode(icon: ViewIcon) -> &'static str {
+    match icon {
+        ViewIcon::Agents => "◉",
+        ViewIcon::Browser => "⊕",
+        ViewIcon::Files => "▤",
+        ViewIcon::Diagram => "◇",
+        ViewIcon::Todo => "☐",
+        ViewIcon::Tests => "◈",
+        ViewIcon::Git => "⑂",
+        ViewIcon::Notes => "✎",
+        ViewIcon::Usage => "▥",
+        ViewIcon::Logs => "≡",
+        ViewIcon::Jobs => "❯",
+        ViewIcon::Inbox => "✉",
+        ViewIcon::Homelab => "▦",
+    }
+}
+
+/// Plain ASCII.
+fn ascii(icon: ViewIcon) -> &'static str {
+    match icon {
+        ViewIcon::Agents | ViewIcon::Inbox => "@",
+        ViewIcon::Browser => "#",
+        ViewIcon::Files => "/",
+        ViewIcon::Diagram => "<>",
+        ViewIcon::Todo => "[x]",
+        ViewIcon::Tests => "T",
+        ViewIcon::Git => "Y",
+        ViewIcon::Notes => "N",
+        ViewIcon::Usage => "%",
+        ViewIcon::Logs => "=",
+        ViewIcon::Jobs => ">_",
+        ViewIcon::Homelab => "[]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nerd_codepoints() {
+        assert_eq!(glyph(ViewIcon::Agents, IconMode::Nerd), "\u{F06A9}");
+        assert_eq!(glyph(ViewIcon::Browser, IconMode::Nerd), "\u{F059F}");
+        assert_eq!(glyph(ViewIcon::Files, IconMode::Nerd), "\u{F0256}");
+        assert_eq!(glyph(ViewIcon::Diagram, IconMode::Nerd), "\u{F1049}");
+        assert_eq!(glyph(ViewIcon::Todo, IconMode::Nerd), "\u{F0135}");
+        assert_eq!(glyph(ViewIcon::Tests, IconMode::Nerd), "\u{F0096}");
+        assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
+        assert_eq!(glyph(ViewIcon::Usage, IconMode::Nerd), "\u{F0128}");
+        assert_eq!(glyph(ViewIcon::Logs, IconMode::Nerd), "\u{F021A}");
+        assert_eq!(glyph(ViewIcon::Jobs, IconMode::Nerd), "\u{F018D}");
+    }
+
+    /// Each Nerd glyph is the code point the Nerd Fonts cheat sheet (glyphnames, v3.5.1) gives for its name. The four
+    /// that the mock had wrong (diagram, todo, git, logs) are pinned here so a later edit cannot drift from the names.
+    #[test]
+    fn nerd_codepoints_match_the_cheat_sheet() {
+        // nf-md-graph
+        assert_eq!(glyph(ViewIcon::Diagram, IconMode::Nerd), "\u{F1049}");
+        // nf-md-checkbox_marked_outline (not nf-md-checkbox_marked, U+F0132)
+        assert_eq!(glyph(ViewIcon::Todo, IconMode::Nerd), "\u{F0135}");
+        // nf-md-flask_outline
+        assert_eq!(glyph(ViewIcon::Tests, IconMode::Nerd), "\u{F0096}");
+        // nf-md-git (the Material range like the other tabs: the Devicons git_branch U+E725 is outside it and blank in
+        // the operator's font)
+        assert_eq!(glyph(ViewIcon::Git, IconMode::Nerd), "\u{F02A2}");
+        // nf-md-note_text_outline
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Nerd), "\u{F11D7}");
+        // nf-md-text_box (not nf-md-text, U+F09A8)
+        assert_eq!(glyph(ViewIcon::Logs, IconMode::Nerd), "\u{F021A}");
+        assert_eq!(glyph(ViewIcon::Jobs, IconMode::Nerd), "\u{F018D}");
+    }
+
+    /// The collapse and expand buttons: nf-md-chevron_double_right U+F013E and nf-md-chevron_double_left U+F013D
+    /// (Nerd Fonts glyphnames.json v3.5.1), `»`/`«` in unicode, `>>`/`<<` in ascii.
+    #[test]
+    fn button_glyphs_match_the_cheat_sheet() {
+        assert_eq!(collapse_glyph(IconMode::Nerd), "\u{F013E}");
+        assert_eq!(expand_glyph(IconMode::Nerd), "\u{F013D}");
+        assert_eq!(collapse_glyph(IconMode::Unicode), "»");
+        assert_eq!(expand_glyph(IconMode::Unicode), "«");
+        assert_eq!(collapse_glyph(IconMode::Ascii), ">>");
+        assert_eq!(expand_glyph(IconMode::Ascii), "<<");
+        assert_eq!(button_width(IconMode::Nerd), 1);
+        assert_eq!(button_width(IconMode::Unicode), 1);
+        assert_eq!(button_width(IconMode::Ascii), 2);
+    }
+
+    /// Every Nerd tab glyph is in the Material Design range (U+F0000..U+F1FFF) the other tabs use, so one font covers the strip.
+    #[test]
+    fn every_nerd_glyph_is_in_the_material_range() {
+        for icon in ALL {
+            let n = u32::from(glyph(icon, IconMode::Nerd).chars().next().unwrap_or('\0'));
+            assert!(
+                (0xF0000..0xF2000).contains(&n),
+                "{icon:?} U+{n:X} is outside the Material range"
+            );
+        }
+    }
+
+    #[test]
+    fn every_view_has_a_glyph_in_every_mode() {
+        for icon in ALL {
+            for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
+                assert!(!glyph(icon, mode).is_empty(), "{icon:?} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nerd_and_unicode_glyphs_are_single_cell() {
+        for icon in ALL {
+            for mode in [IconMode::Nerd, IconMode::Unicode] {
+                let g = glyph(icon, mode);
+                assert_eq!(g.width(), 1, "{icon:?} {mode:?}");
+                assert_eq!(g.chars().count(), 1, "{icon:?} {mode:?} is one code point");
+            }
+        }
+        assert_eq!(cell_width(IconMode::Nerd), 1);
+        assert_eq!(cell_width(IconMode::Unicode), 1);
+    }
+
+    #[test]
+    fn unicode_glyphs_are_monochrome_symbols_not_emoji() {
+        for icon in ALL {
+            for c in glyph(icon, IconMode::Unicode).chars() {
+                let n = u32::from(c);
+                assert!((0x2000..0x1F000).contains(&n), "{icon:?}: {c:?} is not a text symbol");
+                assert_ne!(c, '\u{FE0F}', "{icon:?}: no emoji presentation selector");
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_glyphs_are_plain_ascii_and_fit_the_slot() {
+        assert_eq!(glyph(ViewIcon::Agents, IconMode::Ascii), "@");
+        assert_eq!(glyph(ViewIcon::Browser, IconMode::Ascii), "#");
+        assert_eq!(glyph(ViewIcon::Files, IconMode::Ascii), "/");
+        assert_eq!(glyph(ViewIcon::Diagram, IconMode::Ascii), "<>");
+        assert_eq!(glyph(ViewIcon::Todo, IconMode::Ascii), "[x]");
+        assert_eq!(glyph(ViewIcon::Tests, IconMode::Ascii), "T");
+        assert_eq!(glyph(ViewIcon::Git, IconMode::Ascii), "Y");
+        assert_eq!(glyph(ViewIcon::Notes, IconMode::Ascii), "N");
+        assert_eq!(glyph(ViewIcon::Usage, IconMode::Ascii), "%");
+        assert_eq!(glyph(ViewIcon::Logs, IconMode::Ascii), "=");
+        for icon in ALL {
+            let g = glyph(icon, IconMode::Ascii);
+            assert!(g.is_ascii(), "{icon:?} is ASCII");
+            assert!(
+                g.width() <= usize::from(cell_width(IconMode::Ascii)),
+                "{icon:?} fits the slot"
+            );
+        }
+        assert_eq!(cell_width(IconMode::Ascii), 3);
+    }
+}

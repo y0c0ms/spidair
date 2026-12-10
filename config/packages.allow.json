@@ -1,0 +1,153 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "name": "pi-subagents",
+      "version": "0.89.2",
+      "integrity": "sha512-fYJv5l1mfvVh/BPhbla0//FtNxrSSw2V3mOwbC5BJPWEWd/xHMFT4KnsaKWe33PmxfwsNjRo5wYl7XcgknKL9w==",
+      "tree": "d721f4c87b69600aeff73bfda87fdd3dee91e03837b5b3aec0e6857783dab776fcbdbeb64c706324dbf3a41aa076abf0beb2de953ab79d5b007a2a1edc39ad1d",
+      "licence": "MIT",
+      "reviewer": "patched by tools/patch-pi (AdoptDefaults agent review, owner sign-off pending)",
+      "date": "2026-12-04",
+      "startupTokens": 197,
+      "group": "subagents",
+      "entry": "bundle/index.js"
+    },
+    {
+      "name": "cc-safety-net",
+      "version": "2.8.2",
+      "integrity": "sha512-O6SYf5oOdhiJrHj6SdTbbuvkaZuNAoBA5f8X8sX2ufJrGiBgPhucRTVA/j4tUw7z0fxCkbXBtyf3pSg+cPgKxA==",
+      "tree": "8347fa45ddea9ed91d3432eb358b78488d51d1796a134f9fc9513ebdfe3cfcf9ac228901e469bd9c3e730f9ca717283cc6bb40a3e13694dc944d20377215cbc3",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "safety",
+      "entry": "dist/pi/index.js"
+    },
+    {
+      "name": "@spences10/pi-redact",
+      "version": "0.1.0",
+      "integrity": "sha512-Tx8PGFHr7+Xr4ayZz4fMeDDlrOSpZEXawDwhd0VqWJpb6OecfiHAWETT46DvfjzmtHk9PRtA/hWhwyc2hkeFIw==",
+      "tree": "453a7a9dd59d01f4a10a2efa50c80b64a58736fb4edf11f1201efddc652d990d445d9bb47a222fd96cf14f469311fbc6ddc6ac0d2113b0adb0be48414a5a50fa",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "redaction",
+      "entry": "dist/index.js"
+    },
+    {
+      "name": "@juicesharp/rpiv-ask-user-question",
+      "version": "2.15.0",
+      "integrity": "sha512-Gm6de5IZF52BaSeh9dnDqJBn821Z5XfJkCmhkCmqTzvNv3SCpSv1mA4Gj5VBcfrSe+xTtWSVQzJwIqJFQHH3Lg==",
+      "tree": "3b665e71f880294d2d659f3ded0e57f387c4e03909f383fe58b9fedf78d95c82a0735def0b220e5093fae6042fce24a18bcbe8e5540eb77449da32ece020364c",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "questions",
+      "entry": "index.ts"
+    },
+    {
+      "name": "@getpipher/vision",
+      "version": "0.5.3",
+      "integrity": "sha512-nInSwMc+XSylMWAcK5LhoHi0N6zxA4R2dy99byDGph49kHL0Tcym7qj41zT52m9oi2lIQsTglBMnhXb5vCTtiw==",
+      "tree": "c59c6afb80138be9e8919e00d015dede4c70c959e092cdb806ae58b9a9d436098da67f9424b85b88c4896db5ab4ac8e256cf9bcaaf1039e8b502e6ef9a306661",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "vision",
+      "entry": "extensions/vision.ts"
+    },
+    {
+      "name": "@sting8k/pi-vcc",
+      "version": "0.12.0",
+      "integrity": "sha512-TMjjzGIJb/JMspafFK40IRHdlnfZOIftzWlhynL+sljTtxqHBH2g7RZ9oC1+nZKO9xbaCJVVb30edK5oQhILfQ==",
+      "tree": "2816a8cafc44716cdadfea9153c018e3cdb4e4546c42b5b5d1cb6f398680608384ea1c5be0af082aba491c38b0a8f260e30a401370d56f10671ebe8d448a7ddf",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 631,
+      "group": "compaction",
+      "entry": "index.ts",
+      "exclusive": "compaction"
+    },
+    {
+      "name": "pi-tuck",
+      "version": "1.3.4",
+      "integrity": "sha512-NmyPA1xa8cogtiKBPcorg3qsj0jWPVpkJKLRvB5/DSdV9PWn6tVW8WE588LKJ/JEDyKQOv4Pf3hl/4Z2+02uAA==",
+      "tree": "84fea3e767682fd498efd9d0027a066ef9c32a69c784c305e67128de1cd3fa3a358486523ea6211f884094276c67cc67f227b5a1fe47f2caaa5de05206205498",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "compaction-cut",
+      "entry": "index.ts",
+      "exclusive": "compaction",
+      "blocked": "writes under ~/.pi/agent at every session start (src/legacy-cleanup.ts:82-125)"
+    },
+    {
+      "name": "pi-web-access",
+      "version": "0.48.0",
+      "integrity": "sha512-9+B5e2kLtN0qYs2LZ6D8yOI9TbjQTnf4AKON/Qy2nseE//fH71u60Icul6Ua7Pp7R5Ro1oPJpiDqdUut730UOg==",
+      "tree": "ea542aacdec97c3bd908e6860a967411403f5b1f6e417f9929d44e450619065fd8eddcf45fe5933e5d5f03ab6cb1c64f1ef3b91dfa46a108226b793fbd112361",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 158,
+      "group": "web",
+      "entry": "dist/index.js"
+    },
+    {
+      "name": "pi-mcp-adapter",
+      "version": "7.0.1",
+      "integrity": "sha512-hLmB6v2NxzZLUcgnVP4EKxWPBQGPXK5DRvL48UP1lZeyfjzhZbB+3zcawOdIIxHujxE9eqrVNapx6Hh5YmDFrA==",
+      "tree": "31c3cf32f11994c2ffbfd7e4e71e83cddd2baaca5f797c31d1c234632a726020634f88d460bed4fa457b54f23689902227f353c55e0a3f3da6ef77285b20b34c",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 930,
+      "group": "mcp",
+      "entry": "index.ts"
+    },
+    {
+      "name": "pi-lens",
+      "version": "4.5.2",
+      "integrity": "sha512-78xCNnXvN5Y4V1jbGKrlAZ7Z4TDU4q4oYEKzUzwuBUNUpumucq37fXZcLTdA7FJM91V7zjxJH+rrKb5Ixd4sQQ==",
+      "tree": "e43c884c7a40846f45710b9d3385f3be63dbe36ec5b3753b9effa999268fdb6b4eebc2946baabdd128e2e15810e7904331950f281e591c21a870840c5bc47198",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 3025,
+      "group": "code-intel",
+      "entry": "dist/index.js"
+    },
+    {
+      "name": "@gotgenes/pi-permission-system",
+      "version": "42.2.0",
+      "integrity": "sha512-yosZfqz6wTFg8U1xQfbeVLKAHMnFioUCXHV1WhAtP2WMaySKChbKXucsglQF+vQP0SoOZyCGfPLnR98oXHbMkQ==",
+      "tree": "d61234ed894858773da5f79611228b477319196b956ce06e99d1ff805579ddaf0b4cfacf9ad4227fe26fee9638462ee514abb2569ae10399d7d61a0c952a646d",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "permissions",
+      "entry": "src/index.ts"
+    },
+    {
+      "name": "@juicesharp/rpiv-voice",
+      "version": "2.15.0",
+      "integrity": "sha512-qdbwfhSwYFR/cGy9Js2LH+Qd+RchPRQZiVeTv7+EX4dcgGnjAlO6bwCZlQRfV0HLl9tLPX3F3UAskNUBWmht6Q==",
+      "tree": "9e8f04f5b5d481802c3bf578598e18b046f01fc5bf3cba6529c84b98dce76de666012e1136d83668845d0ee3c0cd4fc325f04cf11ec7ec56e01dfca6788c57a4",
+      "licence": "MIT",
+      "reviewer": "AdoptDefaults agent review, owner sign-off pending",
+      "date": "2026-11-23",
+      "startupTokens": 0,
+      "group": "voice",
+      "entry": "index.ts",
+      "blocked": "writes under ~/.pi/models and downloads a whisper model from GitHub at run time (model-download.ts:29-39)"
+    }
+  ]
+}

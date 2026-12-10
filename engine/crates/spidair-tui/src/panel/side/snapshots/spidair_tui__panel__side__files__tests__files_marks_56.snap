@@ -1,0 +1,16 @@
+---
+source: crates/spidair-tui/src/panel/side/files.rs
+expression: "screen(&render(&mut v, 56, 12))"
+---
+ p  /work/spidair-dev/engine
+ name  search                                 sort: name
+────────────────────────────────────────────────────────
+  ..
+▸ 󰉋 crates                                             ●
+▸ 󰉋 themes                                             ●
+~ 󱁻 Cargo.toml                                         M
+   README.md
+
+
+enter open · p path · / search · s sort
+h up · . session · r reload · space fold

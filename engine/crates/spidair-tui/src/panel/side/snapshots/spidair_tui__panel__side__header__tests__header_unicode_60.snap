@@ -1,0 +1,7 @@
+---
+source: crates/spidair-tui/src/panel/side/header.rs
+expression: "snapshot(60, IconMode::Unicode)"
+---
+ ◉ Agents  2/3 running                     ◉2 ◇• ⊕  ▤  ☐  » 
+                                          ^^^               
+                                                ___

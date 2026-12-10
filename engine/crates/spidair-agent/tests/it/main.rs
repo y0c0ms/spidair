@@ -1,0 +1,17 @@
+//! Integration tests of the `spidair-agent` crate, one binary (`cargo nextest run -p spidair-agent`): each former
+//! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
+
+mod common;
+
+mod after_batch;
+mod agent;
+mod cache_gate;
+mod compaction;
+mod hook;
+mod lazy;
+mod lifecycle;
+mod queue;
+mod settle;
+mod stop_after_turn;
+mod usage_wait;
+mod verify_mutants;

@@ -1,0 +1,280 @@
+//! The cache question before a prompt that follows a long idle period (Node's cache-control `expiry`, `ask before
+//! resend`): when the provider's cache has expired and the context is large, the operator is asked whether to compact
+//! first. Interactive only. Decided by [`step`]; the question's text and the rule's numbers are `spidair_provider`'s.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use spidair_loop::AWAY_STATUS;
+use spidair_provider::{bills_input, cache_ttl, expiry_question, should_ask_before_resend};
+use spidair_tui::app::UiRequest;
+use spidair_types::{Message, Model};
+use tokio::sync::oneshot;
+
+use super::{Controls, lock_state};
+use crate::cache_notice::ask_after_idle_enabled;
+use crate::config::Env;
+use crate::ext_host::log_line;
+use crate::setup::long_cache_retention;
+
+/// The answers of the question, in the order the dialog shows them.
+const CHOICES: [&str; 3] = [
+    "Send as is",
+    "Compact first, then send",
+    "Cancel (keep the prompt in the editor)",
+];
+
+/// What the prompt does, as decided from the state before it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Send it: no question applies.
+    Send,
+    /// Send it, and record the idle period in `spidair.log` (away mode: nobody can answer).
+    Log,
+    /// Ask the operator first.
+    Ask,
+}
+
+/// The facts [`step`] decides on.
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per condition of the rule, read by name"
+)]
+pub(crate) struct PromptFacts {
+    /// Time since the last model response ended.
+    pub(crate) idle: Duration,
+    /// The provider cache's lifetime (`cache_ttl` of the config's retention).
+    pub(crate) ttl: Duration,
+    /// The context of the last response, in tokens.
+    pub(crate) context_tokens: u64,
+    /// Whether the active model bills its input (a free local model reprocesses at no cost).
+    pub(crate) billed: bool,
+    /// A run is active: the prompt is queued, not sent now, so no question.
+    pub(crate) queued: bool,
+    pub(crate) away: bool,
+    /// `cache-control.askAfterIdle`.
+    pub(crate) enabled: bool,
+    /// A question (or a log line) was already made for this idle period.
+    pub(crate) asked: bool,
+}
+
+/// The decision for a prompt: ask only when the cache has expired, the context is large enough for the re-send to
+/// matter, the model bills its input, and no question was made for this idle period yet.
+pub(crate) fn step(i: &PromptFacts) -> Step {
+    if !i.enabled || !i.billed || i.queued || i.asked {
+        return Step::Send;
+    }
+    if !should_ask_before_resend(i.idle, i.ttl, i.context_tokens) {
+        return Step::Send;
+    }
+    if i.away { Step::Log } else { Step::Ask }
+}
+
+/// The timestamp (Unix ms) and the context size of the last model response in `messages`: its usage total, or an
+/// estimate of the conversation when that response reported none.
+fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
+    messages.iter().rev().find_map(|m| match m {
+        Message::Assistant(a) => {
+            let tokens = if a.usage.total_tokens > 0 {
+                a.usage.total_tokens
+            } else {
+                let text = serde_json::to_string(messages).unwrap_or_default();
+                u64::try_from(spidair_compact::estimate_tokens(&text)).unwrap_or(u64::MAX)
+            };
+            Some((a.timestamp, tokens))
+        }
+        _ => None,
+    })
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+/// Whether away mode is on: its status line is set (the away extension sets it while away, see `away`).
+fn away_on(controls: &Controls) -> bool {
+    controls
+        .ext
+        .statuses
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(AWAY_STATUS)
+        .is_some_and(Option::is_some)
+}
+
+/// Runs the cache question before `text` is sent. `false` when the operator cancelled: the prompt goes back to the
+/// editor and is not sent. A compaction chosen here runs before the send.
+pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
+    let Some((timestamp, context_tokens)) = last_response(&controls.agent.messages()) else {
+        return true;
+    };
+    let model: Model = controls.agent.config().model.clone();
+    let ttl = cache_ttl(long_cache_retention(&controls.agent_dir));
+    let idle = Duration::from_millis(now_ms().saturating_sub(timestamp));
+    let asked = lock_state(&controls.state).idle_asked == Some(timestamp);
+    let facts = PromptFacts {
+        idle,
+        ttl,
+        context_tokens,
+        billed: bills_input(&model),
+        queued: !controls.agent.is_idle(),
+        away: away_on(controls),
+        enabled: ask_after_idle_enabled(&Env::process()),
+        asked,
+    };
+    match step(&facts) {
+        Step::Send => true,
+        Step::Log => {
+            lock_state(&controls.state).idle_asked = Some(timestamp);
+            log_line(&format!(
+                "cache expired after {} min idle (about {context_tokens} tokens re-sent): sent without a question, away mode",
+                idle.as_secs() / 60
+            ));
+            true
+        }
+        Step::Ask => {
+            lock_state(&controls.state).idle_asked = Some(timestamp);
+            let question = expiry_question(idle, ttl, context_tokens);
+            match ask(controls, question).await {
+                Some(0) => true,
+                Some(1) if controls.compact().await => true,
+                // Cancel, Esc, or a compaction that failed: the prompt stays in the editor, nothing is sent.
+                _ => {
+                    controls.ui.send(UiRequest::PrefillEditor(text.to_owned())).ok();
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// The dialog's answer: the index of the chosen line, `None` when it was cancelled (Esc).
+async fn ask(controls: &Controls, question: String) -> Option<usize> {
+    let (reply, answer) = oneshot::channel();
+    controls
+        .ui
+        .send(UiRequest::Select {
+            title: question,
+            items: CHOICES.iter().map(|c| (*c).to_owned()).collect(),
+            reply,
+        })
+        .ok()?;
+    answer.await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: u64 = 60;
+
+    fn idle_of(minutes: u64) -> PromptFacts {
+        PromptFacts {
+            idle: Duration::from_secs(minutes * MIN),
+            ttl: cache_ttl(false),
+            context_tokens: 500_000,
+            billed: true,
+            queued: false,
+            away: false,
+            enabled: true,
+            asked: false,
+        }
+    }
+
+    #[test]
+    fn idle_just_below_the_ttl_sends_and_just_above_asks() {
+        let below = PromptFacts {
+            idle: Duration::from_secs(299),
+            ..idle_of(0)
+        };
+        let above = PromptFacts {
+            idle: Duration::from_secs(301),
+            ..idle_of(0)
+        };
+        assert_eq!(step(&below), Step::Send);
+        assert_eq!(step(&above), Step::Ask);
+    }
+
+    #[test]
+    fn a_small_context_is_never_asked_about() {
+        let small = PromptFacts {
+            context_tokens: 39_999,
+            ..idle_of(30)
+        };
+        let at_minimum = PromptFacts {
+            context_tokens: 40_000,
+            ..idle_of(30)
+        };
+        assert_eq!(step(&small), Step::Send);
+        assert_eq!(step(&at_minimum), Step::Ask);
+    }
+
+    #[test]
+    fn a_free_local_model_is_never_asked_about() {
+        let local = PromptFacts {
+            billed: false,
+            ..idle_of(30)
+        };
+        assert_eq!(step(&local), Step::Send);
+    }
+
+    #[test]
+    fn one_hour_retention_keeps_the_cache_for_an_hour() {
+        let long = |minutes| PromptFacts {
+            ttl: cache_ttl(true),
+            ..idle_of(minutes)
+        };
+        assert_eq!(step(&long(30)), Step::Send, "a 30 min idle is inside 1 h");
+        assert_eq!(step(&long(61)), Step::Ask);
+        assert_eq!(step(&idle_of(30)), Step::Ask, "the same idle is past the 5 min default");
+    }
+
+    #[test]
+    fn away_mode_logs_instead_of_asking() {
+        let away = PromptFacts {
+            away: true,
+            ..idle_of(30)
+        };
+        assert_eq!(step(&away), Step::Log);
+    }
+
+    #[test]
+    fn one_question_per_idle_period_and_none_while_queued_or_disabled() {
+        let asked = PromptFacts {
+            asked: true,
+            ..idle_of(30)
+        };
+        let queued = PromptFacts {
+            queued: true,
+            ..idle_of(30)
+        };
+        let disabled = PromptFacts {
+            enabled: false,
+            ..idle_of(30)
+        };
+        assert_eq!(step(&asked), Step::Send);
+        assert_eq!(step(&queued), Step::Send);
+        assert_eq!(step(&disabled), Step::Send);
+    }
+
+    #[test]
+    fn the_last_response_gives_its_timestamp_and_usage() {
+        use spidair_types::{AssistantMessage, Usage};
+        let assistant = AssistantMessage {
+            timestamp: 42,
+            usage: Usage {
+                total_tokens: 50_000,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        assert_eq!(last_response(&[Message::Assistant(assistant)]), Some((42, 50_000)));
+        assert_eq!(last_response(&[]), None);
+    }
+}

@@ -1,0 +1,87 @@
+[package]
+name = "spidair"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spidair"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# The release binary is built with `--features gemini` (Gemini answers need the browser code in spidair-search).
+[features]
+default = []
+gemini = ["spidair-search/gemini"]
+
+[dependencies]
+serde.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+spidair-homelab.workspace = true
+spidair-skills.workspace = true
+spidair-models.workspace = true
+spidair-sesync.workspace = true
+spidair-types.workspace = true
+spidair-agent.workspace = true
+spidair-lazy.workspace = true
+spidair-tools.workspace = true
+spidair-session.workspace = true
+spidair-proctree.workspace = true
+spidair-provider.workspace = true
+spidair-rpc.workspace = true
+spidair-subagents.workspace = true
+spidair-ask.workspace = true
+spidair-tui.workspace = true
+spidair-config.workspace = true
+spidair-search.workspace = true
+spidair-guard.workspace = true
+spidair-approve.workspace = true
+spidair-compact.workspace = true
+spidair-todo.workspace = true
+spidair-loop.workspace = true
+spidair-brief.workspace = true
+spidair-usage.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+regex.workspace = true
+sha2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+spidair-mcp.workspace = true
+spidair-browser-view.workspace = true
+spidair-checkpoint.workspace = true
+spidair-rolebash.workspace = true
+spidair-extmgr.workspace = true
+spidair-userexts.workspace = true
+spidair-ext.workspace = true
+semver.workspace = true
+ext-builtin.workspace = true
+spidair-import.workspace = true
+spidair-budget = { path = "../spidair-budget" }
+spidair-verify = { path = "../spidair-verify" }
+spidair-update.workspace = true
+spidair-hooks = { path = "../spidair-hooks" }
+spidair-plan = { path = "../spidair-plan" }
+clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util", "net", "time", "process"] }
+
+[target.'cfg(unix)'.dependencies]
+# Process groups: spidair kills the helpers of the browser and daemon it started (`browser_host.rs`).
+nix = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+ratatui.workspace = true
+wiremock.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process"] }
+spidair-testkit.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+rusqlite.workspace = true

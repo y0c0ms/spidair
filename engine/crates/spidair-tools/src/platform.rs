@@ -1,0 +1,148 @@
+//! Platform specific process handling for the bash tool: shell lookup, own process group, group kill, exit codes
+//! and private output files.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+
+use spidair_proctree::ProcessTree;
+use tokio::process::Command;
+
+/// How long a terminated group gets to exit before it is killed.
+#[cfg(unix)]
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The first `name` on `PATH` that exists.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `shell -c command` in `cwd`, stdin closed, stdout and stderr piped, in its own process group.
+pub(crate) fn shell_command(shell: &Path, command: &str, cwd: &Path) -> Command {
+    let mut cmd = Command::new(shell);
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    own_group(&mut cmd);
+    cmd
+}
+
+/// Pi's lookup (`getShellConfig`): `/bin/bash`, then `bash` on `PATH`, then `sh`. The `Option` is for the signature's
+/// sake: unlike Windows, unix always has a shell to fall back on.
+#[cfg(unix)]
+pub fn find_shell() -> Option<PathBuf> {
+    let bin_bash = Path::new("/bin/bash");
+    if bin_bash.exists() {
+        return Some(bin_bash.to_path_buf());
+    }
+    Some(find_on_path("bash").unwrap_or_else(|| PathBuf::from("sh")))
+}
+
+/// Starts the command in its own session, with no controlling terminal (Node's `detached: true`), leading its own
+/// process group, so [`kill_group`] can end everything it starts. Call before the spawn.
+#[cfg(unix)]
+pub fn own_group(cmd: &mut Command) {
+    spidair_proctree::new_session(cmd);
+}
+
+/// Sends `signal` to the group led by `pid`; a group that is gone already is fine.
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
+    }
+}
+
+/// Ends the group led by `pid`: SIGTERM now, SIGKILL after a grace period (for members that ignore SIGTERM).
+#[cfg(unix)]
+pub fn kill_group(pid: u32, _tree: &ProcessTree) {
+    signal_group(pid, nix::sys::signal::Signal::SIGTERM);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            tokio::time::sleep(KILL_GRACE).await;
+            signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+        });
+    } else {
+        signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+    }
+}
+
+/// The exit code, or 128 + signal for a process killed by a signal (the shell convention).
+#[cfg(unix)]
+pub(crate) fn exit_code(status: ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s))
+}
+
+/// Creates a new file only the user may read (output can carry private data); never follows an existing path.
+#[cfg(unix)]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Pi's lookup on Windows: Git Bash in Program Files, Git Bash of `git.exe` on `PATH`, then `bash.exe` on `PATH`.
+#[cfg(windows)]
+pub fn find_shell() -> Option<PathBuf> {
+    let known = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join(r"Git\bin\bash.exe"));
+    known
+        .chain(git_bash_of_git_on_path())
+        .find(|p| p.is_file())
+        .or_else(|| find_on_path("bash.exe"))
+}
+
+/// `<root>\bin\bash.exe` of the Git for Windows whose `git.exe` is on `PATH` (`git var GIT_SHELL_PATH`).
+#[cfg(windows)]
+fn git_bash_of_git_on_path() -> Option<PathBuf> {
+    let git = find_on_path("git.exe")?;
+    let out = std::process::Command::new(git)
+        .args(["var", "GIT_SHELL_PATH"])
+        .output()
+        .ok()?;
+    let shell = String::from_utf8(out.stdout).ok()?;
+    let root = shell.trim().replace('/', "\\");
+    let root = root.to_ascii_lowercase().ends_with(r"\usr\bin\sh.exe").then(|| {
+        let n = root.len() - r"\usr\bin\sh.exe".len();
+        root[..n].to_string()
+    })?;
+    Some(PathBuf::from(root).join(r"bin\bash.exe"))
+}
+
+/// Starts the command in a new process group without a console window (pair it with a [`ProcessTree`]). Call before
+/// the spawn.
+#[cfg(windows)]
+pub fn own_group(cmd: &mut Command) {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+/// Ends the process tree: the tree ends the child and everything it started, including a grandchild whose
+/// parent already exited. Windows has no graceful group signal, so this is a hard kill.
+#[cfg(windows)]
+pub fn kill_group(_pid: u32, tree: &ProcessTree) {
+    tree.kill();
+}
+
+/// The exit code.
+#[cfg(windows)]
+pub(crate) fn exit_code(status: ExitStatus) -> Option<i32> {
+    status.code()
+}
+
+/// Creates a new file; never opens an existing path.
+#[cfg(windows)]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    File::options().write(true).create_new(true).open(path)
+}

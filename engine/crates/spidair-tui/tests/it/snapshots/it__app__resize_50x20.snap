@@ -1,0 +1,25 @@
+---
+source: crates/spidair-tui/tests/it/app.rs
+assertion_line: 118
+expression: "screen(&mut app, 50, 20)"
+---
+                                              ░║«
+ - spidair-types: the shared contract         ░║◉
+   (messages, events)                         ░║◇
+ - spidair-tui: this terminal UI              ░║▤
+ - spidair-agent, spidair-provider,           ░║⑂
+   spidair-tools: still stubs                 ░║✎
+                                              ░║☐
+ The logo is a single pixel. All 42 tests     ░║❯•
+ passed in the background job:                ░║✉
+                                              ░║
+   cargo nextest run                          ░║
+   # Summary: 42 tests run: 42 passed         ░║
+ ────────────────────────────────────         █║
+                                              █║
+ See the design notes                         █║
+ (https://example.com/docs/engine/LEAN-CORE.m █║
+ d) for the plan.                             █║
+╭─ claude-demo › ⌂ ~/src/spidair › $0.000 ───────╮
+│                                                │
+╰─ ◷ 7s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ─────────────────╯

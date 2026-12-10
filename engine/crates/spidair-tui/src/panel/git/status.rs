@@ -1,0 +1,479 @@
+//! The Git tab's reads: the branch, its upstream and ahead/behind, the staged, changed and untracked files with their
+//! line counts, the last commit and the commits a push or a pull would move.
+//!
+//! Nothing here writes: every call is a `git` read in the repository's top directory with the conventions
+//! `panel/changes.rs` keeps — `GIT_PAGER=cat`, `-c color.ui=never` and `--no-color` where the command takes it,
+//! `-c core.quotepath=off`, `--no-optional-locks` on `status`, and `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` dropped
+//! from the environment so a hook's variables cannot point git at another repository. Each call gives up after
+//! [`TIMEOUT`]: a read never blocks the caller (the view runs these on a thread) and never hangs it.
+//!
+//! Git's two letters are read XY: the index letter is what the STAGED group lists, the worktree letter what CHANGES
+//! lists, and an untracked file sits only under UNTRACKED, with the letter `U`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Upper bound for one read.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a running child is checked for exit.
+const POLL: Duration = Duration::from_millis(5);
+/// Grace for draining a finished child's pipes (the child is gone; the reads are all but done).
+const DRAIN: Duration = Duration::from_millis(500);
+
+/// One file row of a group: the status letter, the repo-relative path in slash form and the line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// The status letter shown before the path: `M`, `A`, `D`, `R` or `U`.
+    pub(crate) letter: char,
+    /// The repo-relative path, as `git status` prints it.
+    pub(crate) path: String,
+    /// Lines added against the other side; `None` for binary files and for untracked files.
+    pub(crate) added: Option<u32>,
+    /// Lines removed against the other side; `None` for binary files and for untracked files.
+    pub(crate) removed: Option<u32>,
+}
+
+/// The working tree as the tab shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Status {
+    /// The repository's top directory: where the reads and the writes run.
+    pub(crate) repo: PathBuf,
+    /// The branch `HEAD` names (`HEAD` itself when detached).
+    pub(crate) branch: String,
+    /// The upstream (`origin/main`), when the branch has one.
+    pub(crate) upstream: Option<String>,
+    /// Commits the branch has that its upstream does not.
+    pub(crate) ahead: u32,
+    /// Commits the upstream has that the branch does not.
+    pub(crate) behind: u32,
+    /// The index side of the status: what a commit would take.
+    pub(crate) staged: Vec<Entry>,
+    /// The worktree side: files that differ from the index.
+    pub(crate) changed: Vec<Entry>,
+    /// Files git does not track.
+    pub(crate) untracked: Vec<Entry>,
+}
+
+impl Status {
+    /// How many paths are changed in all, counted once each (a file staged *and* modified again is one file).
+    pub(crate) fn changed_files(&self) -> usize {
+        let paths: BTreeSet<&str> = self
+            .staged
+            .iter()
+            .chain(&self.changed)
+            .chain(&self.untracked)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        paths.len()
+    }
+}
+
+/// A commit as the tab names it: the short hash and its subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Commit {
+    /// The abbreviated hash (`a1b2c3d`).
+    pub(crate) hash: String,
+    /// The subject line.
+    pub(crate) subject: String,
+}
+
+/// Which way a push or a pull moves the commits of [`summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Toward {
+    /// The commits the upstream does not have (`@{upstream}..HEAD`).
+    Push,
+    /// The commits the branch does not have (`HEAD..@{upstream}`).
+    Pull,
+}
+
+/// What a push (or a pull) moves: the counts and the newest subjects the box shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Summary {
+    /// Commits moved.
+    pub(crate) commits: usize,
+    /// Files they touch.
+    pub(crate) files: usize,
+    /// Lines added.
+    pub(crate) added: u32,
+    /// Lines removed.
+    pub(crate) removed: u32,
+    /// The newest subjects, up to three, newest first.
+    pub(crate) subjects: Vec<Commit>,
+}
+
+/// git's own words for a folder outside a repository, and the way out: `not a git repository · git init in <cwd> to
+/// start one`. Raw stderr stays as it is for everything else (a failed write's message is genuinely diagnostic).
+fn no_repo(cwd: &Path, err: &str) -> String {
+    if err.contains("not a git repository") {
+        format!("not a git repository · git init in {} to start one", cwd.display())
+    } else {
+        err.to_owned()
+    }
+}
+
+/// The top directory of the repository `dir` sits in; `None` outside any repository (or when git cannot run).
+pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"], TIMEOUT).ok()?;
+    Some(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
+}
+
+/// Reads the status of the repository `cwd` sits in.
+///
+/// # Errors
+///
+/// When `cwd` is not inside a git repository (reported in the operator's words, with the way out), or when git fails or
+/// times out.
+pub(crate) fn read(cwd: &Path) -> Result<Status, String> {
+    let top = git(cwd, &["rev-parse", "--show-toplevel"], TIMEOUT).map_err(|err| no_repo(cwd, &err))?;
+    let repo = PathBuf::from(top.trim_end_matches(['\n', '\r']).to_owned());
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"], TIMEOUT)
+        .map_or_else(|_| "HEAD".to_owned(), |out| out.trim().to_owned());
+    let upstream = upstream(&repo);
+    let porcelain = git(
+        &repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+        TIMEOUT,
+    )?;
+    let mut parsed = parse_porcelain(&porcelain);
+    let staged_counts = numstat(
+        &repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--cached",
+            "--no-renames",
+            "--numstat",
+            "-z",
+        ],
+    );
+    let worktree_counts = numstat(
+        &repo,
+        &["diff", "--no-color", "--no-ext-diff", "--no-renames", "--numstat", "-z"],
+    );
+    apply(&mut parsed.staged, &staged_counts);
+    apply(&mut parsed.changed, &worktree_counts);
+    let (behind, ahead) = ahead_behind(&repo);
+    Ok(Status {
+        repo,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        staged: parsed.staged,
+        changed: parsed.changed,
+        untracked: parsed.untracked,
+    })
+}
+
+/// The upstream of the checked-out branch, when it has one.
+fn upstream(repo: &Path) -> Option<String> {
+    let out = git(
+        repo,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        TIMEOUT,
+    )
+    .ok()?;
+    let name = out.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// `(behind, ahead)` of the checked-out branch against its upstream; `(0, 0)` without one.
+fn ahead_behind(repo: &Path) -> (u32, u32) {
+    let Ok(out) = git(
+        repo,
+        &["rev-list", "--count", "--left-right", "@{upstream}...HEAD"],
+        TIMEOUT,
+    ) else {
+        return (0, 0);
+    };
+    let mut fields = out.split_whitespace();
+    let behind = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let ahead = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    (behind, ahead)
+}
+
+/// The per-path line counts of a `--numstat -z` call; a path without a usable count is absent.
+fn numstat(repo: &Path, args: &[&str]) -> HashMap<String, (Option<u32>, Option<u32>)> {
+    git(repo, args, TIMEOUT).map_or_else(|_| HashMap::new(), |out| parse_numstat(&out))
+}
+
+/// Sets the line counts of `entries` from `counts`, by path.
+fn apply(entries: &mut [Entry], counts: &HashMap<String, (Option<u32>, Option<u32>)>) {
+    for entry in entries {
+        if let Some(&(added, removed)) = counts.get(&entry.path) {
+            entry.added = added;
+            entry.removed = removed;
+        }
+    }
+}
+
+/// The three groups of `git status --porcelain=v1 -z`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Porcelain {
+    /// The index side rows.
+    pub(crate) staged: Vec<Entry>,
+    /// The worktree side rows.
+    pub(crate) changed: Vec<Entry>,
+    /// The untracked rows.
+    pub(crate) untracked: Vec<Entry>,
+}
+
+/// Parses `git status --porcelain=v1 -z` into the three groups.
+///
+/// Each record is `XY path`, NUL-terminated; a rename or a copy is followed by a record holding the original path,
+/// which is skipped. `XY` with a `?` is an untracked file (shown with the letter `U` under UNTRACKED only), an
+/// unmerged pair is one conflict row under CHANGES, and every other record yields an index row when `X` is set and a
+/// worktree row when `Y` is set — so a file staged and modified again is in both groups, with its own counts.
+pub(crate) fn parse_porcelain(out: &str) -> Porcelain {
+    let mut groups = Porcelain::default();
+    let mut fields = out.split('\0');
+    while let Some(record) = fields.next() {
+        let Some((x, y, path)) = record_pair(record) else {
+            continue;
+        };
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            // The next record is the name the file had before the rename.
+            fields.next();
+        }
+        if x == '?' || y == '?' {
+            groups.untracked.push(entry('U', path));
+        } else if is_conflict(x, y) {
+            groups.changed.push(entry('U', path));
+        } else {
+            if x != ' ' {
+                groups.staged.push(entry(x, path.to_owned()));
+            }
+            if y != ' ' {
+                groups.changed.push(entry(y, path.to_owned()));
+            }
+        }
+    }
+    groups
+}
+
+/// The `(X, Y, path)` of one porcelain record; `None` for a short or malformed one.
+fn record_pair(record: &str) -> Option<(char, char, &str)> {
+    if record.len() < 4 {
+        return None;
+    }
+    let mut chars = record.chars();
+    let x = chars.next()?;
+    let y = chars.next()?;
+    record.get(3..).map(|path| (x, y, path))
+}
+
+/// Whether an `XY` pair is an unmerged conflict (`UU`, `AA`, `DD`, `AU`, …).
+fn is_conflict(x: char, y: char) -> bool {
+    x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')
+}
+
+/// One untracked-style entry: no line counts.
+fn entry(letter: char, path: impl Into<String>) -> Entry {
+    Entry {
+        letter,
+        path: path.into(),
+        added: None,
+        removed: None,
+    }
+}
+
+/// Parses the `--numstat -z` output: `added\tremoved\tpath`, NUL-terminated, `-` for a binary file.
+pub(crate) fn parse_numstat(out: &str) -> HashMap<String, (Option<u32>, Option<u32>)> {
+    let mut counts = HashMap::new();
+    for record in out.split('\0').filter(|record| !record.is_empty()) {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        counts.insert(path.to_owned(), (added.parse().ok(), removed.parse().ok()));
+    }
+    counts
+}
+
+/// The last commit of `repo`, `None` in a repository without commits.
+pub(crate) fn last_commit(repo: &Path) -> Option<Commit> {
+    let out = git(repo, &["log", "-1", "--no-color", "--format=%h%x09%s"], TIMEOUT).ok()?;
+    parse_commits(&out).into_iter().next()
+}
+
+/// Parses `--format=%h%x09%s` output into commits.
+pub(crate) fn parse_commits(out: &str) -> Vec<Commit> {
+    out.lines()
+        .filter_map(|line| {
+            let (hash, subject) = line.split_once('\t')?;
+            Some(Commit {
+                hash: hash.trim().to_owned(),
+                subject: subject.trim().to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// What a push (or a pull) would move, for the box: the counts and the three newest subjects.
+///
+/// # Errors
+///
+/// When the branch has no upstream, or when git fails or times out.
+pub(crate) fn summary(repo: &Path, toward: Toward, upstream: Option<&str>) -> Result<Summary, String> {
+    let Some(upstream) = upstream.filter(|name| !name.is_empty()) else {
+        return Err("this branch has no upstream to push to or pull from".to_owned());
+    };
+    let range = match toward {
+        Toward::Push => format!("{upstream}..HEAD"),
+        Toward::Pull => format!("HEAD..{upstream}"),
+    };
+    let count = git(repo, &["rev-list", "--count", &range], TIMEOUT)?;
+    let commits = count.trim().parse().unwrap_or(0);
+    let subjects = git(
+        repo,
+        &["log", "-n", "3", "--no-color", "--format=%h%x09%s", &range],
+        TIMEOUT,
+    )
+    .map(|out| parse_commits(&out))
+    .unwrap_or_default();
+    let (files, added, removed) = git(
+        repo,
+        &["diff", "--numstat", "-z", "--no-renames", "--no-color", &range],
+        TIMEOUT,
+    )
+    .map_or((0, 0, 0), |out| totals(&out));
+    Ok(Summary {
+        commits,
+        files,
+        added,
+        removed,
+        subjects,
+    })
+}
+
+/// `(files, added, removed)` of a `--numstat -z` output.
+fn totals(out: &str) -> (usize, u32, u32) {
+    let counts = parse_numstat(out);
+    let added = counts.values().filter_map(|(added, _)| *added).sum();
+    let removed = counts.values().filter_map(|(_, removed)| *removed).sum();
+    (counts.len(), added, removed)
+}
+
+/// Runs `git args` in `dir` and returns its stdout when it exits 0 within `timeout`.
+///
+/// On a non-zero exit the error is git's own message (stderr, else stdout); on a timeout the child is killed and
+/// waited for, and no other process is touched.
+pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    run_git(dir, args, None, timeout)
+}
+
+/// [`git`] with `input` on its stdin: what `git apply` reads a patch from.
+pub(crate) fn git_input(dir: &Path, args: &[&str], input: &str, timeout: Duration) -> Result<String, String> {
+    run_git(dir, args, Some(input), timeout)
+}
+
+fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .env("GIT_PAGER", "cat")
+        // A hook's environment must not point git at another repository.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
+        .args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|err| format!("cannot run git: {err}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A write that fails here means git stopped reading: its exit status reports the failure.
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    drain(child.stdout.take(), out_tx);
+    drain(child.stderr.take(), err_tx);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let grace = deadline.saturating_duration_since(Instant::now()).max(DRAIN);
+                let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
+                let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+                return finish(status.success(), &stdout, &stderr, args);
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`git {}` timed out after {} s", verb(args), timeout.as_secs()));
+            }
+        }
+    }
+}
+
+/// Reads a child's stream to the end on its own thread, so a large output cannot fill the pipe and stall the child.
+fn drain<R: Read + Send + 'static>(stream: Option<R>, tx: mpsc::Sender<Vec<u8>>) {
+    let Some(mut stream) = stream else {
+        return;
+    };
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+}
+
+/// The result of a finished child: its stdout, or git's message as the error.
+fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<String, String> {
+    if ok {
+        return Ok(String::from_utf8_lossy(stdout).into_owned());
+    }
+    let error = String::from_utf8_lossy(stderr);
+    let message = error.trim();
+    if !message.is_empty() {
+        return Err(message.to_owned());
+    }
+    let out = String::from_utf8_lossy(stdout);
+    let out = out.trim();
+    Err(if out.is_empty() {
+        format!("`git {}` failed", verb(args))
+    } else {
+        out.to_owned()
+    })
+}
+
+/// The subcommand of `args`: the first argument that is not an option.
+fn verb(args: &[&str]) -> String {
+    args.iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map_or_else(String::new, |arg| (*arg).to_owned())
+}
+
+/// The current time in whole seconds since the Unix epoch, the clock the commit and stash lists age their rows by.
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// How long ago `when` (Unix seconds) was, as the rows say it: `now`, `12m`, `3h`, `2d`, `5w`.
+pub(crate) fn age_label(when: i64, now: i64) -> String {
+    let secs = now.saturating_sub(when).max(0);
+    match secs {
+        0..=59 => "now".to_owned(),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        86_400..=604_799 => format!("{}d", secs / 86_400),
+        _ => format!("{}w", secs / 604_800),
+    }
+}

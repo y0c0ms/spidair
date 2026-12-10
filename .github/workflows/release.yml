@@ -1,0 +1,288 @@
+# Release: a `vX.Y.Z` or `vX.Y.Z-rc.N` tag on a commit of main, or a manual dry run (workflow_dispatch: builds, smoke-tests and
+# attests; creates and publishes nothing). Order: the tag matches the workspace version and is on main; ci.yml passes on the
+# tag commit (the full suite and the Windows gate); the native archives, one per OS; each archive smoke-tested on its own OS
+# (cache_prefix_stability and the golden path of tests/it/golden_path.rs against the unpacked binary); SHA384SUMS; build
+# provenance (actions/attest-build-provenance: Sigstore, classical ECDSA P-256, not post-quantum); a DRAFT release; then the
+# publish job behind the `release` environment (a required reviewer).
+#
+# The ML-DSA-65 signature (SHA384SUMS.mldsa) is not made in CI and no signing key is in GitHub. The maintainer downloads the
+# draft, verifies the attestations, signs SHA384SUMS offline, attaches SHA384SUMS.mldsa to the draft, and only then approves
+# the publish job, which refuses to publish without the signature. The tag is pushed after the release commit is on main
+# (main requires a pull request, so there is no atomic push); the `version` job refuses a tag that is not on main.
+# Windows ships x86_64-pc-windows-gnu, the target the updater names and the one ci.yml tests natively.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# No token permissions by default: each job asks for what it needs below.
+permissions: {}
+
+# One release run per commit. A cancelled release can lose a release (omp did once), so runs are never cancelled.
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: tag and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # Full history: the tag must be an ancestor of origin/main.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        run: |
+          set -eu
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("engine/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            case "$GITHUB_REF_NAME" in
+              "v$version"|"v$version"-rc.[0-9]*) ;;
+              *) echo "the tag $GITHUB_REF_NAME does not match the workspace version $version (vX.Y.Z or vX.Y.Z-rc.N)" >&2; exit 1 ;;
+            esac
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_REF_NAME is not on main" >&2; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "spidair $version from $GITHUB_SHA ($GITHUB_EVENT_NAME)"
+
+  ci:
+    name: ci on the release commit
+    needs: version
+    # Least privilege for the reused workflow: its jobs need contents: read, and a caller grants no more than it has.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml  # zizmor: ignore[self-repository] (this repository's own file, at the tag commit)
+
+  build:
+    name: build (${{ matrix.archive }})
+    needs: [version, ci]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # ubuntu-22.04: the archive needs glibc 2.35 or newer, which is what the release notes state.
+          - os: ubuntu-22.04
+            archive: linux
+          - os: windows-2025
+            archive: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
+      attestations: write  # stores the build provenance as attestations of this repository
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SPIDAIR_BUILD_COMMIT: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ matrix.archive == 'windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+      - name: mingw gcc (the gnu host's linker)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - name: release binary (gemini on, native to this OS)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair --features gemini
+      - name: archive (the names of public-release.sh, linux)
+        if: matrix.archive == 'linux'
+        working-directory: engine
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/archives" dist
+          cp target/release/spidair dist/spidair
+          tar -C dist -czf "$RUNNER_TEMP/archives/spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz" spidair
+      - name: archive (windows)
+        if: matrix.archive == 'windows'
+        working-directory: engine
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, "$env:RUNNER_TEMP\archives" | Out-Null
+          Copy-Item target\release\spidair.exe dist\spidair.exe
+          Compress-Archive -Path dist\spidair.exe -DestinationPath "$env:RUNNER_TEMP\archives\spidair-$env:VERSION-x86_64-pc-windows-gnu.zip"
+      - name: provenance for the archive
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: ${{ runner.temp }}/archives/*
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: archive-${{ matrix.archive }}
+          path: ${{ runner.temp }}/archives/*
+          if-no-files-found: error
+
+  smoke:
+    name: smoke the archive (${{ matrix.archive }})
+    needs: [version, build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            archive: linux
+          - os: windows-2025
+            archive: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: archive-${{ matrix.archive }}
+          path: ${{ runner.temp }}/archives
+      - name: unpack the archive (linux)
+        if: matrix.archive == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/archives"/spidair-*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          echo "SPIDAIR_SMOKE_BINARY=$RUNNER_TEMP/unpacked/spidair" >> "$GITHUB_ENV"
+      - name: unpack the archive (windows)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP unpacked
+          Expand-Archive -Path (Get-ChildItem "$env:RUNNER_TEMP\archives\spidair-*.zip").FullName -DestinationPath $dest
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_BINARY=$dest\spidair.exe"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ matrix.archive == 'windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+      - name: mingw gcc (the gnu host's linker)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      # The test crate is built from the tag's source; the binary it runs is the unpacked archive (SPIDAIR_SMOKE_BINARY).
+      - name: cache_prefix_stability (release stop-ship gate, against the archive binary's test build)
+        working-directory: engine
+        shell: bash
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(cache_prefix_stability)' --no-fail-fast
+      - name: golden path against the unpacked archive binary
+        working-directory: engine
+        shell: bash
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
+
+  checksums:
+    name: SHA384SUMS
+    needs: [version, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
+      attestations: write  # stores the build provenance as attestations of this repository
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: SHA384SUMS
+        working-directory: dist
+        run: |
+          set -eu
+          sha384sum spidair-*.tar.gz spidair-*.zip > SHA384SUMS
+          cat SHA384SUMS
+      - name: provenance for the sums
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: dist/SHA384SUMS
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  draft:
+    name: draft release
+    needs: [version, checksums]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write  # creates the draft release and uploads its assets
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: release-files
+          path: dist
+      - name: notes and the draft (fails if a draft or release of this tag exists)
+        shell: bash
+        run: |
+          set -eu
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-rc.*) prerelease=(--prerelease) ;; esac
+          cat > notes.md <<EOF
+          spidair $VERSION (release commit $GITHUB_SHA).
+
+          - Linux x86_64, glibc 2.35 or newer: \`spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz\`
+          - Windows x86_64 (gnu): \`spidair-$VERSION-x86_64-pc-windows-gnu.zip\`
+          - \`SHA384SUMS\` and its ML-DSA-65 signature \`SHA384SUMS.mldsa\` (attached by the maintainer before publish). The
+            ML-DSA signature is the trust root of \`spidair update\`.
+          - Build provenance: \`gh attestation verify\` on each archive and on \`SHA384SUMS\`. GitHub attestations are Sigstore
+            signatures with classical ECDSA (P-256), not post-quantum; they show where a file was built, the ML-DSA
+            signature shows that the maintainer released it.
+
+          Rollback: \`spidair update --rollback\` returns to the previous version.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "spidair $VERSION" \
+            --notes-file notes.md "${prerelease[@]}" dist/spidair-* dist/SHA384SUMS
+
+  publish:
+    name: "publish (approval: release environment)"
+    needs: [version, draft]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write  # turns the approved draft into the published release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: the signature is on the draft
+        shell: bash
+        run: |
+          set -eu
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx SHA384SUMS.mldsa ||
+            { echo "SHA384SUMS.mldsa is not attached to the draft $GITHUB_REF_NAME: attach it, then approve" >&2; exit 1; }
+      - name: publish
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -1,0 +1,1030 @@
+[
+  {
+    "name": "optional-property-wrapped-in-null-anyOf",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "optional-type-array-with-null-not-wrapped",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "optional-const-null-not-wrapped",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "b": {
+          "type": "string",
+          "const": null
+        }
+      },
+      "required": []
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "type": "string",
+            "const": null
+          }
+        },
+        "required": [
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "optional-enum-with-null-not-wrapped",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "b": {
+          "type": "string",
+          "enum": [
+            "x",
+            null
+          ]
+        }
+      },
+      "required": []
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "type": "string",
+            "enum": [
+              "x",
+              null
+            ]
+          }
+        },
+        "required": [
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "optional-anyOf-with-null-not-wrapped",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "b": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": []
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "optional-enum-without-null-wrapped",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "b": {
+          "enum": [
+            "x",
+            "y"
+          ]
+        }
+      },
+      "required": []
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "anyOf": [
+              {
+                "enum": [
+                  "x",
+                  "y"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "b"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "nested-object-recursion",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "o": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            }
+          },
+          "required": []
+        }
+      },
+      "required": [
+        "o"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "o": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "x"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "o"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "array-items-object-recursion",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "arr": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "k": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      },
+      "required": [
+        "arr"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "arr": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "k": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "k"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "arr"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "anyOf-scalars-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "v"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "v": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          }
+        },
+        "required": [
+          "v"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "anyOf-empty-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "anyOf": []
+        }
+      },
+      "required": [
+        "v"
+      ]
+    },
+    "expect": {
+      "err": "anyOf must contain at least one schema"
+    }
+  },
+  {
+    "name": "anyOf-object-variant-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {}
+            }
+          ]
+        }
+      },
+      "required": [
+        "v"
+      ]
+    },
+    "expect": {
+      "err": "object and array unions are unsupported"
+    }
+  },
+  {
+    "name": "minItems-0-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "arr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "arr"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "arr": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 0
+          }
+        },
+        "required": [
+          "arr"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "minItems-1-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "arr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "arr"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "arr": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "arr"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "minItems-2-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "arr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2
+        }
+      },
+      "required": [
+        "arr"
+      ]
+    },
+    "expect": {
+      "err": "minItems: 2 is unsupported"
+    }
+  },
+  {
+    "name": "maximum-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "n": {
+          "type": "integer",
+          "maximum": 5
+        }
+      },
+      "required": [
+        "n"
+      ]
+    },
+    "expect": {
+      "err": "maximum: 5 is unsupported"
+    }
+  },
+  {
+    "name": "format-date-time-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "t"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "t"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "format-foo-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "type": "string",
+          "format": "foo"
+        }
+      },
+      "required": [
+        "t"
+      ]
+    },
+    "expect": {
+      "err": "format: \"foo\" is unsupported"
+    }
+  },
+  {
+    "name": "ref-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "r": {
+          "$ref": "#/$defs/x"
+        }
+      },
+      "required": [
+        "r"
+      ]
+    },
+    "expect": {
+      "err": "$ref schemas are unsupported"
+    }
+  },
+  {
+    "name": "allOf-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "allOf": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "err": "allOf schemas are unsupported"
+    }
+  },
+  {
+    "name": "oneOf-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "err": "oneOf schemas are unsupported"
+    }
+  },
+  {
+    "name": "not-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string",
+          "not": {
+            "const": "x"
+          }
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "err": "not schemas are unsupported"
+    }
+  },
+  {
+    "name": "no-type-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "description": "untyped"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "err": "schemas without a type are unsupported"
+    }
+  },
+  {
+    "name": "enum-only-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "enum": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "enum": [
+              "a",
+              "b"
+            ]
+          }
+        },
+        "required": [
+          "a"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "additionalProperties-true-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": true
+    },
+    "expect": {
+      "err": "schema-valued or true additionalProperties is unsupported"
+    }
+  },
+  {
+    "name": "additionalProperties-false-allowed",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "a"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "additionalProperties-absent-becomes-false",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "a"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "required-unknown-property-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "zzz"
+      ]
+    },
+    "expect": {
+      "err": "required contains an unknown property"
+    }
+  },
+  {
+    "name": "required-not-string-array-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": "a"
+    },
+    "expect": {
+      "err": "object required must be a string array"
+    }
+  },
+  {
+    "name": "tuple-items-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "t": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "t"
+      ]
+    },
+    "expect": {
+      "err": "tuple schemas are unsupported"
+    }
+  },
+  {
+    "name": "non-object-root-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "string"
+    },
+    "expect": {
+      "err": "root schema must have type object"
+    }
+  },
+  {
+    "name": "root-type-array-with-null-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "expect": {
+      "err": "root schema must have type object"
+    }
+  },
+  {
+    "name": "properties-on-non-object-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "p": {
+          "type": "string",
+          "properties": {}
+        }
+      },
+      "required": [
+        "p"
+      ]
+    },
+    "expect": {
+      "err": "properties require type object"
+    }
+  },
+  {
+    "name": "properties-null-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": null,
+      "required": []
+    },
+    "expect": {
+      "err": "object properties must be a schema map"
+    }
+  },
+  {
+    "name": "boolean-root-rejected",
+    "predicate": "anthropic",
+    "schema": true,
+    "expect": {
+      "err": "root schema must have type object"
+    }
+  },
+  {
+    "name": "boolean-property-rejected",
+    "predicate": "anthropic",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "p": true
+      },
+      "required": [
+        "p"
+      ]
+    },
+    "expect": {
+      "err": "boolean schemas are unsupported"
+    }
+  },
+  {
+    "name": "pure-rules-maximum-kept-without-predicate",
+    "predicate": "none",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "n": {
+          "type": "integer",
+          "maximum": 5
+        }
+      },
+      "required": [
+        "n"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "maximum": 5
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "pure-rules-minItems-2-kept-without-predicate",
+    "predicate": "none",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "arr": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2
+        }
+      },
+      "required": [
+        "arr"
+      ]
+    },
+    "expect": {
+      "ok": {
+        "type": "object",
+        "properties": {
+          "arr": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2
+          }
+        },
+        "required": [
+          "arr"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "name": "pure-rules-ref-still-rejected-without-predicate",
+    "predicate": "none",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "r": {
+          "$ref": "#/x"
+        }
+      },
+      "required": [
+        "r"
+      ]
+    },
+    "expect": {
+      "err": "$ref schemas are unsupported"
+    }
+  }
+]

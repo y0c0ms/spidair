@@ -1,0 +1,1 @@
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"nvidia_gpu_up","endpoint":"metrics","instance":"198.51.100.6:9879","job":"nvidia-gpu-power","namespace":"monitoring","service":"nvidia-gpu-power"},"value":[1796588832.334,"1"]}]}}

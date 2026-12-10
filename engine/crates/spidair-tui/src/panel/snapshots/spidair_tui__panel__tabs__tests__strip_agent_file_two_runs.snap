@@ -1,0 +1,39 @@
+---
+source: crates/spidair-tui/src/panel/tabs.rs
+expression: "sections.join(\"\\n--\\n\")"
+---
+run tab on show, 40 columns, Unicode
+ ✳ Agent ▤ Cargo… ◉ run r… ● ◉ run … ● ×
+--
+run tab on show, 40 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo… 󰚩 run r… ● 󰚩 run … ● ×
+--
+run tab on show, 80 columns, Unicode
+ ✳ Agent ▤ Cargo.toml ◉ run review the diff ● ◉ run write the docs ● ×          
+--
+run tab on show, 80 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo.toml 󰚩 run review the diff ● 󰚩 run write the docs ● ×          
+--
+run tab on show, 120 columns, Unicode
+ ✳ Agent ▤ Cargo.toml ◉ run review the diff ● ◉ run write the docs ● ×                                                  
+--
+run tab on show, 120 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo.toml 󰚩 run review the diff ● 󰚩 run write the docs ● ×                                                  
+--
+Agent on show, 40 columns, Unicode
+ ✳ Agent ▤ Cargo.… ◉ run r… ● ◉ run w… ●
+--
+Agent on show, 40 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo.… 󰚩 run r… ● 󰚩 run w… ●
+--
+Agent on show, 80 columns, Unicode
+ ✳ Agent ▤ Cargo.toml ◉ run review the diff ● ◉ run write the docs ●            
+--
+Agent on show, 80 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo.toml 󰚩 run review the diff ● 󰚩 run write the docs ●            
+--
+Agent on show, 120 columns, Unicode
+ ✳ Agent ▤ Cargo.toml ◉ run review the diff ● ◉ run write the docs ●                                                    
+--
+Agent on show, 120 columns, Nerd
+ 󱇪 Agent 󰈙 Cargo.toml 󰚩 run review the diff ● 󰚩 run write the docs ●

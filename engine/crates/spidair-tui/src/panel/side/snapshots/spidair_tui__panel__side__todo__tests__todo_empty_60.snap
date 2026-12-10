@@ -1,0 +1,10 @@
+---
+source: crates/spidair-tui/src/panel/side/todo_tests.rs
+assertion_line: 223
+expression: "screen(&mut p, 60, 5)"
+---
+║  ☐ Todo                                              ☐  » 
+║ ──────────────────────────────────────────────────────────
+║ no items · the agent adds them with its todo tool         
+║ ──────────────────────────────────────────────────────────
+║ alt+0 focus · alt+1-9 tabs · alt+\ hide

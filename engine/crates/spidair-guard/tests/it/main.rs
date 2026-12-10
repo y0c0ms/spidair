@@ -1,0 +1,10 @@
+//! Integration tests of the `spidair-guard` crate, one binary (`cargo nextest run -p spidair-guard`): each former
+//! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
+
+mod command;
+mod kill;
+mod learned;
+mod sent;
+mod settings;
+mod spec_b13;
+mod suite;

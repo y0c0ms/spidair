@@ -1,0 +1,20 @@
+[package]
+name = "spidair-approve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spidair-types.workspace = true
+serde_json.workspace = true
+shlex.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+tempfile.workspace = true

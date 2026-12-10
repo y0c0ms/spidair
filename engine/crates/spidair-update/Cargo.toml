@@ -1,0 +1,31 @@
+[package]
+name = "spidair-update"
+description = "Release-based updates for the spidair engine: signed release discovery, verification, versioned install, rollback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["process", "time"] }
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
+ml-dsa.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

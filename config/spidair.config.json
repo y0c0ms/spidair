@@ -1,0 +1,133 @@
+{
+  "status-line": {
+    "mascot": false
+  },
+  "skills": {
+    "homelab": false,
+    "homelabPaths": []
+  },
+  "packages": {
+    "safety": true,
+    "redaction": true,
+    "questions": true,
+    "vision": true,
+    "compaction": true,
+    "compaction-cut": false,
+    "web": true,
+    "mcp": true,
+    "code-intel": false,
+    "permissions": false,
+    "voice": false
+  },
+  "node-guard": {
+    "nodes": {
+      "workstation": {
+        "url": "http://198.51.100.3:11435",
+        "vramUsedPath": "/sys/class/drm/card1/device/mem_info_vram_used",
+        "vramTotalPath": "/sys/class/drm/card1/device/mem_info_vram_total",
+        "localProviders": [
+          "llama-swap"
+        ]
+      }
+    },
+    "models": {
+      "inkling-2-mini": {
+        "vramMiB": 15000,
+        "loadSeconds": 8
+      },
+      "inkling-2-mini-unbound": {
+        "vramMiB": 16300,
+        "loadSeconds": 10
+      },
+      "qwen4-35b": {
+        "vramMiB": 15500,
+        "loadSeconds": 3
+      },
+      "qwen3.8-27b": {
+        "vramMiB": 14000,
+        "loadSeconds": 8
+      },
+      "qwen3.6-35b-fast": {
+        "vramMiB": 14500,
+        "loadSeconds": 8
+      }
+    }
+  },
+  "subagents": {
+    "mode": "flat",
+    "maxDepth": 3,
+    "maxSpawnsPerRun": 1000,
+    "maxSpawnsPerSession": 0,
+    "maxActiveRuns": 100,
+    "globalConcurrency": 100,
+    "tokenBudget": 0
+  },
+  "cache-control": {
+    "cachingStyle": "auto",
+    "maxBreakpoints": 4,
+    "warn": true
+  },
+  "loop-guard": {
+    "enabled": true,
+    "observeAt": 2,
+    "steerAt": 3,
+    "blockAt": 5,
+    "stopAt": 8,
+    "brokenSteerAt": 2,
+    "brokenBlockAt": 3,
+    "pollSteerAt": 30,
+    "textLoop": true,
+    "textChunkAt": 10,
+    "textSentenceAt": 4,
+    "textAbortAt": 2
+  },
+  "thinking-guard": {
+    "enabled": true,
+    "maxThinkingTokens": null,
+    "loopCheckEveryChars": 2000,
+    "maxInterventions": 2
+  },
+  "secret-guard": {
+    "mode": "block",
+    "files": [
+      "~/.omp/agent/.env",
+      "~/.npmrc",
+      ".env",
+      "~/.config/spidair/agent/auth.json"
+    ],
+    "bareFiles": [],
+    "extraNames": [],
+    "allow": []
+  },
+  "discover": {
+    "tool": false,
+    "skills": {
+      "preferredSources": [
+        "addyosmani/agent-skills",
+        "anthropics/skills"
+      ],
+      "requestBudget": 150,
+      "apiReserve": 5,
+      "minStars": 50,
+      "pushedWithinMonths": 6,
+      "topicLimit": 30
+    },
+    "mcp": {
+      "registryUrl": "https://registry.modelcontextprotocol.io",
+      "pageSize": 100,
+      "maxRequests": 5,
+      "maxEntries": 500,
+      "cacheTtlHours": 6,
+      "timeoutMs": 10000,
+      "topN": 10,
+      "requireRepository": true,
+      "starLookups": 5
+    },
+    "install": {
+      "skillsDir": "skills"
+    }
+  },
+  "workspaceBrief": {
+    "enabled": false
+  }
+}

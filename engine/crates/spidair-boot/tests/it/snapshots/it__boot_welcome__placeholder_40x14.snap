@@ -1,0 +1,5 @@
+---
+source: crates/spidair-tui/tests/boot_welcome.rs
+expression: "text(&painted(40, 14, &placeholder()))"
+---
+spidair v0.2.4  ·  /hotkeys

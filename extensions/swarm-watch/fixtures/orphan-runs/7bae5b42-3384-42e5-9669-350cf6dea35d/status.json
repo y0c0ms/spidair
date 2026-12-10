@@ -1,0 +1,481 @@
+{
+  "lifecycleArtifactVersion": 3,
+  "runId": "7bae5b42-3384-42e5-9669-350cf6dea35d",
+  "toolCallId": "089995e1-c354-442f-b86e-f33f15c71f42",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21.jsonl",
+  "completionOwnerId": "180f65ac-d51a-45f3-963e-94a1d1c8278e",
+  "completionOwnerProcess": {
+    "pid": 3860315,
+    "pidNamespaceScope": "pid:[4026531836]",
+    "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012"
+  },
+  "mode": "single",
+  "state": "running",
+  "steering": {
+    "requested": 4,
+    "scheduled": 0,
+    "pending": 4,
+    "delivered": 0,
+    "failed": 0,
+    "recovered": 0,
+    "recent": [
+      {
+        "id": "1a597f69-71b9-4360-86a0-2426092151c4",
+        "requestedAt": 1795902573705,
+        "source": "steer-action",
+        "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "queued",
+            "routedAt": 1795902573725
+          }
+        ]
+      },
+      {
+        "id": "cf7baddc-04e2-404e-9537-17d8727b96e8",
+        "requestedAt": 1795905685344,
+        "source": "steer-action",
+        "messagePreview": "Operator's session: between ~21:55 and ~22:50 eb put builds in shared per-slot target dirs (~/works/targets/slot*). That is reverted now (./target again) bec...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "queued",
+            "routedAt": 1795905685395
+          }
+        ]
+      },
+      {
+        "id": "748efaab-a8ac-4b62-aa44-b244167585ac",
+        "requestedAt": 1795907525421,
+        "source": "steer-action",
+        "messagePreview": "New operator rule on gates (now in SWARM-BRIEF): leads no longer run gate.sh full. Lead DONE = gate.sh fast green on the integrated branch + `cargo nextest r...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "queued",
+            "routedAt": 1795907525452
+          }
+        ]
+      },
+      {
+        "id": "50b7d67e-d0cc-45b3-8bed-08948a9b62c8",
+        "requestedAt": 1795910344716,
+        "source": "steer-action",
+        "messagePreview": "Status check from the operator's session: your parent workflow is stopped and you show no activity for 47 min. Reply within this turn: which workers are runn...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "queued",
+            "routedAt": 1795910344738
+          }
+        ]
+      }
+    ],
+    "lastRequestedAt": 1795910344716
+  },
+  "lastActivityAt": 1795910344784,
+  "startedAt": 1795895227230,
+  "lastUpdate": 1795910344788,
+  "timeoutMs": 2147483647,
+  "deadlineAt": 1798042709925,
+  "pid": 87468,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "cwd": "/home/user/projects/spidair-dev",
+  "currentStep": 0,
+  "chainStepCount": 1,
+  "parallelGroups": [],
+  "launchContractDigest": "b5ae2ddef38bd2788b8f012db31818d2f9edc13c1af61d7675e58edc3fd7be57",
+  "launchResolvedExtensions": {
+    "version": 1,
+    "source": "launch-resolved",
+    "disableAmbientExtensions": false,
+    "runtime": [
+      "sha256:c46b24d824ff6e5f",
+      "sha256:4757cf6e93690ff2"
+    ],
+    "configured": [
+      "sha256:e0e9d6777db944a7",
+      "sha256:e193c86668831e75",
+      "sha256:be8125384a362a7e",
+      "sha256:11ee10a28a9d82bc",
+      "sha256:96f21253b34a6995",
+      "sha256:227062eda4a4593f",
+      "sha256:008e75f938621de2",
+      "sha256:3c95bb126ab21cc3",
+      "sha256:a77502af439910b8",
+      "sha256:b111e4931414a4ae",
+      "sha256:743e737c0c6eca64",
+      "sha256:351af35d855d56d1",
+      "sha256:4615ab14bf658e94",
+      "sha256:cd7d4a532bf42aa2",
+      "sha256:2fe119f56ec96832",
+      "sha256:bdec7bc53af849ae"
+    ],
+    "required": [],
+    "effective": [
+      "sha256:c46b24d824ff6e5f",
+      "sha256:4757cf6e93690ff2",
+      "sha256:e0e9d6777db944a7",
+      "sha256:e193c86668831e75",
+      "sha256:be8125384a362a7e",
+      "sha256:11ee10a28a9d82bc",
+      "sha256:96f21253b34a6995",
+      "sha256:227062eda4a4593f",
+      "sha256:008e75f938621de2",
+      "sha256:3c95bb126ab21cc3",
+      "sha256:a77502af439910b8",
+      "sha256:b111e4931414a4ae",
+      "sha256:743e737c0c6eca64",
+      "sha256:351af35d855d56d1",
+      "sha256:4615ab14bf658e94",
+      "sha256:cd7d4a532bf42aa2",
+      "sha256:2fe119f56ec96832",
+      "sha256:bdec7bc53af849ae"
+    ],
+    "omitted": {
+      "runtime": 0,
+      "configured": 0,
+      "required": 0,
+      "effective": 0
+    }
+  },
+  "runFanoutBudget": {
+    "used": 4,
+    "limit": 1000,
+    "remaining": 996
+  },
+  "parentWorkflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+  "workflowKey": "task-2",
+  "processTerminal": {
+    "version": 1,
+    "state": "pending",
+    "runId": "7bae5b42-3384-42e5-9669-350cf6dea35d",
+    "runnerProcessInstanceId": "8766d79f-d457-4758-980f-6cb9e2f5c414"
+  },
+  "steps": [
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md, d...",
+      "description": "[prompt redacted]",
+      "context": "fresh",
+      "launchContractDigest": "b5ae2ddef38bd2788b8f012db31818d2f9edc13c1af61d7675e58edc3fd7be57",
+      "launchResolvedExtensions": {
+        "version": 1,
+        "source": "launch-resolved",
+        "disableAmbientExtensions": false,
+        "runtime": [
+          "sha256:c46b24d824ff6e5f",
+          "sha256:4757cf6e93690ff2"
+        ],
+        "configured": [
+          "sha256:e0e9d6777db944a7",
+          "sha256:e193c86668831e75",
+          "sha256:be8125384a362a7e",
+          "sha256:11ee10a28a9d82bc",
+          "sha256:96f21253b34a6995",
+          "sha256:227062eda4a4593f",
+          "sha256:008e75f938621de2",
+          "sha256:3c95bb126ab21cc3",
+          "sha256:a77502af439910b8",
+          "sha256:b111e4931414a4ae",
+          "sha256:743e737c0c6eca64",
+          "sha256:351af35d855d56d1",
+          "sha256:4615ab14bf658e94",
+          "sha256:cd7d4a532bf42aa2",
+          "sha256:2fe119f56ec96832",
+          "sha256:bdec7bc53af849ae"
+        ],
+        "required": [],
+        "effective": [
+          "sha256:c46b24d824ff6e5f",
+          "sha256:4757cf6e93690ff2",
+          "sha256:e0e9d6777db944a7",
+          "sha256:e193c86668831e75",
+          "sha256:be8125384a362a7e",
+          "sha256:11ee10a28a9d82bc",
+          "sha256:96f21253b34a6995",
+          "sha256:227062eda4a4593f",
+          "sha256:008e75f938621de2",
+          "sha256:3c95bb126ab21cc3",
+          "sha256:a77502af439910b8",
+          "sha256:b111e4931414a4ae",
+          "sha256:743e737c0c6eca64",
+          "sha256:351af35d855d56d1",
+          "sha256:4615ab14bf658e94",
+          "sha256:cd7d4a532bf42aa2",
+          "sha256:2fe119f56ec96832",
+          "sha256:bdec7bc53af849ae"
+        ],
+        "omitted": {
+          "runtime": 0,
+          "configured": 0,
+          "required": 0,
+          "effective": 0
+        }
+      },
+      "status": "running",
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/7bae5b42-3384-42e5-9669-350cf6dea35d/run-0/session.jsonl",
+      "transcriptPath": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/subagent-artifacts/7bae5b42-3384-42e5-9669-350cf6dea35d_spidair-lead_transcript.jsonl",
+      "skills": [],
+      "model": "anthropic/claude-haiku-5-5",
+      "contextLimit": 1000000,
+      "thinking": "high",
+      "requestedModel": "anthropic/claude-haiku-5-5",
+      "recentTools": [
+        {
+          "tool": "read",
+          "args": "~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md",
+          "endMs": 1795895230140
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/spidair-dev/docs/engine/rpc.md",
+          "endMs": 1795895230141
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/spidair-dev/docs/engine/subagents.md",
+          "endMs": 1795895230143
+        },
+        {
+          "tool": "Bash",
+          "args": "cd ~/projects/spidair-dev && git fetch origin && git work...",
+          "endMs": 1795895233453
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects",
+          "endMs": 1795895235002
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/sesync-api/src",
+          "endMs": 1795895238873
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/src/dev",
+          "endMs": 1795895238877
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795895409082
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/spidair-dev/extensions",
+          "endMs": 1795895414043
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/orca-phone/src",
+          "endMs": 1795895415472
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/orca-phone/src/main/pi",
+          "endMs": 1795895420541
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/orca-phone/src/main/pi",
+          "endMs": 1795895427267
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795896534968
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795896906526
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795896939671
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795896950188
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795897149654
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/src/dev/engine_parity/engine/tools/budgets.toml",
+          "endMs": 1795897162147
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/src/dev/engine_parity/engine/tools/budgets.toml",
+          "endMs": 1795897162152
+        }
+      ],
+      "recentOutput": [
+        "- run task-4: started",
+        "- run task-3: completed (53597d01-ce4c-4b1e-9300-d18d4331b1e9) in 152831ms",
+        "- run task-1: completed (bb0578bb-de1c-426f-8023-6f1f5e775c94) in 550047ms",
+        "- run task-4: completed (c02920ca-f676-46f8-ae5f-26dd8d57fefe) in 647298ms",
+        "- run task-2: completed (10770205-0ad6-45f7-a228-49da48c0f5d9) in 1020114ms",
+        "Mission: 2c7bba0d-a278-4943-986d-8f0fd515d948 (completed)",
+        "}",
+        "Call trace:",
+        "- run task-1: started",
+        "- run task-2: started",
+        "- run task-3: started",
+        "- run task-2: completed (d7e7d375-86d6-48fe-9444-44c840f7503f) in 239117ms",
+        "- run task-3: completed (d7ab7bf1-86ef-4779-936d-3c1d8ff6158f) in 302280ms",
+        "- run task-1: completed (5c0e40ef-bebb-4ff7-b9d5-e272f145a848) in 334728ms",
+        "Mission: 65c7a2ab-994f-457f-b5e2-f604dcc786a2 (completed)",
+        "      \"async\": false",
+        "    },",
+        "    {",
+        "      \"agent\": \"spidair-worker\",",
+        "      \"task\": \"AREA PARITY, ITEMS 1 AND 6 (set_model like Pi; RPC commands the phone uses). Read first: ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md, docs/engine/rpc.md (table, 'Open items', 'Comparison with Pi'), docs/engine/subagents.md briefly. SETUP: `git -C ~/projects/spidair-dev fetch origin && git -C ~/projects/spidair-dev worktree add ~/src/dev/parity-w5 -b parity-w5 origin/engine/parity` and work ONLY in ~/src/dev/parity-w5. Do not push. Builds and gates only through `eb` (`eb cargo nextest run -p spidair --test rpc_pi_compare --nocapture`, `eb tools/gate.sh fast` from the engine dir per docs/engine/gates/README.md). No `cargo clean`.\\n\\nPI REFERENCE (read, do not depend on it): ~/projects/spidair-dev/node_modules/@earendil-works/pi-coding-agent/dist. Relevant: core/agent-session.js (setModel, its thinking-level clamp, the model_change append, newSession, setSessionName, clearQueue if present), core/session-manager.js (appendModelChange and appendSessionInfo: exact entry type names, field names and id/parentId rules), modes/rpc/rpc-mode.js (the response shape of each command: set_model, new_session, set_session_name, clear_queue, set_auto_retry, get_state.sessionName). Record file:line for each behaviour you match.\\n\\nFILES YOU MAY TOUCH: engine/crates/spidair-rpc/** , engine/crates/spidair/src/rpc_host.rs, rpc_mode.rs and new small modules under engine/crates/spidair/src/ for this, engine/crates/spidair/tests/rpc_*.rs (new tests and the rpc_pi_compare allowlist), engine/crates/spidair-session/** (public API additions only: model_change and session_info entries, creating a new session in the running process), docs/engine/rpc.md. Keep every file under the 800-line budget. Do not touch spidair-types (contract); ask the lead if you need a change there.\\n\\nITEM 1 (set_model): (a) set_model appends a model_change session entry, as Pi's setModel does (Pi appends it on each switch; check Pi's exact entry fields and the parent chain), so a session resumed after a switch runs on the new model; (b) it re-clamps the thinking level to the new model after the switch, as Pi does (find Pi's clamp rule; a level the new model does not support becomes the highest it supports, or whatever Pi does); (c) the provider and the model id are switched ATOMICALLY: one store holds both (for example one Mutex-guarded or arc-swapped selection) so no request between the two can pair the new provider with the old model. Test (c) with a concurrent test or by construction (a single setter and a single read that returns both). Keep the existing failure behaviour (Model not found or credentials error: the agent keeps its model). \\n\\nITEM 6 (RPC commands): implement, matching Pi's response shapes: `new_session` (Pi: starts a new session in the running process, clears the agent's messages and the queues, keeps the model and thinking level as Pi does; with --no-session the new session is in memory; response `{cancelled:false}` like Pi; check whether Pi refuses while streaming and mirror that), `set_session_name` (Pi appends a session_info entry with the name; get_state then returns sessionName; response success), `clear_queue` (Pi's response: the cleared steering and follow-up texts, check the exact shape), `set_auto_retry` (enabled=false: success as Pi; enabled=true: keep the failure, the engine has no retry; say so in the failure text). `get_commands` stays an empty list (no extensions, templates or skills: say so in the docs). Keep failures for `compact`, `set_auto_compaction`, `set_steering_mode`/`set_follow_up_mode` (other areas own compaction and queue modes; document them as open). Also: a new session id created in the running process must be UUIDv7 (the spidair-session generator from parity item 2 in spidair-session/src/session_id.rs, now on the branch; the spidair-types::ids::new_session_id used in rpc_mode.rs is non-monotonic: route rpc_mode's session id through the v7 generator, not by editing spidair-types).\\n\\nTESTS (required; prefer Pi behaviour): extend rpc_pi_compare or add rpc_pi_* tests so that for each item a script runs against Pi (when node and the Pi CLI are available, as the existing harness does) and against spidair, and the normalised results match; for set_model also check the session file contains a model_change entry on both sides, and the thinking clamp case (set thinking to a level the first model supports, switch to a model that does not, compare get_state.thinkingLevel). If a live Pi run needs a second mock model config, make the mock serve it. Where Pi is not available, use a recorded Pi transcript fixture under tests/fixtures (record it once from Pi and state how it was recorded). Also unit-test the clamp table and the atomic selection. Update the Known differences and Open items in docs/engine/rpc.md (remove the set_model and clamp bullets; update the command table).\\n\\nDONE: `eb tools/gate.sh fast` green; the new and existing rpc tests green under eb nextest (`eb cargo nextest run -p spidair`, counts); one or more commits on parity-w5, messages say what and why. Report: commit sha(s), Pi file:line per behaviour, the test names, the command table diff summary, residual risks (for example compact left open). If blocked on a decision, use contact_supervisor (reason need_decision) and wait for the reply.\",",
+        "      \"async\": false",
+        "    }",
+        "  ],",
+        "  \"async\": false",
+        "}",
+        "Invalid arguments for tool \"subagent\": Unexpected non-whitespace character after JSON at position 7994 (line 1 column 7995)",
+        "Received arguments:",
+        "{\"tasks\": [{\"agent\": \"spidair-worker\", \"task\": \"MERGE 2 (integration). Target: ~/src/dev/engine_parity, branch engine/parity (on origin at 30b5f99 = parity-w1 + parity-w2 merged). Work only there. Never push to origin main; push ONLY engine/parity (fast-forward). Builds and gates only through `eb`. No `cargo clean`. Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md (Merging section) first.\\n\\nSteps: 1) `git -C ~/src/dev/engine_parity status -sb` clean; `git fetch origin`; fast-forward engine/parity to origin/engine/parity if needed. 2) `git merge --no-ff parity-w3` (commit 9b1580c: lead mode config discovery, SPIDAIR_CONFIG rule, config_file.rs, tests pinning flat defaults; touches crates/spidair/src/subagents.rs, main.rs, tests rpc_tools.rs, subagent_tools.rs, docs). Then `git merge --no-ff parity-w4` (commit 37c3272 and earlier 1f352bb, b5050cd: worktree pruning in spidair-subagents prune.rs/worktree.rs/platform.rs, a runner.rs hunk in Runner::end that unlocks the worktree, a prune hunk in crates/spidair/src/subagents.rs, docs). Expected conflicts: crates/spidair/src/subagents.rs (keep both: the config function from w3 and the prune hook and runs_dir helper from w4), runner.rs (keep both the stop path from parity-w2 and the unlock from parity-w4), docs/engine/subagents.md (keep both edits). Never drop a test; never drop a behaviour. 3) Merge `origin/main` into engine/parity too (`git merge --no-ff origin/main`): main has ~29 newer commits. Resolve conflicts keeping both sides' intent; if a conflict is not obvious, stop and report it. 4) Correctness check before the gate: every path that finishes a run (Runner::end, stop, stop_all, stop_live, the time limit, Done/Failed/Interrupted paths) must unlock the run's worktree lock from parity-w4. Grep the runner for every finish path. If one does not unlock, add the unlock in the common finish function in a small separate commit. Also confirm the stop path from parity-w2 still calls stop_live on exit. 5) `eb tools/gate.sh full` from the engine dir (docs/engine/gates/README.md) must be green. Also run `eb cargo nextest run -p spidair --test stop_on_exit --test config_discovery --test rpc_tools --test subagent_tools --test swarm_e2e` and `eb cargo nextest run -p spidair-subagents`; report the counts. 6) Push: `git push origin engine/parity`. 7) Report: merge commit shas, the last 20 lines of the gate full output, test counts, conflicts and how each was resolved, the output of `git log --oneline -1 origin/main` and `git rev-list --count engine/parity..origin/main` (should be 0 after step 3), and whether the unlock check in step 4 needed a commit.\"}, {\"agent\": \"spidair-worker\", \"task\": \"AREA PARITY, ITEMS 1 AND 6 (set_model like Pi; RPC commands the phone uses). Read first: ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md, docs/engine/rpc.md (table, 'Open items', 'Comparison with Pi'), docs/engine/subagents.md briefly. SETUP: `git -C ~/projects/spidair-dev fetch origin && git -C ~/projects/spidair-dev worktree add ~/src/dev/parity-w5 -b parity-w5 origin/engine/parity` and work ONLY in ~/src/dev/parity-w5. Do not push. Builds and gates only through `eb` (`eb cargo nextest run -p spidair --test rpc_pi_compare --nocapture`, `eb tools/gate.sh fast` from the engine dir per docs/engine/gates/README.md). No `cargo clean`.\\n\\nPI REFERENCE (read, do not depend on it): ~/projects/spidair-dev/node_modules/@earendil-works/pi-coding-agent/dist. Relevant: core/agent-session.js (setModel, its thinking-level clamp, the model_change append, newSession, setSessionName, clearQueue if present), core/session-manager.js (appendModelChange and appendSessionInfo: exact entry type names, field names and id/parentId rules), modes/rpc/rpc-mode.js (the response shape of each command: set_model, new_session, set_session_name, clear_queue, set_auto_retry, get_state.sessionName). Record file:line for each behaviour you match.\\n\\nFILES YOU MAY TOUCH: engine/crates/spidair-rpc/** , engine/crates/spidair/src/rpc_host.rs, rpc_mode.rs and new small modules under engine/crates/spidair/src/ for this, engine/crates/spidair/tests/rpc_*.rs (new tests and the rpc_pi_compare allowlist), engine/crates/spidair-session/** (public API additions only: model_change and session_info entries, creating a new session in the running process), docs/engine/rpc.md. Keep every file under the 800-line budget. Do not touch spidair-types (contract); ask the lead if you need a change there.\\n\\nITEM 1 (set_model): (a) set_model appends a model_change session entry, as Pi's setModel does (Pi appends it on each switch; check Pi's exact entry fields and the parent chain), so a session resumed after a switch runs on the new model; (b) it re-clamps the thinking level to the new model after the switch, as Pi does (find Pi's clamp rule; a level the new model does not support becomes the highest it supports, or whatever Pi does); (c) the provider and the model id are switched ATOMICALLY: one store holds both (for example one Mutex-guarded or arc-swapped selection) so no request between the two can pair the new provider with the old model. Test (c) with a concurrent test or by construction (a single setter and a single read that returns both). Keep the existing failure behaviour (Model not found or credentials error: the agent keeps its model).\\n\\nITEM 6 (RPC commands): implement, matching Pi's response shapes: `new_session` (Pi: starts a new session in the running process, clears the agent's messages and the queues, keeps the model and thinking level as Pi does; with --no-session the new session is in memory; response `{cancelled:false}` like Pi; check whether Pi refuses while streaming and mirror that), `set_session_name` (Pi appends a session_info entry with the name; get_state then returns sessionName; response success), `clear_queue` (Pi's response: the cleared steering and follow-up texts, check the exact shape), `set_auto_retry` (enabled=false: success as Pi; enabled=true: keep the failure, the engine has no retry; say so in the failure text). `get_commands` stays an empty list (no extensions, templates or skills: say so in the docs). Keep failures for `compact`, `set_auto_compaction`, `set_steering_mode`/`set_follow_up_mode` (other areas own compaction and queue modes; document them as open). Also: a new session id created in the running process must be UUIDv7 (the spidair-session generator from parity item 2 in spidair-session/src/session_id.rs, now on the branch; the spidair-types::ids::new_session_id used in rpc_mode.rs is non-monotonic: route rpc_mode's session id through the v7 generator, not by editing spidair-types).\\n\\nTESTS (required; prefer Pi behaviour): extend rpc_pi_compare or add rpc_pi_* tests so that for each item a script runs against Pi (when node and the Pi CLI are available, as the existing harness does) and against spidair, and the normalised results match; for set_model also check the session file contains a model_change entry on both sides, and the thinking clamp case (set thinking to a level the first model supports, switch to a model that does not, compare get_state.thinkingLevel). If a live Pi run needs a second mock model config, make the mock serve it. Where Pi is not available, use a recorded Pi transcript fixture under tests/fixtures (record it once from Pi and state how it was recorded). Also unit-test the clamp table and the atomic selection. Update the Known differences and Open items in docs/engine/rpc.md (remove the set_model and clamp bullets; update the command table).\\n\\nDONE: `eb tools/gate.sh fast` green; the new and existing rpc tests green under eb nextest (`eb cargo nextest run -p spidair`, counts); one or more commits on parity-w5, messages say what and why. Report: commit sha(s), Pi file:line per behaviour, the test names, the command table diff summary, residual risks (for example compact left open). If blocked on a decision, use contact_supervisor (reason need_decision) and wait for the reply.\"}], \"async\": false}, \"async\": false}",
+        "    }",
+        "  ]",
+        "}",
+        "Call trace:",
+        "- run task-1: started",
+        "- run task-2: started",
+        "- run task-2: completed (f670fa0d-2403-4e67-87a8-fa5a1863c089) in 111226ms",
+        "- run task-1: completed (63babd57-d151-402f-9c07-6444acd60dc9) in 179319ms",
+        "Mission: b0d6813e-91bf-4d68-acba-19cfa5b5f47c (completed)",
+        "spidair-guard = 1000           # command safety + redaction",
+        "spidair-rpc = 2000",
+        "spidair = 2000",
+        "[coverage]                        # cargo llvm-cov, line coverage per crate (full gate)",
+        "default = 80",
+        "spidair-tui = 60                      # rendering code: snapshot tests cover it instead",
+        "[mutants]                         # cargo mutants on these crates (nightly gate): caught/(caught+missed)",
+        "crates = [\"spidair-session\", \"spidair-provider\", \"spidair-agent\", \"spidair-tools\", \"spidair-ext\", \"spidair-guard\"]",
+        "min_score = 85",
+        "budgets.toml:8: [crates]",
+        "budgets.toml:12: spidair-agent = 5000",
+        "budgets.toml:17: spidair-subagents = 3000",
+        "budgets.toml:27: crates = [\"spidair-session\", \"spidair-provider\", \"spidair-agent\", \"spidair-tools\", \"spidair-ext\", \"spidair-guard\"]"
+      ],
+      "processTerminal": {
+        "version": 1,
+        "state": "pending",
+        "runId": "7bae5b42-3384-42e5-9669-350cf6dea35d",
+        "runnerProcessInstanceId": "8766d79f-d457-4758-980f-6cb9e2f5c414"
+      },
+      "startedAt": 1795895227237,
+      "lastActivityAt": 1795910344784,
+      "turnCount": 14,
+      "launchModel": "anthropic/claude-haiku-5-5:high",
+      "resolvedModel": {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5"
+      },
+      "tokens": {
+        "input": 30,
+        "output": 51962,
+        "total": 51992,
+        "window": 96781,
+        "windowPeak": 96781
+      },
+      "toolCount": 20,
+      "activityState": "needs_attention",
+      "currentTool": "subagent",
+      "currentToolArgs": "",
+      "currentToolStartedAt": 1795897206740,
+      "steering": {
+        "requested": 4,
+        "scheduled": 0,
+        "pending": 4,
+        "delivered": 0,
+        "failed": 0,
+        "recovered": 0,
+        "recent": [
+          {
+            "id": "1a597f69-71b9-4360-86a0-2426092151c4",
+            "requestedAt": 1795902573705,
+            "source": "steer-action",
+            "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "queued",
+                "routedAt": 1795902573725
+              }
+            ]
+          },
+          {
+            "id": "cf7baddc-04e2-404e-9537-17d8727b96e8",
+            "requestedAt": 1795905685344,
+            "source": "steer-action",
+            "messagePreview": "Operator's session: between ~21:55 and ~22:50 eb put builds in shared per-slot target dirs (~/works/targets/slot*). That is reverted now (./target again) bec...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "queued",
+                "routedAt": 1795905685395
+              }
+            ]
+          },
+          {
+            "id": "748efaab-a8ac-4b62-aa44-b244167585ac",
+            "requestedAt": 1795907525421,
+            "source": "steer-action",
+            "messagePreview": "New operator rule on gates (now in SWARM-BRIEF): leads no longer run gate.sh full. Lead DONE = gate.sh fast green on the integrated branch + `cargo nextest r...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "queued",
+                "routedAt": 1795907525452
+              }
+            ]
+          },
+          {
+            "id": "50b7d67e-d0cc-45b3-8bed-08948a9b62c8",
+            "requestedAt": 1795910344716,
+            "source": "steer-action",
+            "messagePreview": "Status check from the operator's session: your parent workflow is stopped and you show no activity for 47 min. Reply within this turn: which workers are runn...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "queued",
+                "routedAt": 1795910344738
+              }
+            ]
+          }
+        ],
+        "lastRequestedAt": 1795910344716
+      }
+    }
+  ],
+  "artifactsDir": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/subagent-artifacts",
+  "sessionDir": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/7bae5b42-3384-42e5-9669-350cf6dea35d/async-7bae5b42-3384-42e5-9669-350cf6dea35d",
+  "outputFile": "/home/user/projects/spidair-dev/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/7bae5b42-3384-42e5-9669-350cf6dea35d/output-0.log",
+  "totalTokens": {
+    "input": 30,
+    "output": 51962,
+    "total": 51992,
+    "window": 96781,
+    "windowPeak": 96781
+  },
+  "turnCount": 14,
+  "toolCount": 20,
+  "activityState": "needs_attention",
+  "currentTool": "subagent",
+  "currentToolStartedAt": 1795897206740
+}

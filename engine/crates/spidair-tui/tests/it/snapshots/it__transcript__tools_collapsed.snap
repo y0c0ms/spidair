@@ -1,0 +1,12 @@
+---
+source: crates/spidair-tui/tests/it/transcript.rs
+expression: collapsed
+---
+
+ ╭─ ● bash  $ seq 20 ──────────────────────────────────────────────────────────╮
+ │ line 1                                                                      │
+ │ line 2                                                                      │
+ │ ┄ 16 lines hidden · ctrl+o to expand ┄                                      │
+ │ line 19                                                                     │
+ │ line 20                                                                     │
+ ╰─────────────────────────────────────────────────────────────────────────────╯

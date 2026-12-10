@@ -1,0 +1,579 @@
+# spidair engine changelog
+
+What changed in the Rust engine (`engine/`), newest first. One section per day, then one line per change:
+`- area: what changed, in the user's terms (branch)`.
+
+**Every merge to `main` that touches `engine/` adds its line here, in the same branch.** `gate.sh full` (the gate
+`merge-lead` runs) fails without it. Put the line under today's date (create the heading if it is missing), say what
+a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
+a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
+
+## 2026-12-10
+- provider: two tool changes landing at the same point no longer send two system turns back to back (the API answers 400 "role 'system' must follow a 'user' message or an 'assistant' message"); they are folded into one, and a change ahead of the first message opens the request as a user turn (engine/system-adjacent-fix)
+- docs: the release guide's signing step no longer names a machine-specific key store path; the seed is read from the signer's own offline store (engine/ci-doc-key)
+- release: the GitHub workflows are hardened (every action pinned by commit, read-only token by default, gitleaks on the published tree, actionlint and zizmor on the workflows); nightly runs only the full gate and the audit; a release is a draft until the maintainer attaches the offline ML-DSA signature and approves the publish job; engine/docs/CI.md is the procedure (engine/github-ci)
+- cache: a tool loaded mid-session is declared once; a later redefinition or a reordered tool list no longer moves it to the end of the conversation, so the cached prompt prefix stays the same from one request to the next (engine/announce-pinned).
+- release: version 0.2.4 (welcome: alt+1-3 resume the row when it exists, else the side tab; plain digits type, GitHub #7; herdr: a stale pane file is replaced silently, failures reach spidair.log in every mode, nothing at startup on screen, #6).
+- windows: the spidair test suite's install-script, Antigravity-notice and tool-test temp-dir checks pass on Windows as on Linux (engine/windows-test-triage)
+- release: the CI runs on GitHub (`.github/workflows`): every pull request and push to main runs the gate's checks on Linux, the whole test suite natively on Windows (the gnu target the archive ships), the Windows file-I/O group and a golden-path smoke test of the built binary on both OSes; a `v*` tag builds the archives, smoke-tests each one on its own OS and drafts the release for a maintainer to publish (engine/github-ci)
+- welcome: alt+1 to alt+3 on the welcome screen resume the row they name (the Resume list labels them `alt+1`…`alt+3`, the hint says `alt+1-3 resume`); when that row does not exist the key is the side panel's tab, so alt+3 opens Files with two sessions. A plain digit types into the prompt again (engine/welcome-alt-resume-2)
+- herdr: starting spidair in a pane no longer prints a herdr warning or footer status: a pane file of a dead pid, or of a pid another program uses now, is replaced silently, and a live other spidair keeps its file with one line in spidair.log; a failed herdr command writes its command, exit status and stderr to spidair.log from the first command of the session, in print, line and interactive mode (engine/herdr-quiet-2)
+- release: version 0.2.3 (Windows: a session save no longer fails at the end of a longer turn: one handle under the append lock, side files replaced with retries, failures logged, GitHub #5; herdr extension targets the pane's session and logs failures instead of warning, #6; welcome: 1-3 resume, alt+1..9 stay the side-panel tabs, #7).
+- release: version 0.2.2 (Windows: paste an image from the clipboard, GitHub #2; the open session's file is never deleted or replaced, a failed save is said once and /clone saves to a new file, GitHub #5).
+- herdr: every herdr command in a pane gets the pane's own socket (`HERDR_SOCKET_PATH`) and its named session (`HERDR_SESSION`). A failed command no longer prints `Warning: [ext] herdr: run_process failed` on the screen: its command, exit status and stderr go to spidair.log, and the status line says a command failed (engine/herdr-ext-quiet)
+- welcome: alt+1 to alt+9 always select the side panel's tabs, the welcome included (alt+3 opens Files). The welcome's resume rows are taken with a plain `1`, `2`, `3` while the prompt is empty; the hint line says `1-3 resume`. A digit typed into a prompt that has text, or with no such row, types (engine/welcome-resume-keys)
+- tui: Ctrl+V pastes an image from the Windows clipboard (a Win+Shift+S screenshot, or a PNG copied from a browser) as an `[image #N]` marker; macOS still has no clipboard image reader (engine/windows-clipboard-image)
+- session: a long answer with a fenced block and a table no longer fails the save with "session not saved: Access is denied" on Windows: the session file is only appended to, and the session's index file is replaced with a few short retries when another program holds it; a failed index write never fails a save (engine/session-save-windows)
+- session: a save reads the session file only through the handle that holds its lock, so a long answer no longer hits a locked range on Windows; a failed index write and a failed save of an event are written to spidair.log (engine/session-save-windows)
+- session: a session file another spidair has open is never deleted, rewritten or replaced: Ctrl+D on its row in `/resume` or on the sesync tab is refused with the reason, and the format upgrade on open waits for it (engine/session-delete-guard)
+- import: `/import` never overwrites a file and never touches the open session; it opens or creates the picked one (engine/session-delete-guard)
+- session: when the session file was deleted or locked by another program, the save is said once ("this session is no longer being saved"), logged with its path and operation in spidair.log, and `/clone` saves the conversation to a new session file from memory (engine/session-delete-guard)
+- resume: ctrl+r on the `/resume` panel renames the highlighted session inline (enter saves, esc cancels): the name is a `session_info` entry, the one `/name` writes, and the row shows a session's name as its title once it has one; sesync rows cannot be renamed there (engine/resume-rename)
+- resume: the `/resume` panel shows a preview of the highlighted session beside the list when it is at least 90 columns wide: the folder, model, created and updated times and the message count, then the last messages (a tool call on one line), newest at the bottom; the read is off the UI thread, debounced while the cursor moves and kept per session (engine/resume-preview)
+- tests: the chaos storm no longer reports a stalled input when the terminal emulator used by the tests panics (a wide character in a one-column grid); the reader keeps draining the app's output (engine/chaos-paste-stall)
+
+- update: tests cover the check (newer, up to date, a named version that is not a release), the listing failures (HTTP status, private repo hint), the checkout refusals and the /update check dialog, which installs nothing without a yes (engine/coverage-1210)
+- restart: tests cover the scheduled restart (once per turn, forced, blocked by running work), the restart tool's argument errors, `/restart`, and the hand-over refusals (session moved, session file gone) (engine/coverage-1210)
+- google: tests cover the Google AI sign-in import failures (store, refusal), the client-less row, the expiry wording and a copy-code login that cannot be stored (engine/coverage-1210)
+- login: tests cover the dialogs of a closed window, an external provider that does not start, the API key store failures and the paste exchange (refused, cancelled, unstored) (engine/coverage-1210)
+- oauth: tests cover the sign-in and refresh failure messages, the store and lock folder, the refresher step and the callback server (engine/coverage-1210)
+- choices: `spidair choices` tests cover the usage errors, the no-choice pickers, the session that cannot open and the native pickers (engine/coverage-1210)
+- tests: mutation-gap tests for spidair-lazy (10/10 survivors killed), spidair-search (27/40; the rest are stderr-only or equivalent) and spidair-boot first_frame (20/24).
+- tui: `/usage` shows its report read-only: no filter line, no highlighted row, typing changes nothing; Esc, Enter or q closes it, PageUp and PageDown scroll a long one. `/changelog` is the same read-only report (usage-readonly)
+- sessions: `spidair --session <id>` opens that session (a full id or a unique prefix of six characters or more, this folder first, then every folder); an unknown id is an error and no empty session is created. Before, the id was taken as a file name and a new empty session opened on the welcome screen (session-by-id).
+- homelab: no Prometheus, Grafana or GPU address is built in: with `enabled` but no `homelab.url` the tab says "Homelab not configured" and fetches nothing; `homelab.url`, `homelab.grafana_url` and `homelab.gpu_boxes` come from settings.json (public-cleanup)
+- search: no SearXNG URL is built in; without one the SearXNG step is unavailable and the chain goes on to DuckDuckGo; set `searxngBaseUrl` in web-search.json or `SPIDAIR_SEARXNG_URL` (public-cleanup)
+- update: the default release source is the public GitHub releases of `y0c0ms/spidair`; `update.repo` or `SPIDAIR_UPDATE_REPO` names another repository, and a Forgejo `update.baseUrl` is read through its own API; the ML-DSA-65 check of SHA384SUMS is unchanged (public-cleanup)
+- browser: `spidair browser setup` names no fork repository: set `SPIDAIR_BROWSERMCP_REPO` or pass `--repo` when a checkout is missing (public-cleanup)
+- skills: no homelab folder is built in; `skills.homelabPaths` names them, and the repo's example config has none (public-cleanup)
+- feedback: no Forgejo URL by default; a report queues an issue only when `forgejo_url` is set (public-cleanup)
+- install: `engine/tools/install.sh` installs from GitHub `y0c0ms/spidair` unless `SPIDAIR_UPDATE_URL` and `SPIDAIR_UPDATE_REPO` say otherwise (public-cleanup)
+
+## 2026-12-09
+- release: version 0.2.1 (public Windows and Linux builds of main after the 2026-12-09/10 merges: cache-bust fix after /login, Antigravity /usage, git graph image, narrow side view, native pickers).
+- provider: the native mid-conversation tool record lives with the cache stats, which every provider of a run shares. A provider rebuilt after `/login` or a settings change started a record of its own, so its first request put every tool loaded so far into the `tools` array and busted the whole cached prefix (seen live: "tool list changed (added subagent, recall)", ~686k tokens, right after a sign-in). The cache gate test now rebuilds the provider mid-session.
+- interactive: a prompt-cache bust is also told to the agent, as a hidden notice on its next request (the operator treats a bust as critical: the agent names the cause and proposes a fix).
+- usage: `/usage` and the status line show the Google Antigravity quota per model family (Gemini, Claude, other models): each family's lowest remaining share as used percent with that model's reset time, and a row per model when the models of a family differ; the status line names the family most used (engine/usage-antigravity)
+- tui: the Git tab's graph of every branch leaves stashes out: `git log --all` listed each stash and its "index on ..." commit as history.
+- choices: `spidair choices --list` names the commands that need a choice when sent bare (`/model`, `/thinking`, `/swarm`, `/leads`, the panels with no native list, with the reason, and `/resume` and `/import`, which are hidden from remote clients), and `spidair choices /model [--session FILE]` prints the choices as JSON, each with the command text that applies it without a picker (engine/native-pickers)
+- tui: on a screen narrower than 80 columns, an expanded side panel takes the chat's place at full width (the `<<` click, a rail icon, `alt+\` and the tab keys); `Esc`, the header's `»` or `alt+\` give the chat back, and a resize past 80 columns shows the normal column again (engine/side-narrow-takeover)
+- login: `/login google-antigravity` finds the OAuth client in an installed Antigravity IDE (the first client pair of its bundle's OAuth module), after user-settings.json and before the Gemini CLI; the missing-client notice lists the IDE's install roots (engine/antigravity-ide-client)
+- gate: the tab-perf idle check builds the release binary when the worktree has none; in a fresh merge worktree it ran a missing binary and reported "spidair exited at start".
+- release CI: zig comes from its official tarball (pinned 0.13.0, SHA-256 checked) instead of pip, which the ci-spidair image does not have; the first v0.2.0 release run failed on it.
+- guard: a write to a disk device is refused however the path is spelled: `dd of=//dev/sda` and `> /./dev/sda` now hit the same block as `/dev/sda` (engine/night-bugs-a)
+- guard: a heredoc marker inside a quoted string or after `#` no longer hides the commands after it: `echo "<<EOF"` followed by `git reset --hard` is checked and refused (engine/night-bugs-a)
+- guard, mcp, proctree: tests pin that every command wrapper is looked through, that `#` mid-word is not a comment, that a 4 KiB credentials file is read, that the broker's line limit accepts exactly the limit, and that a `new_session` child leads its own process group (engine/night-bugs-a)
+- plan: a `>` inside double quotes is text, not a write: `rg "->" src` and `echo "a > b"` are read-only again while planning, and a real `> out` is still refused (engine/night-bugs-a)
+- guard: tests pin the heredoc corners that decide which lines are checked: `<<-` strips tabs from the delimiter, a space after `<<` is still a heredoc, an input `<` and a herestring `<<<` are not, and `#` starts a comment only at a word start (engine/night-bugs-a)
+- brief: a `*.env` file in the workspace is left out of the prompt like `.env`: `cloudflare.env` and `app.env` are no longer read and sent with the first message (engine/night-bugs-a)
+- update: a download is read chunk by chunk and stops at its size cap. A body without a length (chunked) was read whole before the check, so a server that never ended it kept the updater reading and growing.
+- update: a release install under a home that is a symlink (`/home` -> `/var/home` on an ostree system) counts as managed. The layout root was compared only as given, so `/update` refused it as a development build.
+- update: a version switch writes the rollback link first and `current` last. When the rollback link could not be written, the active version had already changed and the install still reported a failure.
+- update: `spidair update --to <version>` installs the version it names, a downgrade included; it no longer answers "up to date" when the running version is the newest release, and the prompt and the notes name the requested version instead of the newest one (engine/night-bugs-b).
+- session: the model and the thinking level picked with `/model` and `/thinking` in the terminal UI are recorded in the session, so a resume keeps them instead of reverting to the configured ones (engine/night-bugs-b).
+
+## 2026-12-08
+- subagents: a child's MCP broker goes under `XDG_RUNTIME_DIR` only when that directory exists, else the temp dir. A runtime dir that was set but missing (WSL without a login session, `su`) made every bind fail, and subagents ran without their MCP servers.
+- release: 0.2.0, the first versioned release (the updater only installs a version above the running one, and every build so far was 0.1.0): hermetic tests, the gate that names failing tests, the wait fix (an operator message ends a waiting tool call), the cache warnings and idle question, welcome alt+1..3, the opt-in Browser tab, the mutation-gap tests.
+- deps: serde 1.0.229 -> 1.0.230 (1.0.229 was yanked on crates.io on 2026-12-09; the gate's audit step denies a yanked version).
+- gate: a test that finds a free port by binding and releasing it is retried (it lost the race to a mutation run on the same machine); the tab-perf render timings are skipped above a 1-min load of 4 instead of 8 (merge gates on a machine that also ran mutants failed them at load 6-8: the numbers were noise).
+- fuzz: five cargo-fuzz targets (session JSONL, guard command, markdown and wrap, SSE decoders, settings) in engine/fuzz, a separate workspace the gate does not build (engine/fuzz-targets).
+- welcome: alt+1, alt+2 and alt+3 on the welcome screen resume the three most recent sessions of this folder (the Resume list labels each row with its key); a missing session does nothing, and alt+4 to alt+9 still switch the side tabs (engine/welcome-alt-resume)
+- side tabs: the Browser tab is off by default; `panel.browserTab: true` in settings.json shows it after the built-in tabs (alt+9). The built-in numbers move up one: Files alt+3, Git alt+4, Notes alt+5, Todo alt+6, Jobs alt+7, Inbox alt+8 (engine/welcome-alt-resume)
+- compact: tests only (mutation gaps 4b): a failed read leaves the working set as the call alone leaves it, a blank todo result is no list, a cut entry keeps its marker and a turn keeps its head plus eight items (engine/mutation-gaps-4b).
+- models: tests only (mutation gaps 4): the process list names a live child's argument, an unreadable favourites or saved config path is an error, a trailing backslash and the cache-age hours, model limits, names and api mapping are pinned (engine/mutation-gaps-4b).
+
+## 2026-12-08
+- thinking-guard: a number in the guard's messages is written as JavaScript writes it: `1e+21` and `1.5e-7` in exponent form, `Infinity` (not `inf`) (engine/mutation-gaps-4).
+- away: JS number text fixed: a count of 1e21 or more, or below 1e-6, is written in exponent form (`1e+21`, `1.5e-7`) as JavaScript writes it, not in full digits (away) (engine/mutation-gaps-4).
+- session: tests only (mutation gaps 4): a write whose own entry is missing errors, the pending header is written by `flush_pending`, a failed first write drops only its own line, the compaction's kept entries and their system message, the context start, the path reader's parent-cycle stop, and the named tool results, customs and compactions are pinned by tests (engine/mutation-gaps-4).
+- compact: tests only (mutation gaps 4): recall's own calls and results stay out of the recall index and the model still reads them in full, varints decode across the 7-bit boundary and refuse eleven bytes, a bash result is an error only for a non-zero exit, a cancelled run is no item, and a negative exit code in the old `exited with code` form is read (engine/mutation-gaps-4).
+- guard: tests only (mutation gaps 3): `#` inside a word is not a comment, `nice`/`ionice`/`exec`/`time` wrappers, redaction labels, URL and JSON forms, 4 KiB credential files, FIFOs and dotted CF tokens are pinned by tests (engine/mutation-gaps-3).
+- approve: tests only (mutation gaps 3): `git branch --delete/--move/--copy/--edit-description` and `git tag -d` without a name are not read-only (engine/mutation-gaps-3).
+- config: tests only (mutation gaps 3): `!command` keys that fail or hang give no key, every builtin provider reads its env key, a credential or settings path that cannot be read is an error, `reload_auth` picks up a changed key (engine/mutation-gaps-3).
+- update: tests only (mutation gaps 3): a release list of exactly its size limit is read and one byte more is refused; `spidair-release-key generate` writes the seed owner-only and never overwrites (engine/mutation-gaps-3).
+- mcp: tests only (mutation gaps 3): a request line over the broker's cap is refused and one at the cap is read; a tool error reply says `is_error` (engine/mutation-gaps-3).
+- proctree: tests only (mutation gaps 3): a child started through `new_session` leads its own process group, so a group kill of a cancelled run reaches it (engine/mutation-gaps-3).
+- session: tests only (mutation gaps 3): `find` returns the file of the session id it is given when a directory holds several (engine/mutation-gaps-3).
+## 2026-12-08
+- tui: the Git tab's image graph no longer re-sends its picture when the selection moves one row: the selected row is highlighted by its cells, and only a scroll sends a new picture (engine/git-graph-image)
+- tui: the Git tab's image graph is drawn again at the new size when the terminal's font size changes (engine/git-graph-image)
+
+## 2026-12-07
+
+- provider: a prompt-cache warning for a model switch is sent when the model switched TO has a billed input, read from the request's model. It was frozen when the provider was built, so a provider kept across a switch (`Agent::set_model`) stayed silent on a switch to a paid model (found by the cache gate test, 2026-12-09).
+- cache: a model switch is reported as a prompt-cache bust, with its cause (`request settings changed (model: ...)`, or `switched from A to B` across API families), and only when the new model bills its input (engine/cache-safeguards)
+- tui: a prompt-cache bust also leaves a warning line in the transcript, not only the toast (engine/cache-safeguards)
+- interactive: a prompt after an idle period longer than the provider cache, on a context of 40k tokens or more, asks before it is sent: send as is, compact first, or cancel and keep the prompt; `cache-control.askAfterIdle: false` turns it off (engine/cache-safeguards)
+
+- tests: chaos_pty::chaos_smoke_all_sizes joins the pty test group (two at a time, one retry) like the other terminal tests: it ran beside the whole suite, took 24 s under that load and failed a merge gate, while alone it passes in 9 s every time.
+- tests: five tests no longer depend on the machine they run on (it was a desktop terminal, a normal user and a fast CPU): the session write-failure test no longer relies on a read-only directory (root ignores it), the key-paging test hides the side column (its async load landed between two frames), the web-bundle test declares a browser instead of needing Chrome, nextest pins SPIDAIR_GLYPHS (the welcome-logo snapshot differed between a Ghostty terminal and a service or ssh session: the cause of the first night's unexplained coverage failure), and the 50k-session first-frame budget scales with how fast the machine starts a tiny session. The full suite now passes on node00win (WSL, root).
+- gate: the coverage step keeps the nextest output, runs with --no-fail-fast and names the failing tests; a failed test used to stop the run early and show up as 39 crates below their coverage threshold.
+- gate: the tab-perf render timings are skipped (loudly, and logged to ~/works/logs/tab-perf-skipped.log) above a 1-min load of 8; at load 18 they failed 14 numbers that pass at load 3 and blocked a merge.
+- agent: an operator's steer no longer waits for a long tool call: a foreground command moves to the background, `job wait` returns with the job still running (its result arrives as a message), and a synchronous subagent detaches into a background run; the steer is answered at the next batch boundary as before (engine/steer-ends-waits).
+- inbox: question options are readable: one per line as radio marks in the text colours (the picked one bold in accent, the recommended one tagged), instead of dim text on coloured button backgrounds.
+- ui: the idle screen no longer redraws about twice a second: a timer draws only when the value it shows changed (the prompt's git branch, the git tab's poll, the notes list's ages at minute precision), so an idle rail or tab stays quiet (engine/idle-redraw)
+- homelab: the feed polls Prometheus every refresh interval only while its tab is shown, and every five minutes while hidden, so the badge stays current (engine/idle-redraw)
+- tabs: a saved side tab that a view registers later (Homelab) starts shown; an operator's pick before that wins (engine/side-tab-restore)
+- tests: mutation gaps closed in the session inbox, index and catch-up, guard kill checks, agent job exit codes and compact exit status; no behaviour change (engine/mutation-gaps-2)
+- side tabs: Inbox redraws in about 80 µs a frame at 200 threads (was 11 ms: the body was re-wrapped every frame) and Todo in about 50 µs at 300 items (was 1.1 ms); a key press or a new snapshot still rebuilds them (engine/tab-perf-baseline).
+- side tabs: every tab has a render bench fixture (`tools/tab-perf.py render`); `gate.sh full` fails when a tab's render or idle cost goes over its budget in tools/budgets.toml [perf] (engine/tab-perf-baseline).
+- inbox: a selected thread taller than the panel no longer shakes (the scroll flipped between its top and bottom on every frame); the body follows the selection only when it changes, so the wheel scrolls a long thread freely.
+- homelab: nodes and the GPU are no longer selectable or clickable (their details only repeated the row's numbers and added the IP); the selection and details stay for unhealthy pods and alerts.
+- inbox: the progress log is readable: seen milestones keep the plain text colour (they were dim, and showing the list marks all seen), unread ones are bold with an accent time, the track is a muted tag, and a blank line separates items.
+- homelab: a node's cpu, memory and disk are numbers in fixed columns (the bars are gone; a value with no sample shows `–`, and the letters or the worst one only when the panel is narrow); a btrfs root counts for the disk, so node00main shows its values instead of `no exporter` (engine/side-tabs-mouse)
+- side panel: the Inbox and Homelab tabs take the mouse: a click on a list name in the Inbox strip shows that list; a click on an option picks it, and the [send], [write], [dismiss], [reply] and [done] buttons do what their keys do; a click on a Homelab row opens its details, and a second click on it closes them (engine/side-tabs-mouse)
+- resume: a long session opens on its newest messages; the older history is turned into transcript blocks only when the view scrolls up to it, and Home, search and find go to the first entry through the whole history (engine/lazy-transcript)
+- deps: serde_json 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649: RawValue from Map skipped validation).
+- gate: the coverage step drops profraw files with a corrupt header (a test child killed mid-exit) before the report, instead of failing a green test run.
+- herdr: a pane file that a live process other than this one wrote is kept, with a warning in the chat and spidair.log; a test run inside herdr no longer replaces the operator's pane file (engine/test-env-herdr)
+- resume: a resumed session's branch is read once for both its context and its transcript; the first frame of a 50k-entry session comes about 0.2 s sooner (release, 1.14 s to 0.94 s) (engine/big-session-load-3)
+- resume: the todo list, the bundle restore and the verify settings read only their own lines of a big session (the session index keeps tool results and custom entries by name; index rebuilt once) (engine/big-session-load-2)
+- tui: no change for the user; the app's message types and the Jobs and `/restart` host glue moved into their own modules to keep the files in budget (followups-1207).
+- tools: the MAP.md generator runs rust-analyzer from the engine root, so it works outside git (followups-1207).
+- tests: queue_app's steering-wrap snapshot fixes the draw clock (App::fix_draw_clock is public, hidden) instead of reading the wall clock (followups-1207).
+- inbox: an answer to one of the agent's questions goes to a run in progress as a steer (the agent reads it in that run), and starts a run when idle (followups-1207).
+- resume: a big session reaches its first frame sooner: the verify hook reads the branch one entry at a time and stops at the first prompt, instead of parsing the whole branch twice (about 0.4 s less on 50k entries, release) (engine/big-session-load)
+- startup: `SPIDAIR_STARTUP_TRACE=<file>` writes the time of each startup step and the first frame, for finding what a resume costs (engine/big-session-load)
+- tests: cli line_mode_shows_job_results_that_arrive_while_idle waits for the printed answer instead of a fixed 1.5 s sleep.
+- agent: a steer an extension sends when the model's last answer ends (loop-guard's refusal) always reaches the model before the run ends: the run waits, bounded at 2 s, for the events of that turn to be handled, so no extra request is made for it (settle-effects)
+- tests: guard, session, subagent-env and text tests from the overnight survivor report (no user-visible change) (engine/overnight-tests)
+- tui: a long unbroken word in the prompt no longer slows every key press (the `/command` completion walked the whole word each time, so typing after a big paste lagged and the quit keys came late) (engine/chaos-quit)
+- tui: the edit pane no longer crashes the app when Tab follows a Right at the end of a file without a final newline (the cursor stays on the last line), and the cursor stays on the new text after an external editor reloads the file (edit-tab-panic)
+- print and rpc: a resumed session reads only the entries from its last compaction on, so `-p` on a long compacted session starts in half the time and with 40% less memory (engine/print-compacted)
+
+## 2026-12-06
+- tui: a running job or subagent run shows its process tree's use on its Jobs row, at the right of the title: `cpu 340% · 2.1G · gpu 12%` (cpu as a percentage of one core, resident memory, the busiest GPU engine when the driver reports one), refreshed every 2 s and dimmed while idle; `s` sorts the rows by start time, cpu or memory; Linux only (jobs-usage)
+- tui: a Homelab side tab (the tenth, reached by its strip icon or the wheel: no alt+N key) shows the nodes' cpu, memory and disk, the unhealthy pods (a failed CronJob pod only as its newest, dimmed, within a day), the firing alerts grouped by name, the GPU and the PVCs, refreshed every 30 s; `o` opens Grafana; it appears only when `homelab.enabled` is true (homelab-tab)
+- tui: SIGTERM and SIGHUP end the interactive UI the way Ctrl+C quits: the terminal is restored, the session is shut down cleanly, and the process exits 143 or 129 (was: killed mid-frame, leaving the terminal in its modes) (engine/scenario-tests)
+- tests: scenario suite in the pty group (flows, /rename with hostile names, /restart, queued messages with Esc abort, 50k-entry session, 200 side-tab cycles, Files tab on a hostile tree, file and diff views under resize, key storms in the ask, plan, confirm and side-filter surfaces) (engine/scenario-tests)
+- tui: a new Inbox side tab (alt+9, icon 󰇮 / ✉ / @): answers as threads with the agent's replies, questions with option buttons (← → pick, enter sends, e writes, d dismisses), a dated progress log; enter on a thread puts a reply chip in the prompt, and the send links the thread (engine/inbox-tab)
+- inbox: the `answer` tool says "no open thread" and sends nothing when no thread is open (it used to report "sent"); it reads the session the run saves to (engine/inbox-tab)
+- session: two panes that open a session while the other is appending no longer miss its entries and fork the resumed path (a race at open, found by the merge gate) (session-lock-flake)
+- herdr: a subagent no longer reports to or releases its parent's pane, so the parent's sidebar state and phone link stay put; the pane file is removed only by the process that wrote it (subagent-herdr-env).
+- inbox: a busy message (sent while the agent runs) opens an answer thread with the agent's reply; the agent can answer, ask (without blocking, with a default) or report progress through `answer`, `ask` and `progress`; the items are kept in the session file and counted as unread (inbox-core).
+- tui: a double Ctrl+C quits when the second press comes within the window of the first, even if the screen was being drawn in between (a long transcript): the window does not count the time spent drawing (engine/bug-hunt-dynamic-2)
+- tui: a new Jobs tab in the side panel lists what the session has running, background bash jobs and subagent runs in one list (id, command or task, state, elapsed, last output line or activity, log path); enter opens the log or output, x stops after a confirm, r sends a reply or steer to a run, / filters, f shows the finished rows; a row with no new output for ten minutes is marked stale, the strip badge counts the running rows and the dot marks a job or run that ended unseen (jobs-tab)
+- homelab: the `homelab` settings block (`enabled`, off by default; `url`; `refreshSecs`) and a data layer for a Homelab side-panel tab: one Prometheus round per refresh (nodes, unhealthy pods, firing alerts, usage, PVCs, GPUs) on a worker thread, "Prometheus unreachable" when it does not answer (homelab-tab)
+- herdr: the sidebar shows the real model ("spidair: provider/id") instead of "no model", and the state is sent again at each tool call during a run, so herdr gets it back after it drops the agent's status (herdr-status-steady).
+- session: a line that is not JSON (garbage, a torn write, including a torn line sealed by the next append) is skipped and no longer makes a session read-only; every other line keeps its earlier meaning, and unknown kinds stay writable tree nodes (session-tail-lock)
+- session: a torn last line (a crash mid-write) no longer makes the session read-only: the next append seals it with a newline, the torn bytes stay in the file and nothing is truncated; two panes appending at once take turns under a file lock, so the resumed path keeps every entry in one line (session-tail-lock)
+- tests: restart_away_pty waits for the continuation request instead of checking once (the screen can be ahead of the mock).
+- session: two panes resuming one session no longer drop each other's entries from the resumed path: a pane reads what the other appended before it writes, and each write reads back its own offset (bug-hunt-static-2)
+- session: a damaged session index (a record length past the end of its file) makes the resume report an error instead of aborting the process (bug-hunt-static-2)
+- docs: `docs/engine/MAP.md` is a generated per-crate map (doc summary, source lines, pub items, workspace deps, most referenced items) written by `tools/gen_map.py` from cargo metadata and a rust-analyzer SCIP index (engine/agent-map)
+- tui: a line wrapped next to an escape or a control character no longer comes out one or two cells wider than the room, and a ZWJ emoji counts 2 cells there as everywhere else (bh-static)
+- prompt: a wrapped line never runs past its width when a wide character follows a space at a narrow width (a word that breaks after a space now re-checks the character that caused the break) (engine/bug-hunt-dynamic-2)
+- tui: a queued message whose first character is wider than the room (a CJK or emoji character in a narrow column) no longer hangs the draw: each such character gets its own row (engine/bug-hunt-dynamic-2)
+- tui: keys and resizes that have already arrived are applied before the next frame, so a burst costs one draw at the last size, and input is not left unread behind a slow draw (engine/bug-hunt-dynamic-2)
+- tui: `SPIDAIR_INPUT_TRACE=<file>` appends the UI loop's timings (each wait and what it returned, each terminal event applied, each draw) for finding a slow frame or a late key; off unless set (engine/bug-hunt-dynamic-2)
+- settings: the settings panel no longer panics when a short terminal leaves its body fewer rows than it draws, or when a filter matches no setting and Enter, Space, the arrows or `s` is pressed (the cursor is on an empty list); found by the chaos run (engine/bug-hunt-dynamic)
+- tui: input that arrives in one write with nothing after it is read in full: a burst of about 1 KB or more, or a large paste, with its Enter no longer waits for the next key press; a resize that arrives with input no longer leaves the input unread. Fixed in a vendored crossterm 0.29.0 (`engine/vendor/VENDORED.md`); regression tests `tty_input_pty` (engine/bug-hunt-dynamic)
+- guard: a `find -exec` is checked in every `-exec` it has, so a recursive `rm` or `git reset --hard` in a second `-exec` is blocked too; `mkswap` on a device is blocked like the other mkfs tools (engine/mutation-pass-1)
+- tests: every test fails at 60 s instead of hanging the run; panel_perf, boot_player and boot_scene keep 3 minutes like the pty and cli tests (nextest slow-timeout).
+- build: the mutation run on a TUI file is faster (the lib-only test run and a mutants profile without debug info; the night script runs cargo-mutants in place, since copies cannot build) (engine/build-speed-1206)
+- welcome, tui: text cut to a width (Resume titles, the wide header, the Files, Git and Notes rows, titles and badges, queued prompts) never draws wider than its room, and a title with an emoji and a variation selector no longer panics at startup; the cutting code measures what it cuts. Property tests over hostile text and a PTY startup smoke at four sizes guard it; the `string_slice` lint is on for spidair-tui and spidair-boot (unicode-panic-tests)
+- tui: the slash-command completion no longer panics when a multi-byte character such as `»` sits right before a word (it stepped back one byte into the character); regression test.
+- sessions: a session that has no transcript yet gets no checkpoints directory at startup (the directory is made by its first turn), so a fresh start or a restart never leaves a stray session folder with only `checkpoints/` (engine/restart-session-file)
+- sessions: /resume, the Resume row, /new, /fork, /clone and /tree in the running engine move recall, the checkpoints, the todo list and the herdr pane file to the session now in place (engine/restart-session-file)
+- welcome: a Resume title with a variation selector (an emoji followed by U+FE0F) no longer panics the UI thread at startup (`spidair: io: the UI thread stopped`): the cut is measured as a whole string, as the padding after it is, so it is never wider than its room (engine/capacity-overflow)
+- release: the release binary keeps its function names (`strip = "debuginfo"`, not stripped to symbols), so a panic backtrace names its functions; ~77 MB instead of the ~66 MB stripped build (engine/capacity-overflow)
+- herdr: a spidair started in print (`-p`) or line mode now reports its session id and file to herdr and writes the pane file at start; before, only the interactive TUI did (report-session-fix)
+
+- tests: the cache-gate hang was a race in the test, not a hang in the engine: the job-result wait read the request count after the job's delivery run had already sent its request, so it waited for one more request that never came (60 s, merge gate). The wait now fails only after 60 s with no new request, and reports the count and the last request (`CACHE_GATE_VERBOSE` prints the timeline) (engine/cache-gate-hang)
+- tui: Esc goes back toward the prompt from the side panel, its fields, the edit pane and dialogs, and that press never stops the run; at the prompt, an empty editor needs two Esc within a second to stop a run, and the frame says `esc again to stop the run` after the first. Ctrl+C keeps its double press and does not stop a run. A `/` in the side column goes to the prompt when the tab has no filter or the word after it names a command, else it opens the tab's filter. The prompt frame names the owner of the keys on its left, in the accent colour (esc-focus)
+- bash: a command that fails shows its output as the result, then one line `exit N (last command)`, with no blank lines; it is still an error, as in Node (bash-status)
+- transcript: thinking is collapsed to its one-line label by default (dim, the first sentence cut at a word with `…`); ctrl+t expands it, in italics, never as answer prose (thinking-prose)
+- tui: the side panel's Browser tab shows its unseen dot only when a page arrives (a bare connect no longer marks it); a drive or a takeover still opens the tab (engine/followups-1206)
+- side panel: the Git tab shows its own glyph (the Material-range `nf-md-git`, blank before in some fonts); the strip's trailing chevron is dim, and alt+8 collapses the panel like it (polish-1206)
+- files tab: the footer range and the header count agree (both leave `..` out); the cursor starts on the first entry; h, backspace and enter on `..` go up; the path bar is a framed field with a caret (polish-1206)
+- prompt: `?` on an empty prompt shows a one-line legend of the frame's glyphs (⛁ context, ↑ input, ↓ output, ⟲ cache hit, ↯ speed, ◷ last run, ✦ thinking); it is not typed (polish-1206)
+- tui: a proposed plan opens in the main area as a Plan tab, in full and scrollable (wheel, j/k, PgUp/PgDn, g/G), with the decision in the prompt area: Accept, Deny or Comment (a, d, c). A comment goes back to the model as its feedback; the tab stays after the decision (accepted HH:MM, denied, revision requested) and a revised plan replaces it as revision 2 (engine/plan-view)
+- edit pane: `b` in the diff and marked views cycles the base (HEAD, the default branch, the merge-base with it); a clean branch opens on the merge-base, and the title names the base (engine/git-repo-follow)
+- git tab: follows the repository of the file open in the main view, else the Files tab's folder, else the session's; the header names the repository and shows its full path under the branch; a picked repository is remembered for the session (engine/git-repo-follow)
+- git tab: outside any repository it shows one wrapped line with the full path, the `I` init (behind a confirm) and the repositories one or two levels below the folder (`enter` picks, `R` reopens the list) instead of the repository's sections and hints (engine/git-repo-follow)
+- tests: the spidair-tui lib tests no longer depend on timing: the external editor's script retries past `ETXTBSY`, the slot burst waits for its first job, the title row waits for the file's load, the inbox wake repeats an interrupted wait, and the streamed-frame tests paint both draws at one instant (followups-1206b)
+- rpc: `agent_settled` is decided once by the agent, right after each `agent_end`, so every run's settle is written exactly once and in order, also when an away follow-up starts the next run (engine/followups-1206b)
+- guard: `pkill -f`, `pkill` by name, `killall -r` and `pgrep -f ... | xargs kill` are blocked (`kill.self-match`) when the pattern would hit the shell running the command, the harness, or one of this session's background jobs; the message names the PID and the fix (`pgrep -af`, `kill <PID>`, or a bracketed pattern such as `[r]sync`) (engine/kill-self-match)
+- bash: the tool description tells the model that `pkill -f` and `pgrep -f` match whole command lines and not to kill and start the same process in one batch (engine/kill-self-match)
+- queue: the queued `Steering:` / `Follow-up:` lines and the Alt+Up hint stay in the transcript's column beside the side panel; a long one wraps (at most 3 lines, then an ellipsis) and the hint truncates (queue-width)
+- tests: the inbox wake test no longer fails when another test in the same process sends SIGWINCH, and its wake deadline is 5 s under load (engine/flaky-gates)
+- tests: the afk tool e2e test accepts away's one-time todo-list request, which may or may not arrive before stdin closes; the cache-gate wait is 60 s under load (engine/flaky-gates)
+- side panel: diagrams are cached per UI thread, not process-wide, so a diagram's first render opens its tab only once per session (engine/flaky-gates)
+- tests: the browser frame-budget test measures the draw's thread CPU time and the perf tests take one shared timing lock, so parallel tests do not fail the budget (engine/flaky-gates)
+- spidair: a crash on the UI thread restores the terminal and writes its location and a backtrace to spidair.log; the startup splash's welcome and usage rows no longer wrap a narrow width (engine/startup-panic-away)
+- away: an inline `/afk` runs only from a typed single-line prompt, never from pasted or multi-line text; each activation is recorded in the session and in spidair.log with its source (engine/startup-panic-away)
+- side panel: images in the Diagrams tab draw when the terminal has kitty graphics, herdr panes included (herdr's `TERM_PROGRAM=herdr` counts as kitty when the terminal query gets no reply); a tab whose terminal cannot draw images says so on its first row, and `o` or Enter opens the image in the system viewer (herdr-images)
+- engine: ten unused functions and constants removed, and three test-only helpers moved behind `cfg(test)`; no change in behaviour (cleanup-text-split)
+- tui: no visible change; the text helpers (display width, ANSI spans, truncation, word wrap) moved to their own crate spidair-text, so an edit to them rebuilds that crate alone (cleanup-text-split)
+
+## 2026-12-05
+- tui: the background-jobs count is a segment of the prompt frame's bottom row (`⚙ 5 jobs`, hidden at 0), dropped before the usage window when narrow; the line under the frame is gone (engine/jobs-in-frame)
+
+- side panel: the divider is a double line (`║`) in its left column with a blank right column (`|` and a blank in ascii); the drag lights it in the accent blue (engine/rename-divider)
+- tui: `/rename <title>` replaces `/name` (the old name is gone, not an alias: the command table has no aliases). Sets the session display name as `/name` did. (engine/rename-divider)
+- herdr: a spidair pane reports its session id, session file and resume command to herdr at start and on every session switch (`/new`, `/fork`, `/clone`, `/resume`, `/tree`), and keeps the pane file the sesync bridge reads current; the record of a session with no file is removed, and a quit releases the pane (herdr-session-report)
+- restart: `/restart` and `restart_engine` resume the session the engine is in now, with its current model and thinking level, not the launch's (after a `/resume`, `/new` or `/fork`, or a `/model` change); the restart writes the live session's first lines and refuses a session file that was removed while the engine runs; it never starts a fresh session (restart-live-session)
+
+- side panel: the divider is one solid bar (a left and a right half block; `|` in ascii) instead of two separate lines; the drag still lights it in the accent blue (restart-live-session)
+- transcript: the collapsed thinking line (ctrl+t hides thinking) shows a three-dot wave while the model thinks: one bright dot travels across the dots every 300 ms, then pauses; ASCII uses `.` on a space, low motion keeps three still dots. The finished line starts with a small `·` marker in place of the old wheel glyph (thinking-dots)
+- TUI prompt: `/loop` and `/afk` run from the middle of a prompt too (`use /loop until you are done` loops with `use until you are done`); `\/loop` keeps the token as text; `/plan` mid-prompt turns plan mode on and sends the rest in it. Alt+Enter follow-ups take the same route as Enter. The command that will run is drawn in the accent colour, and the completion list opens after a space mid-line (inline commands only). (engine/inline-commands)
+- prompt: a big paste is no longer in the prompt while its Attach / Send inline question is open; Esc cancels the paste (nothing inserted, no file written), Attach inserts the reference line at the cursor, Send inline inserts the text (engine/tabs-paste-esc)
+- main view tab strip: the current tab is filled with the main view's background and joins it, its icon in blue with a `×`; the other tabs are dim on a darker band, one column apart; a run's tab shows a dot for running (yellow), done (green) or failed (red) (engine/tabs-paste-esc)
+- run tabs and the Agents rows: a run's token figure counts what it costs (output, fresh input, cache writes); its cache
+  reads are shown apart on the run tab's status row (followups-1205)
+- prompt frame: while a run's tab is in front the frame shows that run's model, thinking level, cost and context (the
+  context percentage only when the run uses the main model); a prompt typed on a run's tab is not sent and stays in the
+  editor with a notice to send it from the Agent's tab (followups-1205)
+- away: the stall notice counts a running background job as progress while its output grows, and lists the running jobs
+  before any restart; a model provider that keeps failing is named in the notice (its error and since when) instead of
+  "no progress"; a watch path or repo added to the config during a session counts from the next watchdog look
+  (followups-1205)
+- subagents: a subagent child runs in its own session with no controlling terminal, as the bash tool's commands do; a
+  stop still ends the child and everything it started (followups-1205)
+- prompt: a clipboard image shows as an `[image #N]` marker in the prompt, not its file's path; the send attaches the image,
+  and deleting the marker drops it (followups-1205)
+- browser: a Browser tab with no page requested shows the idle hint (`Type a URL above (F6)…`), not the loading skeleton;
+  the skeleton shows only while a navigation is in flight (followups-1205)
+- main tab strip: the Agent's tab shows a spider (run tabs keep the robot), in the Nerd, unicode and ascii sets
+  (followups-1205)
+- run tabs: a run's tab opens with a status row: its state, elapsed time and model, then the question of a waiting run or
+  the failure line of a failed one (followups-1205)
+- run tabs: a run's tab is named by its task (`run <task>`), not by its agent, so two runs of one agent are told apart;
+  when the task is the same too, the end of the run id is added (followups-1205)
+
+- tui: one mouse wheel event moves one row in the lists (Files, Git, notes, todo, resume, agents, the run tree) and one
+  line in the text views (the transcript, the edit and file view, diagrams, the run log, the browser page), not three.
+  A smooth wheel that sends several events per notch no longer skips entries. `panel.wheelLines` (1 to 10, default 1)
+  and `panel.wheelRows` (1 to 10, default 1) in `settings.json` set the steps (wheel-step)
+- tui: the side panel's divider is two columns wide (both grab the drag, the column left of it too), and it is drawn lit in the accent blue as a heavy line while you drag it (engine/card-divider)
+- tui: a running bash or write card is a closed box from the start: its live time ("running 12s · ctrl+o to expand") is on the bottom border, and the box keeps its bottom when the result comes in (engine/card-divider)
+- git tab: `tab` moves the focus between the side tab and the open file view; `x` discards a file, a group or the untracked files after a confirm box (`y` or `enter` runs, `n` or `esc` drops); `f` fetches; `S` switches branch (`g` is reserved for the graph); `home`/`end` jump; the commit box has `alt+a` amend, `alt+s` sign-off, a 72-column subject counter and `ctrl+enter` to commit and push (engine/git-tab)
+- git tab: a branch row opens its compare view (commits ahead and behind, the combined diff stat; enter opens a commit's diff or a file marked against the branch, `m` merges and `r` rebases behind a confirm); `S` or a double click checks it out (a dirty tree asks: stash and switch, or carry); `m` or a right click opens the branch menu, `B` the branch picker; the STASHES group lists the stashes with apply, pop and drop (git-tab)
+- git tab: a commit graph at the foot of the tab (lanes, colours, branch, remote and tag badges, author and age): `g` focuses it, `enter` opens a commit's diff, `m` offers checkout detached, branch here, cherry-pick, revert and copy hash; `F` filters all, current or mine, `/` searches the loaded commits, `+` and `-` (or a drag of the rule) size it; a page is 200 commits, more on scroll (git-tab)
+- git tab: a click on a branch row dims the graph's commits that are not on that branch (a second click on it clears the dim); `F` still cycles all, current and mine (git-tab)
+- git tab: a file with only staged changes shows its marks against HEAD in the whole-file view (read-only: unstage it in the tab); the tab, the graph and the compare view draw in the ASCII icon set too (git-tab)
+- git tab: `enter`, `o` and a double click on a file open the whole file in the main view with its unstaged changes marked (green added, orange replaced, red removed lines), scrolled to the first change; `]`/`[` (`]c`/`[c`) jump between changes, `d` shows only the changed lines, `s` stages the change under the cursor and `x` discards it (a second `x` confirms); an untracked file is all new (engine/git-tab)
+- away: the "while you were away" report puts the reminder count on its own line, not on the line of the last event it
+  follows: a prompt's line breaks are kept in the transcript, so a list item no longer swallows the line after it
+  (dogfood-night)
+- recall: `expand` and `range` take the forms the model sends: a list of numbers or numeric strings, a string such as
+  `"[18542, 2312]"`, `"18542,2312"` or `"#18542"`; one entry in `range` reads that entry alone. Garbage is still refused
+  with the same message (dogfood-night)
+- tests: the copy-over-the-prompt pty test waits for the OSC 52 copy instead of reading it once, and the git-tab
+  snapshot waits for the pane's reload stamp as well as its diff, so both hold under a loaded gate (dogfood-night)
+- tui: a message sent while the agent runs shows above the prompt as `Steering:` or `Follow-up:` (Node's lines), with the
+  hint that Alt+Up takes the queued messages back into the editor to edit them; Alt+Up restores them (engine/tui-dogfood-fixes)
+- tui: Esc during a long tool call aborts that run and then sends the queued message as the next turn; the queued message
+  no longer shows as the aborted turn's (engine/tui-dogfood-fixes)
+- tui: the Browser tab's icon no longer draws a white underline while the browser waits for its first frame; the body
+  keeps its skeleton (engine/tui-dogfood-fixes)
+- tui: Ctrl+V with an image on the clipboard (`wl-paste` under Wayland, `xclip` under X11) puts the image's file into the
+  prompt, and the message sends the image with its text when the model takes images; an image file's path in the prompt
+  is sent as an image the same way (engine/tui-dogfood-fixes)
+- agents: the Agents tab is the run tree at full height, the runs that have not finished on top and the finished ones
+  below a `── finished ──` line, most recent first; a run that finishes moves below the line. The activity log under the
+  tree is gone (with its PgUp/PgDn keys). Enter, or a click on a run's row, opens that run's transcript in the main area
+  as a tab: the same transcript the main session draws (markdown, tool blocks, diffs, thinking, images), read from the
+  child's session file and kept up to date while the run goes on. Space folds a run (agents-main-view)
+- subagent: a run whose working directory does not exist fails at once with `working directory does not exist: <cwd>`,
+  where it used to say `cannot start <binary>: No such file or directory` and blame the binary (agents-main-view)
+- bash: a command still running after 30 s moves to the background like Node's: the call returns `Moved to background as job …` with its output log and deadline, and the result arrives as a message when it ends; a command with a `timeout` shorter than that moves at once, and still gets killed at its timeout (engine/bash-autobg-away)
+- bash: a message you send while a command runs moves that command to the background at once, so the agent answers you meanwhile (engine/bash-autobg-away)
+- bash: each command runs in its own session with no controlling terminal, as Node does: a command that reads the terminal (a sudo or ssh passphrase prompt) fails at once instead of taking your keystrokes; the whole command still ends together on timeout or abort (engine/bash-autobg-away)
+- away mode: any message you type ends away mode, a steer or a follow-up included, with the "Away mode off" report sent once and ahead of your message (engine/bash-autobg-away)
+- subagent: every spawn (a single task, each `tasks` entry, each `chain` step) names its `model` and `thinking`; the call
+  is refused without either. `model` offers only the models marked `[sub]` in `/model` (the list follows Ctrl+D), and
+  a model the mark does not cover is refused with the marked ones. `thinking` is one of off, minimal, low, medium,
+  high, xhigh, max; a level the model does not support is refused with the levels it has, never clamped. An agent's
+  `model:` and `thinking:` no longer decide for a call (engine/subagent-model-thinking)
+- subagent: the child runs with the call's thinking level (`--thinking`), and its run record keeps the model and the
+  level, shown on the run tab's header line (engine/subagent-model-thinking)
+- transcript: a run tab labels the supervisor exchange: the task and each steer or reply as `from supervisor`, each
+  question as `<agent> asks:`, and the report of an ended run as `<agent> done:`. The main transcript adds a line per
+  exchange under a subagent call: `asked <agent>:`, `steer to` / `reply to <run id>:`, `<agent> asks:`, `<agent> done:`
+  (engine/subagent-model-thinking)
+
+## 2026-12-04
+
+- engine: a plain `/restart` (or `restart_engine` with no path) on a release install runs the version the `current`
+  link points at, so `/update` followed by `/restart` carries the session into the version just installed; a checkout's
+  build still restarts into itself (engine/update)
+- tui: Alt+Left/Right are the prompt's word movement again (the side panel no longer steps its tabs on them; views past
+  the ninth are a click on the header icon or the wheel over the header); the todo list is shown once, in the Todo tab,
+  every item word-wrapped to the tab's width with a hanging indent (no copy above the prompt, no 6-item window, no
+  "… more" line) (engine/todo-tab-keys)
+- subagent: the pi-subagents built-in agents are in the engine — `worker` (and `developer`, `coder`,
+  `implementer`, `develop`), `scout`, `reviewer`, `researcher`, `oracle` (`advisor`), `delegate` and
+  `evidence-auditor`, with Node's prompts, descriptions, thinking levels and settings, compiled into the binary
+  and overridable by agent files in the user, agent-dir, scan and project folders; a `subagent` call by one of
+  those names no longer says the agent does not exist, and the tool description names them all. The six
+  external-CLI agents (claude-code, codex-exec, cursor-agent and their -writer modes) are not offered: the
+  engine has no adapter for those CLIs (engine/builtin-agents)
+- update: the engine updates itself from signed release binaries instead of a git checkout: `spidair update` and
+  `/update` fetch the newest stable release from Forgejo, verify an ML-DSA-65 signature over `SHA384SUMS` with a key
+  compiled into the binary and then the SHA-384 of the archive, install it under `~/.local/lib/spidair/versions/<v>`,
+  swap the `current` symlink atomically and keep the previous version for `--rollback`; a development build is told to
+  run `engine/tools/install.sh` (engine/update)
+- update: `release.yml` publishes a `v<version>` tag on main as a signed release (Linux built with cargo-zigbuild
+  against glibc 2.35, Windows gnu, `SHA384SUMS` and `SHA384SUMS.mldsa`), and `spidair --version` prints the version and
+  the commit it was built from (engine/update)
+- search: the default search endpoint is a homelab search-gateway (SearXNG's JSON contract from 4get's ranking, SearXNG
+  as its fallback; its URL is set by the operator, see the 2026-12-10 entry) instead of SearXNG itself: a blind grading of 54 real agent
+  queries gave 4get 2.22 top-5 relevance and a direct hit in the top 3 for 80% vs SearXNG's 1.16 and 59%
+  (harness/search-gateway-default)
+- search: `searxngHeaders` from `web-search.json` is sent with every SearXNG request, so a work PC can search a keyed
+  `https://search.example.test` with its bearer token (the token is never printed); when the local browser search server
+  named in `searxngBaseUrl` refuses the connection, `searxngFallbackUrl` (the real SearXNG, headers included) answers
+  instead, so a stale local port no longer leaves a session with no search (harness/search-robust)
+- engine: the self-restart works while the operator is away (`/afk`): away mode is carried into the new engine (the
+  same `since`, the same events, the same stall and watchdog counters, so the "while you were away" report counts both
+  engines and lists the restart itself), so the question tool stays refused and the settle nudges keep coming after the
+  run has restarted; the approval mode and the "always this session" grants travel with it, a restart start never asks
+  about an external provider (as the preflight does not), the preflight child has no terminal to read from, and a
+  hand-over that fails is an event in that report that also wakes the agent, which goes on instead of stopping; the
+  run a restart was asked for ends right after that turn's tool results, so the hand-over cuts off no model request in
+  flight and starts no new work (engine/restart-away)
+- engine: `/restart [path]` and the `restart_engine` tool restart the engine into a rebuilt binary and keep working in
+  the same session and terminal: the candidate passes a preflight (it starts, loads the session and prints its
+  version) before anything is handed over, a running background job or async subagent refuses the restart (the tool's
+  `force` overrides), the terminal is restored and the new binary resumes the same session with this run's
+  arguments, and an agent-requested restart continues the run by itself with the line and the reason (engine/restart)
+- tools: the extensions' own tools now reach the model, so `afk` (away mode) and `feedback` are callable in the Rust
+  engine with the name, description and schema the model already knows from the Node harness; both are declared on every
+  request like Node declares them (so a direct `afk` call is not "tool not found"), their one-line snippets are in the
+  system prompt, `nativeExtensions.disabled` takes the tool with its extension, and `--tools` filters them like any
+  other tool (engine/switch-tools)
+- tools: away mode works while the engine runs: `afk` (or `/afk [note]`, `/afk off`) turns it on, `ask_user_question` is
+  refused with the reason to decide alone, the run is nudged to keep going through the session's todo list when it
+  settles, a five-minute watchdog reminds a stalled run, and typing anything when the user is back turns it off with the
+  summary of what happened (engine/switch-tools)
+- tools: `swarm_status` shows the subagent runs of the session — state, activity, own and subtree age, tokens — for the
+  active runs by default, or the problems, or all of them, and one run's subtree by id or unique prefix (engine/switch-tools)
+- prompt: the system prompt tells the model that the subagent topology can be switched with `set_swarm_mode`, that the
+  current session is Simple or Leads, and to confirm a leads switch with the user first (Node's `SWARM_MODE_HINT`)
+  (engine/switch-tools)
+- test: the flows the operator's session relies on are checked end to end — an async child that finishes after the parent's turn ended and wakes it, a child that asks its supervisor and continues with the answer, steering and interrupting/stopping a running child, and `enable_tools`/`use_tool` with a background job that ends later (engine/switch-e2e)
+- session: opening a big session shows its conversation as it is read instead of after the whole file has been parsed
+  and replayed: the branch is read one entry at a time, the todo list and the loaded tool bundles come back from the
+  entries as they are read, and history is drawn without the streamed deltas a live answer needs (a 64 MB session
+  replayed as 975,910 events; it is about 27,000 now) (engine/resume-load)
+- session: a resumed session no longer re-reads the working directory for the Files tab and runs `git status` for every
+  `bash` call it replays, nor renders and decodes the diagrams and images of every old assistant message, which is
+  where 53 s and 1.2 GB went before the first frame; the operator's 64 MB session now opens in ~1.5 s with a ~350 MB
+  peak (engine/resume-load)
+- search: every `web_search` provider has its own toggle in `/settings` (group "Web search"), and both engines route
+  through one list, `searchRouting.providers` in `web-search.json`, so a provider that is turned off is never called
+  (engine/search-providers)
+- search: Parallel's free, keyless search is a provider, off by default; its settings row and the first search it
+  answers carry the warning that Parallel may train its models on queries, so it is not for sensitive data, and the
+  `web_search` description names the providers that are on (engine/search-providers)
+- search: `web_search` reaches Parallel through its MCP server (`https://mcp.parallel.ai/mcp`) with no key, and fails
+  over to the providers after it (engine/search-providers)
+- subagents: the merged-worktree sweep runs at most once a minute and skips a folder that is not a repo without a git
+  process, so a busy run no longer spawns git 3 times a second on job changes; a change inside the minute sweeps at the
+  next allowed slot, and a `~/src/...` cwd is read as the home folder (node/worktree-sweep)
+
+- tools: re-blessing the patched packages records "patched by tools/patch-pi" once, instead of wrapping the reviewer
+  line again on every bless (node/worktree-sweep)
+
+- mcp: a finished `spidair mcp auth` sign-in answers the browser with the same page as the Node engine instead of a
+  line of plain text: "spidair — Authorization Successful" with the spider logo, and a refusal or a stray request gets
+  a matching failure or 404 page (the authorization server's error is shown, escaped) (engine/oauth-page)
+- subagents: the side rail and the swarm watcher no longer re-read the status of finished subagent runs: a run that
+  is complete or failed and is not listed in pi-subagents' active-run index is taken from the cache, and a resumed run
+  is read again on the next tick, so an idle session stops stats-ing every run it ever made (460 folders, ~1.5k syscalls
+  a second) (node/idle-cpu)
+- tui: the status line's animation ticker sleeps to the mascot's next frame instead of 8 times a second, so a pose the
+  idle clip holds for 3.2 s costs a couple of wakes a second rather than 8, with the same frames on screen
+  (node/idle-cpu)
+
+- subagents: a supervisor reply is deleted once the child reads it, and a reply older than 10 minutes counts as
+  consumed, so a session stops re-reading the channel folder of every subagent it ever ran (281 folders, ~13.5% idle
+  CPU on a 3-day session) (node/subagent-channel-leak)
+- subagents: a killed or crashed run's worktree lock is recognised as stale and pruned on Windows too, instead of
+  every lock counting as a live run and the worktree being kept for good (engine/windows-1204)
+- tests: the engine suite passes on real Windows as it does on Linux — the welcome snapshot, the icon mode, the skill
+  paths, the git and search fixtures and the hook command now state the terminal, the path or the shell they expect
+  instead of reading the test runner's (engine/windows-1204)
+
+- skills: a session finds the same skills as the Node harness again, the checkout's or install's `skills/` (and
+  `skills-homelab/` in homelab mode) instead of folders next to the agent config, and with skill injection off the
+  system prompt lists them (`<available_skills>`) as Pi does, so a session in a homelab folder no longer runs with no
+  skill list at all (engine/skills-root-null-args)
+- tools: a `null` for an optional argument is read as absent, so a model that fills every property of a strict schema
+  runs its call instead of being told the arguments are invalid (a `subagent` call with `action: null` was refused)
+  (engine/skills-root-null-args)
+- tui: a new session's welcome screen opens with the side panel collapsed to its icon rail, whatever layout was saved;
+  the saved layout is kept and the column comes back with the first message, and `alt+\` opens it on the welcome screen
+  as ever (engine/tui-welcome-collapsed)
+- guard: the environment-dump rule no longer reads a word printed by interpreter code as a command, so printing a
+  JSON/TOML/YAML file or a dict (`python3 -c "print(json.load(open('settings.json')))"`, `cat config.json | jq .`,
+  `print({'env': 1})`) runs; the dumps that matter are blocked as before, `declare -x` and a one-liner printing
+  `os.environ` or `process.env` whole included (engine/guard-dump-env-fp)
+- cache: a prompt loaded during a session no longer reprocesses the whole conversation on a model with native
+  mid-conversation tool changes (Claude 5.x): the tool list a session starts with stays as it is and a later tool
+  (`enable_tools`, `tool_search`, an MCP server that connects late) arrives as a tool addition in the conversation,
+  behind Anthropic's `inline-tools` beta (engine/native-tool-changes)
+- cache: background jobs no longer touch the system prompt, so a job starting or ending leaves the cached prefix
+  alone; the receipt of a job and its result message carry what the prompt note used to say
+  (engine/native-tool-changes)
+- cache: `enable_tools` keeps the bundle menu of its first request, so an MCP server that registers its tools late no
+  longer changes that tool's schema mid-session (engine/native-tool-changes)
+- recall: `#N` is now the entry's place among the session's message entries, the numbering Node's pi-vcc writes into
+  its compaction summaries, so `recall` opens the entry a summary cites whether this engine or Node wrote it, and the
+  summaries written here cite the same numbers (engine/recall-numbering)
+- recall: a session compacted by Node's pi-vcc works on resume: a `vcc_recall` call (pi-tuck's rename:
+  `tuck_recall`) runs `recall`, and a resumed context that holds a compaction declares it as the compaction did
+  (engine/recall-numbering)
+
+- tools: a tool that cannot run on this machine is no longer offered: `codex_answer` without an OpenAI Codex login is
+  absent from the `web` bundle (not declared, not listed, not announced) until a `.spidair` restart after the login is
+  stored, and `gemini_answer` is left out when no Chrome/Chromium is installed; the error the tool would have given now
+  says what to use instead and no longer points at another product's login (engine/opus-fixes-e)
+- gemini_answer: the pages an answer cites come back again (from the citation chips' own metadata, since the real page
+  keeps its sources list empty) and the chip titles no longer leak into the answer text as stray lines
+  (engine/opus-fixes-e)
+- get_search_content: one excerpt per match, about 150 characters on each side, instead of one long excerpt with
+  several hits run together (engine/opus-fixes-e)
+- agent: a background job's pushed result starts the result on a new line and no longer carries the raw tool-call id;
+  the subscription prompt starts a new paragraph after the "You are Claude Code" identity sentence, so the model no
+  longer reads "Claude.You" (engine/opus-fixes-e)
+- lazy tools: `set_swarm_mode`, `browser_view` and `job` have a one-line summary in `enable_tools`, a load names its new
+  tools apart from those already loaded, `tool_search` says when a matched tool was already loaded, and the result says
+  which bundles the session has loaded (the description cannot: it is part of the cached prefix) (engine/opus-fixes-e)
+- tui: a find bar (ctrl+f, and ctrl+shift+f) over the agent transcript or the file open in the edit pane: every match
+  highlighted with the current one stronger, a `1/25` counter, `^`/`v`/`Done`, Up/Down/Enter stepping that wraps, Esc
+  to close. Smart case, plain text; a match inside collapsed tool output opens that block while it is current. The
+  prompt's emacs ctrl+f (cursor right) is gone: Right still does it (engine/tui-find)
+
+## 2026-12-03
+
+- memory: a long resumed session holds about half the memory (595 -> ~250 MB for a 71 MB session) on Linux; the binary
+  restarts itself once with glibc tuned (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=65536`); values you set are kept,
+  `SPIDAIR_MALLOC_TUNED=1` opts out (engine/malloc-tune)
+- guard: `*.env` files (`cloudflare.env`) count as secret files, a `NAME=value` assignment on the same line is
+  resolved before the path check (`F=~/x/cloudflare.env; cat $F`), and Cloudflare API tokens (`cfat_`/`cfut_`, or a
+  40-character value under a `CF_*`/`CLOUDFLARE_*` name) are redacted (engine/guard-secret-fixes)
+- guard: a word is a secret path only where a command reads one: a heredoc body, text printed by `echo`/`printf` and
+  a `git commit -m` message no longer block a call that mentions "credentials" (engine/guard-secret-fixes)
+- guard: redaction leaves a shell reference or a placeholder as it was written (`Bearer $TOKEN`, `Bearer $(cmd)`,
+  `<token>`, `xxx`), so a command it touches still runs; a marker it already finds is also kept, which keeps the
+  precise label of a known value (engine/guard-secret-fixes)
+
+- search: a new `codex_answer` tool, a grounded web answer with its sources from OpenAI Codex through the ChatGPT
+  subscription login Pi stores, searched by OpenAI's own web search (no local browser); it refuses an answer that ran
+  no search, and says how to log in when the `openai-codex` login is missing (engine/codex-answer)
+- process: this changelog, and the `changelog` gate step that makes a line here mandatory for every merge touching
+  `engine/` (docs/engine-changelog)
+- welcome screen: stays while a prompt is typed; it goes when the transcript gets its first entry (a prompt sent, a
+  session resumed), and it is not drawn behind an open panel. Before, the first key hid it
+  (engine/welcome-and-omp-blobs)
+- prompt cache: the main session keeps the 1 h cache by default, chosen in `/settings` ("Prompt cache", `long` or
+  `short`, Node's `cache-control.retention`); subagents always use 5 min, since their turns come seconds apart; never
+  switched mid-session (engine/windows-fixes-1203)
+- start: the "tool reuse_scout is not in the Rust engine; dropped" lines go to `spidair.log` only; a broken agent file
+  still shows (engine/windows-fixes-1203)
+- welcome screen: a restored side panel too wide for it shows as the rail until you act or the first message, so the
+  welcome is whole; Alt+\ opens it at once (engine/windows-fixes-1203)
+- edit pane: long lines wrap at word boundaries to the pane's width (VIEW and EDIT, numbers on a line's first row);
+  the diff wraps too. Before, they were cut at the edge and a wider side panel hid more (engine/windows-fixes-1203)
+- /resume sesync tab: lists only sessions spidair can open (sesync's state also holds deleted files, OpenCode database
+  sessions and `.db` files: 314 of 422 rows on the work PC); Ctrl+D asks, then deletes the other tool's session file
+  and its runs folder (engine/windows-fixes-1203)
+- /scoped-models: removed; the `/model` panel's favourites already choose the Ctrl+P cycle (engine/windows-fixes-1203)
+- /settings: typing a filter highlights the first group with a match; before, the highlight stayed on a group with
+  none and the page said "No setting matches the filter." (engine/windows-fixes-1203)
+- MCP: the sign-in tool is `mcp__spidair__login` (was `mcp_login`). On the Anthropic subscription the old name made
+  every request of a session fail with "Third-party apps now draw from your extra usage" once a prompt mentioning
+  MCP loaded the tool (fix/mcp-login-name)
+- /resume sesync tab: importing an omp session with `developer` messages (its in-conversation reminders) no longer
+  fails with "a message spidair cannot hold"; they come over as custom messages the model reads in place
+  (fix/import-omp-developer)
+- /import: no longer runs sesync's `--pick` picker or installs sesync (a spidair-only sesync option, and a GitHub
+  release that is not sesync's home). `/import` opens the `/resume` panel on its sesync tab, which reads what sesync
+  already publishes, and the "Import from sesync" setting is gone (engine/drop-sesync-pick)
+- MCP: ask the model to connect an MCP server that needs a login (e.g. Atlassian): it calls `mcp_login`, you confirm,
+  your browser opens the sign-in page, and the server's tools load in the same session; `spidair mcp auth` opens the
+  browser too (engine/mcp-login)
+- /resume: the sesync tab shows on Windows. The engine looked for sesync's state in `%LOCALAPPDATA%`/`%APPDATA%`;
+  sesync keeps `~/.local/share/sesync` and `~/.config/sesync` on every OS (fix/sesync-windows-paths)
+- Files tab: content search lists hits in name order on every filesystem; the in-process walk followed the raw
+  directory order, and its test failed on every Linux run, blocking merges since 2026-12-02 (fix/files-search-order)
+- TUI idle: the tab-dot pulse is drawn twice per pulse instead of 20 times a second, and the footer git read backs
+  off when idle; idle CPU 2.1 % -> 0.3-0.4 % (a640e9a7)
+- agent feedback batches A-C: job results reach the model once, fast jobs answer inline, `enable_tools` on a loaded
+  bundle says nothing changed, todo ids start at 1, the lazy-tools notice follows the model's mode on the first prompt
+- tests on Windows: 251 -> 18 failures of 4981 (fixture paths, JSON escaping, run-time binary paths)
+- search: `web_search` follows the local browser search server when it restarts, on another port or after a brief
+  outage (it re-reads `browser-search/server.json` before each search and retries once when nothing answers); when
+  every backend fails, the error names each one and its reason at once instead of after the timeouts
+  (engine/search-robust)
+- gemini answers: `gemini_answer`, and `web_search`'s answer mode, list the sources the answer cited (title and URL)
+  and say plainly when none came back; the tool promised sources and showed none (engine/search-robust)
+- loop: `--until` / `--while` conditions on Windows run in Git Bash, the shell the bash tool runs, so a condition reads
+  the command line a bash tool call does; `cmd /C` only where Git Bash is missing (engine/windows-paths)
+- tool discovery: `tool_search` loads only the tools the query names well enough, and answers "no good match" with
+  the nearest names when none does; a query like "browser plan ask user" no longer loads an MCP server's unrelated
+  tools (engine/opus-fixes-d)
+- `enable_tools`: its description lists every bundle with the tools it adds and one line on what they are for, so
+  `vcc_recall`, `job` and `set_swarm_mode` say what loading them brings (engine/opus-fixes-d)
+- `todo`: a change (add, update, remove, set, clear) answers with the changed item and `3/7 done` instead of the whole
+  list; `list` still shows every item (engine/opus-fixes-d)
+- `recall`: a query found by a `path:`, `cmd:`, `tool:` or `role:` filter shows the part of the entry that matched,
+  not the start of it (engine/opus-fixes-d)
+
+## 2026-12-02
+
+- /loop: repeat a prompt until a condition holds (`--until`/`--while` command, bounds, stall detection); a timed-out
+  condition ends its whole process group (engine/loop)
+- side panel: main-area tab strip with one buffer per open file, collapsed rail bottom stack, empty tabs that name
+  what fills them, legends for Agents and Todo, keys go to the tab that was chosen (engine/side-ux, engine/integrate)
+- edit pane: syntax colours in view and edit mode; asks before dropping a dirty buffer (engine/edit-highlight)
+- models: models.dev fills itself in the background when there is no usable cache; offline shows one footer line
+- subagents: a worker gets every tool its agent file names; todo reaches children; one rule decides which model may
+  run a subagent
+- fixes: approval timeout closes only its own dialog, auth.json lock staleness, `/resume` Ctrl+D deletes the right
+  file, transcript scrollbar takes the mouse, collapsed rail answers every icon (engine/stabilize)
+- auto-verify: the note says the harness ran the tests, not the model
+
+## 2026-12-01
+
+- edit view (`ctrl+alt+e`, `F7`, `/edit`): a file pane in place of the transcript, with undo/redo and atomic save
+- side panel: Files tab is a tree with folder folding and language colours; Notes holds many notes
+  (`.spidair/notes/`), grouped today / this week / older; Agents shows a role glyph per run; Todo follows the agent
+- /resume: a panel of three tabs (this folder, all spidair sessions, sesync)
+- model panel: `ctrl+d` marks a model subagent-capable; the mark travels with the model
+- tools: core set of read, bash, edit and write; everything else dormant behind `tool_search`/`use_tool`
+- workspace brief: smaller; print runs (`-p`) send none, as Node
+- login: Antigravity finds its OAuth client and an existing login to import; llama-swap set up through `/login`
+- Windows: every child process runs in a Job Object, so a cancelled run takes its whole process tree
+- approvals and secret-guard dialogs nobody answers in 30 s are denied
+- usage: the footer names the window that resets soonest; OpenCode Go percentages read correctly
+
+## 2026-11-30
+
+- wave UI-1 (#28-#36): Nerd icons by default, Diagrams horizontal scroll, collapsible side panel (`Alt+\`), Files tab
+  outside git, workspace brief once per conversation as a chip, browser URL bar and `spidair browser setup`, external
+  provider processes, `/import-providers` and `spidair providers import`, Google providers (Antigravity, Vertex,
+  Gemini Enterprise adapter). Details: `docs/engine/waves/2026-11-30-ui-1-REPORT.md`
+- deps: sha2 0.11.2 (yanked) -> 0.11.3
+- provider: OpenCode requests carry the session header (every call failed with 400 without it)
+- headless compaction as Node; run profiles (`--profile`, `SPIDAIR_PROFILE`)
+- Windows build checked on every merge (`windows` gate step); Windows fixes from the Wine run; MCP broker over a
+  named pipe
+- crate split 1: spidair-boot, spidair-theme, spidair-config
+- `/import` via sesync, browser side-panel view and element picker
+
+## 2026-11-28 to 2026-11-29
+
+- the engine lands in `engine/`: types, agent loop, tools (read/write/edit/bash/grep/find/ls), Pi-compatible
+  sessions, TUI (editor, markdown, dialogs, footer, side panel), RPC mode, subagents with worktrees, web search,
+  compaction with recall, secret and command guards, MCP client, approvals and checkpoints, plan mode and hooks,
+  extension registry, Claude Pro/Max login, quality gates (`gate.sh fast`/`full`, budgets, coverage, mutants)
+
+## 2026-12-08
+- tui: Git tab commit graph can be drawn as a raster image (graph_image.rs, git-graph-trial example with --png; no UI switch yet) (engine/git-graph-image)
+- tui: git-graph-trial opens the Git tab's commit graph on a repository in the terminal: image column (kitty, sixel or half blocks) or text lanes, j/k scroll, q quits (engine/git-graph-image)
+- tui: images with alpha keep it on kitty terminals (transparent pictures in the Diagrams tab too, RGBA instead of RGB) (engine/git-graph-image)
+- tui: SPIDAIR_GIT_GRAPH=image draws the Git tab's commit graph as a picture beside the commit rows on kitty and sixel terminals; the default and terminals without pictures keep the text lanes (engine/git-graph-image)

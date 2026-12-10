@@ -1,0 +1,28 @@
+---
+source: crates/spidair-tui/src/panel/side/collapsed.rs
+expression: "snapshot_with(mode, 12, &main, current)"
+---
+│󰄽 
+│󰚩2
+│󱁉•
+│󰖟 
+│󰉖+
+│󰄵 
+│  
+│  
+│  
+│󱇪 
+│󰈙●
+│󰚩 
+--
+   
+ ^^
+   
+   
+   
+   
+   
+   
+   
+   
+ ^^

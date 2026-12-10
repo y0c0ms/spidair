@@ -1,0 +1,64 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}
+{"event":"input","payload":{"text":"look at the config","source":"interactive"}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"I will check the config next."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"I will check  the config next.\n"}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"I will check the config next."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"I will check the config next."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[{"type":"text","text":"I will check the config next."}]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"m1","toolName":"read","input":{"path":"config.json"}}}
+{"event":"tool_result","payload":{"toolCallId":"m1","toolName":"read","input":{},"content":[{"type":"text","text":"{}"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c0","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c0","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c1","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c1","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c2","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c2","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c3","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c3","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c4","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c4","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c5","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c5","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c6","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c6","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c7","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c7","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c8","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c8","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c9","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c9","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c10","toolName":"read","input":{"path":"a.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c10","toolName":"read","input":{},"content":[{"type":"text","text":"A"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"c11","toolName":"read","input":{"path":"b.txt"}}}
+{"event":"tool_result","payload":{"toolCallId":"c11","toolName":"read","input":{},"content":[{"type":"text","text":"B"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}

@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# spidair-engine quality gate. Copied to the engine repo as tools/gate.sh.
+#   gate.sh fast     every commit (pre-commit): fmt, clippy -D warnings, typos, size budgets (warn only unless
+#                    GATE_BUDGETS=strict), unit tests of the
+#                    changed crates and their reverse deps (tools/select_crates.py; the whole workspace when unsure)
+#   gate.sh full     before merge to main: a CHANGELOG.md line when engine/ changed, then fast's checks on the whole
+#                    workspace + all tests (one nextest run, with coverage), doc tests, deny, audit, machete, and the
+#                    side tabs' performance (tools/tab-perf.py gate)
+#   gate.sh nightly  full + cargo mutants on the core crates
+# The gemini browser code is behind the spidair-search `gemini` feature (off by default). fast builds, lints and tests
+# the scope with `--features spidair/gemini`. The spidair-search build without gemini (clippy, check, test) runs in full
+# only (merge runs full), so a non-gemini break in a commit's scope is caught before merge, not at pre-commit.
+# Every step prints one line; the script fails on the first failing step and names it.
+set -euo pipefail
+# Tests must never see git's env (incident 2026-11-28 13:04: a hook-inherited GIT_DIR made a test set core.bare=true).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+# Nor the engine's own runtime env: a worker runs the gate from inside a subagent child, whose depth/run/budget made
+# the setup tests believe they were a child (2026-12-05: 12 false failures on a green main).
+unset SPIDAIR_SUBAGENT_DEPTH SPIDAIR_SUBAGENT_RUN SPIDAIR_SUBAGENT_BUDGET SPIDAIR_RESTARTED SPIDAIR_RESTART_AGENT SPIDAIR_RESTART_REASON SPIDAIR_RESTART_TO SPIDAIR_RESTART_PREFLIGHT SPIDAIR_APPROVAL_MODE SPIDAIR_APPROVAL_GRANTS
+export PATH="$HOME/.cargo/bin:$PATH"
+cd "$(dirname "$0")/.."
+LEVEL=${1:-fast}
+case $LEVEL in fast|full|nightly) ;; *) echo "gate.sh: unknown level '$LEVEL' (fast | full | nightly)" >&2; exit 2;; esac
+step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
+  if out=$("$@" 2>&1); then  # a step that skipped part of its check says so on its own line (SKIPPED: ...)
+    skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
+    echo "ok ($((SECONDS - t))s)${skipped:+ $skipped}"
+  else echo "FAIL"; echo "$out" | tail -40; exit 1; fi; }
+
+changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.md (the rule is at the file's head)
+  local base=${GATE_BASE:-origin/main}
+  [ -z "$(git diff --no-renames --name-only "$base" -- . ':(exclude)CHANGELOG.md')" ] && return 0
+  git diff --quiet "$base" -- CHANGELOG.md || return 0
+  echo "engine/ changed since $base but engine/CHANGELOG.md did not: add a line under today's date (see the file's head)"
+  return 1
+}
+
+budgets() {  # production lines per crate vs tools/budgets.toml (tokei counts code only; tests/ and #[cfg(test)] excluded)
+  python3 - <<'EOF'
+import json, re, subprocess, sys, tomllib, pathlib
+b = tomllib.load(open("tools/budgets.toml", "rb"))
+def test_only(line):
+    """Whether `line` is a cfg attribute that requires `test`: `#[cfg(test)]`, or `all(...)` naming `test` (e.g.
+    `all(test, unix)`). `any(windows, test)` is not: that code is built for Windows outside tests, so it counts."""
+    m = re.match(r'#\[cfg\((.*)\)\]$', line.strip())
+    if not m: return False
+    pred = m.group(1).replace(" ", "")
+    return pred == "test" or (pred.startswith("all(") and re.search(r'\btest\b', pred) is not None and "not(" not in pred)
+def test_mod_files(path):
+    """Files declared as test-only modules in `path`: `#[cfg(test)]` then `mod x;` (optionally with #[path = "..."])."""
+    out = set(); lines = open(path, encoding="utf-8").read().splitlines()
+    for i, line in enumerate(lines):
+        if not test_only(line): continue
+        alt = None
+        for nxt in lines[i + 1:i + 4]:
+            t = nxt.strip()
+            m = re.match(r'#\[path\s*=\s*"([^"]+)"\]', t)
+            if m: alt = m.group(1); continue
+            m = re.match(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', t)
+            if m:
+                base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.parent / path.stem
+                out.add(((path.parent / alt) if alt else (base / f"{m.group(1)}.rs")).resolve())
+                out.add((base / m.group(1) / "mod.rs").resolve())
+            break
+    return out
+def prod_lines(path):
+    n = 0; skip = False; depth = 0
+    for line in open(path, encoding="utf-8"):
+        s = line.strip()
+        if not skip and test_only(s): skip = True; depth = 0; continue
+        if skip:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and ("}" in line or (s.endswith(";") and "{" not in line)): skip = False
+            continue
+        if s and not s.startswith("//"): n += 1
+    return n
+fails = []; total = 0
+for crate in sorted([*pathlib.Path("crates").iterdir(), *pathlib.Path("crates/ext").iterdir()]):  # crates/ext/* = gated layout
+    if not (crate / "Cargo.toml").exists(): continue
+    name = tomllib.load(open(crate / "Cargo.toml", "rb"))["package"]["name"]  # budgets are keyed by package name
+    n = 0
+    files = sorted((crate / "src").rglob("*.rs"))
+    tests_only = set().union(*(test_mod_files(f) for f in files)) if files else set()
+    for f in files:
+        if f.resolve() in tests_only: continue
+        k = prod_lines(f); n += k
+        if k > b["max_file_lines"]: fails.append(f"{f}: {k} lines > {b['max_file_lines']}")
+    total += n
+    lim = b["crates"].get(name)
+    if lim is None: fails.append(f"{name}: no budget in tools/budgets.toml")
+    elif n > lim: fails.append(f"{name}: {n} > {lim}")
+    print(f"{name} {n}/{lim}", file=sys.stderr)
+if total > b["total"]: fails.append(f"total {total} > {b['total']}")
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"]))
+ws = set(meta["workspace_members"])
+direct = {d["name"] for p in meta["packages"] if p["id"] in ws for d in p["dependencies"] if d.get("path") is None}
+# Line limits (crate, file, total) warn by default (operator 2026-11-29: they blocked too many commits while porting);
+# GATE_BUDGETS=strict makes them fail again. The dependency cap always fails.
+import os
+strict = os.environ.get("GATE_BUDGETS") == "strict"
+if len(direct) > b["max_dependencies_direct"]:
+    print(f"direct deps {len(direct)} > {b['max_dependencies_direct']}"); sys.exit(1)
+if fails and strict: print("\n".join(fails)); sys.exit(1)
+if fails: open(os.environ.get("GATE_BUDGET_WARN", "/dev/null"), "w").write("\n".join(fails) + "\n")
+EOF
+}
+
+git_env() {  # test code spawning git must drop GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (or env_clear) in the same chain
+  python3 - <<'EOF'
+import pathlib, re, sys
+spawn = re.compile(r'Command::new\(\s*(?:"git(?:\.exe)?"|\w*(?i:git)\w*)\s*\)')
+need = ['.env_remove("GIT_DIR")', '.env_remove("GIT_WORK_TREE")', '.env_remove("GIT_INDEX_FILE")']
+def test_spans(path, text):  # (start, end) offsets of test code in this file
+    if path.parts[3 if path.parts[1] == "ext" else 2] in ("tests", "benches") or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+        return [(0, len(text))]
+    spans = []
+    for m in re.finditer(r'#\[cfg\(test\)\]', text):
+        i = text.find("{", m.end()); semi = text.find(";", m.end())
+        if i < 0 or 0 <= semi < i: continue          # `#[cfg(test)] use ...;` or similar
+        depth = 0
+        for j in range(i, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[j], 0)
+            if depth == 0: spans.append((m.start(), j)); break
+    return spans
+bad = []
+for f in sorted(pathlib.Path("crates").glob("*/**/*.rs")):
+    text = f.read_text(encoding="utf-8"); spans = test_spans(f, text)
+    for m in spawn.finditer(text):
+        if not any(a <= m.start() < b for a, b in spans): continue
+        chain = re.sub(r'\s+', '', text[m.start():text.find(";", m.end())])
+        if ".env_clear()" not in chain and not all(n in chain for n in need):
+            bad.append(f"{f}:{text.count(chr(10), 0, m.start()) + 1}")
+if bad:
+    print("test code spawns git without dropping git's env (incident 13:04: hook GIT_DIR made a test write the live repo)")
+    print("fix: chain " + "".join(need) + " (or .env_clear()) onto the Command, e.g. in the crate's git test helper")
+    print("\n".join(bad)); sys.exit(1)
+EOF
+}
+
+pq_tls() {  # crypto policy: TLS must offer hybrid X25519+ML-KEM-768 -> rustls with the aws-lc-rs provider, never ring-only
+  cargo tree -i rustls --workspace >/dev/null 2>&1 || return 0          # no TLS in the build
+  cargo tree -i rustls --workspace -e features | grep -q 'rustls feature "aws_lc_rs"\|rustls feature "aws-lc-rs"' ||
+    { echo "rustls is built without aws-lc-rs: no post-quantum key exchange (see crypto-policy)"; return 1; }
+}
+
+coverage() {
+  # No sccache here: its worktree-independent keys (eb's SCCACHE_BASEDIRS) would restore instrumented rlibs whose
+  # coverage maps name another worktree's files, and those count as uncovered (2026-11-29: 161 files mapped elsewhere).
+  # The nextest output is kept: a failing test used to be invisible here (stdout went to /dev/null, and set -e does not
+  # stop a function called in an `||` context), nextest stopped at the first failure, and the report of half a run showed
+  # as 39 crates "below 80%" (merge gates under load, 2026-12-08). --no-fail-fast completes the run; a test failure is
+  # reported by name and fails the step.
+  local nlog="$TARGET/cov-nextest.log"
+  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --no-report >"$nlog" 2>&1; then
+    echo "coverage: the test run failed:" >&2
+    grep -E '^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed' "$nlog" | sort -u | head -20 >&2
+    return 1
+  fi
+  # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge
+  # though every test passed (merge gates 2026-12-06 and 12-07). Drop such files (a loaded machine kills a few), but fail when more than 20 are bad.
+  local pd bad total
+  pd=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata | head -1)
+  total=$(find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' | wc -l)
+  # ~6700 files: checked 8 at a time (one by one took ~2 min).
+  bad=$(find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' -print0 |
+    xargs -0 -r -n 64 -P 8 sh -c 'for f; do "$0" show "$f" >/dev/null 2>&1 || echo "$f"; done' "$pd")
+  if [ -n "$bad" ]; then
+    echo "$bad" | sed 's|.*/|coverage: dropped corrupt |' >&2
+    echo "$bad" | tr '\n' '\0' | xargs -0 rm -f
+    if [ "$(echo "$bad" | wc -l)" -gt 20 ]; then echo "coverage: $(echo "$bad" | wc -l) of $total profraw files corrupt" >&2; return 1; fi
+  fi
+  RUSTC_WRAPPER= cargo llvm-cov report --locked --json --summary-only --output-path "$TARGET/cov.json" >/dev/null
+  python3 - <<'EOF'
+import json, os, tomllib, collections, sys
+b = tomllib.load(open("tools/budgets.toml", "rb"))["coverage"]
+files = json.load(open(os.environ["TARGET"] + "/cov.json"))["data"][0]["files"]
+per = collections.defaultdict(lambda: [0, 0])
+for f in files:
+    parts = f["filename"].split("/crates/")
+    if len(parts) < 2: continue
+    c = parts[1].split("/"); c = "ext-" + c[1] if c[0] == "ext" else c[0]  # crates/ext/<x> = package ext-<x>
+    l = f["summary"]["lines"]
+    per[c][0] += l["covered"]; per[c][1] += l["count"]
+bad = [f"{c}: {100*cv/max(n,1):.1f}% < {b.get(c, b['default'])}%" for c, (cv, n) in per.items()
+       if n and 100 * cv / n < b.get(c, b["default"])]
+if bad: print("\n".join(bad)); sys.exit(1)
+EOF
+}
+
+mutants() {  # one output dir per crate (a shared mutants.out keeps only the last crate); score = sum over crates
+  rm -rf "$TARGET/mutants"; mkdir -p "$TARGET/mutants"
+  python3 -c 'import tomllib;print(" ".join(tomllib.load(open("tools/budgets.toml","rb"))["mutants"]["crates"]))' |
+    tr ' ' '\n' | while read -r c; do [ -d "crates/$c" ] || continue    # budgeted crate not written yet
+      cargo mutants -p "$c" --no-shuffle -j 2 --test-tool nextest --output "$TARGET/mutants/$c" >/dev/null || true; done
+  python3 - <<'EOF'
+import json, os, pathlib, tomllib, sys
+b = tomllib.load(open("tools/budgets.toml", "rb"))["mutants"]
+caught = missed = 0; per = []; bad = []
+for c in b["crates"]:
+    if not pathlib.Path("crates", c).is_dir(): continue
+    f = pathlib.Path(os.environ["TARGET"], "mutants", c, "mutants.out/outcomes.json")
+    if not f.exists(): bad.append(f"{c}: no outcomes (baseline failed?)"); continue
+    o = json.load(open(f)); k, n = o.get("caught", 0), o.get("missed", 0)
+    caught += k; missed += n
+    per.append(f"{c} {100 * k / (k + n):.1f}% ({n}/{k + n} missed)" if k + n else f"{c} n/a (0 mutants)")
+score = 100 * caught / (caught + missed) if caught + missed else 100.0
+print(f"mutation score {score:.1f}% ({missed} missed): " + ", ".join(per + bad))
+sys.exit(0 if score >= b["min_score"] and not bad else 1)
+EOF
+}
+
+# Build outputs (cov.json, mutants) go under the cargo target dir: eb sets a per-slot CARGO_TARGET_DIR.
+TARGET=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+export TARGET
+
+scope() {  # -p args of the crates this change touches plus their reverse deps; --workspace when unsure (select_crates.py)
+  # changes = working tree vs GATE_BASE (default origin/main; set GATE_BASE=HEAD to scope to uncommitted edits only)
+  local changed meta sel
+  changed=$({ git diff --no-renames --name-only "${GATE_BASE:-origin/main}" && git ls-files --full-name --others --exclude-standard; }) ||
+    { echo --workspace; return; }
+  meta=$(cargo metadata --format-version 1 --all-features) || { echo --workspace; return; }
+  sel=$(printf '%s\n' "$changed" | python3 tools/select_crates.py <(printf '%s' "$meta")) || sel=workspace
+  [ "$sel" = workspace ] && sel=--workspace
+  echo "$sel"
+}
+gemini() {  # gemini-on features for a scope: spidair/gemini whenever spidair is in it, else spidair-search's own
+  case " $1 " in *" -p spidair "*|*" --workspace "*) echo "--features spidair/gemini" ;; *" -p spidair-search "*) echo "--features spidair-search/gemini" ;; esac
+}
+SCOPE=--workspace
+if [ "$LEVEL" = fast ]; then SCOPE=$(scope); fi
+GEM=$(gemini "$SCOPE")
+printf '%-12s %s\n' scope "$SCOPE"
+
+[ "$LEVEL" = fast ] || step changelog changelog  # first, so a missing line fails in seconds, not after the build
+step fmt      cargo fmt --all --check
+step clippy   cargo clippy $SCOPE --all-targets --locked $GEM -- -D warnings
+if [ "$LEVEL" = full ]; then  # spidair-search without gemini: full only (fast skips it)
+  step clippy-nogemini cargo clippy -p spidair-search --all-targets --locked -- -D warnings
+  step check-nogemini cargo check -p spidair-search -p spidair --lib --bins --locked  # no dev-deps: they hide missing features
+  step clippy-tab-bench cargo clippy -p spidair-tui --all-targets --locked --features tab-bench -- -D warnings  # the render bench is behind this feature
+  # Windows: a unix-only import (nix, std::os::fd) once broke the Windows build and no step compiled for Windows.
+  # Off Windows the step needs the x86_64-pc-windows-gnu target (rustup target add) and mingw-w64 gcc.
+  if [ "$(uname -s)" = Linux ]; then
+    step windows cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu $GEM -- -D warnings
+  fi
+fi
+step typos    typos
+export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
+step budgets  budgets
+if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
+step git-env  git_env
+step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
+step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
+if [ "$LEVEL" = fast ]; then
+  step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM
+  # Release stop-ship gates: the request prefix stays byte-identical across a session (bundle loads, away mode on and
+  # off, a subagent load, a model switch and a compaction as the only allowed busts). A bust here is a stop-ship.
+  step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
+  step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
+  exit 0
+fi
+# Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the
+# gemini-on run never compiles spidair-search's non-gemini code paths, so this pass adds coverage it lacks.
+step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn
+step doctest  cargo test --workspace --doc --locked --features spidair/gemini
+step coverage coverage
+step deny     cargo deny check
+step pq-tls   pq_tls
+step audit    cargo audit --deny warnings
+step machete  cargo machete
+# Side tabs: the render bench (best of 3, release) and the idle pty check; budgets in tools/budgets.toml [perf].
+step tab-perf python3 tools/tab-perf.py gate
+[ "$LEVEL" = full ] && exit 0
+step mutants  mutants

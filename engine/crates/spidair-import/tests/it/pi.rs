@@ -1,0 +1,185 @@
+//! The Pi reader on fixture directories.
+
+use std::fs;
+use std::path::Path;
+
+use spidair_import::{Found, Harness, HarnessId, Paths, Secret, detect, read};
+
+const KEY: &str = "FAKE-KEY-PI-0001";
+const INLINE: &str = "FAKE-KEY-PI-INLINE-0002";
+
+fn paths(home: &Path) -> Paths {
+    let home = home.display().to_string();
+    Paths::from_env(&|k| (k == "HOME").then(|| home.clone()), false)
+}
+
+fn agent(home: &Path) -> std::path::PathBuf {
+    let d = home.join(".pi").join("agent");
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn pi(paths: &Paths) -> Harness {
+    match read(HarnessId::Pi, paths).unwrap() {
+        Found::Installed(h) => h,
+        Found::NotInstalled => panic!("Pi not found"),
+    }
+}
+
+fn fixture(home: &Path) {
+    let d = agent(home);
+    fs::write(
+        d.join("auth.json"),
+        format!(r#"{{"openai":{{"type":"api_key","key":"{KEY}"}},"anthropic":{{"type":"oauth","access":"x"}},"blank":{{"type":"api_key","key":" "}},"junk":5}}"#),
+    )
+    .unwrap();
+    fs::write(
+        d.join("models.json"),
+        format!(
+            r#"{{"providers":{{
+              "local":{{"baseUrl":"http://localhost:1/v1","api":"openai-completions","apiKey":"$LOCAL_KEY","weird":1,
+                       "models":[{{"id":"m1","extra":true,"contextWindow":8192}}]}},
+              "inline":{{"baseUrl":"http://x/v1","apiKey":"{INLINE}"}},
+              "cmd":{{"baseUrl":"http://y/v1","apiKey":"!pass show y"}},
+              "openai":{{"headers":{{"a":"b"}}}}
+            }}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn missing_dir_is_not_installed() {
+    let t = tempfile::tempdir().unwrap();
+    assert_eq!(read(HarnessId::Pi, &paths(t.path())).unwrap(), Found::NotInstalled);
+    fs::create_dir_all(t.path().join(".pi/agent")).unwrap();
+    assert_eq!(
+        read(HarnessId::Pi, &paths(t.path())).unwrap(),
+        Found::NotInstalled,
+        "dir without files"
+    );
+}
+
+#[test]
+fn reads_keys_oauth_and_endpoints() {
+    let t = tempfile::tempdir().unwrap();
+    fixture(t.path());
+    let h = pi(&paths(t.path()));
+    let ids: Vec<&str> = h.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["anthropic", "cmd", "inline", "local", "openai"]);
+    let row = |id: &str| h.rows.iter().find(|r| r.id == id).unwrap();
+    assert!(row("anthropic").oauth && row("anthropic").key.is_none());
+    assert_eq!(row("openai").key, Some(Secret(KEY.into())));
+    assert!(
+        row("openai").endpoint.is_none(),
+        "no baseUrl: a built-in override, not an endpoint"
+    );
+    assert_eq!(h.counts().summary(), "2 keys, 3 endpoints, 1 sign-in");
+    assert_eq!(h.source.len(), 2);
+}
+
+#[test]
+fn env_reference_stays_in_the_definition() {
+    let t = tempfile::tempdir().unwrap();
+    fixture(t.path());
+    let h = pi(&paths(t.path()));
+    let local = h.rows.iter().find(|r| r.id == "local").unwrap();
+    assert!(local.key.is_none());
+    let e = local.endpoint.as_ref().unwrap();
+    assert_eq!(e.base_url, "http://localhost:1/v1");
+    assert_eq!(e.definition["apiKey"], "$LOCAL_KEY");
+    let cmd = h.rows.iter().find(|r| r.id == "cmd").unwrap();
+    assert_eq!(cmd.endpoint.as_ref().unwrap().definition["apiKey"], "!pass show y");
+}
+
+#[test]
+fn literal_key_goes_to_key_and_never_stays_in_the_definition() {
+    let t = tempfile::tempdir().unwrap();
+    fixture(t.path());
+    let h = pi(&paths(t.path()));
+    let inline = h.rows.iter().find(|r| r.id == "inline").unwrap();
+    assert_eq!(inline.key, Some(Secret(INLINE.into())));
+    assert!(inline.endpoint.as_ref().unwrap().definition.get("apiKey").is_none());
+}
+
+#[test]
+fn harness_only_fields_are_dropped_and_listed_sorted() {
+    let t = tempfile::tempdir().unwrap();
+    fixture(t.path());
+    let h = pi(&paths(t.path()));
+    let local = h.rows.iter().find(|r| r.id == "local").unwrap();
+    assert_eq!(local.dropped, ["models.extra", "weird"]);
+    let def = &local.endpoint.as_ref().unwrap().definition;
+    assert!(def.get("weird").is_none());
+    assert_eq!(def["models"][0]["contextWindow"], 8192);
+    assert!(def["models"][0].get("extra").is_none());
+}
+
+#[test]
+fn byte_order_mark_is_tolerated() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    let mut body = vec![0xEF, 0xBB, 0xBF];
+    body.extend_from_slice(format!(r#"{{"openai":{{"type":"api_key","key":"{KEY}"}}}}"#).as_bytes());
+    fs::write(d.join("auth.json"), body).unwrap();
+    assert_eq!(pi(&paths(t.path())).counts().keys, 1);
+}
+
+#[test]
+fn only_models_json_counts_as_installed() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(agent(t.path()).join("models.json"), "{}").unwrap();
+    assert_eq!(pi(&paths(t.path())).counts().summary(), "nothing to import");
+}
+
+#[test]
+fn pi_agent_dir_override_is_used() {
+    let t = tempfile::tempdir().unwrap();
+    let custom = t.path().join("elsewhere");
+    fs::create_dir_all(&custom).unwrap();
+    fs::write(
+        custom.join("auth.json"),
+        format!(r#"{{"openai":{{"type":"api_key","key":"{KEY}"}}}}"#),
+    )
+    .unwrap();
+    let (home, dir) = (t.path().display().to_string(), custom.display().to_string());
+    let p = Paths::from_env(
+        &|k| match k {
+            "HOME" => Some(home.clone()),
+            "PI_CODING_AGENT_DIR" => Some(dir.clone()),
+            _ => None,
+        },
+        false,
+    );
+    assert_eq!(pi(&p).counts().keys, 1);
+}
+
+#[test]
+fn broken_json_is_an_error_naming_the_file_not_a_panic() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(agent(t.path()).join("auth.json"), format!("{{ \"k\": \"{KEY}\" ")).unwrap();
+    let err = read(HarnessId::Pi, &paths(t.path())).unwrap_err();
+    assert_eq!(err.to_string(), "Pi auth.json: not valid JSON");
+    assert!(!format!("{err:?}").contains(KEY));
+    let all = detect(&paths(t.path()));
+    assert!(all.iter().any(|(id, r)| *id == HarnessId::Pi && r.is_err()));
+    assert_eq!(all.len(), 5);
+}
+
+#[test]
+fn debug_and_summaries_never_show_a_key() {
+    let t = tempfile::tempdir().unwrap();
+    fixture(t.path());
+    let found = read(HarnessId::Pi, &paths(t.path())).unwrap();
+    let all = detect(&paths(t.path()));
+    let shown = format!(
+        "{found:?} {all:?} {} {}",
+        found.summary(),
+        Found::NotInstalled.summary()
+    );
+    for secret in [KEY, INLINE] {
+        assert!(!shown.contains(secret), "{secret} leaked");
+    }
+    assert!(shown.contains("Secret(***)"));
+    assert_eq!(Found::NotInstalled.summary(), "not installed");
+}

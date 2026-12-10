@@ -1,0 +1,85 @@
+[package]
+name = "spidair-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+stats_alloc = { workspace = true, optional = true }
+spidair-types.workspace = true
+spidair-anim.workspace = true
+spidair-text.workspace = true
+spidair-ask.workspace = true
+spidair-homelab.workspace = true
+spidair-subagents.workspace = true
+spidair-proctree.workspace = true
+spidair-session.workspace = true
+spidair-todo.workspace = true
+spidair-loop.workspace = true
+spidair-plan = { path = "../spidair-plan" }
+spidair-approve = { path = "../spidair-approve" }
+ratatui.workspace = true
+rat-text.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+unicode-width.workspace = true
+mermaid-text.workspace = true
+unicode-segmentation.workspace = true
+pulldown-cmark.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-bash.workspace = true
+tree-sitter-diff.workspace = true
+tree-sitter-md.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
+base64.workspace = true
+flate2.workspace = true
+image.workspace = true
+spidair-browser-view.workspace = true
+spidair-boot.workspace = true
+spidair-theme.workspace = true
+# The Notes tab's age sections: the note's last write and "now" as local calendar days (today / this week / older).
+# Already a workspace dependency (spidair-agent's usage-limit clock); no new package is added.
+time.workspace = true
+# The Files tab's contents search: the `ignore` walk and `grep-searcher` pair the grep tool already runs in process
+# when ripgrep is not on PATH (panel/files/search.rs). Both are workspace dependencies; no new package is added.
+ignore.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+
+# The unix event loop polls the terminal input, a SIGWINCH self-pipe and the channel's waker (app/run/inbox.rs).
+[target.'cfg(unix)'.dependencies]
+mio.workspace = true
+signal-hook.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The Windows clipboard's image (clipboard_image/windows.rs). clipboard-win makes the Win32 clipboard calls, so this crate
+# keeps forbidding unsafe. BSL-1.0 (deny.toml allows it).
+clipboard-win = "5.5"
+
+# The render bench's counting allocator (perf_tests.rs): only the `tab-bench` build has it, never the ordinary tests.
+[features]
+tab-bench = ["dep:stats_alloc"]
+
+[dev-dependencies]
+spidair-testkit.workspace = true
+proptest.workspace = true
+insta.workspace = true
+tempfile.workspace = true
+# `test-util` pauses the clock so the approval deadline is tested in milliseconds, not in 30 s.
+tokio = { workspace = true, features = ["rt", "test-util"] }
+
+# The draw budget reads the thread CPU clock (panel_browser_app); the wall clock counts the other tests.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["time"] }
+

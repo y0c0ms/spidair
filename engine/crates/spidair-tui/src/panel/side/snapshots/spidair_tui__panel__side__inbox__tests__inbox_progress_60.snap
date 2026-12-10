@@ -1,0 +1,21 @@
+---
+source: crates/spidair-tui/src/panel/side/inbox_tests.rs
+assertion_line: 216
+expression: "list_at(List::Progress, 60)"
+---
+answers¹  questions²  progress¹
+────────  ──────────  ━━━━━━━━━
+20:58 dictation errors 17 → 13 %
+
+19:42 2 TB drive repaired · 17 % used
+
+
+
+
+
+
+
+
+
+yesterday · 1 item ›
+f all days · ↑↓ scroll

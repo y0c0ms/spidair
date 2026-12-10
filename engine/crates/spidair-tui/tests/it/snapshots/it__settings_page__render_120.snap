@@ -1,0 +1,14 @@
+---
+source: crates/spidair-tui/tests/it/settings_page.rs
+expression: "text(&page.render(120, &Theme::default()))"
+---
+── Subagents ──
+  mode                       auto
+  parallel                   on
+── Panel ──
+› width                      999_
+── Actions ──
+  Save these as defaults
+width must be a number from 1 to 100, got "999"
+help of panel.width
+A width above 80 leaves little room for the transcript.

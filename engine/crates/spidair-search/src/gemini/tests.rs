@@ -1,0 +1,443 @@
+//! Pool tests: back-off bookkeeping without a browser, and the CDP driver against a local fixture page that mimics
+//! Gemini's DOM (`tests/fixtures/gemini/app.html`), run with the real headless Chrome (skipped when none is found).
+
+use std::time::Duration;
+
+use wiremock::matchers::{path, path_regex, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::with_sources;
+
+const FIXTURE: &str = include_str!("../../tests/fixtures/gemini/app.html");
+/// A sanitized copy of a live answer that cites pages with citation chips (see the file's header).
+const GROUNDED: &str = include_str!("../../tests/fixtures/gemini/answer-grounded.html");
+
+fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
+    Opts {
+        browser: None,
+        profile: profile.to_path_buf(),
+        tabs: 2,
+        base_url: base_url.to_owned(),
+        timeout: Duration::from_secs(15),
+        idle: Duration::from_secs(600),
+        cooldown: Duration::from_secs(60),
+    }
+}
+
+/// A fixture server and a pool on it; `None` (with a note) when no browser is installed.
+async fn fixture_pool(tweak: impl FnOnce(&mut Opts)) -> Option<(GeminiPool, MockServer, tempfile::TempDir)> {
+    if platform::find_browser(None).is_none() {
+        eprintln!("note: no Chrome/Chromium found, skipping the browser test");
+        return None;
+    }
+    let server = MockServer::start().await;
+    Mock::given(path_regex("^/app"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(FIXTURE, "text/html"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/grounded"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(GROUNDED, "text/html"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/hit"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path(), &server.uri());
+    tweak(&mut o);
+    Some((GeminiPool::with_opts(o), server, dir))
+}
+
+/// How many times the fixture page sent `question`.
+async fn hits(server: &MockServer, question: &str) -> usize {
+    let reqs = server.received_requests().await.unwrap_or_default();
+    let matcher = query_param("q", question);
+    reqs.iter().filter(|r| wiremock::Match::matches(&matcher, r)).count()
+}
+
+fn outcome(secs: f64) -> tab::Outcome {
+    tab::Outcome {
+        text: "a".into(),
+        sources: Vec::new(),
+        reset_secs: 0.0,
+        gemini_secs: secs,
+    }
+}
+
+#[tokio::test]
+async fn backoff_withholds_and_restores_permits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = GeminiPool::with_opts(opts(dir.path(), "http://127.0.0.1:9"));
+    let inner = &pool.inner;
+    for (i, secs) in [2.0, 2.0, 2.0, 9.0, 9.0, 9.0].into_iter().enumerate() {
+        inner.answered(&format!("q{i}"), outcome(secs), Instant::now());
+    }
+    assert_eq!(inner.lock().withheld, 1);
+    assert_eq!(pool.bench_stats().1, 1);
+    let permit = Arc::clone(&inner.slots).acquire_owned().await.unwrap();
+    inner.release(permit);
+    assert_eq!(
+        inner.slots.available_permits(),
+        1,
+        "the released permit was taken out of service"
+    );
+    for secs in [2.0, 2.0, 2.0] {
+        inner.answered("fast", outcome(secs), Instant::now());
+    }
+    assert_eq!(inner.slots.available_permits(), 2, "a fast window restores the tab");
+    assert_eq!(pool.bench_stats().2.len(), 9);
+    // Grow while a permit is still withheld cancels the withholding instead of adding one.
+    inner.lock().withheld = 1;
+    inner.lock().backoff = Backoff::new(2);
+    for secs in [2.0, 2.0, 2.0, 9.0, 9.0, 9.0, 2.0, 2.0, 2.0] {
+        inner.answered("again", outcome(secs), Instant::now());
+    }
+    assert_eq!(inner.lock().withheld, 1);
+}
+
+#[tokio::test]
+async fn no_browser_or_empty_question_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path(), "http://127.0.0.1:9");
+    o.browser = Some("/nonexistent/chrome".into());
+    let pool = GeminiPool::with_opts(o);
+    let cancel = CancelToken::new();
+    assert!(matches!(
+        pool.ask("hello", &cancel).await,
+        Err(SearchError::Unavailable(_))
+    ));
+    assert!(matches!(pool.ask("  ?? ", &cancel).await, Err(SearchError::Parse(_))));
+    pool.shutdown().await;
+    let cfg = SearchConfig::load(dir.path(), |_| None);
+    let pool = GeminiPool::new(&cfg);
+    assert_eq!(pool.inner.opts.tabs, 3);
+    assert_eq!(pool.inner.app_url(), "https://gemini.google.com/app");
+}
+
+#[test]
+fn shared_errors_keep_their_kind() {
+    let kinds = [
+        (SearchError::Timeout, "timed out"),
+        (SearchError::Cancelled, "cancelled"),
+        (SearchError::Blocked("x".into()), "blocked: x"),
+        (SearchError::Http("500".into()), "unavailable: http: 500"),
+    ];
+    for (e, want) in kinds {
+        assert_eq!(share(&Err(e)).unwrap_err().to_string(), want);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_carry_the_sources_they_cite() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let answer = pool.ask("Sources please", &cancel).await.unwrap();
+    let got: Vec<(&str, &str)> = answer
+        .sources
+        .iter()
+        .map(|s| (s.title.as_str(), s.url.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "Rust (programming language)",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+            ),
+            ("The Rust Programming Language", "https://doc.rust-lang.org/book/"),
+        ]
+    );
+    // A cached answer keeps them.
+    let again = pool.ask("sources please", &cancel).await.unwrap();
+    assert!(again.cached);
+    assert_eq!(again.sources, answer.sources);
+    // An answer that cites nothing has none, and its text says so.
+    let none = pool.ask("EMPTY please", &cancel).await.unwrap();
+    assert_eq!(none.sources, []);
+    assert!(with_sources(&none.text, &none.sources).ends_with("\n\nSources:\n(none came back with this answer)"));
+    pool.shutdown().await;
+}
+
+/// A live answer cites its pages through citation chips: the chips' titles are UI and must not leak into the answer's
+/// text, and the pages must come back from the chips' metadata (the response's sources list is empty on the real page).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grounded_answer_reports_its_chips_pages_and_no_chip_text() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let answer = pool.ask("GROUNDED release please", &cancel).await.unwrap();
+    assert_eq!(
+        answer.text,
+        "The latest stable release of the Rust programming language is Version 1.100.1.\n\nRelease Date: November \
+         27, 2026.",
+        "the chip titles stay out of the text"
+    );
+    assert!(!answer.text.contains("Example Documentation"), "{}", answer.text);
+    let got: Vec<(&str, &str)> = answer
+        .sources
+        .iter()
+        .map(|s| (s.title.as_str(), s.url.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Example Documentation", "https://example.test/rust/releases"),
+            ("Example Changelog", "https://example.test/rust/changelog"),
+        ],
+        "each chip's page, from its jslog metadata, with the #:~:text= fragment dropped"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_queue_cache_and_shared_asks() {
+    let Some((pool, server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let first = pool.ask("What is Rust?", &cancel).await.unwrap();
+    assert_eq!(first.text, "Answer to: What is Rust?");
+    assert!(!first.cached);
+    let again = pool.ask("  what is   RUST ", &cancel).await.unwrap();
+    assert!(again.cached);
+    assert_eq!(again.text, first.text);
+
+    // Four questions on two tabs (one waits in the queue), two of them identical (asked once).
+    let (a, b, c, d) = tokio::join!(
+        pool.ask("Shared question", &cancel),
+        pool.ask("shared question?", &cancel),
+        pool.ask("Third question", &cancel),
+        pool.ask("Fourth question", &cancel),
+    );
+    assert_eq!(a.unwrap().text, "Answer to: Shared question");
+    assert_eq!(b.unwrap().text, "Answer to: Shared question");
+    assert_eq!(c.unwrap().text, "Answer to: Third question");
+    assert_eq!(d.unwrap().text, "Answer to: Fourth question");
+    assert_eq!(hits(&server, "Shared question").await, 1);
+    assert_eq!(hits(&server, "shared question?").await, 0);
+
+    // The Copy button fallback when the answer element has no text.
+    assert_eq!(pool.ask("EMPTY please", &cancel).await.unwrap().text, "copied answer");
+    let (_, _, timings) = pool.bench_stats();
+    assert_eq!(timings.len(), 5);
+    pool.shutdown().await;
+    assert!(pool.inner.run.lock().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limit_text_blocks_and_pauses_the_pool() {
+    let Some((pool, server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let err = pool.ask("LIMIT me", &cancel).await.unwrap_err();
+    assert!(
+        matches!(&err, SearchError::Blocked(m) if m.contains("reached your limit")),
+        "{err}"
+    );
+    let err = pool.ask("Normal question", &cancel).await.unwrap_err();
+    assert!(matches!(&err, SearchError::Blocked(m) if m.contains("paused")), "{err}");
+    assert_eq!(hits(&server, "Normal question").await, 0);
+
+    pool.inner.lock().cooldown = Cooldown::new(Duration::ZERO);
+    let err = pool.ask("INLIMIT answer", &cancel).await.unwrap_err();
+    assert!(
+        matches!(&err, SearchError::Blocked(m) if m.contains("Something went wrong")),
+        "{err}"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_and_cancel_reset_the_tab() {
+    let Some((pool, _server, _dir)) = fixture_pool(|o| {
+        o.tabs = 1;
+        o.timeout = Duration::from_secs(3);
+    })
+    .await
+    else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    assert!(matches!(pool.ask("SLOW one", &cancel).await, Err(SearchError::Timeout)));
+    assert_eq!(
+        pool.ask("after timeout", &cancel).await.unwrap().text,
+        "Answer to: after timeout"
+    );
+
+    let stop = CancelToken::new();
+    let stopper = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stopper.cancel();
+    });
+    // The second ask waits behind the first (one tab) and is cancelled in the queue.
+    let (slow, queued) = tokio::join!(pool.ask("SLOW two", &stop), pool.ask("queued", &stop));
+    assert!(matches!(slow, Err(SearchError::Cancelled)));
+    assert!(matches!(queued, Err(SearchError::Cancelled)));
+    assert_eq!(
+        pool.ask("after cancel", &cancel).await.unwrap().text,
+        "Answer to: after cancel"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_browser_is_relaunched_and_idle_browser_closed() {
+    let Some((pool, _server, _dir)) = fixture_pool(|o| {
+        o.tabs = 1;
+        o.idle = Duration::from_secs(2);
+    })
+    .await
+    else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    pool.ask("before kill", &cancel).await.unwrap();
+    let pid = pool.bench_stats().0.unwrap();
+    std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        pool.ask("after kill", &cancel).await.unwrap().text,
+        "Answer to: after kill"
+    );
+    assert_ne!(pool.bench_stats().0, Some(pid), "a new browser runs");
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(pool.inner.run.lock().await.is_none(), "closed after the idle time");
+    assert_eq!(
+        pool.ask("after idle", &cancel).await.unwrap().text,
+        "Answer to: after idle"
+    );
+    pool.shutdown().await;
+}
+
+/// Free tabs, slot permits, and withheld permits, read without waiting for asks.
+async fn pool_state(pool: &GeminiPool) -> (usize, usize, usize) {
+    let free = pool.inner.run.lock().await.as_ref().map_or(0, |r| r.free.len());
+    let withheld = pool.inner.lock().withheld;
+    (free, pool.inner.slots.available_permits(), withheld)
+}
+
+/// Waits (bounded) until all `tabs` are free, all permits are back and nothing is withheld; returns the last state.
+async fn settle(pool: &GeminiPool, tabs: usize) -> (usize, usize, usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = pool_state(pool).await;
+        if state == (tabs, tabs, 0) || Instant::now() >= deadline {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Open page targets of the running browser (0 when none runs).
+async fn page_count(pool: &GeminiPool) -> usize {
+    let run = pool.inner.run.lock().await;
+    match run.as_ref() {
+        Some(r) => r.session.page_count().await,
+        None => 0,
+    }
+}
+
+/// Drops an ask on `question` while the fixture never answers it (a `SLOW` question), as a caller's timeout does.
+async fn drop_slow_ask(pool: &GeminiPool, question: &str) {
+    let cancel = CancelToken::new();
+    let dropped = tokio::time::timeout(Duration::from_millis(1500), pool.ask(question, &cancel)).await;
+    assert!(dropped.is_err(), "the SLOW ask answered before it was dropped");
+}
+
+/// Dropping an ask mid-answer (a future drop, not a cancel) must hand its tab and permit back to the pool, so the
+/// next asks still get both tabs and run side by side.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_ask_gives_its_tab_and_permit_back() {
+    let Some((pool, _server, _dir)) = fixture_pool(|o| o.tabs = 2).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    drop_slow_ask(&pool, "SLOW dropped").await;
+    assert_eq!(
+        settle(&pool, 2).await,
+        (2, 2, 0),
+        "(free tabs, permits, withheld) after the drop"
+    );
+
+    // Four distinct questions at once on two tabs. Observable: the pool's busy count (asks holding a tab) is sampled
+    // every 5 ms; it must reach 2, so both tabs served asks at the same time, and all four answers must come back.
+    let cancel = CancelToken::new();
+    let asks = async {
+        tokio::join!(
+            pool.ask("Concurrent one", &cancel),
+            pool.ask("Concurrent two", &cancel),
+            pool.ask("Concurrent three", &cancel),
+            pool.ask("Concurrent four", &cancel),
+        )
+    };
+    tokio::pin!(asks);
+    let mut max_busy = 0;
+    let (a, b, c, d) = loop {
+        tokio::select! {
+            done = &mut asks => break done,
+            () = tokio::time::sleep(Duration::from_millis(5)) => {
+                max_busy = max_busy.max(pool.inner.lock().busy);
+            }
+        }
+    };
+    assert_eq!(max_busy, 2, "both tabs served asks at the same time");
+    assert_eq!(a.unwrap().text, "Answer to: Concurrent one");
+    assert_eq!(b.unwrap().text, "Answer to: Concurrent two");
+    assert_eq!(c.unwrap().text, "Answer to: Concurrent three");
+    assert_eq!(d.unwrap().text, "Answer to: Concurrent four");
+    assert_eq!(settle(&pool, 2).await, (2, 2, 0));
+    pool.shutdown().await;
+}
+
+/// A dropped ask must not leave its page open in the browser: after the drop and four more asks the browser still has
+/// no more pages than before (the two warm tabs).
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_ask_leaves_no_extra_browser_page() {
+    let Some((pool, _server, _dir)) = fixture_pool(|o| o.tabs = 2).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    let before = page_count(&pool).await;
+    assert_eq!(before, 2, "the warm browser has one page per tab");
+    drop_slow_ask(&pool, "SLOW leak check").await;
+    assert_eq!(settle(&pool, 2).await, (2, 2, 0));
+    let cancel = CancelToken::new();
+    let (a, b, c, d) = tokio::join!(
+        pool.ask("Leak one", &cancel),
+        pool.ask("Leak two", &cancel),
+        pool.ask("Leak three", &cancel),
+        pool.ask("Leak four", &cancel),
+    );
+    for r in [a, b, c, d] {
+        r.unwrap();
+    }
+    assert_eq!(page_count(&pool).await, before, "no page leaked by the dropped ask");
+    pool.shutdown().await;
+}
+
+/// A tab handoff whose caller is dropped while it waits on the held run lock still lands (a cancelled job).
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_survives_a_dropped_caller() {
+    let Some((pool, _server, _dir)) = fixture_pool(|o| o.tabs = 1).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    let tab = pool.inner.take_tab().await.unwrap();
+    let guard = pool.inner.run.lock().await;
+    let dropped = tokio::time::timeout(Duration::from_millis(200), pool.inner.return_tab(tab)).await;
+    assert!(dropped.is_err());
+    drop(guard);
+    assert_eq!(settle(&pool, 1).await, (1, 1, 0), "(free tabs, permits, withheld)");
+    pool.shutdown().await;
+}

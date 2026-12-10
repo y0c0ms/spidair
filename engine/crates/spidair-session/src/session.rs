@@ -1,0 +1,1924 @@
+//! A session file: Pi's `SessionManager` (append-only JSONL tree, leaf pointer, branches, resume).
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::Value;
+use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
+use spidair_types::{Error, Extra, Message, Model, Result, ThinkingLevel, UserContent};
+
+use crate::context::{Context, ModelRef, current_system_message, iso_ms, project};
+use crate::entry::{
+    BranchSummaryEntry, CURRENT_VERSION, CompactionEntry, CustomEntry, CustomMessageEntry, Entry, MessageEntry,
+    ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
+};
+use crate::inbox::InboxTracker;
+use crate::index::{self, Kind, Line, Record};
+use crate::lock;
+use crate::log_hook::log_line;
+use crate::migrate::migrate_file;
+use crate::session_id::{new_session_id, session_file_name};
+
+/// What a host says once when a session stops being saved (see [`Session::is_detached`]). The detail of the failure is
+/// logged with it.
+pub const DETACHED_MESSAGE: &str =
+    "the session file was deleted or locked by another program; this session is no longer being saved";
+
+/// A compaction to append (see [`Session::append_compaction`]).
+#[derive(Debug, Clone, Default)]
+pub struct NewCompaction {
+    /// The summary text.
+    pub summary: String,
+    /// First entry kept after the summary; `None` keeps nothing.
+    pub first_kept_entry_id: Option<String>,
+    /// Context tokens before compaction.
+    pub tokens_before: u64,
+    /// Compactor specific data.
+    pub details: Option<Value>,
+    /// Usage of the summary request.
+    pub usage: Option<Value>,
+    /// True when an extension made the summary.
+    pub from_hook: Option<bool>,
+}
+
+/// The entries of a session's active path, read one at a time from its file (see [`Session::path_reader`]). Lines
+/// that are not entries are skipped, as on open: a resumed screen shows the conversation it can read.
+#[derive(Debug)]
+pub struct PathReader {
+    path: PathBuf,
+    /// Opened at the first entry that is on disk.
+    file: Option<File>,
+    /// Lines written here and not saved yet, for a session created in this run.
+    pending: Vec<u8>,
+    disk_len: u64,
+    /// Where each entry's line starts and how long it is, root first, and the one being read.
+    spans: Vec<(u64, u64)>,
+    next: usize,
+}
+
+impl Iterator for PathReader {
+    type Item = Entry;
+
+    fn next(&mut self) -> Option<Entry> {
+        while let Some(&(off, len)) = self.spans.get(self.next) {
+            self.next += 1;
+            let start = usize::try_from(off.saturating_sub(self.disk_len)).ok()?;
+            let bytes = if off >= self.disk_len {
+                let end = start.checked_add(usize::try_from(len).ok()?)?;
+                self.pending.get(start..end)?.to_vec()
+            } else {
+                let file = match &mut self.file {
+                    Some(file) => file,
+                    None => self.file.insert(File::open(&self.path).ok()?),
+                };
+                match index::read_at(file, off, len) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return None,
+                }
+            };
+            if let Ok(entry) = serde_json::from_slice(&bytes) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+}
+
+/// A session file found by [`Session::list`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    /// The file.
+    pub path: PathBuf,
+    /// The header of the file.
+    pub header: SessionHeader,
+    /// Last modification of the file.
+    pub modified: SystemTime,
+}
+
+/// An open session: the header and a light index of the entries; entry bodies stay in the file until read.
+#[derive(Debug)]
+pub struct Session {
+    path: PathBuf,
+    header: SessionHeader,
+    records: Vec<Record>,
+    by_id: HashMap<String, usize>,
+    pub(crate) leaf: Option<usize>,
+    /// Length of the file as written by us; lines at offsets past it are still in `pending`.
+    disk_len: u64,
+    /// Lines of a new session not written yet: Pi creates the file at the first user or assistant message.
+    pending: Vec<u8>,
+    on_disk: bool,
+    /// The file ends without a newline: the next append starts one.
+    needs_newline: bool,
+    /// Lines of the file that are not JSON (garbage, a torn write). Skipped; the file stays writable.
+    garbage: usize,
+    /// Lines that are JSON but not readable entries, and earlier entries with a repeated id. Skipped; while any, the
+    /// file is read-only (a newer spidair may have written it).
+    unknown: usize,
+    /// What the inbox capture remembers between the events of a run (see `inbox`).
+    pub(crate) inbox: InboxTracker,
+    /// The shared hold on the file while the session is open (see `lock`). `None` until the file exists.
+    hold: Option<File>,
+    /// A write to the file failed (it was deleted or locked by another program): nothing more is written to it.
+    detached: bool,
+}
+
+/// Pi's directory for the sessions of `cwd`: `<agent_dir>/sessions/--<cwd with / \ : as ->--`.
+pub fn default_session_dir(agent_dir: &Path, cwd: &Path) -> PathBuf {
+    let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = cwd.to_string_lossy();
+    let trimmed = cwd.strip_prefix(['/', '\\']).unwrap_or(&cwd);
+    let safe: String = trimmed
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c })
+        .collect();
+    agent_dir.join("sessions").join(format!("--{safe}--"))
+}
+
+/// The header of a session file: its first parsed line, which must be a `session` line. Garbage before it is
+/// skipped, as Pi does.
+fn read_header(path: &Path) -> Result<SessionHeader> {
+    let reader = BufReader::new(File::open(path)?);
+    for line in reader.split(b'\n') {
+        match index::parse_line(&line?, 0) {
+            Some(Line::Header(h)) => return Ok(*h),
+            Some(Line::Entry(_) | Line::SecondHeader) => break,
+            Some(Line::Garbage | Line::Unknown) | None => {}
+        }
+    }
+    Err(Error::Session(format!("not a session file: {}", path.display())))
+}
+
+/// Pi's name cleanup: every run of CR/LF becomes one space, then the ends are trimmed.
+pub(crate) fn sanitise_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut in_break = false;
+    for c in name.chars() {
+        if matches!(c, '\r' | '\n') {
+            if !in_break {
+                out.push(' ');
+            }
+            in_break = true;
+        } else {
+            in_break = false;
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// The header of a new session for `cwd`, with a fresh id and the current time.
+fn new_header(cwd: &Path, parent_session: Option<String>) -> Result<SessionHeader> {
+    let cwd = std::path::absolute(cwd)?;
+    Ok(SessionHeader {
+        kind: "session".into(),
+        version: Some(CURRENT_VERSION),
+        id: new_session_id(),
+        timestamp: now_iso(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        parent_session,
+        extra: Extra::new(),
+    })
+}
+
+/// The index record of the line `line` (with its newline) written at `off`: one rule for the file and the pending
+/// lines, as on open.
+fn indexed(line: &[u8], off: u64) -> Result<Record> {
+    match index::parse_line(&line[..line.len() - 1], off) {
+        Some(Line::Entry(record)) => Ok(record),
+        _ => Err(Error::Session("a written entry does not read back as an entry".into())),
+    }
+}
+
+/// Keeps the last record of each id (Pi's `byId` is last-wins); the kept records keep their order, so the last
+/// line stays the leaf. Returns the records and how many were dropped.
+fn dedupe(records: Vec<Record>) -> (Vec<Record>, usize) {
+    let mut last: HashMap<String, usize> = HashMap::with_capacity(records.len());
+    for (i, r) in records.iter().enumerate() {
+        last.insert(r.id.clone(), i);
+    }
+    let before = records.len();
+    let kept: Vec<Record> = records
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, r)| (last[&r.id] == i).then_some(r))
+        .collect();
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
+fn not_found(id: &str) -> Error {
+    Error::Session(format!("entry {id} not found"))
+}
+
+impl Session {
+    /// Starts a new session for `cwd` in `dir`. The file `<time>_<id>.jsonl` is written at the first user or
+    /// assistant message, like Pi.
+    pub fn create(dir: &Path, cwd: &Path) -> Result<Self> {
+        Self::create_with(dir, cwd, None)
+    }
+
+    /// [`Session::create`] with the header's `parentSession` set (a fork's link to its source file).
+    pub(crate) fn create_with(dir: &Path, cwd: &Path, parent_session: Option<String>) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let header = new_header(cwd, parent_session)?;
+        let name = session_file_name(&header.timestamp, &header.id);
+        Self::with_header(dir.join(name), header)
+    }
+
+    /// Starts a new session for `cwd` in the file `path` (`--session <path>` of a file that does not exist yet). The
+    /// file is written at the first user or assistant message, like [`Session::create`]; its parent directory is
+    /// made if missing.
+    pub fn create_at(path: &Path, cwd: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        Self::with_header(path.to_path_buf(), new_header(cwd, None)?)
+    }
+
+    /// An unsaved session at `path` whose only pending line is `header`.
+    fn with_header(path: PathBuf, header: SessionHeader) -> Result<Self> {
+        let mut pending = serde_json::to_vec(&header)?;
+        pending.push(b'\n');
+        Ok(Self {
+            path,
+            header,
+            records: Vec::new(),
+            by_id: HashMap::new(),
+            leaf: None,
+            disk_len: 0,
+            pending,
+            on_disk: false,
+            needs_newline: false,
+            garbage: 0,
+            unknown: 0,
+            inbox: InboxTracker::default(),
+            hold: None,
+            detached: false,
+        })
+    }
+
+    /// Opens an existing session file; the leaf is its last entry. Old format versions are migrated in place.
+    pub fn open(path: &Path) -> Result<Self> {
+        let header = read_header(path)?;
+        let version = header.version.unwrap_or(1);
+        if version < CURRENT_VERSION {
+            // The rewrite replaces the file, so no session may have it open.
+            let claim = lock::claim(path)?.ok_or_else(|| {
+                Error::Session(format!(
+                    "this session is open in a running spidair; not changed ({})",
+                    path.display()
+                ))
+            })?;
+            migrate_file(path, version)?;
+            let _ = fs::remove_file(index::index_path(path));
+            drop(claim);
+        }
+        let hold = lock::hold(path)?;
+        let loaded = index::load(path);
+        let exact = loaded.as_ref().is_some_and(|(_, exact)| *exact);
+        let (mut header, mut records, mut garbage, mut unknown, from) = match loaded {
+            Some((idx, _)) => (Some(idx.header), idx.records, idx.garbage, idx.unknown, idx.covered),
+            None => (None, Vec::new(), 0, 0, 0),
+        };
+        let tail = index::scan(path, from)?;
+        if from == 0 {
+            header = tail.header;
+        }
+        let header = header.ok_or_else(|| Error::Session(format!("not a session file: {}", path.display())))?;
+        records.extend(tail.records);
+        garbage += tail.garbage;
+        unknown += tail.unknown;
+        // The index keeps the raw records and the counts, so duplicates are found again on every open.
+        if !exact {
+            // A side file: when it cannot be written the next open scans the session again, and the open is not failed.
+            if let Err(e) = index::save(path, &header, &records, tail.covered, garbage, unknown) {
+                log_line(&format!("session index of {} not saved: {e}", path.display()));
+            }
+        }
+        let (records, duplicates) = dedupe(records);
+        let garbage = usize::try_from(garbage).unwrap_or(usize::MAX);
+        let unknown = usize::try_from(unknown)
+            .unwrap_or(usize::MAX)
+            .saturating_add(duplicates);
+        let by_id = records.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect();
+        Ok(Self {
+            path: path.to_path_buf(),
+            header,
+            leaf: records.len().checked_sub(1),
+            records,
+            by_id,
+            // The bytes the records cover, not the file size now: another writer may append between the scan and a stat,
+            // and those lines would then look read when they were never indexed (catch_up would skip them).
+            disk_len: tail.covered,
+            pending: Vec::new(),
+            on_disk: true,
+            needs_newline: tail.partial,
+            garbage,
+            unknown,
+            inbox: InboxTracker::default(),
+            hold: Some(hold),
+            detached: false,
+        })
+    }
+
+    /// Session files in `dir` with a valid header, most recently modified first.
+    pub fn list(dir: &Path) -> Result<Vec<SessionInfo>> {
+        let mut out = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let path = item?.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let (Ok(header), Ok(meta)) = (read_header(&path), fs::metadata(&path)) else {
+                continue;
+            };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push(SessionInfo { path, header, modified });
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.modified));
+        Ok(out)
+    }
+
+    /// A new session for `cwd` in `dir` that starts on `model` at `thinking` (Pi records both at the start of every
+    /// session): the model and thinking level entries are written with the first message, like the rest.
+    pub fn start(dir: &Path, cwd: &Path, model: &Model, thinking: ThinkingLevel) -> Result<Self> {
+        let mut session = Self::create(dir, cwd)?;
+        session.append_model_change(&model.provider, &model.id)?;
+        session.append_thinking_level_change(thinking)?;
+        Ok(session)
+    }
+
+    /// The session file in `dir` whose id is `id`.
+    pub fn find(dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+        Ok(Self::list(dir)?
+            .into_iter()
+            .find(|info| info.header.id == id)
+            .map(|info| info.path))
+    }
+
+    /// The text of the first user message of the session file at `path` (the label of a session list); `None`
+    /// when it has none. Only the lines up to that message are read.
+    pub fn first_user_text(path: &Path) -> Result<Option<String>> {
+        let reader = BufReader::new(File::open(path)?);
+        for line in reader.lines() {
+            let Ok(Entry::Message(entry)) = serde_json::from_str::<Entry>(&line?) else {
+                continue;
+            };
+            if let Message::User(user) = entry.message {
+                return Ok(Some(user.content.text()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Opens the most recent session in `dir`, or starts a new one for `cwd` when there is none.
+    pub fn continue_recent(dir: &Path, cwd: &Path) -> Result<Self> {
+        let recent = if dir.is_dir() {
+            Self::list(dir)?.into_iter().next()
+        } else {
+            None
+        };
+        match recent {
+            Some(info) => Self::open(&info.path),
+            None => Self::create(dir, cwd),
+        }
+    }
+
+    /// The session file (it may not exist yet, see [`Session::create`]).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The session id.
+    pub fn id(&self) -> &str {
+        &self.header.id
+    }
+
+    /// The working directory recorded in the header.
+    pub fn cwd(&self) -> &str {
+        &self.header.cwd
+    }
+
+    /// The header line.
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
+    }
+
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// True when the session has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// The id of the current leaf (the parent of the next entry).
+    pub fn leaf_id(&self) -> Option<&str> {
+        self.leaf.map(|i| self.records[i].id.as_str())
+    }
+
+    /// Lines that are not JSON (garbage, a torn write), counted when the file was read. They are never rewritten, and
+    /// they do not make the file read-only.
+    pub fn garbage_lines(&self) -> usize {
+        self.garbage
+    }
+
+    /// Lines that are JSON but not readable entries (an unknown kind, a known kind without its fields, an entry without
+    /// an id), and earlier entries with a repeated id. They are never rewritten.
+    pub fn unknown_lines(&self) -> usize {
+        self.unknown
+    }
+
+    /// True when the file has unknown lines: every write fails (moving the leaf still works).
+    pub fn is_read_only(&self) -> bool {
+        self.unknown > 0
+    }
+
+    /// Fails while the file has unknown lines, so that appending never changes what is in it.
+    fn ensure_writable(&self) -> Result<()> {
+        if self.unknown == 0 {
+            return Ok(());
+        }
+        Err(Error::Session(format!(
+            "read-only: {} unknown line(s) in {}; they are kept as they are",
+            self.unknown,
+            self.path.display()
+        )))
+    }
+
+    /// Moves the leaf to `id`: the next entry starts a branch there.
+    pub fn branch(&mut self, id: &str) -> Result<()> {
+        self.leaf = Some(*self.by_id.get(id).ok_or_else(|| not_found(id))?);
+        Ok(())
+    }
+
+    /// Moves the leaf to `from` (`None`: before the first entry) and appends a summary of the branch left
+    /// behind (Pi's `branchWithSummary`). Returns the summary entry id.
+    pub fn branch_with_summary(&mut self, from: Option<&str>, summary: &str, details: Option<Value>) -> Result<String> {
+        self.ensure_writable()?;
+        let target = from
+            .map(|id| self.by_id.get(id).copied().ok_or_else(|| not_found(id)))
+            .transpose()?;
+        let from_id = self.leaf_id().unwrap_or("root").to_owned();
+        self.leaf = target;
+        self.append(|id, parent_id, timestamp| {
+            Entry::BranchSummary(BranchSummaryEntry {
+                id,
+                parent_id,
+                timestamp,
+                from_id: Some(from_id),
+                summary: summary.to_owned(),
+                details,
+                usage: None,
+                from_hook: None,
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Id, parent (the leaf) and timestamp of the next entry.
+    fn ids(&self) -> (String, Option<String>, String) {
+        let id = new_entry_id_unique(|id| self.by_id.contains_key(id));
+        (id, self.leaf_id().map(str::to_owned), now_iso())
+    }
+
+    /// Appends a message as a child of the leaf; returns its id.
+    pub fn append_message(&mut self, message: Message) -> Result<String> {
+        self.append(|id, parent_id, timestamp| {
+            Entry::Message(MessageEntry {
+                id,
+                parent_id,
+                timestamp,
+                message,
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Records a model switch.
+    pub fn append_model_change(&mut self, provider: &str, model_id: &str) -> Result<String> {
+        self.append(|id, parent_id, timestamp| {
+            Entry::ModelChange(ModelChangeEntry {
+                id,
+                parent_id,
+                timestamp,
+                provider: provider.to_owned(),
+                model_id: model_id.to_owned(),
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Records a thinking level switch.
+    pub fn append_thinking_level_change(&mut self, level: ThinkingLevel) -> Result<String> {
+        self.append(|id, parent_id, timestamp| {
+            Entry::ThinkingLevelChange(ThinkingLevelChangeEntry {
+                id,
+                parent_id,
+                timestamp,
+                thinking_level: Some(level.as_str().to_owned()),
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Records the session's name (Pi's `appendSessionInfo`): line breaks become spaces, runs of them one space, and
+    /// the ends are trimmed. Returns the entry id.
+    pub fn append_session_info(&mut self, name: &str) -> Result<String> {
+        let name = sanitise_name(name);
+        self.append(|id, parent_id, timestamp| {
+            Entry::SessionInfo(SessionInfoEntry {
+                id,
+                parent_id,
+                timestamp,
+                name: Some(name),
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// A new empty session in the same directory, for the same working directory (Pi's `newSession`). Like any new
+    /// session, its file is written with its first message.
+    pub fn next_session(&self) -> Result<Self> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        Self::create(dir, Path::new(&self.header.cwd))
+    }
+
+    /// Appends a compaction. Like Pi, it stores the current system prompt state so the compacted context still
+    /// starts with it.
+    pub fn append_compaction(&mut self, c: NewCompaction) -> Result<String> {
+        let system = current_system_message(&self.build_context()?.messages);
+        self.append(move |id, parent_id, timestamp| {
+            let system_message = system.map(|mut s| {
+                s.timestamp = iso_ms(&timestamp);
+                Message::System(s)
+            });
+            Entry::Compaction(CompactionEntry {
+                first_kept_entry_id: c.first_kept_entry_id.unwrap_or_else(|| id.clone()),
+                id,
+                parent_id,
+                timestamp,
+                summary: c.summary,
+                tokens_before: c.tokens_before,
+                details: c.details,
+                usage: c.usage,
+                from_hook: c.from_hook,
+                system_message,
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Appends extension state that the model never sees (Pi's `appendCustomEntry`).
+    pub fn append_custom(&mut self, custom_type: &str, data: Option<Value>) -> Result<String> {
+        self.append(|id, parent_id, timestamp| {
+            Entry::Custom(CustomEntry {
+                custom_type: custom_type.to_owned(),
+                data,
+                id,
+                parent_id,
+                timestamp,
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Appends an extension message that the model sees (Pi's `appendCustomMessageEntry`).
+    pub fn append_custom_message(
+        &mut self,
+        custom_type: &str,
+        content: UserContent,
+        display: bool,
+        details: Option<Value>,
+    ) -> Result<String> {
+        self.append_custom_message_at(custom_type, content, display, details, now_ms())
+    }
+
+    /// [`Session::append_custom_message`] with the entry's timestamp `at_ms` (Unix ms) instead of the time of the
+    /// write. A live custom message keeps its own timestamp, so the context rebuilt from the session has the same
+    /// messages as the agent (compaction compares them). The timestamp is written with the millisecond precision of
+    /// [`iso_timestamp`], so it reads back as `at_ms`.
+    pub fn append_custom_message_at(
+        &mut self,
+        custom_type: &str,
+        content: UserContent,
+        display: bool,
+        details: Option<Value>,
+        at_ms: u64,
+    ) -> Result<String> {
+        self.append(|id, parent_id, _| {
+            Entry::CustomMessage(CustomMessageEntry {
+                custom_type: custom_type.to_owned(),
+                content: Some(content),
+                display: Some(display),
+                details,
+                id,
+                parent_id,
+                timestamp: iso_timestamp(at_ms),
+                extra: Extra::new(),
+            })
+        })
+    }
+
+    /// Appends the entry `make` builds from its id, its parent (the leaf) and its timestamp, and makes it the leaf.
+    /// On a file the exclusive lock of the file is held from the catch-up to the append and its rescan, so handles on
+    /// one session (two panes) take turns: each parents its entry on what the other appended before it.
+    pub(crate) fn append(&mut self, make: impl FnOnce(String, Option<String>, String) -> Entry) -> Result<String> {
+        self.ensure_writable()?;
+        if self.detached {
+            return Err(Error::Session(DETACHED_MESSAGE.into()));
+        }
+        if !self.on_disk {
+            let (id, parent_id, timestamp) = self.ids();
+            return self.write_pending(&make(id, parent_id, timestamp));
+        }
+        let written = self.append_to_file(make);
+        if let Err(e) = &written {
+            self.detached = true;
+            return Err(Error::Session(format!("append to {}: {e}", self.path.display())));
+        }
+        written
+    }
+
+    /// The append to the file of an existing session, under the file's exclusive lock. The catch-up and the rescan read
+    /// through the locked handle: on Windows a locked byte range cannot be read through another handle.
+    fn append_to_file(&mut self, make: impl FnOnce(String, Option<String>, String) -> Entry) -> Result<String> {
+        let mut file = open_session_file(&self.path)?;
+        file.lock()?;
+        let written = self.catch_up(&mut file).and_then(|()| {
+            let (id, parent_id, timestamp) = self.ids();
+            // The entry may keep an id of its own (a branch copies entries): its id is the one to find in the file.
+            let entry = make(id, parent_id, timestamp);
+            let id = entry.id().to_owned();
+            let mut line = serde_json::to_vec(&entry)?;
+            line.push(b'\n');
+            self.write_to_file(&mut file, &id, &line)
+        });
+        let unlocked = file.unlock();
+        let id = written?;
+        unlocked?;
+        Ok(id)
+    }
+
+    /// Whether a failed write has ended the saving of this session: its file was deleted or locked by another program.
+    /// Nothing more is written to it; the conversation it holds is still in memory.
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
+
+    /// Keeps `entry` pending (its file is created with the first user or assistant message) and makes it the leaf.
+    fn write_pending(&mut self, entry: &Entry) -> Result<String> {
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        let id = entry.id().to_owned();
+        let off = self.disk_len + self.pending.len() as u64;
+        let record = indexed(&line, off)?;
+        self.pending.extend_from_slice(&line);
+        let conversation =
+            matches!(entry, Entry::Message(m) if matches!(m.message, Message::User(_) | Message::Assistant(_)));
+        let flushed = if conversation { self.flush() } else { Ok(()) };
+        if let Err(e) = flushed {
+            self.pending.truncate(self.pending.len() - line.len());
+            return Err(e);
+        }
+        self.by_id.insert(id.clone(), self.records.len());
+        self.leaf = Some(self.records.len());
+        self.records.push(record);
+        Ok(id)
+    }
+
+    /// Appends `line` (one entry with its newline) through the locked `file`, then reads back what is there from before
+    /// the write: a torn last line is sealed by a newline first, and the entry's own record comes from the file.
+    fn write_to_file(&mut self, file: &mut File, id: &str, line: &[u8]) -> Result<String> {
+        let before = self.disk_len;
+        file.seek(SeekFrom::End(0))?;
+        if self.needs_newline {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(line)?;
+        let tail = index::scan_file(file, before)?;
+        self.leaf = self.absorb(tail, Some(id))?;
+        Ok(id.to_owned())
+    }
+
+    /// Reads what other handles appended to the file since this one last read it. The leaf moves to the new last entry
+    /// only when it was at the end: a branch of this handle stays where it is.
+    fn catch_up(&mut self, file: &mut File) -> Result<()> {
+        if !self.on_disk || file.metadata()?.len() <= self.disk_len {
+            return Ok(());
+        }
+        let at_end = self.leaf == self.records.len().checked_sub(1);
+        let before = self.records.len();
+        let tail = index::scan_file(file, self.disk_len)?;
+        self.absorb(tail, None)?;
+        if at_end && self.records.len() > before {
+            self.leaf = self.records.len().checked_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Adds the entries `tail` read from the file to the index, in file order. Returns the index of `own` (the entry
+    /// this handle wrote), which must be among them.
+    fn absorb(&mut self, tail: index::Scan, own: Option<&str>) -> Result<Option<usize>> {
+        let mut found = None;
+        for rec in tail.records {
+            if own == Some(rec.id.as_str()) {
+                found = Some(self.records.len());
+            }
+            self.by_id.insert(rec.id.clone(), self.records.len());
+            self.records.push(rec);
+        }
+        self.garbage += usize::try_from(tail.garbage).unwrap_or(usize::MAX);
+        self.unknown += usize::try_from(tail.unknown).unwrap_or(usize::MAX);
+        self.disk_len = tail.covered;
+        self.needs_newline = tail.partial;
+        match own {
+            Some(id) if found.is_none() => Err(Error::Session(format!("entry {id} is not in {}", self.path.display()))),
+            _ => Ok(found),
+        }
+    }
+
+    /// Creates the file with the pending lines.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let hold = lock::hold(&self.path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&self.path)?;
+        file.write_all(&self.pending)?;
+        self.disk_len += self.pending.len() as u64;
+        self.pending.clear();
+        self.on_disk = true;
+        self.hold = Some(hold);
+        Ok(())
+    }
+
+    /// Writes the lines of a new session that are still pending, so the file holds everything appended so far (Pi
+    /// creates the file at the first user or assistant message). A no-op once the file exists: every later append
+    /// opens the file itself, so there is no buffer left to flush. Called before a restart hands the session over.
+    pub fn flush_pending(&mut self) -> Result<()> {
+        if self.on_disk || self.pending.is_empty() {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Record indices from the root to the leaf (Pi's `getBranch`).
+    pub(crate) fn path_indices(&self) -> Vec<usize> {
+        self.path_to(self.leaf)
+    }
+
+    /// The record index of entry `id`.
+    pub(crate) fn index_of(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    /// Writes the lines still pending as a new file, unless the file exists.
+    pub(crate) fn save_new(&mut self) -> Result<()> {
+        if self.on_disk {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Record indices from the root to `leaf` (Pi's `getBranch` of that entry).
+    pub(crate) fn path_to(&self, leaf: Option<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cur = leaf;
+        while let Some(i) = cur {
+            if out.len() > self.records.len() {
+                break; // a parent cycle in a hand-edited file
+            }
+            out.push(i);
+            cur = self.records[i].parent.as_ref().and_then(|p| self.by_id.get(p)).copied();
+        }
+        out.reverse();
+        out
+    }
+
+    /// Reads and parses the entries at `indices`.
+    pub(crate) fn load(&self, indices: &[usize]) -> Result<Vec<Entry>> {
+        let mut file = None;
+        indices
+            .iter()
+            .map(|&i| {
+                let r = &self.records[i];
+                let bytes = if r.off >= self.disk_len {
+                    let start = usize::try_from(r.off - self.disk_len).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(usize::try_from(r.len).unwrap_or(usize::MAX));
+                    self.pending.get(start..end).ok_or_else(|| not_found(&r.id))?.to_vec()
+                } else {
+                    let f = match &mut file {
+                        Some(f) => f,
+                        None => file.insert(File::open(&self.path)?),
+                    };
+                    index::read_at(f, r.off, r.len)?
+                };
+                Ok(serde_json::from_slice(&bytes)?)
+            })
+            .collect()
+    }
+
+    /// The entry with `id`.
+    pub fn entry(&self, id: &str) -> Result<Entry> {
+        let i = *self.by_id.get(id).ok_or_else(|| not_found(id))?;
+        Ok(self.load(&[i])?.remove(0))
+    }
+
+    /// Every entry of the file in order (Pi's `getEntries`): not only the active path.
+    pub fn entries(&self) -> Result<Vec<Entry>> {
+        let all: Vec<usize> = (0..self.records.len()).collect();
+        self.load(&all)
+    }
+
+    /// Record indices of the entries of `kind`, in file order.
+    pub(crate) fn indices_of(&self, kind: &Kind) -> Vec<usize> {
+        (0..self.records.len())
+            .filter(|&i| self.records[i].kind == *kind)
+            .collect()
+    }
+
+    /// The entries from the root to the leaf.
+    pub fn path_entries(&self) -> Result<Vec<Entry>> {
+        self.load(&self.path_indices())
+    }
+
+    /// The entries of the active path that a resume reads by name, in path order: the tool results of `tools`, the custom
+    /// entries of `customs`, and the compactions when `compactions`. The index picks them, so the other lines of the file
+    /// are never parsed (a 64 MB branch of tool output costs the same as its few named lines).
+    pub fn path_named(&self, tools: &[&str], customs: &[&str], compactions: bool) -> Result<Vec<Entry>> {
+        let named: Vec<usize> = self
+            .path_indices()
+            .into_iter()
+            .filter(|&i| match &self.records[i].kind {
+                Kind::ToolResult { tool } => tools.contains(&tool.as_str()),
+                Kind::Custom { custom_type } => customs.contains(&custom_type.as_str()),
+                Kind::Compaction { .. } => compactions,
+                _ => false,
+            })
+            .collect();
+        self.load(&named)
+    }
+
+    /// The entries from the root to the leaf, read one at a time (see [`PathReader`]): what a resume shows and
+    /// restores from a session reads them as it goes, so a file of 64 MB is never a `Vec` of every parsed entry.
+    pub fn path_reader(&self) -> PathReader {
+        let spans = self
+            .path_indices()
+            .into_iter()
+            .map(|i| (self.records[i].off, self.records[i].len))
+            .collect();
+        PathReader {
+            path: self.path.clone(),
+            file: None,
+            pending: self.pending.clone(),
+            disk_len: self.disk_len,
+            spans,
+            next: 0,
+        }
+    }
+
+    /// True when a context edit or a compaction follows the last usable assistant usage on the active path (the
+    /// `context_edit` and `compaction` entries that invalidate it, Pi's `estimateProjectedContextTokens`). Then Pi
+    /// estimates the whole context instead of counting from that usage. Reads the in-memory index only.
+    pub fn context_edit_follows_usage(&self) -> bool {
+        let mut last_usable = None;
+        let mut last_invalidating = None;
+        for (pos, &i) in self.path_indices().iter().enumerate() {
+            match &self.records[i].kind {
+                Kind::Assistant { usable: true, .. } => last_usable = Some(pos),
+                Kind::ContextEdit | Kind::Compaction { .. } => last_invalidating = Some(pos),
+                _ => {}
+            }
+        }
+        last_invalidating.is_some_and(|c| last_usable.is_none_or(|u| c > u))
+    }
+
+    /// The path position of the last compaction, and of its first kept entry when that entry is on the path before it.
+    fn last_compaction(&self, path: &[usize]) -> Option<(usize, Option<usize>)> {
+        path.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(pos, &i)| match &self.records[i].kind {
+                Kind::Compaction { first_kept } => {
+                    let kept = path[..pos].iter().position(|&j| self.records[j].id == *first_kept);
+                    Some((pos, kept))
+                }
+                _ => None,
+            })
+    }
+
+    /// The path position where the context starts: the first kept entry of the last compaction, else the compaction
+    /// itself, else the root. Index only: nothing is parsed.
+    pub fn context_start(&self) -> usize {
+        let path = self.path_indices();
+        self.last_compaction(&path).map_or(0, |(c, kept)| kept.unwrap_or(c))
+    }
+
+    /// The entries of the active path from path position `from` on (see [`Session::context_start`]): what
+    /// [`Session::context_of`] needs, so the entries before a compaction are not parsed.
+    pub fn path_from(&self, from: usize) -> Result<Vec<Entry>> {
+        let path = self.path_indices();
+        self.load(&path[from.min(path.len())..])
+    }
+
+    /// What the agent resumes with (Pi's `buildSessionContext`): the messages of the active path from the last
+    /// compaction on (its summary, then the kept entries), plus the model and thinking level of the path.
+    pub fn build_context(&self) -> Result<Context> {
+        let from = self.context_start();
+        let branch = self.path_from(from)?;
+        self.context_of(&branch, from)
+    }
+
+    /// The context of `branch`: the active path's entries from path position `from` on, as [`Session::path_from`]
+    /// reads them. A caller that needs the whole branch too (the transcript replay) reads it once from 0 and passes
+    /// it here, so the file is parsed once for both.
+    pub fn context_of(&self, branch: &[Entry], from: usize) -> Result<Context> {
+        let path = self.path_indices();
+        debug_assert_eq!(
+            branch.len(),
+            path.len() - from,
+            "the branch is the active path from `from`"
+        );
+        let mut thinking_level = Some("off".to_owned());
+        let mut model = None;
+        for &i in &path {
+            match &self.records[i].kind {
+                Kind::Thinking { level } => thinking_level.clone_from(level),
+                Kind::Model { provider, model: m } | Kind::Assistant { provider, model: m, .. } => {
+                    model = Some(ModelRef {
+                        provider: provider.clone(),
+                        model_id: m.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        // The positions on the path of the entries in the context: all of them, or from the last compaction on (the
+        // compaction, then the kept entries before it, then the rest).
+        let (positions, kept_before): (Vec<usize>, usize) = match self.last_compaction(&path) {
+            None => ((0..path.len()).collect(), 0),
+            Some((c, start)) => {
+                let kept: Vec<usize> = start.map_or_else(Vec::new, |s| (s..c).collect());
+                let positions = std::iter::once(c)
+                    .chain(kept.iter().copied())
+                    .chain(c + 1..path.len())
+                    .collect();
+                (positions, kept.len())
+            }
+        };
+        let mut entries: Vec<&Entry> = positions
+            .iter()
+            .filter_map(|&p| p.checked_sub(from).and_then(|k| branch.get(k)))
+            .collect();
+        let mut i = 0;
+        entries.retain(|e| {
+            i += 1;
+            let in_kept = (2..=kept_before + 1).contains(&i);
+            !(in_kept && matches!(e, Entry::Message(m) if matches!(m.message, Message::System(_))))
+        });
+        Ok(Context {
+            messages: project(&entries),
+            thinking_level,
+            model,
+        })
+    }
+}
+
+/// Opens the session file for an append: read and append, so the handle that holds the lock can also read the file's
+/// tail (see `append_to_file`). The one open of the append path.
+fn open_session_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(test)]
+    OPENS.with(|n| n.set(n.get() + 1));
+    OpenOptions::new().read(true).append(true).open(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Opens of session files by the append path on this thread (see `open_session_file`).
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use spidair_types::{AssistantMessage, CustomMessage, UserMessage};
+
+    use super::*;
+
+    #[test]
+    fn a_custom_message_appended_with_its_timestamp_rebuilds_with_that_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let at = 1_731_000_000_123;
+        session
+            .append_custom_message_at("note", "live".into(), false, None, at)
+            .unwrap();
+        let context = session.build_context().unwrap();
+        let [Message::Custom(CustomMessage { timestamp, .. })] = context.messages.as_slice() else {
+            panic!("one custom message: {:?}", context.messages);
+        };
+        assert_eq!(
+            *timestamp, at,
+            "the rebuilt timestamp is the live one, to the millisecond"
+        );
+        let live = Message::Custom(CustomMessage {
+            custom_type: "note".into(),
+            content: "live".into(),
+            display: false,
+            details: None,
+            timestamp: at,
+            extra: Extra::new(),
+        });
+        assert_eq!(
+            context.messages,
+            vec![live],
+            "the rebuilt context equals the live messages"
+        );
+    }
+
+    #[test]
+    fn create_at_writes_the_given_path_on_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/run/session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        assert_eq!(session.path(), path);
+        assert!(!path.exists(), "nothing is written before the first message");
+        session
+            .append_message(Message::User(UserMessage::new("hello")))
+            .unwrap();
+        assert!(path.exists());
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.id(), session.id());
+        assert_eq!(reopened.len(), 1);
+    }
+
+    #[test]
+    fn the_context_of_a_branch_read_once_is_the_context_build_context_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_model_change("p", "m").unwrap();
+        let kept = session
+            .append_message(Message::User(UserMessage::new("the kept prompt")))
+            .unwrap();
+        session
+            .append_message(Message::Assistant(AssistantMessage::default()))
+            .unwrap();
+        session
+            .append_compaction(NewCompaction {
+                summary: "the summary".into(),
+                first_kept_entry_id: Some(kept),
+                ..NewCompaction::default()
+            })
+            .unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("after the compaction")))
+            .unwrap();
+        let branch = session.path_entries().unwrap();
+        let once = session.context_of(&branch, 0).unwrap();
+        assert_eq!(once.messages, session.build_context().unwrap().messages);
+        assert_eq!(
+            once.messages.len(),
+            4,
+            "the summary, the kept prompt and answer, the newer prompt"
+        );
+    }
+
+    #[test]
+    fn the_context_from_the_partial_read_is_the_context_of_the_whole_path_across_compactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let mut kept = Vec::new();
+        for round in 0..3 {
+            for turn in 0..4 {
+                let id = session
+                    .append_message(Message::User(UserMessage::new(format!("round {round} prompt {turn}"))))
+                    .unwrap();
+                session
+                    .append_message(Message::Assistant(AssistantMessage::default()))
+                    .unwrap();
+                kept.push(id);
+            }
+            // The compaction keeps the round's last prompt and its answer.
+            session
+                .append_compaction(NewCompaction {
+                    summary: format!("summary {round}"),
+                    first_kept_entry_id: kept.last().cloned(),
+                    ..NewCompaction::default()
+                })
+                .unwrap();
+            session
+                .append_message(Message::User(UserMessage::new(format!("after compaction {round}"))))
+                .unwrap();
+            let whole = session.path_entries().unwrap();
+            let from = session.context_start();
+            let partial = session.path_from(from).unwrap();
+            let via_partial = session.context_of(&partial, from).unwrap();
+            let via_whole = session.context_of(&whole, 0).unwrap();
+            assert_eq!(via_partial, via_whole, "after {} compactions", round + 1);
+            assert_eq!(via_partial.messages, session.build_context().unwrap().messages);
+        }
+    }
+
+    #[test]
+    fn first_user_text_is_the_first_user_message_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_model_change("p", "m").unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("hello there")))
+            .unwrap();
+        session
+            .append_message(Message::Assistant(AssistantMessage::default()))
+            .unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("later")))
+            .unwrap();
+        assert_eq!(
+            Session::first_user_text(session.path()).unwrap().as_deref(),
+            Some("hello there")
+        );
+    }
+
+    #[test]
+    fn first_user_text_is_none_without_a_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_model_change("p", "m").unwrap();
+        session.append_custom("note", None).unwrap();
+        // The file is written at the first user or assistant message: write one assistant message to get a file.
+        session
+            .append_message(Message::Assistant(AssistantMessage::default()))
+            .unwrap();
+        assert_eq!(Session::first_user_text(session.path()).unwrap(), None);
+    }
+
+    /// An index whose record lengths were damaged (size and mtime still match the file) must not make reading the
+    /// entries panic or abort: the length is checked against the file before anything is allocated.
+    #[test]
+    fn an_index_with_a_damaged_length_is_an_error_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("x".repeat(1_200_000))))
+            .unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("small")))
+            .unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        // The first open writes the index (the file is over the index threshold).
+        drop(Session::open(&path).unwrap());
+        let idx_path = index::index_path(&path);
+        let mut idx: Value = serde_json::from_slice(&fs::read(&idx_path).unwrap()).unwrap();
+        idx["records"][0]["len"] = serde_json::json!(u64::MAX / 2);
+        fs::write(&idx_path, serde_json::to_vec(&idx).unwrap()).unwrap();
+        let reopened = Session::open(&path).unwrap();
+        assert!(
+            reopened.entries().is_err(),
+            "a length past the end of the file is an error"
+        );
+        assert!(reopened.path_entries().is_err(), "the path reads the same entry");
+    }
+
+    /// A session file cut in the middle of its last line (a crash while writing): the complete entries open, and the
+    /// torn line is skipped, not read as an entry.
+    #[test]
+    fn a_file_truncated_mid_line_opens_with_its_complete_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        session.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("three")))
+            .unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let len = fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 12)
+            .unwrap();
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.len(), 2, "the torn third entry is not an entry");
+        let texts: Vec<String> = reopened
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
+    }
+
+    /// Two handles on one session file (two panes resuming it): the second writer's entries go after the first's on
+    /// the path, not beside them. Before its write, a handle catches up with what the other handle appended.
+    #[test]
+    fn two_handles_on_one_session_keep_each_others_entries_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Session::create(dir.path(), dir.path()).unwrap();
+        first.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let path = first.path().to_path_buf();
+        let mut second = Session::open(&path).unwrap();
+        first.append_message(Message::User(UserMessage::new("a1"))).unwrap();
+        second.append_message(Message::User(UserMessage::new("b1"))).unwrap();
+        let reopened = Session::open(&path).unwrap();
+        let texts: Vec<String> = reopened
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["one", "a1", "b1"],
+            "the first pane's entry is on the path before the second's"
+        );
+    }
+
+    /// Appends 40 user messages `who 0` .. `who 39` through a handle of its own.
+    fn append_numbered(path: &Path, who: &str) {
+        let mut handle = Session::open(path).unwrap();
+        for n in 0..40 {
+            handle
+                .append_message(Message::User(UserMessage::new(format!("{who} {n}"))))
+                .unwrap();
+        }
+    }
+
+    /// Two threads, each with its own handle on one session file, append at once. The file lock taken for each append
+    /// makes them take turns: every entry is in the file exactly once, and the path reads back as one line, each entry
+    /// parented on the one before it.
+    #[test]
+    fn two_writers_at_once_keep_one_linear_path_of_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("start")))
+            .unwrap();
+        let path = session.path().to_path_buf();
+        let writers: Vec<_> = ["left", "right"]
+            .into_iter()
+            .map(|who| {
+                let path = path.clone();
+                std::thread::spawn(move || append_numbered(&path, who))
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.len(), 81);
+        let path_entries = reopened.path_entries().unwrap();
+        assert_eq!(path_entries.len(), 81, "the path holds every entry");
+        for pair in path_entries.windows(2) {
+            assert_eq!(pair[1].parent_id(), Some(pair[0].id()), "the path is one line");
+        }
+        let mut texts: Vec<String> = path_entries
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        texts.sort();
+        let mut expected: Vec<String> = ["left", "right"]
+            .iter()
+            .flat_map(|who| (0..40).map(move |n| format!("{who} {n}")))
+            .chain(std::iter::once("start".to_owned()))
+            .collect();
+        expected.sort();
+        assert_eq!(texts, expected, "each entry once");
+    }
+
+    /// A crash cut the last line. The session still opens and takes appends: the next append seals the torn bytes with
+    /// a newline, so they stay in the file as one skipped line and the new entry starts clean. Nothing is truncated.
+    #[test]
+    fn a_torn_last_line_is_sealed_by_the_next_append_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        session.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let len = fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 12)
+            .unwrap();
+        let torn = fs::read(&path).unwrap();
+        let mut reopened = Session::open(&path).unwrap();
+        assert!(
+            !reopened.is_read_only(),
+            "a torn last line does not make the session read-only"
+        );
+        reopened
+            .append_message(Message::User(UserMessage::new("three")))
+            .unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(
+            after.starts_with(&torn),
+            "the torn bytes are still in the file, not truncated"
+        );
+        assert_eq!(
+            after[torn.len()],
+            b'\n',
+            "the torn line is sealed by a newline before the new entry"
+        );
+        let reopened = Session::open(&path).unwrap();
+        let texts: Vec<String> = reopened
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["one", "three"],
+            "the complete entry and the new one read back; \"two\" is the torn line"
+        );
+        let mut again = Session::open(&path).unwrap();
+        assert!(
+            !again.is_read_only(),
+            "the sealed torn line is garbage: the file stays writable"
+        );
+        assert_eq!(again.garbage_lines(), 1, "the sealed line is counted as garbage");
+        again.append_message(Message::User(UserMessage::new("four"))).unwrap();
+        let texts: Vec<String> = Session::open(&path)
+            .unwrap()
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["one", "three", "four"],
+            "a reopen after the seal reads every entry and takes new ones"
+        );
+    }
+
+    /// An 80 MB session: opening it reads the whole file once (or the index that follows it), and the active path is
+    /// read one entry at a time, so the entries are never all in memory at once.
+    #[test]
+    fn an_80_mb_session_opens_and_reads_its_path_entry_by_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let chunk = "y".repeat(800_000);
+        for _ in 0..100 {
+            session
+                .append_message(Message::User(UserMessage::new(chunk.clone())))
+                .unwrap();
+        }
+        let path = session.path().to_path_buf();
+        drop(session);
+        assert!(fs::metadata(&path).unwrap().len() > 80_000_000);
+        let started = std::time::Instant::now();
+        let reopened = Session::open(&path).unwrap();
+        let opened = started.elapsed();
+        assert_eq!(reopened.len(), 100);
+        let started = std::time::Instant::now();
+        assert_eq!(reopened.path_reader().count(), 100);
+        eprintln!("80 MB session: open {opened:?}, path read {:?}", started.elapsed());
+        assert!(opened.as_secs() < 30, "opening an 80 MB session took {opened:?}");
+    }
+
+    /// A line that is not JSON (garbage) is skipped and counted; the file stays writable.
+    #[test]
+    fn a_garbage_line_is_skipped_and_the_file_stays_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"not json at all\n").unwrap();
+        drop(file);
+        let mut reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.garbage_lines(), 1);
+        assert_eq!(reopened.unknown_lines(), 0);
+        assert!(!reopened.is_read_only(), "garbage does not make the file read-only");
+        reopened.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        assert_eq!(Session::open(&path).unwrap().len(), 2);
+    }
+
+    /// A kind this engine does not know, with an id and a parent, is a tree node: it keeps its place in the path, and
+    /// the file stays writable (forward-compatible with Pi, which ignores unknown types).
+    #[test]
+    fn an_unknown_kind_is_a_tree_node_and_the_file_stays_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let path = session.path().to_path_buf();
+        let leaf = session.leaf_id().unwrap().to_owned();
+        drop(session);
+        let future = format!(r#"{{"type":"future_kind","id":"zz1","parentId":"{leaf}","payload":[1,2]}}"#);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(format!("{future}\n").as_bytes()).unwrap();
+        drop(file);
+        let mut reopened = Session::open(&path).unwrap();
+        assert!(
+            !reopened.is_read_only(),
+            "an unknown kind does not make the file read-only"
+        );
+        assert_eq!(reopened.unknown_lines(), 0);
+        assert_eq!(reopened.len(), 2, "the unknown kind is a tree node");
+        assert_eq!(reopened.leaf_id(), Some("zz1"));
+        reopened.append_message(Message::User(UserMessage::new("two"))).unwrap();
+    }
+
+    /// JSON that is not a readable entry (a message without its id, an array) is counted as unknown and makes the file
+    /// read-only, as it always did: none of them becomes an entry, and a write fails.
+    #[test]
+    fn a_message_without_an_id_or_a_non_object_line_makes_the_file_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"message\"}\n[1,2]\n").unwrap();
+        drop(file);
+        let mut reopened = Session::open(&path).unwrap();
+        assert_eq!((reopened.garbage_lines(), reopened.unknown_lines()), (0, 2));
+        assert!(reopened.is_read_only());
+        assert_eq!(reopened.len(), 1, "no unreadable line is an entry");
+        assert!(reopened.append_message(Message::User(UserMessage::new("two"))).is_err());
+    }
+
+    /// Garbage and unknown lines together: both are counted separately, and the file is read-only.
+    #[test]
+    fn garbage_plus_unknown_is_read_only_with_both_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"not json\n[1,2]\n").unwrap();
+        drop(file);
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!((reopened.garbage_lines(), reopened.unknown_lines()), (1, 1));
+        assert!(reopened.is_read_only());
+    }
+
+    /// An empty file is not a session: opening it is an error, and listing the directory skips it.
+    #[test]
+    fn an_empty_file_is_an_error_and_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026-01-01T00-00-00_empty.jsonl");
+        fs::write(&path, b"").unwrap();
+        assert!(Session::open(&path).is_err());
+        assert_eq!(Session::list(dir.path()).unwrap().len(), 0);
+    }
+
+    /// The reader gives the branch's entries in order, one line at a time, and the same ones `path_entries` gives;
+    /// entries of an abandoned branch are not in it.
+    #[test]
+    fn the_path_reader_gives_the_branch_entries_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_model_change("p", "m").unwrap();
+        let first = session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        session.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        // A branch from the first message: its entry is the last line, and the branch is the first message alone.
+        session.branch(&first).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("three")))
+            .unwrap();
+        let reopened = Session::open(session.path()).unwrap();
+        let on_path: Vec<String> = reopened.path_reader().map(|e| e.id().to_owned()).collect();
+        let expected: Vec<String> = reopened
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id().to_owned())
+            .collect();
+        assert_eq!(on_path, expected, "the same branch, in the same order");
+        assert!(!on_path.contains(&String::new()), "every entry has its id: {on_path:?}");
+        assert_eq!(
+            on_path.len(),
+            3,
+            "the model change, the first message and the branch's: {on_path:?}"
+        );
+        // The abandoned message is in the file, not on the branch.
+        let texts: Vec<String> = reopened
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Message(MessageEntry {
+                    message: Message::User(user),
+                    ..
+                }) => Some(user.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["one", "three"]);
+    }
+
+    /// A session created in this run keeps its lines in memory until the first message is written: the reader reads
+    /// them too, as `path_entries` does.
+    #[test]
+    fn the_path_reader_reads_the_lines_not_on_disk_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_model_change("p", "m").unwrap();
+        session.append_thinking_level_change(ThinkingLevel::High).unwrap();
+        assert!(!session.path().exists(), "nothing written before a message");
+        assert_eq!(session.path_reader().count(), session.path_entries().unwrap().len());
+        assert_eq!(session.path_reader().count(), 2);
+    }
+
+    #[test]
+    fn an_unflushed_entry_is_indexed_as_its_line_without_the_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_custom("note", None).unwrap();
+        session.flush_pending().unwrap();
+        let scanned = index::scan(session.path(), 0).unwrap();
+        assert_eq!(session.records.last(), scanned.records.last());
+    }
+
+    #[test]
+    fn catching_up_a_session_that_was_never_flushed_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_custom("note", None).unwrap();
+        session.catch_up(&mut tempfile::tempfile().unwrap()).unwrap();
+        assert!(!session.path().exists(), "nothing written by a catch-up");
+    }
+
+    #[test]
+    fn absorb_errors_when_the_own_entry_is_missing_from_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let empty = || index::Scan {
+            header: None,
+            records: Vec::new(),
+            covered: 0,
+            partial: false,
+            garbage: 0,
+            unknown: 0,
+        };
+        assert_eq!(
+            session.absorb(empty(), None).unwrap(),
+            None,
+            "no own entry, nothing to find"
+        );
+        assert!(
+            session.absorb(empty(), Some("not-written")).is_err(),
+            "a write whose own entry is not in the file is an error"
+        );
+    }
+
+    #[test]
+    fn flush_pending_writes_nothing_for_a_session_with_no_pending_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        assert!(
+            !session.path().exists(),
+            "the header is pending until the first message"
+        );
+        session.flush_pending().unwrap();
+        assert!(session.path().exists(), "the pending header is written");
+        let written = fs::read_to_string(session.path()).unwrap();
+        session.flush_pending().unwrap();
+        assert_eq!(
+            fs::read_to_string(session.path()).unwrap(),
+            written,
+            "a second flush is a no-op"
+        );
+    }
+
+    #[test]
+    fn append_custom_message_returns_the_id_of_the_entry_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let id = session.append_custom_message("note", "hi".into(), false, None).unwrap();
+        assert_ne!(id, "", "the returned id is not empty");
+        assert_eq!(session.leaf_id(), Some(id.as_str()), "the returned id is the new leaf");
+    }
+
+    #[test]
+    fn an_open_session_keeps_its_file_from_a_claim_until_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("hello")))
+            .unwrap();
+        assert!(lock::claim(&path).unwrap().is_none(), "open: a claim is refused");
+        drop(session);
+        assert!(lock::claim(&path).unwrap().is_some(), "closed: a claim is granted");
+    }
+
+    #[test]
+    fn a_session_file_another_spidair_has_open_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.jsonl");
+        let old = concat!(
+            "{\"type\":\"session\",\"version\":1,\"id\":\"old\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":\"/w\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n"
+        );
+        fs::write(&path, old).unwrap();
+        let open_elsewhere = lock::hold(&path).unwrap();
+        let refused = Session::open(&path).unwrap_err();
+        assert!(refused.to_string().contains("not changed"), "{refused}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), old, "the file is as it was");
+        drop(open_elsewhere);
+        Session::open(&path).expect("migrated once nothing has it open");
+        assert!(fs::read_to_string(&path).unwrap().contains("\"version\":3"));
+    }
+
+    #[test]
+    fn a_session_whose_file_is_deleted_is_detached_and_writes_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        let lost = session
+            .append_message(Message::User(UserMessage::new("second")))
+            .unwrap_err();
+        assert!(lost.to_string().contains("append to"), "{lost}");
+        assert!(session.is_detached());
+        let again = session
+            .append_message(Message::User(UserMessage::new("third")))
+            .unwrap_err();
+        assert_eq!(again.to_string(), format!("session: {DETACHED_MESSAGE}"));
+        assert!(!path.exists(), "nothing is written to the deleted file");
+    }
+
+    #[test]
+    fn save_history_copies_the_messages_into_a_new_file_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.jsonl");
+        let mut copy = Session::create_at(&path, dir.path()).unwrap();
+        let messages = [
+            Message::User(UserMessage::new("one")),
+            Message::User(UserMessage::new("two")),
+        ];
+        crate::save_history(&mut copy, &messages).unwrap();
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.leaf_id(), Some(reopened.path_entries().unwrap()[1].id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_answer_with_a_fenced_block_and_a_table_is_appended_to_the_same_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        use spidair_types::ContentBlock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("show a block and a table")))
+            .unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let answer = format!(
+            "```bash\n{}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "echo long line ".repeat(4000)
+        );
+        session
+            .append_message(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text(answer)],
+                ..AssistantMessage::default()
+            }))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            inode,
+            "the live file is appended to, never replaced"
+        );
+        assert!(!session.is_detached());
+        assert_eq!(Session::open(&path).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_append_opens_the_session_file_once_and_catches_up_through_that_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("once.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        // Another handle writes first: the append's catch-up reads that entry under the lock.
+        let mut other = Session::open(&path).unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("from another handle")))
+            .unwrap();
+        let before = OPENS.with(std::cell::Cell::get);
+        session
+            .append_message(Message::User(UserMessage::new("second")))
+            .unwrap();
+        assert_eq!(
+            OPENS.with(std::cell::Cell::get) - before,
+            1,
+            "one locked handle, no second open"
+        );
+        assert_eq!(Session::open(&path).unwrap().len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_answer_is_appended_and_read_back_under_the_append_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windows.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("show a block and a table")))
+            .unwrap();
+        let mut other = Session::open(&path).unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("from another handle")))
+            .unwrap();
+        let answer = format!(
+            "```bash\n{}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+            "echo long line ".repeat(4000)
+        );
+        session
+            .append_message(Message::Assistant(AssistantMessage {
+                content: vec![spidair_types::ContentBlock::text(answer)],
+                ..AssistantMessage::default()
+            }))
+            .unwrap();
+        assert!(!session.is_detached(), "the append under the lock succeeded");
+        assert_eq!(Session::open(&path).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_first_write_removes_only_its_own_pending_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session.append_custom("note", None).unwrap();
+        let pending = session.pending.clone();
+        // A directory where the file goes makes the first flush fail whoever runs the test (root writes read-only dirs).
+        fs::create_dir(&path).unwrap();
+        assert!(session.append_message(Message::User(UserMessage::new("lost"))).is_err());
+        assert_eq!(
+            session.pending, pending,
+            "the failed line is dropped, the kept one stays"
+        );
+    }
+
+    #[test]
+    fn path_named_returns_only_the_named_tool_results_customs_and_compactions() {
+        use spidair_types::ToolResultMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("go"))).unwrap();
+        let result = |tool: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c".into(),
+                tool_name: tool.into(),
+                content: Vec::new(),
+                details: None,
+                is_error: false,
+                timestamp: 1,
+                duration_ms: None,
+                extra: Extra::new(),
+            })
+        };
+        session.append_message(result("read")).unwrap();
+        session.append_message(result("bash")).unwrap();
+        session.append_custom("note", None).unwrap();
+        session.append_custom("other", None).unwrap();
+        session
+            .append_compaction(NewCompaction {
+                summary: "earlier".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let named = session.path_named(&["read"], &["note"], true).unwrap();
+        let [read, note, compaction] = named.as_slice() else {
+            panic!("the read result, the note and the compaction, in path order");
+        };
+        assert!(
+            matches!(read, Entry::Message(m) if matches!(&m.message, Message::ToolResult(t) if t.tool_name == "read"))
+        );
+        assert!(matches!(note, Entry::Custom(_)));
+        assert!(matches!(compaction, Entry::Compaction(_)));
+        assert_eq!(session.path_named(&[], &[], false).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_parent_cycle_in_a_hand_edited_file_ends_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let a = session.append_message(Message::User(UserMessage::new("a"))).unwrap();
+        let b = session.append_message(Message::User(UserMessage::new("b"))).unwrap();
+        let (ia, ib) = (session.index_of(&a).unwrap(), session.index_of(&b).unwrap());
+        session.records[ia].parent = Some(b);
+        session.records[ib].parent = Some(a);
+        // The walk stops one lap past the records: n + 1 steps from the leaf.
+        assert_eq!(session.path_to(Some(ib)).len(), session.records.len() + 1);
+    }
+
+    #[test]
+    fn the_context_starts_at_the_first_kept_entry_of_the_last_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        let second = session
+            .append_message(Message::User(UserMessage::new("second")))
+            .unwrap();
+        session
+            .append_compaction(NewCompaction {
+                summary: "summary".into(),
+                first_kept_entry_id: Some(second),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(session.context_start(), 1, "the kept entry, after the first entry");
+        session
+            .append_compaction(NewCompaction {
+                summary: "again".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(session.context_start(), 3, "no kept entry: the compaction itself");
+    }
+
+    #[test]
+    fn a_compacted_context_has_each_entry_once_and_drops_a_kept_system_message() {
+        use spidair_types::SystemMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let first = session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("second")))
+            .unwrap();
+        session
+            .append_message(Message::System(SystemMessage {
+                content: "sys".into(),
+                timestamp: 1,
+                extra: Extra::new(),
+            }))
+            .unwrap();
+        session
+            .append_compaction(NewCompaction {
+                summary: "summary".into(),
+                first_kept_entry_id: Some(first),
+                ..Default::default()
+            })
+            .unwrap();
+        let context = session.build_context().unwrap();
+        let systems = context
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::System(_)))
+            .count();
+        assert_eq!(
+            systems, 1,
+            "the compaction's own copy only: the kept system message is dropped"
+        );
+        assert_eq!(
+            context.messages.len(),
+            4,
+            "that copy, the summary, then the two kept user messages"
+        );
+    }
+}

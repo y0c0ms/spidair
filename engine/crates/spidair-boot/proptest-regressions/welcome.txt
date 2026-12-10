@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 786bc421a6f37a1010131cf9f9c6dd66e1e1effcea5dd543cb0507ea35050f57 # shrinks to parts = ["\u{7}wordywordywordywordywordywordywordywordywordywor"], n = 1
+cc 1e82c004408d597918e5a28991297f7b6a3fa0ce4b8eee62dc66d9a0c53bf203 # shrinks to t = "wordywordywordywordywordywordywordy", sessions = 0, width = 110
+cc f6c82613c19a334927b07514580824ae7bf21b96c3ed2f59c0b8ed06e3b76063 # shrinks to text = "\u{7}a👍a\u{200f}a/", n = 4
+cc 755a92b0c4633f08434b71b02f56cb5aa8456633f88a391aa6ea99aae4e75cb5 # shrinks to t = "\u{1b}[31m", sessions = 0, width = 10
+cc 8643da10c8c2c6dc9c440813fcb723da45a2e5daf54e10d9b6131843c3812feb # shrinks to t = "🎟\u{fe0f}wordywordywordy", sessions = 0, width = 110, height = 1
+cc dfeef7cf5beb2a680cacbc7a1391a364310abc16f3982a72bf412258a3f81f26 # shrinks to t = "", sessions = 0, width = 0

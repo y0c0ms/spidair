@@ -1,0 +1,39 @@
+---
+source: crates/spidair-tui/src/panel/side/homelab_tests.rs
+assertion_line: 151
+expression: text
+---
+║  1·▦ Homelab                                         ▦+ » 
+║ ──────────────────────────────────────────────────────────
+║ Homelab 4/5 nodes · 3 unhealthy · 27 firing               
+║ NODES                                                     
+║  ○ node00fedora off                                       
+║  ● node00laptop cpu   2%  mem  32%  disk 52%              
+║  ● node00main   ready · DiskPressure · no exporter        
+║  ● node00tls    cpu  55%  mem  48%  disk 73%              
+║  ● node00win    cpu   6%  mem   5%  disk 17%              
+║ UNHEALTHY PODS (3)                                        
+║ ▌omniroute/omniroute-6bd5fc5c79-zhnwp              Pending
+║  acmeshop/acmeshop-db-0                            Pending
+║  monitoring/gpu-energy-go-c76968647-2z78n          Pending
+║ FIRING ALERTS (27)                                        
+║  ▲ warning KubeDaemonSetRolloutStuck ×3              1d0h 
+║  ▲ warning KubeDeploymentReplicasMismatch ×2         1d0h 
+║  ▲ warning KubeJobFailed ×9                          3d2h 
+║  ▲ warning KubeNodeNotReady ×1                        40m 
+║  ▲ warning KubeNodeUnreachable ×1                     40m 
+║  ▲ warning KubePdbNotEnoughHealthyPods ×1            1d0h 
+║  ▲ warning KubePodNotReady ×3                      11h00m 
+║  ▲ warning KubeStatefulSetReplicasMismatch ×1        1d0h 
+║  ▲ warning KubeVersionMismatch ×1                    1d0h 
+║  ▲ warning TargetDown ×3                            16d0h 
+║  ● info CPUThrottlingHigh ×1                       12h00m 
+║  ● info KubeNodePressure ×1                           40m 
+║ GPU                                                       
+║  ● node00laptop · up · 33°C · 2 W                         
+║ PVC 69% fullest of 15 bound                               
+║                                                           
+║                                                           
+║ enter details · r refresh · o Grafana                     
+║ ──────────────────────────────────────────────────────────
+║ esc back to prompt · alt+1-9 tabs · alt+\ hide

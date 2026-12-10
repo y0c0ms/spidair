@@ -1,0 +1,518 @@
+{
+  "lifecycleArtifactVersion": 3,
+  "runId": "c230bd2f-aef6-402f-95ca-990ab0b856a5",
+  "toolCallId": "a7112183-86a6-424e-a3b2-ee810df81056",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21.jsonl",
+  "completionOwnerId": "180f65ac-d51a-45f3-963e-94a1d1c8278e",
+  "completionOwnerProcess": {
+    "pid": 3860315,
+    "pidNamespaceScope": "pid:[4026531836]",
+    "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012"
+  },
+  "mode": "single",
+  "state": "paused",
+  "steering": {
+    "requested": 1,
+    "scheduled": 0,
+    "pending": 0,
+    "delivered": 0,
+    "failed": 1,
+    "recovered": 0,
+    "recent": [
+      {
+        "id": "2339c012-67e0-44dc-91e5-41fb9209ee09",
+        "requestedAt": 1795902573705,
+        "source": "steer-action",
+        "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "failed",
+            "routedAt": 1795902573713,
+            "failureKind": "unconsumed",
+            "failedAt": 1795906461806,
+            "reason": "child completed before consuming follow-up"
+          }
+        ]
+      }
+    ],
+    "lastRequestedAt": 1795902573705
+  },
+  "lastActivityAt": 1795906461802,
+  "startedAt": 1795898665861,
+  "lastUpdate": 1795906461926,
+  "timeoutMs": 2147483647,
+  "deadlineAt": 1798046147919,
+  "pid": 1245181,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "cwd": "/home/user/projects/demo-repo",
+  "currentStep": 0,
+  "chainStepCount": 1,
+  "parallelGroups": [],
+  "launchContractDigest": "8a84483f83be00d524ddab4cb28f7b629877349b62c436ea1074e0b0ad5594ee",
+  "runFanoutBudget": {
+    "used": 5,
+    "limit": 1000,
+    "remaining": 995
+  },
+  "parentWorkflowRunId": "ffe68618-6104-4dc2-8a50-2fc59772d6e4",
+  "workflowKey": "task-5",
+  "processTerminal": {
+    "version": 1,
+    "state": "pending",
+    "runId": "c230bd2f-aef6-402f-95ca-990ab0b856a5",
+    "runnerProcessInstanceId": "47d2528e-246f-4b69-9a5f-766548eb6287"
+  },
+  "steps": [
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/demo-repo/docs/engine/SWARM-BRIEF.md an...",
+      "description": "[prompt redacted]",
+      "context": "fresh",
+      "launchContractDigest": "8a84483f83be00d524ddab4cb28f7b629877349b62c436ea1074e0b0ad5594ee",
+      "status": "paused",
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/c230bd2f-aef6-402f-95ca-990ab0b856a5/run-0/session.jsonl",
+      "transcriptPath": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts/c230bd2f-aef6-402f-95ca-990ab0b856a5_spidair-lead_transcript.jsonl",
+      "skills": [],
+      "model": "anthropic/claude-haiku-5-5",
+      "contextLimit": 1000000,
+      "thinking": "high",
+      "requestedModel": "anthropic/claude-haiku-5-5",
+      "recentTools": [
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/EXT-TRIAGE.md",
+          "endMs": 1795898669230
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/SWARM-BRIEF.md",
+          "endMs": 1795898669232
+        },
+        {
+          "tool": "bash",
+          "args": "cd ~/projects/demo-repo && git status --short | head -2...",
+          "endMs": 1795898671808
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/docs",
+          "endMs": 1795898671821
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/extensions",
+          "endMs": 1795898674900
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo",
+          "endMs": 1795898674901
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/docs/engine/EXT.md",
+          "endMs": 1795898677365
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo",
+          "endMs": 1795898677432
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo",
+          "endMs": 1795898680810
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/src/dev",
+          "endMs": 1795898680952
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/src/dev/engine_merge-cli/docs/engine/EXT-TRI...",
+          "endMs": 1795898683958
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/projects/demo-repo/extensions/model-discovery",
+          "endMs": 1795898688072
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/projects/demo-repo/extensions/usage",
+          "endMs": 1795898688073
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/projects/demo-repo/engine/crates",
+          "endMs": 1795898688073
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/projects/demo-repo/extensions/model-panels",
+          "endMs": 1795898688073
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/usage/provid...",
+          "endMs": 1795898691746
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/usage/index.ts",
+          "endMs": 1795898691747
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/usage/format.ts",
+          "endMs": 1795898691748
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/model-discov...",
+          "endMs": 1795898691748
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/model-panels...",
+          "endMs": 1795898691749
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/model-panels...",
+          "endMs": 1795898696400
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/lib/discovery/openai-mo...",
+          "endMs": 1795898696400
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/engine",
+          "endMs": 1795898696404
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair",
+          "endMs": 1795898700603
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-p...",
+          "endMs": 1795898700605
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/extensions/model-panels...",
+          "endMs": 1795898700606
+        },
+        {
+          "tool": "find",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-rpc",
+          "endMs": 1795898700607
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-p...",
+          "endMs": 1795898705027
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair/s...",
+          "endMs": 1795898705028
+        },
+        {
+          "tool": "ls",
+          "args": "/home/user/projects/demo-repo/engine",
+          "endMs": 1795898705029
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/engine/crates",
+          "endMs": 1795898705031
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/tools",
+          "endMs": 1795898720588
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair-p...",
+          "endMs": 1795898720589
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/projects/demo-repo/engine/crates/spidair/s...",
+          "endMs": 1795898720590
+        },
+        {
+          "tool": "reuse_scout",
+          "args": "goal=Engine (Rust) features for a usage/quota report...",
+          "endMs": 1795898726595
+        },
+        {
+          "tool": "reuse_scout",
+          "args": "goal=Engine (Rust) features for a usage/quota report...",
+          "endMs": 1795898743917
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/extensions/usage-wait",
+          "endMs": 1795898768146
+        },
+        {
+          "tool": "grep",
+          "args": "/home/user/projects/demo-repo/extensions/status-line",
+          "endMs": 1795898768151
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795898799740
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795899791402
+        },
+        {
+          "tool": "subagent",
+          "args": "action=get",
+          "endMs": 1795899795159
+        },
+        {
+          "tool": "subagent",
+          "args": "action=get",
+          "endMs": 1795899795160
+        },
+        {
+          "tool": "subagent",
+          "args": "action=get",
+          "endMs": 1795899795160
+        },
+        {
+          "tool": "subagent",
+          "args": "action=status",
+          "endMs": 1795899798241
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/engine_usage-models",
+          "endMs": 1795899801136
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev",
+          "endMs": 1795899801138
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/usage-models-w1/engine/crates",
+          "endMs": 1795899804211
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/usage-models-w2/engine/crates/spidair/src",
+          "endMs": 1795899804212
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/usage-models-w3/engine/crates/spidair/src",
+          "endMs": 1795899804212
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795906461685
+        }
+      ],
+      "recentOutput": [
+        "w2_shims/",
+        "w2_subagents/",
+        "worktrees/",
+        "docs/",
+        "engine/",
+        "extensions/",
+        "lib/",
+        "package-lock.json",
+        "package.json",
+        "skills-homelab/",
+        "themes/",
+        "tools/",
+        "voice/",
+        "spidair-guard/",
+        "spidair-provider/",
+        "spidair-rpc/",
+        "spidair-search/",
+        "spidair-session/",
+        "spidair-subagents/",
+        "spidair-tools/",
+        "spidair-tui/",
+        "spidair-types/",
+        "spidair-usage/",
+        "ext_port.rs",
+        "guard.rs",
+        "lib.rs",
+        "main.rs",
+        "prompt.rs",
+        "render.rs",
+        "rpc_host.rs",
+        "rpc_mode.rs",
+        "subagents.rs",
+        "tools.rs",
+        "lib.rs",
+        "llama_swap/",
+        "llama_swap.rs",
+        "main.rs",
+        "prompt.rs",
+        "render.rs",
+        "rpc_host.rs",
+        "rpc_mode.rs",
+        "subagents.rs",
+        "tools.rs",
+        "Worktrees for all three exist; workers B and C wrote files, worker A got as far as creating the crate dir. Getting the disk state and worktree state from a shell worker, read-only.",
+        "Run fan-out: 32/1000 used, 968 remaining",
+        "Workflow failed: This operation was aborted",
+        "Call trace:",
+        "- run task-1: started",
+        "- run task-1: stopped — This operation was aborted",
+        "Mission: da1b179c-6446-45b5-b73b-51f59a181bc0 (failed)"
+      ],
+      "processTerminal": {
+        "version": 1,
+        "state": "pending",
+        "runId": "c230bd2f-aef6-402f-95ca-990ab0b856a5",
+        "runnerProcessInstanceId": "47d2528e-246f-4b69-9a5f-766548eb6287"
+      },
+      "startedAt": 1795898665870,
+      "lastActivityAt": 1795906461802,
+      "turnCount": 23,
+      "launchModel": "anthropic/claude-haiku-5-5:high",
+      "resolvedModel": {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5"
+      },
+      "tokens": {
+        "input": 46,
+        "output": 27597,
+        "total": 27643,
+        "window": 0,
+        "windowPeak": 79123
+      },
+      "toolCount": 50,
+      "steering": {
+        "requested": 1,
+        "scheduled": 0,
+        "pending": 0,
+        "delivered": 0,
+        "failed": 1,
+        "recovered": 0,
+        "recent": [
+          {
+            "id": "2339c012-67e0-44dc-91e5-41fb9209ee09",
+            "requestedAt": 1795902573705,
+            "source": "steer-action",
+            "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "failed",
+                "routedAt": 1795902573713,
+                "failureKind": "unconsumed",
+                "failedAt": 1795906461806,
+                "reason": "child completed before consuming follow-up"
+              }
+            ]
+          }
+        ],
+        "lastRequestedAt": 1795902573705
+      },
+      "endedAt": 1795906461905,
+      "durationMs": 7796035,
+      "activityState": "needs_attention",
+      "exitCode": 0,
+      "totalCost": {
+        "inputTokens": 46,
+        "outputTokens": 27597,
+        "costUsd": 0.05237000000000001
+      },
+      "acceptance": {
+        "status": "rejected",
+        "evidenceStatus": "rejected",
+        "explicit": false,
+        "effectiveAcceptance": {
+          "level": "attested",
+          "explicit": false,
+          "inferredReason": [
+            "default lightweight attestation"
+          ],
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "must": "Return a concise result and residual risks when applicable",
+              "evidence": [
+                "manual-notes",
+                "residual-risks"
+              ],
+              "severity": "required"
+            }
+          ],
+          "evidence": [
+            "manual-notes",
+            "residual-risks"
+          ],
+          "verify": [],
+          "stopRules": []
+        },
+        "inferredReason": [
+          "default lightweight attestation"
+        ],
+        "criteria": [
+          {
+            "id": "criterion-1",
+            "must": "Return a concise result and residual risks when applicable",
+            "evidence": [
+              "manual-notes",
+              "residual-risks"
+            ],
+            "severity": "required"
+          }
+        ],
+        "runtimeChecks": [
+          {
+            "id": "attestation",
+            "status": "failed",
+            "message": "Structured acceptance report not found."
+          }
+        ],
+        "verifyRuns": [],
+        "childReportParseError": "Structured acceptance report not found."
+      }
+    }
+  ],
+  "artifactsDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts",
+  "sessionDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/c230bd2f-aef6-402f-95ca-990ab0b856a5/async-c230bd2f-aef6-402f-95ca-990ab0b856a5",
+  "outputFile": "/home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/c230bd2f-aef6-402f-95ca-990ab0b856a5/output-0.log",
+  "totalTokens": {
+    "input": 46,
+    "output": 27597,
+    "total": 27643,
+    "window": 0,
+    "windowPeak": 79123
+  },
+  "turnCount": 23,
+  "toolCount": 50,
+  "outputs": {},
+  "endedAt": 1795906461926,
+  "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/c230bd2f-aef6-402f-95ca-990ab0b856a5/run-0/session.jsonl",
+  "totalCost": {
+    "inputTokens": 46,
+    "outputTokens": 27597,
+    "costUsd": 0.05237000000000001
+  }
+}

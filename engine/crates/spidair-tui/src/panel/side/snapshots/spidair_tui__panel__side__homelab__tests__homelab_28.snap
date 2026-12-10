@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/src/panel/side/homelab_tests.rs
+expression: text
+---
+║  1·▦ Homelab         ▦+ » 
+║ ──────────────────────────
+║ Homelab 4/5 · 3 unhealthy…
+║ NODES                     
+║  ○ node00fedora off       
+║  ● node00laptop d 52%     
+║  ● node00main   no export…
+║    DiskPressure           
+║  ● node00tls    d 73%     
+║  ● node00win    d 17%     
+║ UNHEALTHY PODS (3)        
+║ ▌omniroute/omnir…  Pending
+║  acmeshop/acmesh…  Pending
+║  monitoring/gpu-…  Pending
+║ FIRING ALERTS (27)        
+║  ▲ KubeDaemonSetRoll… 1d0h
+║  ▲ KubeDeploymentRep… 1d0h
+║  ▲ KubeJobFailed ×9  3d2h 
+║  ▲ KubeNodeNotReady ×1 40m
+║  ▲ KubeNodeUnreachabl… 40m
+║  ▲ KubePdbNotEnoughH… 1d0h
+║  ▲ KubePodNotReady… 11h00m
+║  ▲ KubeStatefulSetRe… 1d0h
+║  ▲ KubeVersionMismat… 1d0h
+║  ▲ TargetDown ×3    16d0h 
+║  ● CPUThrottlingHi… 12h00m
+║  ● KubeNodePressure ×1 40m
+║ enter details · r refresh…
+║ ──────────────────────────
+║ esc back to prompt · alt+…

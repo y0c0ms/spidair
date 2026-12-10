@@ -1,0 +1,324 @@
+//! The session saver: writes the finished messages of an agent's events to a session file, in the order they were
+//! emitted, and makes the session's own changes (a new session, a model switch, a name) in that same order.
+//!
+//! The saver is one task. It writes to a session that other parts of the process may also use (the session is shared,
+//! see [`SharedSession`]). Its requests (see [`SaverHandle`]) and the agent's events share its loop: before a request
+//! is applied, every event emitted so far is written, so a `model_change` entry lands after the messages it follows and
+//! before the ones that come after it. A failed write is reported on stderr and the run goes
+//! on, as in the other modes; a request reports its own failure to its caller.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use spidair_agent::AgentEvents;
+use spidair_types::{AgentEvent, BoxFuture, Error, Message, Result, ThinkingLevel};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinError, JoinHandle};
+
+use crate::Session;
+use crate::log_hook::log_line;
+use crate::session::sanitise_name;
+use crate::session_id::new_session_id;
+
+/// A session that several parts of a process write to (the saver, the extensions, the compaction). A new session
+/// replaces the one inside it.
+pub type SharedSession = Arc<Mutex<Session>>;
+
+/// Where the saver takes the agent's events from: a subscription ([`AgentEvents`]) or a plain channel.
+pub trait EventSource: Send + 'static {
+    /// The next event, waiting for it; `None` once the source has ended.
+    fn next_event(&mut self) -> BoxFuture<'_, Option<AgentEvent>>;
+    /// The next event that is already queued, without waiting.
+    fn queued_event(&mut self) -> Option<AgentEvent>;
+}
+
+impl EventSource for AgentEvents {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<AgentEvent>> {
+        Box::pin(self.recv())
+    }
+
+    fn queued_event(&mut self) -> Option<AgentEvent> {
+        self.try_recv().ok()
+    }
+}
+
+impl EventSource for mpsc::UnboundedReceiver<AgentEvent> {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<AgentEvent>> {
+        Box::pin(self.recv())
+    }
+
+    fn queued_event(&mut self) -> Option<AgentEvent> {
+        self.try_recv().ok()
+    }
+}
+
+/// Locks a shared session (a poisoned lock still holds a consistent session: every write is one line).
+fn lock(session: &SharedSession) -> MutexGuard<'_, Session> {
+    session.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records `event` in `session`: the finished messages (Pi's `AgentSession` persistence), and the inbox items the run's
+/// messages and tool calls make (see [`crate::inbox`]). Other events are not saved.
+pub fn save_event(session: &mut Session, event: &AgentEvent) -> Result<()> {
+    match event {
+        AgentEvent::AgentStart => {
+            session.inbox_run_started();
+            Ok(())
+        }
+        AgentEvent::AgentEnd { .. } => {
+            session.inbox_run_ended();
+            Ok(())
+        }
+        AgentEvent::AgentSettled { aborted } => session.inbox_settled(*aborted),
+        AgentEvent::MessageEnd { message } => save_message(session, message),
+        _ => Ok(()),
+    }
+}
+
+/// Appends one finished message, then what the inbox takes from it.
+fn save_message(session: &mut Session, message: &Message) -> Result<()> {
+    match append_message_entry(session, message)? {
+        Some(id) if !matches!(message, Message::Custom(_)) => session.inbox_message(&id, message),
+        _ => Ok(()),
+    }
+}
+
+/// Writes `messages` into `session` in order, without the inbox: the conversation a session that is no longer saved
+/// keeps in memory, copied into a new session file.
+pub fn save_history(session: &mut Session, messages: &[Message]) -> Result<()> {
+    messages
+        .iter()
+        .try_for_each(|message| append_message_entry(session, message).map(|_| ()))
+}
+
+/// The entry of a message a session keeps, appended; its id. `None` for the messages a session does not keep.
+fn append_message_entry(session: &mut Session, message: &Message) -> Result<Option<String>> {
+    match message {
+        Message::Custom(m) => session
+            .append_custom_message_at(
+                &m.custom_type,
+                m.content.clone(),
+                m.display,
+                m.details.clone(),
+                m.timestamp,
+            )
+            .map(Some),
+        Message::User(_) | Message::Assistant(_) | Message::ToolResult(_) | Message::System(_) => {
+            session.append_message(message.clone()).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The session a saver writes to: its id and its file (`None` when it is not persisted, as with `--no-session`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// Session id (UUID v7).
+    pub id: String,
+    /// The session file; it is written with the session's first message.
+    pub file: Option<PathBuf>,
+}
+
+/// A change to the session that is written in order with the events.
+enum Write {
+    /// The model switched (and the thinking level, when it changed too).
+    Model {
+        provider: String,
+        model_id: String,
+        thinking: Option<ThinkingLevel>,
+    },
+    /// The thinking level changed.
+    Thinking(ThinkingLevel),
+}
+
+/// A request to the saver task.
+enum Request {
+    /// Start a new session in the same directory (or, when nothing is persisted, a new identity).
+    New(oneshot::Sender<Result<Identity>>),
+    /// Write a change; the reply says whether it was written.
+    Write(Write, oneshot::Sender<Result<()>>),
+    /// Name the session; the reply is the name as stored (Pi's cleaned form).
+    Name(String, oneshot::Sender<Result<String>>),
+}
+
+/// The way to ask a running [`Saver`] for a change to its session. Cheap to clone.
+#[derive(Clone)]
+pub struct SaverHandle {
+    requests: mpsc::UnboundedSender<Request>,
+}
+
+impl SaverHandle {
+    /// Starts a new session, after the events emitted so far are written to the old one (Pi's `newSession`).
+    pub async fn new_session(&self) -> Result<Identity> {
+        self.ask(Request::New).await
+    }
+
+    /// Records a model switch (Pi's `appendModelChange`), then a thinking level change when `thinking` is given.
+    pub async fn model_change(&self, provider: &str, model_id: &str, thinking: Option<ThinkingLevel>) -> Result<()> {
+        let write = Write::Model {
+            provider: provider.to_owned(),
+            model_id: model_id.to_owned(),
+            thinking,
+        };
+        self.ask(|reply| Request::Write(write, reply)).await
+    }
+
+    /// Records a thinking level change (Pi's `appendThinkingLevelChange`).
+    pub async fn thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        self.ask(|reply| Request::Write(Write::Thinking(level), reply)).await
+    }
+
+    /// Records the session's name (Pi's `appendSessionInfo`) and returns the name as stored: line breaks become
+    /// spaces and the ends are trimmed.
+    pub async fn session_name(&self, name: &str) -> Result<String> {
+        let name = name.to_owned();
+        self.ask(|reply| Request::Name(name, reply)).await
+    }
+
+    async fn ask<T>(&self, make: impl FnOnce(oneshot::Sender<Result<T>>) -> Request) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        let stopped = || Error::Session("the session saver has stopped".into());
+        self.requests.send(make(tx)).map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+}
+
+/// A running saver: its task and the way to stop it. Get requests with [`Saver::handle`].
+pub struct Saver {
+    handle: SaverHandle,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl Saver {
+    /// Starts saving `events` to `session`; `None` when nothing is persisted (events are then dropped, and new sessions
+    /// get an identity without a file).
+    pub fn start<E: EventSource>(events: E, session: Option<SharedSession>) -> Self {
+        let (requests_tx, requests) = mpsc::unbounded_channel();
+        let (stop, stop_rx) = oneshot::channel();
+        let task = tokio::spawn(run(events, session, requests, stop_rx));
+        Self {
+            handle: SaverHandle { requests: requests_tx },
+            stop,
+            task,
+        }
+    }
+
+    /// A handle to ask this saver for session changes.
+    pub fn handle(&self) -> SaverHandle {
+        self.handle.clone()
+    }
+
+    /// Writes the events still queued, then ends the task.
+    pub async fn finish(self) -> std::result::Result<(), JoinError> {
+        let _ = self.stop.send(());
+        self.task.await
+    }
+}
+
+/// The saver loop: events, requests and the stop signal; a stop writes what is queued and ends.
+async fn run<E: EventSource>(
+    mut events: E,
+    session: Option<SharedSession>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => {
+                save_queued(&mut events, session.as_ref());
+                break;
+            }
+            Some(request) = requests.recv() => {
+                save_queued(&mut events, session.as_ref());
+                apply(session.as_ref(), request);
+            }
+            event = events.next_event() => match event {
+                Some(event) => save_one(session.as_ref(), &event),
+                None => break,
+            },
+        }
+    }
+}
+
+/// Writes the events that are already queued, in order.
+fn save_queued<E: EventSource>(events: &mut E, session: Option<&SharedSession>) {
+    while let Some(event) = events.queued_event() {
+        save_one(session, &event);
+    }
+}
+
+fn save_one(session: Option<&SharedSession>, event: &AgentEvent) {
+    let Some(s) = session else { return };
+    // A detached session is not written again: its failure was reported once (see `Session::is_detached`).
+    if lock(s).is_detached() {
+        return;
+    }
+    if let Err(e) = save_event(&mut lock(s), event) {
+        log_line(&format!("session not saved: {e}"));
+        eprintln!("spidair: {} ({e})", crate::session::DETACHED_MESSAGE);
+    }
+}
+
+/// Carries out one request and sends its reply (a dropped reply is not an error here: the caller went away).
+fn apply(session: Option<&SharedSession>, request: Request) {
+    match request {
+        Request::New(reply) => {
+            let identity = match session {
+                Some(shared) => {
+                    let next = lock(shared).next_session();
+                    next.map(|next| {
+                        let identity = identity_of(&next);
+                        *lock(shared) = next;
+                        identity
+                    })
+                }
+                None => Ok(Identity {
+                    id: new_session_id(),
+                    file: None,
+                }),
+            };
+            let _ = reply.send(identity);
+        }
+        Request::Write(write, reply) => {
+            let done = match session {
+                Some(s) => write_to(&mut lock(s), write),
+                None => Ok(()),
+            };
+            let _ = reply.send(done);
+        }
+        Request::Name(name, reply) => {
+            let stored = match session {
+                Some(s) => lock(s).append_session_info(&name).map(|_| sanitise_name(&name)),
+                None => Ok(sanitise_name(&name)),
+            };
+            let _ = reply.send(stored);
+        }
+    }
+}
+
+fn write_to(session: &mut Session, write: Write) -> Result<()> {
+    match write {
+        Write::Model {
+            provider,
+            model_id,
+            thinking,
+        } => {
+            session.append_model_change(&provider, &model_id)?;
+            if let Some(level) = thinking {
+                session.append_thinking_level_change(level)?;
+            }
+            Ok(())
+        }
+        Write::Thinking(level) => session.append_thinking_level_change(level).map(|_| ()),
+    }
+}
+
+/// The identity of a persisted session.
+fn identity_of(session: &Session) -> Identity {
+    Identity {
+        id: session.id().to_owned(),
+        file: Some(session.path().to_owned()),
+    }
+}

@@ -1,0 +1,529 @@
+//! Normalizes session messages into a flat, tool-aware form for extraction.
+//!
+//! Tool arguments become a typed [`Args`] with a fallback: unknown tools and malformed arguments become
+//! [`Args::Other`], a non-string bash `command` becomes its JSON text. Nothing here panics on any JSON value.
+
+use serde_json::Value;
+use spidair_types::{BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, blocks_text};
+
+use crate::Source;
+
+/// The arguments of a tool call, typed for the tools compaction understands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Args {
+    /// A file read (`path` without a `:from-to` range suffix).
+    Read { path: String },
+    /// A whole-file write with the new line count.
+    Write { path: String, lines: usize },
+    /// An edit: first changed line when the arguments name it, and the start of the new text.
+    Edit {
+        path: String,
+        line: Option<u64>,
+        snippet: String,
+    },
+    /// A shell command.
+    Bash { command: String },
+    /// A todo update; `list` holds `[status] task` lines when the arguments carry the whole list.
+    Todo { list: Vec<String> },
+    /// A question to the user.
+    Ask { question: String },
+    /// Any other tool, or arguments that do not parse: a short summary of the arguments.
+    Other { summary: String },
+}
+
+/// One normalized piece of the conversation; `n` is the `#N` ref of its entry.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Item<'a> {
+    User {
+        n: u64,
+        text: String,
+    },
+    Assistant {
+        n: u64,
+        text: String,
+    },
+    Call {
+        n: u64,
+        id: String,
+        name: String,
+        args: Args,
+    },
+    Result {
+        n: u64,
+        id: String,
+        text: String,
+        error: bool,
+        exit: Option<i64>,
+        details: Option<&'a Value>,
+    },
+}
+
+const PATH_KEYS: [&str; 4] = ["path", "file_path", "filePath", "file"];
+const NOISE_TAGS: [&str; 4] = [
+    "system-reminder",
+    "ide_opened_file",
+    "command-message",
+    "context-window-usage",
+];
+const NOISE_TEXT: [&str; 3] = [
+    "Continue from where you left off.",
+    "No response requested.",
+    "IMPORTANT: TodoWrite was not called yet.",
+];
+
+/// `s` cut to at most `max` chars (on a char boundary), with `…` when cut.
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    if s.chars().nth(max).is_none() {
+        return s.to_owned();
+    }
+    let end = s.char_indices().nth(max.saturating_sub(1)).map_or(0, |(i, _)| i);
+    format!("{}…", &s[..end])
+}
+
+/// The first string among `keys` of an object (`None` for any other value).
+pub(crate) fn str_of<'v>(v: &'v Value, keys: &[&str]) -> Option<&'v str> {
+    keys.iter().find_map(|k| v.get(*k)?.as_str())
+}
+
+/// The session entries as items, in order. Thinking, images, summaries and injected noise are dropped, and so is
+/// every entry outside the `#N` ref space (a custom message, a branch summary): a summary cites refs, and those
+/// entries have none.
+pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
+    let mut out = Vec::new();
+    for s in sources {
+        let Some(n) = s.n else { continue };
+        match s.message {
+            Message::User(m) => out.extend(clean_user(&m.content.text()).map(|text| Item::User { n, text })),
+            Message::Assistant(m) => {
+                let text = blocks_text(&m.content).trim().to_owned();
+                if !text.is_empty() && !matches!(m.stop_reason, StopReason::Error | StopReason::Aborted) {
+                    out.push(Item::Assistant { n, text });
+                }
+                for c in m.content.iter().filter_map(ContentBlock::as_tool_call) {
+                    let args = parse_args(&c.name, &c.arguments);
+                    out.push(Item::Call {
+                        n,
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        args,
+                    });
+                }
+            }
+            Message::ToolResult(m) => {
+                let text = blocks_text(&m.content);
+                let details = m.details.as_ref();
+                let exit = details
+                    .and_then(|d| d.get("exitCode")?.as_i64())
+                    .or_else(|| exit_in(&text));
+                let id = m.tool_call_id.clone();
+                out.push(Item::Result {
+                    n,
+                    id,
+                    text,
+                    error: m.is_error,
+                    exit,
+                    details,
+                });
+            }
+            Message::BashExecution(m) if !m.cancelled => {
+                let id = format!("!{n}");
+                let args = Args::Bash {
+                    command: m.command.clone(),
+                };
+                out.push(Item::Call {
+                    n,
+                    id: id.clone(),
+                    name: "bash".into(),
+                    args,
+                });
+                let (text, exit) = (m.output.clone(), m.exit_code);
+                out.push(Item::Result {
+                    n,
+                    id,
+                    text,
+                    error: exit.is_some_and(|c| c != 0),
+                    exit,
+                    details: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A bash result's status line for a non-zero exit: `exit N (last command)`.
+pub(crate) fn is_exit_status(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("exit ") && line.ends_with("(last command)")
+}
+
+/// The exit code a bash result names: its last line `exit N (last command)`, or the older "Command exited with code N".
+fn exit_in(text: &str) -> Option<i64> {
+    if let Some(line) = text.lines().rev().find(|l| is_exit_status(l)) {
+        return line.trim()["exit ".len()..].split(' ').next()?.parse().ok();
+    }
+    let at = text.rfind("exited with code ")? + "exited with code ".len();
+    let digits: String = text[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+/// User text without injected wrappers and with skill blocks collapsed; `None` when nothing real is left.
+fn clean_user(text: &str) -> Option<String> {
+    if text.starts_with(COMPACTION_SUMMARY_PREFIX.trim_end())
+        || text.starts_with(BRANCH_SUMMARY_PREFIX.trim_end())
+        || NOISE_TEXT.iter().any(|t| text.contains(t))
+    {
+        return None;
+    }
+    let mut out = text.to_owned();
+    for tag in NOISE_TAGS {
+        while let Some((a, b)) = tag_span(&out, tag, &format!("</{tag}>")) {
+            out.replace_range(a..b, "");
+        }
+    }
+    while let Some((a, b)) = tag_span(&out, "skill", "</skill>") {
+        let name = out[a..b].split('"').nth(1).unwrap_or("?").to_owned();
+        out.replace_range(a..b, &format!("[skill: {name}]"));
+    }
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_owned())
+}
+
+/// Byte span of `<tag ...>...close` in `s` (to the end when unclosed).
+fn tag_span(s: &str, tag: &str, close: &str) -> Option<(usize, usize)> {
+    let open = format!("<{tag}");
+    let a = s
+        .match_indices(&open)
+        .map(|(i, _)| i)
+        .find(|i| s[i + open.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))?;
+    let b = s[a..].find(close).map_or(s.len(), |i| a + i + close.len());
+    Some((a, b))
+}
+
+/// Typed arguments of a call to `name`.
+pub(crate) fn parse_args(name: &str, v: &Value) -> Args {
+    let path = || str_of(v, &PATH_KEYS).map(str::to_owned);
+    let typed = match name.to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "view" => path().map(|p| Args::Read {
+            path: strip_range(&p).to_owned(),
+        }),
+        "write" | "write_file" | "create" => path().map(|path| {
+            let lines = str_of(v, &["content", "file_text"]).map_or(0, |c| c.lines().count());
+            Args::Write { path, lines }
+        }),
+        "edit" | "multiedit" | "multi_edit" | "str_replace" | "edit_file" => edit_args(v),
+        "bash" | "shell" | "exec" => ["command", "cmd"].iter().find_map(|k| v.get(*k)).map(|c| Args::Bash {
+            command: c.as_str().map_or_else(|| clip(&c.to_string(), 2000), str::to_owned),
+        }),
+        "todo" | "todowrite" | "todo_write" => Some(Args::Todo { list: todo_list(v) }),
+        "ask" | "ask_user_question" | "askuserquestion" | "question" => {
+            let q = v.get("questions").and_then(|q| q.get(0)).unwrap_or(v);
+            str_of(q, &["question", "header"]).map(|q| Args::Ask { question: q.to_owned() })
+        }
+        _ => None,
+    };
+    typed.unwrap_or_else(|| Args::Other {
+        summary: other_summary(v),
+    })
+}
+
+/// `path` without a trailing `:12` / `:12-40` range.
+fn strip_range(path: &str) -> &str {
+    match path.rsplit_once(':') {
+        Some((p, r)) if !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ',') => p,
+        _ => path,
+    }
+}
+
+/// Edit arguments in Pi (`path` + `edits`/`oldText`), Claude (`file_path` + `new_string`) or omp hashline
+/// (`input` = `[path#HASH]` then `PUT 8.=11:` style ops) form.
+fn edit_args(v: &Value) -> Option<Args> {
+    let input = str_of(v, &["input", "patch"]).unwrap_or("");
+    let header = input
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix('[')?.strip_suffix(']'));
+    let path = str_of(v, &PATH_KEYS).or_else(|| header.map(|h| h.split('#').next().unwrap_or(h)))?;
+    let op = input
+        .lines()
+        .skip(1)
+        .find(|l| l.starts_with(|c: char| c.is_ascii_uppercase()));
+    let line = op.and_then(|l| {
+        let digits: String = l
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    });
+    let new_text = str_of(v, &["newText", "new_string", "newString"])
+        .or_else(|| {
+            v.get("edits")?
+                .get(0)
+                .and_then(|e| str_of(e, &["newText", "new_string", "newString"]))
+        })
+        .or_else(|| input.lines().find_map(|l| l.strip_prefix('+')))
+        .unwrap_or("");
+    Some(Args::Edit {
+        path: path.to_owned(),
+        line,
+        snippet: snippet(new_text),
+    })
+}
+
+/// The first non-blank line of `text`, trimmed and cut to a short quote.
+pub(crate) fn snippet(text: &str) -> String {
+    clip(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 16)
+}
+
+/// `[status] task` lines of a whole-list todo call (`todos: [{content, status}]`).
+fn todo_list(v: &Value) -> Vec<String> {
+    let Some(Value::Array(todos)) = v.get("todos") else {
+        return Vec::new();
+    };
+    todos
+        .iter()
+        .filter_map(|t| {
+            let task = str_of(t, &["content", "task", "title"])?;
+            Some(format!(
+                "[{}] {}",
+                str_of(t, &["status"]).unwrap_or("pending"),
+                clip(task, 200)
+            ))
+        })
+        .collect()
+}
+
+/// A short one-line view of unknown arguments: the first path, command, query or pattern, else the keys.
+fn other_summary(v: &Value) -> String {
+    let named = str_of(
+        v,
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "command",
+            "query",
+            "pattern",
+            "url",
+            "task",
+        ],
+    );
+    let text = match (named, v) {
+        (Some(s), _) => s.to_owned(),
+        (None, Value::Object(m)) => m.keys().map(String::as_str).collect::<Vec<_>>().join(", "),
+        (None, Value::Null) => String::new(),
+        (None, other) => other.to_string(),
+    };
+    clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 80)
+}
+
+/// Rough token count of what a message puts into the context (text, thinking, call arguments, results).
+pub(crate) fn message_tokens(message: &Message) -> usize {
+    let blocks = |b: &[ContentBlock]| -> usize {
+        b.iter()
+            .map(|b| match b {
+                ContentBlock::Text(t) => t.text.len(),
+                ContentBlock::Thinking(t) => t.thinking.len(),
+                ContentBlock::ToolCall(c) => c.name.len() + c.arguments.to_string().len(),
+                ContentBlock::Image(_) | ContentBlock::Other(_) => 0,
+            })
+            .sum()
+    };
+    let bytes = match message {
+        Message::User(m) => m.content.text().len(),
+        Message::Assistant(m) => blocks(&m.content),
+        Message::ToolResult(m) => blocks(&m.content),
+        Message::BashExecution(m) => m.command.len() + m.output.len(),
+        Message::Custom(m) => m.content.text().len(),
+        Message::CompactionSummary(m) => m.summary.len(),
+        Message::BranchSummary(m) => m.summary.len(),
+        Message::System(_) | Message::Other(_) => 0,
+    };
+    bytes.div_ceil(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn typed_args_fall_back_without_panicking() {
+        let odd = [
+            json!(null),
+            json!(42),
+            json!([1, "a", null]),
+            json!("just a string"),
+            json!({"command": {"nested": [1, 2]}}),
+            json!({"command": 7}),
+            json!({"path": 5, "file_path": ["x"]}),
+            json!({"questions": "not a list"}),
+            json!({"todos": {"a": 1}}),
+            json!({"input": "[]\nPUT x"}),
+            json!({"command": "é".repeat(100_000)}),
+        ];
+        for name in [
+            "read",
+            "edit",
+            "write",
+            "bash",
+            "todo",
+            "ask",
+            "ask_user_question",
+            "nope",
+            "",
+        ] {
+            for v in &odd {
+                let _ = parse_args(name, v);
+            }
+        }
+        assert_eq!(
+            parse_args("bash", &json!({"command": ["ls", "-l"]})),
+            Args::Bash {
+                command: r#"["ls","-l"]"#.into()
+            }
+        );
+        assert!(matches!(parse_args("read", &json!(3)), Args::Other { .. }));
+        assert!(matches!(parse_args("bash", &json!({"timeout": 3})), Args::Other { summary } if summary == "timeout"));
+        let Args::Other { summary } = parse_args("x", &json!({"query": "ü".repeat(500)})) else {
+            panic!()
+        };
+        assert!(summary.chars().count() <= 81);
+    }
+
+    #[test]
+    fn known_tool_shapes_parse() {
+        assert_eq!(
+            parse_args("read", &json!({"path": "src/a.rs:150-175"})),
+            Args::Read {
+                path: "src/a.rs".into()
+            }
+        );
+        assert_eq!(
+            parse_args("Read", &json!({"file_path": "C:/x.rs"})),
+            Args::Read { path: "C:/x.rs".into() }
+        );
+        assert_eq!(
+            parse_args("write", &json!({"path": "a", "content": "1\n2\n3"})),
+            Args::Write {
+                path: "a".into(),
+                lines: 3
+            }
+        );
+        let omp = json!({"input": "[src/m.rs#AB12]\nPUT 8.=11:\n+fn foo() {\n"});
+        assert_eq!(
+            parse_args("edit", &omp),
+            Args::Edit {
+                path: "src/m.rs".into(),
+                line: Some(8),
+                snippet: "fn foo() {".into()
+            }
+        );
+        let pi = json!({"path": "b.ts", "edits": [{"oldText": "x", "newText": "\n  const veryLongName = 1;"}]});
+        let Args::Edit {
+            snippet, line: None, ..
+        } = parse_args("edit", &pi)
+        else {
+            panic!()
+        };
+        assert_eq!(snippet, "const veryLongN…");
+        let todo = json!({"todos": [{"content": "a", "status": "done"}, {"task": "b"}, 3]});
+        assert_eq!(
+            parse_args("TodoWrite", &todo),
+            Args::Todo {
+                list: vec!["[done] a".into(), "[pending] b".into()]
+            }
+        );
+        assert_eq!(
+            parse_args("ask", &json!({"questions": [{"question": "Which?"}]})),
+            Args::Ask {
+                question: "Which?".into()
+            }
+        );
+    }
+
+    #[test]
+    fn clip_cuts_on_char_boundaries() {
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("ééééé", 4), "ééé…");
+        assert_eq!(clip("ab", 0), "…");
+        assert_eq!(exit_in("x\nCommand exited with code 2"), Some(2));
+        assert_eq!(exit_in("x\nexit 1 (last command)"), Some(1));
+        assert_eq!(exit_in("x\nexit 130 (last command)\n"), Some(130));
+        assert_eq!(exit_in("x\nCommand exited with code -3"), Some(-3));
+        assert_eq!(exit_in("fine"), None);
+    }
+
+    #[test]
+    fn user_noise_is_dropped() {
+        assert_eq!(clean_user("<system-reminder>x</system-reminder>  "), None);
+        assert_eq!(clean_user("No response requested."), None);
+        assert_eq!(
+            clean_user("hi <system-reminder a=1>x</system-reminder>there").as_deref(),
+            Some("hi there")
+        );
+        assert_eq!(
+            clean_user(r#"<skill name="git" p="1">body</skill> go"#).as_deref(),
+            Some("[skill: git] go")
+        );
+        assert_eq!(
+            clean_user("<skill name=\"open\">never closed").as_deref(),
+            Some("[skill: open]")
+        );
+        assert_eq!(clean_user("<systematic> stays").as_deref(), Some("<systematic> stays"));
+        assert_eq!(clean_user(&format!("{COMPACTION_SUMMARY_PREFIX}x")), None);
+    }
+
+    #[test]
+    fn an_exit_status_line_is_exit_then_code_then_last_command() {
+        assert!(is_exit_status("exit 0 (last command)"));
+        assert!(is_exit_status("  exit 2 (last command)  "));
+        assert!(
+            !is_exit_status("exit 2 (other)"),
+            "only the last command's status counts"
+        );
+        assert!(!is_exit_status("run tests (last command)"), "must start with `exit `");
+        assert!(!is_exit_status("exit 2"), "must end with `(last command)`");
+    }
+
+    #[test]
+    fn a_bash_result_is_an_error_only_when_its_exit_is_non_zero() {
+        use spidair_types::BashExecutionMessage;
+        let error_of = |exit_code: Option<i64>| {
+            let message = Message::BashExecution(BashExecutionMessage {
+                command: "make".into(),
+                exit_code,
+                ..Default::default()
+            });
+            let sources = [Source {
+                n: Some(0),
+                message: &message,
+            }];
+            match items(&sources).last() {
+                Some(Item::Result { error, .. }) => *error,
+                _ => panic!("a bash entry has a result"),
+            }
+        };
+        assert!(!error_of(Some(0)), "exit 0 is success");
+        assert!(error_of(Some(2)));
+        assert!(!error_of(None), "no exit code: not an error");
+        let cancelled = Message::BashExecution(BashExecutionMessage {
+            command: "make".into(),
+            cancelled: true,
+            ..Default::default()
+        });
+        assert!(
+            items(&[Source {
+                n: Some(0),
+                message: &cancelled
+            }])
+            .is_empty(),
+            "a cancelled run is not an item"
+        );
+    }
+}

@@ -1,0 +1,11 @@
+# Dependency updates as pull requests: the pinned actions of .github/workflows, and the cargo workspace in engine/.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /engine
+    schedule:
+      interval: weekly

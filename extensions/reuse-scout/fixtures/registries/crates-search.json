@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "total": 1249
+  },
+  "crates": [
+    {
+      "name": "pdf-text-extract",
+      "updated_at": "2026-03-14T08:37:04.202347Z",
+      "downloads": 50894,
+      "repository": "https://github.com/yosephbernandus/pdf-parser",
+      "description": "Extract text, tables, and structured content from PDF files",
+      "newest_version": "0.2.0"
+    },
+    {
+      "name": "clark-pdf-extract",
+      "updated_at": "2026-10-13T06:39:19.185097Z",
+      "downloads": 873,
+      "repository": "https://github.com/clark-labs-inc/clark-pdf-extract",
+      "description": "PDF content extraction with corrected CID width ranges; a minimal fork of pdf-extract",
+      "newest_version": "0.12.1"
+    },
+    {
+      "name": "pdf-extract",
+      "updated_at": "2026-09-16T15:12:00.778645Z",
+      "downloads": 9125744,
+      "repository": "https://github.com/jrmuizel/pdf-extract",
+      "description": "A library to extract content from pdfs",
+      "newest_version": "0.12.1"
+    }
+  ]
+}

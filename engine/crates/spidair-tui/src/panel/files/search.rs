@@ -1,0 +1,621 @@
+//! The Files tab's contents search: the searching half of the search bar's `contents` chip.
+//!
+//! Two backends, one contract. When `rg` is on `PATH` the search is that child process
+//! (`rg --hidden --line-number --no-heading --with-filename --color never -e <term>`, run in the folder), and its
+//! stdout is read on a thread of its own; the view keeps the [`std::process::Child`] so `esc` can kill it. When
+//! ripgrep is not installed the search is the in-process pair `spidair-tools/src/grep.rs` uses — the `ignore` walk
+//! (hidden files, `.gitignore`, `.ignore`, `.rgignore`) and `grep-searcher` — on a thread that stops between files
+//! when its [`std::sync::atomic::AtomicBool`] is set. Nothing else is ever spawned.
+//!
+//! Both backends match the same way: **literally and without case**, so typing `(` searches for a bracket instead of
+//! failing to compile a regular expression, and the two paths cannot disagree about what a match is. Results stream
+//! over a [`std::sync::mpsc`] channel as [`Msg`]s: one per match, a running count of the files read (only the
+//! in-process backend can know one while it runs — `rg` reports its total at the end), the totals at the end, or the
+//! reason the search could not run. The search stops itself at [`MAX_HITS`] matches.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+use crate::text::slice_or_empty;
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+
+/// The most matches one search keeps: past this the tab stops the child (or the walk) and says it did.
+pub const MAX_HITS: usize = 400;
+/// Files between two running counts of the in-process walk.
+const PROGRESS_EVERY: usize = 32;
+/// Messages one [`Running::drain`] takes before it gives the frame back.
+const DRAIN: usize = 256;
+
+/// One match inside a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// The file, relative to the searched folder, with `/` separators.
+    pub path: String,
+    /// The 1-based number of the line.
+    pub line: u32,
+    /// The text of the line, without its terminator.
+    pub text: String,
+}
+
+/// What a running search sends over its channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    /// One match, as soon as it is found.
+    Hit(Hit),
+    /// How many files the search has read so far.
+    Files(usize),
+    /// The search is over.
+    Done {
+        /// How many matches it found.
+        matches: usize,
+        /// [`MAX_HITS`] cut it off.
+        capped: bool,
+    },
+    /// The search could not run at all (no such folder, a bad pattern): the bar shows this instead of results.
+    Failed(String),
+}
+
+/// What a running search leaves to the view to stop it: the flag the in-process walk reads between files, and the
+/// `rg` child to kill.
+#[derive(Debug)]
+pub struct Backend {
+    /// Set to stop the in-process walk.
+    pub cancel: Arc<AtomicBool>,
+    /// The `rg` child, when that is the backend that runs.
+    pub child: Option<Child>,
+}
+
+/// A search that is running: the channel its matches stream over, and what stopping it takes. The view holds one
+/// while its search bar shows `contents` and calls [`Running::drain`] once a frame.
+#[derive(Debug)]
+pub struct Running {
+    /// The messages the backend streams.
+    rx: Receiver<Msg>,
+    /// Set to stop the in-process walk between files.
+    cancel: Arc<AtomicBool>,
+    /// The `rg` child: killed when the search is dropped, reaped when it ends.
+    child: Option<Child>,
+    /// Files read so far, when the backend can say (the in-process one can; `rg` does only at the end).
+    files: Option<usize>,
+    /// The backend is still streaming (the name is not `running`: that is the method).
+    streaming: bool,
+    /// The match cap stopped it.
+    capped: bool,
+}
+
+/// What a search streamed since the last drain.
+#[derive(Debug, Default)]
+pub struct Streamed {
+    /// The matches found since then.
+    pub hits: Vec<Hit>,
+    /// Why the search could not run at all (no such folder, a pattern that does not compile).
+    pub error: Option<String>,
+}
+
+impl Streamed {
+    /// Keeps one more match, while the cap allows it.
+    fn push(&mut self, hit: Hit) {
+        if self.hits.len() < MAX_HITS {
+            self.hits.push(hit);
+        }
+    }
+}
+
+impl Running {
+    /// Starts the search of `term` inside `folder`: the `rg` child when ripgrep is on `PATH`, else the in-process
+    /// walk, and it starts at once.
+    #[must_use]
+    pub fn start(folder: &Path, term: &str) -> Self {
+        let (tx, rx) = channel();
+        let backend = start(folder, term, &tx);
+        Self {
+            rx,
+            cancel: backend.cancel,
+            child: backend.child,
+            files: None,
+            streaming: true,
+            capped: false,
+        }
+    }
+
+    /// A search that never ran, and the sender that keeps it "running" (the tests render the state with it).
+    #[cfg(test)]
+    pub(crate) fn stub(files: Option<usize>, capped: bool) -> (Self, Sender<Msg>) {
+        let (tx, rx) = channel();
+        let running = Self {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            child: None,
+            files,
+            streaming: true,
+            capped,
+        };
+        (running, tx)
+    }
+
+    /// The files read so far, when the backend can say.
+    #[must_use]
+    pub fn files(&self) -> Option<usize> {
+        self.files
+    }
+
+    /// Whether the backend is still streaming.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.streaming
+    }
+
+    /// Whether [`MAX_HITS`] stopped it.
+    #[must_use]
+    pub fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// Takes what the search streamed since the last drain, without waiting; the child is reaped once it ended.
+    pub fn drain(&mut self) -> Streamed {
+        let mut streamed = Streamed::default();
+        for _ in 0..DRAIN {
+            match self.rx.try_recv() {
+                Ok(Msg::Hit(hit)) => streamed.push(hit),
+                Ok(Msg::Files(files)) => self.files = Some(files),
+                Ok(Msg::Done { capped, .. }) => {
+                    self.capped = capped;
+                    self.ended();
+                    break;
+                }
+                Ok(Msg::Failed(err)) => {
+                    streamed.error = Some(err);
+                    self.ended();
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.ended();
+                    break;
+                }
+            }
+        }
+        streamed
+    }
+
+    /// The backend stopped: the child is waited for, so nothing is left behind.
+    fn ended(&mut self) {
+        self.streaming = false;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The program a search looks for on `PATH`.
+const RG: &str = if cfg!(windows) { "rg.exe" } else { "rg" };
+
+/// The first `rg` on `PATH`, if ripgrep is installed.
+#[must_use]
+pub fn rg_on_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(RG))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The arguments a search runs `rg` with: every match, no colour, literal, without case, and the folder as the
+/// working directory (so the paths it prints are relative to it).
+#[must_use]
+pub fn rg_args(term: &str) -> Vec<String> {
+    [
+        "--hidden",
+        "--line-number",
+        "--no-heading",
+        "--with-filename",
+        "--color",
+        "never",
+        "--fixed-strings",
+        "--ignore-case",
+        "-e",
+        term,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Reads one `rg` output line (`path:line:text`) into a [`Hit`]. The path may itself hold a `:`, so the number is
+/// found by its digits rather than by splitting on the first colon; a line without one (a warning, a blank line) is
+/// not a hit.
+#[must_use]
+pub fn parse_line(line: &str) -> Option<Hit> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut from = 0;
+    while let Some(rest) = line.get(from..) {
+        let at = rest.find(':')?;
+        let before = from + at;
+        let rest = line.get(before + 1..)?;
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if digits > 0
+            && rest.get(digits..).is_some_and(|after| after.starts_with(':'))
+            && let Ok(number) = rest.get(..digits)?.parse::<u32>()
+        {
+            return Some(Hit {
+                path: line.get(..before)?.to_owned(),
+                line: number,
+                text: slice_or_empty(rest, digits + 1..).to_owned(),
+            });
+        }
+        from = before + 1;
+    }
+    None
+}
+
+/// Starts the search of `term` inside `folder`, sending what it finds to `tx`: `rg` as a child when it is on `PATH`,
+/// else (and also when it cannot be started) the in-process walk on a thread of its own.
+#[must_use]
+pub fn start(folder: &Path, term: &str, tx: &Sender<Msg>) -> Backend {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(rg) = rg_on_path()
+        && let Ok(child) = spawn_rg(&rg, folder, term, tx)
+    {
+        return Backend {
+            cancel,
+            child: Some(child),
+        };
+    }
+    spawn_walk(folder, term, tx, Arc::clone(&cancel));
+    Backend { cancel, child: None }
+}
+
+/// Runs `rg` in `folder` and reads its stdout on a thread: one [`Msg::Hit`] per match, then [`Msg::Done`].
+fn spawn_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>) -> std::io::Result<Child> {
+    let mut child = Command::new(rg)
+        .args(rg_args(term))
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("rg gave no stdout to read"));
+    };
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut matches = 0;
+        let mut capped = false;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Some(hit) = parse_line(&line) else { continue };
+            matches += 1;
+            capped = matches >= MAX_HITS;
+            if tx.send(Msg::Hit(hit)).is_err() || capped {
+                break;
+            }
+        }
+        let _ = tx.send(Msg::Done { matches, capped });
+    });
+    Ok(child)
+}
+
+/// Runs the in-process backend on a thread of its own.
+fn spawn_walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: Arc<AtomicBool>) {
+    let folder = folder.to_path_buf();
+    let term = term.to_owned();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let end = walk(&folder, &term, &tx, &cancel);
+        let _ = tx.send(end);
+    });
+}
+
+/// Searches `folder` in process and returns the message that ends the search.
+fn walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: &AtomicBool) -> Msg {
+    let matcher = match RegexMatcherBuilder::new()
+        .case_insensitive(true)
+        .fixed_strings(true)
+        .line_terminator(Some(b'\n'))
+        .build(term)
+    {
+        Ok(matcher) => matcher,
+        Err(err) => return Msg::Failed(err.to_string()),
+    };
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(0))
+        .build();
+    let mut sink = Collect {
+        tx: tx.clone(),
+        file: String::new(),
+        hits: 0,
+        closed: false,
+    };
+    let mut files = 0;
+    let mut found = 0;
+    for entry in ignore::WalkBuilder::new(folder)
+        .hidden(false)
+        // A folder's `.gitignore` is honoured whether or not the folder is a git repository: the walker's default
+        // reads it only inside one, so the same folder searched differently depending on where it sat (the test
+        // passed only on a machine whose temp dir lies inside a repository).
+        .require_git(false)
+        .add_custom_ignore_filename(".rgignore")
+        // Hits in name order, the same on every filesystem: the raw directory order is hashed on ext4 and tmpfs,
+        // so the list (and its test) changed from one machine to another.
+        .sort_by_file_name(Ord::cmp)
+        .build()
+    {
+        if cancel.load(Ordering::Relaxed) || sink.closed {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        files += 1;
+        if files % PROGRESS_EVERY == 0 && tx.send(Msg::Files(files)).is_err() {
+            break;
+        }
+        sink.file = relative(folder, entry.path());
+        sink.hits = 0;
+        // An unreadable or binary file is skipped, as `rg` does.
+        let _ = searcher.search_path(&matcher, entry.path(), &mut sink);
+        found += sink.hits;
+        if found >= MAX_HITS {
+            let _ = tx.send(Msg::Files(files));
+            return Msg::Done {
+                matches: found,
+                capped: true,
+            };
+        }
+    }
+    let _ = tx.send(Msg::Files(files));
+    Msg::Done {
+        matches: found,
+        capped: false,
+    }
+}
+
+/// The match collector of the in-process backend: every matched line becomes a [`Msg::Hit`] straight away.
+struct Collect {
+    /// Where the hits go.
+    tx: Sender<Msg>,
+    /// The file being searched, as the tab names it.
+    file: String,
+    /// Matches found in that file so far.
+    hits: usize,
+    /// The receiver is gone (the view cancelled): stop.
+    closed: bool,
+}
+
+impl Sink for Collect {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _: &Searcher, line: &SinkMatch<'_>) -> std::io::Result<bool> {
+        let text = String::from_utf8_lossy(line.bytes());
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let number = u32::try_from(line.line_number().unwrap_or(0)).unwrap_or(u32::MAX);
+        let hit = Hit {
+            path: self.file.clone(),
+            line: number,
+            text: text.to_owned(),
+        };
+        self.hits += 1;
+        if self.tx.send(Msg::Hit(hit)).is_err() {
+            self.closed = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// `path` as the tab names it under `folder`: relative, with `/` separators.
+fn relative(folder: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(folder).unwrap_or(path);
+    let parts: Vec<_> = rel
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() {
+        return path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    }
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use super::*;
+
+    /// A temp folder with `files` (path, content) written under it.
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let p = dir.path().join(path);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            fs::write(p, content).expect("write");
+        }
+        dir
+    }
+
+    /// Runs the in-process backend to the end and returns its hits and its end message.
+    fn in_process(folder: &Path, term: &str) -> (Vec<Hit>, Msg) {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let end = walk(folder, term, &tx, &cancel);
+        drop(tx);
+        let mut hits = Vec::new();
+        for msg in rx {
+            if let Msg::Hit(hit) = msg {
+                hits.push(hit);
+            }
+        }
+        (hits, end)
+    }
+
+    /// Every message of a search that started, waiting until it ends (`rg` finishes or the walk reports).
+    fn run(folder: &Path, term: &str) -> Vec<Msg> {
+        let (tx, rx) = channel();
+        let backend = start(folder, term, &tx);
+        drop(tx);
+        let mut msgs: Vec<Msg> = rx.iter().collect();
+        if let Some(mut child) = backend.child {
+            let _ = child.wait();
+        }
+        msgs.retain(|msg| !matches!(msg, Msg::Files(_)));
+        msgs
+    }
+
+    #[test]
+    fn the_in_process_search_finds_literal_matches_without_case() {
+        let d = tree(&[
+            ("a.txt", "one\nNeeds_Approval(x)\ntwo\n"),
+            ("sub/b.txt", "needs_approval again\n"),
+            ("c.txt", "nothing here\n"),
+        ]);
+        let (hits, end) = in_process(d.path(), "needs_approval");
+        let files: Vec<(String, u32)> = hits.iter().map(|h| (h.path.clone(), h.line)).collect();
+        assert_eq!(
+            files,
+            [("a.txt".to_owned(), 2), ("sub/b.txt".to_owned(), 1)],
+            "relative paths, 1-based lines, folder order"
+        );
+        assert_eq!(hits[0].text, "Needs_Approval(x)");
+        assert_eq!(
+            end,
+            Msg::Done {
+                matches: 2,
+                capped: false
+            }
+        );
+        let (hits, end) = in_process(d.path(), "zzz");
+        assert_eq!(hits.len(), 0);
+        assert_eq!(
+            end,
+            Msg::Done {
+                matches: 0,
+                capped: false
+            }
+        );
+    }
+
+    #[test]
+    fn the_in_process_search_reads_a_pattern_literally() {
+        let d = tree(&[("f", "a(b)\naxb\n")]);
+        let (hits, _) = in_process(d.path(), "a(b)");
+        assert_eq!(hits.len(), 1, "a bracket is a bracket, not a group");
+        assert_eq!(hits[0].text, "a(b)");
+    }
+
+    #[test]
+    fn the_in_process_search_respects_the_ignore_files_and_skips_binaries() {
+        let d = tree(&[
+            (".gitignore", "ignored.txt\n"),
+            ("ignored.txt", "needle\n"),
+            ("bin", "needle\0\x01"),
+            ("kept.txt", "needle\n"),
+        ]);
+        let (hits, _) = in_process(d.path(), "needle");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "kept.txt");
+    }
+
+    #[test]
+    fn the_in_process_search_stops_when_cancelled() {
+        let d = tree(&[("a.txt", "hit\n"), ("b.txt", "hit\n")]);
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(true);
+        let end = walk(d.path(), "hit", &tx, &cancel);
+        drop(tx);
+        let hits = rx.iter().filter(|msg| matches!(msg, Msg::Hit(_))).count();
+        assert_eq!(hits, 0, "cancelled before the first file");
+        assert!(matches!(end, Msg::Done { .. }));
+    }
+
+    #[test]
+    fn an_rg_output_line_parses_into_a_hit() {
+        let hit = parse_line("src/app/approval.rs:118:pub fn needs_approval(call: &ToolCall) -> bool {");
+        assert_eq!(
+            hit,
+            Some(Hit {
+                path: "src/app/approval.rs".into(),
+                line: 118,
+                text: "pub fn needs_approval(call: &ToolCall) -> bool {".into(),
+            })
+        );
+        assert_eq!(
+            parse_line("C:/work/a.rs:7:x").map(|h| (h.path, h.line)),
+            Some(("C:/work/a.rs".to_owned(), 7)),
+            "a colon in the path does not fool the parse"
+        );
+        assert_eq!(parse_line("a.rs:9:hit\r").map(|h| h.text), Some("hit".to_owned()));
+        assert_eq!(parse_line("a.rs:9"), None, "no text after the number");
+        assert_eq!(parse_line("no number here"), None);
+        assert_eq!(parse_line("a.rs::x"), None);
+    }
+
+    #[test]
+    fn the_rg_arguments_ask_for_every_match_literally() {
+        let args = rg_args("needs_approval");
+        assert!(args.contains(&"--hidden".to_owned()));
+        assert!(args.contains(&"--fixed-strings".to_owned()));
+        assert!(args.contains(&"--ignore-case".to_owned()));
+        assert_eq!(args.last().map(String::as_str), Some("needs_approval"));
+        assert_eq!(args.iter().filter(|a| *a == "-e").count(), 1);
+    }
+
+    /// The child backend: skipped when ripgrep is not installed, which is a supported state of the tab.
+    #[test]
+    fn the_child_backend_streams_the_same_matches() {
+        if rg_on_path().is_none() {
+            return;
+        }
+        let d = tree(&[("a.txt", "one\nNeeds_Approval\n"), ("sub/b.txt", "needs_approval\n")]);
+        let msgs = run(d.path(), "needs_approval");
+        let mut hits: Vec<(String, u32)> = msgs
+            .iter()
+            .filter_map(|msg| match msg {
+                Msg::Hit(hit) => Some((hit.path.clone(), hit.line)),
+                _ => None,
+            })
+            .collect();
+        // `rg` walks in parallel, so its matches arrive in no set order: the set is what both backends share.
+        hits.sort();
+        assert_eq!(hits, [("a.txt".to_owned(), 2), ("sub/b.txt".to_owned(), 1)], "{msgs:?}");
+        assert!(matches!(
+            msgs.last(),
+            Some(Msg::Done {
+                matches: 2,
+                capped: false
+            })
+        ));
+    }
+
+    /// The backend a search of a folder that is not there reports is a failure or an empty end, never a panic.
+    #[test]
+    fn a_missing_folder_does_not_panic() {
+        let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
+        let backend = start(Path::new("/nonexistent/spidair-files-search"), "x", &tx);
+        drop(tx);
+        let msgs: Vec<Msg> = rx.iter().collect();
+        if let Some(mut child) = backend.child {
+            let _ = child.wait();
+        }
+        assert!(msgs.iter().all(|msg| !matches!(msg, Msg::Hit(_))));
+    }
+}

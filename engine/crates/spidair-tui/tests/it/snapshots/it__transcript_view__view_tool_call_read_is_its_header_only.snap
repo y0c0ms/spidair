@@ -1,0 +1,6 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 60, 4)"
+---
+
+ ● read  src/lib.rs:10-14

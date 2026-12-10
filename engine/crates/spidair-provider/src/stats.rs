@@ -1,0 +1,364 @@
+//! Prompt-cache accounting: for each request the usage the provider reported, its hit rate and its cache bust (if
+//! any). The last [`RECENT`] requests and the totals are kept for the report (ported from `formatReport` and
+//! `hitRate` in `extensions/cache-control/prefix.ts`). Nothing is emitted as an event: the agent or the TUI reads
+//! [`CacheStats`].
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::cache::CacheBust;
+use crate::prefix::Fingerprint;
+
+/// How many recent requests are kept.
+pub const RECENT: usize = 10;
+
+/// The input side of one response's usage, as the provider reported it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    /// Uncached input tokens.
+    pub input: u64,
+    /// Input tokens read from the prompt cache.
+    pub cache_read: u64,
+    /// Input tokens written to the prompt cache.
+    pub cache_write: u64,
+}
+
+impl CacheUsage {
+    /// Input tokens of all three kinds: uncached, read and written.
+    pub(crate) fn total(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    /// Share of input tokens served from the cache, in percent. `None` when the request had no input tokens.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "token counts stay far below 2^52; the rate is a display value"
+    )]
+    pub fn hit_rate(&self) -> Option<f64> {
+        let total = self.total();
+        (total > 0).then(|| self.cache_read as f64 / total as f64 * 100.0)
+    }
+}
+
+/// One request: its usage (zero until the response ends) and the bust it caused, if any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheStat {
+    /// Request number since the provider was created, from 1.
+    pub seq: u64,
+    /// The model id of the request.
+    pub model: String,
+    /// The usage the response reported.
+    pub usage: CacheUsage,
+    /// The bust, when the prompt prefix changed and the cache will be reprocessed.
+    pub bust: Option<CacheBust>,
+}
+
+/// Request and bust counts since the provider was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheTotals {
+    /// Requests sent.
+    pub requests: u64,
+    /// Requests whose prompt prefix changed in a way that busts the cache.
+    pub busts: u64,
+}
+
+/// The request the next one is compared with (see `cache.rs`). It lives in the shared stats, not in a provider, so a
+/// provider built for another model (a model switch) still compares with the last request before it.
+#[derive(Debug)]
+pub(crate) struct PreviousRequest {
+    /// The session it was sent in: a request of another session is not compared with it.
+    pub(crate) session: Option<String>,
+    /// The model's API (`model.api`).
+    pub(crate) api: String,
+    /// The model id.
+    pub(crate) model: String,
+    pub(crate) fingerprint: Fingerprint,
+    /// Its estimated tokens (Node's `lastEstimate`).
+    pub(crate) estimate: u64,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    seq: u64,
+    totals: CacheTotals,
+    recent: VecDeque<CacheStat>,
+    /// Count of [`CacheStats::forget_previous`] calls.
+    forgets: u64,
+    previous: Option<PreviousRequest>,
+}
+
+/// The cache accounting of a provider. Clone it into [`crate::CacheOptions`] and keep a copy to read the report.
+///
+/// It also holds the session's native tool changes (which tools the first request declared and which came later as
+/// `tool_addition` blocks): they belong to the conversation, not to one provider object. A provider rebuilt after
+/// `/login` or for another model gets a clone of these stats and carries on the same record; with a record of its
+/// own, its first request declared every loaded tool in the `tools` array and busted the whole cached prefix
+/// (2026-12-09: "tool list changed (added subagent, recall)", ~686k tokens, right after a sign-in).
+#[derive(Debug, Clone, Default)]
+pub struct CacheStats(Arc<Mutex<Log>>, Arc<crate::native_tools::ToolChanges>);
+
+impl CacheStats {
+    fn lock(&self) -> MutexGuard<'_, Log> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The native tool changes of the session these stats account for, shared by every provider built with them.
+    pub(crate) fn tool_changes(&self) -> Arc<crate::native_tools::ToolChanges> {
+        Arc::clone(&self.1)
+    }
+
+    /// The last [`RECENT`] requests, oldest first.
+    pub fn recent(&self) -> Vec<CacheStat> {
+        self.lock().recent.iter().cloned().collect()
+    }
+
+    /// Requests and busts since the provider was created.
+    pub fn totals(&self) -> CacheTotals {
+        self.lock().totals
+    }
+
+    /// The usage total of the latest request that reported one, 0 when none did (the "last real" of Node's scale).
+    pub(crate) fn last_real(&self) -> u64 {
+        self.lock()
+            .recent
+            .iter()
+            .rev()
+            .map(|s| s.usage.total())
+            .find(|t| *t > 0)
+            .unwrap_or(0)
+    }
+
+    /// Forgets the previous request: the next one is not compared with it. Call it after a compaction, which rewrites
+    /// the conversation on purpose (Node's `session_compact`), so the rewrite is not reported as a bust.
+    pub fn forget_previous(&self) {
+        let mut log = self.lock();
+        log.forgets += 1;
+        log.previous = None;
+    }
+
+    /// Takes the previous request out, for the next request to compare with.
+    pub(crate) fn take_previous(&self) -> Option<PreviousRequest> {
+        self.lock().previous.take()
+    }
+
+    /// Keeps `request` as the one the next request is compared with.
+    pub(crate) fn remember_previous(&self, request: PreviousRequest) {
+        self.lock().previous = Some(request);
+    }
+
+    /// How many times [`CacheStats::forget_previous`] was called.
+    pub fn forgets(&self) -> u64 {
+        self.lock().forgets
+    }
+
+    /// The report: hit rate over the recent requests, the totals, and one line per request.
+    pub fn report(&self) -> String {
+        format_report(&self.recent(), self.totals())
+    }
+
+    /// Records a request about to be sent; its usage is filled in by the ticket when the response ends.
+    pub(crate) fn begin(&self, model: &str, bust: Option<CacheBust>) -> CacheTicket {
+        let mut log = self.lock();
+        log.seq += 1;
+        let seq = log.seq;
+        log.totals.requests += 1;
+        if bust.is_some() {
+            log.totals.busts += 1;
+        }
+        log.recent.push_back(CacheStat {
+            seq,
+            model: model.to_owned(),
+            usage: CacheUsage::default(),
+            bust,
+        });
+        while log.recent.len() > RECENT {
+            log.recent.pop_front();
+        }
+        CacheTicket {
+            stats: self.clone(),
+            seq,
+        }
+    }
+
+    fn finish(&self, seq: u64, usage: CacheUsage) {
+        if let Some(stat) = self.lock().recent.iter_mut().find(|s| s.seq == seq) {
+            stat.usage = usage;
+        }
+    }
+
+    /// Takes back a request that was replaced before it was sent (its entry and its counts). An entry already pushed
+    /// out of the recent list is left in the totals.
+    fn withdraw(&self, seq: u64) {
+        let mut log = self.lock();
+        if let Some(pos) = log.recent.iter().position(|s| s.seq == seq)
+            && let Some(stat) = log.recent.remove(pos)
+        {
+            log.totals.requests = log.totals.requests.saturating_sub(1);
+            if stat.bust.is_some() {
+                log.totals.busts = log.totals.busts.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Links one in-flight request to its entry in [`CacheStats`].
+#[derive(Debug)]
+pub(crate) struct CacheTicket {
+    stats: CacheStats,
+    seq: u64,
+}
+
+impl CacheTicket {
+    /// Records the usage of the response (an entry already pushed out of the recent list is left alone).
+    pub(crate) fn finish(self, usage: CacheUsage) {
+        self.stats.finish(self.seq, usage);
+    }
+
+    /// Takes the request back: it was rejected and replaced by a rebuilt one, which records its own ticket.
+    pub(crate) fn withdraw(self) {
+        self.stats.withdraw(self.seq);
+    }
+}
+
+fn pct(v: Option<f64>) -> String {
+    v.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}%"))
+}
+
+fn format_report(recent: &[CacheStat], totals: CacheTotals) -> String {
+    if recent.is_empty() {
+        return "Prompt cache: no requests recorded yet.".to_owned();
+    }
+    let sum = recent.iter().fold(CacheUsage::default(), |acc, s| CacheUsage {
+        input: acc.input + s.usage.input,
+        cache_read: acc.cache_read + s.usage.cache_read,
+        cache_write: acc.cache_write + s.usage.cache_write,
+    });
+    let mut lines = vec![format!(
+        "Prompt cache: last {} requests, hit rate {}. Total {} requests, {} busts.",
+        recent.len(),
+        pct(sum.hit_rate()),
+        totals.requests,
+        totals.busts
+    )];
+    for s in recent {
+        let u = &s.usage;
+        let mut line = format!(
+            "#{} {}  hit {}  input {}  read {}  write {}",
+            s.seq,
+            s.model,
+            pct(u.hit_rate()),
+            u.input,
+            u.cache_read,
+            u.cache_write
+        );
+        if let Some(b) = &s.bust {
+            let _ = write!(
+                line,
+                "  BUST: {} (about {} tokens reprocessed)",
+                b.reason, b.reprocessed_tokens
+            );
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(input: u64, cache_read: u64, cache_write: u64) -> CacheUsage {
+        CacheUsage {
+            input,
+            cache_read,
+            cache_write,
+        }
+    }
+
+    fn stat(seq: u64, u: CacheUsage, bust: Option<CacheBust>) -> CacheStat {
+        CacheStat {
+            seq,
+            model: "claude-opus".into(),
+            usage: u,
+            bust,
+        }
+    }
+
+    #[test]
+    fn hit_rate_counts_cache_reads_over_all_input_tokens() {
+        assert_eq!(usage(100, 900, 0).hit_rate(), Some(90.0));
+        assert_eq!(usage(50, 150, 100).hit_rate(), Some(50.0));
+        assert_eq!(usage(200, 0, 800).hit_rate(), Some(0.0));
+        assert_eq!(usage(0, 0, 0).hit_rate(), None);
+    }
+
+    #[test]
+    fn the_empty_report_says_so() {
+        assert_eq!(
+            format_report(&[], CacheTotals::default()),
+            "Prompt cache: no requests recorded yet."
+        );
+    }
+
+    #[test]
+    fn the_report_shows_hit_rate_totals_and_busts() {
+        let recent = vec![
+            stat(1, usage(100, 900, 0), None),
+            stat(
+                2,
+                usage(0, 0, 1000),
+                Some(CacheBust {
+                    reason: "system prompt changed".into(),
+                    reprocessed_tokens: 3000,
+                }),
+            ),
+        ];
+        let text = format_report(&recent, CacheTotals { requests: 7, busts: 1 });
+        assert!(text.contains("last 2 requests, hit rate 45.0%"), "{text}");
+        assert!(text.contains("Total 7 requests, 1 busts"), "{text}");
+        assert!(text.contains("#1 claude-opus  hit 90.0%"), "{text}");
+        assert!(
+            text.contains("#2 claude-opus  hit 0.0%")
+                && text.contains("BUST: system prompt changed (about 3000 tokens reprocessed)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_request_without_input_tokens_reports_n_a() {
+        let recent = vec![stat(1, usage(0, 0, 0), None)];
+        assert!(format_report(&recent, CacheTotals { requests: 1, busts: 0 }).contains("hit n/a"));
+    }
+
+    #[test]
+    fn the_ticket_fills_the_usage_and_only_the_last_ten_are_kept() {
+        let stats = CacheStats::default();
+        let first = stats.begin("m", None);
+        first.finish(usage(10, 90, 0));
+        for _ in 0..RECENT {
+            let _ = stats.begin("m", None);
+        }
+        let recent = stats.recent();
+        assert_eq!(recent.len(), RECENT);
+        assert_eq!(recent[0].seq, 2, "the first request was pushed out");
+        assert_eq!(stats.totals(), CacheTotals { requests: 11, busts: 0 });
+    }
+
+    #[test]
+    fn busts_count_in_the_totals_and_the_report() {
+        let stats = CacheStats::default();
+        let bust = CacheBust {
+            reason: "tool list changed (tool order changed)".into(),
+            reprocessed_tokens: 2048,
+        };
+        let _ = stats.begin("m", Some(bust.clone()));
+        assert_eq!(stats.totals(), CacheTotals { requests: 1, busts: 1 });
+        assert_eq!(stats.recent()[0].bust, Some(bust));
+        assert!(
+            stats
+                .report()
+                .contains("BUST: tool list changed (tool order changed) (about 2048 tokens reprocessed)")
+        );
+    }
+}

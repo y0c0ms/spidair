@@ -1,0 +1,426 @@
+//! A mock Anthropic Messages API over plain HTTP/1.1.
+//!
+//! Every request gets the next scripted [`Reply`]; requests and headers are recorded in arrival order. The SSE event
+//! shapes are copied from `spidair-provider`'s test helpers (`tests/stream.rs`), so the real provider parses them.
+//! The mock answers any path, so [`MockAnthropic::base_url`] has no `/v1` suffix: the provider appends `/v1/messages`
+//! itself.
+//!
+//! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the tokens of the
+//! unchanged prefix of the previous request as `cache_read_input_tokens` and every token after that as
+//! `cache_creation_input_tokens` (see [`State::cache_usage`]). A prompt-cache gate reads those numbers back.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// What the mock answers to one request.
+pub enum Reply {
+    /// A text block, streamed in two deltas.
+    Text(String),
+    /// A `tool_use` block with its input streamed as `input_json_delta`s (`stop_reason` `tool_use`). The next
+    /// request, whatever the script holds, gets `then_text` as a text reply.
+    ToolUse {
+        /// The tool call id (`toolu_...`).
+        id: String,
+        /// The tool name the model asks for.
+        name: String,
+        /// The tool input; streamed as JSON text in two `input_json_delta`s.
+        input: Value,
+        /// The text answered to the request after this tool call.
+        then_text: String,
+    },
+    /// A non-2xx JSON error with this body.
+    Error {
+        /// The HTTP status code.
+        status: u16,
+        /// The response body, sent as is.
+        body: String,
+    },
+    /// A text block streamed in small deltas of a few characters each, with `chunk_delay` before each one, so a client
+    /// can abort mid-stream. The message ends normally after the last delta.
+    Slow {
+        /// The complete text; the deltas concatenate to it.
+        text: String,
+        /// The pause before each text delta.
+        chunk_delay: Duration,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    script: VecDeque<Reply>,
+    pending_text: Option<String>,
+    exhausted: usize,
+    requests: Vec<Value>,
+    headers: Vec<Vec<(String, String)>>,
+    /// The body of the request before the current one, for the cache accounting.
+    previous: Option<Value>,
+    /// What the mock reported as reused and as freshly written tokens, per request.
+    cache: Vec<(u64, u64)>,
+}
+
+/// The parts a cache reads in cache order: the tools, the system prompt, then one part per message. Cache markers are
+/// not content, so they are dropped at every depth (a `cache_control` that moves to the newest message must not look
+/// like a change).
+fn cache_parts(body: &Value) -> Vec<String> {
+    let mut parts = vec![
+        without_markers(body.get("tools").unwrap_or(&Value::Null)).to_string(),
+        without_markers(body.get("system").unwrap_or(&Value::Null)).to_string(),
+    ];
+    for message in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
+        parts.push(without_markers(message).to_string());
+    }
+    parts
+}
+
+/// `value` without every `cache_control` key.
+fn without_markers(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, item)| (key.clone(), without_markers(item)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_markers).collect()),
+        other => other.clone(),
+    }
+}
+
+/// About four characters per token, as the engine estimates.
+fn tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+impl State {
+    /// The `(cache_read, cache_creation)` tokens of `body`: every part of the previous request that is unchanged is
+    /// read from the cache, and the parts from the first change on are written. A first request (or a different
+    /// conversation) shares nothing, so all of it is a write.
+    fn cache_usage(&mut self, body: &Value) -> (u64, u64) {
+        let parts = cache_parts(body);
+        let previous = self.previous.as_ref().map(cache_parts);
+        let read = previous.as_ref().map_or(0, |prev| {
+            prev.iter()
+                .zip(&parts)
+                .take_while(|(old, new)| old == new)
+                .map(|(old, _)| tokens(old))
+                .sum()
+        });
+        let written = parts.iter().map(|part| tokens(part)).sum::<u64>().saturating_sub(read);
+        self.previous = Some(body.clone());
+        self.cache.push((read, written));
+        (read, written)
+    }
+}
+
+impl State {
+    fn next_reply(&mut self) -> Reply {
+        if let Some(text) = self.pending_text.take() {
+            return Reply::Text(text);
+        }
+        match self.script.pop_front() {
+            Some(Reply::ToolUse {
+                id,
+                name,
+                input,
+                then_text,
+            }) => {
+                self.pending_text = Some(then_text.clone());
+                Reply::ToolUse {
+                    id,
+                    name,
+                    input,
+                    then_text,
+                }
+            }
+            Some(reply) => reply,
+            None => {
+                self.exhausted += 1;
+                Reply::Text("mock: script exhausted".into())
+            }
+        }
+    }
+}
+
+/// A running mock server. Dropping it does not stop the spawned accept loop until the runtime shuts down.
+pub struct MockAnthropic {
+    base_url: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl MockAnthropic {
+    /// Binds `127.0.0.1` on a free port and serves `script` in order.
+    #[expect(
+        clippy::expect_used,
+        reason = "a test server that cannot bind must fail the test loudly"
+    )]
+    pub async fn start(script: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let addr = listener.local_addr().expect("local address");
+        let state = Arc::new(Mutex::new(State {
+            script: script.into(),
+            ..State::default()
+        }));
+        let shared = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(serve(sock, Arc::clone(&shared)));
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+        }
+    }
+
+    /// `http://127.0.0.1:PORT`, no trailing slash, no `/v1`.
+    pub fn base_url(&self) -> String {
+        self.base_url.clone()
+    }
+
+    /// Appends `replies` to the script (`Reply::Text` when empty).
+    pub fn push_replies(&self, replies: Vec<Reply>) {
+        self.lock().script.extend(replies);
+    }
+
+    /// The parsed JSON bodies of the requests served so far, in order. An unparsable or chunked request gets a 400 and is
+    /// not recorded.
+    pub fn requests(&self) -> Vec<Value> {
+        self.lock().requests.clone()
+    }
+
+    /// The headers of each request, in order; names are lowercased, values trimmed.
+    pub fn headers(&self) -> Vec<Vec<(String, String)>> {
+        self.lock().headers.clone()
+    }
+
+    /// How many requests were answered after the script ran out.
+    pub fn exhausted(&self) -> usize {
+        self.lock().exhausted
+    }
+
+    /// The `(cache_read, cache_creation)` tokens the mock reported for each request, in order.
+    pub fn cache_usage(&self) -> Vec<(u64, u64)> {
+        self.lock().cache.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
+    let (headers, body) = match read_request(&mut sock).await {
+        Ok(parts) => parts,
+        Err(why) => {
+            let msg = format!("mock: {why}");
+            let raw = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+            let _ = sock.write_all(raw.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            return;
+        }
+    };
+    let (reply, usage) = {
+        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let usage = st.cache_usage(&body);
+        st.requests.push(body);
+        st.headers.push(headers);
+        (st.next_reply(), usage)
+    };
+    let _ = respond(&mut sock, &reply, usage).await;
+    let _ = sock.shutdown().await;
+}
+
+/// Reads one request: the head, then `Content-Length` bytes of JSON body. Chunked request bodies are refused.
+async fn read_request(sock: &mut TcpStream) -> Result<(Vec<(String, String)>, Value), String> {
+    let mut buf = Vec::new();
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        fill(sock, &mut buf).await?;
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let headers: Vec<(String, String)> = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    if headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"))
+    {
+        return Err("chunked request bodies are not supported".into());
+    }
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        fill(sock, &mut buf).await?;
+    }
+    let body = serde_json::from_slice(&buf[head_end..head_end + len]).map_err(|e| format!("body is not JSON: {e}"))?;
+    Ok((headers, body))
+}
+
+async fn fill(sock: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
+    let mut chunk = [0u8; 4096];
+    let n = sock.read(&mut chunk).await.map_err(|e| format!("read: {e}"))?;
+    if n == 0 {
+        return Err("connection closed before the request was complete".into());
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+/// Writes the whole response for `reply` (`Connection: close`, so the body ends with the connection); `usage` is the
+/// `(cache_read, cache_creation)` pair the request costs.
+async fn respond(sock: &mut TcpStream, reply: &Reply, usage: (u64, u64)) -> std::io::Result<()> {
+    match reply {
+        Reply::Text(text) => sock.write_all(&sse(&text_events(text, usage))).await,
+        Reply::ToolUse {
+            id, name, input, ..
+        } => sock.write_all(&sse(&tool_events(id, name, input, usage))).await,
+        Reply::Error { status, body } => {
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 {status} Mock Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+        }
+        Reply::Slow { text, chunk_delay } => stream_slow(sock, text, *chunk_delay, usage).await,
+    }
+}
+
+/// Writes the SSE head and the events of a text block, one text delta per `chunk_delay`.
+async fn stream_slow(
+    sock: &mut TcpStream,
+    text: &str,
+    chunk_delay: Duration,
+    usage: (u64, u64),
+) -> std::io::Result<()> {
+    sock.write_all(SSE_HEAD.as_bytes()).await?;
+    sock.write_all(message_start(usage).as_bytes()).await?;
+    sock.write_all(block_start(0, &json!({"type": "text", "text": ""})).as_bytes())
+        .await?;
+    for piece in small_pieces(text) {
+        tokio::time::sleep(chunk_delay).await;
+        sock.write_all(block_delta(0, &json!({"type": "text_delta", "text": piece})).as_bytes())
+            .await?;
+    }
+    sock.write_all(block_stop(0).as_bytes()).await?;
+    for ev in message_end("end_turn") {
+        sock.write_all(ev.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+
+fn sse(events: &[String]) -> Vec<u8> {
+    let mut out = SSE_HEAD.as_bytes().to_vec();
+    for ev in events {
+        out.extend_from_slice(ev.as_bytes());
+    }
+    out
+}
+
+fn text_events(text: &str, usage: (u64, u64)) -> Vec<String> {
+    let mut events = vec![
+        message_start(usage),
+        block_start(0, &json!({"type": "text", "text": ""})),
+    ];
+    for piece in halves(text) {
+        events.push(block_delta(0, &json!({"type": "text_delta", "text": piece})));
+    }
+    events.push(block_stop(0));
+    events.extend(message_end("end_turn"));
+    events
+}
+
+fn tool_events(id: &str, name: &str, input: &Value, usage: (u64, u64)) -> Vec<String> {
+    let mut events = vec![
+        message_start(usage),
+        block_start(0, &json!({"type": "tool_use", "id": id, "name": name, "input": {}})),
+    ];
+    let json = input.to_string();
+    for piece in halves(&json) {
+        events.push(block_delta(
+            0,
+            &json!({"type": "input_json_delta", "partial_json": piece}),
+        ));
+    }
+    events.push(block_stop(0));
+    events.extend(message_end("tool_use"));
+    events
+}
+
+/// Splits `s` in two at a character boundary (the second half may be empty for one-character strings).
+fn halves(s: &str) -> Vec<&str> {
+    let mid = s.char_indices().nth(s.chars().count() / 2).map_or(s.len(), |(i, _)| i);
+    [&s[..mid], &s[mid..]].into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// Splits `s` into pieces of four characters (the last one may be shorter); empty for an empty string.
+fn small_pieces(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    chars.chunks(4).map(|c| c.iter().collect()).collect()
+}
+
+fn event(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
+}
+
+/// `usage` is `(cache_read_input_tokens, cache_creation_input_tokens)`; the whole input is accounted as either.
+fn message_start(usage: (u64, u64)) -> String {
+    let (read, created) = usage;
+    event(
+        "message_start",
+        &json!({"type": "message_start", "message": {"id": "msg_mock", "model": "mock",
+            "usage": {"input_tokens": 0, "output_tokens": 1,
+                "cache_read_input_tokens": read, "cache_creation_input_tokens": created}}}),
+    )
+}
+
+fn block_start(index: u64, block: &Value) -> String {
+    event(
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": index, "content_block": block}),
+    )
+}
+
+fn block_delta(index: u64, delta: &Value) -> String {
+    event(
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": index, "delta": delta}),
+    )
+}
+
+fn block_stop(index: u64) -> String {
+    event(
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": index}),
+    )
+}
+
+fn message_end(stop_reason: &str) -> Vec<String> {
+    vec![
+        event(
+            "message_delta",
+            &json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 5}}),
+        ),
+        event("message_stop", &json!({"type": "message_stop"})),
+    ]
+}

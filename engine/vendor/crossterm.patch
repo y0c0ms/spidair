@@ -1,0 +1,131 @@
+--- a/vendor/crossterm/Cargo.toml
++++ b/vendor/crossterm/Cargo.toml
+@@ -212,6 +212,7 @@
+ [target."cfg(unix)".dependencies.rustix]
+ version = "1"
+ features = [
++    "event",
+     "std",
+     "stdio",
+     "termios",
+--- a/vendor/crossterm/src/event/source/unix/mio.rs
++++ b/vendor/crossterm/src/event/source/unix/mio.rs
+@@ -9,6 +9,7 @@
+     source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
+ };
+ use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
++use rustix::event::{poll, PollFd, PollFlags, Timespec};
+ 
+ // Tokens to identify file descriptor
+ const TTY_TOKEN: Token = Token(0);
+@@ -69,6 +70,12 @@
+         if let Some(event) = self.parser.next() {
+             return Ok(Some(event));
+         }
++        // Checked directly, not only on the edge: an edge consumed by an earlier poll (a batch that also had a resize)
++        // would leave the input unread until the next key press.
++        read_tty(&self.tty_fd, &mut self.tty_buffer, &mut self.parser);
++        if let Some(event) = self.parser.next() {
++            return Ok(Some(event));
++        }
+ 
+         let timeout = PollTimeout::new(timeout);
+ 
+@@ -91,34 +98,7 @@
+ 
+             for token in self.events.iter().map(|x| x.token()) {
+                 match token {
+-                    TTY_TOKEN => {
+-                        loop {
+-                            match self.tty_fd.read(&mut self.tty_buffer) {
+-                                Ok(read_count) => {
+-                                    if read_count > 0 {
+-                                        self.parser.advance(
+-                                            &self.tty_buffer[..read_count],
+-                                            read_count == TTY_BUFFER_SIZE,
+-                                        );
+-                                    }
+-                                }
+-                                Err(e) => {
+-                                    // No more data to read at the moment. We will receive another event
+-                                    if e.kind() == io::ErrorKind::WouldBlock {
+-                                        break;
+-                                    }
+-                                    // once more data is available to read.
+-                                    else if e.kind() == io::ErrorKind::Interrupted {
+-                                        continue;
+-                                    }
+-                                }
+-                            };
+-
+-                            if let Some(event) = self.parser.next() {
+-                                return Ok(Some(event));
+-                            }
+-                        }
+-                    }
++                    TTY_TOKEN => read_tty(&self.tty_fd, &mut self.tty_buffer, &mut self.parser),
+                     SIGNAL_TOKEN => {
+                         if self.signals.pending().next() == Some(signal_hook::consts::SIGWINCH) {
+                             // TODO Should we remove tput?
+@@ -128,10 +108,12 @@
+                             // not a really long time from the absolute time point of view, but
+                             // it's a really long time from the mio, async-std/tokio executor, ...
+                             // point of view.
++                            // Queued, not returned: a token after this one in the same batch still has to be read
++                            // (its edge is consumed by this poll).
+                             let new_size = crate::terminal::size()?;
+-                            return Ok(Some(InternalEvent::Event(Event::Resize(
++                            self.parser.internal_events.push_back(InternalEvent::Event(Event::Resize(
+                                 new_size.0, new_size.1,
+-                            ))));
++                            )));
+                         }
+                     }
+                     #[cfg(feature = "event-stream")]
+@@ -145,6 +127,10 @@
+                 }
+             }
+ 
++            if let Some(event) = self.parser.next() {
++                return Ok(Some(event));
++            }
++
+             // Processing above can take some time, check if timeout expired
+             if timeout.elapsed() {
+                 return Ok(None);
+@@ -158,6 +144,19 @@
+     }
+ }
+ 
++/// Parses all the input the tty has now. Input left unread would not wake a later poll: the edge is consumed here or by an
++/// earlier poll. The tty is not non-blocking, so a read on an empty tty would wait: ask first.
++fn read_tty(fd: &FileDesc<'_>, buffer: &mut [u8], parser: &mut Parser) {
++    while tty_has_input(fd) {
++        match fd.read(buffer) {
++            Ok(0) => break,
++            Ok(read_count) => parser.advance(&buffer[..read_count], read_count == TTY_BUFFER_SIZE),
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(_) => break,
++        }
++    }
++}
++
+ //
+ // Following `Parser` structure exists for two reasons:
+ //
+@@ -227,3 +226,15 @@
+         self.internal_events.pop_front()
+     }
+ }
++
++/// Whether the tty has input (or a hangup) to read now: a poll with a zero timeout.
++fn tty_has_input(fd: &FileDesc<'_>) -> bool {
++    loop {
++        let mut fds = [PollFd::new(fd, PollFlags::IN)];
++        match poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) {
++            Ok(ready) => return ready > 0,
++            Err(rustix::io::Errno::INTR) => continue,
++            Err(_) => return false,
++        }
++    }
++}

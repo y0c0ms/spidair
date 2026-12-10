@@ -1,0 +1,366 @@
+//! The effects the host runs itself (`run_process`), and the once-per-process notes of the effects it does not apply.
+//!
+//! The module is a crate-level module used by `ext_host`: [`ExtHost::apply`](crate::ext_host::ExtHost::apply) calls
+//! [`run_process`] and uses [`Notes`]. The process runner is portable (`std::process`), so it has no platform module.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The longest the agent waits for one process, whatever the effect asks for.
+const MAX_WAIT_MS: u64 = 2000;
+/// How often the child is polled for its exit.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Runs `program` with `args` and waits for it, at most `timeout_ms` (and at most [`MAX_WAIT_MS`]); then the child is
+/// killed. No shell is involved, stdin is closed, stdout is discarded. The environment is inherited, as the Node
+/// `spawn` of the herdr extension did (herdr reads its `HERDR_*` variables from it), plus `env`.
+/// `Err` gives the reason: the spawn error, a non-zero exit status with the stderr the process wrote (`exit status 1:
+/// <stderr>`), or the timeout.
+pub(crate) fn run_process(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    // Read on a thread: the pipe must drain while the child runs, or a chatty child would block on a full pipe.
+    let stderr = child.stderr.take();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr {
+            pipe.read_to_end(&mut bytes).ok();
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let limit = Duration::from_millis(timeout_ms.min(MAX_WAIT_MS));
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let code = status.code().map_or_else(|| status.to_string(), |c| c.to_string());
+                let stderr = reader.join().unwrap_or_default();
+                let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+                return Err(if stderr.is_empty() {
+                    format!("exit status {code}")
+                } else {
+                    format!("exit status {code}: {stderr}")
+                });
+            }
+            Ok(None) if started.elapsed() < limit => thread::sleep(POLL),
+            Ok(None) => {
+                stop(&mut child);
+                return Err(format!("timed out after {} ms", limit.as_millis()));
+            }
+            Err(e) => {
+                stop(&mut child);
+                return Err(format!("cannot wait for {program}: {e}"));
+            }
+        }
+    }
+}
+
+/// The `spidair.log` line of a failed `run_process`: the command (program and arguments), then the reason.
+pub(crate) fn failure_log_line(extension: &str, program: &str, args: &[String], reason: &str) -> String {
+    format!(
+        "[ext {extension}] run_process failed: {program} {}: {reason}",
+        args.join(" ")
+    )
+}
+
+/// Kills a child that is still running and reaps it. Errors are ignored: the child may have exited meanwhile.
+fn stop(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Notes that are shown once per process: [`Notes::first`] is true the first time a key is seen.
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    seen: HashSet<String>,
+}
+
+impl Notes {
+    /// True the first time `key` is passed; false after that.
+    pub(crate) fn first(&mut self, key: &str) -> bool {
+        self.seen.insert(key.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext_host::{ExtHost, Output, Queued};
+    use serde_json::{Value, json};
+    use spidair_agent::{Agent, AgentConfig, ToolHook};
+    use spidair_ext::effect::Effect;
+    use spidair_types::{AssistantEvent, CancelToken, Model, Result, StreamRequest};
+    use std::sync::{Arc, PoisonError};
+    use tokio::sync::mpsc;
+
+    /// What the screen was asked to show: the notes, and the status lines as (key, text).
+    #[derive(Default)]
+    struct Lines {
+        notes: Vec<String>,
+        statuses: Vec<(String, Option<String>)>,
+    }
+
+    impl Output for Lines {
+        fn note(&mut self, line: &str) {
+            self.notes.push(line.to_owned());
+        }
+
+        fn set_status(&mut self, key: &str, text: Option<&str>) {
+            self.statuses.push((key.to_owned(), text.map(str::to_owned)));
+        }
+
+        fn append_entry(&mut self, _entry_type: &str, _data: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A guard that lets every call through: the effects here do not involve tools.
+    struct Allow;
+
+    impl ToolHook for Allow {
+        fn before(&self, _tool: &str, _args: &Value) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn after(&self, _tool: &str, out: spidair_types::ToolOutput) -> spidair_types::ToolOutput {
+            out
+        }
+    }
+
+    /// A provider that never answers; the effects under test never start a run.
+    struct Silent;
+
+    impl spidair_types::Provider for Silent {
+        fn stream(&self, _req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        }
+    }
+
+    fn host() -> ExtHost {
+        let all: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
+        ExtHost::new(Arc::new(Allow), &all, Vec::new())
+    }
+
+    fn agent() -> Agent {
+        Agent::new(AgentConfig::new(Arc::new(Silent), Model::default()))
+    }
+
+    fn queue(host: &ExtHost, effects: Vec<Effect>) {
+        let mut pending = host.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.extend(effects.into_iter().map(|effect| Queued::Effect {
+            extension: "probe".to_owned(),
+            effect,
+        }));
+    }
+
+    fn run(effects: Vec<Effect>) -> Vec<String> {
+        run_lines(effects).notes
+    }
+
+    fn run_lines(effects: Vec<Effect>) -> Lines {
+        let host = host();
+        queue(&host, effects);
+        let mut out = Lines::default();
+        host.apply(&agent(), &mut out);
+        out
+    }
+
+    fn process(program: &str, args: &[&str], timeout_ms: u64) -> Effect {
+        Effect::RunProcess {
+            program: program.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            env: BTreeMap::new(),
+            timeout_ms,
+        }
+    }
+
+    /// A program that exits zero: `/bin/true`, or `cmd /C exit 0` on Windows.
+    fn exits_zero() -> (String, Vec<String>) {
+        #[cfg(unix)]
+        return ("/bin/true".to_owned(), Vec::new());
+        #[cfg(windows)]
+        return ("cmd".to_owned(), vec!["/C".to_owned(), "exit 0".to_owned()]);
+    }
+
+    /// A program that exits one: `/bin/false`, or `cmd /C exit 1` on Windows.
+    fn exits_one() -> (String, Vec<String>) {
+        #[cfg(unix)]
+        return ("/bin/false".to_owned(), Vec::new());
+        #[cfg(windows)]
+        return ("cmd".to_owned(), vec!["/C".to_owned(), "exit 1".to_owned()]);
+    }
+
+    /// A program that runs for about ten seconds: `/bin/sleep 10`, or `ping` for ten seconds on Windows (no console is
+    /// needed, and Wine ships it).
+    fn sleeps() -> (String, Vec<String>) {
+        #[cfg(unix)]
+        return ("/bin/sleep".to_owned(), vec!["10".to_owned()]);
+        #[cfg(windows)]
+        return (
+            "cmd".to_owned(),
+            vec!["/C".to_owned(), "ping -n 11 127.0.0.1 >nul".to_owned()],
+        );
+    }
+
+    fn process_of((program, args): (String, Vec<String>), timeout_ms: u64) -> Effect {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        process(&program, &args, timeout_ms)
+    }
+
+    #[test]
+    fn a_process_that_exits_zero_is_ok() {
+        let (program, args) = exits_zero();
+        assert_eq!(run_process(&program, &args, &BTreeMap::new(), 2000), Ok(()));
+    }
+
+    #[test]
+    fn a_failing_process_gives_its_status() {
+        let (program, args) = exits_one();
+        let err = run_process(&program, &args, &BTreeMap::new(), 2000).unwrap_err();
+        assert!(err.starts_with("exit status"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_program_gives_the_spawn_error() {
+        let err = run_process("/nonexistent/spidair-no-such-bin", &[], &BTreeMap::new(), 2000).unwrap_err();
+        assert!(
+            err.starts_with("cannot start /nonexistent/spidair-no-such-bin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_slow_process_is_killed_at_the_timeout() {
+        let started = Instant::now();
+        let (program, args) = sleeps();
+        let err = run_process(&program, &args, &BTreeMap::new(), 300).unwrap_err();
+        assert_eq!(err, "timed out after 300 ms");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_wait_is_capped_at_two_seconds_whatever_the_effect_asks() {
+        let started = Instant::now();
+        let (program, args) = sleeps();
+        let err = run_process(&program, &args, &BTreeMap::new(), 60_000).unwrap_err();
+        assert_eq!(err, "timed out after 2000 ms");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn notes_are_shown_once_per_key() {
+        let mut notes = Notes::default();
+        assert!(notes.first("a"));
+        assert!(!notes.first("a"));
+        assert!(notes.first("b"));
+    }
+
+    #[test]
+    fn a_run_process_that_runs_is_silent() {
+        let lines: Vec<String> = run(vec![process_of(exits_zero(), 2000)]);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_failing_run_process_is_logged_and_not_shown() {
+        let out = run_lines(vec![process_of(exits_one(), 2000)]);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        assert!(
+            out.statuses.is_empty(),
+            "no footer status for an optional integration: {:?}",
+            out.statuses
+        );
+    }
+
+    #[test]
+    fn a_missing_run_process_program_is_logged_and_not_shown() {
+        let out = run_lines(vec![process("/nonexistent/spidair-no-such-bin", &[], 2000)]);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        assert!(out.statuses.is_empty(), "{:?}", out.statuses);
+    }
+
+    #[test]
+    fn the_failure_log_line_has_the_command_then_the_reason() {
+        let args = vec!["pane".to_owned(), "report-agent".to_owned(), "w5:p1M".to_owned()];
+        assert_eq!(
+            failure_log_line("herdr", "/opt/herdr", &args, "exit status 1: pane_not_found"),
+            "[ext herdr] run_process failed: /opt/herdr pane report-agent w5:p1M: exit status 1: pane_not_found"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_process_reports_its_stderr_and_status() {
+        let args = vec!["-c".to_owned(), "echo boom >&2; exit 3".to_owned()];
+        let err = run_process("/bin/sh", &args, &BTreeMap::new(), 2000).unwrap_err();
+        assert_eq!(err, "exit status 3: boom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_gets_the_extra_environment() {
+        let args = vec!["-c".to_owned(), "test \"$SPIDAIR_PROBE\" = yes".to_owned()];
+        let env = [("SPIDAIR_PROBE".to_owned(), "yes".to_owned())].into();
+        assert_eq!(run_process("/bin/sh", &args, &env, 2000), Ok(()));
+        assert!(run_process("/bin/sh", &args, &BTreeMap::new(), 2000).is_err());
+    }
+
+    #[test]
+    fn events_emit_is_dropped_silently() {
+        let lines = run(vec![
+            Effect::EventsEmit {
+                channel: "thinking.guard".to_owned(),
+                data: json!({"n": 1}),
+            },
+            Effect::EventsEmit {
+                channel: "thinking.guard".to_owned(),
+                data: json!({"n": 2}),
+            },
+        ]);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn each_unapplied_kind_is_noted_once_per_process() {
+        let issue = || Effect::FileIssue {
+            base_url: "https://f.example".to_owned(),
+            repo: "o/r".to_owned(),
+            token_file: "~/t".to_owned(),
+            label: "l".to_owned(),
+            label_color: "#000000".to_owned(),
+            title: "t".to_owned(),
+            body: "b".to_owned(),
+            comment: "c".to_owned(),
+        };
+        let user = || Effect::SendUserMessage {
+            text: "hi".to_owned(),
+            deliver_as: None,
+        };
+        let lines = run(vec![issue(), user(), issue(), user(), issue()]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with("not applied: file_issue")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.ends_with("not applied: send_user_message")),
+            "{lines:?}"
+        );
+    }
+}

@@ -1,0 +1,27 @@
+HTTP/2 200 
+date: Sun, 22 Nov 2026 18:30:16 GMT
+content-type: application/json
+cache-control: public, s-maxage=600, stale-while-revalidate=3600
+link: </sitemap.xml>; rel="sitemap", </index.md>; rel="alternate"; type="text/markdown", </openapi.json>; rel="service-desc"; type="application/json", </.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json", </.well-known/mcp>; rel="mcp-server"; type="application/json", </auth.md>; rel="service-doc"; type="text/markdown", </schemamap.xml>; rel="describedby"; type="application/xml", </llms.txt>; rel="alternate"; type="text/plain"
+strict-transport-security: max-age=63072000; includeSubDomains; preload
+vary: rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch, accept-encoding
+cf-placement: remote-FRA
+cross-origin-opener-policy: same-origin-allow-popups
+cross-origin-resource-policy: cross-origin
+permissions-policy: camera=(), microphone=(), geolocation=()
+referrer-policy: strict-origin-when-cross-origin
+x-content-type-options: nosniff
+x-dns-prefetch-control: on
+x-frame-options: SAMEORIGIN
+x-ratelimit-daily-limit: 50
+x-ratelimit-daily-remaining: 49
+x-ratelimit-daily-reset: 1795392000
+x-ratelimit-minute-limit: 10
+x-ratelimit-minute-remaining: 9
+x-skillsmp-search-mode: hydrated
+report-to: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=0p1AysOdQXWNVIzg1zSThvVX4OppS90o5ovgZjwDGA2R2xnYuo61rUjeb%2B89IlrpMWGeoC5m7XyNR%2F1D%2BCg0PpspMVuKWBWt3Nvf4XSMHHf3HsO3SnBbERUkb71kJA%3D%3D"}]}
+nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+server: cloudflare
+cf-ray: a5ea00fc597c8c92-LIS
+alt-svc: h3=":443"; ma=86400
+

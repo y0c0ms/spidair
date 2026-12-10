@@ -1,0 +1,1490 @@
+//! Anthropic Messages API (`anthropic-messages`), ported from Pi's `api/anthropic-messages.js`.
+//!
+//! Strict tools are sent as Pi's `convertTools` does (`supportsStrictTools`), with the strict-limit fallback.
+//! Models with `supportsMidConvoToolChanges` (and `supportsMidConvoSystemMessages`) get native mid-conversation tool
+//! changes: the request's `tools` array never grows, a tool loaded later travels as a `tool_addition` block (see
+//! [`crate::native_tools`]).
+//! Not ported (yet): message threads, server-side fallbacks and effort messages (models with `supportsMidConvoEffort`
+//! get adaptive thinking with a fixed effort instead).
+
+use std::sync::Arc;
+
+use reqwest::Client;
+use serde_json::{Map, Value, json};
+use spidair_types::{
+    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Provider, StopReason, StreamRequest, ThinkingLevel,
+    ToolCall, ToolResultMessage, Usage,
+};
+use tokio::sync::mpsc;
+
+use crate::Auth;
+use crate::cache::Control;
+use crate::convert::{
+    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, parse_arguments, safe_id,
+    system_text, thinking_budget, transform,
+};
+use crate::http::{Cx, Handler, HttpRequest, OnReject};
+use crate::native_tools::ToolChanges;
+use crate::sse::SseEvent;
+use crate::strict_limit::{is_strict_limit_rejection, mark_strict_limited, strict_limited};
+use crate::tools_wire::{INLINE_TOOLS_BETA, Insert, StrictOpts, ToolOpts, declare_tools, native_tool_changes};
+
+/// System prompt prefix Anthropic requires with subscription (OAuth) tokens.
+const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// Claude Code version Pi presents with OAuth tokens.
+const CLAUDE_CODE_VERSION: &str = "2.1.322";
+/// Claude Code's tool names; with OAuth tokens tools matching them case-insensitively are renamed.
+const CLAUDE_CODE_TOOLS: [&str; 17] = [
+    "Read",
+    "Write",
+    "Edit",
+    "Bash",
+    "Grep",
+    "Glob",
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "KillShell",
+    "NotebookEdit",
+    "Skill",
+    "Task",
+    "TaskOutput",
+    "TodoWrite",
+    "WebFetch",
+    "WebSearch",
+];
+/// Placeholder for images in error tool results (Anthropic rejects them there).
+const ERROR_IMAGE_PLACEHOLDER: &str = "(image attached after the tool results)";
+/// The Anthropic Messages provider.
+pub(crate) struct Anthropic {
+    pub(crate) client: Client,
+    pub(crate) auth: Auth,
+    /// Long (1 h) prompt cache retention.
+    pub(crate) long_cache: bool,
+    /// Breakpoint cap and cache-bust check (shared with the strict-limit fallback, which rebuilds the request).
+    pub(crate) cache: Arc<Control>,
+    /// What each session declared on the wire, for native mid-conversation tool changes.
+    pub(crate) tool_changes: Arc<ToolChanges>,
+}
+
+impl Provider for Anthropic {
+    fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        // A session whose strict tools were rejected before starts with them non-strict (Pi's
+        // `hasExceededStrictToolLimits`).
+        let disable_preferred = req.session_id.as_deref().is_some_and(strict_limited);
+        let built = build(
+            &req,
+            &self.auth,
+            self.long_cache,
+            &self.cache,
+            &self.tool_changes,
+            disable_preferred,
+        );
+        // Only a request that sent preferred strict tools can be rejected for their limits (Pi's
+        // `hasPreferredStrictTools` check).
+        let on_reject = matches!(built, Ok((_, _, true)) if !disable_preferred);
+        let built = built.map(|(mut http, handler, _has_preferred)| {
+            if on_reject {
+                http.on_reject = Some(self.fallback(&req, cancel.clone()));
+            }
+            (http, handler)
+        });
+        crate::http::start(&self.client, built, req.model, cancel)
+    }
+}
+
+impl Anthropic {
+    /// The strict-limit fallback of `req` (Pi's catch in the send loop): a 400 `invalid_request_error` naming Claude's
+    /// strict-tool limits marks the session and rebuilds the request with its preferred tools non-strict, once.
+    fn fallback(&self, req: &StreamRequest, cancel: CancelToken) -> OnReject {
+        let req = req.clone();
+        let auth = self.auth.clone();
+        let long_cache = self.long_cache;
+        let cache = self.cache.clone();
+        let tool_changes = self.tool_changes.clone();
+        OnReject(Box::new(move |status: u16, body: &str| {
+            if cancel.is_cancelled() || !is_strict_limit_rejection(status, body) {
+                return None;
+            }
+            if let Some(session) = req.session_id.as_deref() {
+                mark_strict_limited(session);
+            }
+            build(&req, &auth, long_cache, &cache, &tool_changes, true)
+                .ok()
+                .map(|(http, _, _)| http)
+        }))
+    }
+}
+
+pub(crate) fn to_claude_code_name(name: &str) -> String {
+    CLAUDE_CODE_TOOLS
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_owned(), |t| (*t).to_owned())
+}
+
+fn from_claude_code_name(name: &str, tools: &[String]) -> String {
+    tools
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_owned(), Clone::clone)
+}
+
+fn normalize_id(id: &str) -> String {
+    safe_id(id).chars().take(64).collect()
+}
+
+/// Per-request settings.
+struct Opts {
+    oauth: bool,
+    cache: Option<Value>,
+    allow_empty_signature: bool,
+}
+
+/// Builds the request; also returns whether any tool was sent strict because it prefers strictness (Pi's
+/// `hasPreferredStrictTools`: only then does a strict-limit rejection lead to the fallback).
+fn build(
+    req: &StreamRequest,
+    auth: &Auth,
+    long_cache: bool,
+    cache: &Control,
+    tool_changes: &ToolChanges,
+    disable_preferred: bool,
+) -> spidair_types::Result<(HttpRequest, Stream, bool)> {
+    let model = &req.model;
+    let (secret, bearer) = auth.parts();
+    let secret = secret.as_str();
+    let oauth = bearer || secret.contains("sk-ant-oat");
+    let long = long_cache && compat_bool(model, "supportsLongCacheRetention").unwrap_or(true);
+    let opts = Opts {
+        oauth,
+        cache: Some(if long {
+            json!({"type": "ephemeral", "ttl": "1h"})
+        } else {
+            json!({"type": "ephemeral"})
+        }),
+        allow_empty_signature: compat_bool(model, "allowEmptySignature").unwrap_or(false),
+    };
+    let eager = compat_bool(model, "supportsEagerToolInputStreaming").unwrap_or(true);
+    let strict = StrictOpts {
+        supported: compat_bool(model, "supportsStrictTools").unwrap_or(false),
+        disable_preferred,
+    };
+    let prepared = transform(req, &normalize_id);
+    let native = native_tool_changes(model) && !req.tools.is_empty();
+    let tool_opts = ToolOpts {
+        oauth,
+        eager,
+        cache: opts
+            .cache
+            .as_ref()
+            .filter(|_| compat_bool(model, "supportsCacheControlOnTools") != Some(false))
+            .cloned(),
+        strict,
+    };
+    let converted = declare_tools(req, native, prepared.len(), &tool_opts, tool_changes)?;
+    let has_preferred = converted.has_preferred;
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model.id));
+    body.insert(
+        "messages".into(),
+        Value::Array(messages(&prepared, &opts, &converted.inserts)),
+    );
+    body.insert("stream".into(), json!(true));
+    if let Some(system) = system(&system_text(req), &opts) {
+        body.insert("system".into(), system);
+    }
+    if let Some(defs) = converted.tools {
+        body.insert("tools".into(), defs);
+    }
+    let budget_thinking = thinking(req, &mut body);
+    let mut betas = Vec::new();
+    if oauth {
+        betas.extend(["claude-code-20250219", "oauth-2025-04-20"]);
+    }
+    if !req.tools.is_empty() && !eager {
+        betas.push("fine-grained-tool-streaming-2025-05-14");
+    }
+    if budget_thinking {
+        betas.push("interleaved-thinking-2025-05-14");
+    }
+    if native {
+        betas.push(INLINE_TOOLS_BETA);
+    }
+    let mut body = Value::Object(body);
+    let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
+    let mut http = request(req, &opts, &betas.join(","), secret, &body)?;
+    http.cache = Some(ticket);
+    Ok((http, Stream::new(oauth, converted.names), has_preferred))
+}
+
+fn request(
+    req: &StreamRequest,
+    opts: &Opts,
+    betas: &str,
+    secret: &str,
+    body: &Value,
+) -> spidair_types::Result<HttpRequest> {
+    let model = &req.model;
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("accept", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-dangerous-direct-browser-access", "true"),
+    ];
+    let user_agent = format!("claude-cli/{CLAUDE_CODE_VERSION}");
+    let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    if opts.oauth {
+        headers.extend([("user-agent", user_agent.as_str()), ("x-app", "cli")]);
+    } else if let Some(session) = req
+        .session_id
+        .as_deref()
+        .filter(|_| compat_bool(model, "sendSessionAffinityHeaders").unwrap_or(openrouter))
+    {
+        headers.push((
+            if openrouter {
+                "x-session-id"
+            } else {
+                "x-session-affinity"
+            },
+            session,
+        ));
+    }
+    if !betas.is_empty() {
+        headers.push(("anthropic-beta", betas));
+    }
+    headers.extend(model.headers.iter().flatten().map(|(k, v)| (k.as_str(), v.as_str())));
+    headers.extend(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let bearer = format!("Bearer {secret}");
+    let auth = if opts.oauth {
+        ("authorization", bearer.as_str())
+    } else {
+        ("x-api-key", secret)
+    };
+    let url = format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
+    HttpRequest::new(url, headers, Some(auth), body)
+}
+
+fn system(text: &str, opts: &Opts) -> Option<Value> {
+    let block = |text: &str| {
+        let mut b = json!({"type": "text", "text": text});
+        if let Some(cc) = &opts.cache {
+            b["cache_control"] = cc.clone();
+        }
+        b
+    };
+    let mut blocks = Vec::new();
+    if opts.oauth {
+        // The first block is the identity the subscription path requires, verbatim and unchanged on every request.
+        blocks.push(block(CLAUDE_CODE_IDENTITY));
+    }
+    if !text.is_empty() {
+        if opts.oauth {
+            // The API joins the system blocks with no separator, so the prompt used to reach the model as
+            // "...for Claude.You are a coding assistant": the identity sentence and the prompt ran together. The
+            // prompt starts on a new paragraph instead. The text is fixed for the session, so the cached prefix does
+            // not move between turns.
+            blocks.push(block(&format!("\n\n{}", claude_code_names_in_prompt(text))));
+        } else {
+            blocks.push(block(text));
+        }
+    }
+    (!blocks.is_empty()).then_some(Value::Array(blocks))
+}
+
+/// The system prompt with the tool names the subscription path sends ([`to_claude_code_name`]): the tool list lines
+/// (`- read: ...`) and the rules that name a tool (`Use read to ...`). The prompt listed `read, bash, edit, write` while
+/// the tools on the wire were `Read, Bash, Edit, Write`, and a model asked about its setup called the two lists out as
+/// mismatched. Only those two exact shapes are touched, so prose that uses the words is left alone; the result is the
+/// same for every request of a session, so the cached prefix does not move.
+fn claude_code_names_in_prompt(text: &str) -> String {
+    let mut out = text.to_owned();
+    for name in CLAUDE_CODE_TOOLS {
+        let lower = name.to_lowercase();
+        if lower == name {
+            continue;
+        }
+        out = out
+            .replace(&format!("\n- {lower}: "), &format!("\n- {name}: "))
+            .replace(&format!("Use {lower} "), &format!("Use {name} "));
+    }
+    out
+}
+
+/// Sets `max_tokens`, `thinking`, `output_config` and `temperature`; true for budget thinking (which needs the
+/// interleaved thinking beta).
+fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
+    let model = &req.model;
+    let base = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens));
+    body.insert("max_tokens".into(), json!(base));
+    let level = clamp_level(model, req.thinking);
+    let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true)
+        || compat_bool(model, "supportsMidConvoEffort") == Some(true);
+    if level == ThinkingLevel::Off {
+        if model.reasoning && mapped_level(model, ThinkingLevel::Off) != Some(None) {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+        }
+        let temperature_ok = compat_bool(model, "supportsTemperature").unwrap_or(true)
+            && compat_bool(model, "supportsMidConvoEffort") != Some(true);
+        if let Some(t) = req.temperature.filter(|_| temperature_ok) {
+            body.insert("temperature".into(), json!(t));
+        }
+        return false;
+    }
+    if adaptive {
+        body.insert("thinking".into(), json!({"type": "adaptive", "display": "summarized"}));
+        body.insert("output_config".into(), json!({"effort": effort(req, level)}));
+        return false;
+    }
+    let mut budget = thinking_budget(level);
+    let max = (base + budget).min(model.max_tokens);
+    if max <= budget {
+        budget = budget.min(max.saturating_sub(MIN_ANSWER_TOKENS));
+    }
+    let max = clamp_to_context(req, max);
+    budget = budget.min(max.saturating_sub(MIN_ANSWER_TOKENS));
+    if budget == 0 {
+        budget = 1024;
+    }
+    body.insert("max_tokens".into(), json!(max));
+    body.insert(
+        "thinking".into(),
+        json!({"type": "enabled", "budget_tokens": budget, "display": "summarized"}),
+    );
+    true
+}
+
+/// Pi's `mapThinkingLevelToEffort`.
+fn effort(req: &StreamRequest, level: ThinkingLevel) -> String {
+    if let Some(Some(v)) = mapped_level(&req.model, level) {
+        return v.to_owned();
+    }
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        _ => "high",
+    }
+    .to_owned()
+}
+
+fn image(data: &str, mime: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+}
+
+fn user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) if !t.text.trim().is_empty() => Some(json!({"type": "text", "text": t.text})),
+            ContentBlock::Image(i) => Some(image(&i.data, &i.mime_type)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The messages as the API takes them; the tool changes in `inserts` go in as mid-conversation system messages, each
+/// before the message its recorded index names (the end of the conversation when it was recorded).
+fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    let mut i = 0;
+    while i < msgs.len() {
+        while next < inserts.len() && inserts[next].at <= i {
+            push_insert(&mut out, inserts[next].message());
+            next += 1;
+        }
+        match &msgs[i] {
+            Prepared::User(blocks, true) => {
+                let text = blocks.first().and_then(ContentBlock::as_text).unwrap_or_default();
+                if !text.trim().is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            }
+            Prepared::User(blocks, false) => {
+                let content = user_blocks(blocks);
+                if !content.is_empty() {
+                    out.push(json!({"role": "user", "content": content}));
+                }
+            }
+            Prepared::Assistant(a) => out.extend(assistant(a, opts)),
+            Prepared::ToolResult(_) => {
+                let results: Vec<&ToolResultMessage> = msgs[i..]
+                    .iter()
+                    .map_while(|m| match m {
+                        Prepared::ToolResult(r) => Some(r),
+                        _ => None,
+                    })
+                    .collect();
+                i += results.len();
+                out.push(tool_results(&results));
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for insert in &inserts[next.min(inserts.len())..] {
+        push_insert(&mut out, insert.message());
+    }
+    if let Some(cc) = &opts.cache {
+        mark_last(&mut out, cc);
+    }
+    out
+}
+
+/// Adds a mid-conversation system message (a tool change). Two changes can land at the same point, and the API refuses a
+/// `system` turn that does not follow a user or assistant one, so a second one is folded into the message before it. A
+/// change ahead of the first message becomes a user message, so the request still opens on a user turn.
+fn push_insert(out: &mut Vec<Value>, system: Value) {
+    let blocks = |v: &Value| -> Vec<Value> {
+        match v.as_array() {
+            Some(a) => a.clone(),
+            None => vec![json!({"type": "text", "text": v.as_str().unwrap_or_default()})],
+        }
+    };
+    if out.is_empty() {
+        out.push(json!({"role": "user", "content": system["content"].clone()}));
+        return;
+    }
+    if let Some(last) = out.last_mut().filter(|last| last["role"] == "system") {
+        let add = blocks(&system["content"]);
+        if let Some(content) = last["content"].as_array_mut() {
+            content.extend(add);
+        } else {
+            let mut content = blocks(&last["content"]);
+            content.extend(add);
+            last["content"] = json!(content);
+        }
+    } else {
+        out.push(system);
+    }
+}
+
+/// Consecutive tool results as one user message; images of error results follow all results.
+fn tool_results(results: &[&ToolResultMessage]) -> Value {
+    let mut content = Vec::new();
+    let mut after = Vec::new();
+    for r in results {
+        let has_images = r.content.iter().any(|b| matches!(b, ContentBlock::Image(_)));
+        let blocks = if r.is_error && has_images {
+            split_error_images(r, &mut after)
+        } else {
+            r.content.clone()
+        };
+        content.push(json!({
+            "type": "tool_result",
+            "tool_use_id": r.tool_call_id,
+            "content": result_content(&blocks),
+            "is_error": r.is_error,
+        }));
+    }
+    content.extend(after);
+    json!({"role": "user", "content": content})
+}
+
+/// Pi's `splitErrorToolResultImages`: the result's images become a placeholder; a caption and the images go to
+/// `after`.
+fn split_error_images(r: &ToolResultMessage, after: &mut Vec<Value>) -> Vec<ContentBlock> {
+    let caption = format!(
+        "Images from the error result of tool call {} ({}):",
+        r.tool_call_id, r.tool_name
+    );
+    after.push(json!({"type": "text", "text": caption}));
+    let mut blocks: Vec<ContentBlock> = Vec::new();
+    for b in &r.content {
+        let ContentBlock::Image(img) = b else {
+            blocks.push(b.clone());
+            continue;
+        };
+        after.push(image(&img.data, &img.mime_type));
+        if blocks.last().and_then(ContentBlock::as_text) != Some(ERROR_IMAGE_PLACEHOLDER) {
+            blocks.push(ContentBlock::text(ERROR_IMAGE_PLACEHOLDER));
+        }
+    }
+    blocks
+}
+
+/// Pi's `convertContentBlocks`: text only as one string, else blocks (with a text block first if none).
+fn result_content(blocks: &[ContentBlock]) -> Value {
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+        return json!(spidair_types::blocks_text(blocks));
+    }
+    let mut out: Vec<Value> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(json!({"type": "text", "text": t.text})),
+            ContentBlock::Image(i) => Some(image(&i.data, &i.mime_type)),
+            _ => None,
+        })
+        .collect();
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Text(_))) {
+        out.insert(0, json!({"type": "text", "text": "(see attached image)"}));
+    }
+    Value::Array(out)
+}
+
+fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<Value> {
+    let mut blocks = Vec::new();
+    for b in &a.content {
+        match b {
+            ContentBlock::Text(t) if !t.text.trim().is_empty() => blocks.push(json!({"type": "text", "text": t.text})),
+            ContentBlock::Thinking(t) if t.redacted == Some(true) => {
+                blocks.push(json!({"type": "redacted_thinking", "data": t.thinking_signature}));
+            }
+            ContentBlock::Thinking(t) => {
+                let sig = t.thinking_signature.as_deref().filter(|s| !s.trim().is_empty());
+                match sig {
+                    _ if t.thinking.trim().is_empty() && sig.is_none() => {}
+                    Some(sig) => blocks.push(json!({"type": "thinking", "thinking": t.thinking, "signature": sig})),
+                    None if opts.allow_empty_signature => {
+                        blocks.push(json!({"type": "thinking", "thinking": t.thinking, "signature": ""}));
+                    }
+                    None => blocks.push(json!({"type": "text", "text": t.thinking})),
+                }
+            }
+            ContentBlock::ToolCall(c) => {
+                let name = if opts.oauth {
+                    to_claude_code_name(&c.name)
+                } else {
+                    c.name.clone()
+                };
+                blocks.push(json!({"type": "tool_use", "id": c.id, "name": name, "input": c.arguments}));
+            }
+            _ => {}
+        }
+    }
+    (!blocks.is_empty()).then(|| json!({"role": "assistant", "content": blocks}))
+}
+
+/// Puts the cache breakpoint on the last block of the last message when it is the user's or a tool change's (Pi
+/// marks both, so a tool that arrives as a block is inside the cached prefix).
+fn mark_last(messages: &mut [Value], cc: &Value) {
+    let Some(last) = messages
+        .last_mut()
+        .filter(|m| matches!(m["role"].as_str(), Some("user" | "system")))
+    else {
+        return;
+    };
+    if let Some(text) = last["content"].as_str() {
+        last["content"] = json!([{"type": "text", "text": text, "cache_control": cc}]);
+    } else if let Some(block) = last["content"].as_array_mut().and_then(|b| b.last_mut()).filter(|b| {
+        matches!(
+            b["type"].as_str(),
+            Some("text" | "image" | "tool_result" | "tool_addition" | "tool_removal")
+        )
+    }) {
+        block["cache_control"] = cc.clone();
+    }
+}
+
+/// An open content block, by Anthropic's block index.
+struct Open {
+    index: u64,
+    content: usize,
+    kind: Kind,
+    /// Tool arguments or thinking signature so far.
+    buf: String,
+}
+
+#[derive(PartialEq)]
+enum Kind {
+    Text,
+    Thinking { redacted: bool },
+    Tool { id: String, name: String },
+}
+
+/// Turns Anthropic SSE events into assistant events.
+pub(crate) struct Stream {
+    oauth: bool,
+    tools: Vec<String>,
+    open: Vec<Open>,
+    blocks: usize,
+    started: bool,
+    stopped: bool,
+}
+
+impl Stream {
+    pub(crate) fn new(oauth: bool, tools: Vec<String>) -> Self {
+        Self {
+            oauth,
+            tools,
+            open: Vec::new(),
+            blocks: 0,
+            started: false,
+            stopped: false,
+        }
+    }
+
+    fn block_start(&mut self, ev: &Value, cx: &mut Cx) {
+        let index = ev["index"].as_u64().unwrap_or_default();
+        let b = &ev["content_block"];
+        let content_index = self.blocks;
+        let str_of = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+        let (kind, buf, start, initial) = match b["type"].as_str() {
+            Some("text") => (
+                Kind::Text,
+                String::new(),
+                AssistantEvent::TextStart { content_index },
+                str_of("text"),
+            ),
+            Some("thinking") => (
+                Kind::Thinking { redacted: false },
+                str_of("signature"),
+                AssistantEvent::ThinkingStart { content_index },
+                str_of("thinking"),
+            ),
+            Some("redacted_thinking") => (
+                Kind::Thinking { redacted: true },
+                str_of("data"),
+                AssistantEvent::ThinkingStart { content_index },
+                "[Reasoning redacted]".to_owned(),
+            ),
+            Some("tool_use") => {
+                let name = if self.oauth {
+                    from_claude_code_name(&str_of("name"), &self.tools)
+                } else {
+                    str_of("name")
+                };
+                let id = str_of("id");
+                let start = AssistantEvent::ToolCallStart {
+                    content_index,
+                    id: id.clone(),
+                    name: name.clone(),
+                };
+                (Kind::Tool { id, name }, String::new(), start, String::new())
+            }
+            _ => return,
+        };
+        self.blocks += 1;
+        cx.emit(start);
+        if !initial.is_empty() {
+            delta(&kind, content_index, initial, cx);
+        }
+        self.open.push(Open {
+            index,
+            content: content_index,
+            kind,
+            buf,
+        });
+    }
+
+    fn block_delta(&mut self, ev: &Value, cx: &mut Cx) {
+        let index = ev["index"].as_u64().unwrap_or_default();
+        let Some(open) = self.open.iter_mut().find(|o| o.index == index) else {
+            return;
+        };
+        let d = &ev["delta"];
+        let text = |k: &str| d[k].as_str().unwrap_or_default().to_owned();
+        match (d["type"].as_str(), &open.kind) {
+            (Some("text_delta"), Kind::Text) => delta(&open.kind, open.content, text("text"), cx),
+            (Some("thinking_delta"), Kind::Thinking { .. }) => delta(&open.kind, open.content, text("thinking"), cx),
+            (Some("input_json_delta"), Kind::Tool { .. }) => {
+                let json = text("partial_json");
+                open.buf.push_str(&json);
+                delta(&open.kind, open.content, json, cx);
+            }
+            (Some("signature_delta"), Kind::Thinking { .. }) => open.buf.push_str(&text("signature")),
+            _ => {}
+        }
+    }
+
+    fn block_stop(&mut self, ev: &Value, cx: &mut Cx) {
+        let index = ev["index"].as_u64().unwrap_or_default();
+        let Some(pos) = self.open.iter().position(|o| o.index == index) else {
+            return;
+        };
+        let Open {
+            content: content_index,
+            kind,
+            buf,
+            ..
+        } = self.open.remove(pos);
+        cx.emit(match kind {
+            Kind::Text => AssistantEvent::TextEnd {
+                content_index,
+                text_signature: None,
+            },
+            Kind::Thinking { redacted } => AssistantEvent::ThinkingEnd {
+                content_index,
+                thinking_signature: Some(buf),
+                redacted: redacted.then_some(true),
+            },
+            Kind::Tool { id, name } => {
+                let (arguments, error) = parse_arguments(&buf);
+                let mut tool_call = ToolCall::new(id, name, arguments);
+                tool_call.arguments_error = error;
+                AssistantEvent::ToolCallEnd {
+                    content_index,
+                    tool_call,
+                }
+            }
+        });
+    }
+
+    fn message_start(ev: &Value, cx: &mut Cx) {
+        let m = &ev["message"];
+        let model = cx.model().id.clone();
+        let msg = cx.msg();
+        msg.response_id = m["id"].as_str().map(str::to_owned);
+        msg.response_model = m["model"].as_str().filter(|r| *r != model).map(str::to_owned);
+        let mut usage = Usage {
+            cache_write_1h: Some(0),
+            ..Usage::default()
+        };
+        apply_usage(&mut usage, &m["usage"]);
+        cx.usage(usage);
+    }
+
+    fn message_delta(ev: &Value, cx: &mut Cx) -> Result<(), String> {
+        if let Some(raw) = ev["delta"]["stop_reason"].as_str() {
+            let (reason, error) = match raw {
+                "end_turn" | "pause_turn" | "stop_sequence" => (StopReason::Stop, None),
+                "max_tokens" => (StopReason::Length, None),
+                "tool_use" => (StopReason::ToolUse, None),
+                "refusal" => {
+                    let why = ev["delta"]["stop_details"]["explanation"].as_str();
+                    let why = why
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("The model refused to complete the request");
+                    (StopReason::Error, Some(why.to_owned()))
+                }
+                "sensitive" => (StopReason::Error, Some("Provider stopped with: sensitive".to_owned())),
+                other => return Err(format!("Unhandled stop reason: {other}")),
+            };
+            cx.stop(raw, reason, error);
+        }
+        let mut usage = cx.msg().usage.clone();
+        apply_usage(&mut usage, &ev["usage"]);
+        cx.usage(usage);
+        Ok(())
+    }
+}
+
+fn delta(kind: &Kind, content_index: usize, delta: String, cx: &mut Cx) {
+    cx.emit(match kind {
+        Kind::Text => AssistantEvent::TextDelta { content_index, delta },
+        Kind::Thinking { .. } => AssistantEvent::ThinkingDelta { content_index, delta },
+        Kind::Tool { .. } => AssistantEvent::ToolCallDelta { content_index, delta },
+    });
+}
+
+/// Copies the token counts present in an Anthropic `usage` object.
+fn apply_usage(u: &mut Usage, v: &Value) {
+    let get = |k: &str| v.get(k).and_then(Value::as_u64);
+    for (key, field) in [
+        ("input_tokens", &mut u.input),
+        ("output_tokens", &mut u.output),
+        ("cache_read_input_tokens", &mut u.cache_read),
+        ("cache_creation_input_tokens", &mut u.cache_write),
+    ] {
+        if let Some(n) = get(key) {
+            *field = n;
+        }
+    }
+    if let Some(n) = v["cache_creation"]["ephemeral_1h_input_tokens"].as_u64() {
+        u.cache_write_1h = Some(n);
+    }
+    if let Some(n) = v["output_tokens_details"]["thinking_tokens"].as_u64() {
+        u.reasoning = Some(n);
+    }
+    u.total_tokens = u.input + u.output + u.cache_read + u.cache_write;
+}
+
+impl Handler for Stream {
+    fn on_event(&mut self, ev: SseEvent, cx: &mut Cx) -> Result<(), String> {
+        let name = ev.event.as_deref().unwrap_or_default();
+        if name == "error" {
+            return Err(ev.data);
+        }
+        if !name.starts_with("message_") && !name.starts_with("content_block_") {
+            return Ok(());
+        }
+        let v: Value = serde_json::from_str(&ev.data)
+            .map_err(|e| format!("Could not parse Anthropic SSE event {name}: {e}; data={}", ev.data))?;
+        match v["type"].as_str().unwrap_or(name) {
+            "message_start" => {
+                self.started = true;
+                Self::message_start(&v, cx);
+            }
+            "content_block_start" => self.block_start(&v, cx),
+            "content_block_delta" => self.block_delta(&v, cx),
+            "content_block_stop" => self.block_stop(&v, cx),
+            "message_delta" => Self::message_delta(&v, cx)?,
+            "message_stop" => self.stopped = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.started && !self.stopped {
+            return Err("Anthropic stream ended before message_stop".to_owned());
+        }
+        let msg = cx.msg();
+        match msg.stop_reason {
+            StopReason::Pending => Err("Anthropic stream ended without a stop reason".to_owned()),
+            StopReason::Error | StopReason::Aborted => Err(msg
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "An unknown error occurred".to_owned())),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spidair_types::{ConstrainedSampling, Model, Secret, StrictMode, ThinkingContent, ToolDef, UserMessage};
+
+    fn model() -> Model {
+        Model {
+            id: "claude-x".into(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            base_url: "https://api.anthropic.com/".into(),
+            reasoning: true,
+            context_window: 200_000,
+            max_tokens: 64_000,
+            ..Model::default()
+        }
+    }
+
+    fn body(req: &StreamRequest, auth: &Auth) -> (Value, HttpRequest) {
+        let (http, _, _) = build(req, auth, false, &Control::default(), &ToolChanges::default(), false).unwrap();
+        (serde_json::from_slice(&http.body).unwrap(), http)
+    }
+
+    #[test]
+    fn oauth_request_has_identity_tool_names_and_bearer() {
+        let mut req = StreamRequest::new(model());
+        req.system_prompt = "be brief".into();
+        req.tools = vec![ToolDef {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}, "$defs": {}}),
+            ..Default::default()
+        }];
+        req.messages = vec![
+            UserMessage::new("hi").into(),
+            AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall::new(
+                    "t1",
+                    "read",
+                    json!({"path": "a"}),
+                ))],
+                api: "anthropic-messages".into(),
+                provider: "anthropic".into(),
+                model: "claude-x".into(),
+                stop_reason: StopReason::ToolUse,
+                ..AssistantMessage::default()
+            }
+            .into(),
+        ];
+        let (v, http) = body(&req, &Auth::Bearer(Secret("tok".into()).into()));
+        assert_eq!(http.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(http.headers["authorization"], "Bearer tok");
+        assert_eq!(http.headers["x-app"], "cli");
+        assert_eq!(http.headers["anthropic-beta"], "claude-code-20250219,oauth-2025-04-20");
+        assert_eq!(v["system"][0]["text"], CLAUDE_CODE_IDENTITY);
+        assert_eq!(
+            v["system"][1]["text"], "\n\nbe brief",
+            "the prompt block starts a new paragraph after the identity sentence"
+        );
+        assert_eq!(v["tools"][0]["name"], "Read");
+        assert_eq!(v["tools"][0]["input_schema"]["$defs"], json!({}));
+        assert_eq!(v["messages"][1]["content"][0]["name"], "Read");
+        // the orphaned call gets an error result, which carries the cache breakpoint
+        let last = &v["messages"][2]["content"][0];
+        assert_eq!(
+            (last["is_error"].clone(), last["content"].clone()),
+            (json!(true), json!("No result provided"))
+        );
+        assert_eq!(last["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(v["thinking"], json!({"type": "disabled"}));
+        let s = Stream::new(true, vec!["read".into()]);
+        assert_eq!(from_claude_code_name("Read", &s.tools), "read");
+        assert_eq!(from_claude_code_name("Other", &s.tools), "Other");
+    }
+
+    #[test]
+    fn thinking_modes() {
+        let mut req = StreamRequest::new(model());
+        req.thinking = ThinkingLevel::Medium;
+        req.max_tokens = Some(4000);
+        req.temperature = Some(0.5);
+        let (v, http) = body(&req, &Auth::ApiKey(Secret("k".into())));
+        assert_eq!(http.headers["x-api-key"], "k");
+        assert_eq!(v["thinking"]["budget_tokens"], 8192);
+        assert_eq!(v["max_tokens"], 12192);
+        assert!(v.get("temperature").is_none());
+        assert_eq!(http.headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
+    }
+
+    #[test]
+    fn adaptive_and_off() {
+        let mut req = StreamRequest::new(model());
+        req.temperature = Some(0.5);
+        req.model.compat = Some(json!({"forceAdaptiveThinking": true}));
+        req.model.thinking_level_map = Some([("xhigh".to_owned(), Some("xhigh".to_owned()))].into());
+        req.thinking = ThinkingLevel::Xhigh;
+        let (v, http) = body(&req, &Auth::ApiKey(Secret("k".into())));
+        assert_eq!(v["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+        assert_eq!(v["output_config"], json!({"effort": "xhigh"}));
+        assert!(http.headers.get("anthropic-beta").is_none());
+        req.thinking = ThinkingLevel::Minimal;
+        assert_eq!(
+            body(&req, &Auth::ApiKey(Secret("k".into()))).0["output_config"]["effort"],
+            "low"
+        );
+        req.thinking = ThinkingLevel::Off;
+        req.model.reasoning = false;
+        let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
+        assert_eq!(v["temperature"], 0.5);
+        assert!(v.get("thinking").is_none());
+    }
+
+    #[test]
+    fn small_output_limit_and_long_cache() {
+        let mut req = StreamRequest::new(model());
+        req.max_tokens = Some(4000);
+        req.model.compat = Some(json!({"supportsLongCacheRetention": false}));
+        req.model.max_tokens = 2000;
+        req.thinking = ThinkingLevel::High;
+        let (http, _, _) = build(
+            &req,
+            &Auth::ApiKey(Secret("k".into())),
+            true,
+            &Control::default(),
+            &ToolChanges::default(),
+            false,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&http.body).unwrap();
+        assert_eq!(v["thinking"]["budget_tokens"], 976);
+        assert_eq!(v["max_tokens"], 2000);
+        req.model.compat = None;
+        let (http, _, _) = build(
+            &req,
+            &Auth::ApiKey(Secret("sk-ant-oat-1".into())),
+            true,
+            &Control::default(),
+            &ToolChanges::default(),
+            false,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&http.body).unwrap();
+        assert_eq!(v["system"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(http.headers["authorization"], "Bearer sk-ant-oat-1");
+    }
+
+    const READ_INPUT: &str = include_str!("../tests/fixtures/strict/read.input.json");
+    const READ_STRICT: &str = include_str!("../tests/fixtures/strict/read.strict.json");
+    const BASH_INPUT: &str = include_str!("../tests/fixtures/strict/bash.input.json");
+    const BASH_STRICT: &str = include_str!("../tests/fixtures/strict/bash.strict.json");
+    const EDIT_INPUT: &str = include_str!("../tests/fixtures/strict/edit.input.json");
+    const EDIT_STRICT: &str = include_str!("../tests/fixtures/strict/edit.strict.json");
+    const WRITE_INPUT: &str = include_str!("../tests/fixtures/strict/write.input.json");
+    const WRITE_STRICT: &str = include_str!("../tests/fixtures/strict/write.strict.json");
+
+    fn parse_json(text: &str) -> Value {
+        serde_json::from_str(text).expect("fixture is valid JSON")
+    }
+
+    /// `required` in Pi's property order; the workspace map keeps keys sorted, so compare `required` as a set.
+    fn sort_required(v: &mut Value) {
+        match v {
+            Value::Object(map) => map.iter_mut().for_each(|(key, child)| {
+                if key == "required"
+                    && let Some(names) = child.as_array_mut()
+                {
+                    names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                }
+                sort_required(child);
+            }),
+            Value::Array(items) => items.iter_mut().for_each(sort_required),
+            _ => {}
+        }
+    }
+
+    /// A Prefer/Require tool with the schema of a Pi fixture input.
+    fn strict_tool(name: &str, input: &str, mode: StrictMode) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: format!("{name} tool"),
+            parameters: parse_json(input),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema { strict: mode }),
+        }
+    }
+
+    /// The four Pi tools, as Prefer tools built from the golden fixture inputs.
+    fn pi_tools() -> Vec<ToolDef> {
+        vec![
+            strict_tool("read", READ_INPUT, StrictMode::Prefer),
+            strict_tool("bash", BASH_INPUT, StrictMode::Prefer),
+            strict_tool("edit", EDIT_INPUT, StrictMode::Prefer),
+            strict_tool("write", WRITE_INPUT, StrictMode::Prefer),
+        ]
+    }
+
+    fn req_with(compat: Option<Value>, tools: Vec<ToolDef>) -> StreamRequest {
+        let mut req = StreamRequest::new(model());
+        req.model.compat = compat;
+        req.tools = tools;
+        req.messages = vec![UserMessage::new("hi").into()];
+        req
+    }
+
+    fn key() -> Auth {
+        Auth::ApiKey(Secret("k".into()))
+    }
+
+    /// The build error text of `req` (the request must fail).
+    fn build_error(req: &StreamRequest) -> String {
+        match build(req, &key(), false, &Control::default(), &ToolChanges::default(), false) {
+            Err(spidair_types::Error::Config(message)) => message,
+            Err(other) => panic!("unexpected error {other:?}"),
+            Ok(_) => panic!("the request built"),
+        }
+    }
+
+    #[test]
+    fn strict_tools_match_pi_golden_schemas() {
+        let req = req_with(Some(json!({"supportsStrictTools": true})), pi_tools());
+        let (v, _, prefers) = build(&req, &key(), false, &Control::default(), &ToolChanges::default(), false).unwrap();
+        let v: Value = serde_json::from_slice(&v.body).unwrap();
+        assert!(prefers, "Prefer tools sent strict set hasPreferredStrictTools");
+        let goldens = [
+            ("read", READ_STRICT),
+            ("bash", BASH_STRICT),
+            ("edit", EDIT_STRICT),
+            ("write", WRITE_STRICT),
+        ];
+        for (i, (name, golden)) in goldens.iter().enumerate() {
+            let tool = &v["tools"][i];
+            assert_eq!(tool["name"], *name);
+            assert_eq!(tool["strict"], json!(true), "{name}");
+            let mut schema = tool["input_schema"].clone();
+            let mut expect = parse_json(golden);
+            sort_required(&mut schema);
+            sort_required(&mut expect);
+            assert_eq!(schema, expect, "{name}");
+            assert_eq!(tool["eager_input_streaming"], json!(true));
+        }
+        // the last tool carries the cache breakpoint as before
+        assert_eq!(v["tools"][3]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn strict_request_keeps_plain_tools_legacy() {
+        let mut tools = pi_tools();
+        tools.push(ToolDef {
+            name: "find".into(),
+            description: "find things".into(),
+            parameters: json!({"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}),
+            constrained_sampling: None,
+        });
+        let req = req_with(Some(json!({"supportsStrictTools": true})), tools);
+        let (http, _, _) = build(&req, &key(), false, &Control::default(), &ToolChanges::default(), false).unwrap();
+        let v: Value = serde_json::from_slice(&http.body).unwrap();
+        let find = &v["tools"][4];
+        assert!(find.get("strict").is_none());
+        assert_eq!(
+            find["input_schema"],
+            json!({"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]})
+        );
+        assert_eq!(v["tools"][0]["strict"], json!(true));
+    }
+
+    #[test]
+    fn strict_off_by_compat_is_the_legacy_body() {
+        let prefer = req_with(None, pi_tools());
+        let untyped = req_with(
+            None,
+            pi_tools()
+                .into_iter()
+                .map(|t| ToolDef {
+                    constrained_sampling: None,
+                    ..t
+                })
+                .collect(),
+        );
+        for compat in [None, Some(json!({"supportsStrictTools": false}))] {
+            let mut req = prefer.clone();
+            req.model.compat = compat;
+            let (http, _, prefers) =
+                build(&req, &key(), false, &Control::default(), &ToolChanges::default(), false).unwrap();
+            assert!(!prefers);
+            let text = String::from_utf8(http.body.clone()).unwrap();
+            assert!(!text.contains("\"strict\""), "no strict key anywhere");
+            // byte-identical to the same request without any constrained sampling
+            let (plain, _, _) = build(
+                &untyped,
+                &key(),
+                false,
+                &Control::default(),
+                &ToolChanges::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(http.body, plain.body);
+            let v: Value = serde_json::from_slice(&http.body).unwrap();
+            assert_eq!(
+                v["tools"][0]["input_schema"]["properties"],
+                parse_json(READ_INPUT)["properties"]
+            );
+            assert_eq!(
+                v["tools"][0]["input_schema"]["required"],
+                parse_json(READ_INPUT)["required"]
+            );
+        }
+    }
+
+    #[test]
+    fn require_failures_are_build_errors() {
+        let bad = json!({"type": "object", "properties": {"r": {"$ref": "#/x"}}, "required": ["r"]});
+        let require = ToolDef {
+            name: "lookup".into(),
+            description: String::new(),
+            parameters: bad,
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictMode::Require,
+            }),
+        };
+        let on = req_with(Some(json!({"supportsStrictTools": true})), vec![require.clone()]);
+        assert_eq!(
+            build_error(&on),
+            r#"Tool "lookup" requires JSON-schema constrained sampling, but $ref schemas are unsupported."#
+        );
+        let off = req_with(None, vec![require]);
+        assert_eq!(
+            build_error(&off),
+            r#"Tool "lookup" requires JSON-schema constrained sampling, but strict tools are unsupported."#
+        );
+        // a convertible Require tool is strict, but does not make the request "preferred"
+        let ok = ToolDef {
+            name: "lookup".into(),
+            description: String::new(),
+            parameters: parse_json(READ_INPUT),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictMode::Require,
+            }),
+        };
+        let req = req_with(Some(json!({"supportsStrictTools": true})), vec![ok]);
+        let (http, _, prefers) =
+            build(&req, &key(), false, &Control::default(), &ToolChanges::default(), false).unwrap();
+        assert!(!prefers);
+        let v: Value = serde_json::from_slice(&http.body).unwrap();
+        assert_eq!(v["tools"][0]["strict"], json!(true));
+    }
+
+    #[test]
+    fn disabled_preference_sends_prefer_tools_legacy_but_keeps_require() {
+        let mut tools = pi_tools();
+        tools.push(strict_tool("lookup", READ_INPUT, StrictMode::Require));
+        let req = req_with(Some(json!({"supportsStrictTools": true})), tools);
+        let (http, _, prefers) =
+            build(&req, &key(), false, &Control::default(), &ToolChanges::default(), true).unwrap();
+        assert!(!prefers, "no Prefer tool is strict when disabled");
+        let v: Value = serde_json::from_slice(&http.body).unwrap();
+        for i in 0..4 {
+            assert!(v["tools"][i].get("strict").is_none(), "tool {i}");
+        }
+        assert_eq!(v["tools"][4]["strict"], json!(true), "Require stays strict");
+    }
+
+    #[test]
+    fn history_conversion() {
+        let mut req = StreamRequest::new(model());
+        let own = |content| AssistantMessage {
+            content,
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "claude-x".into(),
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        };
+        let thinking = |t: &str, sig: Option<&str>, redacted| {
+            ContentBlock::Thinking(ThinkingContent {
+                thinking: t.into(),
+                thinking_signature: sig.map(str::to_owned),
+                redacted,
+            })
+        };
+        req.messages = vec![
+            UserMessage::new(vec![ContentBlock::text("look"), ContentBlock::image("AA", "image/png")]).into(),
+            own(vec![
+                thinking("why", Some("sig"), None),
+                thinking("", Some("enc"), Some(true)),
+                thinking("unsigned", None, None),
+                ContentBlock::text("  "),
+                ContentBlock::ToolCall(ToolCall::new("c1", "shot", json!({}))),
+            ])
+            .into(),
+            ToolResultMessage {
+                tool_call_id: "c1".into(),
+                tool_name: "shot".into(),
+                content: vec![ContentBlock::image("BB", "image/png")],
+                is_error: true,
+                ..ToolResultMessage::default()
+            }
+            .into(),
+            UserMessage::new("  ").into(),
+            UserMessage::new(vec![ContentBlock::text(" ")]).into(),
+        ];
+        req.model.input = vec![spidair_types::InputModality::Text, spidair_types::InputModality::Image];
+        let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
+        let m = &v["messages"];
+        assert_eq!(m.as_array().unwrap().len(), 3);
+        assert_eq!(m[0]["content"][1]["source"]["media_type"], "image/png");
+        let a = &m[1]["content"];
+        assert_eq!(a[0], json!({"type": "thinking", "thinking": "why", "signature": "sig"}));
+        assert_eq!(a[1], json!({"type": "redacted_thinking", "data": "enc"}));
+        assert_eq!(a[2], json!({"type": "text", "text": "unsigned"}));
+        assert_eq!(a[3]["type"], "tool_use");
+        let r = &m[2]["content"];
+        assert_eq!(r[0]["content"], json!(ERROR_IMAGE_PLACEHOLDER));
+        assert_eq!(r[2]["source"]["data"], "BB");
+        assert_eq!(r[2]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            result_content(&[ContentBlock::image("X", "image/gif")])[0]["text"],
+            "(see attached image)"
+        );
+    }
+
+    /// The compat of a model with native mid-conversation tool changes (Claude 5.x).
+    fn native_compat() -> Value {
+        json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true})
+    }
+
+    fn tool(name: &str, description: &str) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    /// Builds `req` for a session, with `changes` kept across requests as the provider keeps them: the body, the
+    /// request and the stream that names the tools a reply may call.
+    fn session_body(req: &StreamRequest, changes: &ToolChanges) -> (Value, HttpRequest, Stream) {
+        let (http, stream, _) = build(req, &key(), false, &Control::default(), changes, false).unwrap();
+        (serde_json::from_slice(&http.body).unwrap(), http, stream)
+    }
+
+    /// The last message of a wire body.
+    fn last_message(body: &Value) -> &Value {
+        body["messages"].as_array().unwrap().last().unwrap()
+    }
+
+    /// The value with every `cache_control` key removed, at any depth: a marker is not part of the cached content.
+    fn without_markers(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(k, _)| k.as_str() != "cache_control")
+                    .map(|(k, v)| (k.clone(), without_markers(v)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(without_markers).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn beta(http: &HttpRequest) -> String {
+        http.headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_native_model_declares_its_first_tool_list_with_the_deferred_placeholder() {
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        let (first, http, _) = session_body(&req, &ToolChanges::default());
+        assert_eq!(first["tools"][0]["name"], "read");
+        assert_eq!(first["tools"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(first["tools"][1]["name"], "__pi_deferred_placeholder__");
+        assert_eq!(first["tools"][1]["defer_loading"], json!(true));
+        assert!(first["tools"][1].get("cache_control").is_none());
+        assert_eq!(first["tools"].as_array().unwrap().len(), 2);
+        assert!(beta(&http).contains(INLINE_TOOLS_BETA));
+    }
+
+    #[test]
+    fn a_tool_change_recorded_after_a_failed_request_does_not_make_two_system_turns() {
+        // A request that fails adds no message, so the next one has the same length and the change it records lands on
+        // the same point as the previous one. Two system turns in a row are then rejected by the API with a 400.
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        req.messages.push(UserMessage::new("one").into());
+        let _ = session_body(&req, &changes);
+        req.messages.push(UserMessage::new("two").into());
+        req.tools.push(tool("web_search", "searches"));
+        let _ = session_body(&req, &changes);
+        // the request that added web_search failed: no assistant message, so the length did not grow
+        req.tools.push(tool("fetch", "fetches"));
+        let (body, _, _) = session_body(&req, &changes);
+        let messages = body["messages"].as_array().unwrap();
+        for pair in messages.windows(2) {
+            assert!(
+                !(pair[0]["role"] == "system" && pair[1]["role"] == "system"),
+                "two system turns in a row: {messages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_tool_change_following_one_is_folded_into_it() {
+        let mut out = vec![json!({"role": "user", "content": "hi"})];
+        push_insert(
+            &mut out,
+            json!({"role": "system", "content": [{"type": "tool_addition"}]}),
+        );
+        push_insert(
+            &mut out,
+            json!({"role": "system", "content": [{"type": "tool_removal"}]}),
+        );
+        assert_eq!(out.len(), 2, "system turns must not sit next to each other: {out:?}");
+        assert_eq!(out[1]["role"], "system");
+        assert_eq!(out[1]["content"].as_array().unwrap().len(), 2, "{}", out[1]);
+    }
+
+    #[test]
+    fn a_tool_change_before_the_first_message_opens_as_a_user_turn() {
+        let mut out = Vec::new();
+        push_insert(
+            &mut out,
+            json!({"role": "system", "content": [{"type": "tool_addition"}]}),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0]["role"], "user",
+            "the request must open on a user turn: {}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn a_native_model_adds_a_later_tool_as_a_system_message_that_stays_in_place() {
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        let (first, _, _) = session_body(&req, &changes);
+        // The tool a prompt loaded is not a new entry in `tools`: it is a block of a system message at the end of
+        // the conversation, where the tool result that loaded it left off.
+        req.messages.push(UserMessage::new("load").into());
+        req.tools.push(tool("web_search", "searches"));
+        let (second, _, stream) = session_body(&req, &changes);
+        assert_eq!(
+            second["tools"], first["tools"],
+            "the list stays as the first request sent it"
+        );
+        assert_eq!(last_message(&second)["role"], "system");
+        assert_eq!(last_message(&second)["content"][0]["type"], "tool_addition");
+        assert_eq!(
+            last_message(&second)["content"][0]["tool"]["definition"]["name"],
+            "web_search"
+        );
+        assert_eq!(
+            last_message(&second)["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(stream.tools.contains(&"web_search".to_owned()), "the reply may call it");
+        // The next turn keeps the addition where it was: the prefix up to and including it is unchanged.
+        req.messages.push(UserMessage::new("next").into());
+        let (third, _, _) = session_body(&req, &changes);
+        let messages = third["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[2]["role"], "system", "the addition did not move");
+        assert_eq!(messages[2]["content"][0]["tool"]["definition"]["name"], "web_search");
+        assert_eq!(messages[3]["content"][0]["text"], "next");
+    }
+
+    #[test]
+    fn a_redefined_tool_does_not_move_a_tool_addition_already_in_the_prefix() {
+        // A tool a request sends with another definition than the one on the wire (a schema re-read) must not put a
+        // second addition at the tail: the prefix that the previous request sent stays byte for byte.
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        session_body(&req, &changes);
+        req.messages.push(UserMessage::new("load").into());
+        req.tools.push(tool("web_search", "searches"));
+        let (second, _, _) = session_body(&req, &changes);
+        req.messages.push(UserMessage::new("next").into());
+        req.tools = vec![tool("read", "reads a file"), tool("web_search", "searches")];
+        let (third, _, _) = session_body(&req, &changes);
+        let (before, after) = (
+            second["messages"].as_array().unwrap(),
+            third["messages"].as_array().unwrap(),
+        );
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "only the new turn is appended: {after:?}"
+        );
+        // The rolling cache marker moves to the newest message, so the markers are left out of the comparison.
+        let unmarked = |v: &[Value]| v.iter().map(without_markers).collect::<Vec<Value>>();
+        assert_eq!(
+            unmarked(&after[..before.len()]),
+            unmarked(before),
+            "the prefix is unchanged"
+        );
+        assert_eq!(
+            third["tools"], second["tools"],
+            "the tool list stays as it was first sent"
+        );
+    }
+
+    #[test]
+    fn a_native_model_withdraws_a_tool_with_a_removal_block() {
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads"), tool("bash", "runs")]);
+        req.session_id = Some("s".into());
+        let (first, _, _) = session_body(&req, &changes);
+        assert_eq!(first["tools"].as_array().unwrap().len(), 3);
+        req.tools = vec![tool("read", "reads")];
+        req.messages.push(UserMessage::new("no bash").into());
+        let (second, _, _) = session_body(&req, &changes);
+        let messages = second["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 1];
+        assert_eq!(last["content"][0]["type"], "tool_removal");
+        assert_eq!(last["content"][0]["tool"]["name"], "bash");
+    }
+
+    #[test]
+    fn a_model_without_native_tool_changes_sends_the_tool_list_as_it_is() {
+        let changes = ToolChanges::default();
+        let mut req = req_with(None, vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        let (first, _, _) = session_body(&req, &changes);
+        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        req.tools.push(tool("web_search", "searches"));
+        req.messages.push(UserMessage::new("load").into());
+        let (second, http, _) = session_body(&req, &changes);
+        assert_eq!(second["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(second["tools"][1]["name"], "web_search");
+        assert!(
+            second["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "system")
+        );
+        assert!(!beta(&http).contains(INLINE_TOOLS_BETA));
+    }
+
+    #[test]
+    fn the_subscription_prompt_names_the_tools_as_they_are_sent() {
+        let named = claude_code_names_in_prompt(
+            "<tools>\n- read: Read file contents\n- bash: Run\n- todo: List\n</tools>\n- Use read to examine files. A bash shell.",
+        );
+        assert_eq!(
+            named,
+            "<tools>\n- Read: Read file contents\n- Bash: Run\n- todo: List\n</tools>\n- Use Read to examine files. A bash shell."
+        );
+    }
+}

@@ -1,0 +1,43 @@
+//! Shared types of the spidair engine: messages, content blocks, usage, models, ids, errors, streaming and agent
+//! events, and the two contracts other crates implement ([`Provider`] and [`Tool`]).
+//!
+//! Messages serialise to the same JSON as Pi (`@earendil-works/pi-ai`, `pi-agent-core`, `pi-coding-agent`), so
+//! Pi sessions read and write back unchanged; unknown roles, block types and fields are kept, not rejected.
+
+mod canonical;
+mod content;
+mod error;
+mod event;
+pub mod ids;
+mod message;
+mod model;
+mod provider;
+mod replace;
+mod startup_trace;
+mod stream;
+mod tool;
+mod usage;
+
+pub use canonical::canonical_path;
+pub use content::{ContentBlock, ImageContent, TextContent, ThinkingContent, ToolCall, blocks_text, without_nulls};
+pub use error::{Error, Result};
+pub use event::{AgentEvent, run_aborted};
+pub use message::{
+    AssistantMessage, BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, BashExecutionMessage, BranchSummaryMessage,
+    COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, CompactionSummaryMessage, CustomMessage, Extra, Message,
+    SystemMessage, ToolResultMessage, UserContent, UserMessage, convert_to_llm,
+};
+pub use model::{
+    CostTier, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelDefinition,
+    ModelsConfig, ProviderConfig, Secret, SubagentModel, ThinkingLevel, reference_names, subagent_capable,
+    subagent_may_run, supported_thinking_levels,
+};
+pub use provider::{CancelToken, Provider, StreamRequest};
+pub use replace::replace_file;
+pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
+pub use stream::{AssistantAccumulator, AssistantEvent};
+pub use tool::{
+    BoxFuture, ConstrainedSampling, Job, JobCompleter, JobProgress, Preempt, StrictMode, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, ToolUpdates,
+};
+pub use usage::{Cost, StopReason, Usage};

@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/tests/it/transcript.rs
+expression: narrow
+---
+ ╭─ ● bash  $ cargo nextest run ──────╮░
+ │ Started job job-1: cargo nextest … │░
+ ╰────────────────────────────────────╯░
+                                       ░
+ · job job-1 started: cargo nextest r… ░
+                                       ░
+ ● job job-1 finished                  ░
+   Summary: 42 tests run: 42 passed, 0…░
+                                       ░
+ Workspace overview                    ░
+                                       ░
+ The engine is a Cargo workspace with  ░
+ seven crates:                         █
+                                       █
+ - spidair-types: the shared contract  █
+   (messages, events)                  █
+ - spidair-tui: this terminal UI       █
+ - spidair-agent, spidair-provider,    █
+   spidair-tools: still stubs          █
+                                       █
+ The logo is a single pixel. All 42    █
+ tests passed in the background job:   █
+                                       █
+   cargo nextest run                   █
+   # Summary: 42 tests run: 42 passed  █
+ ────────────────────────────────────  █
+                                       █
+ See the design notes                  █
+ (https://example.com/docs/engine/LEAN █
+ -CORE.md) for the plan.               █

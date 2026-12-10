@@ -1,0 +1,1042 @@
+//! The Diagrams view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
+//! it opened and the images the transcript shows (tool results and assistant messages), one shown at a time, each
+//! with its own scroll.
+//!
+//! The view owns a [`Viewer`] for the diagrams and keeps the images itself, in the order they were opened. The view
+//! draws only its body (the rows, no border): the header shows the title `Diagrams` and the meta `n/m`, the position
+//! of the shown entry in newest-first order over the count of both kinds. Keys while focused: `→` shows the next older
+//! entry, `←` the next newer one (both wrap), `↑`/`↓` scroll a row, `PgUp`/`PgDn` a page, `Shift+←`/`Shift+→` (or
+//! `h`/`l`) scroll a chart four columns left or right. The wheel scrolls three rows; a horizontal wheel or trackpad
+//! (`ScrollLeft`/`ScrollRight`) and `Shift`+wheel scroll four columns. A chart wider than the body is cut at the right;
+//! the offsets are clamped to its size and kept per diagram. When columns are hidden the foot row ends in `◂` (hidden
+//! on the left) and/or `▸` (hidden on the right), kept visible when the hint is cut, and the hint then names the scroll
+//! keys. An image is fitted to the body's width, so it has no horizontal scroll (its hint says `fit to width`).
+//! An image is drawn with the terminal's image protocol (kitty, or half blocks, per [`Caps`] and the `panel.images`
+//! mode) in the body; with the mode off, or for a type that is not PNG or JPEG, its text label is shown instead, so the
+//! entry is still listed. An image is drawn at its natural width and scrolls like the chart does: the same keys and
+//! wheel move its window, and it scrolls until it has left the body (a kitty image scrolled out is deleted from the
+//! terminal; a sixel picture that moved triggers a full repaint of the screen). The app opens diagrams with
+//! [`DiagramsView::open`] and selects one from a click on a transcript placeholder with [`DiagramsView::select`]; it
+//! adds images with [`DiagramsView::show_image`].
+
+use std::any::Any;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use spidair_types::ImageContent;
+
+use super::{Badge, DIVIDER_COLS, RenderCtx, SideView, ViewIcon};
+use crate::keys::{self, PanelAction, PanelContext};
+use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan, open_in_system_viewer, write_temp_file};
+use crate::panel::viewer::{self, DiagramId, Viewer, ViewerConfig};
+use crate::panel::wheel::Wheel;
+use crate::text;
+use crate::theme::Token;
+use crate::transcript::image_label;
+
+/// Columns a horizontal key press or wheel notch scrolls.
+const SCROLL_COLS: i32 = 4;
+/// The marker for columns hidden on the left, and on the right.
+const MORE_LEFT: &str = "◂";
+const MORE_RIGHT: &str = "▸";
+/// Shown in the body when nothing has been opened.
+const NONE_TEXT: &str = "no diagrams yet · a mermaid fence in an answer opens here";
+/// The dim line at the foot of the body, under the chart (the mock's `.hint` of the Diagrams tab).
+const HINT_PLAIN: &str = "←/→ other diagrams · enter full screen";
+/// The same line for a chart wider than the body: it names the horizontal scroll keys too.
+const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll · enter full screen";
+/// The dim line at the foot of an image's body: the step keys (an image has no full screen).
+const IMAGE_HINT: &str = "←/→ other diagrams · fit to width";
+/// The foot of an image the terminal cannot draw: `o` opens it in the system viewer.
+const TEXT_IMAGE_HINT: &str = "←/→ other diagrams · o opens it in the system viewer";
+/// What the first row says after an image's label when the terminal cannot draw it.
+const NO_IMAGES_TEXT: &str = "this terminal shows no images";
+/// The same, when the `panel.images` setting is off.
+const IMAGES_OFF_TEXT: &str = "images are off";
+
+/// The entry the list shows: a diagram by its cache id, an image by its key (a hash of its base64 data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// A mermaid diagram.
+    Diagram(DiagramId),
+    /// An image.
+    Image(u64),
+}
+
+/// The text after an image's label when the terminal cannot draw it: the setting, or the terminal.
+fn text_reason(mode: ImageMode) -> &'static str {
+    if mode == ImageMode::Off {
+        IMAGES_OFF_TEXT
+    } else {
+        NO_IMAGES_TEXT
+    }
+}
+
+/// An image entry: its label, the view that draws it (its plan is text when the mode is off), and its decoded file for
+/// the system viewer (`None` for a type the decoder does not take).
+struct Image {
+    key: u64,
+    label: String,
+    view: ImageView,
+    source: Option<(Arc<[u8]>, Format)>,
+}
+
+/// One entry of the list, in the order it was opened.
+enum Entry {
+    Diagram(DiagramId),
+    Image(Box<Image>),
+}
+
+impl Entry {
+    fn shown(&self) -> Shown {
+        match self {
+            Self::Diagram(id) => Shown::Diagram(*id),
+            Self::Image(image) => Shown::Image(image.key),
+        }
+    }
+}
+
+/// The side panel's Diagrams view. See the [module docs](self).
+pub struct DiagramsView {
+    viewer: Viewer,
+    /// Every entry, oldest first (the newest is last).
+    entries: Vec<Entry>,
+    /// Index into `entries` of the shown entry; `None` before anything was opened.
+    current: Option<usize>,
+    /// The `panel.images` mode and the terminal's capabilities, for the images added from now on.
+    images: ImageMode,
+    caps: Caps,
+    /// Opens a file in the system viewer (`open_in_system_viewer` in production, a recorder in tests).
+    opener: fn(&Path) -> io::Result<()>,
+}
+
+impl DiagramsView {
+    /// A view with nothing opened, its viewer made from `config`. Images are drawn in the `auto` mode until
+    /// [`Self::set_images`] says otherwise.
+    #[must_use]
+    pub fn with_config(config: ViewerConfig) -> Self {
+        Self {
+            viewer: Viewer::new(config),
+            entries: Vec::new(),
+            current: None,
+            images: ImageMode::Auto,
+            caps: Caps::default(),
+            opener: open_in_system_viewer,
+        }
+    }
+
+    /// Sets the image mode and the terminal's capabilities for the images added from now on (an image already listed
+    /// keeps the view it was made with).
+    pub fn set_images(&mut self, mode: ImageMode, caps: Caps) {
+        self.images = mode;
+        self.caps = caps;
+    }
+
+    /// The image mode and capabilities the view gives new images.
+    #[must_use]
+    pub fn images(&self) -> (ImageMode, Caps) {
+        (self.images, self.caps)
+    }
+
+    /// Opens diagram `id` (from the cache) and makes it the shown one. A diagram opened before is selected again, at
+    /// the scroll it was left at. An unknown id does nothing.
+    pub fn open(&mut self, id: DiagramId) {
+        if viewer::stats(id).is_none() {
+            return;
+        }
+        self.viewer.show(id);
+        let pos = self.position(Shown::Diagram(id)).unwrap_or_else(|| {
+            self.entries.push(Entry::Diagram(id));
+            self.entries.len() - 1
+        });
+        self.move_to(pos);
+    }
+
+    /// Makes the opened diagram `id` the shown one (a click on its transcript placeholder). `false` for an id that
+    /// was not opened in this session.
+    pub fn select(&mut self, id: DiagramId) -> bool {
+        let Some(pos) = self.position(Shown::Diagram(id)) else {
+            return false;
+        };
+        if !self.viewer.select_id(id) {
+            return false;
+        }
+        self.move_to(pos);
+        true
+    }
+
+    /// Lists `image` (an image block of a tool result or an assistant message) and makes it the shown entry. An image
+    /// listed before (the same data) is selected again, at the scroll it was left at.
+    pub fn show_image(&mut self, image: &ImageContent) {
+        let key = key_of(&image.data);
+        if let Some(pos) = self.position(Shown::Image(key)) {
+            self.move_to(pos);
+            return;
+        }
+        let format = match image.mime_type.as_str() {
+            "image/png" => Some(Format::Png),
+            "image/jpeg" => Some(Format::Jpeg),
+            _ => None,
+        };
+        // A type the decoder does not take is listed with its label only.
+        let mut view = ImageView::with_caps(if format.is_some() { self.images } else { ImageMode::Off }, self.caps);
+        view.set_scrolling(true);
+        view.set_scroll_out(true);
+        let mut source = None;
+        if let (Some(format), Ok(bytes)) = (format, STANDARD.decode(&image.data)) {
+            let bytes: Arc<[u8]> = Arc::from(bytes);
+            view.set_source(Arc::clone(&bytes), format);
+            source = Some((bytes, format));
+        }
+        self.entries.push(Entry::Image(Box::new(Image {
+            key,
+            label: image_label(image),
+            view,
+            source,
+        })));
+        self.move_to(self.entries.len() - 1);
+    }
+
+    /// The viewer, for the app.
+    pub fn viewer_mut(&mut self) -> &mut Viewer {
+        &mut self.viewer
+    }
+
+    /// The viewer, to read its state (the shown diagram, its scroll, the order).
+    #[must_use]
+    pub fn viewer(&self) -> &Viewer {
+        &self.viewer
+    }
+
+    /// How many entries the list holds: the diagrams and the images the session opened (the view is drawn only with
+    /// some).
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The shown diagram's id; `None` before anything was opened, and while an image is shown.
+    #[must_use]
+    pub fn current(&self) -> Option<DiagramId> {
+        match self.shown() {
+            Some(Shown::Diagram(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The shown entry, `None` before anything was opened.
+    #[must_use]
+    pub fn shown(&self) -> Option<Shown> {
+        self.current.and_then(|i| self.entries.get(i)).map(Entry::shown)
+    }
+
+    /// Shows the newest closed mermaid fence of an assistant message's `text` when it can be drawn (see
+    /// [`Viewer::open_newest`]).
+    pub fn open_newest(&mut self, text: &str, diagram_cap: u16) {
+        let before = self.viewer.current_id();
+        self.viewer.open_newest(text, diagram_cap);
+        match self.viewer.current_id() {
+            Some(id) if Some(id) != before => self.open(id),
+            _ => {}
+        }
+    }
+
+    /// The kitty escapes the images queued while drawing, to write after the frame is flushed (see
+    /// [`ImageView::take_pending_write`]); `None` when nothing is queued.
+    pub fn take_pending_write(&mut self) -> Option<Vec<u8>> {
+        let mut out: Option<Vec<u8>> = None;
+        for entry in &mut self.entries {
+            if let Entry::Image(image) = entry
+                && let Some(bytes) = image.view.take_pending_write()
+            {
+                out.get_or_insert_with(Vec::new).extend_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    /// Whether an image's sixel picture moved, was clipped differently or was removed since the last call (see
+    /// [`ImageView::take_full_repaint`]): the app then repaints the whole screen once. True at most once per change.
+    pub fn take_full_repaint(&mut self) -> bool {
+        let mut repaint = false;
+        for entry in &mut self.entries {
+            if let Entry::Image(image) = entry {
+                repaint |= image.view.take_full_repaint();
+            }
+        }
+        repaint
+    }
+
+    /// The Diagrams tab is not drawn: its kitty images must leave the terminal too (see [`ImageView::hide`]). A no-op
+    /// for an image not on the terminal.
+    pub fn hide_images(&mut self) {
+        for entry in &mut self.entries {
+            if let Entry::Image(image) = entry {
+                image.view.hide();
+            }
+        }
+    }
+
+    /// The position of `shown` in `entries`.
+    fn position(&self, shown: Shown) -> Option<usize> {
+        self.entries.iter().position(|e| e.shown() == shown)
+    }
+
+    /// Makes entry `next` the shown one: the viewer follows a diagram, and an image that was shown leaves the terminal
+    /// (its kitty placement is removed; it is placed again when shown).
+    fn move_to(&mut self, next: usize) {
+        if self.current == Some(next) {
+            return;
+        }
+        if let Some(Entry::Image(image)) = self.current.and_then(|c| self.entries.get_mut(c)) {
+            image.view.hide();
+        }
+        if let Some(Entry::Diagram(id)) = self.entries.get(next) {
+            self.viewer.select_id(*id);
+        }
+        self.current = Some(next);
+    }
+
+    /// Steps one entry along the newest-first order, wrapping at both ends: `older` goes to the next older entry.
+    fn step(&mut self, older: bool) {
+        let n = self.entries.len();
+        let Some(cur) = self.current.filter(|_| n > 0) else {
+            return;
+        };
+        let next = if older { (cur + n - 1) % n } else { (cur + 1) % n };
+        self.move_to(next);
+    }
+
+    /// The scroll keys and the wheel: `diagram` moves the viewer while a diagram is shown, `image` moves the shown
+    /// image's window. Nothing is scrolled before anything was opened.
+    fn scroll(&mut self, diagram: impl FnOnce(&mut Viewer), image: impl FnOnce(&mut ImageView)) {
+        match self.shown() {
+            Some(Shown::Diagram(_)) => diagram(&mut self.viewer),
+            Some(Shown::Image(_)) => {
+                if let Some(Entry::Image(shown)) = self.current.and_then(|i| self.entries.get_mut(i)) {
+                    image(&mut shown.view);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// The key of an image: a hash of its base64 data.
+fn key_of(data: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Default for DiagramsView {
+    fn default() -> Self {
+        Self::with_config(ViewerConfig::default())
+    }
+}
+
+/// The hint line at the foot of a body of `area` (the panel's shared [`super::foot`]).
+fn foot(area: Rect, buf: &mut Buffer, theme: &crate::theme::Theme, text: &str) {
+    super::foot(area, buf, theme, &[text]);
+}
+
+/// The foot row with the hint and, in its last two cells, `◂` when columns are hidden on the left and `▸` when on the
+/// right. The hint is cut before them, so the markers stay visible when it is cut.
+fn foot_with_markers(area: Rect, buf: &mut Buffer, theme: &crate::theme::Theme, hint: &str, hidden: (bool, bool)) {
+    let (left, right) = hidden;
+    if !(left || right) || area.height == 0 || area.width < 2 {
+        foot(area, buf, theme, hint);
+        return;
+    }
+    foot(Rect::new(area.x, area.y, area.width - 2, area.height), buf, theme, hint);
+    let y = area.bottom() - 1;
+    let style = theme.fg(Token::Text);
+    if left {
+        buf.set_stringn(area.right() - 2, y, MORE_LEFT, 1, style);
+    }
+    if right {
+        buf.set_stringn(area.right() - 1, y, MORE_RIGHT, 1, style);
+    }
+}
+
+impl SideView for DiagramsView {
+    fn id(&self) -> &'static str {
+        "diagrams"
+    }
+
+    fn title(&self) -> &'static str {
+        "Diagrams"
+    }
+
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Diagram
+    }
+
+    fn meta(&self) -> String {
+        match self.current {
+            Some(i) => format!("{}/{}", self.entries.len() - i, self.entries.len()),
+            None => String::new(),
+        }
+    }
+
+    /// A dot when a diagram arrived while the tab is not current or the rail shows (the panel shows it only then).
+    fn badge(&self) -> Badge {
+        Badge::Dot
+    }
+
+    /// The shown chart's natural width plus the divider. The viewer caps the chart's width when it opens (see
+    /// `Viewer::open_newest`), so the column always fits it. An image has no width of its own: the user's width.
+    fn wanted_width(&self, _total: u16) -> Option<u16> {
+        match self.shown()? {
+            Shown::Diagram(_) => self.viewer.diagram().map(|d| d.width.saturating_add(DIVIDER_COLS)),
+            Shown::Image(_) => None,
+        }
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        match self.shown() {
+            Some(Shown::Diagram(_)) if self.viewer.diagram().is_some() => {
+                // The chart takes the rows above the last; the last row is the hint, cut with an ellipsis when narrow.
+                let chart = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+                self.viewer.render_body(chart, buf, cx.theme);
+                let hint = if self.viewer.max_hscroll() > 0 {
+                    HINT
+                } else {
+                    HINT_PLAIN
+                };
+                foot_with_markers(area, buf, cx.theme, hint, self.viewer.hidden_cols());
+            }
+            Some(Shown::Image(_)) => self.render_image(area, buf, cx),
+            _ => {
+                // Cut with the column's ellipsis, as every other hint row is.
+                let none = Line::styled(NONE_TEXT, cx.theme.fg(Token::Dim));
+                let cut = text::truncate(&none, usize::from(area.width), "…");
+                buf.set_line(area.x, area.y, &cut, area.width);
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        if keys::panel_action(key, PanelContext::Diagrams) == Some(PanelAction::OpenImage) {
+            return self.open_image();
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let sideways = match keys::panel_action(key, PanelContext::Diagrams) {
+            Some(PanelAction::ScrollLeft) => Some(-SCROLL_COLS),
+            Some(PanelAction::ScrollRight) => Some(SCROLL_COLS),
+            _ => None,
+        };
+        if let Some(cols) = sideways {
+            self.scroll(|v| v.scroll_cols(cols), |_| {});
+            return true;
+        }
+        match key.code {
+            // Shift+←/→ is the horizontal scroll (matched above); only an unshifted arrow steps.
+            KeyCode::Right | KeyCode::Left if shift && plain => {}
+            KeyCode::Right => self.step(true),
+            KeyCode::Left => self.step(false),
+            KeyCode::Up => self.scroll(|v| v.scroll_by(-1), |i| i.scroll_by(-1)),
+            KeyCode::Down => self.scroll(|v| v.scroll_by(1), |i| i.scroll_by(1)),
+            KeyCode::PageUp => self.scroll(Viewer::page_up, |i| i.scroll_page(false)),
+            KeyCode::PageDown => self.scroll(Viewer::page_down, |i| i.scroll_page(true)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
+        let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+        match ev.kind {
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollUp if ev.kind == MouseEventKind::ScrollLeft || shift => {
+                self.scroll(|v| v.scroll_cols(-SCROLL_COLS), |_| {});
+                true
+            }
+            MouseEventKind::ScrollRight | MouseEventKind::ScrollDown
+                if ev.kind == MouseEventKind::ScrollRight || shift =>
+            {
+                self.scroll(|v| v.scroll_cols(SCROLL_COLS), |_| {});
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                let lines = i32::from(wheel.lines);
+                self.scroll(|v| v.scroll_by(-lines), |i| i.scroll_by(-lines));
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                let lines = i32::from(wheel.lines);
+                self.scroll(|v| v.scroll_by(lines), |i| i.scroll_by(lines));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl DiagramsView {
+    /// Opens the shown image in the system viewer: its file in the temporary folder, then the viewer on it. False when an
+    /// image is not shown (a diagram, or nothing), so the key is not taken.
+    fn open_image(&mut self) -> bool {
+        let Some(Entry::Image(image)) = self.current.and_then(|i| self.entries.get(i)) else {
+            return false;
+        };
+        let Some((bytes, format)) = &image.source else {
+            return false;
+        };
+        let extension = match format {
+            Format::Png => "png",
+            Format::Jpeg => "jpg",
+        };
+        // A failed write or viewer start leaves the image as it was; the key is taken either way.
+        let _ = write_temp_file(bytes, extension).and_then(|path| (self.opener)(&path));
+        true
+    }
+
+    /// Draws the shown image: with a drawing plan, its window (from its scroll) fits the rows above the last; the last
+    /// row is its label and the step keys. With the text plan (mode off), the label is the first row and the last row the step keys.
+    fn render_image(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        let Some(current) = self.current else {
+            return;
+        };
+        let mode = self.images;
+        let Some(Entry::Image(image)) = self.entries.get_mut(current) else {
+            return;
+        };
+        let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        if image.view.plan() == Plan::Text {
+            if area.height > 0 {
+                let line = format!("{} · {}", image.label, text_reason(mode));
+                buf.set_stringn(area.x, area.y, &line, usize::from(area.width), cx.theme.fg(Token::Dim));
+            }
+            foot(area, buf, cx.theme, TEXT_IMAGE_HINT);
+        } else {
+            image.view.render(body, buf);
+            foot(area, buf, cx.theme, &format!("{} · {IMAGE_HINT}", image.label));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    use super::*;
+    use crate::panel::side::SidePanel;
+    use crate::panel::viewer::lookup;
+    use crate::theme::Theme;
+
+    const FLOW: &str = "```mermaid\nflowchart TD\n  A[Start run] --> B[Done]\n```\n";
+    const TALL: &str = "```mermaid\nflowchart TD\n  A[Step one] --> B[Step two]\n  B --> C[Step three]\n  C --> D[Step four]\n  D --> E[Step five]\n  E --> F[Step six]\n  F --> G[Step seven]\n  G --> H[Step eight]\n  H --> I[Step nine]\n  I --> J[Step ten]\n  J --> K[Step eleven]\n  K --> L[Step twelve]\n```\n";
+
+    /// The mermaid source inside a fence (the text between the fence lines).
+    fn source(fence: &str) -> String {
+        fence
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The id of a fence, rendered into the cache.
+    fn id_of(fence: &str) -> DiagramId {
+        lookup(&source(fence)).map(|(id, _)| id).unwrap_or_default()
+    }
+
+    /// A panel holding one `DiagramsView`, current.
+    fn panel() -> SidePanel {
+        SidePanel::new(vec![Box::new(DiagramsView::default()) as Box<dyn SideView>], true)
+    }
+
+    fn view(p: &mut SidePanel) -> &mut DiagramsView {
+        p.view_mut::<DiagramsView>().expect("the diagrams view")
+    }
+
+    /// Renders `p` into a `total`-column screen, the panel at the width it wants there. Returns the screen.
+    fn draw_buf(p: &mut SidePanel, total: u16) -> Buffer {
+        let w = p.width(total, 65);
+        let mut buf = Buffer::empty(Rect::new(0, 0, total, 10));
+        p.render(
+            Rect::new(total - w, 0, w, 10),
+            &mut buf,
+            &Theme::default(),
+            Instant::now(),
+        );
+        buf
+    }
+
+    /// Renders `p` into a `total`-column screen, the panel at the width it wants there. Returns the screen rows.
+    fn draw(p: &mut SidePanel, total: u16) -> Vec<String> {
+        let buf = draw_buf(p, total);
+        (0..10)
+            .map(|y| (0..total).map(|x| buf[(x, y)].symbol().to_owned()).collect())
+            .collect()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn wheel(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn scroll_of(p: &mut SidePanel) -> usize {
+        view(p).viewer_mut().scroll()
+    }
+
+    #[test]
+    fn shows_one_diagram_at_36_and_60_columns() {
+        for total in [36, 60] {
+            let mut p = panel();
+            view(&mut p).open(id_of(FLOW));
+            let rows = draw(&mut p, total);
+            assert!(rows[0].contains("Diagr"), "{total}: {rows:#?}");
+            assert_eq!(view(&mut p).meta(), "1/1");
+            assert!(rows.iter().any(|r| r.contains("Start")), "{total}: {rows:#?}");
+            assert!(!rows.iter().any(|r| r.contains("no diagra")), "{total}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn shows_no_diagrams_yet_without_one() {
+        for total in [36, 60] {
+            let mut p = panel();
+            let rows = draw(&mut p, total);
+            let line = &rows[2];
+            assert!(
+                line.contains("no diag") && line.trim_end().ends_with('…'),
+                "{total}: the empty line is cut with the ellipsis: {line:?}"
+            );
+            assert!(
+                NONE_TEXT.contains("mermaid fence in an answer opens here"),
+                "and it names what opens a diagram"
+            );
+            assert_eq!(view(&mut p).meta(), "", "no meta without diagrams");
+        }
+    }
+
+    #[test]
+    fn right_and_left_step_newest_first_and_keep_each_scroll() {
+        let mut p = panel();
+        view(&mut p).open(id_of(TALL));
+        draw(&mut p, 60);
+        view(&mut p).on_key(key(KeyCode::Down));
+        view(&mut p).on_key(key(KeyCode::Down));
+        assert_eq!(scroll_of(&mut p), 2);
+        view(&mut p).open(id_of(FLOW));
+        draw(&mut p, 60);
+        assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
+        assert_eq!(scroll_of(&mut p), 0, "a new diagram starts at row 0");
+
+        assert!(view(&mut p).on_key(key(KeyCode::Right)));
+        assert_eq!(
+            view(&mut p).viewer_mut().current_id(),
+            Some(id_of(TALL)),
+            "Right goes to the older one"
+        );
+        assert_eq!(scroll_of(&mut p), 2, "TALL keeps its scroll");
+        assert_eq!(view(&mut p).meta(), "2/2");
+
+        assert!(view(&mut p).on_key(key(KeyCode::Left)));
+        assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
+        assert_eq!(scroll_of(&mut p), 0);
+        assert_eq!(view(&mut p).meta(), "1/2");
+    }
+
+    #[test]
+    fn left_from_the_newest_wraps_to_the_oldest_and_other_keys_are_not_used() {
+        let mut p = panel();
+        view(&mut p).open(id_of(TALL));
+        view(&mut p).open(id_of(FLOW));
+        assert!(
+            view(&mut p).on_key(key(KeyCode::Left)),
+            "Left from the newest wraps to the oldest"
+        );
+        assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(TALL)));
+        assert!(
+            view(&mut p).on_key(key(KeyCode::Right)),
+            "Right from the oldest wraps to the newest"
+        );
+        assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
+        assert!(!view(&mut p).on_key(key(KeyCode::Char('x'))), "other keys are not used");
+    }
+
+    #[test]
+    fn up_down_and_pages_scroll_within_the_rows() {
+        let mut p = panel();
+        view(&mut p).open(id_of(TALL));
+        draw(&mut p, 60);
+        assert!(view(&mut p).on_key(key(KeyCode::Up)));
+        assert_eq!(scroll_of(&mut p), 0, "up at the top stays");
+        view(&mut p).on_key(key(KeyCode::Down));
+        assert_eq!(scroll_of(&mut p), 1);
+        view(&mut p).on_key(key(KeyCode::Up));
+        assert_eq!(scroll_of(&mut p), 0);
+        view(&mut p).on_key(key(KeyCode::PageDown));
+        let after_page = scroll_of(&mut p);
+        assert!(after_page > 1, "a page is more than a row: {after_page}");
+        view(&mut p).on_key(key(KeyCode::PageUp));
+        assert_eq!(scroll_of(&mut p), 0);
+        for _ in 0..200 {
+            view(&mut p).on_key(key(KeyCode::Down));
+        }
+        let bottom = scroll_of(&mut p);
+        view(&mut p).on_key(key(KeyCode::Down));
+        assert_eq!(scroll_of(&mut p), bottom, "scroll stops at the last row");
+    }
+
+    #[test]
+    fn wheel_scrolls_one_line_and_a_left_press_is_not_used() {
+        let mut p = panel();
+        view(&mut p).open(id_of(TALL));
+        draw(&mut p, 60);
+        let area = Rect::new(0, 0, 10, 10);
+        let v = view(&mut p);
+        assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown), area, Wheel::default()));
+        assert_eq!(v.viewer_mut().scroll(), 1, "one wheel event is one line");
+        assert!(v.on_mouse(wheel(MouseEventKind::ScrollUp), area, Wheel::default()));
+        assert_eq!(v.viewer_mut().scroll(), 0);
+        let press = wheel(MouseEventKind::Down(MouseButton::Left));
+        assert!(!v.on_mouse(press, area, Wheel::default()));
+        assert_eq!(v.viewer_mut().scroll(), 0);
+    }
+
+    #[test]
+    fn open_of_a_new_id_makes_it_current_and_select_finds_opened_ones() {
+        let mut p = panel();
+        let v = view(&mut p);
+        v.open(id_of(FLOW));
+        v.open(id_of(TALL));
+        assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
+        v.open(id_of(FLOW));
+        assert_eq!(v.viewer_mut().count(), 2, "an opened diagram is not listed twice");
+        assert_eq!(v.viewer_mut().current_id(), Some(id_of(FLOW)));
+        assert!(v.select(id_of(TALL)));
+        assert_eq!(v.viewer_mut().current_id(), Some(id_of(TALL)));
+        assert!(
+            !v.select(id_of("```mermaid\nflowchart TD\n  Z --> Y\n```")),
+            "never opened"
+        );
+    }
+
+    #[test]
+    fn wanted_width_is_the_shown_diagram_only() {
+        let mut v = DiagramsView::default();
+        assert_eq!(v.wanted_width(60), None);
+        v.open(id_of(FLOW));
+        let width = v.viewer.diagram().map(|d| d.width);
+        assert!(width.is_some());
+        assert_eq!(
+            v.wanted_width(60),
+            width.map(|w| w + DIVIDER_COLS),
+            "the chart plus the divider"
+        );
+    }
+
+    /// The flowchart of the panel review example: its `Redirect to sign-in` box is the widest row.
+    const REDIRECT: &str = "```mermaid\nflowchart TD\n    A[Client request] --> B{Session valid?}\n    B -->|yes| C[Load session]\n    B -->|no| D[Redirect to sign-in]\n    C --> E[Render page]\n```\n";
+
+    /// Draws the Diagrams tab with `fence` open at `total` columns, `height` rows: the screen as cells.
+    fn screen_of(fence: &str, total: u16, height: u16) -> (SidePanel, Buffer) {
+        let mut p = panel();
+        view(&mut p).open_newest(fence, 200);
+        let w = p.width(total, 60);
+        let mut buf = Buffer::empty(Rect::new(0, 0, total, height));
+        p.render(
+            Rect::new(total - w, 0, w, height),
+            &mut buf,
+            &Theme::default(),
+            Instant::now(),
+        );
+        (p, buf)
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn chart_fits_the_column_at_120_columns() {
+        let total = 120;
+        let (mut p, buf) = screen_of(REDIRECT, total, 30);
+        let w = p.width(total, 60);
+        let d_width = view(&mut p).viewer().diagram().map(|d| d.width).expect("shown");
+        assert_eq!(
+            w,
+            d_width + DIVIDER_COLS,
+            "the column is the chart and the divider, not narrower"
+        );
+        let last = total - 1;
+        let y = (0..30)
+            .find(|&y| row_text(&buf, y).contains("Redirect to sign-in"))
+            .expect("box row");
+        assert_eq!(
+            buf[(last, y)].symbol(),
+            "│",
+            "the box's right border is drawn: {}",
+            row_text(&buf, y)
+        );
+        assert_eq!(buf[(last, y - 1)].symbol(), "┐", "the box's top-right corner is drawn");
+        assert_eq!(
+            buf[(last, y + 1)].symbol(),
+            "┘",
+            "the box's bottom-right corner is drawn"
+        );
+        // No cell of the chart is drawn in the divider's column or left of the body.
+        for y in 0..30 {
+            assert_eq!(
+                buf[(total - w, y)].symbol(),
+                "║",
+                "row {y}: the divider stays at the column's left edge"
+            );
+        }
+    }
+
+    #[test]
+    fn chart_text_uses_the_text_colour_not_the_code_colour() {
+        let (_p, buf) = screen_of(REDIRECT, 120, 30);
+        let theme = Theme::default();
+        let y = (0..30)
+            .find(|&y| row_text(&buf, y).contains("Redirect"))
+            .expect("box row");
+        let x = (0..120)
+            .find(|&x| buf[(x, y)].symbol() == "R")
+            .expect("the R of Redirect");
+        assert_eq!(
+            buf[(x, y)].fg,
+            theme.color(Token::Text),
+            "diagram ink is the text token"
+        );
+        assert_ne!(
+            theme.color(Token::Text),
+            theme.color(Token::MdCodeBlock),
+            "not the yellow-green code colour"
+        );
+    }
+
+    #[test]
+    fn hint_line_is_the_foot_of_the_body_and_dim() {
+        let (_p, buf) = screen_of(REDIRECT, 120, 14);
+        let theme = Theme::default();
+        let hint = HINT_PLAIN;
+        let y = (0..14).find(|&y| row_text(&buf, y).contains(hint)).expect("hint row");
+        // Rows of a 14-row column: 0 header, 1 rule, 2..=11 body, 12 rule, 13 key hint. The hint is the last body row.
+        assert_eq!(
+            y,
+            11,
+            "the hint sits on the body's last row, above the rule: {}",
+            row_text(&buf, y)
+        );
+        let x = (0..120).find(|&x| buf[(x, y)].symbol() == "←").expect("the arrow");
+        assert_eq!(buf[(x, y)].fg, theme.color(Token::Dim));
+        assert!(
+            row_text(&buf, 12).contains("─"),
+            "the rule is below the hint: {}",
+            row_text(&buf, 12)
+        );
+    }
+
+    #[test]
+    fn hint_is_cut_with_an_ellipsis_when_narrow() {
+        let mut v = DiagramsView::default();
+        v.open(id_of(FLOW));
+        let theme = Theme::default();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 4));
+        let cx = RenderCtx {
+            theme: &theme,
+            low_motion: true,
+            now: Instant::now(),
+            icons: crate::prompt_frame::icons::IconMode::Unicode,
+        };
+        v.render(Rect::new(0, 0, 20, 4), &mut buf, &cx);
+        let last = row_text(&buf, 3);
+        assert!(last.starts_with("←/→ other"), "{last:?}");
+        assert!(last.trim_end().ends_with('…'), "{last:?}");
+        assert!(!last.contains("screen"), "the cut hint drops its end: {last:?}");
+    }
+
+    #[test]
+    fn a_scrolled_image_is_drawn_at_36_and_60_columns() {
+        for total in [36, 60] {
+            let mut p = panel();
+            let v = view(&mut p);
+            v.set_images(
+                ImageMode::Auto,
+                Caps {
+                    kitty: false,
+                    sixel: false,
+                    color: true,
+                },
+            );
+            // A 16 x 64 picture: taller than the body at these widths, so it scrolls.
+            let img = RgbImage::from_fn(16, 64, |_, y| {
+                let v = u8::try_from(y * 4).unwrap_or(u8::MAX);
+                Rgb([v, 255 - v, 90])
+            });
+            let mut bytes = Vec::new();
+            DynamicImage::ImageRgb8(img)
+                .write_to(&mut io::Cursor::new(&mut bytes), ImageFormat::Png)
+                .expect("encode");
+            view(&mut p).show_image(&ImageContent {
+                data: STANDARD.encode(bytes),
+                mime_type: "image/png".into(),
+            });
+            let is_cells = |c: &str| c == "▀" || c == "▄";
+            let first_row = |buf: &Buffer| {
+                (0..10)
+                    .find(|&y| (0..total).any(|x| is_cells(buf[(x, y)].symbol())))
+                    .expect("the picture is drawn")
+            };
+            let mut before = draw_buf(&mut p, total);
+            let drawn = |buf: &Buffer| (0..10).any(|y| (0..total).any(|x| is_cells(buf[(x, y)].symbol())));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !drawn(&before) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+                before = draw_buf(&mut p, total);
+            }
+            let top = first_row(&before);
+            view(&mut p).on_key(key(KeyCode::Down));
+            view(&mut p).on_key(key(KeyCode::Down));
+            view(&mut p).on_key(key(KeyCode::Down));
+            let after = draw_buf(&mut p, total);
+
+            let w = p.width(total, 65);
+            let cols = total - w..total;
+            // Natural row 3 is the first body row after three presses: the same cells, three rows up.
+            for x in cols {
+                let shifted = (
+                    before[(x, top + 3)].symbol(),
+                    before[(x, top + 3)].fg,
+                    before[(x, top + 3)].bg,
+                );
+                let now = (after[(x, top)].symbol(), after[(x, top)].fg, after[(x, top)].bg);
+                assert_eq!(
+                    now, shifted,
+                    "{total} columns: the window is three rows down at column {x}"
+                );
+            }
+            let header: String = (0..total).map(|x| after[(x, 0)].symbol()).collect();
+            // At 36 columns the divider's second column leaves no room for the title; the glyph stays.
+            assert!(
+                header.contains('D') || (total == 36 && header.contains('◇')),
+                "{total}: {header:?}"
+            );
+            let rows: Vec<String> = (0..10)
+                .map(|y| (0..total).map(|x| after[(x, y)].symbol()).collect())
+                .collect();
+            assert!(
+                rows.iter().any(|r| r.contains("[image")),
+                "the label is on the foot: {rows:#?}"
+            );
+        }
+    }
+
+    /// The paths the recording opener was asked to open, in order.
+    static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the opener's type returns a Result, as the system viewer's does"
+    )]
+    fn record_open(path: &Path) -> io::Result<()> {
+        OPENED.lock().expect("lock").push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn png_image(w: u32) -> ImageContent {
+        let mut bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(w, 4, Rgb([9, 9, 9])))
+            .write_to(&mut io::Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("encode");
+        ImageContent {
+            data: STANDARD.encode(bytes),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[test]
+    fn an_image_the_terminal_cannot_draw_says_so_and_o_or_enter_opens_it() {
+        let mut p = panel();
+        view(&mut p).set_images(
+            ImageMode::Auto,
+            Caps {
+                kitty: false,
+                sixel: false,
+                color: false,
+            },
+        );
+        let image = png_image(8);
+        view(&mut p).show_image(&image);
+        let rows = draw(&mut p, 200);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("[image: image/png") && r.contains("this terminal shows no images")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("o opens it")), "{rows:#?}");
+        view(&mut p).opener = record_open;
+        assert!(view(&mut p).on_key(key(KeyCode::Char('o'))));
+        let opened = OPENED.lock().expect("lock").pop().expect("a file was opened");
+        assert_eq!(opened.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(
+            std::fs::read(&opened).expect("the written file"),
+            STANDARD.decode(&image.data).expect("base64")
+        );
+        std::fs::remove_file(&opened).expect("cleanup");
+
+        // With the setting off, the first row names the setting instead; Enter opens the image too.
+        view(&mut p).set_images(ImageMode::Off, Caps::default());
+        view(&mut p).show_image(&png_image(9));
+        let rows = draw(&mut p, 200);
+        assert!(rows.iter().any(|r| r.contains("images are off")), "{rows:#?}");
+        assert!(view(&mut p).on_key(key(KeyCode::Enter)));
+        let opened = OPENED.lock().expect("lock").pop().expect("a file was opened");
+        std::fs::remove_file(&opened).expect("cleanup");
+    }
+
+    #[test]
+    fn o_and_enter_are_not_taken_by_a_diagram() {
+        let mut p = panel();
+        view(&mut p).open(id_of(FLOW));
+        assert!(!view(&mut p).on_key(key(KeyCode::Char('o'))));
+        assert!(!view(&mut p).on_key(key(KeyCode::Enter)));
+    }
+
+    #[test]
+    fn no_hint_without_a_diagram() {
+        let mut p = panel();
+        let rows = draw(&mut p, 60);
+        assert!(!rows.iter().any(|r| r.contains("other diagrams")), "{rows:#?}");
+    }
+}

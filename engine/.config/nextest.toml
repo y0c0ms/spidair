@@ -1,0 +1,67 @@
+experimental = ["setup-scripts"]
+
+# Terminal (pty) tests start the real binary and wait up to 15 s for text on its screen. Many of them at once under a
+# loaded machine (load 20-45 from parallel agents) time out without a product fault (2026-11-29: resize, system-prompt
+# edit, loop-guard before its fix). They run at most two at a time, and a failure is retried once and reported as flaky.
+[test-groups]
+pty = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty)::/)'
+test-group = 'pty'
+retries = 1
+
+# Hard limit for the child-process tests (the line mode and the cli runs, and the pty tests): a hang fails in about
+# 3 minutes (60 s period, terminated after 3 periods) instead of holding the run. Same on Windows (Wine) and native.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty)::/))'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Every other test: a hang fails at 60 s instead of holding the run forever (2026-12-06: mutation testing showed mutants
+# that only "fail" by hanging, and a hang in a gate run has no default limit). Overrides are matched in order, so the
+# slower suites listed above and below keep their longer limits.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair-tui::it) & test(/^(panel_perf|boot_player)::/) | binary_id(spidair-boot::it) & test(/^boot_scene::/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The scenario tests (scenario_*_pty: 50k-entry sessions, 200 tab cycles, flows, rename, queue, files, views) run under
+# the pty group above: they are the slow end of the pty suite (the 50k session takes about 35 s in debug).
+# The seeded chaos run (`--run-ignored all -E 'test(chaos_)'`, or `--run-ignored only`): its seeds at four sizes take minutes.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^chaos_pty::chaos_storm_all_sizes$/)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+# The environment every test sees is pinned where it changes what is drawn. The welcome logo is drawn with sextants in a
+# kitty-class terminal (TERM_PROGRAM=ghostty, GHOSTTY_RESOURCES_DIR, KITTY_WINDOW_ID, WezTerm, foot) and with quadrants
+# anywhere else, so a snapshot of it matched only in the operator's terminal and failed in a systemd service (the night
+# run, 2026-12-08), over ssh and on the WSL box (node00win). SPIDAIR_GLYPHS forces the set; tests of the detection pass
+# their own environment to the function and are not affected.
+[scripts.setup.pin-glyphs]
+command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'pin-glyphs'
+
+# A port that was free a moment ago is not free for a test that finds it by binding and releasing it: another process on
+# the machine (a mutation run, a second gate) can take it in between. One such test failed a merge gate on 2026-12-08;
+# it passes on a retry. The rare race is retried instead of making the suite wait for a quiet machine.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair-search) & test(a_stale_local_port)'
+retries = 2
+
+# edit_pane_pty runs the real binary in a terminal like the tests above; it failed twice under load on 2026-12-09 and
+# passes alone. Its own block, so it joins the pty group without editing the shared filter line.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^edit_pane_pty::/)'
+test-group = 'pty'
+retries = 1
+
+# The Windows file-I/O group of .github/workflows/ci.yml (job windows-file-io): the appends under the session lock, the
+# lock file, the rename over a file another handle holds open (replace_file and its retries), and the verbatim (\\?\)
+# paths. Run with `cargo nextest run --profile windows-file-io`; `block` names are not file I/O (the lock matcher).
+[profile.windows-file-io]
+default-filter = '(package(spidair-session) | package(spidair-types) | package(spidair-checkpoint)) & test(/lock|append|rename|replace_file|replaced|verbatim_path|busy_rename/) & !test(/block/)'

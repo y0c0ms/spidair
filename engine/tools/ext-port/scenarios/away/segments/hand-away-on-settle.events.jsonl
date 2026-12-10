@@ -1,0 +1,10 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"command":"afk","args":"night run","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"message_end","payload":{"message":{"role":"user","content":[{"type":"text","text":"xxxxx"}]}},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"agent_settled","payload":{"aborted":true},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"command":"afk","args":"off","ctx":{"hasUI":false,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}

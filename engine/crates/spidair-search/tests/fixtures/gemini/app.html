@@ -1,0 +1,110 @@
+<!doctype html>
+<!-- A tiny stand-in for gemini.google.com/app with the DOM the pool drives. The question picks the behaviour:
+     "LIMIT" shows a limit page text, "INLIMIT" answers with a limit message, "SLOW" never answers,
+     "EMPTY" answers with no text in message-content (only the Copy button has it) and no source list,
+     "GROUNDED" answers with a sanitized copy of a live answer that cites its pages with citation chips
+     (`answer-grounded.html`, fetched from /grounded); anything else answers "Answer to: <question>" after 300 ms with
+     the two sources listed beside it. A consent dialog shows until "Reject all" is clicked, "New chat" asks for
+     confirmation, and a "Not now" sign-in promo blocks sending once after the first answer. -->
+<html>
+<head><meta charset="utf-8"><title>Gemini fixture</title></head>
+<body>
+<a href="/app" aria-label="New chat" id="new">New chat</a>
+<div id="chat"></div>
+<div contenteditable="true" id="input"></div>
+<button aria-label="Send message" id="send" disabled>Send</button>
+<div id="overlay"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const input = $("input"), send = $("send"), chat = $("chat"), overlay = $("overlay");
+let promoShown = false, promoOpen = false;
+const SOURCES_OF_ANSWER = [
+  ["Rust (programming language)", "https://en.wikipedia.org/wiki/Rust_(programming_language)"],
+  ["The Rust Programming Language", "https://doc.rust-lang.org/book/"],
+];
+const sync = () => { send.disabled = !input.textContent.trim(); };
+input.addEventListener("input", sync);
+
+function dialog(html) {
+  const d = document.createElement("div");
+  d.setAttribute("role", "dialog");
+  d.innerHTML = html;
+  overlay.appendChild(d);
+  return d;
+}
+
+if (!document.cookie.includes("fixture_consent=1")) {
+  const d = dialog("<p>Before you continue</p><button id='reject'>Reject all</button>");
+  d.querySelector("#reject").onclick = () => { document.cookie = "fixture_consent=1; path=/"; d.remove(); };
+}
+
+$("new").addEventListener("click", (e) => {
+  e.preventDefault();
+  const d = dialog("<p>Clear current chat?</p><button>Cancel</button><button id='confirm'>New chat</button>");
+  d.querySelector("#confirm").onclick = () => { chat.innerHTML = ""; d.remove(); };
+});
+
+function answer(text, copyText, sources = []) {
+  const row = document.createElement("model-response");
+  row.className = "response-container";
+  chat.appendChild(row);
+  const m = document.createElement("message-content");
+  m.textContent = text;
+  row.appendChild(m);
+  if (sources.length) {
+    const list = document.createElement("sources-list");
+    for (const [title, url] of sources) {
+      const a = document.createElement("a");
+      a.setAttribute("href", url);
+      a.textContent = title;
+      list.appendChild(a);
+    }
+    row.appendChild(list);
+  }
+  const c = document.createElement("button");
+  c.setAttribute("aria-label", "Copy");
+  c.textContent = "Copy";
+  c.onclick = () => navigator.clipboard.writeText(copyText);
+  row.appendChild(c);
+  if (!promoShown) {
+    promoShown = promoOpen = true;
+    const d = dialog("<p>Log in to access more features</p><button id='notnow'>Not now</button>");
+    d.querySelector("#notnow").onclick = () => { promoOpen = false; d.remove(); };
+  }
+}
+
+send.addEventListener("click", () => {
+  const q = input.textContent.trim();
+  if (!q || promoOpen) return;
+  input.textContent = "";
+  sync();
+  fetch("/hit?q=" + encodeURIComponent(q));
+  const u = document.createElement("div");
+  u.className = "user-query";
+  u.textContent = q;
+  chat.appendChild(u);
+  if (q.includes("SLOW")) return;
+  if (q.includes("GROUNDED")) {
+    // A sanitized copy of a live answer: its citations are chips, and its source list is empty.
+    fetch("/grounded")
+      .then((r) => r.text())
+      .then((html) => {
+        const holder = document.createElement("div");
+        holder.innerHTML = html;
+        chat.appendChild(holder.firstElementChild);
+      });
+    return;
+  }
+  setTimeout(() => {
+    if (q.includes("INLIMIT")) answer("Something went wrong. Try again later.", "", SOURCES_OF_ANSWER);
+    else if (q.includes("LIMIT")) {
+      const p = document.createElement("p");
+      p.textContent = "You have reached your limit for now.";
+      chat.appendChild(p);
+    } else if (q.includes("EMPTY")) answer("", "copied answer");
+    else answer("Answer to: " + q, "Answer to: " + q, SOURCES_OF_ANSWER);
+  }, 300);
+});
+</script>
+</body>
+</html>

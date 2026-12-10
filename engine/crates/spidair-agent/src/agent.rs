@@ -1,0 +1,686 @@
+//! The [`Agent`] handle: shared state, queues, subscribers and the public API.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use spidair_types::{
+    AgentEvent, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, run_aborted,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::compaction::CompactOutcome;
+use crate::config::AgentConfig;
+use crate::events::{AgentEvents, Envelope};
+use crate::jobs::{JobEntry, JobInfo, JobStatus};
+use crate::lazy;
+use crate::usage_wait::{self, WaitState};
+
+/// The longest a run waits for its subscribers to handle the events of its last turn before it ends (see
+/// [`Agent::settle_events`]).
+const SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+/// State behind the agent's lock.
+pub(crate) struct State {
+    pub(crate) cfg: AgentConfig,
+    pub(crate) messages: Vec<Message>,
+    steering: VecDeque<Message>,
+    /// True while the steering queue holds a message: what a waiting tool call hears (see [`Agent::preempt`]).
+    steering_waiting: watch::Sender<bool>,
+    follow_up: VecDeque<Message>,
+    /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).
+    riders: Vec<Message>,
+    /// Finished job results waiting for the next batch boundary.
+    pub(crate) deliveries: Vec<Message>,
+    /// Cancel token of the running run; `None` when idle.
+    run: Option<CancelToken>,
+    subscribers: Vec<Subscriber>,
+    pub(crate) jobs: Vec<JobEntry>,
+    pub(crate) shut_down: bool,
+    /// The usage-limit wait: a pending resume and the episode's counters.
+    pub(crate) usage: WaitState,
+    /// End the run after this turn's tool results, without another model request (see [`Agent::stop_after_turn`]).
+    stop_after_turn: bool,
+}
+
+impl State {
+    /// Sends `event` to every subscriber, dropping closed ones.
+    pub(crate) fn emit(&mut self, event: &AgentEvent) {
+        self.subscribers
+            .retain(|sub| sub.tx.send(Envelope::Event(event.clone())).is_ok());
+    }
+
+    /// Emits `message_start` / `message_end` for a complete message and appends it.
+    pub(crate) fn add_message(&mut self, message: Message) {
+        self.emit(&AgentEvent::MessageStart {
+            message: Box::new(message.clone()),
+        });
+        self.emit(&AgentEvent::MessageEnd {
+            message: Box::new(message.clone()),
+        });
+        self.messages.push(message);
+    }
+
+    /// Steering messages and job results to add before the next request.
+    pub(crate) fn take_steering(&mut self) -> Vec<Message> {
+        let queued = !self.steering.is_empty();
+        let mut next: Vec<Message> = self.steering.drain(..).collect();
+        if queued {
+            self.emit_queues();
+        }
+        next.append(&mut self.deliveries);
+        next.append(&mut self.riders);
+        next
+    }
+
+    /// Tells subscribers what is queued (Pi's `queue_update`): the texts of both queues, in queue order. Only user
+    /// messages have text here. Also sets the steering-waiting flag of the running tool calls.
+    pub(crate) fn emit_queues(&mut self) {
+        self.steering_waiting.send_replace(!self.steering.is_empty());
+        let texts = |queue: &VecDeque<Message>| -> Vec<String> {
+            queue
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User(u) => Some(u.content.text()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let event = AgentEvent::QueueUpdate {
+            steering: texts(&self.steering),
+            follow_up: texts(&self.follow_up),
+        };
+        self.emit(&event);
+    }
+}
+
+/// A live subscription: its channel, and whether its consumer applies extension effects (see
+/// [`Agent::subscribe_effects`]).
+struct Subscriber {
+    tx: mpsc::UnboundedSender<Envelope>,
+    effects: bool,
+}
+
+impl Subscriber {
+    /// Queues a barrier behind the events already sent; its receiver completes when the subscriber pulls it. `None`
+    /// when the subscriber was dropped.
+    fn barrier(&self) -> Option<oneshot::Receiver<()>> {
+        let (ack, acked) = oneshot::channel();
+        self.tx.send(Envelope::Barrier(ack)).ok().map(|()| acked)
+    }
+}
+
+pub(crate) struct Inner {
+    state: Mutex<State>,
+    /// True while a run is active.
+    busy: watch::Sender<bool>,
+}
+
+/// An in-process agent: a cheap, `Send + Sync` handle; clones share one conversation.
+#[derive(Clone)]
+pub struct Agent {
+    inner: Arc<Inner>,
+}
+
+impl Agent {
+    /// A new idle agent with no messages.
+    pub fn new(cfg: AgentConfig) -> Self {
+        let state = State {
+            cfg,
+            messages: Vec::new(),
+            steering: VecDeque::new(),
+            riders: Vec::new(),
+            steering_waiting: watch::Sender::new(false),
+            follow_up: VecDeque::new(),
+            deliveries: Vec::new(),
+            run: None,
+            subscribers: Vec::new(),
+            jobs: Vec::new(),
+            shut_down: false,
+            usage: WaitState::default(),
+            stop_after_turn: false,
+        };
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(state),
+                busy: watch::Sender::new(false),
+            }),
+        }
+    }
+
+    pub(crate) fn from_weak(weak: &Weak<Inner>) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner })
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<Inner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` on the locked state.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.lock())
+    }
+
+    /// A subscription to every event from now on (each subscriber gets all events). Keep polling it while the agent
+    /// runs: compaction waits for every live subscriber to pull the events emitted before it (see [`crate::events`]).
+    pub fn subscribe(&self) -> AgentEvents {
+        self.subscribe_with(false)
+    }
+
+    /// A subscription for the consumer that applies the extensions' effects (the ext host's `on_agent_event`, then
+    /// `apply`). Unlike [`Agent::subscribe`], the run waits for this consumer to handle a turn's events before it
+    /// decides the run is over (see [`Agent::settle_events`]), so a steer an extension queues at `turn_end` joins the
+    /// run's next request. Keep polling it, as with any subscription.
+    pub fn subscribe_effects(&self) -> AgentEvents {
+        self.subscribe_with(true)
+    }
+
+    fn subscribe_with(&self, effects: bool) -> AgentEvents {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.lock().subscribers.push(Subscriber { tx, effects });
+        AgentEvents::new(rx)
+    }
+
+    /// Waits until every live subscriber has pulled the events emitted so far. The barriers are queued under the
+    /// lock, so they follow exactly the events emitted before this call; the lock is released before the wait.
+    /// Subscribers dropped meanwhile are skipped.
+    pub(crate) async fn flush_subscribers(&self) {
+        self.flush_where(|_| true).await;
+    }
+
+    /// [`Agent::flush_subscribers`] for the subscribers `wanted` selects; the others are left alone.
+    async fn flush_where(&self, wanted: impl Fn(&Subscriber) -> bool) {
+        let acks: Vec<oneshot::Receiver<()>> = self.with(|st| {
+            st.subscribers.retain(|sub| !sub.tx.is_closed());
+            st.subscribers
+                .iter()
+                .filter(|sub| wanted(sub))
+                .filter_map(Subscriber::barrier)
+                .collect()
+        });
+        for ack in acks {
+            // A subscriber dropped after queuing its barrier drops the ack sender: nothing is left to wait for.
+            let _ = ack.await;
+        }
+    }
+
+    /// Waits until every effects subscriber ([`Agent::subscribe_effects`]) has pulled the events emitted so far, at
+    /// most [`SETTLE_WAIT`]. A consumer pulls an event only after it has handled it, so an extension's steer queued at
+    /// `turn_end` is in the queue when this returns; the run's decision then sees it. Returns at once when the run is
+    /// cancelled. A consumer that does not keep up is reported and no longer holds the run.
+    pub(crate) async fn settle_events(&self, cancel: &CancelToken) {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            waited = tokio::time::timeout(SETTLE_WAIT, self.flush_where(|sub| sub.effects)) => {
+                if waited.is_err() {
+                    eprintln!(
+                        "spidair: the subscribers did not handle the turn's events within {} s; the run goes on",
+                        SETTLE_WAIT.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Flushes the subscribers, then returns the conversation to compact. `Err(Aborted)` when the run is cancelled
+    /// first or meanwhile, so no compaction starts on a cancelled run.
+    async fn settled_messages(&self, cancel: &CancelToken) -> Result<Vec<Message>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Aborted),
+            () = self.flush_subscribers() => {}
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Aborted);
+        }
+        Ok(self.messages())
+    }
+
+    /// The preemption flag of the running tool calls: set while a steer waits in the queue, so a tool that can wait (a
+    /// foreground bash command, `job wait`, a synchronous subagent) hands control back and the agent can answer. A
+    /// steer is queued while a run is active; the queue is drained at the next batch boundary.
+    pub(crate) fn preempt_flag(&self) -> watch::Receiver<bool> {
+        self.lock().steering_waiting.subscribe()
+    }
+
+    /// Starts a run with `message` and returns when the agent is idle again (see [`Agent::start`]).
+    pub async fn prompt(&self, message: impl Into<Message>) {
+        self.start(message);
+        self.wait_idle().await;
+    }
+
+    /// Sends `message`: when idle, starts a run whose first message is `message` (queued steering joins it); when
+    /// busy, queues it as a follow-up.
+    ///
+    /// A user prompt that names a dormant tool bundle (see [`crate::lazy`]) also gets the hidden announcement of the
+    /// tools it loaded: with the run, or at the next batch boundary when a run is active.
+    pub fn start(&self, message: impl Into<Message>) {
+        let message = message.into();
+        if let Message::User(user) = &message {
+            // Hooks run without the lock: they may take a while (a refused prompt is reported on stderr).
+            let text = user.content.text();
+            let hooks = self.with(|st| st.cfg.lifecycle_hooks.clone());
+            if let Err(reason) = hooks.iter().try_for_each(|hook| hook.prompt_submit(&text)) {
+                eprintln!("spidair: prompt refused by a hook: {reason}");
+                return;
+            }
+        }
+        let mut st = self.lock();
+        usage_wait::on_input(&mut st);
+        let notice = match &message {
+            Message::User(user) => lazy::on_prompt(&st.cfg, &user.content.text()),
+            _ => None,
+        };
+        if st.run.is_some() {
+            st.follow_up.push_back(message);
+            st.steering.extend(notice);
+            st.emit_queues();
+        } else {
+            let mut initial = vec![message];
+            initial.extend(notice);
+            self.start_run(&mut st, initial);
+        }
+    }
+
+    /// Queues `message` for the next request after the current tool batch (Pi's `steer`). Only queues: it never
+    /// starts a run. A run started later drains the queue at its start.
+    pub fn steer(&self, message: impl Into<Message>) {
+        let mut st = self.lock();
+        usage_wait::on_input(&mut st);
+        st.steering.push_back(message.into());
+        st.emit_queues();
+    }
+
+    /// Adds `message` to the next request the agent sends anyway: the next turn of the active run, else the next run's
+    /// first request. Unlike [`Agent::steer`] it never makes a run take another turn, so a notice costs no request of
+    /// its own (the engine's prompt-cache bust notice).
+    pub fn notice(&self, message: impl Into<Message>) {
+        self.lock().riders.push(message.into());
+    }
+
+    /// Queues `message` for when the agent would stop (Pi's `followUp`). Only queues: it never starts a run. A
+    /// queued follow-up waits for the next run when the agent is idle.
+    pub fn follow_up(&self, message: impl Into<Message>) {
+        let mut st = self.lock();
+        usage_wait::on_input(&mut st);
+        st.follow_up.push_back(message.into());
+        st.emit_queues();
+    }
+
+    /// Delivers a job result: at the next batch boundary of the active run, else in a new run; after shutdown it
+    /// is only recorded.
+    pub(crate) fn start_or_deliver(&self, st: &mut State, message: Message) {
+        if st.shut_down {
+            st.add_message(message);
+        } else if st.run.is_some() {
+            st.deliveries.push(message);
+        } else {
+            self.start_run(st, vec![message]);
+        }
+    }
+
+    pub(crate) fn start_run(&self, st: &mut State, mut initial: Vec<Message>) {
+        if st.shut_down {
+            return;
+        }
+        initial.append(&mut st.take_steering());
+        let cancel = CancelToken::new();
+        st.run = Some(cancel.clone());
+        self.inner.busy.send_replace(true);
+        tokio::spawn(crate::turn::run(self.clone(), initial, cancel));
+    }
+
+    /// The messages for the next turn once the model stopped (steering, job results, else one follow-up); `None`
+    /// ends the run (`agent_end`, idle) atomically, so nothing queued is left behind. An aborted run ends here and takes
+    /// nothing: the queued messages stay queued (see [`Agent::abort`]).
+    pub(crate) fn next_or_finish(&self, added: &[Message], cancel: &CancelToken) -> Option<Vec<Message>> {
+        let mut st = self.lock();
+        if cancel.is_cancelled() {
+            self.end_run(&mut st, added);
+            return None;
+        }
+        // Riders wait for a turn that happens anyway: alone they end the run and stay queued.
+        let riders = std::mem::take(&mut st.riders);
+        let mut next = st.take_steering();
+        if next.is_empty()
+            && let Some(message) = st.follow_up.pop_front()
+        {
+            st.emit_queues();
+            next.push(message);
+        }
+        if next.is_empty() || st.shut_down {
+            st.riders = riders;
+            self.end_run(&mut st, added);
+            return None;
+        }
+        next.extend(riders);
+        Some(next)
+    }
+
+    /// Marks the agent idle, then emits `agent_end` and `agent_settled`. All of it happens under the state lock, so a
+    /// subscriber that receives `agent_end` finds [`Agent::is_idle`] true, and nothing starts between the two events.
+    pub(crate) fn end_run(&self, st: &mut State, added: &[Message]) {
+        st.run = None;
+        self.inner.busy.send_replace(false);
+        st.emit(&AgentEvent::AgentEnd {
+            messages: added.to_vec(),
+        });
+        st.emit(&AgentEvent::AgentSettled {
+            aborted: run_aborted(added),
+        });
+    }
+
+    /// Ends the run after the turn whose tool batch is running: the batch's results are recorded and the run ends
+    /// with `agent_end`, without another model request. The `restart_engine` tool sets it, so the hand-over cannot
+    /// kill a request in flight (a paid call whose answer would be thrown away).
+    pub fn stop_after_turn(&self) {
+        self.lock().stop_after_turn = true;
+    }
+
+    /// Takes the stop-after-turn request, clearing it: true once, at the end of the turn's tool batch.
+    pub(crate) fn take_stop_after_turn(&self) -> bool {
+        std::mem::take(&mut self.lock().stop_after_turn)
+    }
+
+    /// Aborts the active run: the streaming response ends with stop reason `aborted`, running tools get their
+    /// cancel token cancelled. Queued messages stay queued (an aborted run does not take them into another turn; the
+    /// UI sends them as the next run, see the host's abort); background jobs keep running.
+    pub fn abort(&self) {
+        if let Some(run) = &self.lock().run {
+            run.cancel();
+        }
+    }
+
+    /// Returns when no run is active and its `agent_end` has been emitted.
+    pub async fn wait_idle(&self) {
+        let mut rx = self.inner.busy.subscribe();
+        let _ = rx.wait_for(|busy| !*busy).await;
+        // `end_run` holds the lock until `agent_end` is out: taking it here orders this return after that.
+        drop(self.lock());
+    }
+
+    /// True when no run is active. Set before `agent_end` is emitted: a subscriber that receives `agent_end` sees
+    /// `true`.
+    pub fn is_idle(&self) -> bool {
+        !*self.inner.busy.borrow()
+    }
+
+    /// Drops the queued steering and follow-up messages and returns their texts, in queue order (Pi's `clearQueue`).
+    /// Only user messages have text here; the queues hold nothing else.
+    pub fn clear_queues(&self) -> (Vec<String>, Vec<String>) {
+        let mut st = self.lock();
+        let queued = !st.steering.is_empty() || !st.follow_up.is_empty();
+        let texts = |queue: &mut VecDeque<Message>| {
+            queue
+                .drain(..)
+                .map(|m| match m {
+                    Message::User(u) => u.content.text(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<String>>()
+        };
+        let cleared = (texts(&mut st.steering), texts(&mut st.follow_up));
+        if queued {
+            st.emit_queues();
+        }
+        cleared
+    }
+
+    /// The conversation so far.
+    pub fn messages(&self) -> Vec<Message> {
+        self.lock().messages.clone()
+    }
+
+    /// The `details` of the newest tool result of `tool`, with the id of the call that produced it: read and cloned
+    /// under the lock, so a caller that only wants that one value (the UI's 1 s feed) copies a piece instead of the
+    /// whole conversation.
+    ///
+    /// `None` when the conversation holds no result of that tool; `Some((_, None))` when the newest one carries no
+    /// details (an error, or a tool that sends none). Only the newest result is looked at: an older one is never
+    /// returned in its place.
+    pub fn last_tool_details(&self, tool: &str) -> Option<(String, Option<serde_json::Value>)> {
+        let st = self.lock();
+        let result = st.messages.iter().rev().find_map(|m| match m {
+            Message::ToolResult(r) if r.tool_name == tool => Some(r),
+            _ => None,
+        })?;
+        Some((result.tool_call_id.clone(), result.details.clone()))
+    }
+
+    /// Replaces the conversation (session switch, compaction); jobs and queues are kept.
+    pub fn replace_messages(&self, messages: Vec<Message>) {
+        self.lock().messages = messages;
+    }
+
+    /// Compacts the conversation now. Fails when no compaction is configured or the agent is busy. While it runs the
+    /// agent counts as busy: prompts queue as follow-ups and [`Agent::abort`] cancels it. On success the messages
+    /// are replaced with the outcome's.
+    pub async fn compact(&self) -> Result<CompactOutcome> {
+        let cancel = CancelToken::new();
+        let compaction = self.with(|st| {
+            let compaction = st
+                .cfg
+                .compaction
+                .clone()
+                .ok_or_else(|| Error::Config("compaction is not configured".to_owned()))?;
+            if st.run.is_some() {
+                return Err(Error::Session("the agent is busy: compact when it is idle".to_owned()));
+            }
+            st.run = Some(cancel.clone());
+            self.inner.busy.send_replace(true);
+            Ok(compaction)
+        })?;
+        let result = match self.settled_messages(&cancel).await {
+            Ok(messages) => compaction.compact(&messages, cancel.clone()).await,
+            Err(e) => Err(e),
+        };
+        if let Ok(outcome) = &result {
+            self.replace_messages(outcome.messages.clone());
+            self.with(|st| lazy::on_compaction(&st.cfg));
+        }
+        self.with(|st| {
+            st.run = None;
+            self.inner.busy.send_replace(false);
+        });
+        result
+    }
+
+    /// Whether the compaction checks the threshold after every model response (false without a compaction).
+    pub(crate) fn checks_each_response(&self) -> bool {
+        self.with(|st| st.cfg.compaction.as_ref().is_some_and(|c| c.checks_each_response()))
+    }
+
+    /// Auto-compaction at the end of a run (called while the run is still active, so [`Agent::wait_idle`] returns
+    /// after it): when nothing is queued, the context is over the model's threshold and the run was not cancelled.
+    /// A failure is reported on stderr and leaves the conversation unchanged.
+    pub(crate) async fn auto_compact(&self, cancel: &CancelToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(compaction) = self.with(|st| {
+            if !st.steering.is_empty() || !st.follow_up.is_empty() || !st.deliveries.is_empty() {
+                return None;
+            }
+            let compaction = st.cfg.compaction.clone()?;
+            let limit = compaction.threshold(&st.cfg.model)?;
+            (compaction.tokens(&st.messages) > limit).then_some(compaction)
+        }) else {
+            return;
+        };
+        let Ok(messages) = self.settled_messages(cancel).await else {
+            return;
+        };
+        match compaction.compact(&messages, cancel.clone()).await {
+            Ok(outcome) => {
+                self.replace_messages(outcome.messages);
+                self.with(|st| lazy::on_compaction(&st.cfg));
+            }
+            Err(Error::Aborted) => {}
+            Err(e) => eprintln!("spidair: auto compaction failed, the conversation is unchanged: {e}"),
+        }
+    }
+
+    /// The current configuration.
+    pub fn config(&self) -> AgentConfig {
+        self.lock().cfg.clone()
+    }
+
+    /// Uses `model` from the next request on.
+    pub fn set_model(&self, model: Model) {
+        self.lock().cfg.model = model;
+    }
+
+    /// Sends the next request to `provider` (the previous one gets no further request).
+    pub fn set_provider(&self, provider: Arc<dyn Provider>) {
+        self.lock().cfg.provider = provider;
+    }
+
+    /// Switches the provider and the model together, under one lock: a request sees both of the old pair or both of
+    /// the new one (the two separate setters can pair the new provider with the old model).
+    pub fn set_selection(&self, provider: Arc<dyn Provider>, model: Model) {
+        let mut st = self.lock();
+        st.cfg.provider = provider;
+        st.cfg.model = model;
+    }
+
+    /// Uses `thinking` from the next request on.
+    pub fn set_thinking(&self, thinking: ThinkingLevel) {
+        self.lock().cfg.thinking = thinking;
+    }
+
+    /// Uses `tools` from the next tool batch on.
+    pub fn set_tools(&self, tools: Vec<Arc<dyn Tool>>) {
+        self.lock().cfg.tools = tools;
+    }
+
+    /// Sends `id` as the session id from the next request on (`None` for no session): after `/new` or `/resume` the
+    /// provider sees the session that is now in place, not the one the agent started with.
+    pub fn set_session_id(&self, id: Option<String>) {
+        self.lock().cfg.session_id = id;
+    }
+
+    /// Uses `prompt` from the next request on.
+    pub fn set_system_prompt(&self, prompt: impl Into<String>) {
+        self.lock().cfg.system_prompt = prompt.into();
+    }
+
+    /// All background jobs started by this agent, oldest first.
+    pub fn jobs(&self) -> Vec<JobInfo> {
+        self.lock().jobs.iter().map(|j| j.info.clone()).collect()
+    }
+
+    /// Cancels a running job; its cancelled result is delivered like any other. False for unknown or finished
+    /// jobs.
+    pub fn cancel_job(&self, id: &str) -> bool {
+        let st = self.lock();
+        let job = st
+            .jobs
+            .iter()
+            .find(|j| j.info.id == id && j.info.status == JobStatus::Running);
+        job.inspect(|j| j.cancel.cancel()).is_some()
+    }
+
+    /// Stops the agent: aborts the run, drops queued messages, cancels every running job and records each as a
+    /// cancelled `job_result` message. No run starts afterwards.
+    pub async fn shutdown(&self) {
+        {
+            let mut st = self.lock();
+            st.shut_down = true;
+            st.steering.clear();
+            st.riders.clear();
+            st.steering_waiting.send_replace(false);
+            st.follow_up.clear();
+            usage_wait::drop_pending(&mut st);
+            if let Some(run) = &st.run {
+                run.cancel();
+            }
+        }
+        self.wait_idle().await;
+        let mut st = self.lock();
+        for message in std::mem::take(&mut st.deliveries) {
+            st.add_message(message);
+        }
+        let running: Vec<String> = st
+            .jobs
+            .iter()
+            .filter(|j| j.info.status == JobStatus::Running)
+            .map(|j| j.info.id.clone())
+            .collect();
+        for id in running {
+            crate::jobs::finish(
+                self,
+                &mut st,
+                &id,
+                spidair_types::ToolOutput::error("job cancelled: the agent shut down"),
+                true,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use spidair_types::{AssistantEvent, CancelToken, StreamRequest, ToolResultMessage};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// A provider nothing here asks: these tests only read the conversation.
+    struct Silent;
+
+    impl Provider for Silent {
+        fn stream(&self, _req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            mpsc::channel(1).1
+        }
+    }
+
+    fn agent_with(messages: Vec<Message>) -> Agent {
+        let agent = Agent::new(AgentConfig::new(Arc::new(Silent), Model::default()));
+        agent.replace_messages(messages);
+        agent
+    }
+
+    fn result(call: &str, tool: &str, details: Option<serde_json::Value>) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: call.to_owned(),
+            tool_name: tool.to_owned(),
+            details,
+            ..ToolResultMessage::default()
+        })
+    }
+
+    #[test]
+    fn the_newest_result_of_that_tool_is_the_one_read() {
+        let older = json!({"state": {"items": [], "nextId": 2}});
+        let newer = json!({"state": {"items": [], "nextId": 3}});
+        let agent = agent_with(vec![
+            result("c1", "todo", Some(older)),
+            result("c2", "bash", Some(json!({"exit": 0}))),
+            result("c3", "todo", Some(newer.clone())),
+        ]);
+        assert_eq!(agent.last_tool_details("todo"), Some(("c3".to_owned(), Some(newer))));
+        assert_eq!(
+            agent.last_tool_details("bash"),
+            Some(("c2".to_owned(), Some(json!({"exit": 0})))),
+            "the tool asked for, not the newest result of any"
+        );
+        assert_eq!(agent.last_tool_details("read"), None, "no result of that tool");
+    }
+
+    #[test]
+    fn a_newest_result_without_details_is_not_passed_over_for_an_older_one() {
+        let older = json!({"state": {"items": [], "nextId": 2}});
+        let agent = agent_with(vec![result("c1", "todo", Some(older)), result("c2", "todo", None)]);
+        assert_eq!(
+            agent.last_tool_details("todo"),
+            Some(("c2".to_owned(), None)),
+            "the newest result decides, even when it carries nothing"
+        );
+    }
+}

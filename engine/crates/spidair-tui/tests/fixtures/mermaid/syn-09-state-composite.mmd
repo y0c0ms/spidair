@@ -1,0 +1,12 @@
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running : start
+    state Running {
+        [*] --> Queued
+        Queued --> Active : slot free
+        Active --> Queued : preempted
+    }
+    Running --> Done : finished
+    Running --> Failed : error
+    Done --> [*]
+    Failed --> Idle : retry

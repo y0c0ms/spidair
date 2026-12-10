@@ -1,0 +1,125 @@
+# Size budgets (production lines, comments and blanks excluded; tests and #[cfg(test)] not counted).
+# The gate fails when a crate exceeds its budget or a file exceeds max_file_lines; raising a budget needs a commit
+# message line "budget: <crate> <old> -> <new>: <reason>".
+total = 121481  # budget: total 120264 -> 121481: session delete guard (engine/session-delete-guard: the session lock, the detach path, the import and delete refusals), measured by the gate. budget: total 120232 -> 120264: the hidden kind of the picker inventory (choices.rs, cmd_choices.rs). budget: total 119446 -> 120232: spidair choices (the picker inventory and the choices JSON, engine/native-pickers). budget: total 119306 -> 119446: the idle-redraw merge (the prompt, git tab and notes timers, homelab's poll while shown) and the side-tab restore fix (engine/side-tab-restore: a saved tab that registers late is selected, panel/side.rs), measured by the gate. budget: total 119291 -> 119306: the same change with the idle-redraw merge, measured by the gate.
+# The gate WARNS (does not fail) when a crate exceeds its budget, a file exceeds max_file_lines or the total is over;
+# GATE_BUDGETS=strict makes these fail (operator 2026-11-29: relaxed during the port). The dependency cap always fails.
+max_file_lines = 800
+max_dependencies_direct = 70     # whole workspace, unique direct deps (69 -> 70: clipboard-win, the Windows clipboard's image, cfg(windows) only; 68 -> 69: stats_alloc, dev only, the render bench counts its allocations (perf_tests.rs; the crate forbids unsafe); 67 -> 68: proptest, dev-only property tests in spidair-testkit::hostile; 64 -> 67: ml-dsa (the release signature, FIPS 204), tar and zip (only the engine binary out of the release archive) for engine/update; 63: windows-sys (Win32 Job Objects, Windows-only target dependency) for spidair-proctree; 61 -> 62: rusqlite (bundled) for the read-only omp agent.db read in spidair-import; 60 -> 61: getrandom for the OAuth PKCE verifier; 53 -> 54: tokio-tungstenite for the browser view stream client; futures-util avoided by reusing futures; 54 -> 57: toml, semver, spidair-extmgr, spidair-userexts, ext-builtin, spidair-ext for the extension registry, measured 56; 57 -> 58: tiny-skia and the zlib deflate crate for the kitty boot raster and its frame deflate (boot-anim, also base64 and the nix poll/fs feature); 58 -> 60: merge of boot-anim and panel-views: image and mermaid-text from the panel branch (spidair-browser-view is a path crate, not counted); measured 60; 63 -> 64: rat-text (the edit pane, the notes input row and the commit box edit through editor/area.rs; ropey-backed, pure Rust, no features)
+max_duplicate_majors = 3
+[crates]
+spidair-types = 3500           # raised 2026-11-28: the contract crate carries Pi's full message/event shapes
+spidair-session = 4000
+spidair-provider = 8000
+spidair-agent = 5000
+spidair-tools = 5000
+spidair-ext = 4000
+spidair-tui = 45815  # budget: spidair-tui 45265 -> 45815: the Windows clipboard image (clipboard_image/dib.rs and windows.rs; main measured 45594 before it). budget: spidair-tui 45140 -> 45265: SPIDAIR_GIT_GRAPH=image in the Git tab (engine/git-graph-image: the picture of the graph column, the draw path and its tests). budget: spidair-tui 44746 -> 45140: the Git graph as a raster image and its trial view (engine/git-graph-image: panel/git/graph_image.rs, graph_trial.rs, kitty RGBA in panel/image), measured by the gate. budget: spidair-tui 44627 -> 44746: the idle-redraw merge (its timers, homelab's poll while shown) and the side-tab restore fix (engine/side-tab-restore: the wanted tab kept until its view registers, panel/side.rs), measured by the gate. budget: spidair-tui 44612 -> 44627: the wanted tab kept until its view registers (panel/side.rs), measured by the gate.
+spidair-anim = 1500
+spidair-text = 285            # new crate: the TUI text helpers (width, ANSI spans, truncate, wrap; crates/spidair-text/src/text.rs): 237 production lines + 20%, rounded up
+spidair-boot = 3212             # boot animation (crates/spidair-boot): 2676 production lines + 20%, rounded up
+spidair-theme = 197              # Theme and tokens (crates/spidair-theme): 164 production lines + 20%, rounded up
+spidair-config = 1700           # budget: spidair-config 1600 -> 1700: the models.dev catalog source (fetch, cache, merge rules, stale marks) and the models.json writer Ctrl+D uses (1659 measured)
+spidair-ask = 900              # the ask_user_question core: questionnaire model, validation, envelope, tool
+spidair-subagents = 3357  # budget: spidair-subagents 3344 -> 3357: the run pid on RunNode and Registry::set_pid (the Jobs tab samples a run's process tree), measured by the gate. spidair-subagents 3319 -> 3344: the subagent tool and run records on main, measured by the gate. budget: spidair-subagents 3233 -> 3319: model and thinking per spawn (tool.rs: the schema from the marked models, the per-model level check), --thinking and the run's thinking (child.rs, runner.rs), the segments detail of the result, measured by the gate. Earlier: spidair-subagents 3225 -> 3233: the working-directory check before a child spawns (child.rs) and RunNode::session_file, measured by the gate. Earlier: spidair-subagents 3085 -> 3225: the pi-subagents built-in agents compiled in (src/builtin.rs, the block front-matter values and aliases in agents.rs), measured by the gate. Earlier: 3000 -> 3085: the swarm_status tool (src/swarm_status.rs)
+spidair-search = 4925           # budget: spidair-search 4830 -> 4925: `searxngHeaders` (normalizing, secret-free Debug) and `searxngFallbackUrl` in config.rs, the fallback retry in tools.rs, measured by the gate. Earlier: spidair-search 4471 -> 4830: the provider list both engines route through (config.rs) and the Parallel MCP adapter (parallel.rs), measured by the gate. Earlier: 4301 -> 4471: the gemini citation chips and their metadata URLs (tab.rs), the tool availability checks, and the get_search_content excerpt rule (find.rs), measured by the gate. Earlier: spidair-search 3560 -> 4301: codex_answer (codex/: the Responses request and its event stream, the openai-codex login of auth.json and its token refresh, the tool; 4301 measured). Earlier: 3455 -> 3560: gemini_answer tool (Node schema, awaited, shares the gemini pool; 3559 measured). Earlier: 3450 -> 3455: gemini feature gate adds cfg fallback (real size 3455)
+spidair-compact = 2689  # budget: spidair-compact 2672 -> 2689: the recall tool follows the session switched in process (SessionFile, RecallTool::following, the index reopened when the file changes), measured by the gate. budget: spidair-compact 2000 -> 2672: the compaction crate on main (recall, mapping, bundles), measured by the gate. 
+spidair-guard = 1720           # budget: spidair-guard 1628 -> 1720: the heredoc scan honours quotes, escapes, comments and command substitutions (a quoted `<<EOF` no longer hides the next commands) and the device check normalizes the path, measured by the gate. budget: spidair-guard 1619 -> 1628: find checks every -exec (fs::children), mkswap blocked (mutation pass 1). budget: spidair-guard 1425 -> 1619: the command safety rules on main (kill self-match, environment dumps), measured by the gate. budget: spidair-guard 1364 -> 1425: the environment-dump rule narrowed to real dumps (the one-liners that print `os.environ`/`process.env` whole, `declare -x`), measured by the gate. Earlier: 1300 -> 1364: command safety + redaction (the heredoc/prose and `*.env` path rules, `NAME=value` resolution and the Cloudflare token patterns)
+spidair-approve = 800          # approval modes: classify, read-only shell check, decide, grants, bridge (no UI)
+spidair-hooks = 1200           # shell hooks (settings `hooks`: commands at tool and lifecycle events)
+spidair-homelab = 851           # homelab tab data (crates/spidair-homelab: settings, Prometheus client, feed, snapshot): 709 production lines + 20%, rounded up
+spidair-plan = 1000
+spidair-rolebash = 910         # new: role-bash (policy.rs and the ToolHook gate; 754 production lines measured on its branch, + 20%, rounded up)
+spidair-budget = 1000          # turn, token and cost budgets (pure logic; the loop adapter lives in spidair-agent)
+spidair-loop = 803             # new crate: the /loop continuation engine (crates/spidair-loop): 669 production lines + 20%, rounded up
+spidair-lazy = 1090            # budget: spidair-lazy 1057 -> 1090: the lazy `restart` bundle (triggers.rs), measured by the gate. Earlier: spidair-lazy 923 -> 1057: the tool availability checks (a tool that cannot run is dropped from its bundle, and re-checked when the bundle loads), the single-tool bundle summaries and the new/already-loaded banner, measured by the gate. Earlier: spidair-lazy 821 -> 923: the tool_search score cutoffs (relative to the best hit plus an absolute floor), `nearest` for the no-good-match answer, and the per-bundle menu enable_tools describes (923 measured). Earlier: 820 -> 821: the compaction bundles (recall). Earlier: spidair-lazy 700 -> 820: BM25 ToolIndex, the engine bundles and the announcement of loaded bundles (819 measured, 50 tests). Base: dormant tool bundles: enable_tools, tool_search, use_tool
+spidair-import = 1500          # new crate: harness readers for /import-providers (paths, omp, Pi, Claude Code, OpenCode, Google)
+spidair-skills = 1000          # skill loading + BM25 match + body injection (Node skill-inject port)
+spidair-todo = 800             # the todo tool: list model, session payloads, tool schema
+spidair-brief = 800            # workspace brief block (file tree, small files); the prompt input hook
+spidair-verify = 1180            # new: auto-verify (983 production lines measured + 20%, rounded up)
+spidair-usage = 1000           # provider usage quotas and balances (port of the Node /usage core)
+spidair-models = 1500          # budget: spidair-models 1150 -> 1500: the models.dev catalog source (api.json parse, the per-model npm -> api/base URL mapping, the merge and its stale marks, the agent cache; 1474 measured). Earlier: 1060 -> 1150: llama-swap runtime (runtime.rs: GET /running parsing and GET /unload, the node-guard port; 1120 measured, + 3%, rounded up). Earlier: 1000 -> 1060: model discovery and llama-swap provider registration (skeleton; 1009 measured, + 5%, rounded up)
+spidair-browser-view = 820     # budget: spidair-browser-view 600 -> 820: the browser view stream client and its captions and input on main, measured by the gate. browser view stream client (ws://127.0.0.1 frames, captions, stop/resume); new crate
+spidair-rpc = 2000
+spidair = 17715  # budget: spidair 17463 -> 17715: session delete guard (engine/session-delete-guard: resume_host delete refusals and import, the /clone copy of a lost session, the detach message), measured by the gate. budget: spidair 17451 -> 17463: the hidden kind in cmd_choices.rs, measured by the gate. budget: spidair 17276 -> 17451: spidair choices (cmd_choices.rs: the host's data for the pickers and the JSON), measured by the gate. budget: spidair 17105 -> 17276: the cache safeguards (cache_notice.rs, setup.rs cache_options, the interactive idle question in interactive/cache_idle.rs, the model switch's shared stats), measured by the gate. budget: spidair 17065 -> 17105: the startup trace marks (the pty scenario reads them), the resume read once for a screen and the context-only read for print and rpc (setup.rs read_resume), the verify and loaded-names reads through the index, the spidair.log warnings (measured by the gate). budget: spidair 17042 -> 17065: the inbox answer steer (inbox_host.rs) and the interactive split's module headers and imports (jobs_host.rs, restart_host.rs, sessions.rs), measured by the gate. budget: spidair 17028 -> 17042: the SIGTERM/SIGHUP stop in the interactive UI: a UiRequest::Stop that ends the UI loop, and the signal task and exit code in interactive.rs (measured by the gate). Earlier: spidair 16782 -> 17028: the Inbox tab host commands and snapshot (interactive/inbox_host.rs), the answer tool with the session (inbox.rs, setup.rs), measured by the gate. Earlier: spidair 16750 -> 16782: the Jobs tab's host commands (interactive.rs: cancel, stop, reply to a run). Earlier: spidair 16655 -> 16750: the herdr port's model and tool-boundary re-report, and the model in the session facts (ext_host.rs, ext_screen.rs, app.rs, interactive.rs, rpc_mode.rs), measured by the gate. Earlier: spidair 16563 -> 16655: the restart and host wiring measured by the gate at followups-1206 (restart.rs over the file budget is open). budget: spidair 16540 -> 16563: the thinking level threaded through the host's subagent tool and the run records (subagents.rs, interactive.rs), measured by the gate. Earlier: spidair 16250 -> 16540: + the release updater (engine/update, +290), measured by the gate. Earlier: spidair 16050 -> 16250: + the carried state the restart writes and reads back, the approval mode and grants in the hand-over environment, the restart start that never asks about an external provider, and away's wake-up on a failed hand-over (restart.rs, ext_host.rs, ext_screen.rs, approve.rs, external_host.rs) (+200), measured by the gate. Earlier: spidair 15310 -> 16050: + the self-restart (restart.rs: the preflight, the candidate check, the refusals, the resume arguments and the new engine's entry and continuation) in interactive.rs (+740), measured by the gate. Earlier: spidair 15260 -> 15310: + the streaming resume (engine/resume-load, +50), measured by the gate. Earlier: spidair 15000 -> 15260: the extension tool bridge (ext_host.rs), the todo-list feed the extensions read and the away timer, measured by the gate. Earlier: spidair 14804 -> 15000: the web search rows of /settings (settings_rows.rs) and their save to web-search.json, measured by the gate. Earlier: 14802 -> 14804 measured at the fixes-dec2 merge (compaction mapping, recall at compaction, rail and browser loading states, notes double-click, /models ctrl+a, the [sub] opt-in, Anthropic usage percent). Earlier: spidair 14791 -> 14802 measured: the loop condition ends its process group. Earlier: spidair 14330 -> 14791: the `/loop` host driver (interactive/loop_host.rs) with its wiring in interactive.rs (the `AppCommand::Loop`/`Abort`/`Prompt` arms, `Controls::looping`) and the relay's run-end hand-off, measured. Earlier: 14250 -> 14330 measured: the runner's engine tool set, the oauth lock freshness and async stores, the todo feed accessor, the bad-url and refresh-generation answers. Earlier: 14120 -> 14250: the start fetches models.dev itself when nothing is cached (the trigger, the quiet footer line) and the subagent tool reads the live catalogue. Earlier: spidair 14082 -> 14120: the models.json capability write and the models.dev fetch. Earlier: spidair 13551 -> 13600: the llama-swap setup behind /login and its model refresh (measured by the gate)
+# (earlier) budget: 6400 -> 6600: merge of origin/main 723fb548 (boot setting wiring in interactive.rs and cmd_io.rs, welcome_info and the Resume list in welcome_recent.rs; 6586 measured). Earlier: raised 5100 -> 6400 at the merge of engine/tui-commands-2 (6304 measured): the interactive host (ours: Controls, slash commands, ask forwarding, cmd_io, cmd_session) on main's extension, plan, budget and checkpoint wiring. Earlier: raised 4700 -> 5100 at the merge with main (5091 measured). Earlier: raised 3450 -> 4700: the extension registry merged onto the TUI and MCP crate (4595 measured): default-on and user extensions in print, line, rpc and TUI modes, the ext CLI (list, enable, disable, settings, doctor, install, build), ext_host and ext_effects. Split candidate: spidair-exthost crate (ext_*.rs, ~1100 lines) and spidair-config (~850 lines)
+spidair-update = 1300           # new crate: release discovery, ML-DSA/SHA-384 verification, the versioned install, rollback (engine/update)
+spidair-proctree = 377          # budget: spidair-proctree 144 -> 377: the /proc process-tree sampler (usage.rs and usage/sampler.rs: CPU, memory and GPU of a tree for the Jobs tab), measured by the gate. spidair-proctree 134 -> 144: the Win32 process probe and the taskkill fallback on main, measured by the gate. budget: 130 -> 134: the Win32 `pid_alive` probe (OpenProcess + GetExitCodeProcess), so a stale subagent worktree lock is pruned on Windows too, measured by the gate. Earlier: new crate: shared process-tree helper (Win32 Job Object, taskkill fallback; 108 production lines + 20%, rounded up)
+spidair-checkpoint = 650       # per-turn file checkpoints: content store, restore with conflict check, prune, edit/write hook
+ext-away = 1704                # budget: ext-away 1655 -> 1704: the away activation log and extension warnings through spidair.log, the startup-panic fix (e0e8a384) and the scan.rs split (+8 module lines), measured by the gate; no dead code (rustc is clean). budget: ext-away 1600 -> 1655: the away host reads split into scan.rs for the file budget (crate total measured 1655). converter pilot (hand-finished port of away), moved from tools/ext-port/pilots
+ext-thinking-guard = 1000        # converter pilot (hand-finished port of thinking-guard)
+ext-herdr = 836               # budget: ext-herdr 771 -> 836: the pane file owner check reads the process (platform.rs: /proc, ps, tasklist, the image name) and logs a live other spidair instead of a notice; measured by the gate. budget: ext-herdr 765 -> 771: the pane's session report at start and on each switch (session_args, adopt_session) and the live foreign pane-file guard (platform.rs), measured by the gate. hand-finished port of herdr (crates/ext/herdr): 637 production lines + 20%, rounded up
+ext-builtin = 76                # default-on native extensions (crates/ext/builtin): 63 production lines (the SOURCES table with include_str! lines) + 20%, rounded up
+ext-feedback = 453             # hand-finished port of feedback (ext-port v3): 377 production lines + 20%, rounded up
+ext-loop-guard = 1700           # converter port (hand-finished port of loop-guard, ext-port v3; 1408 measured)
+# new 2026-11-28: MCP client (rmcp borrowed; reads mcp.json, lazy connect, tool wrapper)
+spidair-mcp = 1736          # budget: spidair-mcp 1600 -> 1736: Windows broker named pipe (broker.rs endpoint, pipe server and client; 1653 measured, + 5%, rounded up). Earlier: raised 850 -> 1600: broker (parent-owned MCP connections for child sessions; broker*.rs, 1550 lines)
+# (was: raised 800 -> 850: OAuth (auth.rs, platform.rs) and lazy bundles (bundle.rs, cache.rs) both in one crate (830))
+spidair-testkit = 800         # dev-only: mock Anthropic server for the integration and pty tests
+spidair-extmgr = 490           # new: extension manifests, discovery, settings and state (crates/spidair-extmgr): 405 production lines + 20%, rounded up
+spidair-userexts = 334             # generated user-extension workspace (crates/spidair-userexts): 278 production lines + 20%, rounded up
+spidair-sesync = 1009          # budget: spidair-sesync 437 -> 1009: the sesync session reader behind its Source trait and the journal/native converter (sessions.rs, convert.rs; 1009 measured). Earlier: budget: spidair-sesync 232 -> 437: /import download and install (download.rs: blocking fetch, SHA-256 check, tar unpack, atomic place, sibling sesync-lock and sesync-conv; 437 measured). Base: new: /import support (PATH lookup, settings, picker argv, handoff, release names, install dir, sha256); 193 production lines + 20%, rounded up
+[coverage]                        # cargo llvm-cov, line coverage per crate (full gate)
+default = 80
+spidair-tui = 60                      # rendering code: snapshot tests cover it instead
+[mutants]                         # cargo mutants on these crates (nightly gate): caught/(caught+missed)
+crates = ["spidair-session", "spidair-provider", "spidair-agent", "spidair-tools", "spidair-ext", "spidair-guard"]
+min_score = 85
+
+# Side tabs' performance (tools/tab-perf.py; docs/engine/PERF-BUDGETS.md). Render numbers: best p99 of 3 runs of 1000
+# frames, release, measured 2026-12-07 at 1-min load 3.0 (before the inbox and todo caches), and one run of 1000 frames
+# after them at load 0.46 (the inbox and todo lines). Budgets are about 2x the measured p99; the gate fails above budget x 1.5.
+[perf]
+# Render p99 per tab, microseconds, the side panel alone at 60x50 (measured: 2026-12-07, load 3.0). The Browser tab is
+# opt-in (`panel.browserTab`, off by default): it is not in the default bench (BENCH_TABS), so its entries here are kept
+# for a run that enables it and are not checked by the default gate.
+[perf.render_p99_us_60x50]
+agents = 500.0      # measured 213
+diagrams = 150.0    # measured 57
+browser = 100.0     # measured 23 (no stream fixture: the browser view is empty)
+files = 150.0       # measured 67 (5000-file folder)
+git = 150.0         # measured 69 (500 commits, 200 changed files)
+notes = 150.0       # measured 52 (500 notes)
+todo = 110.0        # measured 52 after the rows cache (was 1145 when every frame re-wrapped the 300 items)
+jobs = 300.0        # measured 123 (50 running jobs with usage)
+inbox = 170.0       # measured 83 after the body cache (was 11358 when every frame re-wrapped the 200 threads)
+homelab = 200.0     # measured 80 (live snapshot)
+
+# Render p99 per tab at 40x30 (measured: 2026-12-07, load 3.0).
+[perf.render_p99_us_40x30]
+agents = 250.0      # measured 101
+diagrams = 100.0    # measured 42
+browser = 60.0      # measured 16
+files = 80.0        # measured 32
+git = 150.0         # measured 62
+notes = 100.0       # measured 41
+todo = 100.0        # measured 46 (after the rows cache)
+jobs = 200.0        # measured 72
+inbox = 90.0        # measured 44 (after the body cache)
+homelab = 150.0     # measured 65
+
+# Whole app frame p99 at 120x50: the transcript with the side column shown on the tab, and `hidden` (no column).
+[perf.app_p99_us_120x50]
+hidden = 300.0      # measured 121 (no column)
+agents = 1000.0     # measured 521
+diagrams = 500.0    # measured 207
+browser = 600.0     # measured 317
+files = 500.0       # measured 250
+git = 500.0         # measured 252
+notes = 500.0       # measured 219
+todo = 410.0        # measured 203 (after the rows cache)
+jobs = 600.0        # measured 333
+inbox = 450.0       # measured 226 (after the body cache)
+homelab = 500.0     # measured 231
+
+# Idle: the release binary in a pty, one tab shown, 30 s (tools/tab-perf.py idle --seconds 30 --tabs all), measured
+# 2026-12-07 at 1-min load under 1 (the table in docs/engine/PERF-BUDGETS.md). Before the redraw fix the rail and every
+# tab drew ~2.0 frames/s with nothing changing; after it, every tab reads 0.03 frames/s (the one draw of the window).
+# The gate's window is 10 s, where one stray draw reads 0.1 frames/s: the cap is 2 x that.
+[perf.idle]
+tabs = ["agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "homelab"]
+gate_tabs = ["agents", "jobs", "git"]
+gate_seconds = 10
+cpu_percent_max = 0.4      # 2 x the worst tab's 0.20 % before the fix (the fix measured 0.03 %; kept)
+frames_per_s_max = 0.2     # 2 x a single draw in the gate's 10 s window (was 6.0 with the 2 Hz baseline)

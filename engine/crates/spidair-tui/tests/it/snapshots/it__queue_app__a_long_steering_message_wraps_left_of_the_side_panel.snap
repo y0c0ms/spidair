@@ -1,0 +1,28 @@
+---
+source: crates/spidair-tui/tests/it/queue_app.rs
+expression: "screen(&mut app, 100, 24)"
+---
+            🬃          🬇              s p i d a i r                    ║  ◉ Agents    ◉1 ◇  ▤  +5 »
+      🬞     🬠🬏🬇🬃 🬁🬀 🬇🬃🬞🬐     🬏        ─────────────                    ║ ───────────────────────────
+       🬀🬞🬠🬌🬯 🬦🬏 🬇🬃🬇🬃 🬞🬓 🬮🬍🬐🬏🬁         v0.2.4                           ║   └── ⠋ ▪ map the crate
+         🬀🬞🬁🬬🬱🬇🬭🬏  🬞🬭🬃🬵🬝🬀🬏🬁           0 extensions · 0 context files   ║
+   🬋 🬏🬞🬃  🬭🬲🬭🬅🬪🬳🬱🬭🬭🬵🬶🬜🬈🬭🬷🬭  🬇🬏🬞 🬋                                      ║
+      🬆🬋🬎🬡🬏 🬂🬨🬪🬻🬬🬸🬴🬝🬺🬜🬕🬂 🬞🬒🬎🬋🬊        /hotkeys · ctrl+p model · esc in ║
+     🬦  🬄 🬁🬂🬞🬱🬹🬒🬊██🬆🬡🬹🬵🬏🬂🬀 🬉  🬓                                        ║
+  🬋🬋🬋🬋🬋🬋🬋🬩🬵🬎🬩🬋🬹🬝🬭🬻🬺🬻🬬🬹🬋🬚🬎🬱🬚🬋🬋🬋🬋🬋🬋🬋    ─ Usage  no cache · /usage ───── ║
+     🬉  🬚🬆🬞🬭🬠🬻🬄🬝🬎🬎🬎🬎█🬲🬺🬐🬭🬏🬊🬩  🬄       no provider connected            ║
+      🬱 🬋🬁🬀 🬜🬑🬻🬺█▌▌██🬺🬟🬪 🬁🬀🬋 🬵                                         ║
+   🬋 🬀🬁🬃   🬘🬂🬃🬨██🬷🬲🬸█🬕🬇🬂🬣   🬇🬀🬁 🬋                                      ║
+         🬏🬷🬀🬞 🬉🬂🬎🬎🬎🬎🬂🬄 🬏🬁🬲🬞                                            ║
+       🬏🬁🬁🬇🬞 🬉🬀 🬇🬃🬇🬃 🬁🬄 🬏🬃🬀🬀🬞                                          ║
+      🬁     🬠🬀🬇🬃 🬞🬏 🬇🬃🬁🬐     🬀                                         ║
+            🬃          🬇                                               ║ ↑↓ move · enter open · spa…
+ ─ Resume ────────────────────────   ─ Todo ────────────────────────── ║ ───────────────────────────
+ no earlier sessions                 none open                         ║ alt+0 focus · alt+1-9 tabs…
+ Steering: steering steering steering steering steering steering
+ steering steering steering steering steering steering steering
+ steering steering steering steering steering steering steering…
+ ↳ Alt+Up to edit all queued messages · esc to interrupt the agent and…
+╭─ no-model › ⌂  › $0.000 ─────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+╰─ ⠋ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────╯

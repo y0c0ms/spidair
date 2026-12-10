@@ -1,0 +1,673 @@
+//! Session tolerance: Pi's lenient reading of session files. Unknown entry types and garbage are skipped
+//! (`pi_compat` covers the happy paths); these tests cover the legacy and null-valued cases the index and the
+//! entry parser must not lose. Both the index (context settings) and the parsed entries must agree.
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
+
+use crate::common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::{pi_context, temp_dir};
+use serde_json::{Value, json};
+use spidair_session::{Entry, Session};
+
+const TS: &str = "2026-11-28T00:00:01.000Z";
+
+/// A user message entry `id` under `parent` (null for the root).
+fn user_entry(id: &str, parent: Option<&str>, text: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": TS,
+        "message": {"role": "user", "content": text, "timestamp": 1}})
+}
+
+/// Writes the header and then `lines` verbatim: garbage has to stay exactly as written.
+fn write_lines(path: &PathBuf, lines: &[String]) {
+    let mut text = serde_json::to_string(&header()).unwrap();
+    for line in lines {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    fs::write(path, text).unwrap();
+}
+
+/// The context texts of `session` (user messages only), as Pi's `messages[].content` strings.
+fn texts(session: &Session) -> Vec<String> {
+    let ctx = serde_json::to_value(session.build_context().unwrap()).unwrap();
+    ctx["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Asserts that a read-only `session` refuses to append and leaves the file bytes alone.
+fn assert_refuses_writes(session: &mut Session, path: &PathBuf, before: &[u8]) {
+    assert!(session.is_read_only());
+    let err = session.append_message(user("refused")).unwrap_err().to_string();
+    assert!(err.contains("read-only"), "append must fail as read-only, got: {err}");
+    assert_eq!(
+        fs::read(path).unwrap(),
+        before,
+        "a refused append must not touch the file"
+    );
+}
+
+/// A fresh file in the test temp dir.
+fn temp_file(name: &str) -> PathBuf {
+    temp_dir().join(format!("{name}.jsonl"))
+}
+
+fn header() -> Value {
+    json!({"type": "session", "version": 3, "id": "s1", "timestamp": "2026-11-28T00:00:00.000Z", "cwd": "/tmp"})
+}
+
+fn write_session(path: &PathBuf, entries: &[Value]) {
+    let mut lines = vec![serde_json::to_string(&header()).unwrap()];
+    lines.extend(entries.iter().map(|e| serde_json::to_string(e).unwrap()));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn legacy_model_change_splits_at_first_slash() {
+    let path = temp_file("legacy-model");
+    write_session(
+        &path,
+        &[
+            json!({"type": "model_change", "id": "m1", "parentId": null, "timestamp": "2026-11-28T00:00:01.000Z", "model": "prov/id"}),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let entry = session.entry("m1").unwrap();
+    let Entry::ModelChange(m) = entry else {
+        panic!("legacy model_change must parse as a model_change, got {entry:?}");
+    };
+    assert_eq!(m.provider, "prov");
+    assert_eq!(m.model_id, "id");
+    assert!(
+        !m.extra.contains_key("model"),
+        "the consumed legacy `model` key must not survive: extra={:?}",
+        m.extra
+    );
+    let ctx = session.build_context().unwrap();
+    let model = ctx.model.expect("context has a model");
+    assert_eq!(model.provider, "prov");
+    assert_eq!(model.model_id, "id");
+}
+
+#[test]
+fn legacy_model_change_without_slash_keeps_model_in_extra() {
+    let path = temp_file("legacy-model-noslash");
+    write_session(
+        &path,
+        &[
+            json!({"type": "model_change", "id": "m1", "parentId": null, "timestamp": "2026-11-28T00:00:01.000Z", "model": "just-a-model"}),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let entry = session.entry("m1").unwrap();
+    let Entry::ModelChange(m) = entry else {
+        panic!("legacy model_change must parse as a model_change, got {entry:?}");
+    };
+    assert_eq!(m.provider, "");
+    assert_eq!(m.model_id, "");
+    assert_eq!(m.extra.get("model").and_then(Value::as_str), Some("just-a-model"));
+}
+
+#[test]
+fn thinking_level_null_is_kept() {
+    let path = temp_file("null-thinking");
+    write_session(
+        &path,
+        &[
+            json!({"type": "thinking_level_change", "id": "t1", "parentId": null, "timestamp": "2026-11-28T00:00:01.000Z", "thinkingLevel": null}),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let entry = session.entry("t1").unwrap();
+    let Entry::ThinkingLevelChange(ref t) = entry else {
+        panic!("a null thinkingLevel must parse as a thinking_level_change, got {entry:?}");
+    };
+    assert_eq!(t.thinking_level, None);
+    // The entry round-trips verbatim with its null.
+    let line = serde_json::to_value(&entry).unwrap();
+    assert_eq!(line["thinkingLevel"], Value::Null, "null is kept verbatim");
+    // The context keeps the null, as Pi does (not a bogus "off", not "").
+    let ctx = session.build_context().unwrap();
+    assert_eq!(ctx.thinking_level, None);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(pi["thinkingLevel"], Value::Null, "Pi's thinkingLevel");
+        assert_eq!(
+            serde_json::to_value(&ctx).unwrap()["thinkingLevel"],
+            pi["thinkingLevel"]
+        );
+    }
+}
+
+#[test]
+fn thinking_level_null_after_a_level_wins() {
+    let path = temp_file("null-thinking-wins");
+    write_session(
+        &path,
+        &[
+            json!({"type": "thinking_level_change", "id": "t0", "parentId": null, "timestamp": "2026-11-28T00:00:00.000Z", "thinkingLevel": "high"}),
+            json!({"type": "thinking_level_change", "id": "t1", "parentId": "t0", "timestamp": "2026-11-28T00:00:01.000Z", "thinkingLevel": null}),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    let ctx = session.build_context().unwrap();
+    assert_eq!(ctx.thinking_level, None, "the null change wins over the earlier high");
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(pi["thinkingLevel"], Value::Null, "Pi's thinkingLevel");
+        assert_eq!(
+            serde_json::to_value(&ctx).unwrap()["thinkingLevel"],
+            pi["thinkingLevel"]
+        );
+    }
+}
+
+#[test]
+fn no_thinking_change_is_off() {
+    let path = temp_file("no-thinking");
+    write_session(
+        &path,
+        &[
+            json!({"type": "message", "id": "u1", "parentId": null, "timestamp": "2026-11-28T00:00:01.000Z",
+            "message": {"role": "user", "content": "hi", "timestamp": 1}}),
+        ],
+    );
+    let ctx = Session::open(&path).unwrap().build_context().unwrap();
+    assert_eq!(
+        ctx.thinking_level.as_deref(),
+        Some("off"),
+        "the default when the path never changed it"
+    );
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(pi["thinkingLevel"], "off", "Pi's default");
+    }
+}
+
+fn user(text: &str) -> spidair_types::Message {
+    spidair_types::Message::User(spidair_types::UserMessage {
+        content: spidair_types::UserContent::Text(text.to_owned()),
+        timestamp: 1,
+        extra: spidair_types::Extra::new(),
+    })
+}
+
+/// Garbage lines (not JSON, broken JSON) are skipped and counted, and kept verbatim; a JSON value that is not an
+/// entry is counted as unknown, which makes the file read-only. Pi skips them too, so its context agrees.
+#[test]
+fn garbage_lines_are_skipped_counted_and_kept() {
+    let path = temp_file("garbage");
+    write_lines(
+        &path,
+        &[
+            user_entry("u1", None, "one").to_string(),
+            "not json".into(),
+            "{ broken".into(),
+            "[1,2]".into(),
+            user_entry("u2", Some("u1"), "two").to_string(),
+        ],
+    );
+    let before = fs::read(&path).unwrap();
+    let mut session = Session::open(&path).unwrap();
+    assert_eq!(
+        session.path_entries().unwrap().len(),
+        2,
+        "only the two messages are entries"
+    );
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (2, 1));
+    assert_eq!(texts(&session), ["one", "two"]);
+    assert_eq!(fs::read(&path).unwrap(), before, "open never rewrites the file");
+    assert_refuses_writes(&mut session, &path, &before);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+}
+
+/// A second `session` line in the body is ignored, not counted: Pi's `_buildIndex` skips it too, and the
+/// header is still the first one.
+#[test]
+fn second_header_in_body_is_skipped() {
+    let path = temp_file("second-header");
+    let mut second = header();
+    second["id"] = "s2".into();
+    write_lines(
+        &path,
+        &[
+            user_entry("u1", None, "one").to_string(),
+            second.to_string(),
+            user_entry("u2", Some("u1"), "two").to_string(),
+        ],
+    );
+    let mut session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 0));
+    assert!(!session.is_read_only());
+    assert_eq!(session.id(), "s1", "the first header stays the header");
+    assert_eq!(session.len(), 2);
+    assert_eq!(texts(&session), ["one", "two"]);
+    session.append_message(user("three")).unwrap();
+    assert_eq!(texts(&session), ["one", "two", "three"]);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+}
+
+/// An entry without a string id, and one whose `parentId` is a number, are skipped and counted, so the session
+/// is read-only. The valid entries load and the bad lines are kept as written.
+///
+/// Divergence from Pi: Pi keeps such a line in its tree. In the middle of the file it does not change Pi's context
+/// (checked below); as the last line Pi resumes at it (an entry without id, or the bad-parent entry, which
+/// ends the path), while we skip it and resume at the last valid entry.
+#[test]
+fn missing_id_and_bad_parent_are_skipped_and_flagged() {
+    let path = temp_file("missing-id");
+    let no_id = json!({"type": "message", "parentId": "u1", "timestamp": TS,
+        "message": {"role": "user", "content": "anonymous", "timestamp": 1}});
+    let bad_parent = json!({"type": "message", "id": "bad", "parentId": 5, "timestamp": TS,
+        "message": {"role": "user", "content": "bad parent", "timestamp": 1}});
+    write_lines(
+        &path,
+        &[
+            user_entry("u1", None, "one").to_string(),
+            no_id.to_string(),
+            bad_parent.to_string(),
+            user_entry("u2", Some("u1"), "two").to_string(),
+        ],
+    );
+    let before = fs::read(&path).unwrap();
+    let mut session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 2));
+    assert_eq!(session.len(), 2, "the valid entries load");
+    assert_eq!(texts(&session), ["one", "two"]);
+    assert!(session.entry("bad").is_err(), "the bad-parent entry is not in the tree");
+    assert_refuses_writes(&mut session, &path, &before);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+
+    // The same two lines at the end: Pi resumes at them, we do not.
+    let tail = temp_file("missing-id-last");
+    write_lines(
+        &tail,
+        &[
+            user_entry("u1", None, "one").to_string(),
+            user_entry("u2", Some("u1"), "two").to_string(),
+            no_id.to_string(),
+        ],
+    );
+    let tail_session = Session::open(&tail).unwrap();
+    assert_eq!(texts(&tail_session), ["one", "two"]);
+    if let Some(pi) = pi_context(&tail) {
+        assert_eq!(
+            pi["messages"][1]["content"], "anonymous",
+            "Pi resumes at the entry without id"
+        );
+        assert_ne!(serde_json::to_value(tail_session.build_context().unwrap()).unwrap(), pi);
+    }
+}
+
+#[test]
+fn duplicate_id_fails_on_append() {
+    let path = temp_file("duplicate");
+    write_lines(
+        &path,
+        &[
+            user_entry("a", None, "first").to_string(),
+            user_entry("b", Some("a"), "child").to_string(),
+            user_entry("a", None, "second").to_string(),
+        ],
+    );
+    let before = fs::read(&path).unwrap();
+    let mut session = Session::open(&path).unwrap();
+    assert!(session.is_read_only());
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 1));
+    let Entry::Message(m) = session.entry("a").unwrap() else {
+        panic!("a must be a message");
+    };
+    assert!(
+        matches!(&m.message, spidair_types::Message::User(u) if matches!(&u.content, spidair_types::UserContent::Text(t) if t == "second")),
+        "the later line wins: {m:?}"
+    );
+    assert_eq!(session.leaf_id(), Some("a"), "the last line stays the leaf");
+    assert_eq!(texts(&session), ["second"]);
+    assert_refuses_writes(&mut session, &path, &before);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+}
+
+/// On a file over the index threshold the counts come out the same on the cold open (scan, index written) and on
+/// the next open (index read), and the bytes never change.
+#[test]
+fn tolerance_counts_are_stable_on_the_index_path() {
+    let path = temp_file("index-path");
+    let padding = "x".repeat(2000);
+    let mut lines = vec!["not json".to_owned()];
+    let mut parent = None;
+    for i in 0..600 {
+        let id = format!("m{i}");
+        lines.push(user_entry(&id, parent.as_deref(), &padding).to_string());
+        parent = Some(id);
+        if i == 300 {
+            lines.push("{ broken".into());
+        }
+    }
+    lines.push(user_entry("m0", parent.as_deref(), "repeated").to_string());
+    write_lines(&path, &lines);
+    let before = fs::read(&path).unwrap();
+    assert!(before.len() > 1 << 20, "the file must be over the index threshold");
+
+    let cold = Session::open(&path).unwrap();
+    let index = PathBuf::from(format!("{}.idx", path.display()));
+    assert!(index.exists(), "the index is written on the cold open");
+    let warm = Session::open(&path).unwrap();
+    assert_eq!((cold.garbage_lines(), cold.unknown_lines()), (2, 1));
+    assert_eq!((warm.garbage_lines(), warm.unknown_lines()), (2, 1));
+    assert_eq!(cold.len(), warm.len());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+/// An old-format file is migrated in place, which rewrites it: the garbage lines survive verbatim, and a
+/// non-object line does not break the migration.
+#[test]
+fn migration_keeps_garbage_lines_verbatim() {
+    let path = temp_file("migrate-garbage");
+    let v1_header = json!({"type": "session", "id": "s1", "timestamp": TS, "cwd": "/tmp"});
+    let v1_message = |text: &str| {
+        json!({"type": "message", "timestamp": TS,
+        "message": {"role": "user", "content": text, "timestamp": 1}})
+    };
+    let text = format!(
+        "{}\n{}\nnot json\n[1,2]\n{}\n",
+        v1_header,
+        v1_message("one"),
+        v1_message("two")
+    );
+    fs::write(&path, text).unwrap();
+    let session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (1, 1));
+    assert!(session.is_read_only());
+    assert_eq!(texts(&session), ["one", "two"]);
+    let rewritten = fs::read_to_string(&path).unwrap();
+    assert!(rewritten.contains("\nnot json\n"), "garbage kept verbatim: {rewritten}");
+    assert!(rewritten.contains("\n[1,2]\n"), "non-object kept verbatim: {rewritten}");
+}
+
+/// Unknown entry types are tree nodes: they keep their place in the path and in the file, contribute no messages,
+/// and never make the session read-only. Their fields are not read as known kinds, so a field that reuses a known
+/// name with another JSON type (`message: "text"`, `provider: 5`, `thinkingLevel: 3`) does not break the line.
+/// Pi agrees on the context (it ignores unknown types).
+#[test]
+fn unknown_entry_types_are_tree_nodes_and_round_trip() {
+    let path = temp_file("unknown-tree");
+    let f1 = json!({"type": "future_thing", "id": "f1", "parentId": "a", "timestamp": TS,
+        "payload": {"x": [1, 2]}, "note": "keep me"})
+    .to_string();
+    write_lines(
+        &path,
+        &[
+            user_entry("a", None, "a").to_string(),
+            f1.clone(),
+            user_entry("b", Some("f1"), "b").to_string(),
+        ],
+    );
+    let before = fs::read(&path).unwrap();
+    let session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 0));
+    assert!(!session.is_read_only());
+    let path_entries = session.path_entries().unwrap();
+    let kinds: Vec<&str> = path_entries.iter().map(Entry::kind).collect();
+    assert_eq!(kinds, ["message", "future_thing", "message"]);
+    assert!(matches!(session.entry("f1").unwrap(), Entry::Other(_)));
+    assert_eq!(texts(&session), ["a", "b"], "the unknown entry contributes no messages");
+    assert!(
+        String::from_utf8(before.clone()).unwrap().lines().any(|l| l == f1),
+        "the unknown line is kept byte for byte"
+    );
+    let ctx = serde_json::to_value(session.build_context().unwrap()).unwrap();
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(ctx, pi);
+    }
+    assert_eq!(fs::read(&path).unwrap(), before, "open never rewrites the file");
+
+    odd_fields_stay_tree_nodes();
+}
+
+/// Known field names with other JSON types: still a tree node, and a message resumes through it.
+fn odd_fields_stay_tree_nodes() {
+    let odd = temp_file("unknown-odd-fields");
+    let f2 = json!({"type": "future_thing", "id": "f2", "parentId": "a", "timestamp": TS,
+        "message": "text", "provider": 5, "modelId": [1], "model": {}, "thinkingLevel": 3,
+        "firstKeptEntryId": null, "customType": false});
+    write_lines(&odd, &[user_entry("a", None, "a").to_string(), f2.to_string()]);
+    let mut session = Session::open(&odd).unwrap();
+    assert_eq!(
+        (session.garbage_lines(), session.unknown_lines()),
+        (0, 0),
+        "the odd fields do not make the line bad"
+    );
+    assert!(!session.is_read_only());
+    assert_eq!(session.leaf_id(), Some("f2"));
+    assert!(
+        matches!(session.entry("f2").unwrap(), Entry::Other(_)),
+        "an unknown kind stays Other"
+    );
+    if let Some(pi) = pi_context(&odd) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+    session.append_message(user("c")).unwrap();
+    let reopened = Session::open(&odd).unwrap();
+    let kinds: Vec<String> = reopened
+        .path_entries()
+        .unwrap()
+        .iter()
+        .map(|e| e.kind().to_owned())
+        .collect();
+    assert_eq!(kinds, ["message", "future_thing", "message"]);
+    assert_eq!(texts(&reopened), ["a", "c"]);
+}
+
+/// A `parentId` that names no entry makes the entry a root: the path starts there, the file opens with no skipped
+/// lines, and the session stays writable. Pi opens the same path.
+#[test]
+fn dangling_parent_opens_as_root_and_stays_writable() {
+    let path = temp_file("dangling");
+    write_lines(
+        &path,
+        &[
+            user_entry("m1", Some("gone"), "orphan root").to_string(),
+            user_entry("m2", Some("m1"), "second").to_string(),
+        ],
+    );
+    let mut session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 0));
+    assert!(!session.is_read_only());
+    assert_eq!(session.leaf_id(), Some("m2"));
+    let ids: Vec<String> = session
+        .path_entries()
+        .unwrap()
+        .iter()
+        .map(|e| e.id().to_owned())
+        .collect();
+    assert_eq!(ids, ["m1", "m2"]);
+    assert_eq!(texts(&session), ["orphan root", "second"]);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(session.build_context().unwrap()).unwrap(), pi);
+    }
+
+    session.append_message(user("third")).unwrap();
+    let reopened = Session::open(&path).unwrap();
+    assert_eq!(reopened.len(), 3);
+    assert_eq!(texts(&reopened), ["orphan root", "second", "third"]);
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(serde_json::to_value(reopened.build_context().unwrap()).unwrap(), pi);
+    }
+
+    // A single entry with a dangling parent is a root too, and takes an append.
+    let lone = temp_file("dangling-lone");
+    write_lines(&lone, &[user_entry("m1", Some("gone"), "only").to_string()]);
+    let mut session = Session::open(&lone).unwrap();
+    assert!(!session.is_read_only());
+    assert_eq!(session.leaf_id(), Some("m1"));
+    session.append_message(user("next")).unwrap();
+    assert_eq!(texts(&Session::open(&lone).unwrap()), ["only", "next"]);
+}
+
+/// A `role: "system"` message in the body is a context message, not a bad line: it comes first in the context and
+/// the session stays writable. Pi keeps it too.
+#[test]
+fn role_system_message_accepted() {
+    let path = temp_file("system-role");
+    let system = json!({"type": "message", "id": "s1", "parentId": null, "timestamp": TS,
+        "message": {"role": "system", "content": "be brief", "timestamp": 1}});
+    write_lines(
+        &path,
+        &[system.to_string(), user_entry("u1", Some("s1"), "hi").to_string()],
+    );
+    let mut session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 0));
+    assert!(!session.is_read_only());
+    let ctx = serde_json::to_value(session.build_context().unwrap()).unwrap();
+    assert_eq!(ctx["messages"][0]["role"], "system");
+    assert_eq!(ctx["messages"][0]["content"], "be brief");
+    assert_eq!(ctx["messages"][1]["role"], "user");
+    if let Some(pi) = pi_context(&path) {
+        assert_eq!(ctx, pi);
+    }
+    session.append_message(user("next")).unwrap();
+    assert_eq!(texts(&Session::open(&path).unwrap()), ["be brief", "hi", "next"]);
+}
+
+/// An assistant message without `usage` parses (usage defaults to zeros).
+///
+/// Divergence from Pi: Pi keeps the stored shape, so its context has no `usage` key for such a message. Our context
+/// adds `usage` with zero counts and a zero `cost`. Everything else in the message agrees; the test checks that.
+///
+/// An assistant message whose `usage` has no `cost` also parses, with a zero cost. Same divergence: Pi's usage has no
+/// `cost` key, ours adds one with zeros.
+#[test]
+fn missing_usage_and_cost_default_to_zero() {
+    let path = temp_file("usage-missing");
+    let no_usage = json!({"role": "assistant", "content": [{"type": "text", "text": "no usage"}],
+        "api": "anthropic-messages", "provider": "anthropic", "model": "m", "stopReason": "stop", "timestamp": 2});
+    let no_cost = json!({"role": "assistant", "content": [{"type": "text", "text": "no cost"}],
+        "api": "anthropic-messages", "provider": "anthropic", "model": "m", "stopReason": "stop", "timestamp": 3,
+        "usage": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3}});
+    write_lines(
+        &path,
+        &[
+            user_entry("u1", None, "hi").to_string(),
+            json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": TS, "message": no_usage}).to_string(),
+            json!({"type": "message", "id": "a2", "parentId": "a1", "timestamp": TS, "message": no_cost}).to_string(),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    assert_eq!((session.garbage_lines(), session.unknown_lines()), (0, 0));
+    let Entry::Message(m) = session.entry("a1").unwrap() else {
+        panic!("a1 must be a message");
+    };
+    let spidair_types::Message::Assistant(a) = &m.message else {
+        panic!("a1 must parse as an assistant message, got {:?}", m.message);
+    };
+    assert_eq!(a.usage.input, 0);
+    assert_eq!(a.usage.cost.total, 0.0);
+    let Entry::Message(m) = session.entry("a2").unwrap() else {
+        panic!("a2 must be a message");
+    };
+    let spidair_types::Message::Assistant(a) = &m.message else {
+        panic!("a2 must parse as an assistant message, got {:?}", m.message);
+    };
+    assert_eq!(a.usage.input, 1);
+    assert_eq!(a.usage.cost.input, 0.0);
+    assert_eq!(a.usage.cost.total, 0.0);
+
+    let ctx = serde_json::to_value(session.build_context().unwrap()).unwrap();
+    assert_eq!(ctx["messages"].as_array().unwrap().len(), 3);
+    assert_usage_zeros(&ctx, &path);
+}
+
+/// The zero usage and cost of `ctx`'s messages 1 and 2 (see `missing_usage_and_cost_default_to_zero`), and Pi's
+/// shape for them.
+fn assert_usage_zeros(ctx: &Value, path: &std::path::Path) {
+    let zero_cost = |usage: &Value| {
+        ["input", "output", "cacheRead", "cacheWrite", "total"]
+            .iter()
+            .all(|k| usage["cost"][k].as_f64() == Some(0.0))
+    };
+    let ours_no_usage = &ctx["messages"][1];
+    assert!(zero_cost(&ours_no_usage["usage"]), "zero usage added: {ours_no_usage}");
+    assert_eq!(ours_no_usage["usage"]["totalTokens"].as_u64(), Some(0));
+    let ours_no_cost = &ctx["messages"][2];
+    assert!(zero_cost(&ours_no_cost["usage"]), "zero cost added: {ours_no_cost}");
+    assert_eq!(ours_no_cost["usage"]["input"].as_u64(), Some(1));
+
+    if let Some(pi) = pi_context(path) {
+        let pi_no_usage = &pi["messages"][1];
+        assert!(
+            pi_no_usage.get("usage").is_none(),
+            "Pi keeps the stored shape: {pi_no_usage}"
+        );
+        assert_eq!(without(ours_no_usage, "usage"), *pi_no_usage, "the rest agrees with Pi");
+        let pi_no_cost = &pi["messages"][2];
+        assert!(
+            pi_no_cost["usage"].get("cost").is_none(),
+            "Pi keeps the stored usage: {pi_no_cost}"
+        );
+        assert_eq!(
+            without(&ours_no_cost["usage"], "cost"),
+            pi_no_cost["usage"],
+            "the usage fields agree with Pi"
+        );
+        assert_eq!(without(ours_no_cost, "usage"), without(pi_no_cost, "usage"));
+    }
+}
+
+/// A copy of `v` without the key `key`.
+fn without(v: &Value, key: &str) -> Value {
+    let mut out = v.clone();
+    out.as_object_mut().unwrap().remove(key);
+    out
+}
+
+/// An inbox entry an older spidair reads as an unknown entry (its type, or its item, is newer than it): it stays a
+/// tree node, the file stays writable, and the messages after it stay in the context.
+#[test]
+fn an_inbox_entry_an_older_build_does_not_know_stays_a_writable_tree_node() {
+    let path = temp_file("inbox-tolerance");
+    write_session(
+        &path,
+        &[
+            json!({"type": "message", "id": "m1", "parentId": null, "timestamp": TS,
+                "message": {"role": "user", "content": "hi", "timestamp": 1}}),
+            json!({"type": "inbox", "id": "i1", "parentId": "m1", "timestamp": TS,
+                "item": {"kind": "from-a-newer-build", "anything": [1, 2]}}),
+            json!({"type": "inbox_v2", "id": "i2", "parentId": "i1", "timestamp": TS, "payload": {}}),
+            json!({"type": "message", "id": "m2", "parentId": "i2", "timestamp": TS,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                    "stopReason": "stop", "timestamp": 2}}),
+        ],
+    );
+    let mut session = Session::open(&path).unwrap();
+    assert!(
+        !session.is_read_only(),
+        "an unknown inbox entry does not make the file read-only"
+    );
+    assert_eq!(session.unknown_lines(), 0);
+    assert!(matches!(
+        session.entry("i1").unwrap(),
+        Entry::Other(_) | Entry::Inbox(_)
+    ));
+    // The context skips them and keeps the message chain through them.
+    let ctx = serde_json::to_value(session.build_context().unwrap()).unwrap();
+    assert_eq!(ctx["messages"].as_array().unwrap().len(), 2);
+    // An inbox query reads only the items it knows: the unknown entry is not one of them.
+    assert_eq!(session.inbox_items(None).unwrap(), Vec::new());
+    session.append_message(user("after")).unwrap();
+    let reopened = Session::open(&path).unwrap();
+    assert_eq!(reopened.build_context().unwrap().messages.len(), 3);
+}

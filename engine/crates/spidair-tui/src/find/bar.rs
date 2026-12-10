@@ -1,0 +1,341 @@
+//! The bar's row: the search icon, the query field, the counter, the `^`/`v` steps and `Done`.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+
+use crate::prompt_frame::icons::IconMode;
+use crate::text;
+use crate::theme::{Theme, Token};
+
+/// Columns between the field and the right group, and between its parts.
+const GAP: u16 = 2;
+/// The query field keeps at least this many columns, or the next part of the right group is dropped (a narrow screen
+/// keeps the query and loses `Done` first, then the steps, then the counter).
+const MIN_FIELD: u16 = 8;
+/// The step buttons and `Done`, as drawn.
+const PREV: &str = "^";
+const NEXT: &str = "v";
+const DONE: &str = "Done";
+
+/// A clickable part of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    /// `^`: the previous match.
+    Previous,
+    /// `v`: the next match.
+    Next,
+    /// `Done`: close the bar.
+    Done,
+}
+
+/// The find bar: the query, its caret and the cells of the last render. See the [module docs](self).
+#[derive(Debug, Clone, Default)]
+pub struct Bar {
+    query: String,
+    /// The caret's index into the query, in `char`s.
+    caret: usize,
+    /// The query field's cells at the last render.
+    field: Rect,
+    /// Where the steps and `Done` were drawn (an empty rect when the row was too narrow for them).
+    prev: Rect,
+    next: Rect,
+    done: Rect,
+}
+
+impl Bar {
+    /// An empty bar with its caret at the start.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The query as typed.
+    pub fn text(&self) -> &str {
+        &self.query
+    }
+
+    /// Inserts `c` at the caret, which moves past it. True: the query changed.
+    pub fn type_char(&mut self, c: char) -> bool {
+        let at = self.byte_caret();
+        self.query.insert(at, c);
+        self.caret += 1;
+        true
+    }
+
+    /// Deletes the character before the caret; false at the start (or on an empty query) and for every move below,
+    /// which asks for a redraw but not for a new search.
+    pub fn backspace(&mut self) -> bool {
+        if self.caret == 0 {
+            return false;
+        }
+        self.caret -= 1;
+        let at = self.byte_caret();
+        self.query.remove(at);
+        true
+    }
+
+    /// Deletes the character under the caret.
+    pub fn delete(&mut self) -> bool {
+        if self.caret >= self.query.chars().count() {
+            return false;
+        }
+        let at = self.byte_caret();
+        self.query.remove(at);
+        true
+    }
+
+    /// Moves the caret one character left.
+    pub fn left(&mut self) -> bool {
+        self.caret = self.caret.saturating_sub(1);
+        false
+    }
+
+    /// Moves the caret one character right.
+    pub fn right(&mut self) -> bool {
+        self.caret = (self.caret + 1).min(self.query.chars().count());
+        false
+    }
+
+    /// Moves the caret to the start of the query.
+    pub fn home(&mut self) -> bool {
+        self.caret = 0;
+        false
+    }
+
+    /// Moves the caret past the end of the query.
+    pub fn end(&mut self) -> bool {
+        self.caret = self.query.chars().count();
+        false
+    }
+
+    /// Draws the bar into the one-row `area`. `found` is the counter's pair: the current match (1-based, 0 when there
+    /// is none) and how many there are.
+    pub fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, mode: IconMode, found: (usize, usize)) {
+        self.field = Rect::default();
+        self.prev = Rect::default();
+        self.next = Rect::default();
+        self.done = Rect::default();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let icon = icon(mode);
+        let icon_width = u16::try_from(text::width(icon)).unwrap_or(1).max(1);
+        buf.set_stringn(
+            area.x,
+            area.y,
+            icon,
+            usize::from(area.width),
+            Style::new().fg(theme.color(Token::Accent)),
+        );
+        let (current, total) = found;
+        let counter = match (self.query.is_empty(), total) {
+            (true, _) => "0/0".to_owned(),
+            (false, 0) => "no matches".to_owned(),
+            (false, _) => format!("{current}/{total}"),
+        };
+        // The counter, the steps and `Done`, in drawing order.
+        let parts: [(&str, Option<Button>); 4] = [
+            (&counter, None),
+            (PREV, Some(Button::Previous)),
+            (NEXT, Some(Button::Next)),
+            (DONE, Some(Button::Done)),
+        ];
+        // As much of the right group as the row holds while the query keeps [`MIN_FIELD`] columns.
+        let left = icon_width + 1;
+        let room = area.width.saturating_sub(left);
+        let mut group = 0;
+        let mut keep = 0;
+        for (label, _) in parts {
+            let width = u16::try_from(text::width(label)).unwrap_or(u16::MAX);
+            let between = if keep == 0 { 0 } else { GAP };
+            if room < group + between + width + GAP + MIN_FIELD {
+                break;
+            }
+            group += between + width;
+            keep += 1;
+        }
+        let between = if keep == 0 { 0 } else { GAP };
+        let field = Rect::new(area.x + left, area.y, room.saturating_sub(group + between), 1);
+        self.field = field;
+        let query = Style::new().fg(theme.color(Token::Text));
+        buf.set_stringn(field.x, field.y, &self.query, usize::from(field.width), query);
+        let muted = Style::new().fg(theme.color(Token::Muted));
+        let mut x = area.x + area.width;
+        for (label, button) in parts.into_iter().take(keep).rev() {
+            let width = u16::try_from(text::width(label)).unwrap_or(u16::MAX);
+            x = x.saturating_sub(width);
+            let cells = Rect::new(x, area.y, width, 1);
+            let style = match (button, total) {
+                (Some(Button::Done), _) => Style::new().fg(theme.color(Token::Accent)),
+                (None, 0) => Style::new().fg(theme.color(Token::Error)),
+                _ => muted,
+            };
+            buf.set_stringn(cells.x, cells.y, label, usize::from(width), style);
+            match button {
+                Some(Button::Previous) => self.prev = cells,
+                Some(Button::Next) => self.next = cells,
+                Some(Button::Done) => self.done = cells,
+                None => {}
+            }
+            x = x.saturating_sub(GAP);
+        }
+    }
+
+    /// Where the terminal's caret goes: the query's caret in the field; `None` when the row was too narrow for one.
+    pub fn cursor(&self) -> Option<Position> {
+        if self.field.width == 0 {
+            return None;
+        }
+        let before: String = self.query.chars().take(self.caret).collect();
+        let column = u16::try_from(text::width(&before)).unwrap_or(u16::MAX);
+        Some(Position::new(
+            self.field.x + column.min(self.field.width - 1),
+            self.field.y,
+        ))
+    }
+
+    /// The button at `pos` of the last render; `None` elsewhere on the bar.
+    pub fn button_at(&self, pos: Position) -> Option<Button> {
+        [
+            (self.prev, Button::Previous),
+            (self.next, Button::Next),
+            (self.done, Button::Done),
+        ]
+        .into_iter()
+        .find_map(|(cells, button)| cells.contains(pos).then_some(button))
+    }
+
+    /// The byte offset of the caret in the query.
+    fn byte_caret(&self) -> usize {
+        self.query
+            .char_indices()
+            .nth(self.caret)
+            .map_or(self.query.len(), |(at, _)| at)
+    }
+}
+
+/// The search icon of the icon mode: the Nerd Font magnifier, a unicode one, or `?` in ASCII.
+fn icon(mode: IconMode) -> &'static str {
+    match mode {
+        IconMode::Nerd => "\u{f0349}", // nf-md-magnify
+        IconMode::Unicode => "⌕",
+        IconMode::Ascii => "?",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    use super::*;
+
+    /// The bar's row as drawn at `width`, with the counter `found`.
+    fn row(bar: &mut Bar, width: u16, found: (usize, usize)) -> String {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        bar.render(area, &mut buf, &Theme::default(), IconMode::Ascii, found);
+        let text: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        text.trim_end().to_owned()
+    }
+
+    #[test]
+    fn an_empty_bar_counts_nothing_and_keeps_done() {
+        let mut bar = Bar::new();
+        assert_eq!(row(&mut bar, 40, (0, 0)), "?                        0/0  ^  v  Done");
+        assert_eq!(bar.text(), "");
+    }
+
+    #[test]
+    fn the_counter_follows_the_matches() {
+        let mut bar = Bar::new();
+        for c in "error".chars() {
+            bar.type_char(c);
+        }
+        assert_eq!(row(&mut bar, 40, (1, 25)), "? error                 1/25  ^  v  Done");
+        assert_eq!(row(&mut bar, 40, (0, 0)), "? error           no matches  ^  v  Done");
+    }
+
+    /// A narrow row loses `Done` first, then the steps, then the counter; the query keeps its field.
+    #[test]
+    fn a_narrow_row_keeps_the_query() {
+        let mut bar = Bar::new();
+        for c in "fix".chars() {
+            bar.type_char(c);
+        }
+        assert_eq!(row(&mut bar, 30, (2, 7)), "? fix          2/7  ^  v  Done");
+        assert_eq!(row(&mut bar, 20, (2, 7)), "? fix         2/7  ^");
+        assert_eq!(row(&mut bar, 14, (2, 7)), "? fix");
+        assert_eq!(row(&mut bar, 10, (2, 7)), "? fix");
+        assert_eq!(row(&mut bar, 4, (2, 7)), "? fi");
+    }
+
+    /// A bar holding `text`, its caret at the end, rendered at 40 columns so [`Bar::cursor`] has a field.
+    fn bar_with(text: &str) -> Bar {
+        let mut bar = Bar::new();
+        for c in text.chars() {
+            bar.type_char(c);
+        }
+        row(&mut bar, 40, (0, 0));
+        bar
+    }
+
+    #[test]
+    fn the_caret_moves_in_the_query() {
+        let mut bar = bar_with("ab");
+        assert_eq!(bar.cursor(), Some(Position::new(4, 0)));
+        assert!(!bar.left());
+        assert_eq!(bar.cursor(), Some(Position::new(3, 0)));
+        assert!(!bar.home());
+        assert_eq!(bar.cursor(), Some(Position::new(2, 0)));
+        assert!(!bar.end());
+        assert_eq!(bar.cursor(), Some(Position::new(4, 0)));
+    }
+
+    #[test]
+    fn the_query_edits_at_the_caret() {
+        let mut bar = bar_with("ab");
+        assert!(bar.backspace());
+        assert_eq!(bar.text(), "a");
+        assert!(bar.type_char('c'));
+        assert_eq!(bar.text(), "ac");
+        assert!(!bar.left());
+        assert!(bar.delete());
+        assert_eq!(bar.text(), "a");
+        assert!(!bar.delete());
+        assert!(bar.backspace());
+        assert_eq!(bar.text(), "");
+        assert!(!bar.backspace());
+    }
+
+    #[test]
+    fn the_buttons_are_where_they_were_drawn() {
+        let mut bar = Bar::new();
+        let width = 40;
+        let last = row(&mut bar, width, (1, 2));
+        assert!(last.ends_with(DONE));
+        let done = width - u16::try_from(DONE.len()).unwrap_or(0);
+        assert_eq!(bar.button_at(Position::new(done, 0)), Some(Button::Done));
+        assert_eq!(bar.button_at(Position::new(done - GAP - 1, 0)), Some(Button::Next));
+        assert_eq!(
+            bar.button_at(Position::new(done - 2 * (GAP + 1), 0)),
+            Some(Button::Previous)
+        );
+        assert_eq!(bar.button_at(Position::new(2, 0)), None);
+        assert_eq!(bar.button_at(Position::new(2, 1)), None);
+    }
+
+    #[test]
+    fn the_unicode_and_nerd_modes_have_their_own_icon() {
+        let area = Rect::new(0, 0, 20, 1);
+        for (mode, glyph) in [
+            (IconMode::Nerd, "\u{f0349}"),
+            (IconMode::Unicode, "⌕"),
+            (IconMode::Ascii, "?"),
+        ] {
+            let mut buf = Buffer::empty(area);
+            Bar::new().render(area, &mut buf, &Theme::default(), mode, (0, 0));
+            assert_eq!(buf[(0, 0)].symbol(), glyph);
+        }
+    }
+}

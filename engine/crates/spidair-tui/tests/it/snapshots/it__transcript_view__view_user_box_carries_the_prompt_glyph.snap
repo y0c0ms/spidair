@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 40, 5)"
+---
+
+
+ ❯ first line
+ second line

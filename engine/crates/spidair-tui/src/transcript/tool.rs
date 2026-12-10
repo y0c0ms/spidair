@@ -1,0 +1,397 @@
+//! Tool call blocks in the work view (Node's view-mode, see `view.rs`): bash and write are boxes with the call header in
+//! the top border and the output in the box; other tools are a header line with their result under it. A call is one
+//! line, its output is bounded, and the arguments show in full only when expanded (ctrl+o).
+
+mod diff;
+mod diff_view;
+
+use std::time::{Duration, Instant};
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use serde_json::Value;
+use spidair_types::{ContentBlock, ToolOutput};
+
+use super::ask;
+use super::block::{Ctx, content_text};
+use super::card::{CARD_MIN_WIDTH, card};
+use super::subagent::{SubagentInfo, exchange_lines, subagent_call_rows, subagent_info};
+use super::view::{
+    CallState, HeaderInfo, Live, Outcome, PULSE_MS, RESULT_INDENT, ResultInput, Row, Seg, card_running_label, glyph,
+    header_row, live_tail_rows, outcome_of, quiet_row, result_rows, running_row, seg, text_rows,
+};
+use crate::markdown::pad;
+use crate::text;
+use crate::theme::{Theme, Token};
+
+/// Tools drawn as a box (Node's `CARD_TOOLS`): their output is the point.
+const CARD_TOOLS: [&str; 2] = ["bash", "write"];
+/// A running call shows its quiet hint after this long without output (piped output comes at the end).
+const QUIET_AFTER_MS: u64 = 1500;
+/// Subagent tasks shown collapsed; the rest are one line.
+const TASKS_COLLAPSED: usize = 3;
+const EXPAND_HINT: &str = "ctrl+o to expand";
+
+/// A tool call (or a background job result, or a `!command`) and what it produced so far.
+pub(super) struct Tool {
+    pub(super) name: String,
+    pub(super) args: Value,
+    /// Header text instead of the one derived from name and arguments.
+    pub(super) title: Option<String>,
+    /// Partial output while running, the result when done.
+    pub(super) output: Option<ToolOutput>,
+    pub(super) done: bool,
+    /// When the call started running.
+    pub(super) started: Option<Instant>,
+    /// How long the call ran, once done.
+    pub(super) duration: Option<Duration>,
+}
+
+impl Tool {
+    pub(super) fn new(name: &str, args: Value) -> Self {
+        Self {
+            name: name.to_owned(),
+            args,
+            title: None,
+            output: None,
+            done: false,
+            started: None,
+            duration: None,
+        }
+    }
+
+    /// A finished call with `output`.
+    pub(super) fn finished(name: &str, args: Value, output: ToolOutput) -> Self {
+        Self {
+            output: Some(output),
+            done: true,
+            ..Self::new(name, args)
+        }
+    }
+
+    /// The call started running at `now` (the first start counts).
+    pub(super) fn start(&mut self, now: Instant) {
+        self.started.get_or_insert(now);
+    }
+
+    /// True while the call runs and has started (its spinner and time move on).
+    pub(super) fn is_running(&self) -> bool {
+        !self.done && self.started.is_some()
+    }
+
+    /// Sets the result unless one is already there. `duration_ms` is the tool's own time when it reports one.
+    pub(super) fn complete(&mut self, output: ToolOutput, now: Instant, duration_ms: Option<u64>) {
+        if !self.done {
+            self.duration = duration_ms
+                .map(Duration::from_millis)
+                .or_else(|| self.started.map(|s| now.saturating_duration_since(s)));
+            self.output = Some(output);
+            self.done = true;
+        }
+    }
+
+    /// The call's text for the find bar: its header as the row draws it, its title when it has one, then the whole
+    /// output, collapsed or not.
+    pub(super) fn search_text(&self, out: &mut String) {
+        for seg in header_row(&self.name, &self.args, self.state(), false, None, HeaderInfo::default()) {
+            out.push_str(&seg.text);
+        }
+        if let Some(title) = &self.title {
+            out.push(' ');
+            out.push_str(title);
+        }
+        out.push('\n');
+        out.push_str(&self.text());
+    }
+
+    /// The call's output so far, as text (images as labels).
+    fn text(&self) -> String {
+        self.output
+            .as_ref()
+            .map(|o| content_text(&o.content))
+            .unwrap_or_default()
+    }
+
+    fn is_error(&self) -> bool {
+        self.done && self.output.as_ref().is_some_and(|o| o.is_error)
+    }
+
+    fn state(&self) -> CallState {
+        if !self.done {
+            CallState::Running
+        } else if self.is_error() {
+            CallState::Error
+        } else {
+            CallState::Ok
+        }
+    }
+
+    /// The diff an edit reports in its details, when the call did not fail.
+    fn diff(&self) -> Option<&str> {
+        let out = self.output.as_ref()?;
+        if out.is_error {
+            return None;
+        }
+        out.details.as_ref()?.get("diff")?.as_str()
+    }
+
+    pub(super) fn layout(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+        if self.name == spidair_ask::TOOL_NAME {
+            return self.ask_layout(ctx);
+        }
+        let theme = ctx.theme;
+        let width = usize::from(ctx.width);
+        let state = self.state();
+        let text = self.text();
+        let outcome = if self.done {
+            outcome_of(self.is_error(), &text)
+        } else {
+            None
+        };
+        let elapsed = self.started.map(|s| millis(ctx.now.saturating_duration_since(s)));
+        let live = elapsed.filter(|_| !self.done).map(|e| Live {
+            frame: e / PULSE_MS,
+            elapsed_ms: e,
+        });
+        let duration_ms = self.duration.filter(|_| self.done).map(millis);
+        let info = HeaderInfo {
+            outcome,
+            duration_ms,
+            diff_stat: self.diff().map(diff_stat),
+        };
+        if self.name == "subagent" {
+            let rows = self.subagent_rows(state, ctx.tools_expanded, &text);
+            return plain_lines(&rows, theme, width, ctx.tools_expanded);
+        }
+        let mut head = vec![match &self.title {
+            Some(t) => vec![
+                glyph(state, &self.name, false, live, outcome),
+                seg(format!(" {t}"), Token::ToolTitle).bold(),
+            ],
+            None => header_row(&self.name, &self.args, state, false, live, info),
+        }];
+        // A card carries the live state on its bottom border instead of a row under the header.
+        let card = CARD_TOOLS.contains(&self.name.as_str());
+        let card_live = live.filter(|_| card);
+        if let Some(running) = live.filter(|_| !card).and_then(|l| running_row(&self.args, l)) {
+            head.push(running);
+        }
+        if let Some(diff) = self.diff().filter(|_| self.done && self.name == "edit") {
+            // An edit's diff is drawn by `diff_view`: side by side when wide, unified below.
+            let inner = usize::from(ctx.width.saturating_sub(2).max(1));
+            let mut lines = plain_lines(&head, theme, width, ctx.tools_expanded);
+            lines.extend(pad(
+                diff_view::lines(diff, inner, ctx.tools_expanded, theme),
+                Style::new(),
+            ));
+            return lines;
+        }
+        let mut body = if self.done {
+            self.result_body(&text, ctx.tools_expanded)
+        } else {
+            let tail = live_tail_rows(&text);
+            if tail.is_empty() && elapsed.is_some_and(|e| e > QUIET_AFTER_MS) {
+                vec![quiet_row()]
+            } else {
+                tail
+            }
+        };
+        if ctx.tools_expanded {
+            body.splice(0..0, self.expanded_command_rows());
+        }
+        if card {
+            return self.card_lines(head, &body, outcome, card_live, ctx);
+        }
+        head.extend(body);
+        plain_lines(&head, theme, width, ctx.tools_expanded)
+    }
+
+    /// A box for bash and write: the header in its top border, the rows inside, and the bottom border, which carries
+    /// the running call's live state (`label`) while it runs.
+    fn card_lines(
+        &self,
+        mut head: Vec<Row>,
+        body: &[Row],
+        outcome: Option<Outcome>,
+        live: Option<Live>,
+        ctx: &Ctx<'_>,
+    ) -> Vec<Line<'static>> {
+        let theme = ctx.theme;
+        // The live state sits on the bottom border, fitted to the box's inner width (the label is cut to it).
+        let pad = usize::from(usize::from(ctx.width) > CARD_MIN_WIDTH);
+        let avail = usize::from(ctx.width).saturating_sub(pad).saturating_sub(6);
+        let label = live
+            .and_then(|l| card_running_label(&self.args, l, self.name == "bash", EXPAND_HINT, avail))
+            .map(|row| row_line(&row, theme));
+        let rest: Vec<Row> = head.split_off(1);
+        let header = row_line(&head[0], theme);
+        // The border takes the state: warning when interrupted, accent while running, red on failure, else green.
+        let token = if outcome == Some(Outcome::Interrupted) {
+            Token::Warning
+        } else if !self.done {
+            Token::Accent
+        } else if self.is_error() || outcome == Some(Outcome::Timeout) {
+            Token::Error
+        } else {
+            Token::Success
+        };
+        let rows = rest
+            .iter()
+            .chain(body.iter())
+            .map(|row| row_line(&unindent(row), theme));
+        card(
+            Some(header),
+            rows.collect(),
+            label,
+            theme.fg(token),
+            usize::from(ctx.width),
+        )
+    }
+
+    /// The header and the state of a subagent call, and its result rows once done. Collapsed, the header is one line
+    /// and only the first few tasks show.
+    fn subagent_rows(&self, state: CallState, expanded: bool, text: &str) -> Vec<Row> {
+        let info: Option<SubagentInfo> = self.done.then(|| {
+            let details = self.output.as_ref().and_then(|o| o.details.as_ref());
+            subagent_info(details, &self.args)
+        });
+        let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded);
+        if !expanded {
+            let tasks = rows.len().saturating_sub(2);
+            if tasks > TASKS_COLLAPSED {
+                let hidden = tasks - TASKS_COLLAPSED;
+                let state_row = rows.pop().unwrap_or_default();
+                rows.truncate(1 + TASKS_COLLAPSED);
+                rows.push(vec![seg(
+                    format!("{RESULT_INDENT}┄ {hidden} more tasks · ctrl+o ┄"),
+                    Token::Muted,
+                )]);
+                rows.push(state_row);
+            }
+        }
+        let details = self.output.as_ref().and_then(|o| o.details.as_ref());
+        // The task rows above already say what was asked (agent and task), so the `asked <agent>:` exchange is not repeated
+        // here: only what the rows do not show — steer and reply, the run's questions, its report or failure.
+        let exchanges = exchange_lines(&self.args, self.done.then_some(details).flatten());
+        rows.extend(
+            exchanges
+                .into_iter()
+                .filter(|(line, _)| !line.starts_with("asked "))
+                .map(|(line, tone)| vec![seg(format!("{RESULT_INDENT}{line}"), tone)]),
+        );
+        if self.done {
+            rows.extend(self.result_body(text, expanded));
+        }
+        rows
+    }
+
+    /// The body of a finished call: an edit's diff, else the result as the work view shows it.
+    fn result_body(&self, text: &str, expanded: bool) -> Vec<Row> {
+        let image = self
+            .output
+            .as_ref()
+            .is_some_and(|o| o.content.iter().any(|c| matches!(c, ContentBlock::Image(_))));
+        let input = ResultInput {
+            text,
+            is_error: self.is_error(),
+            image,
+        };
+        result_rows(&self.name, &input, expanded, EXPAND_HINT)
+    }
+
+    /// Expanded, a multi-line command shows its lines after the first (the header has the first).
+    fn expanded_command_rows(&self) -> Vec<Row> {
+        if self.name != "bash" {
+            return Vec::new();
+        }
+        let command = self.args.get("command").and_then(Value::as_str).unwrap_or_default();
+        let lines: Vec<String> = command.split('\n').skip(1).map(str::to_owned).collect();
+        text_rows(&lines, Token::ToolOutput)
+    }
+
+    /// The ask questionnaire has its own card; its receipt waits for the result, as in Node.
+    fn ask_layout(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
+        let theme = ctx.theme;
+        let bg = match (&self.output, self.done) {
+            (Some(out), true) if out.is_error => Token::ToolErrorBg,
+            (_, true) => Token::ToolSuccessBg,
+            _ => Token::ToolPendingBg,
+        };
+        let inner = usize::from(ctx.width.saturating_sub(2).max(1));
+        let mut lines = vec![Line::default()];
+        let result = self.output.as_ref().filter(|_| self.done);
+        lines.extend(pad(
+            ask::card(&self.args, result, ctx.tools_expanded, theme, inner),
+            Style::new(),
+        ));
+        lines.push(Line::default());
+        let bg = theme.bg(bg);
+        lines.into_iter().map(|l| l.style(bg)).collect()
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// (added, removed) line counts of a unified diff.
+fn diff_stat(diff: &str) -> (usize, usize) {
+    let stats = diff::diff_stats(&diff::parse_display_diff(diff));
+    (stats.added, stats.removed)
+}
+
+/// A body row without its result indent: a box's sides are the indent.
+fn unindent(row: &Row) -> Row {
+    let mut row = row.clone();
+    if let Some(first) = row.first_mut().filter(|f| f.text.starts_with(RESULT_INDENT)) {
+        first.text.drain(..RESULT_INDENT.len());
+    }
+    row
+}
+
+/// One row as a styled line. Output text keeps its own colours; other text is cleaned of tabs and control characters.
+fn row_line(row: &Row, theme: &Theme) -> Line<'static> {
+    Line::from(row.iter().flat_map(|s| seg_spans(s, theme)).collect::<Vec<_>>())
+}
+
+fn seg_spans(s: &Seg, theme: &Theme) -> Vec<Span<'static>> {
+    let mut base = match (s.hex, s.tone) {
+        (Some(color), _) => Style::new().fg(color),
+        (None, Some(tone)) => theme.fg(tone),
+        (None, None) => Style::new(),
+    };
+    if s.bold {
+        base = base.add_modifier(Modifier::BOLD);
+    }
+    if s.ansi {
+        return text::ansi_line(&s.text)
+            .spans
+            .into_iter()
+            .map(|span| Span::styled(span.content.into_owned(), base.patch(span.style)))
+            .collect();
+    }
+    let clean: String = s
+        .text
+        .replace('\t', "    ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    vec![Span::styled(clean, base)]
+}
+
+/// Rows as plain lines, indented one column. Collapsed, every row is one line cut to the width; expanded, rows wrap.
+fn plain_lines(rows: &[Row], theme: &Theme, width: usize, expanded: bool) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(1).max(1);
+    let lines = rows
+        .iter()
+        .flat_map(|row| {
+            let line = row_line(row, theme);
+            if expanded {
+                text::wrap(&line, inner)
+            } else {
+                vec![text::truncate(&line, inner, "…")]
+            }
+        })
+        .collect();
+    pad(lines, Style::new())
+}

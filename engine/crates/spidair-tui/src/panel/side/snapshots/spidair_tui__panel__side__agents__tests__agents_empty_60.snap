@@ -1,0 +1,13 @@
+---
+source: crates/spidair-tui/src/panel/side/agents.rs
+assertion_line: 379
+expression: "joined(&screen(&mut p, 60, 8))"
+---
+║  1·◉ Agents                                          ◉  » 
+║ ──────────────────────────────────────────────────────────
+║ no subagents yet · a run appears here when the agent spaw…
+║                                                           
+║                                                           
+║ ↑↓ move · enter open · space fold                         
+║ ──────────────────────────────────────────────────────────
+║ esc back to prompt · alt+1-9 tabs · alt+\ hide

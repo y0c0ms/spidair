@@ -1,0 +1,822 @@
+//! The agent loop against a scripted provider and mock tools.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use common::{
+    Mock, Reply, agent, call, calls, drain, kind, last_assistant, result_of, result_text, roles, text, until,
+};
+use serde_json::json;
+use spidair_agent::{Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, job_tool};
+use spidair_types::{
+    AgentEvent, BoxFuture, CancelToken, Error, Message, Result, StopReason, ThinkingLevel, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, UserMessage,
+};
+use tokio::sync::Notify;
+
+fn user(t: &str) -> UserMessage {
+    UserMessage::new(t)
+}
+
+#[tokio::test]
+async fn text_reply_and_event_order() {
+    let mock = Mock::new(vec![text("hello there")]);
+    let agent = agent(&mock);
+    let mut a = agent.subscribe();
+    let mut b = agent.subscribe();
+    assert!(agent.is_idle());
+    agent.prompt(user("hi")).await;
+    assert!(agent.is_idle());
+    let events = drain(&mut a);
+    let kinds: Vec<String> = events.iter().map(kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "agent_start",
+            "turn_start",
+            "message_start",
+            "message_end",
+            "message_start",
+            "message_update",
+            "message_update",
+            "message_update",
+            "message_end",
+            "turn_end",
+            "agent_end",
+            "agent_settled"
+        ]
+    );
+    assert_eq!(drain(&mut b), events, "every subscriber gets every event");
+    let AgentEvent::AgentEnd { messages } = &events[10] else {
+        panic!()
+    };
+    assert_eq!(roles(messages), ["user", "assistant"]);
+    assert_eq!(roles(&agent.messages()), ["user", "assistant"]);
+    let reply = last_assistant(&agent);
+    assert_eq!(reply.text(), "hello there");
+    assert_eq!(reply.stop_reason, StopReason::Stop);
+    assert_eq!(reply.thinking_level.as_deref(), Some("off"));
+    let req = mock.request(0);
+    assert_eq!(req.system_prompt, "You are a test.");
+    assert_eq!(roles(&req.messages), ["user"]);
+    let names: Vec<_> = req.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["echo", "slow", "fail", "bg", JOB_TOOL_NAME]);
+}
+
+#[tokio::test]
+async fn parallel_tool_calls_keep_call_order() {
+    let mock = Mock::new(vec![
+        calls(vec![
+            call("c1", "slow", json!({"ms": 150})),
+            call("c2", "echo", json!({"x": 1})),
+        ]),
+        text("both done"),
+    ]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    assert_eq!(
+        roles(&agent.messages()),
+        ["user", "assistant", "toolResult", "toolResult", "assistant"]
+    );
+    let events = drain(&mut rx);
+    let ends: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, ["c2", "c1"], "the fast call ends first: calls run in parallel");
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::ToolExecutionUpdate { tool_call_id, partial_result, .. }
+            if tool_call_id == "c2" && partial_result.content[0].as_text() == Some("echoing"))));
+    let AgentEvent::TurnEnd { tool_results, .. } = events.iter().find(|e| kind(e) == "turn_end").unwrap() else {
+        panic!()
+    };
+    let ids: Vec<_> = tool_results.iter().map(|r| r.tool_call_id.as_str()).collect();
+    assert_eq!(ids, ["c1", "c2"]);
+    assert_eq!(result_text(&result_of(&agent, "c2")), r#"{"x":1}"#);
+    assert!(result_of(&agent, "c1").duration_ms.unwrap() >= 150);
+    assert_eq!(
+        roles(&mock.request(1).messages),
+        ["user", "assistant", "toolResult", "toolResult"]
+    );
+}
+
+#[tokio::test]
+async fn a_null_for_an_optional_argument_reaches_the_tool_as_absent() {
+    // A strict schema requires every property and allows null for the optional ones, so a model fills them with
+    // null. The tool sees the schema's own meaning of absence: the property is not there.
+    let mock = Mock::new(vec![
+        calls(vec![call(
+            "c1",
+            "echo",
+            json!({"x": null, "keep": 1, "nested": {"gone": null, "kept": "y"}, "list": [{"gone": null}]}),
+        )]),
+        text("done"),
+    ]);
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let result = result_of(&agent, "c1");
+    assert!(!result.is_error, "{}", result_text(&result));
+    let seen: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+    assert_eq!(seen, json!({"keep": 1, "nested": {"kept": "y"}, "list": [{}]}));
+}
+
+#[tokio::test]
+async fn unknown_tool_bad_args_and_failing_tool_are_error_results() {
+    let mut bad = call("c3", "echo", json!({}));
+    bad.arguments_error = Some("unexpected end".into());
+    let mock = Mock::new(vec![calls(vec![
+        call("c1", "nope", json!({})),
+        call("c2", "echo", json!([1])),
+        bad,
+        call("c4", "fail", json!({})),
+    ])]);
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let expect = [
+        ("c1", "Tool nope not found"),
+        ("c2", "Invalid arguments for tool echo: expected a JSON object"),
+        ("c3", "Invalid arguments for tool echo: unexpected end"),
+        ("c4", "tool: boom"),
+    ];
+    for (id, msg) in expect {
+        let r = result_of(&agent, id);
+        assert!(r.is_error, "{id}");
+        assert_eq!(result_text(&r), msg);
+    }
+    assert_eq!(last_assistant(&agent).text(), "done");
+}
+
+#[tokio::test]
+async fn length_stop_fails_its_tool_calls() {
+    let mock = Mock::new(vec![Reply::Length(vec![call("c1", "echo", json!({}))])]);
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let r = result_of(&agent, "c1");
+    assert!(r.is_error);
+    assert!(result_text(&r).contains("output token limit"));
+}
+
+#[tokio::test]
+async fn abort_mid_stream_keeps_the_partial_message() {
+    let mock = Mock::new(vec![Reply::Hang]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    let run = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.prompt(user("go")).await }
+    });
+    until(&mut rx, |e| {
+        matches!(
+            e,
+            AgentEvent::MessageUpdate {
+                assistant_message_event: spidair_types::AssistantEvent::TextDelta { .. }
+            }
+        )
+    })
+    .await;
+    assert!(!agent.is_idle());
+    agent.abort();
+    run.await.unwrap();
+    let reply = last_assistant(&agent);
+    assert_eq!(reply.stop_reason, StopReason::Aborted);
+    assert_eq!(reply.text(), "partial");
+    assert_eq!(reply.error_message.as_deref(), Some("aborted"));
+    let kinds: Vec<String> = drain(&mut rx).iter().map(kind).collect();
+    assert_eq!(kinds, ["message_end", "turn_end", "agent_end", "agent_settled"]);
+}
+
+#[tokio::test]
+async fn abort_mid_tool_cancels_the_tool_and_ends_the_run() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "slow", json!({"ms": 10_000}))])]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    agent.abort();
+    agent.wait_idle().await;
+    let r = result_of(&agent, "c1");
+    assert!(r.is_error);
+    assert_eq!(result_text(&r), "Operation aborted");
+    assert_eq!(last_assistant(&agent).stop_reason, StopReason::Aborted);
+    assert_eq!(mock.count(), 1, "no request after the abort");
+    // the agent works again afterwards
+    agent.prompt(user("again")).await;
+    assert_eq!(last_assistant(&agent).text(), "done");
+}
+
+#[tokio::test]
+async fn steering_arrives_after_the_tool_batch() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "slow", json!({"ms": 100}))]),
+        text("steered"),
+    ]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    agent.steer(user("change of plan"));
+    agent.wait_idle().await;
+    assert_eq!(
+        roles(&mock.request(1).messages),
+        ["user", "assistant", "toolResult", "user"]
+    );
+    let Message::User(u) = &mock.request(1).messages[3] else {
+        panic!()
+    };
+    assert_eq!(u.content.text(), "change of plan");
+    assert_eq!(mock.count(), 2);
+}
+
+#[tokio::test]
+async fn follow_up_runs_when_the_agent_would_stop() {
+    let gate = Arc::new(Notify::new());
+    let mock = Mock::new(vec![Reply::Gate(gate.clone(), Box::new(text("first"))), text("second")]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    let run = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.prompt(user("one")).await }
+    });
+    until(&mut rx, |e| kind(e) == "turn_start").await;
+    agent.follow_up(user("two"));
+    gate.notify_one();
+    run.await.unwrap();
+    assert_eq!(roles(&agent.messages()), ["user", "assistant", "user", "assistant"]);
+    assert_eq!(last_assistant(&agent).text(), "second");
+    let starts = drain(&mut rx).iter().filter(|e| kind(e) == "agent_start").count();
+    assert_eq!(starts, 0, "one run: the follow-up continued it");
+}
+
+#[tokio::test]
+async fn job_result_is_delivered_at_the_batch_boundary_while_busy() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "bg", json!({"ms": 50}))]),
+        calls(vec![call("c2", "slow", json!({"ms": 400}))]),
+        text("ok"),
+    ]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    let receipt = result_text(&result_of(&agent, "c1"));
+    assert!(receipt.starts_with("sleeping 50ms\n[background job job-"), "{receipt}");
+    let job_id = result_of(&agent, "c1").details.unwrap()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The system prompt is the cached prefix: a running job must not move it (docs/CACHE-BUSTS.md C8).
+    assert_eq!(
+        mock.request(1).system_prompt,
+        mock.request(0).system_prompt,
+        "a running job does not touch the system prompt"
+    );
+    assert_eq!(
+        roles(&agent.messages()),
+        [
+            "user",
+            "assistant",
+            "toolResult",
+            "assistant",
+            "toolResult",
+            "custom",
+            "assistant"
+        ],
+        "delivered after the slow batch, not inside it"
+    );
+    let Message::Custom(c) = &agent.messages()[5] else {
+        panic!()
+    };
+    assert_eq!(c.custom_type, JOB_RESULT_TYPE);
+    assert!(c.display);
+    assert_eq!(c.details.as_ref().unwrap()["toolCallId"], "c1");
+    assert_eq!(c.details.as_ref().unwrap()["jobId"], job_id.as_str());
+    assert_eq!(
+        c.content.text(),
+        format!("Background job {job_id} (bg) done:\n\nbg done"),
+        "the job id and the tool name, then the result on its own line: no raw tool-call id"
+    );
+    assert!(
+        !c.content.text().contains("call c1") && !c.content.text().contains("(bg, c1"),
+        "the call id stays in details, where the UI links it to the call (the random job id may contain \"c1\")"
+    );
+    let req = mock.request(2);
+    assert_eq!(
+        req.messages.last().unwrap().role(),
+        "user",
+        "to_llm makes it a user message"
+    );
+    assert_eq!(
+        req.system_prompt,
+        mock.request(1).system_prompt,
+        "the system prompt never moves"
+    );
+    let kinds: Vec<String> = drain(&mut rx).iter().map(kind).collect();
+    let pos = |k: &str| kinds.iter().position(|x| x == k).unwrap();
+    assert!(pos("job_started") < pos("job_finished"));
+    assert_eq!(agent.jobs()[0].status, JobStatus::Done);
+}
+
+#[tokio::test]
+async fn job_result_starts_a_new_run_when_idle() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 100}))]), text("waiting")]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    assert_eq!(agent.jobs()[0].status, JobStatus::Running);
+    until(&mut rx, |e| kind(e) == "job_finished").await;
+    until(&mut rx, |e| kind(e) == "agent_end").await;
+    assert_eq!(mock.count(), 3);
+    assert_eq!(
+        roles(&agent.messages()),
+        ["user", "assistant", "toolResult", "assistant", "custom", "assistant"]
+    );
+}
+
+#[tokio::test]
+async fn job_tool_is_constructible_for_the_dormant_registry() {
+    let mock = Mock::new(Vec::new());
+    let agent = agent(&mock);
+    assert_eq!(job_tool(&agent).definition().name, JOB_TOOL_NAME);
+}
+
+#[tokio::test]
+async fn job_tool_waits_and_takes_the_result() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 100}))])]);
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![call("c2", JOB_TOOL_NAME, json!({"action": "wait", "id": id}))])
+    });
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let r = result_of(&agent, "c2");
+    assert!(result_text(&r).ends_with("done\nbg done"), "{}", result_text(&r));
+    assert!(
+        !roles(&agent.messages()).contains(&"custom".to_owned()),
+        "no second delivery"
+    );
+    assert_eq!(mock.count(), 3);
+}
+
+/// The operator's steer ends a `job wait` early: the wait answers that the job still runs, the steer reaches the model
+/// at the batch boundary (once), and the job's result arrives once, as a message, when the job ends.
+#[tokio::test]
+async fn a_steer_ends_a_job_wait_and_the_result_arrives_later() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 800}))])]);
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![call(
+            "w",
+            JOB_TOOL_NAME,
+            json!({"action": "wait", "id": id, "timeout": 60}),
+        )])
+    });
+    mock.push(text("answered"));
+    mock.push(text("job seen"));
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    agent.steer(user("hurry"));
+    agent.wait_idle().await;
+    let id = agent.jobs()[0].id.clone();
+    assert_eq!(
+        result_text(&result_of(&agent, "w")),
+        format!(
+            "Wait interrupted: a message from the operator arrived. Job {id} is still running; its result arrives as a \
+             message when it ends."
+        )
+    );
+    let hurry = |m: &Message| matches!(m, Message::User(u) if u.content.text() == "hurry");
+    assert_eq!(mock.request(2).messages.iter().filter(|m| hurry(m)).count(), 1);
+    until(&mut rx, |e| kind(e) == "job_finished").await;
+    agent.wait_idle().await;
+    let results = agent
+        .messages()
+        .iter()
+        .filter(|m| matches!(m, Message::Custom(c) if c.custom_type == JOB_RESULT_TYPE))
+        .count();
+    assert_eq!(results, 1, "the result is delivered once");
+    assert_eq!(mock.count(), 4);
+}
+
+#[tokio::test]
+async fn job_tool_status_timeout_and_cancel() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 10_000}))])]);
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![
+            call("s", JOB_TOOL_NAME, json!({"action": "status", "id": id})),
+            call("w", JOB_TOOL_NAME, json!({"action": "wait", "id": id, "timeout": 0.05})),
+            call("u", JOB_TOOL_NAME, json!({"action": "status", "id": "job-nope"})),
+            call("x", JOB_TOOL_NAME, json!({"action": "explode", "id": id})),
+        ])
+    });
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![call("k", JOB_TOOL_NAME, json!({"action": "cancel", "id": id}))])
+    });
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![
+            call("k2", JOB_TOOL_NAME, json!({"action": "cancel", "id": id})),
+            call("w2", JOB_TOOL_NAME, json!({"action": "wait", "id": id})),
+        ])
+    });
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    let id = agent.jobs()[0].id.clone();
+    assert_eq!(result_text(&result_of(&agent, "s")), format!("Job {id} running"));
+    assert_eq!(result_text(&result_of(&agent, "w")), format!("Job {id} running"));
+    assert!(result_of(&agent, "u").is_error);
+    assert_eq!(
+        result_text(&result_of(&agent, "x")),
+        "action must be wait, status or cancel"
+    );
+    assert_eq!(result_text(&result_of(&agent, "k")), format!("Job {id} cancelled"));
+    assert_eq!(
+        result_text(&result_of(&agent, "k2")),
+        format!("Job {id} cancelled\njob cancelled")
+    );
+    assert!(result_of(&agent, "w2").is_error);
+    assert_eq!(agent.jobs()[0].status, JobStatus::Cancelled);
+    assert!(!roles(&agent.messages()).contains(&"custom".to_owned()));
+    let finished = drain(&mut rx).into_iter().filter(|e| kind(e) == "job_finished").count();
+    assert_eq!(finished, 1);
+}
+
+/// The id of the job whose receipt is the last tool result of `req`.
+#[expect(clippy::unwrap_used, reason = "test helper")]
+fn job_id_in(req: &spidair_types::StreamRequest) -> String {
+    req.messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::ToolResult(r) => r.details.as_ref()?.get("jobId")?.as_str().map(str::to_owned),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancel_job_delivers_a_cancelled_result() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 10_000}))]), text("idle")]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    let id = agent.jobs()[0].id.clone();
+    drain(&mut rx);
+    assert!(!agent.cancel_job("job-nope"));
+    assert!(agent.cancel_job(&id));
+    until(&mut rx, |e| kind(e) == "agent_end").await;
+    assert_eq!(agent.jobs()[0].status, JobStatus::Cancelled);
+    let Some(Message::Custom(c)) = agent.messages().into_iter().find(|m| m.role() == "custom") else {
+        panic!()
+    };
+    assert_eq!(c.details.unwrap()["isError"], true);
+    assert!(c.content.text().contains("cancelled"));
+}
+
+#[tokio::test]
+async fn shutdown_cancels_and_records_jobs() {
+    let mock = Mock::new(vec![
+        calls(vec![
+            call("c1", "bg", json!({"ms": 10_000})),
+            call("c2", "bg", json!({"ms": 10_000})),
+        ]),
+        Reply::Hang,
+    ]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "message_update" && agent.jobs().len() == 2).await;
+    agent.follow_up(user("queued, dropped"));
+    agent.shutdown().await;
+    assert!(agent.is_idle());
+    assert!(agent.jobs().iter().all(|j| j.status == JobStatus::Cancelled));
+    let messages = agent.messages();
+    assert_eq!(
+        roles(&messages[messages.len() - 2..]),
+        ["custom", "custom"],
+        "each cancelled job is recorded"
+    );
+    assert!(messages.last().is_some_and(|m| match m {
+        Message::Custom(c) => c.content.text().contains("shut down"),
+        _ => false,
+    }));
+    let count = mock.count();
+    agent.start(user("after shutdown"));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(mock.count(), count, "no run after shutdown");
+}
+
+struct KeepLast;
+
+impl ContextHook for KeepLast {
+    fn transform(&self, mut messages: Vec<Message>, _cancel: CancelToken) -> BoxFuture<'_, Result<Vec<Message>>> {
+        let last = messages.pop().into_iter().collect();
+        Box::pin(async move { Ok(last) })
+    }
+}
+
+struct Broken;
+
+impl ContextHook for Broken {
+    fn transform(&self, _messages: Vec<Message>, _cancel: CancelToken) -> BoxFuture<'_, Result<Vec<Message>>> {
+        Box::pin(async { Err(Error::Config("no context".into())) })
+    }
+}
+
+#[tokio::test]
+async fn context_hook_rewrites_the_request_only() {
+    let mock = Mock::new(vec![text("a"), text("b")]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.context_hook = Some(Arc::new(KeepLast));
+    let agent = Agent::new(cfg);
+    agent.prompt(user("one")).await;
+    agent.prompt(user("two")).await;
+    assert_eq!(roles(&mock.request(1).messages), ["user"]);
+    assert_eq!(agent.messages().len(), 4);
+
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.context_hook = Some(Arc::new(Broken));
+    let agent = Agent::new(cfg);
+    agent.prompt(user("x")).await;
+    let reply = last_assistant(&agent);
+    assert_eq!(reply.stop_reason, StopReason::Error);
+    assert_eq!(reply.error_message.as_deref(), Some("config: no context"));
+}
+
+#[tokio::test]
+async fn provider_failures_end_the_run_with_an_error_message() {
+    let mock = Mock::new(vec![Reply::Fail("overloaded".into()), Reply::Truncated]);
+    let agent = agent(&mock);
+    agent.start(user("one"));
+    agent.follow_up(user("two"));
+    agent.wait_idle().await;
+    let reply = last_assistant(&agent);
+    assert_eq!(reply.stop_reason, StopReason::Error);
+    assert_eq!(reply.error_message.as_deref(), Some("overloaded"));
+    assert_eq!(mock.count(), 1, "the queued follow-up waits for the next run");
+    agent.prompt(user("three")).await;
+    let reply = last_assistant(&agent);
+    assert_eq!(
+        reply.error_message.as_deref(),
+        Some("provider stream ended without a result")
+    );
+}
+
+#[tokio::test]
+async fn set_session_id_applies_to_the_next_request() {
+    let mock = Mock::new(vec![text("one"), text("two")]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.session_id = Some("old".into());
+    let agent = Agent::new(cfg);
+    agent.prompt(user("first")).await;
+    agent.set_session_id(Some("new".into()));
+    agent.prompt(user("second")).await;
+    assert_eq!(
+        mock.request(0).session_id.as_deref(),
+        Some("old"),
+        "the run before is not changed"
+    );
+    assert_eq!(mock.request(1).session_id.as_deref(), Some("new"));
+    assert_eq!(agent.config().session_id.as_deref(), Some("new"));
+    agent.set_session_id(None);
+    agent.prompt(user("third")).await;
+    assert_eq!(mock.request(2).session_id, None);
+}
+
+#[tokio::test]
+async fn setters_apply_to_the_next_request() {
+    let mock = Mock::new(vec![]);
+    let agent = agent(&mock);
+    let mut model = common::model();
+    model.id = "other".into();
+    agent.set_model(model);
+    agent.set_thinking(ThinkingLevel::High);
+    agent.set_system_prompt("new prompt");
+    agent.set_tools(vec![Arc::new(common::Echo)]);
+    agent.prompt(user("x")).await;
+    let req = mock.request(0);
+    assert_eq!(req.model.id, "other");
+    assert_eq!(req.thinking, ThinkingLevel::High);
+    assert_eq!(req.system_prompt, "new prompt");
+    assert_eq!(req.tools.len(), 2);
+    assert_eq!(agent.config().system_prompt, "new prompt");
+    agent.replace_messages(Vec::new());
+    assert_eq!(agent.messages().len(), 0);
+}
+
+/// The text of a user message.
+fn said(m: &Message) -> String {
+    let Message::User(u) = m else {
+        panic!("not a user message")
+    };
+    u.content.text()
+}
+
+#[test]
+fn agent_end_arrives_with_the_agent_idle() {
+    let mock = Mock::new(vec![text("bye")]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    // the run lives on its own runtime thread, so this thread's check races with the run's last steps
+    let runner = agent.clone();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(runner.prompt(user("hi")));
+    });
+    let mut seen = false;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        while let Some(ev) = rx.recv().await {
+            if kind(&ev) == "agent_end" {
+                assert!(agent.is_idle(), "idle is set before agent_end is emitted");
+                seen = true;
+                break;
+            }
+        }
+    });
+    assert!(seen);
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn steer_and_follow_up_only_queue_when_idle() {
+    let mock = Mock::new(vec![text("p reply"), text("later reply")]);
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.steer(user("steered"));
+    agent.follow_up(user("later"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.is_idle());
+    assert!(
+        drain(&mut rx).iter().all(|e| kind(e) != "agent_start"),
+        "no run started"
+    );
+    assert_eq!(agent.messages().len(), 0);
+    assert_eq!(mock.count(), 0);
+
+    agent.prompt(user("p")).await;
+    let first = mock.request(0).messages;
+    assert_eq!(roles(&first), ["user", "user"]);
+    assert_eq!(said(&first[0]), "p");
+    assert_eq!(said(&first[1]), "steered");
+    let second = mock.request(1).messages;
+    assert_eq!(roles(&second), ["user", "user", "assistant", "user"]);
+    assert_eq!(said(&second[3]), "later", "the follow-up is a later turn");
+    assert_eq!(mock.count(), 2);
+}
+
+#[tokio::test]
+async fn set_provider_switches_the_next_request() {
+    let old = Mock::new(vec![text("old")]);
+    let agent = agent(&old);
+    agent.prompt(user("one")).await;
+    let new = Mock::new(vec![text("new")]);
+    agent.set_provider(new.clone());
+    agent.prompt(user("two")).await;
+    assert_eq!(old.count(), 1, "no request to the old provider after the switch");
+    assert_eq!(new.count(), 1);
+    assert_eq!(last_assistant(&agent).text(), "new");
+}
+
+#[tokio::test]
+async fn job_tool_off_hides_and_refuses_the_job_tool() {
+    let mock = Mock::new(vec![
+        calls(vec![call(
+            "c1",
+            JOB_TOOL_NAME,
+            json!({"action": "status", "id": "job-x"}),
+        )]),
+        text("ok"),
+    ]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(common::Echo)];
+    cfg.job_tool = false;
+    let agent = Agent::new(cfg);
+    agent.prompt(user("go")).await;
+    let names: Vec<_> = mock.request(0).tools.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, ["echo"]);
+    let r = result_of(&agent, "c1");
+    assert!(r.is_error);
+    assert_eq!(result_text(&r), "Tool job not found");
+}
+
+#[tokio::test]
+async fn a_job_that_ended_before_job_wait_is_reported_once() {
+    // The job ends while the second batch runs `slow` first, so its delivery is queued before `job wait` returns the
+    // same result; the queued copy reached the model a second time after the wait (Opus 5.5 feedback, 2026-12-03).
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 20}))])]);
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![
+            call("s", "slow", json!({"ms": 300})),
+            call("w", JOB_TOOL_NAME, json!({"action": "wait", "id": id})),
+        ])
+    });
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let r = result_of(&agent, "w");
+    assert!(result_text(&r).ends_with("done\nbg done"), "{}", result_text(&r));
+    assert!(
+        !roles(&agent.messages()).contains(&"custom".to_owned()),
+        "the wait returned it: no delivery as well, {:?}",
+        roles(&agent.messages())
+    );
+}
+
+/// An agent with only the `bg` tool and a job grace of `grace_ms`.
+fn graced(mock: &Arc<Mock>, grace_ms: u64) -> Agent {
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(common::Bg)];
+    cfg.job_grace = std::time::Duration::from_millis(grace_ms);
+    Agent::new(cfg)
+}
+
+#[tokio::test]
+async fn a_job_that_ends_within_the_grace_is_a_plain_tool_result() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 10}))]), text("ok")]);
+    let agent = graced(&mock, 1000);
+    agent.prompt(user("go")).await;
+    assert_eq!(result_text(&result_of(&agent, "c1")), "bg done");
+    assert!(agent.jobs().is_empty(), "no job was registered");
+    assert_eq!(
+        roles(&agent.messages()),
+        ["user", "assistant", "toolResult", "assistant"]
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_outlives_the_grace_returns_its_receipt() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 10_000}))]), text("ok")]);
+    let agent = graced(&mock, 30);
+    agent.prompt(user("go")).await;
+    let receipt = result_text(&result_of(&agent, "c1"));
+    assert!(
+        receipt.starts_with("sleeping 10000ms\n[background job job-"),
+        "{receipt}"
+    );
+    assert_eq!(agent.jobs()[0].status, JobStatus::Running);
+}
+
+/// A foreground tool that waits for the operator's message, as bash does, and answers with what came first.
+struct Listen(Arc<Notify>);
+
+impl Tool for Listen {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "listen".into(),
+            description: "Waits for the operator.".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(
+        &self,
+        _call_id: String,
+        _args: serde_json::Value,
+        ctx: ToolContext,
+    ) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let started = self.0.clone();
+        Box::pin(async move {
+            let mut preempt = ctx.updates.preempt();
+            started.notify_one();
+            let answer = tokio::select! {
+                () = preempt.requested() => "operator",
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => "timeout",
+            };
+            Ok(ToolOutcome::Done(ToolOutput::text(answer)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_operator_message_reaches_a_running_tool_call() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "listen", json!({}))]), text("ok")]);
+    let started = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Listen(started.clone()))];
+    let agent = Agent::new(cfg);
+    let run = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.prompt(user("go")).await })
+    };
+    started.notified().await;
+    agent.steer(user("operator"));
+    run.await.unwrap();
+    assert_eq!(result_text(&result_of(&agent, "c1")), "operator");
+}

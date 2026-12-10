@@ -1,0 +1,250 @@
+//! `McpServer` against the fake stdio server (`spidair-mcp-fake-server`). Streamable HTTP is not covered here: the fake
+//! server speaks stdio only.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use spidair_mcp::McpError;
+use spidair_mcp::client::{CONNECT_TIMEOUT, McpServer};
+use spidair_mcp::config::{McpConfig, ServerSpec};
+use spidair_types::{CancelToken, ContentBlock};
+
+/// The fake server: nextest's runtime path first (an archived run happens on another machine, where the build's path
+/// does not exist), else the build's.
+fn fake() -> String {
+    std::env::var("NEXTEST_BIN_EXE_spidair-mcp-fake-server")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair-mcp-fake-server").to_owned())
+}
+
+/// Upper bound for any test that could otherwise hang.
+const GUARD: Duration = Duration::from_secs(40);
+
+fn fake_spec() -> ServerSpec {
+    ServerSpec::Stdio {
+        command: fake(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+    }
+}
+
+fn fake_server() -> McpServer {
+    McpServer::new("fake", fake_spec())
+}
+
+async fn call(server: &McpServer, tool: &str, arguments: Value) -> Result<spidair_mcp::client::CallResult, McpError> {
+    tokio::time::timeout(GUARD, server.call_tool(tool, arguments, &CancelToken::new()))
+        .await
+        .unwrap_or_else(|_| panic!("call_tool did not finish within the guard"))
+}
+
+fn first_text(content: &[ContentBlock]) -> String {
+    match content {
+        [ContentBlock::Text(text)] => text.text.clone(),
+        other => panic!("expected one text block, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn new_does_no_io_and_missing_command_is_connect_error() {
+    // Construction is synchronous and must not start anything; the missing binary shows up on first use only.
+    let server = McpServer::new(
+        "ghost",
+        ServerSpec::Stdio {
+            command: "/nonexistent/spidair-no-such-server".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+    );
+    assert_eq!(server.name(), "ghost");
+
+    let first = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("list_tools hung");
+    match first {
+        Err(McpError::Connect { server, message }) => {
+            assert_eq!(server, "ghost");
+            assert!(message.contains("cannot start"), "{message}");
+        }
+        other => panic!("expected Connect error, got {other:?}"),
+    }
+
+    // The failed connect left no session behind: the second call tries to connect again and fails the same way.
+    let second = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("second list_tools hung");
+    assert!(
+        matches!(second, Err(McpError::Connect { ref server, .. }) if server == "ghost"),
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_tools_returns_the_five_fake_tools() {
+    let server = fake_server();
+    let tools = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("list_tools hung")
+        .expect("list_tools");
+
+    let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["add", "echo", "fail", "image", "slow"]);
+
+    let by_name = |name: &str| tools.iter().find(|t| t.name == name).expect("tool present");
+    assert_eq!(by_name("echo").description, "Echo the text back");
+    assert_eq!(by_name("add").description, "Add two numbers");
+
+    let echo = &by_name("echo").input_schema;
+    assert_eq!(echo["type"], "object");
+    assert_eq!(echo["properties"]["text"]["type"], "string");
+    assert_eq!(echo["required"], json!(["text"]));
+
+    let add = &by_name("add").input_schema;
+    assert_eq!(add["properties"]["a"]["type"], "number");
+    assert_eq!(add["properties"]["b"]["type"], "number");
+
+    let slow = &by_name("slow").input_schema;
+    assert_eq!(slow["properties"]["ms"]["type"], "integer");
+}
+
+#[tokio::test]
+async fn call_echo_returns_the_input_text() {
+    let server = fake_server();
+    let result = call(&server, "echo", json!({"text": "hello spidair"}))
+        .await
+        .expect("echo");
+    assert!(!result.is_error);
+    assert_eq!(first_text(&result.content), "hello spidair");
+}
+
+#[tokio::test]
+async fn call_add_returns_the_sum() {
+    let server = fake_server();
+    let result = call(&server, "add", json!({"a": 2, "b": 3})).await.expect("add");
+    assert!(!result.is_error);
+    assert_eq!(first_text(&result.content), "5");
+}
+
+#[tokio::test]
+async fn tool_error_is_a_result_not_an_mcp_error() {
+    let server = fake_server();
+    let result = call(&server, "fail", json!({})).await.expect("fail is an Ok result");
+    assert!(result.is_error);
+}
+
+#[tokio::test]
+async fn image_tool_returns_one_png_block() {
+    let server = fake_server();
+    let result = call(&server, "image", json!({})).await.expect("image");
+    assert!(!result.is_error);
+    match result.content.as_slice() {
+        [ContentBlock::Image(image)] => {
+            assert_eq!(image.mime_type, "image/png");
+            assert_ne!(image.data, "");
+        }
+        other => panic!("expected one image block, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unknown_tool_is_a_call_error_naming_the_tool() {
+    let server = fake_server();
+    let err = call(&server, "nope", json!({})).await.expect_err("unknown tool");
+    match err {
+        McpError::Call { tool, .. } => assert_eq!(tool, "nope"),
+        other => panic!("expected Call error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_object_arguments_are_rejected_before_sending() {
+    let server = fake_server();
+    let err = call(&server, "echo", json!(["not", "an", "object"]))
+        .await
+        .expect_err("array arguments");
+    assert!(
+        matches!(err, McpError::Call { ref tool, .. } if tool == "echo"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_stops_a_slow_call_and_the_session_survives() {
+    let server = fake_server();
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(GUARD, server.call_tool("slow", json!({"ms": 5000}), &cancel))
+        .await
+        .expect("cancelled call hung");
+    let elapsed = started.elapsed();
+    assert!(matches!(outcome, Err(McpError::Cancelled)), "{outcome:?}");
+    assert!(elapsed < Duration::from_secs(2), "cancel took {elapsed:?}");
+
+    // The same connection still answers after the cancel.
+    let echo = call(&server, "echo", json!({"text": "still here"}))
+        .await
+        .expect("echo after cancel");
+    assert_eq!(first_text(&echo.content), "still here");
+}
+
+#[tokio::test]
+async fn config_round_trip_starts_the_fake_server() {
+    let text = json!({
+        "mcpServers": {
+            "fake": {
+                "command": fake(),
+                "args": [],
+                "env": {"FOO": "bar"}
+            }
+        }
+    })
+    .to_string();
+    let config = McpConfig::parse(&text).expect("config parses");
+    let spec = config.servers.get("fake").expect("server fake").clone();
+    assert_eq!(
+        spec,
+        ServerSpec::Stdio {
+            command: fake(),
+            args: Vec::new(),
+            env: BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]),
+        }
+    );
+
+    let server = McpServer::new("fake", spec);
+    let tools = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("list_tools hung")
+        .expect("list_tools through config");
+    assert_eq!(tools.len(), 5);
+}
+
+#[tokio::test]
+async fn stdio_server_that_exits_at_once_is_an_error_not_a_hang() {
+    let server = McpServer::new(
+        "quitter",
+        ServerSpec::Stdio {
+            command: "true".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+    );
+    let outcome = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("list_tools hung on a server that exited");
+    assert!(
+        matches!(outcome, Err(McpError::Connect { ref server, .. }) if server == "quitter"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn connect_timeout_is_thirty_seconds() {
+    assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
+}

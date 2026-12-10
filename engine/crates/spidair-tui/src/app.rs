@@ -1,0 +1,898 @@
+//! Terminal app shell: the event loop over terminal input, agent events, UI requests and animation deadlines, and
+//! the screen layout.
+//!
+//! [`App`] is plain state: [`App::handle_terminal`], [`App::handle_agent`] and [`App::handle_ui`] change it,
+//! [`App::draw`] paints it into any ratatui [`Frame`] (a `TestBackend` in tests), [`App::needs_draw`] says whether
+//! anything changed since the last draw and [`App::next_deadline`] when an animation wants the next tick. [`App::run`]
+//! owns the real terminal and loops over those on its own thread: input is read on a thread of its own, and the
+//! agent's events arrive over a channel, so the UI never waits on the agent's tasks.
+
+mod approval;
+mod bar;
+#[cfg(test)]
+mod browser_tab_tests;
+mod dialogs;
+mod draw;
+mod edit;
+mod find;
+mod focus;
+mod inbox;
+mod input;
+mod jobs;
+mod main_views;
+mod messages;
+mod notes;
+mod overlay;
+mod paste;
+mod plan;
+mod plan_tab;
+mod prompt;
+mod queue;
+mod resize;
+mod run;
+mod run_keys;
+mod run_tab;
+mod selection;
+mod side;
+mod slash;
+mod term;
+#[cfg(test)]
+mod welcome_tests;
+#[cfg(test)]
+mod wiring_tests;
+
+use run::trace;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use serde_json::Value;
+use spidair_anim::FRAME_CAP;
+use spidair_plan::PlanMode;
+use spidair_todo::{TOOL_NAME, TodoState};
+use spidair_types::{AgentEvent, Message};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+pub use self::approval::{ApprovalId, approval_bridge};
+use self::dialogs::Reply;
+pub use self::messages::{AppCommand, Handover, UiRequest};
+use self::plan::PlanRequest;
+pub use self::plan::{PlanLink, plan_link};
+use self::plan_tab::PlanView;
+use self::prompt::Stats;
+use self::side::SideMouse;
+pub use self::term::set_panic_log;
+use crate::boot::first_frame::FirstFrame;
+use crate::boot::welcome_data::{self, WelcomeInfo};
+use crate::clipboard_image;
+use crate::commands::CommandData;
+use crate::commands::complete::Completion;
+use crate::component::{Component, Handled};
+use crate::dialog::Dialog;
+use crate::editor::Editor;
+use crate::footer::{Footer, FooterData};
+use crate::keys::Keymap;
+use crate::panel::browser::{self, BrowserView, ViewportSync};
+use crate::panel::browser_feed::BrowserFeed;
+use crate::panel::cell::{self, cell_px};
+use crate::panel::changes_local;
+use crate::panel::edit::EditViews;
+use crate::panel::image::{Caps, ImageMode, detect};
+use crate::panel::settings::PanelSettings;
+use crate::panel::side::SidePanel;
+use crate::panel::side::agents::AgentsView;
+use crate::panel::side::browser::BrowserSide;
+use crate::panel::side::diagrams::DiagramsView;
+use crate::panel::side::files::FilesView;
+use crate::panel::side::notes::NotesView;
+use crate::panel::tabs;
+use crate::panel::viewer::ViewerConfig;
+use crate::paste_file::PasteFileConfig;
+use crate::prompt_frame::icons::IconMode;
+use crate::theme::Theme;
+use crate::transcript::Transcript;
+use crate::widgets::{Level, Widgets};
+use run_tab::RunTranscript;
+
+/// Working message shown while the agent runs, unless an extension set another.
+/// Ctrl+C twice within this on an empty editor quits; the prompt frame shows its hint for as long.
+const QUIT_WINDOW: Duration = Duration::from_secs(2);
+/// Esc twice within this on an idle app with an empty editor opens `/tree` (Pi's double-escape window).
+const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
+/// Esc twice within this at the prompt, empty, while a run goes on, stops the run; the frame shows the hint after the first.
+const STOP_WINDOW: Duration = Duration::from_secs(1);
+/// How often the browser feed is polled while its column is not shown (a `hello` opens the column within this).
+const BROWSER_POLL: Duration = Duration::from_millis(100);
+
+/// The interactive UI: transcript, editor, dialogs, widgets and footer. See the [module docs](self).
+pub struct App {
+    theme: Theme,
+    transcript: Transcript,
+    /// The transcripts of the run tabs, by run id (see the `run_tab` module).
+    run_transcripts: HashMap<String, RunTranscript>,
+    /// The plan tab's content, while the tab is open (see the `plan_tab` module).
+    plan_view: Option<PlanView>,
+    /// The prompt's text kept aside while a plan's feedback box is typed into (see [`App::begin_feedback`]).
+    plan_draft: String,
+    first_frame: FirstFrame,
+    /// The host's decision on the boot animation (see [`App::with_boot_animation`]); `None` leaves it to the terminal.
+    boot: Option<bool>,
+    editor: Editor,
+    widgets: Widgets,
+    footer: Footer,
+    /// The prompt frame's values: run timer, tokens, timing, git status (see [`prompt`]).
+    prompt: Stats,
+    /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
+    draw_clock: Option<Instant>,
+    dialogs: VecDeque<(Dialog, Reply)>,
+    /// Commands the app itself raised outside a key press (the Inbox tab's seen marks): the run loop sends them.
+    outbox: Vec<AppCommand>,
+    /// The reply chip in the prompt: the thread the next message joins (see [`inbox::ReplyChip`]).
+    reply: Option<inbox::ReplyChip>,
+    /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
+    overlay: Option<crate::overlay::Overlay>,
+    /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
+    overlay_fade: overlay::OverlayFade,
+    running: bool,
+    working: Option<String>,
+    toggles: Toggles,
+    keymap: Keymap,
+    /// When the last Ctrl+C was pressed, and the time the UI had spent drawing by then (see `clear_key`).
+    last_ctrl_c: Option<(Instant, Duration)>,
+    /// The time the UI thread has spent drawing: a quit window does not run while the screen is being drawn.
+    busy: Duration,
+    /// The last Esc the prompt got, and whether a run went on then: an Esc counts toward a stop only after one of the same
+    /// kind.
+    last_escape: Option<(Instant, bool)>,
+    /// A `/` the side column holds while the word after it decides between its filter and the prompt (see [`slash`]).
+    slash: Option<slash::SlashWord>,
+    /// Width of the last drawn prompt frame (0 before the first draw): decides where the quit hint goes.
+    frame_width: u16,
+    /// The queued messages the agent reported, laid out for the transcript's column (see [`queue`]).
+    queue: queue::QueueView,
+    quit: bool,
+    dirty: bool,
+    commands: CommandData,
+    /// The generation of the model list `commands` and an open `/model` panel hold: an answer from an older refresh
+    /// read is dropped, since two of them may land in either order.
+    models_generation: u64,
+    completion: Completion,
+    /// The side panel: the Agents, Diagrams, Files, Git, Notes and Todo views, one shown at a time (see
+    /// [`side`]).
+    side: SidePanel,
+    /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
+    /// [`panel::edit`]). One pane per open file tab, the one on show current; the transcript keeps its scroll under it.
+    edit: EditViews,
+    /// The main area's views and the tab strip above them: the Agent, the edit pane's files and a run's transcript (see
+    /// [`panel::tabs`]). The transcript is the Agent's tab and the default.
+    tabs: tabs::Tabs,
+    /// Where the tab strip was drawn last (empty while it is hidden or the screen has no room): its clicks.
+    tabs_area: Rect,
+    /// The edit pane's `e`: the file and the 1-based line `$VISUAL`/`$EDITOR` must open. Only the UI loop owns the
+    /// terminal, so it runs the editor (see [`App::edit_externally`]) once the key that left this here is handled.
+    edit_handoff: Option<(PathBuf, u32)>,
+    /// Where the side column was drawn last (empty while it is not drawn): its divider column, header row and body.
+    side_area: Rect,
+    /// The side panel's divider drag (its release sends [`AppCommand::SetPanelWidth`]).
+    side_drag: side::DividerDrag,
+    /// The things said about the column at most once a session (the rail's reason, the tab order).
+    notices: side::SideNotices,
+    /// The scrollbar's thumb is held: the cells between its top and the pointer (see `app/bar.rs`).
+    bar_grab: Option<u16>,
+    /// The hook that keeps the side panel's collapsed state and tab (see [`App::with_side_layout`]).
+    layout_save: side::LayoutSave,
+    /// The session's folder, once [`App::with_session_cwd`] set it (the Files tab reads it).
+    session_cwd: Option<PathBuf>,
+    /// The content before each edit, for the Files tab outside a git repository (see [`App::with_edit_baselines`]).
+    edit_baselines: changes_local::EditBaselines,
+    /// Where the transcript was drawn last (clicks on diagram placeholders).
+    transcript_area: Rect,
+    /// Where the editor (or the dialog in front) was last drawn: a click on the frame's hint jumps to the end.
+    input_area: Rect,
+    panel: PanelSettings,
+    browser_feed: Option<BrowserFeed>,
+    /// The terminal capabilities the host sets with [`App::with_browser_caps`]; `None` probes the terminal instead.
+    browser_caps: Option<Caps>,
+    /// The terminal's cell size in pixels, read at start and on each resize (see [`cell`]): the browser viewport is
+    /// sized in it.
+    browser_cell: (u16, u16),
+    /// `SPIDAIR_BROWSER_DPR` (1 or 2) when set: the browser viewport's device scale (see [`browser::dpr_override`]).
+    browser_dpr: Option<u32>,
+    /// The last viewport sent to the browser view, and the size waiting to settle (see [`ViewportSync`]).
+    viewport: ViewportSync,
+    /// Plan mode shared with the agent's gate and `propose_plan`; `None` when the app has no plan mode.
+    plan: Option<PlanMode>,
+    /// Plans from the agent's approver, taken by [`App::run`].
+    plan_requests: Option<UnboundedReceiver<PlanRequest>>,
+    /// The `paste-file` settings: big pastes in a prompt are offered as files (see [`App::with_paste_file`]).
+    paste_file: PasteFileConfig,
+    /// The session's attachments folder the pastes are saved to; `None` when the session has no folder.
+    attachments: Option<PathBuf>,
+    /// Set by [`App::run`]: the approver asks only while the UI loop runs.
+    plan_live: Arc<AtomicBool>,
+    /// The mouse selection in progress or shown (see [`selection`]).
+    selection: Option<selection::Selection>,
+    /// The side panel as it was drawn last: the text a selection in it copies.
+    panel_text: selection::PanelText,
+    /// The clipboard of the selection's copies (see [`selection::Clipboard`]).
+    clipboard: selection::Clipboard,
+    /// Reads the image on the clipboard for Ctrl+V and an empty paste (see [`clipboard_image::read`]).
+    read_clipboard_image: fn() -> std::io::Result<Option<clipboard_image::ClipboardImage>>,
+    /// The run panel's width and the drag in progress (see [`resize`]).
+    rail: resize::RailWidth,
+    /// The find bar, while one is open (see [`find`]), and where it was drawn last (its buttons' clicks).
+    find: Option<find::Find>,
+    find_area: Rect,
+    /// The engine's request to hand over to another build (see [`Handover`]): the UI loop restores the terminal and
+    /// starts it before the next frame.
+    handover: Option<Handover>,
+}
+
+impl App {
+    /// An empty, idle app drawn with `theme`.
+    pub fn new(theme: Theme) -> Self {
+        Self {
+            widgets: Widgets::new(&theme),
+            theme,
+            transcript: Transcript::new(),
+            run_transcripts: HashMap::new(),
+            plan_view: None,
+            plan_draft: String::new(),
+            first_frame: FirstFrame::new(welcome_data::placeholder()),
+            boot: None,
+            editor: Editor::new(),
+            footer: Footer::new(FooterData::default()),
+            prompt: Stats::new(Instant::now()),
+            draw_clock: None,
+            dialogs: VecDeque::new(),
+            outbox: Vec::new(),
+            reply: None,
+            overlay: None,
+            overlay_fade: overlay::OverlayFade::default(),
+            running: false,
+            working: None,
+            toggles: Toggles {
+                show_thinking: false,
+                tools_expanded: false,
+            },
+            keymap: Keymap::defaults(),
+            last_ctrl_c: None,
+            busy: Duration::ZERO,
+            last_escape: None,
+            slash: None,
+            frame_width: 0,
+            queue: queue::QueueView::default(),
+            quit: false,
+            dirty: true,
+            commands: CommandData::default(),
+            models_generation: 0,
+            completion: Completion::default(),
+            side: side::side_panel(),
+            edit: EditViews::new(),
+            tabs: tabs::Tabs::new(),
+            tabs_area: Rect::default(),
+            edit_handoff: None,
+            side_area: Rect::default(),
+            side_drag: side::DividerDrag::Idle,
+            notices: side::SideNotices::default(),
+            bar_grab: None,
+            layout_save: side::LayoutSave::default(),
+            session_cwd: None,
+            edit_baselines: changes_local::EditBaselines::default(),
+            transcript_area: Rect::default(),
+            input_area: Rect::default(),
+            panel: PanelSettings::default(),
+            browser_feed: None,
+            browser_caps: None,
+            browser_cell: cell::FALLBACK,
+            browser_dpr: browser::dpr_override(std::env::var("SPIDAIR_BROWSER_DPR").ok().as_deref()),
+            viewport: ViewportSync::default(),
+            plan: None,
+            plan_requests: None,
+            plan_live: Arc::new(AtomicBool::new(false)),
+            selection: None,
+            panel_text: selection::PanelText::default(),
+            clipboard: selection::Clipboard::default(),
+            read_clipboard_image: clipboard_image::read,
+            paste_file: PasteFileConfig::default(),
+            attachments: None,
+            rail: resize::RailWidth::default(),
+            find: None,
+            find_area: Rect::default(),
+            handover: None,
+        }
+    }
+
+    /// Mounts the browser view feed: a stream's `hello` opens the Browser tab in the side panel (see [`BrowserFeed::connect`]).
+    #[must_use]
+    pub fn with_browser_feed(mut self, feed: BrowserFeed) -> Self {
+        self.browser_feed = Some(feed);
+        self
+    }
+
+    /// Reads the clipboard's image with `read` instead of the system's clipboard (Ctrl+V and an empty paste use it).
+    #[must_use]
+    pub fn with_clipboard_image_reader(
+        mut self,
+        read: fn() -> std::io::Result<Option<clipboard_image::ClipboardImage>>,
+    ) -> Self {
+        self.read_clipboard_image = read;
+        self
+    }
+
+    /// Sets the browser column's terminal capabilities to `caps` instead of probing the terminal for them. The image
+    /// mode of the `panel` settings still applies on top (`images: off` draws text, `on` and `auto` draw what `caps`
+    /// has).
+    #[must_use]
+    pub fn with_browser_caps(mut self, caps: Caps) -> Self {
+        self.browser_caps = Some(caps);
+        self.set_browser_view(browser_view(&self.panel, caps));
+        self.set_image_caps(caps);
+        self
+    }
+
+    /// Applies the `panel` settings: the diagram cap, the side panel's width and motion, the browser's image mode and
+    /// its auto-open.
+    #[must_use]
+    pub fn with_panel_settings(mut self, settings: PanelSettings) -> Self {
+        if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
+            let (_, caps) = diagrams.images();
+            *diagrams = DiagramsView::with_config(ViewerConfig::from(&settings));
+            diagrams.set_images(settings.images, caps);
+        }
+        self.set_browser_view(browser_view(&settings, self.browser_caps.unwrap_or_default()));
+        // The Browser tab is an opt-in side view: it is registered (after the built-in tabs) only when its setting is on.
+        if settings.browser_tab && self.side.view::<BrowserSide>().is_none() {
+            self.side.register(Box::new(BrowserSide::new(browser_view(
+                &settings,
+                self.browser_caps.unwrap_or_default(),
+            ))));
+        }
+        self.side.set_width_pct(settings.width_pct);
+        self.side.set_low_motion(settings.low_motion);
+        self.transcript.set_low_motion(settings.low_motion);
+        self.side.set_wheel(settings.wheel);
+        self.panel = settings;
+        self
+    }
+
+    /// Gives the app plan mode `mode`: the `/plan` command toggles it, the footer shows `PLAN` while it is on, and a plan
+    /// proposed by the agent is shown in a Confirm dialog. `link` is the UI end of [`plan_link`], whose approver is
+    /// the one `spidair_plan::ProposePlan` was built with.
+    #[must_use]
+    pub fn with_plan_mode(mut self, mode: PlanMode, link: PlanLink) -> Self {
+        self.footer.set_plan(mode.enabled());
+        self.plan = Some(mode);
+        self.plan_requests = Some(link.requests);
+        self.plan_live = link.live;
+        self
+    }
+
+    /// Gives the app the `paste-file` settings `cfg` and the session's attachments folder `attachments` (`None`: a save
+    /// fails and the prompt is sent inline).
+    #[must_use]
+    pub fn with_paste_file(mut self, cfg: PasteFileConfig, attachments: Option<PathBuf>) -> Self {
+        self.editor.set_collapse_lines(cfg.min_lines);
+        self.paste_file = cfg;
+        self.attachments = attachments;
+        self
+    }
+
+    /// Fixes the instant frames are painted at, or returns them to the wall clock (`None`). The streamed-frame tests
+    /// draw one state twice and compare: both draws must see the same time, or a label of the side panel that shows the
+    /// age of something changes between them. Hidden: the integration tests (a separate crate) fix the clock too.
+    #[doc(hidden)]
+    pub fn fix_draw_clock(&mut self, at: Option<Instant>) {
+        self.draw_clock = at;
+    }
+
+    /// Whether the boot animation runs: the host's decision (its setting and `SPIDAIR_BOOT`), on top of the terminal's
+    /// own checks. Without this call the animation is left to the terminal checks.
+    #[must_use]
+    pub fn with_boot_animation(mut self, on: bool) -> Self {
+        self.boot = Some(on);
+        self
+    }
+
+    /// The welcome's startup facts (version, model): the caller knows them, the placeholder does not.
+    #[must_use]
+    pub fn with_welcome_info(mut self, info: WelcomeInfo) -> Self {
+        self.first_frame.set_info(info);
+        self
+    }
+
+    /// The terminal environment the welcome's spider picks its glyph set and colour depth from (a test pins the
+    /// terminal it draws for, so its snapshot is the same on every OS). Without this call the process's own
+    /// environment is read.
+    #[must_use]
+    pub fn with_welcome_env(mut self, env: fn(&str) -> Option<String>) -> Self {
+        self.first_frame.set_env(env);
+        self
+    }
+
+    /// The prompt editor (to load or save its history).
+    pub fn editor_mut(&mut self) -> &mut Editor {
+        &mut self.editor
+    }
+
+    /// The glyph set of the prompt frame: [`IconMode::Ascii`] draws the frame with plain ASCII.
+    pub fn set_icon_mode(&mut self, mode: IconMode) {
+        self.prompt.set_icons(mode);
+        self.transcript.set_icon_mode(mode);
+        self.side.set_icon_mode(mode);
+        if let Some(browser) = self.side.view_mut::<BrowserSide>() {
+            browser.set_icon_mode(mode);
+        }
+        if let Some(agents) = self.side.view_mut::<AgentsView>() {
+            agents.set_icon_mode(mode);
+        }
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.set_icon_mode(mode);
+        }
+        if let Some(notes) = self.side.view_mut::<NotesView>() {
+            notes.set_icon_mode(mode);
+        }
+        self.dirty = true;
+    }
+
+    /// True between `agent_start` and `agent_end`.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// True once the user asked to quit.
+    pub fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    /// True when something changed since the last [`draw`](Self::draw).
+    pub fn needs_draw(&self) -> bool {
+        self.dirty
+    }
+
+    /// Dialogs waiting, the shown one included.
+    pub fn dialogs(&self) -> usize {
+        self.dialogs.len()
+    }
+
+    /// Replaces the key bindings (Pi's defaults with the user's `keybindings.json`). The file's notices show at `now`.
+    pub fn set_keybindings(&mut self, keymap: Keymap, now: Instant) {
+        for notice in keymap.notices() {
+            self.widgets.notify(notice.clone(), Level::Warning, now);
+        }
+        self.keymap = keymap;
+        self.dirty = true;
+    }
+
+    /// Applies an agent event that arrived at `now`.
+    pub fn handle_agent(&mut self, ev: &AgentEvent, now: Instant) {
+        self.prompt.on_agent(ev, now);
+        self.track_jobs(ev, now);
+        match ev {
+            AgentEvent::QueueUpdate { steering, follow_up } => self.show_queue(steering, follow_up),
+            AgentEvent::AgentStart => {
+                self.running = true;
+                // The prompt frame's bottom row already shows the spinner and the time (Node's status-line hides
+                // Pi's "Working..." row for that reason): only an extension's own message gets the row.
+                self.widgets.set_working(self.working.clone(), now);
+            }
+            AgentEvent::AgentEnd { .. } => {
+                self.running = false;
+                self.widgets.set_working(None, now);
+                // A run may have changed files: the Files view re-reads them (see `App::refresh_files`).
+                self.refresh_files();
+            }
+            AgentEvent::JobStarted { .. } => self.footer.data.jobs += 1,
+            AgentEvent::JobFinished { .. } => self.footer.data.jobs = self.footer.data.jobs.saturating_sub(1),
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => self.tool_started(tool_call_id, tool_name, args),
+            AgentEvent::ToolExecutionEnd { tool_name, result, .. } if tool_name == TOOL_NAME => {
+                self.todo_widget(result.details.as_ref());
+            }
+            // A bash call that ended: any file may have changed (see `App::bash_ended`).
+            AgentEvent::ToolExecutionEnd { tool_name, .. } if tool_name == "bash" => self.bash_ended(),
+            // An edit or write that ended: the Files view re-reads the file (see `App::tool_ended`).
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => self.tool_ended(tool_call_id),
+            _ => {}
+        }
+        if let AgentEvent::MessageEnd { message } = ev {
+            match message.as_ref() {
+                Message::Assistant(msg) => {
+                    self.open_newest_diagram(&msg.text());
+                    self.show_images(&msg.content);
+                }
+                Message::ToolResult(result) => self.show_images(&result.content),
+                _ => {}
+            }
+        }
+        self.transcript.push(ev, now);
+        self.dirty = true;
+    }
+
+    /// Applies the events of a session's history that the host read from its file (a resume, an opened session).
+    ///
+    /// The conversation is shown as it was; nothing that a live run does around a call happens for it. Those are the
+    /// expensive parts of history: every replayed `bash` call re-read the working directory for the Files tab and ran
+    /// `git status` for the Git tab, every assistant message rendered its newest diagram and decoded its images for the
+    /// side panel, so opening the operator's session spent 53 s and 1.2 GB before the first frame on tab refreshes of
+    /// a run that ended months ago. The one thing history still needs is the todo list: it is read from the last `todo`
+    /// result, as in a live run.
+    pub fn load_history(&mut self, events: Vec<AgentEvent>, now: Instant) {
+        for ev in &events {
+            // The prompt frame's token counters follow the conversation as a live run's do (its `message_end`
+            // carries the usage); nothing else of a live run is history's business.
+            self.prompt.on_agent(ev, now);
+            if let AgentEvent::ToolExecutionEnd { tool_name, result, .. } = ev
+                && tool_name == TOOL_NAME
+            {
+                self.todo_widget(result.details.as_ref());
+            }
+        }
+        self.transcript.load_history(events, now);
+        self.dirty = true;
+    }
+
+    /// Hands the list in a todo result's `details` to the side panel's Todo tab, the one place it is shown (a copy
+    /// above the editor repeated it and took prompt rows). A result without a list leaves the tab as it was.
+    fn todo_widget(&mut self, details: Option<&Value>) {
+        let Some(state) = details.and_then(TodoState::from_details) else {
+            return;
+        };
+        self.show_todo(state);
+    }
+
+    /// The host's footer data; the jobs, statuses, plan badge and git branch the app keeps itself stay.
+    fn set_footer_data(&mut self, data: FooterData, now: Instant) {
+        let old = std::mem::replace(&mut self.footer.data, data);
+        self.footer.data.jobs = old.jobs;
+        self.footer.data.statuses = old.statuses;
+        self.footer.data.plan = old.plan;
+        // The branch is read by the prompt frame's git watch, not sent by the host.
+        self.footer.data.git_branch = old.git_branch;
+        self.prompt.on_footer(&self.footer.data, now);
+    }
+
+    /// The `/resume` panel learns what its delete did (nothing when another panel is open).
+    fn resume_deleted(&mut self, path: &std::path::Path, result: Result<(), String>) {
+        if let Some(crate::overlay::Overlay::Resume(panel)) = self.overlay.as_mut() {
+            panel.set_deleted(path, result);
+        }
+        self.resume_requests();
+    }
+
+    /// The `/resume` panel learns what its rename did (nothing when another panel is open).
+    fn resume_renamed(&mut self, path: &std::path::Path, name: &str, result: Result<(), String>) {
+        if let Some(crate::overlay::Overlay::Resume(panel)) = self.overlay.as_mut() {
+            panel.set_renamed(path, name, result);
+        }
+        self.resume_requests();
+    }
+
+    /// The `/resume` panel learns the read of its highlighted row's preview (nothing when another panel is open).
+    fn resume_preview(
+        &mut self,
+        path: &std::path::Path,
+        result: Result<crate::overlay::resume_preview::PreviewBody, String>,
+    ) {
+        if let Some(crate::overlay::Overlay::Resume(panel)) = self.overlay.as_mut() {
+            panel.set_preview(path, result);
+        }
+    }
+
+    /// The `/resume` panel's own requests (a preview it now needs after its rows changed) go to the host with the next
+    /// command. The panel asks for the highlighted row only; the answer comes back as [`UiRequest::SetResumePreview`].
+    fn resume_requests(&mut self) {
+        let Some(crate::overlay::Overlay::Resume(panel)) = self.overlay.as_mut() else {
+            return;
+        };
+        panel.request_preview();
+        while let Some(outcome) = self.overlay.as_mut().and_then(crate::overlay::Panel::take_outcome) {
+            if let crate::overlay::PanelOutcome::Send(command) = outcome {
+                self.outbox.push(command);
+            }
+        }
+    }
+
+    /// A paste for the dialog in front, else the prompt (a big one is offered as a file before it is inserted).
+    fn paste_text(&mut self, text: &str, now: Instant) {
+        match self.dialogs.front_mut() {
+            Some((dialog, _)) if !dialog.uses_editor() => {
+                dialog.handle_paste(text);
+            }
+            _ => self.paste_into_prompt(text, now),
+        }
+    }
+
+    /// Applies a terminal event at `now`; returns what to send to the agent, if anything.
+    pub fn handle_terminal(&mut self, ev: Event, now: Instant) -> Option<AppCommand> {
+        let out = match ev {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.dirty = true;
+                self.first_frame.input_seen();
+                self.handle_key(key, now)
+            }
+            Event::Paste(text) => {
+                self.dirty = true;
+                self.first_frame.input_seen();
+                self.paste(&text, now)
+            }
+            Event::Mouse(m) => self.mouse(m, now),
+            Event::Resize(..) => {
+                self.dirty = true;
+                self.browser_cell = cell_px();
+                None
+            }
+            _ => None,
+        };
+        // The command list and the command highlight follow the editor text: refresh them after every event that may
+        // have changed the text.
+        let text = self.editor.text();
+        self.completion.set_text(&text, self.editor.cursor_offset());
+        self.editor.set_command_mark(crate::commands::runnable_range(&text));
+        out
+    }
+
+    /// A mouse event, in this order: the overlay panel over the chat takes all of it; a dialog in front takes what it
+    /// uses (a click on its row, the wheel over its list); a press on the frame's hint jumps to the end; the main area's
+    /// tab strip takes a click on a tab; the browser view takes what is in its picture; the side panel takes what is on
+    /// its column (its divider, header and body); the edit pane takes the wheel and its title's chips; otherwise a left
+    /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
+    fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
+        if self.overlay_open() {
+            return self.overlay_mouse(m);
+        }
+        if self
+            .dialogs
+            .front_mut()
+            .is_some_and(|(d, _)| d.handle_mouse(m) == Handled::Consumed)
+        {
+            self.dirty = true;
+            return self.finish_dialog(now);
+        }
+        if self.hint_click(m) {
+            self.dirty = true;
+            return None;
+        }
+        // The find bar's row, above the main area's view: its `^`, `v` and `Done`, and nothing else there.
+        if self.find_mouse(m) {
+            return None;
+        }
+        // The main area's tab strip: a click shows a tab, its `×` (or a middle click) closes one.
+        if self.tabs_mouse(m) {
+            return None;
+        }
+        if self.browser_mouse(m, now) {
+            self.dirty = true;
+            return None;
+        }
+        if self.scrollbar_mouse(m) {
+            self.dirty = true;
+            return None;
+        }
+        self.run_focus_press(m);
+        match self.side_mouse(m, now) {
+            SideMouse::Ignored => {}
+            SideMouse::Used => {
+                self.dirty = true;
+                return None;
+            }
+            SideMouse::Ended(command) => {
+                self.dirty = true;
+                return Some(command);
+            }
+        }
+        // The edit pane under the transcript's rect: the wheel scrolls it and a click on its title's chips swaps the
+        // diff and the file. A press only takes the pane's keys and falls through, so a drag selects in the pane too.
+        if self.edit_mouse(m) {
+            return None;
+        }
+        let lines = match m.kind {
+            MouseEventKind::ScrollUp => -i32::from(self.panel.wheel.lines),
+            MouseEventKind::ScrollDown => i32::from(self.panel.wheel.lines),
+            // A press opens a diagram placeholder, else starts a selection in the pane under it. With the edit pane up
+            // the transcript is not on screen: a press there is only a selection.
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.edit.is_open() || !self.click(m.column, m.row) {
+                    self.select_press(m);
+                }
+                self.dirty = true;
+                return None;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.select_drag(m);
+                self.dirty = true;
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.select_release(now);
+                self.dirty = true;
+                return None;
+            }
+            _ => return None,
+        };
+        self.shown_transcript_mut().scroll_by(lines);
+        self.dirty = true;
+        None
+    }
+
+    /// A left press on the frame's "↓ new below · ctrl+end" hint jumps to the end of the transcript (as ctrl+end). True
+    /// when it did.
+    fn hint_click(&mut self, m: MouseEvent) -> bool {
+        let pos = Position::new(m.column, m.row);
+        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            || !self.dialogs.is_empty()
+            || !self.editor.frame_hint_at(self.input_area, pos)
+        {
+            return false;
+        }
+        self.transcript.scroll_to_bottom();
+        true
+    }
+
+    /// Whether a side view has a box open and keeps every key (the Git tab's commit box).
+    pub(super) fn side_modal(&self) -> bool {
+        self.side.modal()
+    }
+
+    /// A left click on a diagram placeholder of the transcript shows that diagram in the Diagrams view. True when it
+    /// did.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        let pos = Position::new(column, row);
+        if !self.transcript_area.contains(pos) {
+            return false;
+        }
+        match self.shown_transcript().diagram_at(row - self.transcript_area.y) {
+            Some(id) => {
+                self.show_diagram(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// When the next animation frame or expiry is due; `None` when nothing moves.
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.next_wake(now).map(|(at, _)| at)
+    }
+
+    /// The next deadline and the source that set it (the trace names the source of each wait).
+    pub(super) fn next_wake(&self, now: Instant) -> Option<(Instant, &'static str)> {
+        let browser = self.browser_feed.as_ref().map(|_| {
+            if self.browser_drawn() {
+                now + FRAME_CAP
+            } else {
+                now + BROWSER_POLL
+            }
+        });
+        let side = self.side_deadlines(now);
+        let sources = [
+            ("transcript", self.transcript.next_deadline(now)),
+            ("run-view", self.run_view_deadline(now)),
+            ("widgets", self.widgets.next_deadline(now)),
+            ("edit", self.edit.next_deadline(now)),
+            ("prompt", self.prompt.next_deadline(now)),
+            ("overlay-fade", self.overlay_fade.next_deadline()),
+            ("first-frame", self.first_frame.next_deadline()),
+            ("browser", browser),
+            ("viewport", self.viewport.next_deadline()),
+        ]
+        .into_iter()
+        .chain(side)
+        .filter_map(|(name, at)| at.map(|at| (at, name)));
+        sources.min_by_key(|(at, _)| *at)
+    }
+
+    /// Advances animations to `now`; marks the app for drawing when something moved. While the agent runs the frame's
+    /// spinner and timer move, so every tick draws; git reads that finished update the branch.
+    pub fn tick(&mut self, now: Instant) {
+        self.sync_plan();
+        let transcript = self.transcript.tick(now) | self.tick_run_view(now);
+        let edit = self.edit.tick(now);
+        let drained = self.drain_edit(now);
+        let armed = self.prompt.quit_armed();
+        let stopping = self.prompt.stop_armed();
+        let branch = match self.prompt.tick(now) {
+            Some(status) => {
+                self.footer.data.git_branch = status.branch;
+                true
+            }
+            None => false,
+        };
+        let side = self.tick_side(now);
+        let fade = self.overlay_fade.tick(now);
+        let recent = self.first_frame.tick(now);
+        let browser = self.poll_browser(now);
+        self.sync_viewport(now);
+        let widgets = self.widgets.tick(now);
+        let woke = [
+            ("transcript", transcript),
+            ("edit", edit),
+            ("edit-drain", drained),
+            ("prompt-git", branch),
+            ("quit-hint", armed != self.prompt.quit_armed()),
+            ("stop-hint", stopping != self.prompt.stop_armed()),
+            ("overlay-fade", fade),
+            ("first-frame", recent),
+            ("browser", browser),
+            ("widgets", widgets),
+            ("running", self.running),
+        ]
+        .into_iter()
+        .chain(side);
+        let mut names = woke.filter(|(_, on)| *on).map(|(name, _)| name).peekable();
+        if names.peek().is_some() {
+            self.dirty = true;
+            trace::line(|| format!("redraw {}", names.collect::<Vec<_>>().join(",")));
+        }
+    }
+
+    /// Detects the terminal's graphics once, before the event loop, when a browser feed is mounted (the browser column
+    /// draws kitty images or half blocks by it). Blocks for the terminal's reply (at most the detection timeout); with
+    /// [`App::with_browser_caps`] set, no probe is made and the preset is used. The cell size is read here too, after the
+    /// probe, since the reply to `CSI 16 t` is part of it. Without a feed nothing is probed here: the Diagrams tab probes
+    /// when it first lists an image (see [`App::show_images`]), so a start does not query the terminal.
+    pub fn detect_terminal(&mut self) {
+        if self.browser_feed.is_some() {
+            let caps = self.browser_caps.unwrap_or_else(detect);
+            self.set_browser_view(browser_view(&self.panel, caps));
+            self.browser_cell = cell_px();
+        }
+    }
+
+    /// Sends the browser column's viewport once its size has settled (see [`ViewportSync`]): the picture's cells in
+    /// physical pixels at the cell size. Nothing is sent without a feed, and nothing while no column is drawn (the
+    /// column's size is taken from its last draw, so a resize or a show is sent a moment after it is drawn).
+    fn sync_viewport(&mut self, now: Instant) {
+        if self.browser_feed.is_none() {
+            return;
+        }
+        let want = self
+            .browser_drawn()
+            .then(|| self.browser().and_then(BrowserView::image_area))
+            .flatten()
+            .and_then(|area| browser::viewport_for(area, self.browser_cell, self.browser_dpr));
+        if let (Some(size), Some(feed)) = (self.viewport.observe(want, now), &self.browser_feed) {
+            feed.set_viewport(size.width, size.height, size.scale);
+        }
+        // The Diagrams tab's images need the same probe (once per process, see `detect`) unless images are off.
+        if self.panel.images != ImageMode::Off {
+            let caps = self.browser_caps.unwrap_or_else(detect);
+            self.set_image_caps(caps);
+        }
+    }
+
+    /// The kitty escapes the browser column queued while drawing: write them to the terminal after the frame is
+    /// flushed. `None` when nothing is queued.
+    pub fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
+        let mut out = self
+            .browser_mut()
+            .and_then(BrowserView::take_pending_write)
+            .unwrap_or_default();
+        out.extend(self.diagram_kitty_write().unwrap_or_default());
+        out.extend(self.git_graph_write().unwrap_or_default());
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// The Ctrl+T and Ctrl+O view switches.
+#[derive(Debug, Clone, Copy)]
+struct Toggles {
+    show_thinking: bool,
+    tools_expanded: bool,
+}
+
+/// The Browser view for `settings`, drawing on a terminal with `caps`.
+fn browser_view(settings: &PanelSettings, caps: Caps) -> BrowserView {
+    let mut view = BrowserView::with_caps(settings.images, caps);
+    view.set_auto_open(settings.auto_open_browser);
+    view.set_search_url(&settings.search_url);
+    view
+}

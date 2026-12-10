@@ -1,0 +1,24 @@
+[package]
+name = "spidair-config"
+description = "Config layer of the spidair engine: settings, auth, model registry, model and thinking resolution, compaction settings, platform paths (read-only, as Node spidair)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+spidair-budget = { path = "../spidair-budget" }
+spidair-hooks = { path = "../spidair-hooks" }
+spidair-models.workspace = true
+spidair-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+wiremock.workspace = true

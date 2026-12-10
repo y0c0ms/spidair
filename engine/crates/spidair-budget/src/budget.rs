@@ -1,0 +1,94 @@
+//! Run and session budgets: the two scopes a turn is metered in, and the check before each model request.
+
+use spidair_types::{ModelCost, Usage};
+
+use crate::limits::Limits;
+use crate::meter::{Kind, Meter, Notice, Status};
+
+/// Turn, token and cost meters for the current run and the whole session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Budget {
+    run: Meter,
+    session: Meter,
+}
+
+impl Budget {
+    /// A fresh budget: nothing spent in the session or the run.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a new run (a new user prompt): the run meter is reset, the session meter keeps its totals.
+    pub fn start_run(&mut self) {
+        self.run = Meter::default();
+    }
+
+    /// The meter of the current run.
+    pub fn run(&self) -> &Meter {
+        &self.run
+    }
+
+    /// The meter of the session.
+    pub fn session(&self) -> &Meter {
+        &self.session
+    }
+
+    /// Records one model response in both scopes and returns the warnings that are due, run first. The limits are
+    /// those of the run and of the session (see [`Limits::for_child`] for narrowed child limits).
+    pub fn on_turn(
+        &mut self,
+        usage: &Usage,
+        price: Option<&ModelCost>,
+        run_limits: &Limits,
+        session_limits: &Limits,
+    ) -> Vec<Notice> {
+        self.run.record_turn(usage, price);
+        self.session.record_turn(usage, price);
+        let mut out = Vec::new();
+        // The run meter starts at zero for each prompt, so the first cost-unknown turn of a run is the only one to say so.
+        if self.run.cost_unknown_turns() == 1 {
+            out.extend(unenforced_cost(run_limits, session_limits));
+        }
+        out.extend(self.run.take_new_warnings(run_limits));
+        out.extend(self.session.take_new_warnings(session_limits));
+        out
+    }
+
+    /// Checks both scopes before a model request. `Err` names the scope that is over its limit, and the request
+    /// must not be sent.
+    pub fn before_turn(&self, run_limits: &Limits, session_limits: &Limits) -> Result<(), String> {
+        for (scope, meter, limits) in [
+            ("run", &self.run, run_limits),
+            ("session", &self.session, session_limits),
+        ] {
+            if let Status::Exceeded(n) = meter.check(limits) {
+                return Err(format!("{scope} {}", n.message));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The notice that a cost limit cannot be enforced, when one is set for either scope.
+fn unenforced_cost(run_limits: &Limits, session_limits: &Limits) -> Option<Notice> {
+    let limit = run_limits.max_cost_usd.or(session_limits.max_cost_usd)?;
+    Some(Notice {
+        kind: Kind::Cost,
+        used: 0.0,
+        limit,
+        message: "budget: cost limit cannot be enforced: model has no price".to_owned(),
+    })
+}
+
+impl Budget {
+    /// What is left of `limits` in the run scope, for a child run (see [`Limits::for_child`]). An axis without a
+    /// limit stays unlimited; a spent axis is `Some(0)`, which [`Limits::validate`] rejects: a caller that hands
+    /// the remainder on must refuse to start the child while any axis is `Some(0)`.
+    pub fn remaining(&self, limits: &Limits) -> Limits {
+        Limits {
+            max_turns: limits.max_turns.map(|n| n.saturating_sub(self.run.turns())),
+            max_tokens: limits.max_tokens.map(|n| n.saturating_sub(self.run.tokens())),
+            max_cost_usd: limits.max_cost_usd.map(|n| (n - self.run.cost_usd()).max(0.0)),
+        }
+    }
+}

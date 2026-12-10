@@ -1,0 +1,22 @@
+---
+source: crates/spidair-tui/tests/it/resume_panel.rs
+expression: "screen_at(&mut app, 30)"
+---
+
+
+   ╭──────────────────────╮
+   │Resume  ⌕       3 of 3│
+   │──────────────────────│
+   │this 3 · all 5 · sync │
+   │› recov…  node00Main  │
+   │  test …  node00Main  │
+   │  probe               │
+   │                      │
+   │                      │
+   │                      │
+   │──────────────────────│
+   │esc close             │
+   ╰──────────────────────╯
+╭─ no-model › ⌂  › $0.000 ───╮
+│                            │
+╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - ───╯

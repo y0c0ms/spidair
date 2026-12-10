@@ -1,0 +1,511 @@
+//! One running program: pipes, reader/writer tasks, request and stream tables, UI bridge, exit handling.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+use spidair_proctree::ProcessTree;
+use spidair_types::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use super::wire::{expand_home, expand_path, str_of, ui_response};
+use super::{ExternalSpec, LoginUi, NotifyLevel, platform};
+
+/// How long the program gets to exit after its stdin closed, before its tree is killed.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Crash times of one provider, shared by its successive programs.
+pub(super) type Crashes = Arc<Mutex<VecDeque<Instant>>>;
+
+/// Why a request could not be made on this program.
+pub(super) enum Failure {
+    /// The program is stopping or gone; start another one.
+    Gone,
+    /// The request failed.
+    Failed(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+#[derive(Default)]
+struct Tables {
+    closed: bool,
+    stopping: bool,
+    last: Option<Instant>,
+    pending: HashMap<String, oneshot::Sender<Value>>,
+    streams: HashMap<String, mpsc::UnboundedSender<Value>>,
+    login_ui: Option<Arc<dyn LoginUi>>,
+    exit: Option<String>,
+}
+
+/// The shared side of a running program.
+pub(super) struct Shared {
+    name: String,
+    log_file: Option<std::path::PathBuf>,
+    tables: Mutex<Tables>,
+    tx: mpsc::UnboundedSender<String>,
+    stop: watch::Sender<bool>,
+    closed: watch::Sender<bool>,
+    ids: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    /// Appends `external <name>: <text>` to the log file (and the tracing log).
+    pub(super) fn log(&self, text: &str) {
+        tracing::debug!("external {}: {text}", self.name);
+        let Some(path) = &self.log_file else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "external {}: {text}", self.name);
+        }
+    }
+
+    /// A fresh request id with `prefix`.
+    pub(super) fn next_id(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.ids.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Sends one line; false when the program is gone.
+    pub(super) fn send(&self, msg: &Value) -> bool {
+        self.tx.send(format!("{msg}\n")).is_ok()
+    }
+
+    /// True while new requests can be made.
+    pub(super) fn usable(&self) -> bool {
+        let t = lock(&self.tables);
+        !t.closed && !t.stopping
+    }
+
+    /// Why the program ended (`exited unexpectedly (...)` or `was stopped`).
+    pub(super) fn exit_text(&self) -> String {
+        lock(&self.tables)
+            .exit
+            .clone()
+            .unwrap_or_else(|| "is not running".into())
+    }
+
+    /// The error for a program that went away.
+    pub(super) fn exited_error(&self, retryable: bool) -> Error {
+        Error::provider(
+            None,
+            format!("external provider {} {}", self.name, self.exit_text()),
+            retryable,
+        )
+    }
+
+    /// Asks the program to stop: stdin closes, then its tree is killed after the grace period.
+    pub(super) fn request_stop(&self) {
+        lock(&self.tables).stopping = true;
+        let _ = self.stop.send(true);
+    }
+
+    /// Resolves when the program has exited and its tables are cleared.
+    pub(super) async fn wait_closed(&self, limit: Duration) {
+        let mut rx = self.closed.subscribe();
+        let _ = tokio::time::timeout(limit, rx.wait_for(|c| *c)).await;
+    }
+
+    /// Registers a request id; the guard forgets it.
+    fn add_pending(self: &Arc<Self>, id: &str) -> Result<(oneshot::Receiver<Value>, Forget), Failure> {
+        let (tx, rx) = oneshot::channel();
+        let mut t = lock(&self.tables);
+        if t.closed || t.stopping {
+            return Err(Failure::Gone);
+        }
+        t.pending.insert(id.to_owned(), tx);
+        t.last = Some(Instant::now());
+        Ok((
+            rx,
+            Forget {
+                shared: self.clone(),
+                id: id.to_owned(),
+                stream: false,
+            },
+        ))
+    }
+
+    /// Registers a stream; events of `request_id` arrive on the receiver until the guard drops.
+    pub(super) fn add_stream(
+        self: &Arc<Self>,
+        request_id: &str,
+    ) -> Result<(mpsc::UnboundedReceiver<Value>, Forget), Failure> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut t = lock(&self.tables);
+        if t.closed || t.stopping {
+            return Err(Failure::Gone);
+        }
+        t.streams.insert(request_id.to_owned(), tx);
+        t.last = Some(Instant::now());
+        Ok((
+            rx,
+            Forget {
+                shared: self.clone(),
+                id: request_id.to_owned(),
+                stream: true,
+            },
+        ))
+    }
+
+    /// Sends `{type: kind, id, ..extra}` and waits for the answer line (a `response` or `login_done`).
+    pub(super) async fn request(
+        self: &Arc<Self>,
+        kind: &str,
+        extra: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Failure> {
+        let id = self.next_id("r");
+        let (rx, _forget) = self.add_pending(&id)?;
+        let mut msg = Map::new();
+        msg.insert("type".into(), json!(kind));
+        msg.insert("id".into(), json!(id));
+        if let Value::Object(more) = extra {
+            msg.extend(more);
+        }
+        if !self.send(&Value::Object(msg)) {
+            return Err(Failure::Gone);
+        }
+        let answer = match timeout {
+            Some(limit) => {
+                let Ok(a) = tokio::time::timeout(limit, rx).await else {
+                    let secs = limit.as_secs();
+                    let msg = format!(
+                        "external provider {} gave no answer to {kind} within {secs} s",
+                        self.name
+                    );
+                    return Err(Error::provider(None, msg, false).into());
+                };
+                a
+            }
+            None => rx.await,
+        };
+        answer.map_err(|_| Failure::Failed(self.exited_error(false)))
+    }
+
+    /// Makes `ui` the target of the program's dialog requests until the guard drops; one sign-in at a time.
+    pub(super) fn begin_login(self: &Arc<Self>, ui: Arc<dyn LoginUi>) -> Result<LoginGuard, Error> {
+        let mut t = lock(&self.tables);
+        if t.login_ui.is_some() {
+            return Err(Error::provider(
+                None,
+                format!("{} already has a login in progress", self.name),
+                false,
+            ));
+        }
+        t.login_ui = Some(ui);
+        Ok(LoginGuard(self.clone()))
+    }
+
+    fn take_pending(&self, id: &str) -> Option<oneshot::Sender<Value>> {
+        let mut t = lock(&self.tables);
+        t.last = Some(Instant::now());
+        t.pending.remove(id)
+    }
+
+    fn route(&self, request_id: &str, line: Value) -> bool {
+        lock(&self.tables)
+            .streams
+            .get(request_id)
+            .is_some_and(|tx| tx.send(line).is_ok())
+    }
+
+    /// Marks the program gone and drops everything waiting on it.
+    fn finish(&self, exit: String) {
+        {
+            let mut t = lock(&self.tables);
+            t.closed = true;
+            t.exit = Some(exit);
+            t.pending.clear();
+            t.streams.clear();
+            t.login_ui = None;
+        }
+        let _ = self.closed.send(true);
+    }
+
+    /// Stops the program when nothing was in flight for `idle`. Returns the time to wait before checking again.
+    fn idle_check(&self, idle: Duration) -> Option<Duration> {
+        let mut t = lock(&self.tables);
+        if t.closed || t.stopping {
+            return None;
+        }
+        let busy = !t.pending.is_empty() || !t.streams.is_empty();
+        let left = match t.last {
+            Some(last) if !busy => idle.saturating_sub(last.elapsed()),
+            _ => idle,
+        };
+        if left.is_zero() {
+            t.stopping = true;
+            drop(t);
+            let _ = self.stop.send(true);
+            return None;
+        }
+        Some(left)
+    }
+}
+
+/// Forgets a pending request or a stream when dropped.
+pub(super) struct Forget {
+    shared: Arc<Shared>,
+    id: String,
+    stream: bool,
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        let mut t = lock(&self.shared.tables);
+        t.last = Some(Instant::now());
+        if self.stream {
+            t.streams.remove(&self.id);
+        } else {
+            t.pending.remove(&self.id);
+        }
+    }
+}
+
+/// Ends a sign-in's claim on the UI when dropped.
+pub(super) struct LoginGuard(Arc<Shared>);
+
+impl Drop for LoginGuard {
+    fn drop(&mut self) {
+        lock(&self.0.tables).login_ui = None;
+    }
+}
+
+/// Starts the program of `spec`. Nothing is sent yet.
+pub(super) fn spawn(spec: &ExternalSpec, crashes: Crashes) -> Result<Arc<Shared>, Error> {
+    let mut cmd = Command::new(expand_home(&spec.command));
+    cmd.args(spec.args.iter().map(|a| expand_home(a)))
+        .envs(&spec.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(expand_path(cwd));
+    }
+    platform::prepare(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        Error::provider(
+            None,
+            format!("external provider {}: cannot start {:?}: {e}", spec.name, spec.command),
+            false,
+        )
+    })?;
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err(Error::provider(
+            None,
+            format!("external provider {}: no pipes", spec.name),
+            false,
+        ));
+    };
+    // Right after the spawn, with no await between them: the tree owns the child.
+    let tree = ProcessTree::assign(child.id());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        name: spec.name.clone(),
+        log_file: spec.log_file.as_deref().map(expand_path),
+        tables: Mutex::new(Tables::default()),
+        tx,
+        stop: watch::channel(false).0,
+        closed: watch::channel(false).0,
+        ids: AtomicU64::new(0),
+    });
+    tokio::spawn(write_stdin(rx, stdin, shared.stop.subscribe()));
+    let reader = tokio::spawn(read_stdout(shared.clone(), stdout));
+    let errors = tokio::spawn(read_stderr(shared.clone(), stderr));
+    tokio::spawn(wait_exit(child, tree, shared.clone(), reader, errors, crashes));
+    tokio::spawn(watch_idle(shared.clone(), spec.idle_timeout));
+    Ok(shared)
+}
+
+async fn write_stdin(mut rx: mpsc::UnboundedReceiver<String>, mut stdin: ChildStdin, mut stop: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            line = rx.recv() => {
+                let Some(line) = line else { break };
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            _ = stop.changed() => break,
+        }
+    }
+}
+
+async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        dispatch(&shared, line.trim());
+    }
+}
+
+async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        shared.log(&line);
+    }
+}
+
+fn dispatch(shared: &Arc<Shared>, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        shared.log(&format!("stdout is not protocol: {line}"));
+        return;
+    };
+    let id = |key: &str| obj.get(key).and_then(Value::as_str).map(str::to_owned);
+    match obj.get("type").and_then(Value::as_str) {
+        Some("response" | "login_done") => {
+            if let Some(tx) = id("id").and_then(|i| shared.take_pending(&i)) {
+                let _ = tx.send(Value::Object(obj));
+            }
+        }
+        Some("extension_ui_request") => ui_request(shared, &obj),
+        _ => match id("requestId") {
+            // Events of a cancelled or unknown request find no stream and are dropped.
+            Some(rid) => {
+                shared.route(&rid, Value::Object(obj));
+            }
+            None => shared.log(&format!("stdout is not protocol: {line}")),
+        },
+    }
+}
+
+/// Answers or forwards one `extension_ui_request`.
+fn ui_request(shared: &Arc<Shared>, req: &Map<String, Value>) {
+    let (Some(id), Some(method)) = (str_of(req, "id"), str_of(req, "method")) else {
+        shared.log("extension_ui_request without id or method");
+        return;
+    };
+    let ui = lock(&shared.tables).login_ui.clone();
+    let title = str_of(req, "title").unwrap_or_default();
+    let Some(ui) = ui else {
+        if matches!(method.as_str(), "select" | "input") {
+            shared.send(&ui_response(&id, None));
+        }
+        return;
+    };
+    let shared = shared.clone();
+    match method.as_str() {
+        "select" => {
+            let options = match req.get("options") {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                _ => Vec::new(),
+            };
+            tokio::spawn(async move {
+                let answer = ui.select(title, options).await;
+                shared.send(&ui_response(&id, answer));
+            });
+        }
+        "input" => {
+            let placeholder = str_of(req, "placeholder");
+            let masked = req.get("masked").and_then(Value::as_bool).unwrap_or(false);
+            tokio::spawn(async move {
+                let answer = ui.input(title, placeholder, masked).await;
+                shared.send(&ui_response(&id, answer));
+            });
+        }
+        "open_url" => ui.open_url(str_of(req, "url").unwrap_or_default(), str_of(req, "title")),
+        "notify" => {
+            let level = match str_of(req, "notifyType").as_deref() {
+                Some("warning") => NotifyLevel::Warning,
+                Some("error") => NotifyLevel::Error,
+                _ => NotifyLevel::Info,
+            };
+            ui.notify(str_of(req, "message").unwrap_or_default(), level);
+        }
+        other => shared.log(&format!("unknown ui method {other}")),
+    }
+}
+
+/// Waits for the child to exit; after a stop request it gets [`GRACE`], then its tree is killed.
+async fn reap(child: &mut Child, tree: &ProcessTree, shared: &Shared) -> String {
+    let pid = child.id();
+    let mut stop = shared.stop.subscribe();
+    let status = tokio::select! {
+        s = child.wait() => s,
+        _ = stop.changed() => {
+            let graceful = tokio::time::timeout(GRACE, child.wait()).await;
+            if let Ok(s) = graceful {
+                s
+            } else {
+                if let Some(pid) = pid {
+                    platform::kill_tree(pid, tree).await;
+                }
+                child.wait().await
+            }
+        },
+    };
+    status.map_or_else(|e| e.to_string(), |s| s.to_string())
+}
+
+/// Owns the child: reaps it, then fails everything still waiting on it.
+async fn wait_exit(
+    mut child: Child,
+    mut tree: ProcessTree,
+    shared: Arc<Shared>,
+    mut reader: JoinHandle<()>,
+    errors: JoinHandle<()>,
+    crashes: Crashes,
+) {
+    let pid = child.id();
+    let status = reap(&mut child, &tree, &shared).await;
+    // The child ended on its own (no stop request was issued): release the tree so a provider that exited leaving
+    // helpers behind keeps them running, exactly as on unix (nothing fires killpg then). The stop request and the
+    // leftover-pipe kill below own the tree's end instead and do not release it.
+    if !lock(&shared.tables).stopping {
+        tree.release();
+    }
+    // A grandchild may keep the pipe open: end the tree, then stop reading.
+    if tokio::time::timeout(Duration::from_millis(500), &mut reader)
+        .await
+        .is_err()
+    {
+        if let Some(pid) = pid {
+            platform::kill_tree(pid, &tree).await;
+        }
+        reader.abort();
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(500), errors).await;
+    if lock(&shared.tables).stopping {
+        shared.finish("was stopped".into());
+        return;
+    }
+    let now = Instant::now();
+    let mut c = lock(&crashes);
+    c.push_back(now);
+    c.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+    drop(c);
+    shared.log(&format!("exited unexpectedly ({status})"));
+    shared.finish(format!("exited unexpectedly ({status})"));
+}
+
+async fn watch_idle(shared: Arc<Shared>, idle: Duration) {
+    let mut closed = shared.closed.subscribe();
+    let mut wait = idle;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = closed.changed() => return,
+        }
+        match shared.idle_check(idle) {
+            Some(left) => wait = left,
+            None => return,
+        }
+    }
+}

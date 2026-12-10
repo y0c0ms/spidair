@@ -1,0 +1,5 @@
+---
+source: crates/spidair-tui/tests/it/find_bar.rs
+expression: "bar_row_in(&mut app, 26)"
+---
+⌕ needle         1/2  ^  v

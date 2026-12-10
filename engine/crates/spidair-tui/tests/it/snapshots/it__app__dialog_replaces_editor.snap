@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/tests/it/app.rs
+expression: "screen(&mut app, 100, 30)"
+---
+ ● job job-1 finished                                                 ░║  ◇ Diagrams  ◉  ◇  ▤  +5 »
+   Summary: 42 tests run: 42 passed, 0 skipped                        ░║ ───────────────────────────
+                                                                      ░║ [image: image/png, 70 B] ·
+ Workspace overview                                                   ░║
+                                                                      ░║
+ The engine is a Cargo workspace with seven crates:                   ░║
+                                                                      ░║
+ - spidair-types: the shared contract (messages, events)              ░║
+ - spidair-tui: this terminal UI                                      ░║
+ - spidair-agent, spidair-provider, spidair-tools: still stubs        ░║
+                                                                      ░║
+ The logo is a single pixel. All 42 tests passed in the background    ░║
+ job:                                                                 █║
+                                                                      █║
+   cargo nextest run                                                  █║
+   # Summary: 42 tests run: 42 passed                                 █║
+ ────────────────────────────────────                                 █║
+                                                                      █║ ←/→ other diagrams · o ope…
+ See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █║ ───────────────────────────
+ for the plan.                                                        █║ alt+0 focus · alt+1-9 tabs…
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Select model
+
+ → claude-sonnet-4-5
+   gpt-5
+
+ ↑↓ navigate  type filter  enter select  esc cancel
+
+────────────────────────────────────────────────────────────────────────────────────────────────────

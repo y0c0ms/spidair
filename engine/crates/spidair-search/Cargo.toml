@@ -1,0 +1,45 @@
+[package]
+name = "spidair-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Off by default: chromiumoxide and chromiumoxide_cdp are the heaviest compiles in the workspace, so workspace builds
+# skip them unless `gemini` is enabled (the spidair release binary enables it: `cargo build --release --features gemini`).
+[features]
+default = []
+gemini = ["dep:chromiumoxide"]
+
+[dependencies]
+spidair-types.workspace = true
+# The SSE decoder of the streaming providers (`spidair_provider::sse`): the Codex answer arrives as server-sent
+# events, the same framing.
+spidair-provider.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
+reqwest.workspace = true
+dom_smoothie.workspace = true
+dom_query.workspace = true
+htmd.workspace = true
+chromiumoxide = { workspace = true, optional = true }
+futures = { workspace = true, features = ["async-await"] }
+lopdf.workspace = true
+strsim.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+wiremock.workspace = true
+
+# Gemini-only example: without the `gemini` feature it is not built (the gemini_live test is gated in tests/it/main.rs).
+[[example]]
+name = "gemini_bench"
+required-features = ["gemini"]

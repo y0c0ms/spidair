@@ -1,0 +1,122 @@
+//! Upgrades version 1 and 2 session files to version 3 in place, like Pi's `migrateToCurrentVersion` followed
+//! by `_rewriteFile`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+use spidair_types::Result;
+use spidair_types::ids::new_entry_id_unique;
+
+use crate::entry::CURRENT_VERSION;
+
+/// v1 -> v2: entries get ids and form a chain; compactions point at the first kept entry by id.
+fn v1_to_v2(entries: &mut [Value]) {
+    let mut ids = HashSet::new();
+    let mut prev: Option<String> = None;
+    for i in 0..entries.len() {
+        if entries[i]["type"] == "session" {
+            entries[i]["version"] = 2.into();
+            continue;
+        }
+        let id = new_entry_id_unique(|id| ids.contains(id));
+        ids.insert(id.clone());
+        let kept = entries[i]
+            .get("firstKeptEntryIndex")
+            .and_then(Value::as_u64)
+            .and_then(|k| usize::try_from(k).ok())
+            .filter(|_| entries[i]["type"] == "compaction")
+            .and_then(|k| entries.get(k))
+            .filter(|t| t["type"] != "session")
+            .and_then(|t| t.get("id").cloned());
+        let entry = &mut entries[i];
+        entry["id"] = id.clone().into();
+        entry["parentId"] = prev.map_or(Value::Null, Value::String);
+        if entry["type"] == "compaction" && entry.get("firstKeptEntryIndex").is_some_and(Value::is_u64) {
+            if let Some(kept) = kept {
+                entry["firstKeptEntryId"] = kept;
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("firstKeptEntryIndex");
+            }
+        }
+        prev = Some(id);
+    }
+}
+
+/// v2 -> v3: the `hookMessage` role became `custom`.
+fn v2_to_v3(entries: &mut [Value]) {
+    for entry in entries {
+        if entry["type"] == "session" {
+            entry["version"] = CURRENT_VERSION.into();
+        } else if entry["type"] == "message" && entry["message"]["role"] == "hookMessage" {
+            entry["message"]["role"] = "custom".into();
+        }
+    }
+}
+
+/// Migrates the file at `path` written with format `version` and rewrites it. Lines that are not JSON objects
+/// (garbage, skipped by the reader) are kept verbatim; blank lines are dropped.
+pub(crate) fn migrate_file(path: &Path, version: u64) -> Result<()> {
+    let bytes = fs::read(path)?;
+    // Per line: `None` for an entry (migrated below), `Some(bytes)` for a line kept as it is.
+    let mut raw: Vec<Option<&[u8]>> = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(v) if v.is_object() => {
+                entries.push(v);
+                raw.push(None);
+            }
+            _ => raw.push(Some(line)),
+        }
+    }
+    if version < 2 {
+        v1_to_v2(&mut entries);
+    }
+    v2_to_v3(&mut entries);
+    let mut migrated = entries.iter();
+    let mut out = Vec::with_capacity(bytes.len() + raw.len());
+    for line in raw {
+        match line {
+            Some(kept) => out.extend_from_slice(kept),
+            None => {
+                if let Some(entry) = migrated.next() {
+                    serde_json::to_writer(&mut out, entry)?;
+                }
+            }
+        }
+        out.push(b'\n');
+    }
+    fs::write(path, out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v1_gets_ids_chain_and_kept_ids() {
+        let mut e = vec![
+            json!({"type": "session", "id": "s"}),
+            json!({"type": "message", "message": {"role": "user", "content": "a", "timestamp": 1}}),
+            json!({"type": "message", "message": {"role": "hookMessage", "content": "b", "timestamp": 2}}),
+            json!({"type": "compaction", "summary": "x", "firstKeptEntryIndex": 2, "tokensBefore": 5}),
+        ];
+        v1_to_v2(&mut e);
+        v2_to_v3(&mut e);
+        assert_eq!(e[0]["version"], 3);
+        assert_eq!(e[1]["parentId"], Value::Null);
+        assert_eq!(e[2]["parentId"], e[1]["id"]);
+        assert_eq!(e[3]["parentId"], e[2]["id"]);
+        assert_eq!(e[3]["firstKeptEntryId"], e[2]["id"]);
+        assert!(e[3].get("firstKeptEntryIndex").is_none());
+        assert_eq!(e[2]["message"]["role"], "custom");
+    }
+}

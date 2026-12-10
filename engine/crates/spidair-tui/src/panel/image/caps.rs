@@ -1,0 +1,271 @@
+//! Which image protocol the terminal speaks: kitty graphics and sixel, from the environment and from the terminal's
+//! own replies to a query.
+//!
+//! The query is [`QUERY`]: a kitty graphics query, the cell size request `CSI 16 t`, then a DA1 request. Terminals
+//! answer in order, so a kitty reply before the DA1 reply means kitty graphics works; DA1 lists sixel as attribute `4`;
+//! the `CSI 16 t` reply gives the cell size in pixels ([`probed_cell_px`]). The reply is read with a timeout; without a
+//! reply (no terminal, a terminal that stays silent) the environment decides kitty.
+
+use std::sync::OnceLock;
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, then DA1.
+pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+/// How long the query waits for the terminal's reply.
+const TIMEOUT: Duration = Duration::from_millis(300);
+
+/// What the terminal can draw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// Kitty graphics protocol.
+    pub kitty: bool,
+    /// Sixel graphics (detected; drawn with the half-block fallback).
+    pub sixel: bool,
+    /// Colours beyond the monochrome text: the environment has no `NO_COLOR` and no `dumb` terminal.
+    pub color: bool,
+}
+
+/// The cell size the terminal reported to the query (`CSI 16 t`), as (width, height) in pixels; `None` when there was no
+/// reply to it. Set once by [`detect`].
+static PROBED_CELL: OnceLock<Option<(u16, u16)>> = OnceLock::new();
+
+/// The cell size in pixels the terminal reported to [`QUERY`], or `None` when [`detect`] has not run or got no reply.
+pub fn probed_cell_px() -> Option<(u16, u16)> {
+    PROBED_CELL.get().copied().flatten()
+}
+
+/// Parses the reply to `CSI 16 t`, `ESC [ 6 ; height ; width t`, to (width, height) in pixels. `None` without such a
+/// reply, with a non-number, or with a zero side.
+pub fn parse_cell_size(reply: &[u8]) -> Option<(u16, u16)> {
+    let at = find(reply, b"\x1b[6;")?;
+    let (height, rest) = take_number(&reply[at + 4..])?;
+    let (width, rest) = take_number(rest.strip_prefix(b";")?)?;
+    (rest.first() == Some(&b't') && width > 0 && height > 0).then_some((width, height))
+}
+
+/// The leading decimal number of `s` and the bytes after it; `None` without digits or beyond `u16`.
+fn take_number(s: &[u8]) -> Option<(u16, &[u8])> {
+    let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let value = std::str::from_utf8(&s[..n]).ok()?.parse::<u16>().ok()?;
+    Some((value, &s[n..]))
+}
+
+/// What the environment says before any query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvHint {
+    /// `TERM` is `xterm-kitty`, or `KITTY_WINDOW_ID` is set, or `TERM_PROGRAM` is ghostty, `WezTerm` or `herdr`, or
+    /// `HERDR_ENV` is `1`. herdr draws a pane's kitty graphics on its outer terminal (its `kitty_graphics` option, on by
+    /// default), and its panes keep `TERM=xterm-256color`, so the name alone does not show it.
+    pub kitty: bool,
+    /// Colours are wanted and the terminal is not `dumb`.
+    pub color: bool,
+}
+
+/// Reads the environment through `get` (a closure over the real environment in production, a map in tests).
+pub fn env_hint(get: impl Fn(&str) -> Option<String>) -> EnvHint {
+    let term = get("TERM");
+    let kitty = term.as_deref() == Some("xterm-kitty")
+        || get("KITTY_WINDOW_ID").is_some()
+        || matches!(get("TERM_PROGRAM").as_deref(), Some("ghostty" | "WezTerm" | "herdr"))
+        || get("HERDR_ENV").as_deref() == Some("1");
+    let color = get("NO_COLOR").is_none() && term.as_deref() != Some("dumb");
+    EnvHint { kitty, color }
+}
+
+/// Parses the terminal's reply bytes to [`QUERY`]. The colour flag stays `false`: it comes from the environment.
+pub fn parse_reply(reply: &[u8]) -> Caps {
+    let da1 = find_da1(reply);
+    let kitty = find(reply, b"\x1b_G").is_some_and(|at| da1.is_none_or(|(end, _)| at < end));
+    let sixel = da1.is_some_and(|(_, params)| params.split(|&b| b == b';').any(|p| p == b"4"));
+    Caps {
+        kitty,
+        sixel,
+        color: false,
+    }
+}
+
+/// The terminal's image capabilities, probed once per process. Run it while the terminal is in raw mode: in
+/// cooked mode the reply waits for a newline, the probe times out and the environment decides.
+pub fn detect() -> Caps {
+    static CAPS: OnceLock<Caps> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let hint = env_hint(|key| std::env::var(key).ok());
+        match query_tty(TIMEOUT) {
+            Some(reply) => {
+                PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
+                Caps {
+                    color: hint.color,
+                    ..parse_reply(&reply)
+                }
+            }
+            None => Caps {
+                kitty: hint.kitty,
+                sixel: false,
+                color: hint.color,
+            },
+        }
+    })
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The first DA1 reply `ESC [ ? params c`: its position and its params.
+fn find_da1(reply: &[u8]) -> Option<(usize, &[u8])> {
+    let mut from = 0;
+    while let Some(at) = find(&reply[from..], b"\x1b[?") {
+        let start = from + at;
+        let body = &reply[start + 3..];
+        let n = body.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+        if body.get(n) == Some(&b'c') {
+            return Some((start, &body[..n]));
+        }
+        from = start + 1;
+    }
+    None
+}
+
+/// Writes [`QUERY`] to the controlling terminal and returns the reply up to DA1, or `None` when there is no terminal
+/// or no reply within `timeout`. The reader thread stops on DA1 itself, so it does not read past the reply; a
+/// terminal that never answers leaves it blocked on the next read (the one stray keystroke risk, documented).
+#[cfg(unix)]
+fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    tty.write_all(QUERY).ok()?;
+    tty.flush().ok()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 256];
+        while find_da1(&reply).is_none() {
+            match tty.read(&mut chunk) {
+                Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        // The receiver may have timed out already; the reply is then dropped.
+        let _ = tx.send(reply);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(reply) if !reply.is_empty() => Some(reply),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn query_tty(_timeout: Duration) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kitty_reply_before_da1_with_sixel() {
+        let caps = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c");
+        assert_eq!(
+            caps,
+            Caps {
+                kitty: true,
+                sixel: true,
+                color: false
+            }
+        );
+    }
+
+    #[test]
+    fn sixel_only_without_kitty_reply() {
+        let caps = parse_reply(b"\x1b[?62;4c");
+        assert_eq!(
+            caps,
+            Caps {
+                kitty: false,
+                sixel: true,
+                color: false
+            }
+        );
+    }
+
+    #[test]
+    fn plain_da1_is_none() {
+        assert_eq!(parse_reply(b"\x1b[?62;22c"), Caps::default());
+        assert_eq!(parse_reply(b""), Caps::default());
+        assert_eq!(parse_reply(b"\x1b[?6"), Caps::default(), "unfinished DA1 reply");
+    }
+
+    #[test]
+    fn kitty_reply_after_da1_does_not_count() {
+        let caps = parse_reply(b"\x1b[?62c\x1b_Gi=31;OK\x1b\\");
+        assert!(!caps.kitty);
+    }
+
+    #[test]
+    fn kitty_reply_without_da1_counts() {
+        assert!(parse_reply(b"\x1b_Gi=31;OK\x1b\\").kitty);
+    }
+
+    #[test]
+    fn da1_skips_non_matching_escapes() {
+        // A stray `ESC [ ?` that is not a DA1 reply (letters, not params) is passed over.
+        let caps = parse_reply(b"\x1b[?25h\x1b[?4c");
+        assert!(caps.sixel);
+    }
+
+    #[test]
+    fn query_asks_the_cell_size_before_da1() {
+        assert!(QUERY.ends_with(b"\x1b[16t\x1b[c"), "CSI 16 t then DA1 last");
+    }
+
+    #[test]
+    fn cell_size_reply_is_height_then_width() {
+        assert_eq!(parse_cell_size(b"\x1b[6;40;20t"), Some((20, 40)));
+        // The reply comes between the kitty reply and DA1, and parses next to them.
+        let reply = b"\x1b_Gi=31;OK\x1b\\\x1b[6;32;16t\x1b[?62;4c";
+        assert_eq!(parse_cell_size(reply), Some((16, 32)));
+        assert!(parse_reply(reply).kitty && parse_reply(reply).sixel);
+    }
+
+    #[test]
+    fn cell_size_reply_refuses_what_is_not_a_size() {
+        assert_eq!(parse_cell_size(b""), None);
+        assert_eq!(parse_cell_size(b"\x1b[?62c"), None, "DA1 only");
+        assert_eq!(parse_cell_size(b"\x1b[6;0;20t"), None, "zero height");
+        assert_eq!(parse_cell_size(b"\x1b[6;40;0t"), None, "zero width");
+        assert_eq!(parse_cell_size(b"\x1b[6;40;20"), None, "no final t");
+        assert_eq!(parse_cell_size(b"\x1b[6;;20t"), None, "no height");
+        assert_eq!(parse_cell_size(b"\x1b[6;70000;20t"), None, "beyond u16");
+    }
+
+    #[test]
+    fn env_hint_reads_kitty_and_colour() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
+        };
+        assert_eq!(
+            env_hint(env(&[("TERM", "xterm-kitty")])),
+            EnvHint {
+                kitty: true,
+                color: true
+            }
+        );
+        assert!(env_hint(env(&[("KITTY_WINDOW_ID", "3")])).kitty);
+        assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")])).kitty);
+        assert!(env_hint(env(&[("TERM_PROGRAM", "WezTerm")])).kitty);
+        assert!(!env_hint(env(&[("TERM_PROGRAM", "Apple_Terminal")])).kitty);
+        // herdr: the pane's env (TERM stays xterm-256color there).
+        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")])).kitty);
+        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("HERDR_ENV", "1")])).kitty);
+        assert!(!env_hint(env(&[("HERDR_ENV", "0")])).kitty);
+        assert!(!env_hint(env(&[("TERM", "dumb")])).color);
+        assert!(!env_hint(env(&[("NO_COLOR", "1")])).color);
+    }
+}

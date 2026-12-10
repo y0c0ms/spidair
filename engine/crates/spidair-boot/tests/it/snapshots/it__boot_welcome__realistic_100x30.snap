@@ -1,0 +1,26 @@
+---
+source: crates/spidair-boot/tests/it/boot_welcome.rs
+expression: "text(&painted(100, 30, &realistic()))"
+---
+ ##################################   s p i d a i r
+ ##################################   ─────────────
+ ##################################   v0.1.0  ·  claude-opus-4-1
+ ##################################   3 extensions  ·  2 context files
+ ##################################
+ ##################################   /hotkeys  ·  ctrl+p model  ·  esc interrupt  ·  alt+\ panel
+ ##################################
+ ##################################   ─ Usage  cached 4m ──────────────────────────────────────────
+ ##################################   Anthropic
+ ##################################   5h ██████░░░░░░░░  40% 4h 36m
+ ##################################   wk ██░░░░░░░░░░░░  12% 6d 15h
+ ##################################   mo ··············    —
+ ##################################   OpenAI
+ ##################################   balance $4.20
+ ##################################
+ ─ Resume ──────────────────────────────────────   ─ Todo  2/5 done ───────────────────────────────
+ alt+1 fix the boot scene timing                   ◐ wire the welcome into the app
+       2m · claude-opus-4-1                        ○ snapshot review
+ alt+2 how does the parser handle nested lists?    ○ check the small terminal fallback
+       3h · gpt-5
+ alt+3 usage cache refactor
+       2d · claude-sonnet-4

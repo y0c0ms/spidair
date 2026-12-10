@@ -1,0 +1,14 @@
+---
+source: crates/spidair-tui/src/panel/side/homelab_tests.rs
+expression: text
+---
+║  1·▦ Homelab                                         ▦  » 
+║ ──────────────────────────────────────────────────────────
+║ Homelab · Prometheus unreachable                          
+║ Prometheus unreachable                                    
+║ error sending request for url (http://192.0.2.178:30090/a…
+║ the WireGuard tunnel or the Prometheus may be down        
+║ tried 1m ago · r retries now                              
+║ enter details · r refresh · o Grafana                     
+║ ──────────────────────────────────────────────────────────
+║ esc back to prompt · alt+1-9 tabs · alt+\ hide

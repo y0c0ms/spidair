@@ -1,0 +1,17 @@
+---
+source: crates/spidair-tui/src/panel/side/browser.rs
+assertion_line: 560
+expression: text(&buf)
+---
+            ║  ⊕ Browser       ⊕  »
+            ║ ──────────────────────
+            ║  ←  →  ↻  ⌖   http…tui
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ ▀▀▀▀▀▀▀▀▀▀▀▀
+            ║ p/F6 url · ctrl+l in …
+            ║ ──────────────────────
+            ║ alt+0 focus · alt+1-9…

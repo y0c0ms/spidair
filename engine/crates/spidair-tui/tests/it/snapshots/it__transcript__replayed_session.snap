@@ -1,0 +1,26 @@
+---
+source: crates/spidair-tui/tests/it/transcript.rs
+expression: "screen(&mut t, 80, 60)"
+---
+
+
+ ❯ Create a file hello.txt in the current directory containing exactly the word
+ hi, then print its content with a command.
+
+
+ · thought · The user wants me to create a file hello.txt in current… · ctrl+t
+
+ ╭─ ● bash  $ printf 'hi' > hello.txt && cat hello.txt ────────────────────────╮
+ │ hi                                                                          │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ · thought · The file was created and cat printed "hi". · ctrl+t
+
+ Created hello.txt containing exactly hi and printed it:
+
+   hi
+ ────
+
+ Note: the file has no trailing newline — it contains exactly the three
+ characters h, i (i.e., the word hi). If you want a trailing newline, I can add
+ one.

@@ -1,0 +1,192 @@
+{
+  "runId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+  "toolCallId": "toolu_01BFdNoVqFAfJq2WLABoyfq3",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21.jsonl",
+  "completionOwnerId": "180f65ac-d51a-45f3-963e-94a1d1c8278e",
+  "mode": "workflow",
+  "state": "stopped",
+  "startedAt": 1795895225567,
+  "lastUpdate": 1795900051832,
+  "cwd": "/home/user/ops-folder12",
+  "sessionRoot": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21",
+  "pid": 3860315,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "steps": [
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md fi...",
+      "label": "task-1",
+      "workflowKey": "task-1",
+      "parentWorkflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+      "status": "running",
+      "startedAt": 1795895226167,
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/e529a862-ac05-4c8a-bb01-b7ccff9b037c/run-0/session.jsonl",
+      "async": true,
+      "runId": "e529a862-ac05-4c8a-bb01-b7ccff9b037c"
+    },
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md, d...",
+      "label": "task-2",
+      "workflowKey": "task-2",
+      "parentWorkflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+      "status": "running",
+      "startedAt": 1795895226168,
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/7bae5b42-3384-42e5-9669-350cf6dea35d/run-0/session.jsonl",
+      "async": true,
+      "runId": "7bae5b42-3384-42e5-9669-350cf6dea35d"
+    },
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Repo y0c0ms/spidair (Node harness). ~/projects/yoc-harnes...",
+      "label": "task-3",
+      "workflowKey": "task-3",
+      "parentWorkflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+      "status": "running",
+      "startedAt": 1795895226168,
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/e87c13d6-7158-4787-856c-a55492f36131/run-0/session.jsonl",
+      "async": true,
+      "runId": "e87c13d6-7158-4787-856c-a55492f36131"
+    },
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: RESEARCH ONLY: write a decision document, change no code ...",
+      "label": "task-4",
+      "workflowKey": "task-4",
+      "parentWorkflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+      "status": "completed",
+      "startedAt": 1795895226169,
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/9cea2160-b34b-437b-978a-509637324358/run-0/session.jsonl",
+      "async": true,
+      "runId": "9cea2160-b34b-437b-978a-509637324358",
+      "durationMs": 1282888,
+      "tokens": {
+        "input": 34,
+        "output": 70824,
+        "total": 70858
+      },
+      "turnCount": 16
+    }
+  ],
+  "workflow": {
+    "trace": [
+      {
+        "operation": "run",
+        "key": "task-1",
+        "state": "started",
+        "agent": "spidair-lead"
+      },
+      {
+        "operation": "run",
+        "key": "task-2",
+        "state": "started",
+        "agent": "spidair-lead"
+      },
+      {
+        "operation": "run",
+        "key": "task-3",
+        "state": "started",
+        "agent": "spidair-lead"
+      },
+      {
+        "operation": "run",
+        "key": "task-4",
+        "state": "started",
+        "agent": "spidair-lead"
+      },
+      {
+        "operation": "run",
+        "key": "task-4",
+        "state": "completed",
+        "durationMs": 1282888,
+        "agent": "spidair-lead",
+        "runId": "9cea2160-b34b-437b-978a-509637324358"
+      },
+      {
+        "operation": "run",
+        "key": "task-1",
+        "state": "stopped",
+        "agent": "spidair-lead",
+        "error": "Workflow stopped because the extension session was replaced or reloaded."
+      },
+      {
+        "operation": "run",
+        "key": "task-2",
+        "state": "stopped",
+        "agent": "spidair-lead",
+        "error": "Workflow stopped because the extension session was replaced or reloaded."
+      },
+      {
+        "operation": "run",
+        "key": "task-3",
+        "state": "stopped",
+        "agent": "spidair-lead",
+        "error": "Workflow stopped because the extension session was replaced or reloaded."
+      }
+    ],
+    "emits": [],
+    "console": [],
+    "scriptDigest": "814655d34d1b89b5937a581f568894dfc67bb561ae3c8734103e272b28d11f2d",
+    "stopCause": "runtime-replaced",
+    "resource": {
+      "kind": "workflow",
+      "name": "tasks",
+      "version": 1,
+      "invocation": "named",
+      "expansion": "resolved",
+      "id": "b4208629-0326-43da-b746-0edcc276ff38"
+    }
+  },
+  "workflowChildren": {
+    "version": 1,
+    "parentToolCallId": "toolu_01BFdNoVqFAfJq2WLABoyfq3",
+    "workflowRunId": "a86bac63-c27d-4fe9-bea5-35a4da220ff5",
+    "inventoryComplete": true,
+    "workflowState": "stopped",
+    "children": [
+      {
+        "childId": "task-1",
+        "state": "running",
+        "runId": "e529a862-ac05-4c8a-bb01-b7ccff9b037c",
+        "agent": "spidair-lead",
+        "sessionName": "spidair-lead: Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md fi...",
+        "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/e529a862-ac05-4c8a-bb01-b7ccff9b037c/run-0/session.jsonl"
+      },
+      {
+        "childId": "task-2",
+        "state": "running",
+        "runId": "7bae5b42-3384-42e5-9669-350cf6dea35d",
+        "agent": "spidair-lead",
+        "sessionName": "spidair-lead: Read ~/projects/spidair-dev/docs/engine/SWARM-BRIEF.md, d...",
+        "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/7bae5b42-3384-42e5-9669-350cf6dea35d/run-0/session.jsonl"
+      },
+      {
+        "childId": "task-3",
+        "state": "running",
+        "runId": "e87c13d6-7158-4787-856c-a55492f36131",
+        "agent": "spidair-lead",
+        "sessionName": "spidair-lead: Repo y0c0ms/spidair (Node harness). ~/projects/yoc-harnes...",
+        "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/e87c13d6-7158-4787-856c-a55492f36131/run-0/session.jsonl"
+      },
+      {
+        "childId": "task-4",
+        "state": "completed",
+        "runId": "9cea2160-b34b-437b-978a-509637324358",
+        "agent": "spidair-lead",
+        "sessionName": "spidair-lead: RESEARCH ONLY: write a decision document, change no code ...",
+        "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-y0c0ms-ops-folder12--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/9cea2160-b34b-437b-978a-509637324358/run-0/session.jsonl"
+      }
+    ]
+  },
+  "runFanoutBudget": {
+    "used": 4,
+    "limit": 1000,
+    "remaining": 996
+  },
+  "turnCount": 16,
+  "stopped": true,
+  "error": "Workflow stopped because the extension session was replaced or reloaded.",
+  "endedAt": 1795900051831,
+  "workflowReceiptPath": "/home/user/projects/spidair-dev/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/a86bac63-c27d-4fe9-bea5-35a4da220ff5/workflow-receipt.json"
+}

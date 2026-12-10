@@ -1,0 +1,122 @@
+//! The Win32 Job Object calls behind `ProcessTree`. Each `unsafe` block states why its arguments are valid. Nothing
+//! outside this module touches the FFI.
+
+use std::mem::{size_of, zeroed};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+};
+
+/// Whether a process with `pid` is running. A process that exited but still has an open handle (one a parent forgot to
+/// close) opens fine and reports its exit code, so the exit code decides, not the open: only `STILL_ACTIVE` is alive. A
+/// process this one may not open (`ERROR_ACCESS_DENIED`) counts as alive, like `EPERM` on Unix; any other open failure
+/// (`ERROR_INVALID_PARAMETER`: no such process) is dead.
+pub fn pid_alive(pid: u32) -> bool {
+    // SAFETY: a plain call with no pointers; a null result means failure and the reason comes from GetLastError.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        // SAFETY: GetLastError takes no arguments and reads this thread's last error.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    // SAFETY: `raw` is a fresh, non-null handle from OpenProcess that nothing else owns; OwnedHandle closes it once.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut code = 0;
+    // SAFETY: `process` is a live handle opened with query rights, and `code` is a valid out pointer for the call.
+    let read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) } != 0;
+    read && code == STILL_ACTIVE.unsigned_abs()
+}
+
+/// `CREATE_NO_WINDOW`: a `taskkill` started from a GUI or service must not flash a console.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A new job with `KILL_ON_JOB_CLOSE`, with process `pid` assigned to it. `None` when any step fails; the job
+/// handle is then closed (it holds no process, so closing it kills nothing).
+pub(crate) fn job_with_child(pid: u32) -> Option<OwnedHandle> {
+    let job = create_kill_on_close_job()?;
+    let process = open_process(pid)?;
+    // SAFETY: `job` and `process` are live handles owned by this function; the call only reads them.
+    let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } != 0;
+    assigned.then_some(job)
+}
+
+/// Terminates every process in the job (exit code 1). Errors are ignored.
+pub(crate) fn terminate(job: &OwnedHandle) {
+    // SAFETY: `job` is a live job handle owned by the caller; TerminateJobObject takes no pointers.
+    let _ = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+}
+
+/// Clears `KILL_ON_JOB_CLOSE` (the only limit we set), so processes left in the job survive its closing. Errors are
+/// ignored.
+pub(crate) fn clear_kill_on_close(job: &OwnedHandle) {
+    let _ = set_limit_flags(job, 0);
+}
+
+/// `taskkill /T /F /PID <pid>`, waited. Best effort: the process may already be gone, and the error is ignored.
+pub(crate) fn taskkill_tree(pid: u32) {
+    let exe = std::env::var_os("SystemRoot").map_or_else(
+        || PathBuf::from("taskkill"),
+        |root| PathBuf::from(root).join("System32").join("taskkill.exe"),
+    );
+    let _ = Command::new(exe)
+        .args(["/T", "/F", "/PID"])
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// An unnamed job with default security and `KILL_ON_JOB_CLOSE` set. `None` when the job cannot be made or the flag
+/// cannot be set (without the flag, closing the job would not kill the tree, so that is a failure too).
+fn create_kill_on_close_job() -> Option<OwnedHandle> {
+    // SAFETY: both arguments are null, which CreateJobObjectW accepts: default security, no name.
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a fresh, non-null handle from CreateJobObjectW that nothing else owns; OwnedHandle closes it once.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    set_limit_flags(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+}
+
+/// A handle with the rights to assign and terminate the process. Closed when the returned handle drops.
+fn open_process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: a plain call with no pointers; a null result means failure.
+    let raw = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a fresh, non-null handle from OpenProcess that nothing else owns; OwnedHandle closes it once.
+    Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Sets the job's extended limit flags to `flags`. Returns whether the call succeeded.
+fn set_limit_flags(job: &OwnedHandle, flags: u32) -> bool {
+    // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid (plain integers and nulls).
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    info.BasicLimitInformation.LimitFlags = flags;
+    let Ok(len) = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) else {
+        return false;
+    };
+    // SAFETY: `info` outlives the call and is the struct the JobObjectExtendedLimitInformation class expects; `len`
+    // is its size in bytes.
+    unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            len,
+        ) != 0
+    }
+}

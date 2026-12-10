@@ -1,0 +1,735 @@
+//! The `bash` tool (Pi's `bash.js` and `output-accumulator.js`): runs a command in the user's bash, merges stdout
+//! and stderr, keeps the tail for the model and the full output in a temp file, and can run in the background.
+
+use std::fs::File;
+use std::io::{Seek as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spidair_proctree::ProcessTree;
+use spidair_types::{
+    BoxFuture, CancelToken, ConstrainedSampling, ContentBlock, Job, JobProgress, Result, StrictMode, Tool, ToolContext,
+    ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, sleep_until};
+
+use crate::platform;
+use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, TruncatedBy, format_size, truncate_tail};
+
+/// Minimum time between two partial output updates (Pi's `BASH_UPDATE_THROTTLE_MS`).
+const UPDATE_THROTTLE: Duration = Duration::from_millis(100);
+/// After the shell exits, output is read until the pipes are idle this long (Pi's `EXIT_STDIO_GRACE_MS`).
+const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
+/// Largest timeout, in seconds (Node's timer limit, kept for the same error text).
+const MAX_TIMEOUT_SECS: f64 = 2_147_483.647;
+/// How long a foreground command runs before it moves to the background (Node's bg-jobs `thresholdSec`).
+const DEFAULT_GRACE: Duration = Duration::from_secs(30);
+/// The result of a job whose run ended without one (it panicked).
+const ENDED_WITHOUT_RESULT: &str = "Command ended without a result";
+
+/// The `bash` tool: Pi's name, description and schema, plus an optional `background` flag.
+///
+/// The description names `ls`, `grep` and `find` because the Node fork offers no such tools: bash is the only way
+/// for the model to list or search files, and the description is the one place where it is told so. A command still
+/// running after the grace moves to the background as Node's bg-jobs does (see [`start`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BashTool {
+    /// How long a foreground command runs before it moves to the background.
+    grace: Duration,
+}
+
+impl Default for BashTool {
+    fn default() -> Self {
+        Self { grace: DEFAULT_GRACE }
+    }
+}
+
+impl BashTool {
+    /// The tool with a foreground grace of `grace` (the tests use a short one).
+    pub fn with_grace(grace: Duration) -> Self {
+        Self { grace }
+    }
+}
+
+#[derive(Deserialize)]
+struct Args {
+    command: String,
+    #[serde(default)]
+    timeout: Option<f64>,
+    background: Option<bool>,
+}
+
+impl Tool for BashTool {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "bash".into(),
+            description: format!(
+                "Execute bash commands (ls, grep, find, etc.) in the current working directory. Returns stdout and \
+                 stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If \
+                 truncated, full output is saved to a temp file. Optionally provide a timeout in seconds. A command \
+                 still running after {}s moves to the background: the call returns with a job id, and the result \
+                 arrives later as a message. Set background: true to background it at once. pkill -f and pgrep -f \
+                 match whole command lines, including the shell running your command and your other background jobs: \
+                 prefer kill <PID> after pgrep -af, or a bracketed pattern; never kill and start the same process in one \
+                 batch of parallel tool calls.",
+                DEFAULT_MAX_BYTES / 1024,
+                self.grace.as_secs()
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to execute"},
+                    "timeout": {"type": "number", "description": "Timeout in seconds (optional, no default timeout)"},
+                    "background": {
+                        "type": "boolean",
+                        "description": "Move the command to the background at once: the call returns a job id, and \
+                                        the result arrives later as a message"
+                    }
+                },
+                "required": ["command"]
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictMode::Prefer,
+            }),
+        }
+    }
+
+    fn execute(&self, _call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let grace = self.grace;
+        Box::pin(async move { Ok(start(args, grace, ctx).await) })
+    }
+}
+
+/// Validates the arguments, then runs the command. It is waited for in the foreground until it ends, or until the
+/// grace is over, or until the operator sends a message, and then it is a background job: the call returns the job's
+/// notice (Node's bg-jobs), and the command's result is delivered as a message when it ends. Its output so far goes to
+/// a log file, which the notice names.
+async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
+    let args: Args = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::Done(ToolOutput::error(format!("Invalid arguments: {e}"))),
+    };
+    if let Err(msg) = check_timeout(args.timeout) {
+        return ToolOutcome::Done(ToolOutput::error(msg));
+    }
+    let grace = foreground_grace(&args, grace);
+    let timeout = args.timeout;
+    let started = Instant::now();
+    let mut preempt = ctx.updates.preempt();
+    let (mut job, completer) = Job::new(String::new());
+    // The command outlives this call once it is a job; a call dropped before that (the turn is aborted) stops it, as
+    // when the command ran in this call. Disarmed when the call returns the job.
+    let stop_on_drop = job.cancel.clone().drop_guard();
+    let (run_updates, mut partials) = ToolUpdates::channel();
+    // What the job reports (its process id, its last output line); the job takes the receiving end when it is one.
+    let (progress, lines) = mpsc::unbounded_channel();
+    let cwd = ctx.cwd;
+    let report = progress.clone();
+    tokio::spawn(async move {
+        let output = execute(&args, &cwd, &completer.cancel, &run_updates, report).await;
+        completer.complete(output);
+    });
+
+    // The partial output of the foreground part goes to the call; `last` is what the log starts from.
+    let mut last = String::new();
+    if !grace.is_zero() {
+        let deadline = sleep(grace);
+        tokio::pin!(deadline);
+        let mut cancel_sent = false;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut job.result => {
+                    // The partial updates of the run come before its result: pass on those still queued.
+                    while let Ok(partial) = partials.try_recv() {
+                        ctx.updates.send(partial);
+                    }
+                    return ToolOutcome::Done(result.unwrap_or_else(|_| ToolOutput::error(ENDED_WITHOUT_RESULT)));
+                }
+                Some(partial) = partials.recv() => {
+                    last = output_text(&partial);
+                    ctx.updates.send(partial);
+                }
+                () = &mut deadline => break,
+                () = preempt.requested() => break,
+                // Esc while the call is in the foreground stops the command, as before; once it is a job, only
+                // `job cancel` does.
+                () = ctx.cancel.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    job.cancel.cancel();
+                }
+            }
+        }
+    }
+    let log = open_log(&job.id, &last);
+    job.receipt = notice(
+        &job.id,
+        started.elapsed(),
+        timeout,
+        log.as_ref().map(|(path, _)| path.as_path()),
+    );
+    // The job's last output line goes to the agent as it changes (`Job::progress`), whether or not a log was made.
+    progress.send(JobProgress::LastLine(last_line(&last))).ok();
+    job.progress = Some(lines);
+    let file = log.map(|(path, file)| {
+        job.logs.push(path);
+        file
+    });
+    tokio::spawn(follow_log(partials, file, progress));
+    stop_on_drop.disarm();
+    ToolOutcome::Pending(job)
+}
+
+/// How long a call waits in the foreground: the tool's grace, cut to the timeout less a second (Node: a command with a
+/// timeout moves to the background before it is killed), and not at all for `background: true`.
+fn foreground_grace(args: &Args, grace: Duration) -> Duration {
+    if args.background.unwrap_or(false) {
+        return Duration::ZERO;
+    }
+    match args.timeout {
+        Some(t) => grace.min(Duration::from_secs_f64((t - 1.0).max(0.0))),
+        None => grace,
+    }
+}
+
+/// The notice of a command that moved to the background (Node's `backgroundNotice`): its id, how long it ran in the
+/// foreground, its deadline and log, and that its result arrives by itself, so it is not polled.
+fn notice(id: &str, after: Duration, timeout: Option<f64>, log: Option<&Path>) -> String {
+    let deadline = timeout.map_or_else(String::new, |t| format!(" It is still killed after {t}s in total."));
+    let log = log.map_or_else(String::new, |path| format!(" Output so far: {}.", path.display()));
+    format!(
+        "Moved to background as job {id} after {}; it keeps running.{deadline}{log} Its result arrives as a message by \
+         itself when it ends: do not poll (no sleep, tail or ps loops). Do other independent work, or end your reply.",
+        fmt_elapsed(after)
+    )
+}
+
+/// Node's `fmtElapsed`: `45s`, then `1m05s`.
+fn fmt_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// The text of a tool output (its text blocks).
+fn output_text(out: &ToolOutput) -> String {
+    out.content.iter().filter_map(ContentBlock::as_text).collect()
+}
+
+/// Creates the log of background job `id` holding `so_far`: a private file in this process's `spidair-jobs` folder.
+/// None when it cannot be made, and the notice then names no log.
+fn open_log(id: &str, so_far: &str) -> Option<(PathBuf, File)> {
+    let dir = std::env::temp_dir()
+        .join("spidair-jobs")
+        .join(std::process::id().to_string());
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{id}.log"));
+    let mut file = platform::create_private(&path).ok()?;
+    overwrite(&mut file, so_far).ok()?;
+    Some((path, file))
+}
+
+/// Longest last line of a job that the progress event carries, in characters.
+const LAST_LINE_MAX: usize = 200;
+
+/// Writes each partial update over the log (a partial is the whole output so far) and sends its last line on when it
+/// changed. A log that stops taking writes is no longer written; the lines still go on. Ends with the command.
+async fn follow_log(
+    mut partials: mpsc::UnboundedReceiver<ToolOutput>,
+    mut file: Option<File>,
+    progress: mpsc::UnboundedSender<JobProgress>,
+) {
+    let mut shown = String::new();
+    while let Some(partial) = partials.recv().await {
+        let text = output_text(&partial);
+        if let Some(log) = file.as_mut()
+            && overwrite(log, &text).is_err()
+        {
+            file = None;
+        }
+        let line = last_line(&text);
+        if line != shown {
+            progress.send(JobProgress::LastLine(line.clone())).ok();
+            shown = line;
+        }
+    }
+}
+
+/// The last non-blank line of `text`, trimmed and cut to [`LAST_LINE_MAX`] characters (empty when there is none).
+fn last_line(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim_end().chars().take(LAST_LINE_MAX).collect())
+        .unwrap_or_default()
+}
+
+fn overwrite(file: &mut File, text: &str) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(text.as_bytes())
+}
+
+fn check_timeout(timeout: Option<f64>) -> std::result::Result<(), String> {
+    match timeout {
+        Some(t) if !t.is_finite() || t <= 0.0 => Err("Invalid timeout: must be a finite number of seconds".into()),
+        Some(t) if t > MAX_TIMEOUT_SECS => Err(format!("Invalid timeout: maximum is {MAX_TIMEOUT_SECS} seconds")),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `args.command` in `cwd` and formats the result like Pi.
+async fn execute(
+    args: &Args,
+    cwd: &Path,
+    cancel: &CancelToken,
+    updates: &ToolUpdates,
+    progress: mpsc::UnboundedSender<JobProgress>,
+) -> ToolOutput {
+    if cancel.is_cancelled() {
+        return ToolOutput::error("Command aborted");
+    }
+    if !cwd.is_dir() {
+        return ToolOutput::error(format!(
+            "Working directory does not exist: {}\nCannot execute bash commands.",
+            cwd.display()
+        ));
+    }
+    let Some(shell) = platform::find_shell() else {
+        return ToolOutput::error("No bash shell found. Install Git for Windows or add bash to PATH.");
+    };
+    updates.send(ToolOutput::default());
+    let timeout = args.timeout.map(Duration::from_secs_f64);
+    let mut run = Run::new(updates, progress);
+    let end = match run.go(&shell, &args.command, cwd, timeout, cancel).await {
+        Ok(end) => end,
+        Err(e) => return ToolOutput::error(format!("Could not start {}: {e}", shell.display())),
+    };
+    run.out.finish();
+    run.emit();
+    finish(&run.out, end, args.timeout.unwrap_or_default())
+}
+
+/// How the command ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    /// The shell exited (exit code, or `None` when it has none).
+    Exited(Option<i32>),
+    /// The timeout hit; when the shell had exited already: its code and after how many seconds.
+    TimedOut(Option<(Option<i32>, f64)>),
+    /// Cancelled.
+    Aborted,
+}
+
+/// One running command: its output and update throttle.
+struct Run<'a> {
+    out: Output,
+    updates: &'a ToolUpdates,
+    /// The job's reports: the process id once it is started.
+    progress: mpsc::UnboundedSender<JobProgress>,
+    emit_at: Option<Instant>,
+    last_emit: Option<Instant>,
+}
+
+/// Ends the process tree if the run is dropped before the command ended.
+struct GroupGuard {
+    /// The group to kill; `None` once the run ended on its own.
+    pid: Option<u32>,
+    /// The child's Job Object (Windows); a no-op on unix.
+    tree: ProcessTree,
+}
+
+impl GroupGuard {
+    /// Takes the child's tree right after the spawn, before any await, and holds it until the run ends.
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pid,
+            tree: ProcessTree::assign(pid),
+        }
+    }
+
+    /// Ends the command and everything it started (time limit or cancel).
+    fn kill(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            platform::kill_group(pid, &self.tree);
+        }
+    }
+
+    /// The command ended on its own: nothing is killed here, so what it left behind keeps running (as on unix).
+    fn release(&mut self) {
+        self.pid = None;
+        self.tree.release();
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            platform::kill_group(pid, &self.tree);
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    fn new(updates: &'a ToolUpdates, progress: mpsc::UnboundedSender<JobProgress>) -> Self {
+        Self {
+            out: Output::default(),
+            updates,
+            progress,
+            emit_at: None,
+            last_emit: None,
+        }
+    }
+
+    /// Spawns the command and collects its merged output until it ends (Pi's `waitForChildProcess`).
+    async fn go(
+        &mut self,
+        shell: &Path,
+        command: &str,
+        cwd: &Path,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> std::io::Result<End> {
+        let mut child = platform::shell_command(shell, command, cwd).spawn()?;
+        if let Some(pid) = child.id() {
+            self.progress.send(JobProgress::Pid(pid)).ok();
+        }
+        let mut guard = GroupGuard::new(child.id());
+        let (tx, mut rx) = mpsc::channel(16);
+        let pumps = [
+            child.stdout.take().map(|r| tokio::spawn(pump(r, tx.clone()))),
+            child.stderr.take().map(|r| tokio::spawn(pump(r, tx.clone()))),
+        ];
+        drop(tx);
+        let started = Instant::now();
+        let deadline = timeout.map(|t| started + t);
+        let (mut exit, mut killed, mut idle, mut pipes_open) = (None, None, None, true);
+        loop {
+            tokio::select! {
+                biased;
+                chunk = rx.recv(), if pipes_open => match chunk {
+                    Some(chunk) => {
+                        self.append(&chunk);
+                        if exit.is_some() {
+                            idle = Some(Instant::now() + EXIT_STDIO_GRACE);
+                        }
+                    }
+                    None if exit.is_some() => break,
+                    None => pipes_open = false,
+                },
+                status = child.wait(), if exit.is_none() => {
+                    exit = Some((status.ok().and_then(platform::exit_code), started.elapsed()));
+                    if !pipes_open {
+                        break;
+                    }
+                    idle = Some(Instant::now() + EXIT_STDIO_GRACE);
+                }
+                () = sleep_until(idle.unwrap_or(started)), if idle.is_some() => break,
+                () = sleep_until(deadline.unwrap_or(started)), if deadline.is_some() && killed.is_none() => {
+                    let shell_exit = exit.map(|(code, after): (_, Duration)| {
+                        (code, (after.as_secs_f64() * 10.0).round() / 10.0)
+                    });
+                    killed = Some(End::TimedOut(shell_exit));
+                    guard.kill();
+                }
+                () = cancel.cancelled(), if killed.is_none() => {
+                    killed = Some(End::Aborted);
+                    guard.kill();
+                }
+                () = sleep_until(self.emit_at.unwrap_or(started)), if self.emit_at.is_some() => self.emit(),
+            }
+        }
+        guard.release();
+        for pump in pumps.into_iter().flatten() {
+            pump.abort();
+        }
+        Ok(killed.unwrap_or(End::Exited(exit.and_then(|(code, _)| code))))
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        self.out.append(chunk);
+        if self.emit_at.is_none() {
+            let now = Instant::now();
+            self.emit_at = Some(self.last_emit.map_or(now, |t| (t + UPDATE_THROTTLE).max(now)));
+        }
+    }
+
+    /// Sends the pending partial output (Pi: the tail without the notice, truncation and file in details).
+    fn emit(&mut self) {
+        if self.emit_at.take().is_none() {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        let (text, details) = self.out.render(None);
+        self.updates.send(ToolOutput {
+            content: vec![ContentBlock::text(text)],
+            details,
+            is_error: false,
+        });
+    }
+}
+
+async fn pump(mut reader: impl AsyncRead + Unpin, tx: mpsc::Sender<Vec<u8>>) {
+    let mut buf = vec![0; 64 * 1024];
+    while let Ok(n @ 1..) = reader.read(&mut buf).await {
+        if tx.send(buf[..n].to_vec()).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Shown for a non-zero exit with no output; the reason is often a redirect such as `2>/dev/null`.
+const NO_OUTPUT_FAILED: &str = "(no output; stderr may have been redirected, e.g. 2>/dev/null)";
+
+/// The tool result for a finished run, with the shell's exit code in its details (`exitCode`) when it exited.
+fn finish(out: &Output, end: End, timeout: f64) -> ToolOutput {
+    let code = match end {
+        End::Exited(code) | End::TimedOut(Some((code, _))) => code,
+        End::TimedOut(None) | End::Aborted => None,
+    };
+    let mut result = finish_output(out, end, timeout);
+    if let Some(code) = code {
+        let mut details = result.details.take().unwrap_or_else(|| json!({}));
+        if let Some(map) = details.as_object_mut() {
+            map.insert("exitCode".into(), json!(code));
+        }
+        result.details = Some(details);
+    }
+    result
+}
+
+/// The output and status of a finished run (see [`finish`]).
+fn finish_output(out: &Output, end: End, timeout: f64) -> ToolOutput {
+    let with_status = |status: String| {
+        let (text, _) = out.render(Some(""));
+        ToolOutput::error(if text.is_empty() {
+            status
+        } else {
+            format!("{text}\n\n{status}")
+        })
+    };
+    match end {
+        End::Aborted => with_status("Command aborted".into()),
+        End::TimedOut(shell_exit) => {
+            let status = format!("Command timed out after {timeout} seconds");
+            with_status(match shell_exit {
+                None => status,
+                Some((code, after)) => format!(
+                    "{status}. The shell exited with code {} after {after} seconds, but background processes it \
+                     started kept writing output until the timeout.",
+                    code.map_or_else(|| "none".into(), |c| c.to_string())
+                ),
+            })
+        }
+        End::Exited(None) => with_status("Command terminated without an exit code".into()),
+        End::Exited(Some(code)) => {
+            let (text, details) = out.render(Some(""));
+            let mut result = if code == 0 {
+                ToolOutput::text(if text.is_empty() { "(no output)".into() } else { text })
+            } else {
+                // The output stays the result; the status is one line. Empty output on failure: say why there may be
+                // nothing to read (stderr redirected). The code is the last command's, as the shell reports it.
+                let text = text.trim_end_matches('\n');
+                let text = if text.is_empty() { NO_OUTPUT_FAILED } else { text };
+                ToolOutput::error(format!("{text}\n{}", exit_status_line(code)))
+            };
+            result.details = details;
+            result
+        }
+    }
+}
+
+/// The status line of a finished command that exited non-zero: `exit 1 (last command)`.
+fn exit_status_line(code: i32) -> String {
+    format!("exit {code} (last command)")
+}
+
+/// Where the full output goes once it is too long to show.
+#[derive(Debug, Default)]
+enum FullOutput {
+    /// Not needed yet.
+    #[default]
+    None,
+    /// Saved at `path`; `file` is open while output arrives.
+    Saved { path: PathBuf, file: Option<File> },
+    /// Could not be saved.
+    Failed(String),
+}
+
+/// Merged output with bounded memory (Pi's `OutputAccumulator`): a rolling tail for display, and the full bytes in
+/// memory until the limits are crossed, then in a temp file.
+#[derive(Debug)]
+struct Output {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    tail_at_line_start: bool,
+    total_bytes: usize,
+    completed_lines: usize,
+    line_bytes: usize,
+    file: FullOutput,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            tail_at_line_start: true,
+            total_bytes: 0,
+            completed_lines: 0,
+            line_bytes: 0,
+            file: FullOutput::None,
+        }
+    }
+}
+
+impl Output {
+    fn append(&mut self, data: &[u8]) {
+        self.total_bytes += data.len();
+        match data.iter().rposition(|&b| b == b'\n') {
+            Some(last) => {
+                self.completed_lines += data.split(|&b| b == b'\n').count() - 1;
+                self.line_bytes = data.len() - last - 1;
+            }
+            None => self.line_bytes += data.len(),
+        }
+        self.tail.extend_from_slice(data);
+        if self.tail.len() > 8 * DEFAULT_MAX_BYTES {
+            self.trim_tail();
+        }
+        match &mut self.file {
+            FullOutput::None => {
+                self.head.extend_from_slice(data);
+                if self.is_truncated() {
+                    self.open_file();
+                }
+            }
+            FullOutput::Saved { file: Some(f), .. } => {
+                if let Err(e) = f.write_all(data) {
+                    self.fail_file(&e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps the last `2 * max bytes` of the tail, cut at a character start.
+    fn trim_tail(&mut self) {
+        let mut start = self.tail.len() - 2 * DEFAULT_MAX_BYTES;
+        while start < self.tail.len() && (self.tail[start] & 0xc0) == 0x80 {
+            start += 1;
+        }
+        self.tail_at_line_start = self.tail[start - 1] == b'\n';
+        self.tail.drain(..start);
+    }
+
+    fn total_lines(&self) -> usize {
+        self.completed_lines + usize::from(self.line_bytes > 0)
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.total_bytes > DEFAULT_MAX_BYTES || self.total_lines() > DEFAULT_MAX_LINES
+    }
+
+    fn open_file(&mut self) {
+        let id = spidair_types::ids::new_uuid_v4().replace('-', "");
+        let path = std::env::temp_dir().join(format!("spidair-bash-{}.log", &id[..16]));
+        let file = platform::create_private(&path).and_then(|mut f| f.write_all(&self.head).map(|()| f));
+        self.head = Vec::new();
+        self.file = match file {
+            Ok(f) => FullOutput::Saved { path, file: Some(f) },
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                FullOutput::Failed(e.to_string())
+            }
+        };
+    }
+
+    fn fail_file(&mut self, e: &std::io::Error) {
+        if let FullOutput::Saved { path, .. } = &self.file {
+            let _ = std::fs::remove_file(path);
+        }
+        self.file = FullOutput::Failed(e.to_string());
+    }
+
+    /// Closes the temp file; a failed flush marks the full output as not saved.
+    fn finish(&mut self) {
+        if let FullOutput::Saved { file, .. } = &mut self.file
+            && let Some(Err(e)) = file.take().map(|f| f.sync_all())
+        {
+            self.fail_file(&e);
+        }
+    }
+
+    /// The retained tail as text: without the partial first line, unless that leaves nothing.
+    fn retained(&self) -> String {
+        let text = String::from_utf8_lossy(&self.tail);
+        if !self.tail_at_line_start
+            && let Some((_, rest)) = text.split_once('\n')
+            && !rest.trim().is_empty()
+        {
+            return rest.to_string();
+        }
+        text.into_owned()
+    }
+
+    /// The text to show and the UI details. With `empty` (final result), an empty text becomes `empty` and a
+    /// truncated text gets Pi's notice; without (partial update), the plain tail.
+    fn render(&self, empty: Option<&str>) -> (String, Option<Value>) {
+        let mut tr = truncate_tail(&self.retained(), Limits::default());
+        let mut text = match empty {
+            Some(e) if tr.content.is_empty() => e.to_string(),
+            _ => tr.content.clone(),
+        };
+        if !self.is_truncated() {
+            return (text, None);
+        }
+        // Pi's snapshot: the totals of the whole output, not of the retained tail.
+        let by = tr.truncated_by.unwrap_or(if self.total_bytes > DEFAULT_MAX_BYTES {
+            TruncatedBy::Bytes
+        } else {
+            TruncatedBy::Lines
+        });
+        (tr.truncated, tr.truncated_by) = (true, Some(by));
+        (tr.total_lines, tr.total_bytes) = (self.total_lines(), self.total_bytes);
+        let mut details = json!({ "truncation": tr });
+        let full = match &self.file {
+            FullOutput::Saved { path, .. } => {
+                details["fullOutputPath"] = json!(path);
+                format!("Full output: {}", path.display())
+            }
+            FullOutput::Failed(e) => {
+                details["fullOutputError"] = json!(e);
+                format!("Could not save the full output: {e}")
+            }
+            FullOutput::None => String::new(),
+        };
+        if empty.is_some() {
+            let total = self.total_lines();
+            let start = total + 1 - tr.output_lines.min(total);
+            let notice = if tr.last_line_partial {
+                format!(
+                    "\n\n[Showing last {} of line {start} (line is {}). {full}]",
+                    format_size(tr.output_bytes),
+                    format_size(self.line_bytes)
+                )
+            } else if by == TruncatedBy::Lines {
+                format!("\n\n[Showing lines {start}-{total} of {total}. {full}]")
+            } else {
+                format!(
+                    "\n\n[Showing lines {start}-{total} of {total} ({} limit). {full}]",
+                    format_size(DEFAULT_MAX_BYTES)
+                )
+            };
+            text.push_str(&notice);
+        }
+        (text, Some(details))
+    }
+}

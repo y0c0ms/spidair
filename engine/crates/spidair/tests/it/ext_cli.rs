@@ -1,0 +1,250 @@
+//! `spidair ext list|enable|disable|settings|doctor` run as the built binary, with the agent dir and the user
+//! extensions dir in temp directories.
+
+use crate::support::IsolateState;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+struct Sandbox {
+    _root: tempfile::TempDir,
+    agent: std::path::PathBuf,
+    extensions: std::path::PathBuf,
+    home: std::path::PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = ok(tempfile::tempdir());
+        let base = root.path().to_path_buf();
+        let sandbox = Self {
+            agent: base.join("agent"),
+            extensions: base.join("extensions"),
+            home: base.join("home"),
+            _root: root,
+        };
+        for dir in [&sandbox.agent, &sandbox.extensions, &sandbox.home] {
+            ok(fs::create_dir_all(dir));
+        }
+        sandbox
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        ok(Command::new(
+            &*std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()),
+        )
+        .args(args)
+        .env("SPIDAIR_AGENT_DIR", &self.agent)
+        .env("SPIDAIR_EXTENSIONS_DIR", &self.extensions)
+        .env("HOME", &self.home)
+        .isolate_state(&self.home)
+        .env_remove("SPIDAIR_CODING_AGENT_DIR")
+        .output())
+    }
+
+    fn settings(&self) -> serde_json::Value {
+        let path = self.agent.join("settings.json");
+        match fs::read_to_string(path) {
+            Ok(text) => ok(serde_json::from_str(&text)),
+            Err(_) => serde_json::json!({}),
+        }
+    }
+
+    fn write_settings(&self, value: &serde_json::Value) {
+        ok(fs::write(self.agent.join("settings.json"), value.to_string()));
+    }
+}
+
+/// The value of `result`, or a panic naming the error (helpers are not `#[test]` fns, so no `unwrap`).
+fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The state column of `id` in the `ext list` table.
+fn state_of(list: &str, id: &str) -> String {
+    let line = list
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(id))
+        .unwrap_or_else(|| panic!("no row for {id} in:\n{list}"));
+    line.split_whitespace().nth(2).unwrap_or_default().to_string()
+}
+
+const BUILTINS: [&str; 5] = ["away", "thinking-guard", "loop-guard", "feedback", "herdr"];
+
+#[test]
+fn list_shows_the_five_builtins_active() {
+    let sb = Sandbox::new();
+    let out = sb.run(&["ext", "list"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.lines().next().unwrap().starts_with("ID"), "{text}");
+    for id in BUILTINS {
+        assert_eq!(state_of(&text, id), "active", "{text}");
+        let row = text.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(row.contains("builtin"), "{row}");
+    }
+    assert_eq!(text.lines().count(), 6, "no user extensions yet:\n{text}");
+}
+
+#[test]
+fn disable_then_enable_round_trips_and_keeps_other_keys() {
+    let sb = Sandbox::new();
+    sb.write_settings(&serde_json::json!({ "theme": "dark", "defaultModel": "m" }));
+    let out = sb.run(&["ext", "disable", "loop-guard"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "loop-guard: disabled");
+    let settings = sb.settings();
+    assert_eq!(settings["theme"], "dark");
+    assert_eq!(settings["defaultModel"], "m");
+    assert_eq!(
+        settings["nativeExtensions"]["disabled"],
+        serde_json::json!(["loop-guard"])
+    );
+    let text = stdout(&sb.run(&["ext", "list"]));
+    assert_eq!(state_of(&text, "loop-guard"), "disabled", "{text}");
+    assert_eq!(state_of(&text, "away"), "active", "{text}");
+
+    let out = sb.run(&["ext", "enable", "loop-guard"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "loop-guard: active");
+    assert_eq!(sb.settings()["nativeExtensions"]["disabled"], serde_json::json!([]));
+}
+
+#[test]
+fn unknown_id_fails_and_lists_the_known_ids() {
+    let sb = Sandbox::new();
+    let out = sb.run(&["ext", "disable", "nope"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("unknown extension nope"), "{err}");
+    for id in BUILTINS {
+        assert!(err.contains(id), "{err}");
+    }
+    assert!(!sb.agent.join("settings.json").exists(), "nothing written");
+}
+
+#[test]
+fn settings_set_a_valid_value_and_refuse_a_bad_one() {
+    let sb = Sandbox::new();
+    // loop-guard's schema: observeAt is an integer with a minimum of 1
+    let bad = sb.run(&["ext", "settings", "loop-guard", "observeAt", "0"]);
+    assert!(!bad.status.success());
+    let err = stderr(&bad);
+    assert!(err.contains("settings.observeAt"), "{err}");
+    assert!(
+        !sb.agent.join("settings.json").exists(),
+        "a rejected value writes nothing"
+    );
+
+    let unknown = sb.run(&["ext", "settings", "loop-guard", "noSuchKey", "1"]);
+    assert!(!unknown.status.success());
+    assert!(stderr(&unknown).contains("settings.noSuchKey: unknown key"));
+
+    let good = sb.run(&["ext", "settings", "loop-guard", "observeAt", "3"]);
+    assert!(good.status.success(), "{}", stderr(&good));
+    assert_eq!(
+        sb.settings()["nativeExtensions"]["settings"]["loop-guard"]["observeAt"],
+        3
+    );
+
+    let shown = sb.run(&["ext", "settings", "loop-guard"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let printed: serde_json::Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(printed["observeAt"], 3);
+}
+
+#[test]
+fn an_unknown_key_on_an_extension_without_schema_fails() {
+    let sb = Sandbox::new();
+    // away has no schema: any key is unknown, so a string value fails the same way and writes nothing
+    let out = sb.run(&["ext", "settings", "away", "label", "hello"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("settings.label: unknown key"), "{}", stderr(&out));
+}
+
+#[test]
+fn doctor_is_ok_in_a_clean_dir() {
+    let sb = Sandbox::new();
+    let out = sb.run(&["ext", "doctor"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "ok");
+}
+
+#[test]
+fn doctor_reports_a_broken_user_extension_and_exits_1() {
+    let sb = Sandbox::new();
+    let dir = sb.extensions.join("broken");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("extension.toml"), "id = \"broken\"\nversion = \n").unwrap();
+    sb.write_settings(&serde_json::json!({ "nativeExtensions": { "disabled": ["ghost"] } }));
+    let out = sb.run(&["ext", "doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("error: broken: ") && l.contains("extension.toml:2")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l == "warning: ghost: nativeExtensions.disabled names no extension ghost"),
+        "{text}"
+    );
+    assert!(!text.contains("ok\n"));
+}
+
+#[test]
+fn a_user_extension_is_listed_as_user() {
+    let sb = Sandbox::new();
+    let dir = sb.extensions.join("mine");
+    fs::create_dir_all(&dir).unwrap();
+    write_manifest(&dir, "mine", "0.2.0", true);
+    let text = stdout(&sb.run(&["ext", "list"]));
+    assert_eq!(state_of(&text, "mine"), "validated", "{text}");
+    let row = text.lines().find(|l| l.starts_with("mine")).unwrap();
+    assert!(
+        row.contains("0.2.0") && row.contains("user") && row.contains("yes"),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_non_default_user_extension_is_on_and_disable_then_enable_round_trips() {
+    let sb = Sandbox::new();
+    let dir = sb.extensions.join("opt-in");
+    fs::create_dir_all(&dir).unwrap();
+    write_manifest(&dir, "opt-in", "0.1.0", false);
+    let text = stdout(&sb.run(&["ext", "list"]));
+    assert_eq!(
+        state_of(&text, "opt-in"),
+        "validated",
+        "installing is the opt-in: {text}"
+    );
+    let out = sb.run(&["ext", "disable", "opt-in"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "opt-in: disabled");
+    let out = sb.run(&["ext", "enable", "opt-in"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "opt-in: validated");
+    // Enabling writes no load position: `order` stays empty.
+    assert!(
+        sb.settings()["nativeExtensions"]["order"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+fn write_manifest(dir: &Path, id: &str, version: &str, default_on: bool) {
+    let text = format!(
+        "id = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi = \"^1\"\ndefault_on = {default_on}\ndescription = \"d\"\n"
+    );
+    ok(fs::write(dir.join("extension.toml"), text));
+}

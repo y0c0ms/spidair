@@ -1,0 +1,360 @@
+# The engine CI on GitHub-hosted runners (spidair-private #9; the public copy runs it on y0c0ms/spidair). Required to merge
+# and to release: the `required checks` job fails when any job it needs did not succeed, so branch protection names that one
+# check. Test what ships: the Windows jobs run the x86_64-pc-windows-gnu target natively (the release archive's target; the
+# updater names that asset, engine/crates/spidair-update/src/release.rs). No secrets in these jobs, no `pull_request_target`,
+# no self-hosted runner: fork pull requests get none of this. Release reuses this file on the tag commit (release.yml).
+name: ci
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_call:
+
+# No token permissions by default: every job asks for `contents: read` and nothing else.
+permissions: {}
+
+# A new push to a pull request cancels the superseded run. Pushes to main, merge groups, tags and release calls are never
+# cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
+
+jobs:
+  lint:
+    name: lint (fmt, typos, gitleaks, actionlint, zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: typos-cli@1.52.2
+      - name: cargo fmt
+        working-directory: engine
+        run: cargo fmt --all --check
+      - name: typos
+        working-directory: engine
+        run: typos
+      - name: gitleaks (the tree of the checkout; the pinned release, sha256 checked)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -eu
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --config engine/.gitleaks.toml --redact --no-banner --exit-code 1 .
+      - name: actionlint (pinned release, sha256 checked)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -eu
+          curl -sSfL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: zizmor (the workflows under .github)
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only: zizmor's online audits look up action pins
+        run: pipx run zizmor==1.33.1 --min-severity low .github/workflows
+
+  clippy-linux:
+    name: clippy (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: clippy (gemini on, as gate.sh)
+        working-directory: engine
+        run: cargo clippy --workspace --all-targets --locked --features spidair/gemini -- -D warnings
+      - name: clippy (spidair-search without gemini, as gate.sh full)
+        working-directory: engine
+        run: cargo clippy -p spidair-search --all-targets --locked -- -D warnings
+      - name: clippy (tab bench feature, as gate.sh full)
+        working-directory: engine
+        run: cargo clippy -p spidair-tui --all-targets --locked --features tab-bench -- -D warnings
+
+  clippy-windows-gnu:
+    name: clippy (windows-gnu, cross from linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+      - name: mingw-w64 (the C toolchain of the gnu target)
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: clippy windows-gnu (as gate.sh full)
+        working-directory: engine
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu --features spidair/gemini -- -D warnings
+
+  test-linux:
+    name: test (linux, gate.sh full)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      # Full history: gate.sh's changelog step compares with origin/main.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: node packages (Pi, for the parity tests)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt, llvm-tools-preview
+          targets: x86_64-pc-windows-gnu
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-machete@0.10.1,typos-cli@1.52.2
+      - name: mingw-w64 and python tools (gate.sh full's windows step and budgets)
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: gate.sh full (unchanged)
+        working-directory: engine
+        run: tools/gate.sh full
+
+  test-windows-gnu:
+    name: test (windows-gnu, native, whole suite)
+    runs-on: windows-2025
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: node packages (Pi, for the parity tests)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: whole nextest suite (gemini on, the release target)
+        working-directory: engine
+        run: cargo nextest run --workspace --locked --features spidair/gemini --no-fail-fast
+
+  windows-file-io:
+    name: windows file I/O (named nextest group)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # The group is the `windows-file-io` profile in engine/.config/nextest.toml: the session lock and its appends,
+      # the rename over an open file (replace_file), and the verbatim paths, in spidair-session, -types, -checkpoint.
+      - name: nextest group windows-file-io
+        working-directory: engine
+        run: cargo nextest run --profile windows-file-io --locked -p spidair-session -p spidair-types -p spidair-checkpoint --no-fail-fast
+
+  e2e-smoke:
+    name: e2e smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ matrix.os == 'windows-2025' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+      - name: mingw gcc (the gnu host's linker)
+        if: matrix.os == 'windows-2025'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: release binary (gemini on, as the archive)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair --features gemini
+      - name: golden path on the built binary (fake model, session file read back)
+        working-directory: engine
+        env:
+          SPIDAIR_SMOKE_BINARY: ${{ github.workspace }}/engine/target/release/spidair${{ matrix.os == 'windows-2025' && '.exe' || '' }}
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
+
+  msrv:
+    name: msrv (cargo check on rust-version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: the toolchain of the workspace rust-version
+        working-directory: engine
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: cargo check
+        working-directory: engine
+        run: cargo "+$MSRV" check --workspace --locked
+
+  deny-docs-machete:
+    name: deny, docs, machete
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.2,cargo-machete@0.10.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: cargo deny (licences, advisories, sources)
+        working-directory: engine
+        run: cargo deny check
+      - name: cargo doc (warnings are errors)
+        working-directory: engine
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: cargo machete
+        working-directory: engine
+        run: cargo machete
+
+  required-checks:
+    name: required checks
+    if: always()
+    needs: [lint, clippy-linux, clippy-windows-gnu, test-linux, test-windows-gnu, windows-file-io, e2e-smoke, msrv, deny-docs-machete]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: every required job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          bad = {job: n["result"] for job, n in needs.items() if n["result"] != "success"}
+          for job, result in sorted(bad.items()):
+              print(f"{job}: {result}")
+          sys.exit(1 if bad else 0)'

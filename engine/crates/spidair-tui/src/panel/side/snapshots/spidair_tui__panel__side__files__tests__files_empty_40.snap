@@ -1,0 +1,13 @@
+---
+source: crates/spidair-tui/src/panel/side/files.rs
+expression: "screen(&render(&mut v, 40, 9))"
+---
+ p  /work/spidair-dev/engine/empty
+ name  search                 sort: name
+────────────────────────────────────────
+
+
+             (empty folder)
+
+enter open · p path · / search · s sort
+h up · . session · r reload · space fold

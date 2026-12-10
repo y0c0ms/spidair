@@ -1,0 +1,45 @@
+---
+source: crates/spidair-tui/tests/it/resume_panel.rs
+assertion_line: 575
+expression: "screen_of(&mut app, 120, 40)"
+---
+
+
+
+
+
+            ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+            │Resume  ⌕                                                                               3 of 3│
+            │──────────────────────────────────────────────────────────────────────────────────────────────│
+            │this 3 · all 5 · sync 3                   │/work/proj                                         │
+            │› fix the …  3m  14 msg  claude-sonnet-4  │claude-sonnet-4 · 14 messages                      │
+            │  add the resu…  2h  42 msg  gpt-5  1.2M  │created 2026-11-20 10:00                           │
+            │  older id…  4d  3 msg  claude-opus-4  0  │updated 2026-11-20 10:05                           │
+            │                                          │                                                   │
+            │                                          │you › fix the parser in the tail reader            │
+            │                                          │ai  › I will read the parser first.                │
+            │                                          │▸ bash: cargo test -p parser                       │
+            │                                          │ai  › The parser passes now.                       │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │                                          │                                                   │
+            │──────────────────────────────────────────────────────────────────────────────────────────────│
+            │tab switch · ↑↓ move · type filter · enter open · ctrl+r rename · ctrl+d delete · esc close   │
+            ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+╭─ no-model › ⌂  › $0.000 ─────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                      │
+╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────────────────────────╯

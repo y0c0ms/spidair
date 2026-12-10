@@ -1,0 +1,28 @@
+---
+source: crates/spidair-tui/tests/boot_model.rs
+expression: "grid(&f, 34, 30)"
+---
+                 |                
+                 |                
+                 |                
+                 |                
+         l       |       l        
+          l      |      l         
+           l     |     l          
+            l    |    l           
+             l l | l l            
+          ll  l + + l  ll         
+       ll   ll lo#ol ll   ll      
+              l+o#o+l             
+               +###+              
+            llll###llll           
+          ll   l # l   ll         
+         l    l+###+l    l        
+        l    l+#####+l    l       
+            l #RRRRR# l           
+            l+#RR#R##+l           
+           l +##R#R##+ l          
+           l +##R#R##+ l          
+              ##R#R##             
+          l   +#####+   l         
+          l    ++#++    l

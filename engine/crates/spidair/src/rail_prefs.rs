@@ -1,0 +1,217 @@
+//! The run panel's width, kept in `ui-prefs.json` of the agent directory under `subagents-tree.railWidthPct` (the
+//! key the Node side panel reads and writes). Other keys of the file, and other keys of the namespace, are kept.
+
+use std::io;
+use std::path::Path;
+
+use serde_json::{Map, Value};
+use spidair_tui::panel::clamp_rail_width_pct;
+
+/// The prefs file under the agent directory.
+const FILE: &str = "ui-prefs.json";
+/// The namespace the side panel keeps its prefs under.
+const NAMESPACE: &str = "subagents-tree";
+/// The key of the rail's width, percent of the screen.
+const KEY: &str = "railWidthPct";
+
+/// The key of the collapsed state (a bool).
+const COLLAPSED_KEY: &str = "sidePanelCollapsed";
+/// The key of the last tab (a view id string).
+const TAB_KEY: &str = "sidePanelTab";
+
+/// The side panel's saved layout: collapsed or expanded, and the last tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SideLayout {
+    /// The user collapsed the panel to its rail.
+    pub(crate) collapsed: bool,
+    /// The view id of the last tab, when one was saved.
+    pub(crate) tab: Option<String>,
+}
+
+/// The namespace object of the prefs file under `agent_dir`, when it is there and readable.
+fn read_namespace(agent_dir: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(agent_dir.join(FILE)).ok()?;
+    let mut prefs: Value = serde_json::from_str(&text).ok()?;
+    match prefs.get_mut(NAMESPACE)?.take() {
+        Value::Object(ns) => Some(ns),
+        _ => None,
+    }
+}
+
+/// The saved layout under `agent_dir`. A missing file, or a key that is not a bool (or a string), reads as the default
+/// (expanded, no tab).
+pub(crate) fn read_layout(agent_dir: &Path) -> SideLayout {
+    let Some(ns) = read_namespace(agent_dir) else {
+        // Nothing saved yet: start on the icon rail. The rail shows which tabs exist and takes one click (or Alt+4/5/6)
+        // to open; an expanded column on an empty Agents view drew nothing at all, which read as "the panel is broken".
+        return SideLayout {
+            collapsed: true,
+            tab: None,
+        };
+    };
+    SideLayout {
+        // A missing or bad value behaves like a first launch: the rail, not a column that may draw nothing.
+        collapsed: ns.get(COLLAPSED_KEY).and_then(Value::as_bool).unwrap_or(true),
+        tab: ns.get(TAB_KEY).and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+/// The saved rail width under `agent_dir`, held to the range. `None` when there is no file, no such key, or the key
+/// is not a whole number.
+pub(crate) fn read(agent_dir: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(agent_dir.join(FILE)).ok()?;
+    let prefs: Value = serde_json::from_str(&text).ok()?;
+    let pct = prefs.get(NAMESPACE)?.get(KEY)?.as_u64()?;
+    Some(clamp_rail_width_pct(u16::try_from(pct).unwrap_or(u16::MAX)))
+}
+
+/// Saves `pct` as the rail width under `agent_dir`, keeping the rest of the file. A file that is not a JSON object
+/// is replaced, as the side panel does.
+pub(crate) fn write(agent_dir: &Path, pct: u16) -> io::Result<()> {
+    update(agent_dir, |ns| {
+        ns.insert(KEY.into(), Value::from(clamp_rail_width_pct(pct)));
+    })
+}
+
+/// Saves the collapsed state and the last tab under `agent_dir`, keeping the rest of the file.
+pub(crate) fn write_layout(agent_dir: &Path, collapsed: bool, tab: &str) -> io::Result<()> {
+    update(agent_dir, |ns| {
+        ns.insert(COLLAPSED_KEY.into(), Value::from(collapsed));
+        ns.insert(TAB_KEY.into(), Value::from(tab));
+    })
+}
+
+/// Reads the prefs file, lets `set` change the namespace, and writes it back (atomically).
+fn update(agent_dir: &Path, set: impl FnOnce(&mut Map<String, Value>)) -> io::Result<()> {
+    let path = agent_dir.join(FILE);
+    let mut prefs = match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+    {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let mut ns = match prefs.remove(NAMESPACE) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    set(&mut ns);
+    prefs.insert(NAMESPACE.into(), Value::Object(ns));
+    std::fs::create_dir_all(agent_dir)?;
+    let mut text = serde_json::to_string_pretty(&Value::Object(prefs)).map_err(io::Error::other)?;
+    text.push('\n');
+    // Written beside the file and renamed over it, so a crash leaves the old file whole.
+    let tmp = agent_dir.join(format!("{FILE}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_saved_width_is_read_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read(dir.path()), None, "no file, no width");
+        write(dir.path(), 40).expect("write");
+        assert_eq!(read(dir.path()), Some(40));
+    }
+
+    #[test]
+    fn prefs_write_keeps_the_other_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = r#"{"theme":"dark","subagents-tree":{"treeSplitPct":50,"railWidthPct":30},"other":{"a":1}}"#;
+        std::fs::write(dir.path().join(FILE), before).expect("seed");
+        write(dir.path(), 35).expect("write");
+        let text = std::fs::read_to_string(dir.path().join(FILE)).expect("read");
+        let prefs: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(prefs["theme"], "dark");
+        assert_eq!(prefs["other"]["a"], 1);
+        assert_eq!(prefs["subagents-tree"]["treeSplitPct"], 50);
+        assert_eq!(prefs["subagents-tree"]["railWidthPct"], 35);
+        assert_eq!(read(dir.path()), Some(35));
+    }
+
+    #[test]
+    fn prefs_read_clamps_and_ignores_bad_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, r#"{"subagents-tree":{"railWidthPct":5}}"#).expect("seed");
+        assert_eq!(read(dir.path()), Some(20));
+        std::fs::write(&path, r#"{"subagents-tree":{"railWidthPct":"wide"}}"#).expect("seed");
+        assert_eq!(read(dir.path()), None);
+        std::fs::write(&path, "not json").expect("seed");
+        assert_eq!(read(dir.path()), None);
+        write(dir.path(), 90).expect("write");
+        assert_eq!(read(dir.path()), Some(65), "a write is held to the range too");
+    }
+
+    #[test]
+    fn prefs_layout_is_saved_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_layout(dir.path()),
+            SideLayout {
+                collapsed: true,
+                tab: None
+            },
+            "a first launch starts on the rail"
+        );
+        write_layout(dir.path(), true, "diagrams").expect("write");
+        let want = SideLayout {
+            collapsed: true,
+            tab: Some("diagrams".into()),
+        };
+        assert_eq!(read_layout(dir.path()), want);
+    }
+
+    #[test]
+    fn prefs_layout_write_keeps_the_width_and_the_other_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = r#"{"theme":"dark","subagents-tree":{"railWidthPct":30,"treeSplitPct":50}}"#;
+        std::fs::write(dir.path().join(FILE), before).expect("seed");
+        write_layout(dir.path(), false, "files").expect("write");
+        let prefs: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(FILE)).expect("read")).expect("json");
+        assert_eq!(prefs["theme"], "dark");
+        assert_eq!(prefs["subagents-tree"]["treeSplitPct"], 50);
+        assert_eq!(prefs["subagents-tree"]["railWidthPct"], 30);
+        assert_eq!(prefs["subagents-tree"]["sidePanelCollapsed"], false);
+        assert_eq!(prefs["subagents-tree"]["sidePanelTab"], "files");
+        write(dir.path(), 40).expect("width");
+        assert_eq!(
+            read_layout(dir.path()).tab.as_deref(),
+            Some("files"),
+            "a width save keeps the layout"
+        );
+        assert_eq!(read(dir.path()), Some(40));
+    }
+
+    #[test]
+    fn prefs_layout_ignores_bad_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            r#"{"subagents-tree":{"sidePanelCollapsed":"yes","sidePanelTab":7}}"#,
+        )
+        .expect("seed");
+        assert_eq!(
+            read_layout(dir.path()),
+            SideLayout {
+                collapsed: true,
+                tab: None
+            },
+            "bad values fall back to the first-launch layout (the rail)"
+        );
+        std::fs::write(&path, "not json").expect("seed");
+        assert_eq!(
+            read_layout(dir.path()),
+            SideLayout {
+                collapsed: true,
+                tab: None
+            }
+        );
+    }
+}

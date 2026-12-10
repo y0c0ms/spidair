@@ -1,0 +1,24 @@
+---
+source: crates/spidair-tui/src/panel/git/tests.rs
+expression: rendered
+---
+⑂ repo · main ▾  ↑3 ↓0
+/repo
+✓ committed a1b2c3d fix Files tab pa
+              Push ↑3
+main → origin/main
+STAGED (0) nothing staged
+CHANGES (3)
+  M …dair-tui/src/app/draw.rs +18 -4
+  M …/src/panel/side/files.rs +12 -3
+  M …/src/panel/side/header.rs +2 -1
+UNTRACKED (2)
+  U notes.md
+  U …pidair-tui/src/panel/git/mod.rs
+
+STASHES (0)                 + stash
+
+BRANCHES (4)
+space stage · a all · u unstage · c…
+P push · p pull · b branch · g graph
+/ filter · enter open · r reload · …

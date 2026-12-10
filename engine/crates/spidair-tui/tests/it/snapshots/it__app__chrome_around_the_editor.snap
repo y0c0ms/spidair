@@ -1,0 +1,16 @@
+---
+source: crates/spidair-tui/tests/it/app.rs
+expression: "screen(&mut app, 40, 12)"
+---
+ HEADER
+spidair v0.2.4  ·  /hotkeys
+
+
+ Warning: hello
+
+ above
+╭─ no-model › ⌂  › $0.000 ─────────────╮
+│  hi                                  │
+╰─ ⠋ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────╯
+ below
+lint ok

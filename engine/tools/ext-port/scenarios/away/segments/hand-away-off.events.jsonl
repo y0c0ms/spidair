@@ -1,0 +1,10 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"xxxx","source":"interactive"}}
+{"event":"tool_call","payload":{"toolName":"ask_user_question","toolCallId":"id-hand-0001","input":{"question":"x"}}}
+{"event":"message_end","payload":{"message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxx"}],"stopReason":"stop"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"input","payload":{"text":"xx","source":"rpc"}}
+{"event":"input","payload":{"text":"/afk","source":"interactive"}}
+{"event":"tool_call","payload":{"toolName":"bash","toolCallId":"id-hand-0002","input":{"command":"x"}}}
+{"event":"agent_settled","payload":{"aborted":false},"ctx":{"hasUI":true,"isIdle":true,"cwd":"/work"}}
+{"event":"session_shutdown","payload":{"reason":"quit"}}

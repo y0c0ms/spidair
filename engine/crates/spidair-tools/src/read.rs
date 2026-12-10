@@ -1,0 +1,561 @@
+//! The `read` tool (Pi's `read.js`): text files by line range with head truncation and a continue notice, images
+//! as image blocks.
+
+use std::io::Read;
+
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spidair_types::{
+    BoxFuture, CancelToken, ConstrainedSampling, ContentBlock, Error, Result, StrictMode, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput,
+};
+
+use crate::escape::escape_control_chars;
+use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, Truncation, format_size, truncate_head};
+use crate::{Body, check_cancel, finish, io_text, parse_args, path};
+
+/// Base64 size over which an image is not sent (Pi's inline limit, below Anthropic's 5MB).
+const MAX_IMAGE_BASE64: usize = 4608 * 1024;
+
+/// Reads files.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadTool;
+
+#[derive(Deserialize)]
+pub(crate) struct ReadArgs {
+    path: String,
+    offset: Option<f64>,
+    limit: Option<f64>,
+}
+
+impl Tool for ReadTool {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "read".into(),
+            description: format!(
+                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are \
+                 sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} lines or {}KB \
+                 (whichever is hit first). Use offset/limit for large files. When you need the full file, continue \
+                 with offset until complete.",
+                DEFAULT_MAX_BYTES / 1024
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the file to read (relative or absolute)"},
+                    "offset": {"type": "number", "description": "Line number to start reading from (1-indexed)"},
+                    "limit": {"type": "number", "description": "Maximum number of lines to read"},
+                },
+                "required": ["path"],
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictMode::Prefer,
+            }),
+        }
+    }
+
+    fn execute(&self, _call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            check_cancel(&ctx)?;
+            let args = match parse_args::<ReadArgs>("read", &args) {
+                Ok(args) => args,
+                Err(out) => return Ok(ToolOutcome::Done(out)),
+            };
+            let cancel = ctx.cancel.clone();
+            let run = tokio::task::spawn_blocking(move || read(&args, &ctx));
+            match cancel.run_until_cancelled(run).await {
+                Some(joined) => finish(escape_body(joined.map_err(|e| Error::Tool(e.to_string()))?)),
+                None => Err(Error::Aborted),
+            }
+        })
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "offsets are clamped to >= 0 first"
+)]
+fn read(args: &ReadArgs, ctx: &ToolContext) -> Body {
+    let abs = path::resolve_read_path(&args.path, &ctx.cwd);
+    let mut file = match std::fs::File::open(&abs) {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(io_text(&e, "access", &abs))),
+    };
+    let mut head = Vec::with_capacity(4100);
+    if let Err(e) = (&mut file).take(4100).read_to_end(&mut head) {
+        return Ok(Err(io_text(&e, "read", &abs)));
+    }
+    if let Some(mime) = image_mime(&head) {
+        let bytes = std::fs::read(&abs).map_err(Error::Io)?;
+        return Ok(Ok(image_output(mime, &bytes)));
+    }
+    let file = std::io::Cursor::new(head).chain(file);
+    // Offset is 1-indexed; 0 and missing mean the start.
+    let start = args.offset.map_or(0, |o| (o.trunc() - 1.0).max(0.0) as usize);
+    let limit = args.limit.map(|l| l.trunc().max(0.0) as usize);
+    let sel = match select_lines(file, start, limit, &ctx.cancel) {
+        Ok(sel) => sel,
+        Err(Error::Io(e)) => return Ok(Err(io_text(&e, "read", &abs))),
+        Err(e) => return Err(e),
+    };
+    if start >= sel.total_file_lines {
+        let offset = args.offset.unwrap_or_default();
+        return Ok(Err(format!(
+            "Offset {offset} is beyond end of file ({} lines total)",
+            sel.total_file_lines
+        )));
+    }
+    Ok(Ok(text_output(&args.path, start, limit, sel)))
+}
+
+/// The read body with control characters shown as `\xNN`: a failure text too, as Node escapes every read text.
+fn escape_body(body: Body) -> Body {
+    body.map(|out| out.map(escape_output).map_err(|e| escape_control_chars(&e)))
+}
+
+/// Shows control characters as `\xNN` in the text the model sees: every text block, and the text in the truncation
+/// details (the string form of the same output).
+fn escape_output(mut out: ToolOutput) -> ToolOutput {
+    for block in &mut out.content {
+        if let Some(text) = block.as_text().map(escape_control_chars) {
+            *block = ContentBlock::text(text);
+        }
+    }
+    let details_text = out.details.as_mut().and_then(|d| d.pointer_mut("/truncation/content"));
+    if let Some(text) = details_text.filter(|t| t.is_string()) {
+        let escaped = escape_control_chars(text.as_str().unwrap_or_default());
+        *text = Value::String(escaped);
+    }
+    out
+}
+
+fn text_output(path: &str, start: usize, limit: Option<usize>, sel: Selection) -> ToolOutput {
+    let Selection {
+        total_file_lines: total,
+        truncation: t,
+        first_line_bytes,
+    } = sel;
+    let first = start + 1;
+    let max = format_size(DEFAULT_MAX_BYTES);
+    let text = if t.first_line_exceeds_limit {
+        let size = format_size(first_line_bytes);
+        format!(
+            "[Line {first} is {size}, exceeds {max} limit. Use bash: sed -n '{first}p' {path} | head -c {DEFAULT_MAX_BYTES}]"
+        )
+    } else if t.truncated {
+        let last = first + t.output_lines - 1;
+        let why = if t.truncated_by == Some(crate::truncate::TruncatedBy::Lines) {
+            String::new()
+        } else {
+            format!(" ({max} limit)")
+        };
+        format!(
+            "{}\n\n[Showing lines {first}-{last} of {total}{why}. Use offset={} to continue.]",
+            t.content,
+            last + 1
+        )
+    } else {
+        let shown_end = limit.map(|l| start.saturating_add(l).min(total));
+        return match shown_end {
+            Some(end) if end < total => ToolOutput::text(format!(
+                "{}\n\n[{} more lines in file. Use offset={} to continue.]",
+                t.content,
+                total - end,
+                end + 1
+            )),
+            _ => ToolOutput::text(t.content),
+        };
+    };
+    ToolOutput::text(text).with_details(json!({ "truncation": t }))
+}
+
+/// The read result for an image: a text note and the image block, or the note alone when it cannot be sent.
+fn image_output(mime: &str, bytes: &[u8]) -> ToolOutput {
+    if mime == "image/bmp" {
+        return ToolOutput::text(format!(
+            "Read image file [{mime}]\n[Image omitted: could not be converted to a supported inline image format.]"
+        ));
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    if data.len() >= MAX_IMAGE_BASE64 {
+        return ToolOutput::text(format!(
+            "Read image file [{mime}]\n[Image omitted: could not be resized below the inline image size limit.]"
+        ));
+    }
+    ToolOutput {
+        content: vec![
+            ContentBlock::text(format!("Read image file [{mime}]")),
+            ContentBlock::image(data, mime),
+        ],
+        ..ToolOutput::default()
+    }
+}
+
+/// The image type of a file from its first bytes (Pi's `detectSupportedImageMimeType`).
+fn image_mime(b: &[u8]) -> Option<&'static str> {
+    let at = |off: usize, s: &[u8]| b.get(off..off + s.len()) == Some(s);
+    if at(0, &[0xff, 0xd8, 0xff]) {
+        return (b.get(3) != Some(&0xf7)).then_some("image/jpeg");
+    }
+    if at(0, b"\x89PNG\r\n\x1a\n") {
+        return (be32(b, 8) == 13 && at(12, b"IHDR") && !animated_png(b)).then_some("image/png");
+    }
+    if at(0, b"GIF87a") || at(0, b"GIF89a") {
+        return Some("image/gif");
+    }
+    if at(0, b"RIFF") && at(8, b"WEBP") {
+        return Some("image/webp");
+    }
+    (at(0, b"BM") && is_bmp(b)).then_some("image/bmp")
+}
+
+fn be32(b: &[u8], off: usize) -> u32 {
+    b.get(off..off + 4)
+        .map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn le(b: &[u8], off: usize, n: usize) -> u32 {
+    (0..n)
+        .map(|i| u32::from(b.get(off + i).copied().unwrap_or(0)) << (8 * i))
+        .sum()
+}
+
+fn animated_png(b: &[u8]) -> bool {
+    let mut off = 8;
+    while off + 8 <= b.len() {
+        match &b[off + 4..off + 8] {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => {}
+        }
+        let next = off + 12 + be32(b, off) as usize;
+        if next > b.len() {
+            return false;
+        }
+        off = next;
+    }
+    false
+}
+
+fn is_bmp(b: &[u8]) -> bool {
+    if b.len() < 26 {
+        return false;
+    }
+    let (size, pixels, dib) = (le(b, 2, 4), le(b, 10, 4), le(b, 14, 4));
+    if (size != 0 && size < 26) || pixels < 14 + dib || (size != 0 && pixels >= size) {
+        return false;
+    }
+    let (planes, bpp) = match dib {
+        12 => (le(b, 22, 2), le(b, 24, 2)),
+        40..=124 if b.len() >= 30 => (le(b, 26, 2), le(b, 28, 2)),
+        _ => return false,
+    };
+    planes == 1 && [1, 4, 8, 16, 24, 32].contains(&bpp)
+}
+
+/// The selected lines of a file, read in chunks so memory does not grow with the file.
+struct Selection {
+    /// Lines in the whole file (`split("\n").length`).
+    total_file_lines: usize,
+    /// Head truncation of the selected lines, with totals of the whole selection.
+    truncation: Truncation,
+    /// Bytes of the first selected line.
+    first_line_bytes: usize,
+}
+
+/// Line selection state: only lines truncation can show are stored; the rest are counted.
+#[derive(Default)]
+struct Selector {
+    stored: Vec<String>,
+    stored_bytes: usize,
+    storing_done: bool,
+    current: Vec<u8>,
+    current_bytes: usize,
+    current_has_text: bool,
+    selected_lines: usize,
+    selected_bytes: usize,
+    first_line_bytes: usize,
+    last_line_empty: bool,
+}
+
+impl Selector {
+    fn append(&mut self, piece: &[u8]) {
+        self.current_has_text = true;
+        // A line over the byte cap is never shown: never store all of a huge line.
+        if !self.storing_done && self.current.len() <= DEFAULT_MAX_BYTES {
+            self.current.extend_from_slice(piece);
+        }
+        self.current_bytes += piece.len();
+    }
+
+    fn finish_line(&mut self) {
+        if !self.storing_done {
+            if self.selected_lines == 0 {
+                self.first_line_bytes = self.current_bytes;
+            }
+            // Storing goes one line past the caps so truncation decides as for the full text.
+            let past = self.stored.len() > DEFAULT_MAX_LINES || self.stored_bytes > DEFAULT_MAX_BYTES;
+            let text = String::from_utf8_lossy(&self.current).into_owned();
+            self.stored_bytes += text.len() + usize::from(!self.stored.is_empty());
+            self.stored.push(text);
+            self.storing_done = past;
+        }
+        self.selected_bytes += self.current_bytes;
+        self.selected_lines += 1;
+        self.last_line_empty = !self.current_has_text;
+        self.current.clear();
+        self.current_bytes = 0;
+        self.current_has_text = false;
+    }
+}
+
+fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel: &CancelToken) -> Result<Selection> {
+    let end = limit.map_or(usize::MAX, |l| start.saturating_add(l));
+    let mut sel = Selector::default();
+    let mut line = 0;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Aborted);
+        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut pos = 0;
+        while pos < n {
+            let selected = line >= start && line < end;
+            let newline = buf[pos..n].iter().position(|&b| b == b'\n').map(|i| pos + i);
+            let seg_end = newline.unwrap_or(n);
+            if selected && seg_end > pos {
+                sel.append(&buf[pos..seg_end]);
+            }
+            let Some(nl) = newline else { break };
+            if selected {
+                sel.finish_line();
+            }
+            line += 1;
+            pos = nl + 1;
+        }
+    }
+    if line >= start && line < end {
+        sel.finish_line();
+    }
+    let selected_bytes = sel.selected_bytes + sel.selected_lines.saturating_sub(1);
+    let truncation = Truncation {
+        total_lines: if selected_bytes == 0 {
+            0
+        } else {
+            sel.selected_lines - usize::from(sel.last_line_empty)
+        },
+        total_bytes: selected_bytes,
+        ..truncate_head(&sel.stored.join("\n"), Limits::default())
+    };
+    Ok(Selection {
+        total_file_lines: line + 1,
+        truncation,
+        first_line_bytes: sel.first_line_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_path_buf(),
+            ..ToolContext::default()
+        }
+    }
+
+    async fn run(dir: &std::path::Path, args: Value) -> ToolOutput {
+        match ReadTool.execute("c".into(), args, ctx(dir)).await.unwrap() {
+            ToolOutcome::Done(out) => out,
+            ToolOutcome::Pending(_) => panic!("pending"),
+        }
+    }
+
+    fn text(out: &ToolOutput) -> &str {
+        out.content[0].as_text().unwrap()
+    }
+
+    fn numbered(n: usize) -> String {
+        format!(
+            "{}\n",
+            (1..=n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")
+        )
+    }
+
+    #[tokio::test]
+    async fn whole_file_and_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), numbered(10)).unwrap();
+        let out = run(dir.path(), json!({"path": "a.txt"})).await;
+        assert_eq!(text(&out), numbered(10));
+        assert!(out.details.is_none());
+        let out = run(dir.path(), json!({"path": "a.txt", "offset": 3, "limit": 2})).await;
+        assert_eq!(
+            text(&out),
+            "line 3\nline 4\n\n[7 more lines in file. Use offset=5 to continue.]"
+        );
+        let out = run(dir.path(), json!({"path": "@a.txt", "offset": 10})).await;
+        assert_eq!(text(&out), "line 10\n");
+        let out = run(dir.path(), json!({"path": "a.txt", "offset": 11})).await;
+        assert_eq!(text(&out), "");
+        let out = run(dir.path(), json!({"path": "a.txt", "offset": 12})).await;
+        assert!(out.is_error);
+        assert_eq!(text(&out), "Offset 12 is beyond end of file (11 lines total)");
+        let out = run(dir.path(), json!({"path": "a.txt", "limit": 0})).await;
+        assert_eq!(text(&out), "\n\n[11 more lines in file. Use offset=1 to continue.]");
+        let out = run(dir.path(), json!({"path": "missing.txt"})).await;
+        let want = format!(
+            "ENOENT: no such file or directory, access '{}'",
+            dir.path().join("missing.txt").display()
+        );
+        assert_eq!((text(&out), out.is_error), (want.as_str(), true));
+        let out = run(dir.path(), json!({"path": 3})).await;
+        assert!(text(&out).starts_with("Validation failed for tool \"read\""));
+    }
+
+    #[tokio::test]
+    async fn null_optional_arguments_mean_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), numbered(10)).unwrap();
+        let omitted = run(dir.path(), json!({"path": "a.txt"})).await;
+        let nulls = run(dir.path(), json!({"path": "a.txt", "offset": null, "limit": null})).await;
+        assert_eq!((text(&nulls), nulls.is_error), (text(&omitted), omitted.is_error));
+        let out = run(dir.path(), json!({"path": null})).await;
+        assert!(out.is_error);
+        assert!(text(&out).starts_with("Validation failed for tool \"read\""));
+    }
+
+    #[tokio::test]
+    async fn crlf_and_bom_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.txt"), "\u{feff}a\r\nb\r\n").unwrap();
+        let out = run(dir.path(), json!({"path": "w.txt"})).await;
+        assert_eq!(text(&out), "\u{feff}a\\x0d\nb\\x0d\n");
+        std::fs::write(dir.path().join("bad.txt"), b"x\xff\n").unwrap();
+        assert_eq!(text(&run(dir.path(), json!({"path": "bad.txt"})).await), "x\u{fffd}\n");
+    }
+
+    #[tokio::test]
+    async fn truncation_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("long.txt"), numbered(2500)).unwrap();
+        let out = run(dir.path(), json!({"path": "long.txt"})).await;
+        assert!(text(&out).ends_with("line 2000\n\n[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]"));
+        let details = out.details.unwrap();
+        assert_eq!(details["truncation"]["totalLines"], 2500);
+        assert_eq!(details["truncation"]["truncatedBy"], "lines");
+        let out = run(dir.path(), json!({"path": "long.txt", "offset": 2001})).await;
+        assert!(text(&out).starts_with("line 2001\n") && out.details.is_none());
+
+        let wide = format!(
+            "{}\n",
+            (0..100)
+                .map(|i| format!("{i:03}{}", "x".repeat(1000)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        std::fs::write(dir.path().join("wide.txt"), wide).unwrap();
+        let out = run(dir.path(), json!({"path": "wide.txt", "offset": 2})).await;
+        assert!(text(&out).ends_with("\n\n[Showing lines 2-51 of 101 (50.0KB limit). Use offset=52 to continue.]"));
+
+        std::fs::write(dir.path().join("one.txt"), "y".repeat(200_000)).unwrap();
+        let out = run(dir.path(), json!({"path": "one.txt"})).await;
+        assert_eq!(
+            text(&out),
+            "[Line 1 is 195.3KB, exceeds 50.0KB limit. Use bash: sed -n '1p' one.txt | head -c 51200]"
+        );
+        assert_eq!(out.details.unwrap()["truncation"]["firstLineExceedsLimit"], true);
+    }
+
+    #[tokio::test]
+    async fn images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0; 17]);
+        png.extend_from_slice(b"\0\0\0\0IDAT");
+        std::fs::write(dir.path().join("p.png"), &png).unwrap();
+        let out = run(dir.path(), json!({"path": "p.png"})).await;
+        assert_eq!(text(&out), "Read image file [image/png]");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert_eq!(out.content[1], ContentBlock::image(b64, "image/png"));
+        let mut bmp = vec![0u8; 40];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        std::fs::write(dir.path().join("b.bmp"), &bmp).unwrap();
+        let out = run(dir.path(), json!({"path": "b.bmp"})).await;
+        assert!(text(&out).starts_with("Read image file [image/bmp]\n[Image omitted: could not be converted"));
+        assert_eq!(out.content.len(), 1);
+        let big = image_output("image/gif", &vec![0; MAX_IMAGE_BASE64]);
+        assert!(text(&big).ends_with("below the inline image size limit.]"));
+    }
+
+    #[test]
+    fn sniffing() {
+        assert_eq!(image_mime(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(image_mime(b"\xff\xd8\xff\xf7"), None);
+        assert_eq!(image_mime(b"GIF89a.."), Some("image/gif"));
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_mime(b"BM"), None);
+        assert_eq!(image_mime(b"plain text"), None);
+        let mut apng = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        apng.extend_from_slice(&[0; 17]);
+        apng.extend_from_slice(b"\0\0\0\x08acTL");
+        assert_eq!(image_mime(&apng), None);
+        let mut bmp = vec![0u8; 30];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[10] = 26;
+        bmp[14] = 12;
+        bmp[22] = 1;
+        bmp[24] = 8;
+        assert_eq!(image_mime(&bmp), Some("image/bmp"));
+        bmp[24] = 7;
+        assert_eq!(image_mime(&bmp), None);
+        bmp[2] = 20;
+        assert_eq!(image_mime(&bmp), None);
+    }
+
+    #[test]
+    fn selection_counts_and_cancel() {
+        let cancel = CancelToken::new();
+        let sel = select_lines("a\nb\n".as_bytes(), 0, None, &cancel).unwrap();
+        assert_eq!(
+            (
+                sel.total_file_lines,
+                sel.truncation.total_lines,
+                sel.truncation.total_bytes
+            ),
+            (3, 2, 4)
+        );
+        let sel = select_lines("".as_bytes(), 0, None, &cancel).unwrap();
+        assert_eq!((sel.total_file_lines, sel.truncation.total_lines), (1, 0));
+        let sel = select_lines("a\nbb\nc".as_bytes(), 1, Some(1), &cancel).unwrap();
+        assert_eq!((sel.truncation.content.as_str(), sel.truncation.total_bytes), ("bb", 2));
+        cancel.cancel();
+        assert!(matches!(
+            select_lines("a".as_bytes(), 0, None, &cancel),
+            Err(Error::Aborted)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_start() {
+        let c = ToolContext::default();
+        c.cancel.cancel();
+        assert!(matches!(
+            ReadTool.execute("c".into(), json!({"path": "x"}), c).await,
+            Err(Error::Aborted)
+        ));
+    }
+}

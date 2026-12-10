@@ -1,0 +1,45 @@
+{"event":"session_start","payload":{"reason":"startup"},"ctx":{"cwd":"/work","hasUI":true}}
+{"event":"input","payload":{"text":"again","source":"interactive"}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"k1","toolName":"read","input":{"path":"k.rs","offset":1}}}
+{"event":"tool_result","payload":{"toolCallId":"k1","toolName":"read","input":{},"content":[{"type":"text","text":"ran in 1.2s at 10:31:02 pid 4411 /tmp/abc"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"k2","toolName":"read","input":{"offset":1,"path":"k.rs"}}}
+{"event":"tool_result","payload":{"toolCallId":"k2","toolName":"read","input":{},"content":[{"type":"text","text":"ran in 3.4s at 10:31:09 pid 4412 /tmp/xyz"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"input","payload":{"text":"loop-guard note","source":"extension"}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"k3","toolName":"read","input":{"path":"k.rs","offset":1}}}
+{"event":"tool_result","payload":{"toolCallId":"k3","toolName":"read","input":{},"content":[{"type":"text","text":"ran in 9s at 11:00 pid 9 /tmp/q"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"input","payload":{"text":"next","source":"interactive"}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"k4","toolName":"read","input":{"path":"k.rs","offset":1}}}
+{"event":"tool_result","payload":{"toolCallId":"k4","toolName":"read","input":{},"content":[{"type":"text","text":"ran in 2s at 11:01 pid 7"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"k5","toolName":"read","input":{"path":"k.rs","offset":1}}}
+{"event":"tool_result","payload":{"toolCallId":"k5","toolName":"read","input":{},"content":[{"type":"text","text":"ran in 2s at 11:01 pid 7"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"g1","toolName":"grep","input":{"pattern":"bar("}}}
+{"event":"tool_result","payload":{"toolCallId":"g1","toolName":"grep","input":{},"content":[{"type":"text","text":"unclosed group"}],"isError":true,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"g2","toolName":"grep","input":{"pattern":"bar("}}}
+{"event":"tool_result","payload":{"toolCallId":"g2","toolName":"grep","input":{},"content":[{"type":"text","text":"unclosed group"}],"isError":true,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"g3","toolName":"grep","input":{"pattern":"bar("}}}
+{"event":"tool_result","payload":{"toolCallId":"g3","toolName":"grep","input":{},"content":[{"type":"text","text":"matched"}],"isError":false,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"g4","toolName":"grep","input":{"pattern":"bar("}}}
+{"event":"tool_result","payload":{"toolCallId":"g4","toolName":"grep","input":{},"content":[{"type":"text","text":"unclosed group"}],"isError":true,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"turn_start","payload":{}}
+{"event":"tool_call","payload":{"type":"tool_call","toolCallId":"g5","toolName":"grep","input":{"pattern":"bar("}}}
+{"event":"tool_result","payload":{"toolCallId":"g5","toolName":"grep","input":{},"content":[{"type":"text","text":"unclosed group"}],"isError":true,"details":{}}}
+{"event":"turn_end","payload":{"turnIndex":0,"message":{"role":"assistant","content":[]},"toolResults":[]}}
+{"event":"tool_result","payload":{"toolCallId":"nobody","toolName":"read","input":{},"content":[{"type":"text","text":"stray result"}],"isError":false,"details":{}}}

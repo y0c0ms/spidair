@@ -1,0 +1,265 @@
+//! The `OpenCode` reader on fixture directories (Linux rules, and the Windows rules on a Windows-shaped tree).
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::json;
+use spidair_import::{Found, Harness, HarnessId, Paths, detect, read};
+
+const KEY: &str = "FAKE-KEY-OC-0001";
+const INLINE: &str = "FAKE-KEY-OC-INLINE-0002";
+const FILE_KEY: &str = "FAKE-KEY-OC-FILE-0003";
+
+fn linux(home: &Path) -> Paths {
+    let home = home.display().to_string();
+    Paths::from_env(&|k| (k == "HOME").then(|| home.clone()), false)
+}
+
+fn windows(home: &Path) -> Paths {
+    let home = home.display().to_string();
+    Paths::from_env(
+        &|k| match k {
+            "USERPROFILE" => Some(home.clone()),
+            "APPDATA" => Some(format!("{home}/AppData/Roaming")),
+            "LOCALAPPDATA" => Some(format!("{home}/AppData/Local")),
+            _ => None,
+        },
+        true,
+    )
+}
+
+fn put(path: std::path::PathBuf, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn opencode(paths: &Paths) -> Harness {
+    match read(HarnessId::OpenCode, paths).unwrap() {
+        Found::Installed(h) => h,
+        Found::NotInstalled => panic!("OpenCode not found"),
+    }
+}
+
+fn auth_text() -> String {
+    format!(
+        r#"{{"openai":{{"type":"api","key":"{KEY}"}},"anthropic":{{"type":"oauth","refresh":"r","access":"a","expires":1}},
+            "org":{{"type":"wellknown","key":"k","token":"t"}},"blank":{{"type":"api","key":" "}},"junk":5}}"#
+    )
+}
+
+fn config_text() -> String {
+    format!(
+        r#"// my providers
+{{
+  /* block "comment" */
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {{
+    "local": {{
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local // LLM",
+      "options": {{ "baseURL": "http://localhost:1/v1", "apiKey": "{{env:LOCAL_KEY}}", "headers": {{"x-a": "b"}}, "timeout": 5, }},
+      "models": {{ "m1": {{ "name": "M One", "limit": {{ "context": 8192, "output": 2048 }}, "cost": {{"input": 1}}, }}, }},
+      "extra": true,
+    }},
+    "inline": {{
+      "options": {{ "baseURL": "http://x/v1", "apiKey": "{INLINE}" }},
+    }},
+    "claudish": {{
+      "npm": "@ai-sdk/anthropic",
+      "options": {{ "baseURL": "http://y/v1" }},
+      "models": {{ "c1": {{}} }}
+    }},
+    "fromfile": {{
+      "npm": "some-other-sdk",
+      "options": {{ "baseURL": "http://z/v1", "apiKey": "{{file:/secret/{FILE_KEY}}}" }}
+    }},
+    "builtin": {{ "options": {{ "timeout": 1 }} }},
+  }},
+}}
+"#
+    )
+}
+
+fn check_fixture(h: &Harness) {
+    let ids: Vec<&str> = h.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["anthropic", "claudish", "fromfile", "inline", "local", "openai"]);
+    let row = |id: &str| h.rows.iter().find(|r| r.id == id).unwrap();
+
+    assert_eq!(row("openai").key.as_ref().unwrap().0, KEY);
+    assert!(row("anthropic").oauth && row("anthropic").key.is_none());
+
+    let local = row("local");
+    assert!(local.key.is_none());
+    let ep = local.endpoint.as_ref().unwrap();
+    assert_eq!(ep.base_url, "http://localhost:1/v1");
+    assert_eq!(
+        ep.definition,
+        json!({"baseUrl": "http://localhost:1/v1", "api": "openai-completions", "apiKey": "$LOCAL_KEY",
+               "headers": {"x-a": "b"},
+               "models": [{"id": "m1", "name": "M One", "contextWindow": 8192, "maxTokens": 2048}]})
+    );
+    assert_eq!(local.dropped, ["extra", "models.cost", "options.timeout"]);
+
+    let inline = row("inline");
+    assert_eq!(inline.key.as_ref().unwrap().0, INLINE);
+    assert!(
+        !inline
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .definition
+            .to_string()
+            .contains(INLINE)
+    );
+
+    assert_eq!(
+        row("claudish").endpoint.as_ref().unwrap().definition,
+        json!({"baseUrl": "http://y/v1", "api": "anthropic-messages", "models": [{"id": "c1"}]})
+    );
+    let ff = row("fromfile");
+    assert!(ff.key.is_none());
+    assert_eq!(ff.dropped, ["npm", "options.apiKey"]);
+    assert!(ff.endpoint.as_ref().unwrap().definition.get("apiKey").is_none());
+}
+
+#[test]
+fn linux_files_become_rows() {
+    let t = tempfile::tempdir().unwrap();
+    put(t.path().join(".local/share/opencode/auth.json"), &auth_text());
+    put(t.path().join(".config/opencode/opencode.jsonc"), &config_text());
+    let h = opencode(&linux(t.path()));
+    check_fixture(&h);
+    assert_eq!(h.source.len(), 2);
+    assert_eq!(h.counts().summary(), "2 keys, 4 endpoints, 1 sign-in");
+}
+
+#[test]
+fn windows_rules_read_appdata_dirs() {
+    let t = tempfile::tempdir().unwrap();
+    // The Windows rules join with `\`; on a Linux host that is part of a file name inside the base dir, so build the
+    // paths with the same rules the reader uses.
+    let p = windows(t.path());
+    let local = p.localappdata.clone().unwrap();
+    let roaming = p.appdata.clone().unwrap();
+    put(p.join(&local, &["opencode", "auth.json"]), &auth_text());
+    put(p.join(&roaming, &["opencode", "opencode.json"]), &config_text());
+    check_fixture(&opencode(&p));
+}
+
+#[test]
+fn xdg_dirs_are_honoured() {
+    let t = tempfile::tempdir().unwrap();
+    put(t.path().join("data/opencode/auth.json"), &auth_text());
+    let (data, home) = (
+        t.path().join("data").display().to_string(),
+        t.path().display().to_string(),
+    );
+    let p = Paths::from_env(
+        &|k| match k {
+            "XDG_DATA_HOME" => Some(data.clone()),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        },
+        false,
+    );
+    assert_eq!(opencode(&p).rows.len(), 2);
+}
+
+#[test]
+fn jsonc_comments_strings_and_trailing_commas() {
+    let t = tempfile::tempdir().unwrap();
+    put(
+        t.path().join(".config/opencode/opencode.jsonc"),
+        r#"{ "provider": { "p": { // c
+            "name": "a /* not a comment */ , ]",
+            "options": { "baseURL": "http://h/v1//x", "apiKey": "lit\"//eral", },
+            "models": { "m": { "name": "has,}" , }, },
+        }, }, }"#,
+    );
+    let h = opencode(&linux(t.path()));
+    let r = &h.rows[0];
+    assert_eq!(r.key.as_ref().unwrap().0, "lit\"//eral");
+    let def = &r.endpoint.as_ref().unwrap().definition;
+    assert_eq!(def["baseUrl"], "http://h/v1//x");
+    assert_eq!(def["models"][0]["name"], "has,}");
+}
+
+#[test]
+fn plain_json_config_and_bom() {
+    let t = tempfile::tempdir().unwrap();
+    put(
+        t.path().join(".config/opencode/opencode.json"),
+        "\u{feff}{\"provider\":{\"p\":{\"options\":{\"baseURL\":\"http://h\"}}}}",
+    );
+    assert_eq!(opencode(&linux(t.path())).rows[0].id, "p");
+}
+
+#[test]
+fn missing_is_not_installed() {
+    let t = tempfile::tempdir().unwrap();
+    assert_eq!(
+        read(HarnessId::OpenCode, &linux(t.path())).unwrap(),
+        Found::NotInstalled
+    );
+    fs::create_dir_all(t.path().join(".config/opencode")).unwrap();
+    assert_eq!(
+        read(HarnessId::OpenCode, &linux(t.path())).unwrap(),
+        Found::NotInstalled
+    );
+    assert_eq!(
+        read(HarnessId::OpenCode, &Paths::default()).unwrap(),
+        Found::NotInstalled
+    );
+}
+
+#[test]
+fn on_path_alone_is_installed_and_empty() {
+    let t = tempfile::tempdir().unwrap();
+    let bin = t.path().join("bin");
+    put(bin.join("opencode"), "");
+    let (home, bin) = (t.path().display().to_string(), bin.display().to_string());
+    let p = Paths::from_env(
+        &|k| match k {
+            "HOME" => Some(home.clone()),
+            "PATH" => Some(bin.clone()),
+            _ => None,
+        },
+        false,
+    );
+    let h = opencode(&p);
+    assert_eq!(h.rows.len(), 0);
+    assert_eq!(h.counts().summary(), "nothing to import");
+    assert!(detect(&p).iter().any(|(id, f)| *id == HarnessId::OpenCode && f.is_ok()));
+}
+
+#[test]
+fn broken_json_names_the_file_not_a_value() {
+    for (rel, label) in [
+        (".local/share/opencode/auth.json", "OpenCode auth.json"),
+        (".config/opencode/opencode.jsonc", "OpenCode opencode.jsonc"),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path().join(rel), &format!(r#"{{"k": "{KEY}" oops"#));
+        let e = read(HarnessId::OpenCode, &linux(t.path())).unwrap_err();
+        assert_eq!(e.file, label);
+        assert!(!e.to_string().contains(KEY), "{e}");
+    }
+}
+
+#[test]
+fn no_fixture_key_in_debug_or_summaries() {
+    let t = tempfile::tempdir().unwrap();
+    put(t.path().join(".local/share/opencode/auth.json"), &auth_text());
+    put(t.path().join(".config/opencode/opencode.jsonc"), &config_text());
+    let found = read(HarnessId::OpenCode, &linux(t.path())).unwrap();
+    let Found::Installed(h) = &found else { panic!() };
+    let shown = format!(
+        "{found:?} {h:?} {} {} {:?}",
+        found.summary(),
+        h.counts().summary(),
+        h.rows
+    );
+    for secret in [KEY, INLINE, FILE_KEY] {
+        assert!(!shown.contains(secret), "{secret} leaked");
+    }
+}

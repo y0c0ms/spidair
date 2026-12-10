@@ -1,0 +1,9 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut timed, 40, 8)"
+---
+
+ ╭─ ⠋ bash  $ cargo test ──────────────╮
+ │ compiling a                         │
+ │ compiling b                         │
+ ╰─ ▰▱▱▱▱▱▱▱▱▱ 12s · esc to interrupt ─╯

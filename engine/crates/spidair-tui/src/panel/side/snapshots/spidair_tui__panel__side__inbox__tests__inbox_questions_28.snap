@@ -1,0 +1,21 @@
+---
+source: crates/spidair-tui/src/panel/side/inbox_tests.rs
+assertion_line: 191
+expression: "list_at(List::Questions, 28)"
+---
+answers¹ questions² progres…
+──────── ━━━━━━━━━━ ───────…
+● answers for idle prompts
+  too?
+  [write] [dismiss]
+  19:58
+● install the herdr fork:
+  how?
+  ○ live handoff
+  ○ restart
+  ● later
+  16:40 · default if no ans…
+
+· 1 answered — f to show
+← → pick · enter send
+e write · d dismiss

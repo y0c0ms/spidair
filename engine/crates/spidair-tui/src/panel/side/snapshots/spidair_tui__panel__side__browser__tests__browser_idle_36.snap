@@ -1,0 +1,17 @@
+---
+source: crates/spidair-tui/src/panel/side/browser.rs
+assertion_line: 414
+expression: text(&buf)
+---
+                 ║  ⊕ Browser  ⊕  »
+                 ║ ─────────────────
+                 ║  ←  →  ↻  ⌖   Se…
+                 ║ Type a URL above
+                 ║ (F6) to open the
+                 ║ browser.
+                 ║
+                 ║
+                 ║
+                 ║ p/F6 url · ctrl+…
+                 ║ ─────────────────
+                 ║ alt+0 focus · al…

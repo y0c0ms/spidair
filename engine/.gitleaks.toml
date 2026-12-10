@@ -1,0 +1,18 @@
+# gitleaks for the lint job of ci.yml: gitleaks dir --config engine/.gitleaks.toml --redact --exit-code 1 .
+# The scan covers the checkout as published (the tree, not its history: the public repository starts from one snapshot).
+title = "spidair"
+
+[extend]
+useDefault = true
+
+# Redaction tests need key-shaped strings; the public copy replaces each one by a fake of the same shape (public-export).
+[[allowlists]]
+description = "redaction tests: key-shaped test values, not credentials"
+paths = ['''(^|/)crates/spidair-guard/src/redact\.rs$''']
+rules = ["generic-api-key"]
+
+# The name of Google's page metadata field (BardVeMetadataKey), not a credential: the Gemini search tab reads it.
+[[allowlists]]
+description = "Gemini page metadata key name, in the parser and its fixture"
+paths = ['''(^|/)crates/spidair-search/src/gemini/tab\.rs$''', '''(^|/)crates/spidair-search/tests/fixtures/gemini/answer-grounded\.html$''']
+rules = ["generic-api-key"]

@@ -1,0 +1,90 @@
+//! Integration tests of the `spidair` crate, one binary (`cargo nextest run -p spidair`): each former
+//! `tests/<name>.rs` is module `<name>`, shared helpers are declared once here.
+#![cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "many tests are unix-only (fake shell tools, file modes, /proc), so their helpers are unused off unix"
+    )
+)]
+
+mod support;
+
+mod browser_setup;
+mod builtin_agents;
+mod cache_idle_pty;
+mod chaos_pty;
+mod cli;
+mod compaction_e2e;
+mod config_discovery;
+mod edit_pane_pty;
+mod ext_cli;
+mod ext_effects;
+#[cfg(unix)]
+mod ext_herdr;
+mod ext_install;
+mod ext_line;
+mod ext_port;
+mod ext_print;
+mod ext_rpc;
+mod ext_tools_e2e;
+mod ext_user;
+mod external_provider_e2e;
+mod find_bar_pty;
+mod footer_context;
+mod golden_path;
+mod headless_compaction_e2e;
+mod hostile_startup_pty;
+mod import_panel_e2e;
+mod interactive_commands_pty;
+mod interactive_pty;
+mod io_cmds_pty;
+mod lazy_tools_e2e;
+mod local_core_adapter;
+mod login_external_pty;
+mod mcp_e2e;
+mod models_dev_auto_pty;
+mod panel_host;
+mod paste_file_pty;
+mod plan_hooks_budgets;
+mod profile_e2e;
+mod prompt_selection_pty;
+mod providers_import;
+mod pty_commands_e2e;
+mod pty_e2e;
+mod restart_away_pty;
+mod restart_pty;
+mod resume_load;
+mod rewind_tui;
+mod role_bash_e2e;
+mod rpc_cli;
+mod rpc_context;
+mod rpc_pi_compare;
+mod rpc_pi_parity;
+mod rpc_subagent_e2e;
+mod rpc_tools;
+mod scenario_big_session_pty;
+mod scenario_files_pty;
+mod scenario_flows_pty;
+mod scenario_keys_pty;
+mod scenario_queue_pty;
+mod scenario_rename_pty;
+mod scenario_restart_pty;
+mod scenario_signals_pty;
+mod scenario_tabs_pty;
+mod scenario_views_pty;
+#[cfg(unix)]
+mod session_by_id_pty;
+mod side_focus_pty;
+mod stop_on_exit;
+mod subagent_tools;
+mod swarm_depth;
+mod swarm_e2e;
+mod switch_flows;
+mod tools_e2e;
+mod tty_input_pty;
+mod update_cmd;
+mod usage_pty;
+mod verify_mutants;
+mod web_tools;
+mod welcome_recent;

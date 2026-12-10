@@ -1,0 +1,187 @@
+{
+  "name": "quit armed",
+  "cols": 80,
+  "icons": "unicode",
+  "input": {
+    "model": "claude-sonnet-5.5",
+    "thinking": "medium",
+    "cwdLabel": "~/projects/spidair-dev",
+    "git": {
+      "branch": "main",
+      "dirty": 7
+    },
+    "pulse": true,
+    "totals": {
+      "input": 48200,
+      "output": 6100,
+      "cost": 0.001
+    },
+    "hasCostMeta": true,
+    "latest": {
+      "input": 800,
+      "cacheRead": 12000,
+      "cacheWrite": 0
+    },
+    "context": {
+      "tokens": 120000,
+      "window": 1000000,
+      "percent": 12
+    },
+    "contextWarnPct": 70,
+    "timing": {
+      "ttftMs": 600,
+      "decodeTps": 52
+    },
+    "lastRunMs": 42000,
+    "showTtft": false,
+    "quitArmed": true
+  },
+  "top": [
+    [
+      "╭─ ",
+      "border"
+    ],
+    [
+      "claude-sonnet-5.5",
+      "text"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "◑",
+      "thinkingMedium"
+    ],
+    [
+      " medium",
+      "dim"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "⑂",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "main",
+      "text"
+    ],
+    [
+      " ?7",
+      "warning"
+    ],
+    [
+      " ",
+      "border"
+    ],
+    [
+      " ctrl+c again to quit · prompt kept ",
+      "warning"
+    ],
+    [
+      "─╮",
+      "border"
+    ]
+  ],
+  "bottom": [
+    [
+      "╰─ ",
+      "border"
+    ],
+    [
+      "⛁ 12%",
+      "warning"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "◷",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "42s",
+      "text"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "↑",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "48k",
+      "text"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "↓",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "6.1k",
+      "text"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "⟲",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "94%",
+      "text"
+    ],
+    [
+      " › ",
+      "border"
+    ],
+    [
+      "↯",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "52",
+      "text"
+    ],
+    [
+      " ──────────────────────────────╯",
+      "border"
+    ]
+  ]
+}

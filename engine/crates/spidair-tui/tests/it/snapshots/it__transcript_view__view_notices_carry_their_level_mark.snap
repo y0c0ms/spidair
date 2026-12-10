@@ -1,0 +1,10 @@
+---
+source: crates/spidair-tui/tests/it/transcript_view.rs
+expression: "screen(&mut t, 60, 8)"
+---
+
+ · Plan approved; plan mode is off.
+
+ ! Context is 80% full.
+
+ ✗ Error: overloaded

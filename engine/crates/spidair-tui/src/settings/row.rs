@@ -1,0 +1,160 @@
+//! One setting row: what it is, its current value, and the pure rules of its value (toggle flips, choice cycles,
+//! number steps and clamps, number parsing, value text). Port of `settings-page.ts`.
+
+use serde_json::{Number, Value};
+
+/// What kind of value a row holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowKind {
+    /// `true` or `false`, shown as `on` or `off`.
+    Toggle,
+    /// One of the strings, in cycle order.
+    Choice(Vec<String>),
+    /// A number in `min..=max`, changed by `step` with left and right.
+    Number {
+        /// Lowest accepted value, `None` for no lower bound.
+        min: Option<f64>,
+        /// Highest accepted value, `None` for no upper bound.
+        max: Option<f64>,
+        /// The change of one left or right press.
+        step: f64,
+    },
+}
+
+/// Where a change of a row is written. The names and the defaults are those of the file each engine reads, so the
+/// host writes what the engine will read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveKey {
+    /// The value at this path of the agent dir's settings.json, for example `["subagents", "mode"]`.
+    Setting {
+        /// The keys from the root of settings.json.
+        path: Vec<String>,
+    },
+    /// Whether this web search provider is one of the enabled ones: `searchRouting.providers` in the agent dir's
+    /// web-search.json, the list both engines route through.
+    SearchProvider {
+        /// The provider id, as `web-search.json` names it (`searxng`, `duckduckgo`, `parallel-mcp`).
+        id: String,
+    },
+}
+
+// Numbers in a row are finite (the page takes no NaN or infinity), so equality is reflexive and `Eq` holds. This lets
+// the rows sit in `Overlay`, `CommandData` and `AppCommand`, which are `Eq`.
+impl Eq for RowKind {}
+
+/// One row of the settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingRow {
+    /// Unique across the page, prefixed by its owner, for example `subagents.mode`.
+    pub id: String,
+    /// The heading the row is listed under.
+    pub group: String,
+    /// The text before the value.
+    pub label: String,
+    /// The kind of value.
+    pub kind: RowKind,
+    /// The current value, read by the host when the page opens.
+    pub value: Value,
+    /// One line under the highlighted row.
+    pub help: String,
+    /// A warning line under the highlighted row, computed by the host for a risky value.
+    pub warn: Option<String>,
+    /// Where a change is written. `None` when a change is not kept.
+    pub save: Option<SaveKey>,
+}
+
+/// Which way a value moves: left, right, or enter (which flips a toggle and moves a choice forward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    /// Left: a choice goes back, a number steps down.
+    Back,
+    /// Enter or space: a toggle flips, a choice goes forward.
+    Enter,
+    /// Right: a choice goes forward, a number steps up.
+    Forward,
+}
+
+/// The value after a change in `dir`. Toggle flips, choice cycles with wrap, number steps and clamps to its range.
+/// A non-number current value steps from the minimum (or 0).
+pub fn next_value(row: &SettingRow, current: &Value, dir: Dir) -> Value {
+    match &row.kind {
+        RowKind::Toggle => Value::Bool(current != &Value::Bool(true)),
+        RowKind::Choice(list) => {
+            if list.is_empty() {
+                return current.clone();
+            }
+            let at = list.iter().position(|item| item == &text_of(current)).unwrap_or(0);
+            let len = list.len();
+            let to = if dir == Dir::Back {
+                (at + len - 1) % len
+            } else {
+                (at + 1) % len
+            };
+            Value::String(list[to].clone())
+        }
+        RowKind::Number { min, max, step } => {
+            let value = current.as_f64().or(*min).unwrap_or(0.0);
+            let next = if dir == Dir::Back { value - step } else { value + step };
+            number_value(clamp(next, *min, *max))
+        }
+    }
+}
+
+/// `value` kept within `min..=max` (each bound optional).
+pub fn clamp(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
+    let mut out = value;
+    if let Some(min) = min {
+        out = out.max(min);
+    }
+    if let Some(max) = max {
+        out = out.min(max);
+    }
+    out
+}
+
+/// A number typed into the page. `None` when it is not a finite number in the row's range (only a number row has one).
+pub fn parse_number(row: &SettingRow, raw: &str) -> Option<f64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let value: f64 = text.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let (min, max) = match row.kind {
+        RowKind::Number { min, max, .. } => (min, max),
+        _ => (None, None),
+    };
+    if min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max) {
+        return None;
+    }
+    Some(value)
+}
+
+/// The text of a value on the page: `on` or `off` for a toggle, the string itself, a whole float without `.0`, or the
+/// JSON text of the rest.
+pub fn value_text(row: &SettingRow, value: &Value) -> String {
+    match row.kind {
+        RowKind::Toggle => (if value == &Value::Bool(true) { "on" } else { "off" }).to_owned(),
+        _ if value.is_f64() => value
+            .as_f64()
+            .map_or_else(|| text_of(value), |n| number_value(n).to_string()),
+        _ => text_of(value),
+    }
+}
+
+/// A number as a JSON value: an integer when it is whole (so `3` is saved as `3`, not `3.0`).
+pub fn number_value(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        // Whole and in range, so the cast is exact.
+        #[expect(clippy::cast_possible_truncation, reason = "checked: whole and below 9e15")]
+        return Value::from(n as i64);
+    }
+    Number::from_f64(n).map_or(Value::Null, Value::Number)
+}
+
+/// A value as text: a string without quotes, anything else as its JSON text.
+fn text_of(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
