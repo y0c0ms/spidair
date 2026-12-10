@@ -125,7 +125,7 @@ jobs:
           Copy-Item target\release\spidair.exe dist\spidair.exe
           Compress-Archive -Path dist\spidair.exe -DestinationPath "$env:RUNNER_TEMP\archives\spidair-$env:VERSION-x86_64-pc-windows-gnu.zip"
       - name: provenance for the archive
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/archives/*
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
@@ -219,7 +219,7 @@ jobs:
           sha384sum spidair-*.tar.gz spidair-*.zip > SHA384SUMS
           cat SHA384SUMS
       - name: provenance for the sums
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/SHA384SUMS
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
