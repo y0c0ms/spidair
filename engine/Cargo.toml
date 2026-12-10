@@ -126,7 +126,7 @@ chromiumoxide = { version = "0.9.1", default-features = false }
 futures = { version = "0.3.31", default-features = false, features = ["std"] }
 wiremock = "0.6.5"
 # PDF text (fetch_content): pure Rust, no C, MIT; default features off (no rayon, no chrono)
-lopdf = { version = "0.47.0", default-features = false }
+lopdf = { version = "0.48.0", default-features = false }
 # JSON Schema check of dormant tool arguments (spidair-lazy); reuse_scout: BORROW, MIT
 jsonschema = { version = "0.63.2", default-features = false }
 # Panel image decode (JPEG, PNG only; no GIF/WebP/TIFF codecs): reuse_scout BORROW, MIT OR Apache-2.0
