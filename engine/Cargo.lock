@@ -3860,7 +3860,7 @@ dependencies = [
 name = "spidair"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "ext-builtin",
  "flate2",
@@ -3968,7 +3968,7 @@ dependencies = [
 name = "spidair-boot"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "crossterm",
  "flate2",
  "insta",
@@ -3995,7 +3995,7 @@ dependencies = [
 name = "spidair-browser-view"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "serde",
  "serde_json",
@@ -4080,7 +4080,7 @@ name = "spidair-guard"
 version = "0.2.4"
 dependencies = [
  "aho-corasick",
- "base64 0.22.1",
+ "base64 0.23.1",
  "regex",
  "serde",
  "serde_json",
@@ -4147,7 +4147,7 @@ dependencies = [
 name = "spidair-mcp"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "getrandom 0.3.4",
  "oauth2",
  "reqwest",
@@ -4243,7 +4243,7 @@ dependencies = [
 name = "spidair-search"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chromiumoxide",
  "dom_query",
  "dom_smoothie",
@@ -4355,7 +4355,7 @@ dependencies = [
 name = "spidair-tools"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "globset",
  "grep-regex",
  "grep-searcher",
@@ -4375,7 +4375,7 @@ dependencies = [
 name = "spidair-tui"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clipboard-win",
  "crossterm",
  "flate2",
