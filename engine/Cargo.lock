@@ -4202,10 +4202,12 @@ name = "spidair-provider"
 version = "0.2.4"
 dependencies = [
  "nix 0.31.4",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
  "spidair-proctree",
+ "spidair-testkit",
  "spidair-types",
  "tokio",
  "tracing",

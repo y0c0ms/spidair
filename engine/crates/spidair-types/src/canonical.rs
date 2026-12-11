@@ -92,6 +92,34 @@ mod tests {
     }
 
     #[test]
+    fn a_verbatim_path_that_is_not_a_drive_or_unc_keeps_the_prefix() {
+        assert_eq!(undo_verbatim(r"\\?\server\share"), None, "no drive letter");
+        assert_eq!(undo_verbatim(r"\\?\ab\c"), None, "no colon after the letter");
+        assert_eq!(undo_verbatim(r"\\?\C:a"), None, "no backslash after the colon");
+        assert_eq!(undo_verbatim(r"\\?\C:"), None, "a drive with no path");
+    }
+
+    #[test]
+    fn only_com_and_lpt_names_one_to_nine_are_reserved() {
+        assert_eq!(
+            undo_verbatim(r"\\?\C:\com").as_deref(),
+            Some(r"C:\com"),
+            "COM with no number"
+        );
+        assert_eq!(
+            undo_verbatim(r"\\?\C:\com0").as_deref(),
+            Some(r"C:\com0"),
+            "COM0 is no device"
+        );
+        assert_eq!(
+            undo_verbatim(r"\\?\C:\LPT10").as_deref(),
+            Some(r"C:\LPT10"),
+            "LPT10 is no device"
+        );
+        assert_eq!(undo_verbatim(r"\\?\C:\lpt9"), None, "LPT9 is a device");
+    }
+
+    #[test]
     fn a_path_without_the_verbatim_prefix_is_left_alone() {
         assert_eq!(undo_verbatim(r"C:\Users\me"), None);
         assert_eq!(undo_verbatim("/home/me"), None);

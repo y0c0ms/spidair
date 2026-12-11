@@ -22,4 +22,6 @@ reqwest.workspace = true
 nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+proptest.workspace = true
+spidair-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time"] }

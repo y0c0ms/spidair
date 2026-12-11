@@ -9,6 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use crate::panel::changes_local::real_path;
 use crate::theme::Theme;
 
 use super::compare::Open;
@@ -106,7 +107,8 @@ fn enter_on_a_commit_asks_for_its_diff_and_enter_on_a_file_asks_for_it_marked_ag
     assert!(press(&mut view, KeyCode::Enter));
     match view.take_compare_open() {
         Some(Open::File { path, branch }) => {
-            assert_eq!(path, dir.path().join("a.txt"));
+            // Both sides in one spelling: git prints the long path, and the temp dir may be 8.3-shortened.
+            assert_eq!(real_path(&path), real_path(&dir.path().join("a.txt")));
             assert_eq!(branch, "feat");
         }
         other => panic!("unexpected open: {other:?}"),

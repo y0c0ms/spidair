@@ -17,7 +17,7 @@ const DELAY: Duration = Duration::from_millis(100);
 async fn post(base: &str) -> TcpStream {
     let addr = base.trim_start_matches("http://");
     let mut sock = TcpStream::connect(addr).await.expect("connect to mock");
-    let payload = json!({"model": "m", "stream": true, "messages": []}).to_string();
+    let payload = json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}).to_string();
     let req = format!(
         "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
          Connection: close\r\n\r\n{payload}",

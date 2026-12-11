@@ -25,7 +25,7 @@ step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
   if out=$("$@" 2>&1); then  # a step that skipped part of its check says so on its own line (SKIPPED: ...)
     skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
     echo "ok ($((SECONDS - t))s)${skipped:+ $skipped}"
-  else echo "FAIL"; echo "$out" | tail -40; exit 1; fi; }
+  else echo "FAIL"; echo "$out" | tail -400; exit 1; fi; }
 
 changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.md (the rule is at the file's head)
   local base=${GATE_BASE:-origin/main}
@@ -151,11 +151,24 @@ coverage() {
   # as 39 crates "below 80%" (merge gates under load, 2026-12-08). --no-fail-fast completes the run; a test failure is
   # reported by name and fails the step.
   local nlog="$TARGET/cov-nextest.log"
-  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --no-report >"$nlog" 2>&1; then
+  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --no-report >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
     # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
     local failed='^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'
     sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E "$failed" | sort -u | head -20 >&2
+    # --failure-output final puts each failed test's output after the run: its last 30 lines, under its own header.
+    sed 's/\x1b\[[0-9;]*m//g' "$nlog" | awk '
+      function flush() {
+        if (head == "") return
+        print head
+        for (i = (n > 30 ? n - 29 : 1); i <= n; i++) print buf[i]
+        head = ""; n = 0
+      }
+      /^ +(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK) \[/ { flush(); name = $0; sub(/^ +/, "", name); next }
+      /^  (stdout|stderr) ─/ { flush(); head = "--- " name " " $1; next }
+      /^error: test run failed/ { flush(); next }
+      head != "" { buf[++n] = $0 }
+      END { flush() }' >&2
     return 1
   fi
   # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge

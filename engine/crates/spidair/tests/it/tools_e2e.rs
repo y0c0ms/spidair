@@ -47,10 +47,11 @@ impl Env {
     /// that answers `web_search` with two hits; writes an agent dir (models and settings) pointing at them, a working
     /// dir and a home dir.
     async fn new(script: impl FnOnce(&Path) -> Vec<Reply>) -> Self {
-        let root = tempfile::Builder::new()
-            .prefix("tools-e2e")
-            .tempdir_in(std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").to_owned()))
-            .unwrap();
+        // The compile-time CARGO_TARGET_TMPDIR names the build host's target dir; a nextest archive replayed on another
+        // machine (CI's Windows partitions) has no such dir yet, so it is created first.
+        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").to_owned());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::Builder::new().prefix("tools-e2e").tempdir_in(&base).unwrap();
         for dir in ["agent", "cwd", "home"] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }

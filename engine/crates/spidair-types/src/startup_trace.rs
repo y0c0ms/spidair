@@ -36,3 +36,37 @@ pub fn mark_first(step: &str, done: &mut bool) {
         mark(step);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sink is read once per process, so the steps run in a child process that has the variable set.
+    #[test]
+    fn the_trace_file_gets_one_line_per_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.txt");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "startup_trace::tests::marked_steps_child"])
+            .env("SPIDAIR_STARTUP_TRACE", &file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = std::fs::read_to_string(&file).unwrap();
+        let steps: Vec<&str> = text
+            .lines()
+            .map(|l| l.trim_start().split_once(' ').unwrap().1)
+            .collect();
+        assert_eq!(steps, ["boot", "first_draw"]);
+    }
+
+    #[test]
+    #[ignore = "run in a child process by the_trace_file_gets_one_line_per_step"]
+    fn marked_steps_child() {
+        mark("boot");
+        let mut done = false;
+        mark_first("first_draw", &mut done);
+        mark_first("first_draw", &mut done);
+        assert!(done);
+    }
+}

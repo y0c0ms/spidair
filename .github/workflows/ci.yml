@@ -219,8 +219,11 @@ jobs:
       # required jobs (same commands). The coverage run is the one test run: its pass/fail and its budget come from it.
       - name: gate.sh full (GATE_CI=1, the lint and clippy checks are the jobs above)
         working-directory: engine
+        # The gemini browser tests launch Chrome as this unprivileged user, where Ubuntu 24.04's AppArmor denies Chrome's
+        # sandbox: the browser runs without it here only.
         env:
           GATE_CI: "1"
+          SPIDAIR_BROWSER_NO_SANDBOX: "1"
         run: tools/gate.sh full
 
   test-windows-gnu:

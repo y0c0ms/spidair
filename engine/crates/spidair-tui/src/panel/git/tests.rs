@@ -808,18 +808,20 @@ fn the_tab_names_the_folder_outside_a_repository_in_its_body() {
     let mut v = GitView::new();
     v.set_sources(session_only(dir.path().to_path_buf()));
     v.refresh();
-    // The read runs on its thread: render until it lands.
+    // The read runs on its thread: render until it lands. The path wraps at the tab's width (a Windows temp path is
+    // longer than a Linux one), so the words are compared with the line breaks taken out.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let deadline = Instant::now() + Duration::from_secs(5);
     let text = loop {
         v.tick(Instant::now(), true);
         let buf = render_at(&mut v, 64, 12);
         let text = screen(&buf);
-        if text.contains("not a git repository") || Instant::now() > deadline {
+        if words(&text).contains("is not inside a git repository.") || Instant::now() > deadline {
             break text;
         }
         thread::sleep(Duration::from_millis(5));
     };
-    assert!(text.contains("is not inside a git repository."), "{text}");
+    assert!(words(&text).contains("is not inside a git repository."), "{text}");
     assert!(text.contains("I  git init here"), "{text}");
 }
 

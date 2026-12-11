@@ -76,9 +76,12 @@ impl Env {
     /// Starts the mock with `script`, writes the agent dir (models.json and settings.json pointing at the mock), and a
     /// working dir that is a git repository holding the file `f` with the text `a`.
     async fn new(script: Vec<Reply>) -> Self {
+        // Created first: a nextest archive replayed on another machine has no build-host target dir (see tools_e2e).
+        let base = std::env::var("CARGO_TARGET_TMPDIR").unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").to_owned());
+        std::fs::create_dir_all(&base).unwrap();
         let root = tempfile::Builder::new()
             .prefix("role-bash-e2e")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .tempdir_in(&base)
             .unwrap();
         let (agent_dir, cwd, home) = (
             root.path().join("agent"),

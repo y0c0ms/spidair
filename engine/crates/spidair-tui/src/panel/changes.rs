@@ -129,13 +129,12 @@ pub fn scan(cwd: &Path, baseline: &Baseline) -> Result<Vec<Change>, String> {
 #[must_use]
 pub fn repo_path(cwd: &Path, path: &str) -> Option<String> {
     let repo = Repo::open(cwd).ok()?;
-    // Both sides in one form: on Windows `canonicalize` gives `\\?\C:\..` while git prints `C:/..`. A path that does
-    // not resolve (a deleted file) keeps its lexical form.
-    let plain = |p: &Path| {
-        let real = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        PathBuf::from(changes_local::strip_verbatim(&real.to_string_lossy()))
-    };
-    let (abs, top) = (plain(&changes_local::resolve(cwd, path)), plain(&repo.top));
+    // Both sides in one form: on Windows `canonicalize` gives `\\?\C:\..` while git prints `C:/..`, and a short 8.3
+    // name of a folder is the same folder as its long one.
+    let (abs, top) = (
+        changes_local::real_path(&changes_local::resolve(cwd, path)),
+        changes_local::real_path(&repo.top),
+    );
     let rel = abs.strip_prefix(&top).ok()?.to_str()?;
     Some(if cfg!(windows) {
         rel.replace('\\', "/")

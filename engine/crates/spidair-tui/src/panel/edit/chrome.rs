@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::{EditView, Mode, SAVED_SHOW};
 use crate::editor::Area;
+use crate::panel::changes_local::real_path;
 use crate::theme::Token;
 
 impl EditView {
@@ -30,7 +31,8 @@ impl EditView {
     /// the file the same way in its confirm dialog.
     pub fn display_path(&self, path: &Path) -> String {
         match &self.repo {
-            Some(repo) => path.strip_prefix(repo).map_or_else(
+            // Both in one spelling: the session's folder may hold a Windows 8.3 short name where git's path is long.
+            Some(repo) => real_path(path).strip_prefix(real_path(repo)).map_or_else(
                 |_| path.display().to_string(),
                 |rel| rel.to_string_lossy().replace('\\', "/"),
             ),

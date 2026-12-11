@@ -205,6 +205,33 @@ pub fn strip_verbatim(path: &str) -> String {
     }
 }
 
+/// The real path of `path` in one spelling for comparing two paths: `canonicalize` resolves 8.3 short names and
+/// symlinks, and on Windows its `\\?\` prefix goes. The longest part that exists is resolved and the rest is kept as
+/// given, so a deleted file sits in the same spelling as its folder.
+#[must_use]
+pub fn real_path(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(at) {
+            let mut out = if cfg!(windows) {
+                PathBuf::from(strip_verbatim(&real.to_string_lossy()))
+            } else {
+                real
+            };
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// The absolute path a tool's `path` names: as given when absolute, else under `cwd`. Lexical: `.` and `..` are folded
 /// and nothing is read from the disk; a `\\?\` prefix is stripped.
 #[must_use]
@@ -287,6 +314,14 @@ pub fn display_path(cwd: &str, path: &str, windows: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_path_keeps_a_deleted_file_in_its_folders_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone.txt");
+        assert_eq!(real_path(&gone), real_path(dir.path()).join("gone.txt"));
+        assert_eq!(real_path(Path::new("rel/x")), PathBuf::from("rel/x"));
+    }
 
     #[test]
     fn windows_paths_relative_to_the_cwd() {

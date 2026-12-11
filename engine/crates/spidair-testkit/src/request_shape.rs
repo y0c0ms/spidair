@@ -1,0 +1,296 @@
+//! The request shape the Anthropic Messages API checks on a `/v1/messages` body. The mock answers a body that breaks a rule
+//! with the API's 400, so every test that talks to the mock checks its request shape. The property tests of the provider
+//! check the same rules on the bodies of a random session ([`check`]).
+//!
+//! A rule is here because the API enforces it. The quoted API texts are the 400 messages the API answers with.
+//! Not a rule here: consecutive user (or assistant) turns. The API combines them (its documentation: "Consecutive user or
+//! assistant turns in your request will be combined into a single turn"), and the engine sends them on purpose (a notice
+//! after a user prompt is a user turn), so a body with them is one the API accepts.
+
+use serde_json::Value;
+
+/// The most `cache_control` breakpoints one request may carry, across tools, system and messages.
+const MAX_BREAKPOINTS: usize = 4;
+
+/// Checks the body of one `/v1/messages` request. The error is the message the API would answer with.
+pub fn check(body: &Value) -> Result<(), String> {
+    let turns = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|turns| !turns.is_empty())
+        .ok_or("messages: at least one message is required")?;
+    if turns[0]["role"] != "user" {
+        return Err("messages.0.role: the first message must use the \"user\" role".into());
+    }
+    for (i, turn) in turns.iter().enumerate() {
+        check_turn(i, turn, i + 1 == turns.len())?;
+    }
+    check_system_turns(turns)?;
+    check_tool_pairs(turns)?;
+    check_breakpoints(body)
+}
+
+/// The role, the content and the block types of one turn.
+fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
+    let role = turn["role"].as_str().unwrap_or_default();
+    if !matches!(role, "user" | "assistant" | "system") {
+        return Err(format!(
+            "messages.{i}.role: must be \"user\", \"assistant\" or \"system\""
+        ));
+    }
+    // "all messages must have non-empty content except for the optional final assistant message"
+    let empty = match &turn["content"] {
+        Value::String(text) => text.is_empty(),
+        Value::Array(blocks) => blocks.is_empty(),
+        _ => true,
+    };
+    if empty && !(last && role == "assistant") {
+        return Err(format!(
+            "messages.{i}.content: all messages must have non-empty content except for the optional final assistant message"
+        ));
+    }
+    // Thinking is an output of the model: the API takes it back only in an assistant turn.
+    let thinking = turn["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking")));
+    if thinking && role != "assistant" {
+        return Err(format!(
+            "messages.{i}.content: thinking blocks are only allowed in assistant messages"
+        ));
+    }
+    Ok(())
+}
+
+/// A mid-conversation system turn (a tool change) follows a user or assistant turn.
+fn check_system_turns(turns: &[Value]) -> Result<(), String> {
+    for (i, turn) in turns.iter().enumerate() {
+        if turn["role"] != "system" {
+            continue;
+        }
+        let follows_message = i > 0 && matches!(turns[i - 1]["role"].as_str(), Some("user" | "assistant"));
+        if !follows_message {
+            return Err(format!(
+                "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every `tool_use` of an assistant turn is answered by a `tool_result` in the next turn, and every `tool_result`
+/// answers a `tool_use` of the turn before it.
+fn check_tool_pairs(turns: &[Value]) -> Result<(), String> {
+    for (i, turn) in turns.iter().enumerate() {
+        let uses = block_ids(turn, "tool_use", "id");
+        let results = block_ids(turn, "tool_result", "tool_use_id");
+        if !results.is_empty() {
+            let before = i.checked_sub(1).map(|j| block_ids(&turns[j], "tool_use", "id"));
+            let answers_use = before.is_some_and(|before| results.iter().all(|id| before.contains(id)));
+            if turn["role"] != "user" || !answers_use {
+                return Err(format!(
+                    "messages.{i}: tool_result block(s) provided when previous message does not contain tool_use"
+                ));
+            }
+        }
+        if uses.is_empty() {
+            continue;
+        }
+        let next = turns
+            .get(i + 1)
+            .map(|next| block_ids(next, "tool_result", "tool_use_id"));
+        match next {
+            Some(answers) if turns[i + 1]["role"] == "user" => {
+                if let Some(id) = uses.iter().find(|id| !answers.contains(id)) {
+                    return Err(format!(
+                        "messages.{}: tool_use ids were found without tool_result blocks immediately after: {id}",
+                        i + 1
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "messages.{}: tool_use ids were found without tool_result blocks immediately after",
+                    i + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `key` of every block of `turn` whose type is `kind`.
+fn block_ids(turn: &Value, kind: &str, key: &str) -> Vec<String> {
+    turn["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == kind)
+        .filter_map(|block| block[key].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// At most [`MAX_BREAKPOINTS`] blocks carry `cache_control`, across the tools, the system prompt and the messages.
+fn check_breakpoints(body: &Value) -> Result<(), String> {
+    let found: usize = ["tools", "system", "messages"]
+        .iter()
+        .map(|key| count_breakpoints(body.get(*key).unwrap_or(&Value::Null)))
+        .sum();
+    if found > MAX_BREAKPOINTS {
+        return Err(format!(
+            "A maximum of {MAX_BREAKPOINTS} blocks with cache_control may be provided. Found {found}."
+        ));
+    }
+    Ok(())
+}
+
+fn count_breakpoints(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control")) + map.values().map(count_breakpoints).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_breakpoints).sum(),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn body(messages: Value) -> Value {
+        let mut body = json!({"model": "m"});
+        body["messages"] = messages;
+        body
+    }
+
+    fn cc() -> Value {
+        json!({"type": "ephemeral"})
+    }
+
+    #[test]
+    fn a_body_opens_on_a_user_message() {
+        assert!(check(&body(json!([{"role": "user", "content": "hi"}]))).is_ok());
+        assert!(check(&body(json!([]))).unwrap_err().contains("at least one message"));
+        let assistant_first = body(json!([{"role": "assistant", "content": "hi"}]));
+        assert!(check(&assistant_first).unwrap_err().contains("messages.0.role"));
+    }
+
+    #[test]
+    fn a_system_turn_follows_a_user_or_assistant_turn() {
+        let valid = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&valid).is_ok());
+        let back_to_back = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "system", "content": [{"type": "tool_removal"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        let error = check(&back_to_back).unwrap_err();
+        assert!(error.contains("role 'system' must follow"), "{error}");
+        assert!(error.contains("messages.3"), "{error}");
+    }
+
+    #[test]
+    fn consecutive_user_turns_are_accepted_as_the_api_combines_them() {
+        // The engine sends a notice as a user turn right after a user prompt; the API combines the two.
+        let combined = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+        ]));
+        assert!(check(&combined).is_ok());
+    }
+
+    #[test]
+    fn a_tool_use_is_answered_in_the_next_user_turn() {
+        let answered = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        ]));
+        assert!(check(&answered).is_ok());
+        let unanswered = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": "b"},
+        ]));
+        assert!(check(&unanswered).unwrap_err().contains("without tool_result"));
+        let system_between = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        ]));
+        assert!(check(&system_between).unwrap_err().contains("immediately after"));
+    }
+
+    #[test]
+    fn a_tool_result_answers_a_tool_use_of_the_turn_before() {
+        let orphan = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": "ok"}]},
+        ]));
+        assert!(check(&orphan).unwrap_err().contains("does not contain tool_use"));
+    }
+
+    #[test]
+    fn only_the_final_assistant_turn_may_be_empty() {
+        let empty_final_assistant = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": ""},
+        ]));
+        assert!(check(&empty_final_assistant).is_ok());
+        let empty_middle = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": []},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&empty_middle).unwrap_err().contains("non-empty content"));
+        let empty_final_user = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": ""},
+        ]));
+        assert!(check(&empty_final_user).unwrap_err().contains("non-empty content"));
+    }
+
+    #[test]
+    fn at_most_four_breakpoints_across_tools_system_and_messages() {
+        let four = json!({
+            "model": "m",
+            "tools": [{"name": "read", "cache_control": cc()}],
+            "system": [{"type": "text", "text": "s", "cache_control": cc()}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": cc()}]},
+                {"role": "assistant", "content": "b"},
+                {"role": "user", "content": [{"type": "text", "text": "c", "cache_control": cc()}]},
+            ],
+        });
+        assert!(check(&four).is_ok());
+        let mut five = four;
+        five["messages"][1]["content"] = json!([{"type": "text", "text": "b", "cache_control": cc()}]);
+        assert!(check(&five).unwrap_err().contains("Found 5"));
+    }
+
+    #[test]
+    fn thinking_blocks_are_for_assistant_turns() {
+        let valid = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": "s"}]},
+        ]));
+        assert!(check(&valid).is_ok());
+        let in_user = body(json!([
+            {"role": "user", "content": [{"type": "redacted_thinking", "data": "d"}]},
+        ]));
+        assert!(check(&in_user).unwrap_err().contains("only allowed in assistant"));
+    }
+}

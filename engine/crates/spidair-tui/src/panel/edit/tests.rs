@@ -95,6 +95,9 @@ fn git(dir: &Path, args: &[&str]) {
 fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q"]);
+    // The fixture's text is LF whatever the machine's git config says (a Windows runner has core.autocrlf=true).
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    git(dir.path(), &["config", "core.eol", "lf"]);
     write(&dir.path().join("a.txt"), "a\nb\nc\n");
     git(dir.path(), &["add", "a.txt"]);
     git(dir.path(), &["commit", "-q", "-m", "init"]);

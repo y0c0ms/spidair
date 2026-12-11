@@ -1,0 +1,8 @@
+# cargo-mutants settings for the engine (`cargo mutants` run from engine/).
+
+exclude_re = [
+    # new_uuid_v4: `(b & 0x0f) ^ 0x40` and `(b & 0x3f) ^ 0x80` equal their `|` forms (the masked byte has no bit the constant sets).
+    'ids\.rs:.*replace \| with \^ in new_uuid_v4',
+    # uuid_v7_at: the same two masks as new_uuid_v4, with `0x70` for the version nibble; XOR equals OR there too.
+    'ids\.rs:.*replace \| with \^ in uuid_v7_at',
+]

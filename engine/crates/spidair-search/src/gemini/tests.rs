@@ -401,7 +401,7 @@ async fn dropped_ask_gives_its_tab_and_permit_back() {
 }
 
 /// A dropped ask must not leave its page open in the browser: after the drop and four more asks the browser still has
-/// no more pages than before (the two warm tabs).
+/// no more pages than before (the warm tabs, and any page Chrome opened at its start).
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_ask_leaves_no_extra_browser_page() {
     let Some((pool, _server, _dir)) = fixture_pool(|o| o.tabs = 2).await else {
@@ -409,7 +409,7 @@ async fn dropped_ask_leaves_no_extra_browser_page() {
     };
     pool.warm().await.unwrap();
     let before = page_count(&pool).await;
-    assert_eq!(before, 2, "the warm browser has one page per tab");
+    assert!(before >= 2, "the warm browser has its two tabs: {before} pages");
     drop_slow_ask(&pool, "SLOW leak check").await;
     assert_eq!(settle(&pool, 2).await, (2, 2, 0));
     let cancel = CancelToken::new();

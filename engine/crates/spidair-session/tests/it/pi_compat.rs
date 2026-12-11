@@ -348,7 +348,11 @@ fn legacy_model_change_differs_from_pi_only_in_model_field() {
     s.append_message(user("hi")).unwrap();
     let a1 = s.append_message(assistant("hello")).unwrap();
     drop(s);
-    let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let path = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
     append_raw(
         &path,
         &[

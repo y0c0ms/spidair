@@ -9,8 +9,15 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-11
+- tests: the tool e2e tests create their scratch dir first, so they also run from a nextest archive on another machine (CI's Windows partitions) (engine/ci-green-2)
 - docs: the CI rustdoc step (`deny, docs, machete`) documents private items and builds clean under `-D warnings`: broken or ambiguous intra-doc links and unclosed HTML tags in the doc comments are fixed; only `private_intra_doc_links` stays allowed, since public items link private helpers (engine/rustdoc-links)
 - ci: a change that touches no engine, extension, config, package or workflow file skips the merge gate's jobs (the required check still reports), and the Windows whole-suite tests run in three parallel partitions of one archive, so the merge gate waits less (engine/ci-speed)
+- tests: the mock Anthropic answers a request body the real API would refuse (a conversation that does not start on a user turn, a system turn not after a user or assistant turn, an unanswered tool call, an empty turn, more than four cache breakpoints, thinking outside an assistant turn) with the API's 400, so every test that uses the mock checks the request shape (engine/wire-guards)
+- tests: a property test sends random sessions of messages, failed requests, tool loads and unloads, compactions and edits through the request builder, and checks every body against those rules and that the cached prefix only grows (engine/wire-guards)
+- types: the test suite now fails on the remaining surviving mutants in the shared types (path canonicalisation, thinking levels, subagent names, startup trace, tool availability, ids); no behaviour change (engine/mutation-gaps-types)
+- edit pane: on Windows a file under a folder whose name is written in the 8.3 short form shows its path relative to the folder again, where it showed the whole path (engine/ci-green-2)
+- gate: a failing test in the coverage run prints the last lines of its own output under its name, so a CI log says why it failed (engine/ci-green-2)
+- ci: the gemini browser tests run Chrome without its sandbox on the Linux runner only, set by `SPIDAIR_BROWSER_NO_SANDBOX=1` in the workflow; a user's browser keeps the sandbox (engine/ci-green-2)
 
 ## 2026-12-10
 - cache: after compaction shortens a conversation, a tool loaded earlier stays at one place instead of moving to the end every turn, which made every turn a prompt-cache miss until the conversation grew back (engine/tool-change-shrink)

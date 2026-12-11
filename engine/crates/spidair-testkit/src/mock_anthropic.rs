@@ -8,6 +8,9 @@
 //! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the tokens of the
 //! unchanged prefix of the previous request as `cache_read_input_tokens` and every token after that as
 //! `cache_creation_input_tokens` (see `State::cache_usage`). A prompt-cache gate reads those numbers back.
+//!
+//! It checks every body's shape with [`request_shape::check`] and answers a body the API would refuse with its 400; such a
+//! body consumes no scripted reply.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +19,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::request_shape;
 
 /// What the mock answers to one request.
 pub enum Reply {
@@ -227,15 +232,34 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
             return;
         }
     };
-    let (reply, usage) = {
+    let answer = {
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-        let usage = st.cache_usage(&body);
+        // A body the API would refuse consumes no scripted reply: the request was not answered.
+        let answer = match request_shape::check(&body) {
+            Ok(()) => {
+                let usage = st.cache_usage(&body);
+                Ok((st.next_reply(), usage))
+            }
+            Err(message) => Err(message),
+        };
         st.requests.push(body);
         st.headers.push(headers);
-        (st.next_reply(), usage)
+        answer
     };
-    let _ = respond(&mut sock, &reply, usage).await;
+    let _ = match answer {
+        Ok((reply, usage)) => respond(&mut sock, &reply, usage).await,
+        Err(message) => sock.write_all(bad_request(&message).as_bytes()).await,
+    };
     let _ = sock.shutdown().await;
+}
+
+/// The API's answer to a body that breaks the request shape.
+fn bad_request(message: &str) -> String {
+    let body = json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string();
+    format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// Reads one request: the head, then `Content-Length` bytes of JSON body. Chunked request bodies are refused.

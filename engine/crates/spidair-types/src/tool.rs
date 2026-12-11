@@ -371,6 +371,11 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_is_available_unless_it_gives_a_reason() {
+        assert_eq!(Echo.unavailable(), None);
+    }
+
+    #[test]
     fn constrained_sampling_wire_format() {
         let def = ToolDef {
             name: "read".into(),

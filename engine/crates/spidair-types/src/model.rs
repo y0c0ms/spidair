@@ -545,6 +545,41 @@ mod tests {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Off);
     }
 
+    /// A non-reasoning model has only `off`; `xhigh` and `max` need the model's map to name them; a level the map sets
+    /// to `null` is dropped.
+    #[test]
+    fn supported_thinking_levels_follow_reasoning_and_the_map() {
+        assert_eq!(supported_thinking_levels(&Model::default()), [ThinkingLevel::Off]);
+        let reasoning = Model {
+            reasoning: true,
+            ..Model::default()
+        };
+        assert_eq!(
+            supported_thinking_levels(&reasoning),
+            [
+                ThinkingLevel::Off,
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High
+            ]
+        );
+        let mapped = Model {
+            thinking_level_map: Some([("off".to_owned(), None), ("xhigh".to_owned(), Some("xhigh".to_owned()))].into()),
+            ..reasoning
+        };
+        assert_eq!(
+            supported_thinking_levels(&mapped),
+            [
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::Xhigh
+            ]
+        );
+    }
+
     /// Only the operator's mark, `subagent: true`, lets a model run a subagent: absent metadata and `subagent: false`
     /// both mean it may not.
     #[test]
@@ -631,5 +666,9 @@ mod tests {
         assert!(!reference_names("b/bigger", ("b", "big")), "a prefix is not a name");
         assert!(!reference_names("other/big", ("b", "big")));
         assert!(!reference_names("", ("b", "big")));
+        assert!(
+            !reference_names("xxxxx", ("b", "big")),
+            "a reference of the right length is not a name"
+        );
     }
 }

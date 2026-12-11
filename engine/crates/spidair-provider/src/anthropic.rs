@@ -833,7 +833,10 @@ impl Handler for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidair_types::{ConstrainedSampling, Model, Secret, StrictMode, ThinkingContent, ToolDef, UserMessage};
+    use proptest::prelude::*;
+    use spidair_types::{
+        ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolDef, UserMessage,
+    };
 
     fn model() -> Model {
         Model {
@@ -1524,5 +1527,144 @@ mod tests {
             named,
             "<tools>\n- Read: Read file contents\n- Bash: Run\n- todo: List\n</tools>\n- Use Read to examine files. A bash shell."
         );
+    }
+
+    /// One step of a random session: a message, a request that fails (it adds no message), a tool change, a compaction
+    /// or a context edit. An assistant reply with no user message before it is skipped.
+    #[derive(Debug, Clone)]
+    enum Step {
+        User,
+        Assistant,
+        Failed,
+        Load(usize),
+        Unload(usize),
+        Compact(usize),
+        Edit(usize),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            3 => Just(Step::User),
+            3 => Just(Step::Assistant),
+            1 => Just(Step::Failed),
+            2 => any::<usize>().prop_map(Step::Load),
+            2 => any::<usize>().prop_map(Step::Unload),
+            1 => any::<usize>().prop_map(Step::Compact),
+            1 => any::<usize>().prop_map(Step::Edit),
+        ]
+    }
+
+    /// The content of a wire body as the cache reads it: each block of each message, tagged with its role, without cache
+    /// markers. A string content is the one text block it stands for, and a tool change folded into a system turn that
+    /// is already there appends a block, so the cached prefix is compared block by block (a message-level comparison
+    /// would call that appended block a rewrite of the turn).
+    fn cached_blocks(body: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        for message in body["messages"].as_array().unwrap() {
+            let blocks = match &message["content"] {
+                Value::String(text) => vec![json!({"type": "text", "text": text})],
+                Value::Array(items) => items.clone(),
+                other => vec![other.clone()],
+            };
+            for block in &blocks {
+                out.push(json!({"role": message["role"].clone(), "block": without_markers(block)}));
+            }
+        }
+        out
+    }
+
+    fn assistant_text(text: &str) -> Message {
+        AssistantMessage {
+            content: vec![ContentBlock::text(text)],
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            model: "claude-x".into(),
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        }
+        .into()
+    }
+
+    /// Adds the `k`-th tool of the pool that the session does not declare yet, if there is one.
+    fn load_tool(tools: &mut Vec<ToolDef>, k: usize) {
+        const POOL: [&str; 4] = ["read", "bash", "web_search", "fetch"];
+        let absent: Vec<&str> = POOL
+            .into_iter()
+            .filter(|name| !tools.iter().any(|t| t.name == *name))
+            .collect();
+        if let Some(name) = absent.get(k % absent.len().max(1)) {
+            tools.push(tool(name, "does it"));
+        }
+    }
+
+    /// Runs `steps` on one session with native tool changes. The body after every step is well shaped (the shape rules
+    /// of the mock), starts on a user turn, has no two system turns together, and extends the body before it: a
+    /// compaction or a context edit is the only step that may change the messages already sent.
+    fn run_session(steps: &[Step]) -> Result<(), TestCaseError> {
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        let (first, _, _) = session_body(&req, &changes);
+        let mut prefix = Some(cached_blocks(&first));
+        for (n, step) in steps.iter().enumerate() {
+            let last_is_user = matches!(req.messages.last(), Some(Message::User(_)));
+            match *step {
+                Step::User => req.messages.push(UserMessage::new(format!("u{n}")).into()),
+                Step::Assistant if last_is_user => req.messages.push(assistant_text(&format!("a{n}"))),
+                Step::Load(k) => load_tool(&mut req.tools, k),
+                Step::Unload(k) if req.tools.len() > 1 => {
+                    let at = k % req.tools.len();
+                    req.tools.remove(at);
+                }
+                Step::Compact(k) if req.messages.len() > 1 => {
+                    req.messages.truncate(1 + k % (req.messages.len() - 1));
+                    prefix = None;
+                }
+                Step::Edit(k) => {
+                    let at = k % req.messages.len();
+                    req.messages[at] = match req.messages[at] {
+                        Message::Assistant(_) => assistant_text(&format!("e{n}")),
+                        _ => UserMessage::new(format!("e{n}")).into(),
+                    };
+                    prefix = None;
+                }
+                _ => {}
+            }
+            let (body, _, _) = session_body(&req, &changes);
+            if let Err(why) = spidair_testkit::request_shape::check(&body) {
+                return Err(TestCaseError::fail(format!("after {step:?}: {why}\n{body}")));
+            }
+            let messages = body["messages"].as_array().unwrap();
+            prop_assert_eq!(messages[0]["role"].clone(), json!("user"), "after {:?}", step);
+            for pair in messages.windows(2) {
+                prop_assert!(
+                    !(pair[0]["role"] == "system" && pair[1]["role"] == "system"),
+                    "two system turns in a row after {:?}: {}",
+                    step,
+                    body
+                );
+            }
+            let now = cached_blocks(&body);
+            if let Some(before) = &prefix {
+                prop_assert!(
+                    now.len() >= before.len() && now[..before.len()] == before[..],
+                    "the cached prefix changed after {:?}: {:?} is not a prefix of {:?}",
+                    step,
+                    before,
+                    now
+                );
+            }
+            prefix = Some(now);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(spidair_testkit::hostile::cases())]
+
+        #[test]
+        fn a_random_session_sends_well_shaped_bodies_whose_prefix_only_grows(steps in prop::collection::vec(step(), 1..30)) {
+            run_session(&steps)?;
+        }
     }
 }
