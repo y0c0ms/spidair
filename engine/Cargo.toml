@@ -7,7 +7,7 @@ resolver = "3"
 [workspace.package]
 version = "0.2.4"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.96"  # the grep-* family and mermaid-text need more than 1.89; verified on stable 1.100
 license = "MIT"
 publish = false
 

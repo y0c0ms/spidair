@@ -18,7 +18,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Crashes allowed within [`CRASH_WINDOW`] before the program is not restarted any more.
 const MAX_RESTARTS: usize = 3;
-const CRASH_WINDOW: Duration = Duration::from_secs(60);
+const CRASH_WINDOW: Duration = Duration::from_mins(1);
 /// Tries to find a usable program for one request (a program stopping at that moment is replaced).
 const ATTEMPTS: usize = 3;
 

@@ -302,7 +302,7 @@ fn latest_exhausted_reset_is_the_latest_reset_of_an_exhausted_window() {
         window("Other", 100, Some("soon"), None),
     ];
     let at = latest_exhausted_reset(&windows).unwrap();
-    assert_eq!(at, UNIX_EPOCH + Duration::from_secs(1_777_653_000)); // 16:30Z
+    assert_eq!(at, UNIX_EPOCH + Duration::from_mins(29_627_550)); // 16:30Z
 }
 
 #[test]

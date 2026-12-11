@@ -34,7 +34,7 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pi's lock: stale after this long without a touch by its holder, waited for at most [`LOCK_WAIT`]. The staleness
 /// clock is the lock directory's mtime, and the holder touches it before the token request, so the longest step made
 /// under the lock ([`NETWORK_TIMEOUT`]) can never age it into staleness (the invariant `spidair/src/oauth.rs` asserts).
-const LOCK_STALE: Duration = Duration::from_secs(120);
+const LOCK_STALE: Duration = Duration::from_mins(2);
 /// How long [`Lock::acquire`] waits for a live lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// What the model is told when a login is there but unusable (no account id, rejected, a refresh refused): the tools

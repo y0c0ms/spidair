@@ -206,7 +206,7 @@ mod tests {
         let mut st = State::default();
         st.block(T0, "captcha");
         let (left, reason) = st.cooling(T0 + 4 * MIN).unwrap();
-        assert_eq!((left, reason), (Duration::from_secs(26 * 60), "captcha"));
+        assert_eq!((left, reason), (Duration::from_mins(26), "captcha"));
         assert!(st.cooling(T0 + 30 * MIN).is_none());
     }
 
@@ -268,10 +268,7 @@ mod tests {
         let file = path(dir.path());
         assert_eq!(gate(&file, T0), Gate::Wait(Duration::ZERO));
         assert_eq!(gate(&file, T0 + SEC), Gate::Wait(Duration::from_secs(9)));
-        assert_eq!(
-            record_block(&file, T0 + 20 * SEC, "captcha"),
-            Duration::from_secs(30 * 60)
-        );
+        assert_eq!(record_block(&file, T0 + 20 * SEC, "captcha"), Duration::from_mins(30));
         let Gate::Cooling { left, reason } = gate(&file, T0 + 21 * SEC) else {
             panic!("expected a cooldown");
         };
@@ -315,7 +312,7 @@ mod tests {
         save(&blocker.join("duckduckgo-cooldown.json"), &State::default());
         assert_eq!(
             record_block(&blocker.join("x.json"), T0, "captcha"),
-            Duration::from_secs(30 * 60)
+            Duration::from_mins(30)
         );
     }
 

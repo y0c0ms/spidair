@@ -120,7 +120,7 @@ async fn serve(replies: Vec<Reply>, seen: Arc<Mutex<Vec<Value>>>, port: std::syn
             let _ = sock.write_all(response.as_bytes()).await;
             #[cfg(unix)]
             if stall {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
             }
             let _ = sock.shutdown().await;
         });
@@ -468,7 +468,7 @@ fn line_mode_quit_with_arguments_is_a_prompt() {
 
 /// How long a child may take to answer, or to exit once its input closed. A wait past it fails with what the child
 /// printed so far, instead of hanging the run.
-const CHILD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const CHILD_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Appends what `pipe` produces to `sink` until its end.
 fn copy_until_eof(mut pipe: impl std::io::Read, sink: &Mutex<Vec<u8>>) {

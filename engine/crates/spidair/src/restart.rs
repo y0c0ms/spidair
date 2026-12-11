@@ -65,7 +65,7 @@ pub(crate) const CARRIED_ENTRY: &str = "engine_restart_state";
 const CARRIED_FROM: &str = "from";
 /// How long the candidate may take to answer the preflight. It loads a large session and a provider, so it is not
 /// short; a hung or interactive candidate is refused at the deadline and the old engine keeps running.
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(60);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
 /// The binary this process was started from, remembered once at startup (see [`remember_exe`]).
 static ORIGINAL: OnceLock<Option<Original>> = OnceLock::new();
 

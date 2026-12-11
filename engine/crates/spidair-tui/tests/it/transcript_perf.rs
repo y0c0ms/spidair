@@ -113,7 +113,7 @@ fn long_streamed_reply_frame_cost() {
             now,
         );
         t.push(&delta(section.repeat(chars / section.len() + 1)), now);
-        now += Duration::from_secs(600);
+        now += Duration::from_mins(10);
         t.tick(now);
         t.render(area, &mut buf, &theme);
         let frames = 60;
@@ -155,7 +155,7 @@ fn open_code_block_frame_cost() {
             now,
         );
         t.push(&delta(format!("```rust\n{}", code.repeat(chars / code.len() + 1))), now);
-        now += Duration::from_secs(600);
+        now += Duration::from_mins(10);
         t.tick(now);
         t.render(area, &mut buf, &theme);
         let frames = 60;

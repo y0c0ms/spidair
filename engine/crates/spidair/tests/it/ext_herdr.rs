@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
 /// How long the child may take.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 /// The key of the models.json provider. Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
 /// The built-in Anthropic model (the mock does not check the name).

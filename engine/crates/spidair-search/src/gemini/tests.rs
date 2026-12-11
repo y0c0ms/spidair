@@ -20,8 +20,8 @@ fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
         tabs: 2,
         base_url: base_url.to_owned(),
         timeout: Duration::from_secs(15),
-        idle: Duration::from_secs(600),
-        cooldown: Duration::from_secs(60),
+        idle: Duration::from_mins(10),
+        cooldown: Duration::from_mins(1),
     }
 }
 

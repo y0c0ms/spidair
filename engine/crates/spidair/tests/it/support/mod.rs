@@ -78,7 +78,7 @@ impl IsolateState for portable_pty::CommandBuilder {
 }
 
 /// How long one `spidair` process may run before the test kills it and fails.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TIMEOUT: Duration = Duration::from_mins(1);
 /// The key of the models.json provider. Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
 /// The built-in Anthropic model (the mock does not check the name).

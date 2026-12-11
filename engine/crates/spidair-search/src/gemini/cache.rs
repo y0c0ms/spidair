@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::Answer;
 
 /// How long a cached answer stays valid.
-pub(crate) const TTL: Duration = Duration::from_secs(30 * 60);
+pub(crate) const TTL: Duration = Duration::from_mins(30);
 /// Most answers kept; the oldest goes first.
 pub(crate) const CAP: usize = 200;
 

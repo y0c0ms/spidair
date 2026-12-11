@@ -25,7 +25,7 @@ use crate::worktree::{BASE_KEY, FORK_KEY, GIT_ENV, lock_pid};
 
 /// Branch prefix of the worktrees this module may remove.
 const BRANCH_PREFIX: &str = "subagent/";
-const DAY: Duration = Duration::from_secs(86_400);
+const DAY: Duration = Duration::from_hours(24);
 
 /// One worktree the pruning looked at: its path, its branch and why it was removed or kept.
 #[derive(Debug, Clone, PartialEq, Eq)]

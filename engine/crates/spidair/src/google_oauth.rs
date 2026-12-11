@@ -382,7 +382,7 @@ pub(crate) fn spawn_refresher(token: BearerToken, path: PathBuf, ep: Endpoints, 
         let client = reqwest::Client::new();
         while token.holders() > 1 {
             let wait = refresh_tick(&client, &ep, &google, &path, &token).await;
-            tokio::time::sleep(wait.min(Duration::from_secs(30 * 60))).await;
+            tokio::time::sleep(wait.min(Duration::from_mins(30))).await;
         }
     });
 }
@@ -396,7 +396,7 @@ async fn refresh_tick(
     token: &BearerToken,
 ) -> Duration {
     let Ok(login) = fresh_login(client, ep, google, path).await else {
-        return Duration::from_secs(60);
+        return Duration::from_mins(1);
     };
     let secret = bearer_secret(&login);
     if secret != token.get() {

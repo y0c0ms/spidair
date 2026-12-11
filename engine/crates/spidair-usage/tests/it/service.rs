@@ -115,7 +115,7 @@ async fn a_failed_live_fetch_serves_the_cached_result_with_its_age_and_error() {
     assert!(second[0].cached_at_ms.is_some());
     assert!(second[0].error.as_deref().unwrap_or("").starts_with("HTTP 404"));
 
-    let report = format_report(&second, UNIX_EPOCH + Duration::from_secs(10 * 365 * 24 * 3600));
+    let report = format_report(&second, UNIX_EPOCH + Duration::from_hours(87_600));
     assert!(report.contains("(cached "), "{report}");
     assert!(report.contains("(live refresh failed: HTTP 404"), "{report}");
 }

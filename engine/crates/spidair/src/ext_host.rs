@@ -503,7 +503,7 @@ fn slot(extension: Box<dyn Extension>) -> Slot {
 
 /// How often the extension timer ticks. away's watchdog looks every `WATCH_INTERVAL_MS` (5 min, `away/index.ts`), so a
 /// tick at that pace is what its port expects from the host.
-pub const TICK: Duration = Duration::from_secs(5 * 60);
+pub const TICK: Duration = Duration::from_mins(5);
 
 /// A tool an extension registered (`Extension::tools`), as the model's [`Tool`]. The call goes back to the extension
 /// that offers it, in the host that holds it.

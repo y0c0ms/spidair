@@ -40,7 +40,7 @@ const PIECES: &[&str] = &[
     "█",
 ];
 
-/// Hostile text: a few pieces from [`PIECES`], an arbitrary character, or a very long word.
+/// Hostile text: a few pieces from `PIECES`, an arbitrary character, or a very long word.
 pub fn hostile_text() -> BoxedStrategy<String> {
     let piece = prop_oneof![
         8 => proptest::sample::select(PIECES).prop_map(str::to_owned),

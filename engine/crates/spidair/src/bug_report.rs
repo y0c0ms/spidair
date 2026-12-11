@@ -36,7 +36,7 @@ const SUMMARY_NOT_PORTED: &str = "Bug report summaries written by the model are 
 /// The Radius gateway the reports go to (`PI_RADIUS_GATEWAY` overrides it).
 const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
 const GATEWAY_VAR: &str = "PI_RADIUS_GATEWAY";
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_TIMEOUT: Duration = Duration::from_mins(1);
 const SCHEMA_VERSION: u32 = 1;
 
 /// What the flow needs from the session and the app. The session fields are `None` for an unsaved session.

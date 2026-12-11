@@ -27,7 +27,7 @@ use crate::support::pi::{apply_hermetic, node_version, pi_cli, pi_version};
 use serde_json::{Value, json};
 
 /// How long one side may take to answer a command, or to exit after its input closed.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 /// The provider name in models.json (Pi's built-in Anthropic provider, with our models and the mock's base URL).
 const PROVIDER: &str = "anthropic";
 /// The reasoning model both sides start on (the settings' default).

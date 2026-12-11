@@ -39,7 +39,7 @@ async fn live_kitbash_lists_tools_and_calls_a_read_only_one() {
     };
     let server = McpServer::new("kitbash", spec);
 
-    let tools = tokio::time::timeout(Duration::from_secs(60), server.list_tools())
+    let tools = tokio::time::timeout(Duration::from_mins(1), server.list_tools())
         .await
         .expect("listing Kitbash tools hung")
         .expect("list Kitbash tools");
@@ -51,7 +51,7 @@ async fn live_kitbash_lists_tools_and_calls_a_read_only_one() {
         .expect("Kitbash has the read-only planning tool");
 
     let result = tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_mins(1),
         server.call_tool(
             &tool.name,
             json!({"idea": "a small command-line todo list"}),

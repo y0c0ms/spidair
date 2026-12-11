@@ -464,7 +464,7 @@ mod tests {
         session_file(&here, "s-old", "/work/proj", "fix the parser", 1_500);
         let newest = session_file(&other, "s-new", "/work/other", "write the docs", 400);
         // The newest file's mtime decides the order, whatever the name says.
-        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let later = SystemTime::now() + std::time::Duration::from_mins(1);
         fs::File::options()
             .write(true)
             .open(&newest)

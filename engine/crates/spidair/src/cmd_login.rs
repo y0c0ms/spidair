@@ -568,7 +568,7 @@ mod tests {
     }
 
     async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> UiRequest {
-        tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
+        tokio::time::timeout(std::time::Duration::from_mins(1), rx.recv())
             .await
             .expect("a request in time")
             .expect("an open channel")

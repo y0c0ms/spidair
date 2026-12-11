@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 /// How long a test waits for one thing (a slow machine under load must not fail it).
-pub(crate) const WAIT: Duration = Duration::from_secs(60);
+pub(crate) const WAIT: Duration = Duration::from_mins(1);
 
 /// What the scenarios expect of one provider program: data, so an adapter brings its own.
 #[derive(Clone)]

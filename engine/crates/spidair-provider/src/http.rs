@@ -17,7 +17,7 @@ use crate::stats::{CacheTicket, CacheUsage};
 /// Retries of a failed request before any content arrived (429, 5xx, overload, network).
 pub const MAX_RETRIES: u32 = 3;
 /// Longest server requested retry delay that is waited for (Pi's default); longer ones fail at once.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
 

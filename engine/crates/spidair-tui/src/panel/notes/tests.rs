@@ -210,19 +210,19 @@ fn the_list_is_newest_first_and_shows_each_note_hint() {
         &notes,
         "old.md",
         "# Old\n- [x] done\n- [ ] later\n",
-        Some(ago(Duration::from_secs(4 * 24 * 3600))),
+        Some(ago(Duration::from_hours(96))),
     );
     write_note(
         &notes,
         "middle.md",
         "# Middle\n- [ ] do this\n",
-        Some(ago(Duration::from_secs(2 * 3600))),
+        Some(ago(Duration::from_hours(2))),
     );
     write_note(
         &notes,
         "new.md",
         "# New\n- [x] all done\n",
-        Some(ago(Duration::from_secs(180))),
+        Some(ago(Duration::from_mins(3))),
     );
     let store = loaded(&notes);
     let titles: Vec<&str> = store.notes().iter().map(|n| n.title.as_str()).collect();
@@ -230,7 +230,7 @@ fn the_list_is_newest_first_and_shows_each_note_hint() {
     assert_eq!(store.notes()[2].hint.as_deref(), Some("later"));
     assert_eq!(store.notes()[1].hint.as_deref(), Some("do this"));
     assert_eq!(store.notes()[0].hint, None, "every item is done");
-    assert!(store.notes()[0].age >= Duration::from_secs(180));
+    assert!(store.notes()[0].age >= Duration::from_mins(3));
 }
 
 #[test]

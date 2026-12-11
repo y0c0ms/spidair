@@ -16,3 +16,26 @@ rules = ["generic-api-key"]
 description = "Gemini page metadata key name, in the parser and its fixture"
 paths = ['''(^|/)crates/spidair-search/src/gemini/tab\.rs$''', '''(^|/)crates/spidair-search/tests/fixtures/gemini/answer-grounded\.html$''']
 rules = ["generic-api-key"]
+
+# The extension test fixtures below carry key-shaped text on purpose (a detector input) or words the rules read as a
+# credential. Each entry names the file and the text, so a real key in the same file is still reported.
+[[allowlists]]
+description = "swarm-watch fixtures: recorded run transcripts; 'intercom' is the channel name, the flagged text is subagent output"
+condition = "AND"
+paths = ['''(^|/)extensions/swarm-watch/fixtures/''']
+regexTarget = "line"
+regexes = ['''intercom''']
+
+[[allowlists]]
+description = "secret-guard tests: a deliberately key-shaped fake value (the test checks that a literal after a key is a secret)"
+condition = "AND"
+paths = ['''(^|/)extensions/secret-guard/detect\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''"aB3[A-Za-z0-9_-]*"\.repeat\(2\)''']
+
+[[allowlists]]
+description = "workspace-brief tests: the AWS documentation example key shape (a detector test input, not a credential)"
+condition = "AND"
+paths = ['''(^|/)extensions/workspace-brief/brief\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''AKIA''']

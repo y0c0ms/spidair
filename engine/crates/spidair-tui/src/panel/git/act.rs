@@ -19,7 +19,7 @@ use super::status;
 /// Upper bound for a local write: add, restore, commit, switch.
 pub(crate) const SHORT: Duration = Duration::from_secs(30);
 /// Upper bound for a write that talks to a remote: push, pull.
-pub(crate) const LONG: Duration = Duration::from_secs(120);
+pub(crate) const LONG: Duration = Duration::from_mins(2);
 
 /// One write verb, with what it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]

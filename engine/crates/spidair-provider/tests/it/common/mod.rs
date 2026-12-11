@@ -103,7 +103,7 @@ async fn serve(mut sock: TcpStream, reply: Option<Reply>, log: Arc<Mutex<Vec<See
         }
         Reply::Hang(chunks) => {
             write_sse(&mut sock, &chunks).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(Duration::from_mins(1)).await;
         }
     }
     let _ = sock.shutdown().await;

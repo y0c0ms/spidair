@@ -111,7 +111,7 @@ enum Next {
 /// Environment variable: how many minutes print mode waits for open background jobs (decimal; 0 = no limit).
 const PRINT_WAIT_VAR: &str = "SPIDAIR_PRINT_WAIT_MINUTES";
 /// The print wait limit when [`PRINT_WAIT_VAR`] is unset.
-const PRINT_WAIT_DEFAULT: Duration = Duration::from_secs(10 * 60);
+const PRINT_WAIT_DEFAULT: Duration = Duration::from_mins(10);
 /// Exit code when the print wait limit ends the run (as `timeout(1)` uses).
 const TIMED_OUT_CODE: u8 = 124;
 

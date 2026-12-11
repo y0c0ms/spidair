@@ -29,7 +29,7 @@ impl ReleaseClient {
         let http = reqwest::Client::builder()
             .user_agent(format!("spidair/{RUNNING_VERSION}"))
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_mins(2))
             .build()
             .map_err(|e| UpdateError::Network(e.to_string()))?;
         Ok(Self { http, config })

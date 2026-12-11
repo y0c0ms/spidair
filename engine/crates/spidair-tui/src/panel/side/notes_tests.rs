@@ -77,8 +77,8 @@ fn mixed_notes() -> Vec<Note> {
 }
 
 /// Two whole days, and eight: one lands in `this week` at any hour, the other in `older`.
-const TWO_DAYS: Duration = Duration::from_secs(2 * 24 * 3600);
-const EIGHT_DAYS: Duration = Duration::from_secs(8 * 24 * 3600);
+const TWO_DAYS: Duration = Duration::from_hours(48);
+const EIGHT_DAYS: Duration = Duration::from_hours(192);
 
 /// A view whose store holds `notes` and points into a fresh temp directory; nothing is on disk.
 fn view_of(notes: Vec<Note>) -> (tempfile::TempDir, NotesView) {

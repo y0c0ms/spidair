@@ -425,7 +425,7 @@ fn a_streamed_fence_becomes_a_placeholder_that_opens() {
         },
         now,
     );
-    now += std::time::Duration::from_secs(60);
+    now += std::time::Duration::from_mins(1);
     app.tick(now);
     let screen = draw(&mut app, 100, 30);
     let rows = placeholder_rows(&screen);

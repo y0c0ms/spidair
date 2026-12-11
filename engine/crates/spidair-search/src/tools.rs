@@ -30,7 +30,7 @@ use crate::tool_common::{def, error, mode_name, parse_args, ready};
 use crate::{Cidr, Hit, Provider, SearchConfig, SearchError, SearxngHeader, ddg, searxng, ssrf, with_sources};
 
 /// How long a web result stays cached.
-const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(10);
 const DEFAULT_MAX_RESULTS: usize = 8;
 /// The backends a search can name in its details and failures, for the log.
 const BACKENDS: [&str; 4] = ["gemini", "searxng", "duckduckgo", "parallel-mcp"];

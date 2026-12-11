@@ -36,7 +36,7 @@ const LONG_REPLY_TOKENS: u64 = 5000;
 const QUESTION: &str = "What is the release codename? Look it up in the session history with the recall tool.";
 const ANSWER: &str = "The release codename is PANGOLIN-7731.";
 /// How long the child may take to answer one command.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// The scripted model. Routes on the last user prompt: the first prompt, the two filler prompts (the second one
 /// reports the long usage that crosses the threshold), the question (a `recall` call through `use_tool`, the way a

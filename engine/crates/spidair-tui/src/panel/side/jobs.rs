@@ -37,7 +37,7 @@ use crate::text;
 use crate::theme::{Theme, Token};
 
 /// How long a running row may go without a new output line or activity before it is marked stale.
-pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const STALE_AFTER: Duration = Duration::from_mins(10);
 /// The elapsed times are drawn again at most this often while a row runs (see [`JobsView::tick`]).
 const REFRESH: Duration = Duration::from_secs(1);
 /// The narrowest title that keeps room beside a row's usage (the usage is left out when it would leave less).

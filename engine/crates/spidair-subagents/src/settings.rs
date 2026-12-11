@@ -330,7 +330,7 @@ mod tests {
         let mut s = Settings::default();
         assert_eq!(s.timeout(), None);
         s.timeout_minutes = 2;
-        assert_eq!(s.timeout(), Some(Duration::from_secs(120)));
+        assert_eq!(s.timeout(), Some(Duration::from_mins(2)));
     }
 
     #[test]

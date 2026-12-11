@@ -21,7 +21,7 @@ use spidair::config::AgentDir;
 use spidair::mcp_tools::MCP_FILE;
 
 /// How long the operator has to finish the login in the browser.
-pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Runs an `mcp` subcommand and returns the process exit code.
 pub(crate) fn run(cmd: &McpCommand) -> ExitCode {
@@ -314,6 +314,6 @@ mod tests {
 
     #[test]
     fn the_operator_gets_five_minutes_to_finish() {
-        assert_eq!(LOGIN_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(LOGIN_TIMEOUT, Duration::from_mins(5));
     }
 }

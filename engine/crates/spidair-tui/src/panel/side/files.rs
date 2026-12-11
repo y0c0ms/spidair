@@ -1620,7 +1620,7 @@ mod tests {
             .write(true)
             .open(d.path().join("a.txt"))
             .expect("open");
-        old.set_modified(SystemTime::now() - Duration::from_secs(60))
+        old.set_modified(SystemTime::now() - Duration::from_mins(1))
             .expect("set mtime");
         let mut v = view_at(d.path(), vec![]);
         let up = d.path().parent().is_some();

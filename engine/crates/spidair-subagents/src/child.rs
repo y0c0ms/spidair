@@ -1201,7 +1201,7 @@ pub(crate) mod tests {
         if scenario == "stubborn" {
             agent_end("ready", "stop");
             loop {
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_mins(1));
             }
         }
         // The session file a real child writes on its first prompt (`--session <path>`): created here so a run can be

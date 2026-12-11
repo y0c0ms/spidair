@@ -80,7 +80,7 @@ pub(crate) struct Cooldown {
     until: Option<Instant>,
 }
 
-const MAX_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const MAX_COOLDOWN: Duration = Duration::from_mins(30);
 
 impl Cooldown {
     pub(crate) fn new(base: Duration) -> Self {
@@ -177,17 +177,17 @@ mod tests {
     #[test]
     fn cooldown_doubles_and_caps() {
         let t0 = Instant::now();
-        let mut c = Cooldown::new(Duration::from_secs(60));
+        let mut c = Cooldown::new(Duration::from_mins(1));
         assert_eq!(c.remaining(t0), None);
-        assert_eq!(c.strike(t0), Duration::from_secs(60));
+        assert_eq!(c.strike(t0), Duration::from_mins(1));
         assert_eq!(c.remaining(t0 + Duration::from_secs(10)), Some(Duration::from_secs(50)));
-        assert_eq!(c.remaining(t0 + Duration::from_secs(60)), None);
-        assert_eq!(c.strike(t0), Duration::from_secs(120));
+        assert_eq!(c.remaining(t0 + Duration::from_mins(1)), None);
+        assert_eq!(c.strike(t0), Duration::from_mins(2));
         for _ in 0..20 {
             c.strike(t0);
         }
         assert_eq!(c.strike(t0), MAX_COOLDOWN);
         c.clear();
-        assert_eq!(c.strike(t0), Duration::from_secs(60));
+        assert_eq!(c.strike(t0), Duration::from_mins(1));
     }
 }

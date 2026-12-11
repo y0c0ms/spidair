@@ -9,17 +9,19 @@ on:
   pull_request:
   merge_group:
   push:
-    branches: [main]
+    # ci/<branch>: the merge gate. merge-lead pushes the export of a squashed branch there, waits for this run, and merges
+    # into the private main only when it is green (the full suite runs on these runners instead of the operator's PC).
+    branches: [main, 'ci/**']
   workflow_call:
 
 # No token permissions by default: every job asks for `contents: read` and nothing else.
 permissions: {}
 
-# A new push to a pull request cancels the superseded run. Pushes to main, merge groups, tags and release calls are never
-# cancelled.
+# A new push to a pull request or a ci/ branch cancels the superseded run. Pushes to main, merge groups, tags and
+# release calls are never cancelled.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -270,6 +272,9 @@ jobs:
             $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
             Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
           }
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine

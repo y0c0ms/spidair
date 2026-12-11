@@ -164,7 +164,7 @@ fn large_budget_transforms_all() {
     pipeline.add(None, Box::new(Counting(Arc::clone(&calls))));
     pipeline.add(None, Box::new(Counting(Arc::clone(&calls))));
     let entries = [entry(MessageKind::User, "a"), entry(MessageKind::Assistant, "b")];
-    let out = pipeline.render_batch(&entries, Duration::from_secs(60));
+    let out = pipeline.render_batch(&entries, Duration::from_mins(1));
     assert_eq!(out, vec!["a!!".to_string(), "b!!".to_string()]);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 }

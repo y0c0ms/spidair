@@ -117,7 +117,7 @@ mod tests {
         assert!(settings.enabled);
         assert_eq!(settings.url, "http://prom.lan:9090");
         assert_eq!(settings.grafana_url, "http://graf.lan");
-        assert_eq!(settings.refresh, Duration::from_secs(60));
+        assert_eq!(settings.refresh, Duration::from_mins(1));
     }
 
     #[test]

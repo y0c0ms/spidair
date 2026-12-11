@@ -12,7 +12,7 @@ use crate::prom::{Alert, PromClient, PromError, Sample};
 use crate::queries;
 
 /// A failed pod older than this is not shown; of the failed pods of one `CronJob` only the newest is.
-pub const FAILED_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+pub const FAILED_WINDOW: Duration = Duration::from_hours(24);
 
 /// The reason a finished pod that failed is listed under (the rule of [`keep_failures`] applies to it alone).
 pub const FAILED: &str = "Failed";

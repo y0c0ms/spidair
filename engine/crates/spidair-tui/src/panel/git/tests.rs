@@ -84,7 +84,7 @@ pub(super) fn view_of(dir: &Path) -> GitView {
 
 /// Ticks `view` until no read and no write is in flight: the tab's own async work, run to completion.
 pub(super) fn settle(view: &mut GitView) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     loop {
         view.tick(Instant::now(), true);
         if !view.in_flight() {
@@ -937,7 +937,7 @@ fn a_poll_that_finds_the_same_repository_draws_nothing() {
         !view.tick(due, true),
         "the poll starts a read; a read that starts draws nothing once loaded"
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut drawn = false;
     while view.in_flight() {
         assert!(Instant::now() < deadline, "the git calls did not finish");

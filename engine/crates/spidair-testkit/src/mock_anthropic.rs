@@ -7,7 +7,7 @@
 //!
 //! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the tokens of the
 //! unchanged prefix of the previous request as `cache_read_input_tokens` and every token after that as
-//! `cache_creation_input_tokens` (see [`State::cache_usage`]). A prompt-cache gate reads those numbers back.
+//! `cache_creation_input_tokens` (see `State::cache_usage`). A prompt-cache gate reads those numbers back.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

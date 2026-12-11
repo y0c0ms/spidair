@@ -172,7 +172,7 @@ async fn print_wait_limit_ends_the_wait_and_stops_the_children() {
     let pid = top.id();
     let started = Instant::now();
     let children = wait_for_children(&env, pid);
-    let status = wait_exit(&mut top, Duration::from_secs(60));
+    let status = wait_exit(&mut top, Duration::from_mins(1));
     let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(TIMED_OUT_CODE));
     assert!(

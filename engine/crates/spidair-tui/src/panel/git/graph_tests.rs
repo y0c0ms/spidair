@@ -515,7 +515,7 @@ fn the_image_graph_puts_the_text_after_the_picture_columns() {
 /// Waits (the worker decodes the picture off the UI thread) until a frame transmits the picture, and returns the escapes
 /// of all the frames drawn meanwhile; panics after a minute.
 fn until_transmitted(mut frame: impl FnMut() -> String) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     let mut written = String::new();
     loop {
         written.push_str(&frame());

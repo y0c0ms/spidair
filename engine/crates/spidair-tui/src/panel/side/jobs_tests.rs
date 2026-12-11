@@ -343,14 +343,14 @@ fn a_running_row_with_no_news_for_ten_minutes_is_stale() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     // Ten minutes and a bit after the last output of the job (30 s) and the activity of the run (the start).
-    let late = t0 + Duration::from_secs(11 * 60);
+    let late = t0 + Duration::from_mins(11);
     let text = screen_at(&mut p, 60, 14, late).join("\n");
     assert!(
         text.contains("stale"),
         "a running row past ten minutes is stale:\n{text}"
     );
     // Just under ten minutes, nothing is stale yet.
-    let fresh = screen_at(&mut p, 60, 14, t0 + Duration::from_secs(9 * 60)).join("\n");
+    let fresh = screen_at(&mut p, 60, 14, t0 + Duration::from_mins(9)).join("\n");
     assert!(!fresh.contains("stale"), "{fresh}");
 }
 
@@ -370,7 +370,7 @@ fn a_finished_row_is_never_stale() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     p.handle_key(typed('f'));
-    let text = screen_at(&mut p, 60, 20, t0 + Duration::from_secs(60 * 60)).join("\n");
+    let text = screen_at(&mut p, 60, 20, t0 + Duration::from_hours(1)).join("\n");
     let failed = text.lines().find(|l| l.contains("job-5e6f7a8b")).unwrap_or_default();
     assert!(!failed.contains("stale"), "{text}");
     assert!(text.contains("failed"), "{text}");
@@ -431,7 +431,7 @@ fn running_rows_do_not_repeat_the_elapsed_time_but_tick_once_a_second() {
     let mut quiet = JobsView::new();
     quiet.job_started("job-1", "x", None, t0);
     quiet.job_finished("job-1", false, false, Some(0), t0);
-    assert!(!quiet.tick(t0 + Duration::from_secs(60)), "nothing runs: no refresh");
+    assert!(!quiet.tick(t0 + Duration::from_mins(1)), "nothing runs: no refresh");
     assert_eq!(quiet.next_deadline(t0), None);
 }
 
@@ -638,10 +638,10 @@ fn a_restored_run_starts_its_stale_clock_at_the_load() {
     restored.started_ms = UNIX - 3_600_000;
     view.set_runs(&[restored], load);
     let mut p = panel(view);
-    let early = screen_at(&mut p, 60, 14, load + Duration::from_secs(9 * 60)).join("\n");
+    let early = screen_at(&mut p, 60, 14, load + Duration::from_mins(9)).join("\n");
     assert!(early.contains("run-old"), "the restored run is listed:\n{early}");
     assert!(!early.contains("stale"), "nine minutes after the load: {early}");
-    let late = screen_at(&mut p, 60, 14, load + Duration::from_secs(11 * 60)).join("\n");
+    let late = screen_at(&mut p, 60, 14, load + Duration::from_mins(11)).join("\n");
     assert!(late.contains("stale"), "eleven minutes after the load: {late}");
 }
 

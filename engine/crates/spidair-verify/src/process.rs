@@ -308,7 +308,7 @@ mod tests {
             stop.cancel();
         });
         let started = std::time::Instant::now();
-        let r = go("sleep 30", Duration::from_secs(60), &cancel).await;
+        let r = go("sleep 30", Duration::from_mins(1), &cancel).await;
         assert_eq!(r.status, RunStatus::Aborted);
         assert!(started.elapsed() < Duration::from_secs(10));
     }

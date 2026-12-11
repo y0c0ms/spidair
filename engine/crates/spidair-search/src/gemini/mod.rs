@@ -57,9 +57,9 @@ impl Opts {
             profile: cfg.gemini_profile_dir(),
             tabs: cfg.gemini_tabs.max(1),
             base_url: "https://gemini.google.com".into(),
-            timeout: Duration::from_secs(60),
-            idle: Duration::from_secs(10 * 60),
-            cooldown: Duration::from_secs(60),
+            timeout: Duration::from_mins(1),
+            idle: Duration::from_mins(10),
+            cooldown: Duration::from_mins(1),
         }
     }
 }

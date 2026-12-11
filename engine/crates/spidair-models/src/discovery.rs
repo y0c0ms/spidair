@@ -36,7 +36,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a `refresh` may wait for the gateway (Node's `fetchModels` default).
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 /// A fetch this recent is reused by `refresh` once the session has started.
-const FRESH_FOR: Duration = Duration::from_secs(60);
+const FRESH_FOR: Duration = Duration::from_mins(1);
 
 /// What is registered for one provider.
 #[derive(Debug, Default)]

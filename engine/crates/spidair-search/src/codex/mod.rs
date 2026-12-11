@@ -36,7 +36,7 @@ const USER_AGENT: &str = "spidair-codex-answer";
 const INSTRUCTIONS: &str = "You are a helpful assistant with web search capabilities. Search the web to answer the \
 user's question accurately and cite your sources.";
 /// How long one answer may take (a search plus the writing of the answer).
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TIMEOUT: Duration = Duration::from_mins(2);
 /// The refusal of an answer that ran no web search, in omp's wording.
 const NO_SEARCH: &str = "Codex returned a completion without running web search (no web_search_call event); \
 refusing to treat a non-search answer as a search result";

@@ -41,7 +41,7 @@ pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 /// refresh is answered `invalid_grant` (a forced re-login). So the holder keeps its lock fresh ([`Lock::keep_fresh`]
 /// before the refresh request) and no single step made under the lock may be able to age it into staleness — the
 /// token request, the longest one, is bounded by `NETWORK_TIMEOUT`. The assert below is that invariant.
-const LOCK_STALE: Duration = Duration::from_secs(120);
+const LOCK_STALE: Duration = Duration::from_mins(2);
 /// How long [`Lock::acquire`] waits for a live lock before giving up (Pi: 30 s). Waiting is not a takeover: nothing
 /// is written and no token is spent.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -469,7 +469,7 @@ pub fn spawn_refresher(token: BearerToken, path: PathBuf, provider: String, toke
         // Ends when the provider that used the token is gone (this task holds the last handle).
         while token.holders() > 1 {
             let wait = refresh_tick(&client, &token, &path, &provider, &token_url).await;
-            tokio::time::sleep(wait.min(Duration::from_secs(30 * 60))).await;
+            tokio::time::sleep(wait.min(Duration::from_mins(30))).await;
         }
     });
 }
@@ -484,7 +484,7 @@ async fn refresh_tick(
     token_url: &str,
 ) -> Duration {
     let Ok(login) = fresh_login(client, token_url, path, provider).await else {
-        return Duration::from_secs(60);
+        return Duration::from_mins(1);
     };
     if login.access != token.get() {
         token.set(login.access.clone());
@@ -695,7 +695,7 @@ pub(crate) mod tests {
         let path = dir.path().join("auth.json");
         let lock = dir.path().join("auth.json.lock");
         std::fs::create_dir(&lock).unwrap();
-        let old = SystemTime::now() - LOCK_STALE - Duration::from_secs(60);
+        let old = SystemTime::now() - LOCK_STALE - Duration::from_mins(1);
         backdate(&lock, old);
         store_login(
             &path,
@@ -1013,7 +1013,7 @@ pub(crate) mod tests {
             "http://127.0.0.1:1/unused",
         )
         .await;
-        assert_eq!(wait, Duration::from_secs(60));
+        assert_eq!(wait, Duration::from_mins(1));
         assert_eq!(token.get().0, "old");
     }
 

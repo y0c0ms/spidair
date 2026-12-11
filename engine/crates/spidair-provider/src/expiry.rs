@@ -5,9 +5,9 @@
 use std::time::Duration;
 
 /// Anthropic keeps a prompt cache for 5 minutes.
-pub const CACHE_TTL_SHORT: Duration = Duration::from_secs(5 * 60);
+pub const CACHE_TTL_SHORT: Duration = Duration::from_mins(5);
 /// With long retention (`PI_CACHE_RETENTION=long`), 1 hour: the most Anthropic offers.
-pub const CACHE_TTL_LONG: Duration = Duration::from_secs(60 * 60);
+pub const CACHE_TTL_LONG: Duration = Duration::from_hours(1);
 /// Below this context size a re-send is cheap; never ask.
 pub const MIN_CONTEXT_TOKENS: u64 = 40_000;
 

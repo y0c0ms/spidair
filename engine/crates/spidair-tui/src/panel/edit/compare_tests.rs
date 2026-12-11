@@ -60,7 +60,7 @@ fn press(view: &mut EditView, code: KeyCode) -> bool {
 
 /// Ticks the pane until its compare read lands.
 fn settled(view: &mut EditView) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while view.compare.as_ref().is_some_and(|state| state.read.is_none()) {
         assert!(Instant::now() < deadline, "the compare did not land");
         view.tick(Instant::now());
@@ -170,7 +170,7 @@ fn a_commit_opened_as_a_patch_is_read_only_and_titled_with_the_commit() {
     view.open_patch_view(dir.path().join(format!("commit {hash}")), &hash, "feat changes a");
     assert_eq!(view.mode(), Mode::Patch);
     assert_eq!(view.title_text(), format!("commit {hash} feat changes a"));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while view.lines() == 0 {
         assert!(Instant::now() < deadline, "the patch did not land");
         view.tick(Instant::now());
@@ -220,7 +220,7 @@ fn the_whole_file_with_its_changes_marked_draws_at_36_60_and_100_columns() {
     view.set_repo(dir.path().to_path_buf());
     view.open(path, None);
     view.set_mode(Mode::Marked);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while view.change_position().is_none() {
         assert!(Instant::now() < deadline, "the marks did not land");
         view.tick(Instant::now());

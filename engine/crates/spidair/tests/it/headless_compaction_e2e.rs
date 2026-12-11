@@ -45,7 +45,7 @@ const FINAL: &str = "FINAL-ANSWER-OK: all 60 steps are done.";
 /// The first words of every guard summary (the digest's head line).
 const SUMMARY_MARK: &str = "Compacted without a model:";
 const MODEL: &str = "claude-60k";
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// One request the mock got: the parsed body and the usage it reported (the body's size in bytes / 4).
 #[derive(Clone)]

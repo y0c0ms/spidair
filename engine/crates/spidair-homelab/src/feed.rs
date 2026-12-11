@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 /// The refresh interval while the tab is hidden: one poll every five minutes keeps the badge current.
-pub const HIDDEN_REFRESH: Duration = Duration::from_secs(300);
+pub const HIDDEN_REFRESH: Duration = Duration::from_mins(5);
 
 use crate::prom::{PromClient, PromError};
 use crate::settings::HomelabSettings;

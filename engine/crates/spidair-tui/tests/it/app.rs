@@ -737,7 +737,7 @@ fn run_timer_moves_while_running_and_freezes_after() {
     let s = screen(&mut app, 100, 6);
     assert!(s.lines().last().is_some_and(|l| l.contains("3s")), "{s}");
     app.handle_agent(&AgentEvent::AgentEnd { messages: Vec::new() }, later);
-    let end = later + Duration::from_secs(60);
+    let end = later + Duration::from_mins(1);
     app.tick(end);
     let s = screen(&mut app, 100, 6);
     let bottom = s.lines().last().unwrap_or_default();
@@ -997,7 +997,7 @@ fn a_cache_bust_stays_in_the_transcript_after_its_toast_fades() {
     let text = "Prompt cache will be busted: request settings changed (model: \"a\" → \"b\"). About 9 tokens will be reprocessed.";
     app.handle_ui(UiRequest::CacheBust { text: text.into() }, now);
     assert!(screen(&mut app, 120, 30).contains("! Prompt cache will be busted"));
-    let later = now + Duration::from_secs(60);
+    let later = now + Duration::from_mins(1);
     app.tick(later);
     let after = screen(&mut app, 120, 30);
     assert!(

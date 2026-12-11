@@ -24,7 +24,7 @@ use spidair_subagents::settings::Settings;
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 /// How long any single step of a run may take before the test fails.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 /// The mock's answer to the prompt.
 const MOCK_TEXT: &str = "hello back";
 /// The prompt the runner sends.

@@ -262,7 +262,7 @@ pub(crate) fn spawn_adc_refresher(token: BearerToken, source: AdcSource) {
         // Ends when the provider that used the token is gone (this task holds the last handle).
         while token.holders() > 1 {
             let wait = refresher_tick(&token, &source).await;
-            tokio::time::sleep(wait.min(Duration::from_secs(30 * 60))).await;
+            tokio::time::sleep(wait.min(Duration::from_mins(30))).await;
         }
     });
 }
@@ -270,7 +270,7 @@ pub(crate) fn spawn_adc_refresher(token: BearerToken, source: AdcSource) {
 /// One refresher step: hands the current access token to `token` and says how long to wait.
 async fn refresher_tick(token: &BearerToken, source: &AdcSource) -> Duration {
     let Ok((secret, refresh_at)) = source.token_with_expiry().await else {
-        return Duration::from_secs(60);
+        return Duration::from_mins(1);
     };
     if secret != token.get() {
         token.set(secret);

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 /// How long any single read or process exit may take before the test fails.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 /// The mock's answer to the prompt: the same text on both sides.
 const MOCK_TEXT: &str = "hello back";
 /// The key of the models.json provider on both sides. Not a secret: the mock does not check it.

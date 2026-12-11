@@ -489,7 +489,7 @@ async fn wait_exit(
     let now = Instant::now();
     let mut c = lock(&crashes);
     c.push_back(now);
-    c.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+    c.retain(|t| now.duration_since(*t) < Duration::from_mins(1));
     drop(c);
     shared.log(&format!("exited unexpectedly ({status})"));
     shared.finish(format!("exited unexpectedly ({status})"));

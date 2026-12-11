@@ -56,7 +56,7 @@ impl ExternalSpec {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
-            idle_timeout: Duration::from_secs(300),
+            idle_timeout: Duration::from_mins(5),
             log_file: None,
         }
     }

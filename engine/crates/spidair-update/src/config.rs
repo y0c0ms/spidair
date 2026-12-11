@@ -5,7 +5,7 @@
 use std::fmt;
 
 /// The public GitHub host: the default release source. Its listing is read from the GitHub API
-/// ([`GITHUB_API_URL`]) and its downloads from this host.
+/// (`GITHUB_API_URL`) and its downloads from this host.
 pub const DEFAULT_BASE_URL: &str = "https://github.com";
 
 /// The GitHub REST API host, which lists the releases of a `github.com` source.

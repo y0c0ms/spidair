@@ -545,7 +545,7 @@ async fn run_gate(kind: &'static str, with_allowed: bool) -> GateReport {
 /// build, 2026-12-06) still passes. On failure the message says how many requests arrived and what the last one was;
 /// with `CACHE_GATE_VERBOSE` set, the whole request timeline is printed too.
 async fn wait_for_requests(mock: &MockAnthropic, count: usize) {
-    const SILENCE: Duration = Duration::from_secs(60);
+    const SILENCE: Duration = Duration::from_mins(1);
     let mut seen = mock.requests().len();
     let mut last_arrival = Instant::now();
     while seen < count {

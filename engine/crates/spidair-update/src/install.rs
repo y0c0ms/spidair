@@ -21,7 +21,7 @@ use crate::verify::{self, ReleaseTrust, Sums};
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the restart preflight may take: it opens the session and the provider of a real agent dir.
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(120);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub async fn check_version(client: &ReleaseClient, current: &Version, wanted: &V
 ///
 /// Steps: the release list, the checksum manifest and its signature, the archive, the signature over the manifest,
 /// the SHA-384 of the archive, unpacking into `versions/<version>`, the preflight, the atomic swap, and pruning to
-/// the newest [`crate::layout::KEEP`] versions. Returns the outcome; on an error nothing that was active changed.
+/// the newest `crate::layout::KEEP` versions. Returns the outcome; on an error nothing that was active changed.
 pub async fn install(
     client: &ReleaseClient,
     layout: &Layout,

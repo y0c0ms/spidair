@@ -15,8 +15,8 @@ use tokio::sync::Notify;
 
 const RATE_LIMIT: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
 const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
-const MIN: Duration = Duration::from_secs(60);
-const HOUR: Duration = Duration::from_secs(3600);
+const MIN: Duration = Duration::from_mins(1);
+const HOUR: Duration = Duration::from_hours(1);
 /// The slack the wall clock needs against the paused tokio clock.
 const SLACK: Duration = Duration::from_secs(1);
 

@@ -444,7 +444,7 @@ mod tests {
         let runs = exec.runs.lock().unwrap().clone();
         assert_eq!(runs[0].0, "pytest");
         assert_eq!(runs[0].1, ["-q"]);
-        assert_eq!(runs[0].2, Duration::from_secs(60));
+        assert_eq!(runs[0].2, Duration::from_mins(1));
         assert_eq!(text_of(&outs[0]), "edited", "only the last edit gets the block");
         assert_eq!(outs[1].content.len(), 2);
         let block = last_block(&outs[1]);
