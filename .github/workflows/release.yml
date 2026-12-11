@@ -238,6 +238,9 @@ jobs:
       contents: write  # creates the draft release and uploads its assets
     env:
       GH_TOKEN: ${{ github.token }}
+      # These jobs have no checkout: gh needs the repository named, or it looks for a git repo ("not a git repository",
+      # v0.2.4 draft step, 2026-12-11).
+      GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
@@ -277,6 +280,9 @@ jobs:
       contents: write  # turns the approved draft into the published release
     env:
       GH_TOKEN: ${{ github.token }}
+      # These jobs have no checkout: gh needs the repository named, or it looks for a git repo ("not a git repository",
+      # v0.2.4 draft step, 2026-12-11).
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: the signature is on the draft
         shell: bash

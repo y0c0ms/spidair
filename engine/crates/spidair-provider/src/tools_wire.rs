@@ -241,3 +241,114 @@ pub(crate) fn strict_schema(def: &ToolDef, strict: StrictOpts) -> spidair_types:
         .map(Some)
         .map_err(convert_error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const READ_INPUT: &str = include_str!("../tests/fixtures/strict/read.input.json");
+
+    fn prefer_tool(name: &str) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: format!("{name} tool"),
+            parameters: serde_json::from_str(READ_INPUT).expect("fixture is valid JSON"),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictMode::Prefer,
+            }),
+        }
+    }
+
+    fn plain_tool(name: &str) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: "does it".into(),
+            parameters: json!({"type": "object"}),
+            constrained_sampling: None,
+        }
+    }
+
+    fn opts(supported: bool) -> ToolOpts {
+        ToolOpts {
+            oauth: false,
+            eager: true,
+            cache: None,
+            strict: StrictOpts {
+                supported,
+                disable_preferred: false,
+            },
+        }
+    }
+
+    #[test]
+    fn native_tool_changes_need_both_compat_switches() {
+        let with = |compat: Value| Model {
+            compat: Some(compat),
+            ..Model::default()
+        };
+        assert!(native_tool_changes(&with(
+            json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true})
+        )));
+        assert!(!native_tool_changes(&with(
+            json!({"supportsMidConvoSystemMessages": true})
+        )));
+        assert!(!native_tool_changes(&with(
+            json!({"supportsMidConvoToolChanges": true})
+        )));
+    }
+
+    #[test]
+    fn a_change_that_removes_and_re_adds_a_tool_sends_only_the_addition() {
+        let change = Change {
+            at: 0,
+            added: vec![plain_tool("bash")],
+            removed: vec!["bash".into()],
+        };
+        let (blocks, _) = change_blocks(&change, &opts(false)).unwrap();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], "tool_addition");
+    }
+
+    #[test]
+    fn a_withdrawn_tool_is_removed_in_the_same_change_as_a_new_one() {
+        let change = Change {
+            at: 0,
+            added: vec![plain_tool("web_search")],
+            removed: vec!["bash".into()],
+        };
+        let (blocks, _) = change_blocks(&change, &opts(false)).unwrap();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], "tool_removal");
+        assert_eq!(blocks[0]["tool"]["name"], "bash");
+        assert_eq!(blocks[1]["type"], "tool_addition");
+    }
+
+    #[test]
+    fn a_change_reports_whether_an_added_tool_prefers_strictness() {
+        let strict = Change {
+            at: 0,
+            added: vec![prefer_tool("lookup")],
+            removed: Vec::new(),
+        };
+        assert!(change_blocks(&strict, &opts(true)).unwrap().1);
+        let plain = Change {
+            at: 0,
+            added: vec![plain_tool("bash")],
+            removed: Vec::new(),
+        };
+        assert!(!change_blocks(&plain, &opts(true)).unwrap().1);
+    }
+
+    #[test]
+    fn a_declared_strict_tool_still_prefers_strictness_after_a_plain_tool_is_added() {
+        let changes = ToolChanges::default();
+        let mut req = StreamRequest::new(Model::default());
+        req.session_id = Some("s".into());
+        req.tools = vec![prefer_tool("read")];
+        declare_tools(&req, true, 1, &opts(true), &changes).unwrap();
+        req.tools.push(plain_tool("web_search"));
+        let later = declare_tools(&req, true, 2, &opts(true), &changes).unwrap();
+        assert_eq!(later.inserts.len(), 1, "the added tool is a change");
+        assert!(later.has_preferred, "the declared strict tool still prefers strictness");
+    }
+}

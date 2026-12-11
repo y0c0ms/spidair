@@ -741,4 +741,21 @@ mod tests {
         model.cost.cache_write = 0.5;
         assert!(bills_input(&model));
     }
+
+    #[test]
+    fn each_billed_price_alone_makes_the_input_billed() {
+        let mut model = Model::default();
+        model.cost.input = 1.0;
+        assert!(bills_input(&model), "the input price alone");
+        model.cost.input = 0.0;
+        model.cost.cache_read = 0.3;
+        assert!(bills_input(&model), "the cache read price alone");
+    }
+
+    #[test]
+    fn a_switch_is_a_bust_only_above_the_tail_tolerance() {
+        assert!(switched_bust("a", "b", STABILITY_TAIL_TOKENS).is_none());
+        let bust = switched_bust("a", "b", STABILITY_TAIL_TOKENS + 1).expect("a switch above the tolerance");
+        assert_eq!(bust.reprocessed_tokens, STABILITY_TAIL_TOKENS + 1);
+    }
 }

@@ -216,4 +216,13 @@ mod tests {
             "the last session is the one remembered"
         );
     }
+
+    #[test]
+    fn the_debug_text_counts_the_declared_tools_and_the_changes() {
+        let state = ToolChanges::default();
+        assert_eq!(format!("{state:?}"), "ToolChanges { declared: 0, changes: 0 }");
+        state.resolve(Some("s"), &[def("read"), def("bash")], 3);
+        state.resolve(Some("s"), &[def("read"), def("bash"), def("web_search")], 7);
+        assert_eq!(format!("{state:?}"), "ToolChanges { declared: 2, changes: 1 }");
+    }
 }

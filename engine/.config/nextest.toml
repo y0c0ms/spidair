@@ -5,10 +5,19 @@ experimental = ["setup-scripts"]
 # edit, loop-guard before its fix). They run at most two at a time, and a failure is retried once and reported as flaky.
 [test-groups]
 pty = { max-threads = 2 }
+# Each gemini browser test starts its own Chromium. Several at once on a 4-vCPU CI runner (under llvm-cov) start too slowly
+# for the fixture's answer timeout and fail with Timeout (GitHub runs 48727711516 and others, 2026-12-11): one at a time,
+# a failure retried once and reported as flaky.
+browser = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty)::/)'
 test-group = 'pty'
+retries = 1
+
+[[profile.default.overrides]]
+filter = 'package(spidair-search) & test(/^gemini::tests::/)'
+test-group = 'browser'
 retries = 1
 
 # Hard limit for the child-process tests (the line mode and the cli runs, and the pty tests): a hang fails in about

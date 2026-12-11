@@ -258,7 +258,7 @@ pub(crate) struct Scan {
 
 /// Scans `path` from byte `from`, streaming line by line.
 pub(crate) fn scan(path: &Path, from: u64) -> Result<Scan> {
-    scan_file(&mut File::open(path)?, from)
+    read_session(path, |file| scan_file(file, from))
 }
 
 /// Scans the open `file` from byte `from`. The append path scans through the handle it holds locked: on Windows a locked
@@ -314,6 +314,24 @@ pub(crate) fn read_at(file: &mut File, off: u64, len: u64) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(off))?;
     file.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// Runs `read` on the session `file` under a shared lock, which waits while a writer holds the file's exclusive lock (see
+/// `Session::append_to_file`). On Windows a locked range cannot be read through another handle, so a read that takes no
+/// lock fails with OS error 33 while a save runs. The lock is released when `read` returns: nothing else may be locked
+/// by the caller meanwhile.
+pub(crate) fn read_shared<T>(file: &mut File, read: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+    file.lock_shared()?;
+    let value = read(file);
+    let unlocked = file.unlock();
+    let value = value?;
+    unlocked?;
+    Ok(value)
+}
+
+/// Opens the session file at `path` and runs `read` on it under a shared lock (see [`read_shared`]).
+pub(crate) fn read_session<T>(path: &Path, read: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+    read_shared(&mut File::open(path)?, read)
 }
 
 /// The on-disk index.
@@ -373,11 +391,13 @@ pub(crate) fn load(path: &Path) -> Option<(IndexFile, bool)> {
         return Some((idx, true));
     }
     // The file changed: trust the index only if it was appended to (first and last indexed lines unchanged).
-    let mut file = File::open(path).ok()?;
-    let unchanged = [idx.records.first(), idx.records.last()]
-        .into_iter()
-        .flatten()
-        .all(|r| line_matches(&mut file, r));
+    let unchanged = read_session(path, |file| {
+        Ok([idx.records.first(), idx.records.last()]
+            .into_iter()
+            .flatten()
+            .all(|r| line_matches(file, r)))
+    })
+    .ok()?;
     unchanged.then_some((idx, false))
 }
 
@@ -429,6 +449,77 @@ mod tests {
 
     const HEADER: &str = r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/work"}"#;
     const INBOX: &str = r#"{"type":"inbox","id":"i1"}"#;
+
+    /// Writes the index of `path` as `load` reads it: the session file's size and mtime, the version `v` and `covered`.
+    fn write_index(path: &Path, v: u32, covered: u64) {
+        let (size, mtime) = stamp(path).unwrap();
+        let header: SessionHeader = serde_json::from_value(json!({
+            "type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/work"
+        }))
+        .unwrap();
+        let idx = IndexFile {
+            v,
+            size,
+            mtime,
+            covered,
+            header,
+            records: Vec::new(),
+            garbage: 0,
+            unknown: 0,
+        };
+        fs::write(index_path(path), serde_json::to_vec(&idx).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_index_of_another_version_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, format!("{HEADER}\n{INBOX}\n")).unwrap();
+        let (size, _) = stamp(&path).unwrap();
+        write_index(&path, INDEX_VERSION - 1, size);
+        assert!(load(&path).is_none(), "an index of another version is rebuilt");
+    }
+
+    #[test]
+    fn an_index_that_covers_more_than_the_file_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, format!("{HEADER}\n{INBOX}\n")).unwrap();
+        let (size, _) = stamp(&path).unwrap();
+        write_index(&path, INDEX_VERSION, size + 1);
+        assert!(load(&path).is_none(), "an index past the end of the file is rebuilt");
+    }
+
+    #[test]
+    fn an_index_of_this_file_is_used_as_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        fs::write(&path, format!("{HEADER}\n{INBOX}\n")).unwrap();
+        let (size, _) = stamp(&path).unwrap();
+        write_index(&path, INDEX_VERSION, size);
+        let (_, exact) = load(&path).expect("a matching index is used");
+        assert!(exact);
+    }
+
+    #[test]
+    fn a_usage_without_total_counts_each_of_its_parts() {
+        let counts = |usage: Value| usage_counts(Some(&json!("stop")), Some(&usage));
+        assert!(counts(
+            json!({"input": 3, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+        ));
+        assert!(counts(
+            json!({"input": 0, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+        ));
+        assert!(counts(
+            json!({"input": 3, "output": 0, "cacheRead": 3, "cacheWrite": 0, "totalTokens": 0})
+        ));
+        assert!(counts(
+            json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 3, "totalTokens": 0})
+        ));
+        assert!(!counts(
+            json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0})
+        ));
+    }
 
     #[test]
     fn a_torn_last_line_is_neither_counted_nor_covered() {

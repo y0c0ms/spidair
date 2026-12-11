@@ -544,4 +544,33 @@ mod tests {
         assert_eq!(a.components[2].kind, Kind::System);
         assert_eq!(a.components[2].text, "\"s\"");
     }
+
+    #[test]
+    fn canonical_text_puts_a_comma_between_array_items_and_object_entries_only() {
+        let mut out = String::new();
+        canonical(&json!([1, "a", null]), &mut out);
+        assert_eq!(out, "[1,\"a\",null]");
+        let mut out = String::new();
+        canonical(&json!({"b": 1, "a": [true, false]}), &mut out);
+        assert_eq!(out, "{\"a\":[true,false],\"b\":1}");
+    }
+
+    #[test]
+    fn only_a_single_text_block_of_text_keys_is_read_as_its_string() {
+        assert_eq!(
+            plain_text(&json!([{"type": "text", "text": "hi", "cache_control": {}}])),
+            Some("hi")
+        );
+        assert_eq!(plain_text(&json!([{"type": "tool_use", "text": "hi"}])), None);
+        assert_eq!(plain_text(&json!([{"type": "text", "text": "hi", "extra": 1}])), None);
+    }
+
+    #[test]
+    fn a_value_is_cut_only_past_forty_characters() {
+        let forty = "a".repeat(40);
+        let forty_one = "a".repeat(41);
+        assert_eq!(short(Some(forty.as_str())), forty);
+        assert_eq!(short(Some(forty_one.as_str())), format!("{}…", "a".repeat(39)));
+        assert_eq!(short(None), "(unset)");
+    }
 }

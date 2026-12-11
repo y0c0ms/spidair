@@ -223,6 +223,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_system_message_without_content_gets_an_empty_one() {
+        let e = entry(
+            json!({"type": "message", "id": "a", "message": {"role": "system", "content": null, "timestamp": 1}}),
+        );
+        let m = entry_messages(&e);
+        assert!(matches!(m[0], Message::System(_)), "repaired into a system message");
+        assert_eq!(serde_json::to_value(&m[0]).unwrap()["content"], json!(""));
+    }
+
+    #[test]
+    fn an_empty_branch_summary_is_not_context() {
+        let summary = |text: &str| {
+            entry(
+                json!({"type": "branch_summary", "id": "b", "parentId": null, "timestamp": "",
+                "fromId": "x", "summary": text}),
+            )
+        };
+        assert_eq!(entry_messages(&summary("")).len(), 0);
+        assert_eq!(entry_messages(&summary("left a branch")).len(), 1);
+    }
+
+    #[test]
+    fn an_older_compaction_among_the_kept_entries_is_not_projected() {
+        let compaction = |id: &str, text: &str| {
+            entry(
+                json!({"type": "compaction", "id": id, "parentId": null, "timestamp": "", "summary": text,
+                "firstKeptEntryId": "k", "tokensBefore": 1}),
+            )
+        };
+        let user = entry(
+            json!({"type": "message", "id": "u", "message": {"role": "user", "content": "kept", "timestamp": 1}}),
+        );
+        let entries = [compaction("c2", "newest"), compaction("c1", "older"), user];
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let out = project(&refs);
+        assert_eq!(out.len(), 2, "the newest summary and the kept message");
+        assert_eq!(serde_json::to_value(&out[0]).unwrap()["summary"], json!("newest"));
+    }
+
+    #[test]
     fn edits_replace_or_drop() {
         let user = json!({"type": "message", "id": "u", "message": {"role": "user", "content": "old", "timestamp": 1}});
         let asst = json!({"type": "message", "id": "a", "message": {"role": "assistant", "content": [],

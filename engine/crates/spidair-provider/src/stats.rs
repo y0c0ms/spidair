@@ -361,4 +361,43 @@ mod tests {
                 .contains("BUST: tool list changed (tool order changed) (about 2048 tokens reprocessed)")
         );
     }
+
+    #[test]
+    fn the_tool_changes_are_one_record_per_stats() {
+        let stats = CacheStats::default();
+        assert!(Arc::ptr_eq(&stats.tool_changes(), &stats.tool_changes()));
+    }
+
+    #[test]
+    fn the_last_real_total_is_the_latest_reported_one_not_a_request_still_waiting() {
+        let stats = CacheStats::default();
+        stats.begin("m", None).finish(usage(10, 90, 0));
+        let _waiting = stats.begin("m", None);
+        assert_eq!(stats.last_real(), 100);
+    }
+
+    #[test]
+    fn every_forgotten_previous_request_is_counted() {
+        let stats = CacheStats::default();
+        assert_eq!(stats.forgets(), 0);
+        stats.forget_previous();
+        assert_eq!(stats.forgets(), 1);
+        stats.forget_previous();
+        assert_eq!(stats.forgets(), 2);
+    }
+
+    #[test]
+    fn withdrawing_a_request_takes_back_its_own_entry_and_counts() {
+        let stats = CacheStats::default();
+        let kept = stats.begin("m", None);
+        let bust = CacheBust {
+            reason: "tool list changed (added grep)".into(),
+            reprocessed_tokens: 5,
+        };
+        stats.begin("m", Some(bust)).withdraw();
+        let seqs: Vec<u64> = stats.recent().iter().map(|s| s.seq).collect();
+        assert_eq!(seqs, vec![1], "only the request kept is recorded");
+        assert_eq!(stats.totals(), CacheTotals { requests: 1, busts: 0 });
+        kept.finish(usage(1, 0, 0));
+    }
 }

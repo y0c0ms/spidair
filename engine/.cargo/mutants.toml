@@ -5,4 +5,27 @@ exclude_re = [
     'ids\.rs:.*replace \| with \^ in new_uuid_v4',
     # uuid_v7_at: the same two masks as new_uuid_v4, with `0x70` for the version nibble; XOR equals OR there too.
     'ids\.rs:.*replace \| with \^ in uuid_v7_at',
+    # thinking: the first budget clamp (`max <= budget`) is dominated by the clamp after clamp_to_context, whose result is never above max, so the budget is min(budget, clamped - 1024) on either branch.
+    'anthropic\.rs:.*replace <= with > in thinking',
+    # clamp_to_context: at room == 32768 the other branch gives 32768 too (the margin is at least 4096), so `<` and `<=` agree.
+    'convert\.rs:.*replace < with <= in clamp_to_context',
+    # repair_json: escaping U+0020 as \u0020 decodes to the same space, and the repaired text is only parsed.
+    'convert\.rs:.*replace < with <= in repair_json',
+    # ToolHook::after_call's default body is already empty, so replacing it with `()` is the same no-op.
+    'hook\.rs:.*replace ToolHook::after_call with \(\)',
+    # looks_iso (absolute_reset) only gates parse_iso_ms, which needs `T` at byte 10 and at least 16 bytes: the `&&`
+    # and `==` mutants admit only candidates that parse_iso_ms rejects anyway.
+    'usage_limit\.rs:146:47: replace && with \|\|',
+    'usage_limit\.rs:146:112: replace == with !=',
+    # colon_offset: the guard only matters when the last four bytes are digits; otherwise the inserted colon leaves no
+    # RFC 3339 offset, and the unchanged text is what the fallback parses anyway.
+    'usage_limit\.rs:205:30: replace match guard',
+    # Session::add_reply: no You line is explicit (only the answer tool writes explicit lines, on Me lines), so starting
+    # the automatic-reply search one item later (`+ 1` as `* 1`) finds the same index.
+    'inbox\.rs:666:30: replace \+ with \*',
+    # save_message: inbox_message ignores custom messages (its `_` arm), so the guard that skips them changes nothing.
+    'saver\.rs:81:21: replace match guard',
+    # Session::catch_up: when no record was added and the leaf was at the end, the leaf is already the last record,
+    # so assigning it again changes nothing.
+    'session\.rs:\d+:41: replace > with >= in Session::catch_up',
 ]

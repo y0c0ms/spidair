@@ -251,6 +251,31 @@ impl Compaction for Recording {
     }
 }
 
+/// A compaction with the trait's defaults for the check schedule and the count: it has only a threshold and compacts
+/// to one summary message.
+struct Defaults {
+    threshold: u64,
+    calls: AtomicUsize,
+}
+
+impl Compaction for Defaults {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        Some(self.threshold)
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CompactOutcome {
+                messages: vec![UserMessage::new("SUMMARY").into()],
+                summary: "sum".to_owned(),
+                tokens_before: context_tokens(messages),
+                first_kept_entry_id: None,
+            })
+        })
+    }
+}
+
 fn model() -> Model {
     Model {
         id: "fake-1".into(),
@@ -398,6 +423,62 @@ async fn measured_tokens_decide_the_threshold() {
     let agent = agent_with(Fake::new(500), Some(compaction.clone()));
     agent.prompt(user("hi")).await;
     assert_eq!(compaction.calls(), 0, "the measured count is under the threshold");
+    assert_eq!(agent.messages().len(), 2, "conversation unchanged");
+}
+
+#[tokio::test]
+async fn the_default_count_is_the_context_usage_of_the_conversation() {
+    let compaction = Arc::new(Defaults {
+        threshold: 100,
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = AgentConfig::new(Fake::new(500), model());
+    cfg.job_tool = false;
+    cfg.compaction = Some(compaction.clone() as Arc<dyn Compaction>);
+    let agent = Agent::new(cfg);
+    agent.prompt(user("hi")).await;
+    assert_eq!(
+        compaction.calls.load(Ordering::SeqCst),
+        1,
+        "the last response's context usage is over the threshold"
+    );
+}
+
+#[tokio::test]
+async fn the_default_schedule_checks_only_when_the_run_ends() {
+    // The tool-call response is over the threshold, the final answer under it: nothing compacts inside the run.
+    let provider = Turns::new(vec![
+        (vec![ToolCall::new("c1", "echo", json!({}))], 500),
+        (Vec::new(), 10),
+    ]);
+    let compaction = Arc::new(Defaults {
+        threshold: 100,
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = AgentConfig::new(provider.clone(), model());
+    cfg.job_tool = false;
+    cfg.tools = vec![Arc::new(Echo)];
+    cfg.compaction = Some(compaction.clone() as Arc<dyn Compaction>);
+    let agent = Agent::new(cfg);
+    agent.prompt(user("hi")).await;
+    assert_eq!(provider.request_count(), 2, "one tool round and the answer");
+    assert_eq!(
+        compaction.calls.load(Ordering::SeqCst),
+        0,
+        "the default checks the threshold only when the run ends, and the run ends under it"
+    );
+}
+
+#[tokio::test]
+async fn a_count_equal_to_the_threshold_does_not_compact() {
+    let compaction = Recording::measured(100, 100);
+    let agent = agent_with(Fake::new(10), Some(compaction.clone()));
+    agent.prompt(user("hi")).await;
+    assert_eq!(
+        compaction.calls(),
+        0,
+        "the count must exceed the threshold, not reach it"
+    );
     assert_eq!(agent.messages().len(), 2, "conversation unchanged");
 }
 

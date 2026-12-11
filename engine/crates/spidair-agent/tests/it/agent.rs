@@ -10,10 +10,10 @@ use common::{
 use serde_json::json;
 use spidair_agent::{Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, job_tool};
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, Error, Message, Result, StopReason, ThinkingLevel, Tool, ToolContext, ToolDef,
-    ToolOutcome, ToolOutput, UserMessage,
+    AgentEvent, BoxFuture, CancelToken, Error, Job, Message, Result, StopReason, StreamRequest, ThinkingLevel, Tool,
+    ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 fn user(t: &str) -> UserMessage {
     UserMessage::new(t)
@@ -452,7 +452,7 @@ async fn job_tool_status_timeout_and_cancel() {
 
 /// The id of the job whose receipt is the last tool result of `req`.
 #[expect(clippy::unwrap_used, reason = "test helper")]
-fn job_id_in(req: &spidair_types::StreamRequest) -> String {
+fn job_id_in(req: &StreamRequest) -> String {
     req.messages
         .iter()
         .rev()
@@ -819,4 +819,129 @@ async fn an_operator_message_reaches_a_running_tool_call() {
     agent.steer(user("operator"));
     run.await.unwrap();
     assert_eq!(result_text(&result_of(&agent, "c1")), "operator");
+}
+
+/// `held`: a background job that ends with "held done" once `release` holds `true`.
+struct Held(watch::Receiver<bool>);
+
+impl Tool for Held {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "held".into(),
+            description: "mock held".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let mut release = self.0.clone();
+        Box::pin(async move {
+            let (job, done) = Job::new("held");
+            tokio::spawn(async move {
+                let _ = release.wait_for(|go| *go).await;
+                done.complete(ToolOutput::text("held done"));
+            });
+            Ok(ToolOutcome::Pending(job))
+        })
+    }
+}
+
+/// The job id in the receipt of the call `call_id` in `req`.
+fn receipt_id_of(req: &StreamRequest, call_id: &str) -> String {
+    req.messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(r) if r.tool_call_id == call_id => {
+                r.details.as_ref()?.get("jobId")?.as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_status_check_takes_back_only_the_queued_delivery_of_its_own_job() {
+    // Both jobs end while the model's next response streams, so both results are queued for delivery. The status check
+    // of the first job takes back its own result; the second one still reaches the model.
+    let (release, go) = watch::channel(false);
+    let stream_gate = Arc::new(Notify::new());
+    let mock = Mock::new(vec![calls(vec![
+        call("c1", "held", json!({})),
+        call("c2", "held", json!({})),
+    ])]);
+    let gate = stream_gate.clone();
+    mock.push_fn(move |req| {
+        let first = receipt_id_of(req, "c1");
+        Reply::Gate(
+            gate,
+            Box::new(calls(vec![call(
+                "s",
+                JOB_TOOL_NAME,
+                json!({"action": "status", "id": first}),
+            )])),
+        )
+    });
+    mock.push(text("done"));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Held(go))];
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "job_started").await;
+    until(&mut rx, |e| kind(e) == "job_started").await;
+    for _ in 0..1000 {
+        if mock.count() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.count(), 2, "the response that checks the first job is streaming");
+
+    release.send_replace(true);
+    until(&mut rx, |e| kind(e) == "job_finished").await;
+    until(&mut rx, |e| kind(e) == "job_finished").await;
+    stream_gate.notify_one();
+    agent.wait_idle().await;
+
+    let first = receipt_id_of(&mock.request(1), "c1");
+    let second = receipt_id_of(&mock.request(1), "c2");
+    assert!(
+        result_text(&result_of(&agent, "s")).starts_with(&format!("Job {first} done")),
+        "the status check reports the first job done"
+    );
+    let delivered: Vec<serde_json::Value> = agent
+        .messages()
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::Custom(c) => c.details,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "only the second job's result is delivered: {delivered:?}"
+    );
+    assert_eq!(delivered[0]["jobId"].as_str(), Some(second.as_str()));
+}
+
+#[tokio::test]
+async fn the_job_tool_is_declared_with_its_description_and_parameters() {
+    let mock = Mock::new(vec![text("hi")]);
+    let agent = agent(&mock);
+    agent.prompt(user("go")).await;
+    let job = mock
+        .request(0)
+        .tools
+        .into_iter()
+        .find(|t| t.name == JOB_TOOL_NAME)
+        .expect("the job tool is declared");
+    assert!(
+        job.description
+            .starts_with("Wait for, check or cancel a background job"),
+        "{}",
+        job.description
+    );
+    assert_eq!(job.parameters["required"], json!(["action", "id"]));
 }

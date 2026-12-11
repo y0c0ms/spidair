@@ -177,6 +177,25 @@ async fn native_model_declares_the_loaded_tools_at_once_in_stable_order() {
 }
 
 #[tokio::test]
+async fn one_mid_conversation_flag_alone_keeps_the_dispatcher_mode() {
+    for compat in [
+        json!({"supportsMidConvoToolChanges": true}),
+        json!({"supportsMidConvoSystemMessages": true}),
+    ] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut model = native_model();
+        model.compat = Some(compat.clone());
+        let mock = Mock::new(vec![text("loaded")]);
+        let agent = agent(&mock, model, Some(registry(&runs)));
+        agent.prompt(prompt("use subagent for this")).await;
+        assert!(
+            !declared(&mock, 0).contains(&"subagent_launch".to_owned()),
+            "{compat}: a model needs both flags to declare loaded tools at once"
+        );
+    }
+}
+
+#[tokio::test]
 async fn dispatcher_model_calls_a_loaded_tool_through_use_tool() {
     let runs = Arc::new(AtomicUsize::new(0));
     let mock = Mock::new(vec![

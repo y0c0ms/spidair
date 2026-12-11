@@ -1529,6 +1529,156 @@ mod tests {
         );
     }
 
+    #[test]
+    fn normalize_id_keeps_the_safe_characters_and_cuts_at_64() {
+        assert_eq!(normalize_id("call|a.b-c_9"), "call_a_b-c_9");
+        assert_eq!(normalize_id(&"x".repeat(70)), "x".repeat(64));
+    }
+
+    #[test]
+    fn the_fine_grained_tool_streaming_beta_needs_tools_on_a_model_without_eager_streaming() {
+        let mut req = req_with(Some(json!({"supportsEagerToolInputStreaming": false})), Vec::new());
+        let (_, http) = body(&req, &key());
+        assert!(
+            http.headers.get("anthropic-beta").is_none(),
+            "no tools, nothing to stream"
+        );
+        req.tools = vec![tool("read", "reads")];
+        let (_, http) = body(&req, &key());
+        assert_eq!(http.headers["anthropic-beta"], "fine-grained-tool-streaming-2025-05-14");
+    }
+
+    #[test]
+    fn openrouter_is_known_by_its_provider_or_its_base_url_and_gets_the_session_as_x_session_id() {
+        let mut req = req_with(None, Vec::new());
+        req.session_id = Some("s1".into());
+        req.model.provider = "openrouter".into();
+        let (_, http) = body(&req, &key());
+        assert_eq!(http.headers["x-session-id"], "s1");
+        req.model.provider = "anthropic".into();
+        req.model.base_url = "https://openrouter.ai/api/".into();
+        let (_, http) = body(&req, &key());
+        assert_eq!(http.headers["x-session-id"], "s1");
+        req.model.base_url = "https://api.anthropic.com/".into();
+        let (_, http) = body(&req, &key());
+        assert!(http.headers.get("x-session-id").is_none());
+        assert!(
+            http.headers.get("x-session-affinity").is_none(),
+            "affinity is opt-in outside OpenRouter"
+        );
+    }
+
+    #[test]
+    fn thinking_off_sends_no_temperature_to_a_model_that_refuses_it_or_takes_mid_conversation_effort() {
+        let mut req = req_with(Some(json!({"supportsMidConvoEffort": true})), Vec::new());
+        req.temperature = Some(0.5);
+        let (v, _) = body(&req, &key());
+        assert!(v.get("temperature").is_none(), "mid-conversation effort");
+        req.model.compat = Some(json!({"supportsTemperature": false}));
+        let (v, _) = body(&req, &key());
+        assert!(v.get("temperature").is_none(), "no temperature support");
+    }
+
+    #[test]
+    fn effort_without_a_mapping_is_medium_for_medium_and_high_for_high() {
+        assert_eq!(effort(&StreamRequest::new(model()), ThinkingLevel::Medium), "medium");
+        assert_eq!(effort(&StreamRequest::new(model()), ThinkingLevel::High), "high");
+    }
+
+    #[test]
+    fn a_plain_blank_user_prompt_is_not_sent() {
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![
+            UserMessage {
+                content: spidair_types::UserContent::Text("   ".into()),
+                ..UserMessage::default()
+            }
+            .into(),
+            UserMessage::new("hi").into(),
+        ];
+        let (v, _) = body(&req, &key());
+        let messages = v["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn an_unsigned_thinking_block_is_dropped_when_empty_and_is_text_unless_the_model_takes_empty_signatures() {
+        let unsigned = |text: &str| AssistantMessage {
+            content: vec![ContentBlock::Thinking(ThinkingContent {
+                thinking: text.into(),
+                thinking_signature: None,
+                redacted: None,
+            })],
+            ..AssistantMessage::default()
+        };
+        let strict = Opts {
+            oauth: false,
+            cache: None,
+            allow_empty_signature: false,
+        };
+        assert!(
+            assistant(&unsigned("  "), &strict).is_none(),
+            "an empty unsigned block is nothing"
+        );
+        assert_eq!(
+            assistant(&unsigned("why"), &strict).unwrap()["content"][0],
+            json!({"type": "text", "text": "why"})
+        );
+        let lax = Opts {
+            oauth: false,
+            cache: None,
+            allow_empty_signature: true,
+        };
+        assert_eq!(
+            assistant(&unsigned("why"), &lax).unwrap()["content"][0],
+            json!({"type": "thinking", "thinking": "why", "signature": ""})
+        );
+    }
+
+    #[test]
+    fn message_start_names_a_response_model_only_when_it_differs_and_counts_no_one_hour_write_yet() {
+        let start = |model: &str| {
+            SseEvent {
+            event: Some("message_start".into()),
+            data: json!({"type": "message_start", "message": {"id": "msg_1", "model": model, "usage": {"input_tokens": 3}}})
+                .to_string(),
+        }
+        };
+        let mut cx = Cx::new(&model());
+        Stream::new(false, Vec::new())
+            .on_event(start("claude-x"), &mut cx)
+            .unwrap();
+        assert_eq!(cx.msg().response_id.as_deref(), Some("msg_1"));
+        assert_eq!(
+            cx.msg().response_model,
+            None,
+            "the requested model is not a response model"
+        );
+        assert_eq!(cx.msg().usage.cache_write_1h, Some(0));
+        let mut cx = Cx::new(&model());
+        Stream::new(false, Vec::new())
+            .on_event(start("claude-x-20260101"), &mut cx)
+            .unwrap();
+        assert_eq!(cx.msg().response_model.as_deref(), Some("claude-x-20260101"));
+    }
+
+    #[test]
+    fn a_refusal_without_an_explanation_says_so_and_ends_the_stream_with_that_error() {
+        let refusal = SseEvent {
+            event: Some("message_delta".into()),
+            data: json!({"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {"explanation": ""}}})
+                .to_string(),
+        };
+        let mut cx = Cx::new(&model());
+        let mut stream = Stream::new(false, Vec::new());
+        stream.on_event(refusal, &mut cx).unwrap();
+        let said = "The model refused to complete the request";
+        assert_eq!(cx.msg().stop_reason, StopReason::Error);
+        assert_eq!(cx.msg().error_message.as_deref(), Some(said));
+        assert_eq!(stream.finish(&mut cx), Err(said.to_owned()));
+    }
+
     /// One step of a random session: a message, a request that fails (it adds no message), a tool change, a compaction
     /// or a context edit. An assistant reply with no user message before it is skipped.
     #[derive(Debug, Clone)]

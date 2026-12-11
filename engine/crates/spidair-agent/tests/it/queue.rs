@@ -92,6 +92,47 @@ async fn an_abort_during_a_tool_call_leaves_the_queued_steer_queued() {
     );
 }
 
+/// The queue updates among `events`: the steering and follow-up texts of each.
+fn queue_updates(events: &[AgentEvent]) -> Vec<(Vec<String>, Vec<String>)> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::QueueUpdate { steering, follow_up } => Some((steering.clone(), follow_up.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn clear_queues_announces_a_cleared_queue_and_nothing_when_no_queue_held_a_message() {
+    let agent = agent(&Mock::new(Vec::new()));
+    let mut rx = agent.subscribe();
+
+    agent.steer(UserMessage::new("steer one"));
+    drain(&mut rx);
+    assert_eq!(agent.clear_queues(), (vec!["steer one".to_owned()], Vec::new()));
+    assert_eq!(
+        queue_updates(&drain(&mut rx)),
+        vec![(Vec::<String>::new(), Vec::<String>::new())],
+        "the steering queue emptied is announced"
+    );
+
+    agent.follow_up(UserMessage::new("follow one"));
+    drain(&mut rx);
+    assert_eq!(agent.clear_queues(), (Vec::new(), vec!["follow one".to_owned()]));
+    assert_eq!(
+        queue_updates(&drain(&mut rx)).len(),
+        1,
+        "the follow-up queue emptied is announced"
+    );
+
+    assert_eq!(agent.clear_queues(), (Vec::<String>::new(), Vec::<String>::new()));
+    assert!(
+        queue_updates(&drain(&mut rx)).is_empty(),
+        "nothing queued, nothing announced"
+    );
+}
+
 /// Whether a request carries the notice text `t`.
 fn carries(req: &spidair_types::StreamRequest, t: &str) -> bool {
     req.messages

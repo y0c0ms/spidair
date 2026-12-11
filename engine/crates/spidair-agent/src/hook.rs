@@ -168,6 +168,7 @@ pub trait LifecycleHook: Send + Sync {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
 
@@ -330,6 +331,45 @@ mod tests {
                 "user after_call c1"
             ]
         );
+    }
+
+    /// Counts the `turn_start` calls it gets.
+    #[derive(Default)]
+    struct TurnCounter(AtomicUsize);
+
+    impl ToolHook for TurnCounter {
+        fn before(&self, _tool: &str, _args: &serde_json::Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+            out
+        }
+
+        fn turn_start(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_chain_forwards_turn_start_to_every_member() {
+        let members = [Arc::new(TurnCounter::default()), Arc::new(TurnCounter::default())];
+        let chain = HookChain::new(members.iter().map(|m| m.clone() as Arc<dyn ToolHook>).collect());
+        chain.turn_start();
+        chain.turn_start();
+        for member in &members {
+            assert_eq!(member.0.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    /// A lifecycle hook that overrides nothing.
+    struct Plain;
+
+    impl LifecycleHook for Plain {}
+
+    #[test]
+    fn a_lifecycle_hook_that_maps_no_thinking_level_keeps_the_configured_one() {
+        assert_eq!(Plain.request_thinking(ThinkingLevel::High), ThinkingLevel::High);
     }
 
     #[test]

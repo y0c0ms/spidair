@@ -303,6 +303,30 @@ async fn switching_the_wait_off_or_shutting_down_drops_the_pending_resume() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_run_that_ends_without_a_limit_starts_the_next_episode_afresh() {
+    let mock = Mock::new(vec![
+        Reply::Fail(RATE_LIMIT.into()),
+        text("resumed"),
+        Reply::Fail(RATE_LIMIT.into()),
+        text("never"),
+    ]);
+    let agent = agent(&mock, None);
+    agent.prompt(user("go")).await;
+    pending(&agent).await;
+    tokio::time::sleep(15 * MIN + SLACK).await;
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2, "the resumed turn ran and ended without a limit");
+
+    agent.prompt(user("again")).await;
+    let p = pending(&agent).await;
+    assert_eq!(p.source, ResumeSource::Probe);
+    assert!(
+        p.at >= now_ms() + 15 * 60_000 - 1_000 && p.at <= now_ms() + 15 * 60_000,
+        "the new episode's first probe is 15 minutes, not the next one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_resumed_turn_comes_after_the_earlier_conversation() {
     let mock = Mock::new(vec![Reply::Fail(RATE_LIMIT.into()), text("resumed")]);
     let agent = agent(&mock, None);

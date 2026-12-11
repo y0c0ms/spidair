@@ -5,9 +5,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use spidair_agent::{Agent, AgentConfig};
 use spidair_session::{Entry, Saver, Session};
-use spidair_types::{AgentEvent, AssistantMessage, Message, ThinkingLevel, UserMessage};
+use spidair_types::{
+    AgentEvent, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Extra, Message, Model, Provider,
+    StreamRequest, ThinkingLevel, UserContent, UserMessage,
+};
 use tokio::sync::mpsc;
+
+/// A provider whose answer stream ends at once: the run ends with an error message, which the saver writes like any
+/// other message.
+struct Closed;
+
+impl Provider for Closed {
+    fn stream(&self, _req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        mpsc::channel(1).1
+    }
+}
 
 fn user(text: &str) -> AgentEvent {
     AgentEvent::MessageEnd {
@@ -140,6 +154,64 @@ async fn an_unpersisted_saver_gives_new_sessions_an_id_and_no_file() {
     assert_eq!(handle.session_name("  Notes\r\nToday  ").await.unwrap(), "Notes Today");
     handle.model_change("p", "m", None).await.unwrap();
     saver.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_request_is_applied_after_the_events_the_agent_queued_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let agent = Agent::new(AgentConfig::new(Arc::new(Closed), Model::default()));
+    let events = agent.subscribe();
+    agent.start(UserMessage::new("hi"));
+    // The run emits its first events while no saver takes them: they wait in the agent's subscription.
+    tokio::task::yield_now().await;
+    let saver = Saver::start(events, Some(Arc::new(Mutex::new(session))));
+    saver.handle().session_name("late name").await.unwrap();
+    saver.finish().await.unwrap();
+
+    let written = kinds(&files(dir.path()).remove(0));
+    let info = written.iter().position(|k| k == "session_info").unwrap();
+    assert!(
+        written[..info].iter().any(|k| k == "message"),
+        "the run's messages are written before the name: {written:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_custom_message_is_written_as_a_custom_message_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    tx.send(user("hi")).unwrap();
+    tx.send(AgentEvent::MessageEnd {
+        message: Box::new(Message::Custom(CustomMessage {
+            custom_type: "job_result".into(),
+            content: UserContent::Text("done".into()),
+            display: true,
+            details: None,
+            timestamp: 1,
+            extra: Extra::new(),
+        })),
+    })
+    .unwrap();
+    saver.finish().await.unwrap();
+    assert_eq!(kinds(&files(dir.path()).remove(0)), ["message", "custom_message"]);
+}
+
+#[tokio::test]
+async fn a_thinking_level_request_is_written_as_a_thinking_level_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    tx.send(user("hi")).unwrap();
+    saver.handle().thinking_level(ThinkingLevel::High).await.unwrap();
+    saver.finish().await.unwrap();
+    assert_eq!(
+        kinds(&files(dir.path()).remove(0)),
+        ["message", "thinking_level_change"]
+    );
 }
 
 #[tokio::test]

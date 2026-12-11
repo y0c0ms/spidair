@@ -432,4 +432,49 @@ mod tests {
         assert!(resume_status(NOW + 1, NOW).ends_with(" (in 1m)"));
         assert!(resume_status(NOW - MIN, NOW).ends_with(" (in 0m)"), "never negative");
     }
+
+    #[test]
+    fn a_429_counts_only_as_a_whole_word() {
+        assert!(is_limit_text("HTTP 429"), "a 429 without a phrase");
+        assert!(is_limit_text("status=429; retry later"));
+        assert!(!is_limit_text("status 4290"));
+        assert!(!is_limit_text("code 429x"));
+    }
+
+    #[test]
+    fn an_iso_reset_time_is_found_up_to_twenty_characters_after_resets() {
+        let iso = "2026-11-25T18:30:00Z";
+        assert_eq!(
+            reset_from_text(&format!("resets{}{iso}", " ".repeat(20)), NOW),
+            parse_iso_ms(iso),
+            "the digits 20 characters after the word"
+        );
+        assert_eq!(
+            reset_from_text(&format!("resets{}{iso}", " ".repeat(21)), NOW),
+            None,
+            "21 characters after the word is too far"
+        );
+    }
+
+    #[test]
+    fn a_local_time_without_an_offset_is_the_instant_its_local_clock_shows() {
+        let utc = parse_naive("2026-11-25T18:30:00").unwrap().assume_utc();
+        let offset = local_offset(utc).unwrap();
+        let instant = utc - TimeDuration::seconds(i64::from(offset.whole_seconds()));
+        assert_eq!(parse_iso_ms("2026-11-25T18:30:00"), Some(millis_of(instant)));
+    }
+
+    #[test]
+    fn a_fraction_of_a_second_adds_its_milliseconds_to_the_instant() {
+        let whole = parse_iso_ms("2026-11-25T18:30:00Z").unwrap();
+        assert_eq!(parse_iso_ms("2026-11-25T18:30:00.250Z"), Some(whole + 250));
+    }
+
+    #[test]
+    fn clock_time_is_the_local_hour_and_minute() {
+        let at = parse_iso_ms("2026-11-25T18:30:00Z").unwrap();
+        let utc = OffsetDateTime::from_unix_timestamp(at / 1_000).unwrap();
+        let local = utc.to_offset(local_offset(utc).unwrap());
+        assert_eq!(clock_time(at), format!("{:02}:{:02}", local.hour(), local.minute()));
+    }
 }

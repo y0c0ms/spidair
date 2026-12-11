@@ -380,7 +380,12 @@ fn repair_json(json: &str) -> String {
 
 /// Prompt cache retention: Pi's default `short`, `long` with `PI_CACHE_RETENTION=long` (spidair sets it).
 pub(crate) fn long_cache_retention() -> bool {
-    std::env::var("PI_CACHE_RETENTION").is_ok_and(|v| v == "long")
+    retention_is_long(std::env::var("PI_CACHE_RETENTION").ok().as_deref())
+}
+
+/// Whether a `PI_CACHE_RETENTION` value asks for the long (1 h) retention.
+fn retention_is_long(value: Option<&str>) -> bool {
+    value == Some("long")
 }
 
 /// A `compat` switch of the model, when set.
@@ -563,5 +568,315 @@ mod tests {
         assert_eq!(short_hash("call|abc"), "pim17vrqegee");
         assert_eq!(safe_id("a.b|c"), "a_b_c");
         assert_eq!(radix36(0), "0");
+    }
+
+    fn thinking(text: &str, signature: Option<&str>, redacted: Option<bool>) -> ContentBlock {
+        ContentBlock::Thinking(spidair_types::ThinkingContent {
+            thinking: text.into(),
+            thinking_signature: signature.map(str::to_owned),
+            redacted,
+        })
+    }
+
+    /// A completed reply from `provider` over `api` as model `model_id`.
+    fn reply_from(provider: &str, api: &str, model_id: &str, content: Vec<ContentBlock>) -> Message {
+        AssistantMessage {
+            content,
+            api: api.into(),
+            provider: provider.into(),
+            model: model_id.into(),
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn the_system_prompt_is_the_request_prompt_then_the_system_messages() {
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![Message::System(spidair_types::SystemMessage {
+            content: UserContent::from("rules"),
+            ..spidair_types::SystemMessage::default()
+        })];
+        assert_eq!(system_text(&req), "rules", "an empty request prompt adds no part");
+        req.system_prompt = "base".into();
+        assert_eq!(system_text(&req), "base\n\nrules");
+    }
+
+    #[test]
+    fn an_orphaned_tool_call_is_answered_under_its_own_id_and_name() {
+        let call = AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new("c1", "read", json!({})))],
+            api: "anthropic-messages".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        };
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![call.into(), UserMessage::new("next").into()];
+        let out = transform(&req, &safe_id);
+        let Prepared::ToolResult(orphan) = &out[1] else {
+            panic!()
+        };
+        assert_eq!(
+            (orphan.tool_call_id.as_str(), orphan.tool_name.as_str()),
+            ("c1", "read")
+        );
+        assert!(orphan.is_error);
+    }
+
+    #[test]
+    fn a_reply_of_the_same_model_keeps_thinking_that_has_text_a_signature_or_is_redacted() {
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![reply_from(
+            "p",
+            "anthropic-messages",
+            "m",
+            vec![
+                thinking("", None, Some(true)),
+                thinking("", Some("enc"), None),
+                thinking("why", None, None),
+                thinking("  ", None, None),
+            ],
+        )];
+        let out = transform(&req, &safe_id);
+        let Prepared::Assistant(a) = &out[0] else { panic!() };
+        assert_eq!(
+            a.content,
+            vec![
+                thinking("", None, Some(true)),
+                thinking("", Some("enc"), None),
+                thinking("why", None, None),
+            ],
+            "only the empty unsigned block goes"
+        );
+    }
+
+    #[test]
+    fn a_reply_of_another_provider_api_or_model_loses_its_thinking_and_text_signatures() {
+        let signed_text = ContentBlock::Text(spidair_types::TextContent {
+            text: "hi".into(),
+            text_signature: Some("sig".into()),
+        });
+        let reply = |provider: &str, api: &str, model_id: &str| {
+            reply_from(
+                provider,
+                api,
+                model_id,
+                vec![thinking("why", Some("sig"), None), signed_text.clone()],
+            )
+        };
+        for other in [
+            reply("q", "anthropic-messages", "m"),
+            reply("p", "openai-responses", "m"),
+            reply("p", "anthropic-messages", "other"),
+        ] {
+            let mut req = StreamRequest::new(model());
+            req.messages = vec![other];
+            let out = transform(&req, &safe_id);
+            let Prepared::Assistant(a) = &out[0] else { panic!() };
+            assert_eq!(a.content, vec![ContentBlock::text("hi")]);
+        }
+    }
+
+    #[test]
+    fn safe_id_keeps_letters_digits_underscores_and_dashes() {
+        assert_eq!(safe_id("abc-XYZ_09"), "abc-XYZ_09");
+        assert_eq!(safe_id("a.b|c é"), "a_b_c__");
+    }
+
+    #[test]
+    fn the_estimate_counts_every_kind_of_message_block() {
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![
+            UserMessage::new("u".repeat(100)).into(),
+            AssistantMessage {
+                content: vec![
+                    ContentBlock::text("t".repeat(50)),
+                    thinking(&"h".repeat(30), None, None),
+                    ContentBlock::ToolCall(ToolCall::new("c", "read", json!({"a": "bc"}))),
+                ],
+                stop_reason: StopReason::Stop,
+                ..AssistantMessage::default()
+            }
+            .into(),
+            ToolResultMessage {
+                tool_call_id: "c".into(),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::text("r".repeat(60))],
+                ..ToolResultMessage::default()
+            }
+            .into(),
+        ];
+        // 100 + 50 + 30 + ("read" 4 + {"a":"bc"} 10) + 60 characters, and "[]" for the empty tools: 256 characters,
+        // 512 / 7 rounded up
+        assert_eq!(estimate_tokens(&req), 74);
+    }
+
+    #[test]
+    fn the_estimate_starts_after_the_last_response_with_usage_and_counts_that_usage() {
+        let answered = AssistantMessage {
+            content: vec![ContentBlock::text("t".repeat(50))],
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input: 1000,
+                output: 100,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![answered.into(), UserMessage::new("y".repeat(4)).into()];
+        // the response's 1000 input and 100 output tokens, then the 4 characters after it and "[]" (6 / 3.5 rounded up)
+        assert_eq!(estimate_tokens(&req), 1100 + 2);
+    }
+
+    #[test]
+    fn a_failed_response_or_one_without_usage_does_not_start_the_estimate() {
+        let failed = AssistantMessage {
+            stop_reason: StopReason::Error,
+            usage: Usage {
+                input: 5000,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        let mut req = StreamRequest::new(model());
+        req.messages = vec![
+            UserMessage::new("x".repeat(70)).into(),
+            failed.into(),
+            UserMessage::new("y".repeat(4)).into(),
+        ];
+        // 70 + 4 characters and "[]": 76 * 2 / 7 rounded up
+        assert_eq!(estimate_tokens(&req), 22);
+        req.messages = vec![
+            UserMessage::new("x".repeat(70)).into(),
+            reply_from("p", "anthropic-messages", "m", vec![ContentBlock::text("t".repeat(50))]),
+            UserMessage::new("y".repeat(4)).into(),
+        ];
+        // 70 + 50 + 4 characters and "[]": 126 * 2 / 7 exactly
+        assert_eq!(estimate_tokens(&req), 36);
+    }
+
+    #[test]
+    fn the_context_clamp_leaves_a_margin_of_fifteen_percent_of_the_input() {
+        let mut req = StreamRequest::new(model());
+        req.model.context_window = 100_000;
+        req.messages = vec![UserMessage::new("x".repeat(139_998)).into()];
+        // 140,000 characters are 40,000 tokens; the margin is 15% of them (6,000), so the room is 54,000
+        assert_eq!(estimate_tokens(&req), 40_000);
+        assert_eq!(clamp_to_context(&req, 60_000), 54_000);
+    }
+
+    #[test]
+    fn the_context_clamp_keeps_4096_tokens_for_the_answer_when_little_room_is_left() {
+        let mut req = StreamRequest::new(model());
+        req.model.context_window = 76_000;
+        req.messages = vec![UserMessage::new("x".repeat(139_998)).into()];
+        // room would be 76,000 - 40,000 - 6,000 = 30,000, under 32,768: 76,000 - 40,000 - 4,096 instead
+        assert_eq!(clamp_to_context(&req, 60_000), 31_904);
+    }
+
+    #[test]
+    fn a_cost_tier_applies_only_above_its_threshold_and_the_first_one_that_fits_wins() {
+        let priced = |tiers: Vec<CostTier>| {
+            let mut m = model();
+            m.cost = ModelCost {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+                tiers: Some(tiers),
+            };
+            m
+        };
+        let tier = |above: u64, cache_write: f64| CostTier {
+            input: 6.0,
+            output: 30.0,
+            cache_read: 0.6,
+            cache_write,
+            input_tokens_above: above,
+        };
+        // the dollar cost of writing 1,000 cache tokens, for a request of `input` and `cache_read` input tokens too
+        let write_cost = |m: &Model, input: u64, cache_read: u64| {
+            let mut u = Usage {
+                input,
+                cache_read,
+                cache_write: 1000,
+                ..Usage::default()
+            };
+            calculate_cost(m, &mut u);
+            u.cost.cache_write
+        };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-12, "{got} != {want}");
+        // 1 + 1 + 1000 input tokens: not above a threshold of 1002, so the base price (3.75 per million)
+        close(write_cost(&priced(vec![tier(1002, 7.5)]), 1, 1), 0.00375);
+        // above 1001: the tier price (7.5 per million)
+        close(write_cost(&priced(vec![tier(1001, 7.5)]), 1, 1), 0.0075);
+        // above both thresholds: the higher tier, listed second
+        let two = vec![tier(100, 7.5), tier(200, 11.25)];
+        close(write_cost(&priced(two), 300, 0), 0.01125);
+        // equal thresholds: the first one listed
+        let same = vec![tier(100, 7.5), tier(100, 11.25)];
+        close(write_cost(&priced(same), 300, 0), 0.0075);
+    }
+
+    #[test]
+    fn arguments_with_a_raw_newline_between_tokens_keep_it_and_inside_a_string_escape_it() {
+        assert_eq!(parse_arguments("{\n\"a\": \"x\ny\"}").0, json!({"a": "x\ny"}));
+    }
+
+    #[test]
+    fn a_valid_escape_after_a_raw_newline_keeps_its_meaning() {
+        assert_eq!(parse_arguments("{\"a\":\"x\ny\\nz\"}").0, json!({"a": "x\ny\nz"}));
+    }
+
+    #[test]
+    fn repaired_arguments_keep_characters_outside_the_basic_plane() {
+        assert_eq!(parse_arguments("{\"a\":\"😀\n\"}").0, json!({"a": "😀\n"}));
+    }
+
+    #[test]
+    fn only_the_long_value_of_the_retention_variable_asks_for_one_hour() {
+        assert!(retention_is_long(Some("long")));
+        assert!(!retention_is_long(Some("short")));
+        assert!(!retention_is_long(Some("")));
+        assert!(!retention_is_long(None));
+    }
+
+    #[test]
+    fn the_process_environment_sets_the_retention() {
+        // The variable is read from the environment of a child run of this test: this process's own environment is
+        // left alone, since setting it needs `unsafe` in edition 2024.
+        const EXPECT: &str = "SPIDAIR_RETENTION_EXPECT";
+        if let Ok(expect) = std::env::var(EXPECT) {
+            assert_eq!(long_cache_retention(), expect == "long");
+            return;
+        }
+        for (value, expect) in [(Some("long"), "long"), (Some("short"), "short"), (None, "short")] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+            child
+                .args([
+                    "--exact",
+                    "convert::tests::the_process_environment_sets_the_retention",
+                    "--nocapture",
+                ])
+                .env(EXPECT, expect);
+            match value {
+                Some(v) => {
+                    child.env("PI_CACHE_RETENTION", v);
+                }
+                None => {
+                    child.env_remove("PI_CACHE_RETENTION");
+                }
+            }
+            let out = child.output().expect("the child runs");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{value:?}: {stdout}"
+            );
+        }
     }
 }

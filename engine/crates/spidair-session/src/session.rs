@@ -74,7 +74,7 @@ impl Iterator for PathReader {
                     Some(file) => file,
                     None => self.file.insert(File::open(&self.path).ok()?),
                 };
-                match index::read_at(file, off, len) {
+                match index::read_shared(file, |file| index::read_at(file, off, len)) {
                     Ok(bytes) => bytes,
                     Err(_) => return None,
                 }
@@ -141,15 +141,29 @@ pub fn default_session_dir(agent_dir: &Path, cwd: &Path) -> PathBuf {
 /// The header of a session file: its first parsed line, which must be a `session` line. Garbage before it is
 /// skipped, as Pi does.
 fn read_header(path: &Path) -> Result<SessionHeader> {
-    let reader = BufReader::new(File::open(path)?);
-    for line in reader.split(b'\n') {
-        match index::parse_line(&line?, 0) {
-            Some(Line::Header(h)) => return Ok(*h),
-            Some(Line::Entry(_) | Line::SecondHeader) => break,
-            Some(Line::Garbage | Line::Unknown) | None => {}
+    index::read_session(path, |file| {
+        for line in BufReader::new(file).split(b'\n') {
+            match index::parse_line(&line?, 0) {
+                Some(Line::Header(h)) => return Ok(*h),
+                Some(Line::Entry(_) | Line::SecondHeader) => break,
+                Some(Line::Garbage | Line::Unknown) | None => {}
+            }
+        }
+        Err(Error::Session(format!("not a session file: {}", path.display())))
+    })
+}
+
+/// The text of the first user message of the session file `file`, read from its start (see `Session::first_user_text`).
+fn first_user_text_of(file: &mut File) -> Result<Option<String>> {
+    for line in BufReader::new(file).lines() {
+        let Ok(Entry::Message(entry)) = serde_json::from_str::<Entry>(&line?) else {
+            continue;
+        };
+        if let Message::User(user) = entry.message {
+            return Ok(Some(user.content.text()));
         }
     }
-    Err(Error::Session(format!("not a session file: {}", path.display())))
+    Ok(None)
 }
 
 /// Pi's name cleanup: every run of CR/LF becomes one space, then the ends are trimmed.
@@ -363,16 +377,7 @@ impl Session {
     /// The text of the first user message of the session file at `path` (the label of a session list); `None`
     /// when it has none. Only the lines up to that message are read.
     pub fn first_user_text(path: &Path) -> Result<Option<String>> {
-        let reader = BufReader::new(File::open(path)?);
-        for line in reader.lines() {
-            let Ok(Entry::Message(entry)) = serde_json::from_str::<Entry>(&line?) else {
-                continue;
-            };
-            if let Message::User(user) = entry.message {
-                return Ok(Some(user.content.text()));
-            }
-        }
-        Ok(None)
+        index::read_session(path, first_user_text_of)
     }
 
     /// Opens the most recent session in `dir`, or starts a new one for `cwd` when there is none.
@@ -815,7 +820,7 @@ impl Session {
                         Some(f) => f,
                         None => file.insert(File::open(&self.path)?),
                     };
-                    index::read_at(f, r.off, r.len)?
+                    index::read_shared(f, |file| index::read_at(file, r.off, r.len))?
                 };
                 Ok(serde_json::from_slice(&bytes)?)
             })
@@ -1582,6 +1587,22 @@ mod tests {
     }
 
     #[test]
+    fn catching_up_a_session_that_was_never_flushed_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_custom("note", None).unwrap();
+        let mut other = tempfile::tempfile().unwrap();
+        other.write_all(b"not json\n").unwrap();
+        session.catch_up(&mut other).unwrap();
+        assert_eq!(
+            session.garbage_lines(),
+            0,
+            "a line of another file is not read into an unflushed session"
+        );
+        assert!(!session.path().exists(), "nothing written by a catch-up");
+    }
+
+    #[test]
     fn absorb_errors_when_the_own_entry_is_missing_from_the_tail() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(dir.path(), dir.path()).unwrap();
@@ -1755,6 +1776,52 @@ mod tests {
             "one locked handle, no second open"
         );
         assert_eq!(Session::open(&path).unwrap().len(), 3);
+    }
+
+    /// A thread takes the exclusive lock of the session file at `path` as an append does, reports once it holds it, and
+    /// keeps it for 300 ms. Returns the thread to join.
+    fn hold_exclusive_lock_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
+        let path = path.to_path_buf();
+        let (locked, held) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let file = OpenOptions::new().read(true).append(true).open(&path).unwrap();
+            file.lock().unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            file.unlock().unwrap();
+        });
+        held.recv().unwrap();
+        handle
+    }
+
+    /// On Windows a read of a locked range fails, so an open made while a save holds the file must wait for the save.
+    #[test]
+    fn an_open_waits_for_a_save_that_holds_the_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let reopened = Session::open(&path).expect("the open waits for the save, it does not fail");
+        saving.join().unwrap();
+        assert_eq!(reopened.len(), 1);
+    }
+
+    /// The entries of an open session are read from the file on demand: a read made while another handle holds the
+    /// file for a save waits for it.
+    #[test]
+    fn the_entries_of_an_open_session_are_read_while_another_handle_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        let reader = Session::open(&path).unwrap();
+        let saving = hold_exclusive_lock_for_a_moment(&path);
+        let entries = reader.entries().expect("the entries are read once the save is done");
+        saving.join().unwrap();
+        assert_eq!(entries.len(), 1);
     }
 
     #[cfg(windows)]

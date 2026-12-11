@@ -19,3 +19,25 @@ pub(crate) fn log_line(line: &str) {
         hook(line);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn the_host_hook_receives_each_line() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        log_line("session not saved: disk full");
+        assert!(
+            LINES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "session not saved: disk full"),
+            "the line reached the host hook"
+        );
+    }
+}

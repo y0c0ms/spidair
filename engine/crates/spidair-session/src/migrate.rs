@@ -119,4 +119,32 @@ mod tests {
         assert!(e[3].get("firstKeptEntryIndex").is_none());
         assert_eq!(e[2]["message"]["role"], "custom");
     }
+
+    #[test]
+    fn only_a_compaction_has_its_index_rewritten() {
+        let mut e = vec![
+            json!({"type": "session", "id": "s"}),
+            json!({"type": "message", "firstKeptEntryIndex": 1, "message": {"role": "user", "content": "a", "timestamp": 1}}),
+        ];
+        v1_to_v2(&mut e);
+        assert_eq!(e[1]["firstKeptEntryIndex"], 1, "a message keeps the field");
+    }
+
+    #[test]
+    fn a_v2_file_keeps_its_entry_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let header = json!({"type": "session", "id": "s", "version": 2});
+        let message = json!({"type": "message", "id": "m1", "parentId": null,
+            "message": {"role": "user", "content": "a", "timestamp": 1}});
+        fs::write(&path, format!("{header}\n{message}\n")).unwrap();
+        migrate_file(&path, 2).unwrap();
+        let migrated: Vec<Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(migrated[0]["version"], 3);
+        assert_eq!(migrated[1]["id"], "m1", "ids of a v2 file are not reassigned");
+    }
 }

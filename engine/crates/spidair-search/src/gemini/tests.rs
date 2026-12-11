@@ -19,7 +19,9 @@ fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
         profile: profile.to_path_buf(),
         tabs: 2,
         base_url: base_url.to_owned(),
-        timeout: Duration::from_secs(15),
+        // The fixture answers at once; the time is Chromium's cold start, which on a shared 4-vCPU CI runner under
+        // coverage instrumentation took longer than 15 s (Timeout in CI, 2026-12-11). The product's default is unchanged.
+        timeout: Duration::from_secs(45),
         idle: Duration::from_mins(10),
         cooldown: Duration::from_mins(1),
     }
