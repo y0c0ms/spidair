@@ -931,8 +931,10 @@ mod tests {
             searxng_timeout: Duration::from_secs(30),
             providers: crate::DEFAULT_PROVIDERS.to_vec(),
         };
-        let mut shared = Shared::new(cfg, ddg_url);
-        shared.searxng_timeout = Duration::from_millis(300);
+        let shared = Shared::new(cfg, ddg_url);
+        // The config's timeout, not the 300 ms of the tests above: a closed local port fails at the OS's connect
+        // timeout (about two seconds on Windows, at once on Linux). A shorter request timeout reports that as
+        // `timed out`, which is not retried, so the fallback is never reached.
         shared
     }
 

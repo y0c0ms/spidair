@@ -9,8 +9,15 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-10
+- cache: after compaction shortens a conversation, a tool loaded earlier stays at one place instead of moving to the end every turn, which made every turn a prompt-cache miss until the conversation grew back (engine/tool-change-shrink)
 - ci: the published tree's gitleaks config allowlists the three extension test fixtures that carry key-shaped test text (engine/gitleaks-fixtures)
 - ci: the published crate builds cleanly on rustdoc (three docs linked to private items) and the workspace's minimum Rust is 1.96, which its dependencies already require (engine/ci-fixes)
+- gate: a failing test in the coverage run is named in the gate output again when CI colours its output (engine/ci-green)
+- update: on Windows, switching or rolling back the installed version no longer fails with "Access is denied" (engine/ci-green)
+- edit pane: on Windows a file in a repository gets its changes marked and its diff shown, where it said "outside the repository" (engine/ci-green)
+- git tab: on Windows the repositories below the folder are listed with / between their folders (engine/ci-green)
+- command guard: on Windows a device path written with forward slashes (`dd of=//dev/sda`, `mkfs.ext4 //dev/sda1`) is refused like `/dev/sda` (engine/ci-green)
+- extensions: a process that an extension effect runs is ended with the processes it started when it times out, on Windows too (engine/ci-green)
 - provider: two tool changes landing at the same point no longer send two system turns back to back (the API answers 400 "role 'system' must follow a 'user' message or an 'assistant' message"); they are folded into one, and a change ahead of the first message opens the request as a user turn (engine/system-adjacent-fix)
 - docs: the release guide's signing step no longer names a machine-specific key store path; the seed is read from the signer's own offline store (engine/ci-doc-key)
 - release: the GitHub workflows are hardened (every action pinned by commit, read-only token by default, gitleaks on the published tree, actionlint and zizmor on the workflows); nightly runs only the full gate and the audit; a release is a draft until the maintainer attaches the offline ML-DSA signature and approves the publish job; engine/docs/CI.md is the procedure (engine/github-ci)

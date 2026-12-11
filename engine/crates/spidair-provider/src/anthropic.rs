@@ -1368,6 +1368,44 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_change_stays_in_place_after_the_conversation_shrinks() {
+        // Compaction replaces the conversation with a shorter one under the same session. A change recorded at a
+        // position the shorter conversation no longer reaches must not ride the end of the conversation from then on:
+        // each turn would move it, and the prefix from that point would never be the same twice (a cache miss a turn).
+        let changes = ToolChanges::default();
+        let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
+        req.session_id = Some("s".into());
+        for i in 0..8 {
+            req.messages.push(UserMessage::new(format!("m{i}")).into());
+        }
+        let _ = session_body(&req, &changes);
+        req.messages.push(UserMessage::new("load").into());
+        req.tools.push(tool("web_search", "searches"));
+        let _ = session_body(&req, &changes);
+        // compaction: the session now has two messages
+        req.messages.truncate(2);
+        let (after, _, _) = session_body(&req, &changes);
+        let at = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|m| m["role"] == "system")
+        };
+        let first = at(&after).expect("the tool is still declared after the shrink");
+        req.messages.push(UserMessage::new("next").into());
+        let (next, _, _) = session_body(&req, &changes);
+        assert_eq!(
+            at(&next),
+            Some(first),
+            "the change moved with the end of the conversation"
+        );
+        req.messages.push(UserMessage::new("again").into());
+        let (again, _, _) = session_body(&req, &changes);
+        assert_eq!(at(&again), Some(first), "the change moved again");
+    }
+
+    #[test]
     fn a_native_model_adds_a_later_tool_as_a_system_message_that_stays_in_place() {
         let changes = ToolChanges::default();
         let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);

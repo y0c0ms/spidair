@@ -153,7 +153,9 @@ coverage() {
   local nlog="$TARGET/cov-nextest.log"
   if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --no-report >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
-    grep -E '^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed' "$nlog" | sort -u | head -20 >&2
+    # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
+    local failed='^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'
+    sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E "$failed" | sort -u | head -20 >&2
     return 1
   fi
   # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge

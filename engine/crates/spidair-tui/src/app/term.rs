@@ -671,7 +671,9 @@ mod tests {
         let mut out = Vec::new();
         write_restore(&mut out, true, true);
         let mut keyboard = Vec::new();
-        queue!(&mut keyboard, PopKeyboardEnhancementFlags).unwrap();
+        // The legacy Windows console has no keyboard flags: its pop is an error and writes nothing, as in
+        // `write_restore`.
+        queue!(&mut keyboard, PopKeyboardEnhancementFlags).ok();
         assert!(
             out.starts_with(&keyboard),
             "the keyboard flags are popped first: {out:?}"

@@ -258,15 +258,24 @@ fn transcript(lines: &[&str]) -> UiRequest {
 /// (`● 4f7ef4e` becomes `● 0000000`): the fixture commits when the test runs, so its hash is different on every run, and a
 /// snapshot must not depend on how long the machine took to run the `git diff` behind the frame.
 /// The fixture's folder as the Git tab shows it: its full path and its name are the temp dir's random ones, so both
-/// read `<repo>` in the snapshots.
+/// read `<repo>` in the snapshots. Git prints the top with `/` and the long path (a Windows temp dir is 8.3-shortened
+/// in `dir`), and a path wider than its column is cut with `…`: each of those reads `<repo>` too.
 fn masked(drawn: &str, dir: &Path) -> String {
     let name = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    drawn
+    let long = dir.canonicalize().map_or_else(
+        |_| dir.display().to_string(),
+        |path| path.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/"),
+    );
+    let mut out = drawn
         .replace(&dir.display().to_string(), "<repo>")
-        .replace(&name, "<repo>")
+        .replace(&long, "<repo>");
+    for (at, c) in long.char_indices() {
+        out = out.replace(&format!("{}…", &long[..at + c.len_utf8()]), "<repo>");
+    }
+    out.replace(&name, "<repo>")
 }
 
 fn steady(drawn: &str) -> String {

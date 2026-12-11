@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn takes_the_engine_binary_from_a_tarball() {
         let dir = tempfile::tempdir().unwrap();
-        let bytes = tar_of("spidair", b"#!/bin/sh\necho engine\n");
+        let bytes = tar_of(binary_name(), b"#!/bin/sh\necho engine\n");
         let path = unpack(&bytes, Kind::TarGz, dir.path()).unwrap();
         assert_eq!(path, dir.path().join(binary_name()));
         assert_eq!(fs::read(&path).unwrap(), b"#!/bin/sh\necho engine\n");
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn takes_the_engine_binary_from_a_tarball_with_a_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let bytes = tar_of("spidair-0.1.1/spidair", b"binary");
+        let bytes = tar_of(&format!("spidair-0.1.1/{}", binary_name()), b"binary");
         unpack(&bytes, Kind::TarGz, dir.path()).unwrap();
         assert!(dir.path().join(binary_name()).is_file());
     }
@@ -191,7 +191,7 @@ mod tests {
         header.set_size(0);
         header.set_mode(0o777);
         header.set_cksum();
-        builder.append_data(&mut header, "spidair", &b""[..]).unwrap();
+        builder.append_data(&mut header, binary_name(), &b""[..]).unwrap();
         let tar = builder.into_inner().unwrap();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&tar).unwrap();

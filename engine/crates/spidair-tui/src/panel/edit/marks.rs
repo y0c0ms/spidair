@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::panel::changes_local::strip_verbatim;
 use crate::panel::git::status;
 use crate::text::slice_or_empty;
 
@@ -257,6 +258,7 @@ fn clean(line: &str) -> String {
 pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
     let shown = path.display().to_string();
     let path = fs::canonicalize(path).map_err(|err| format!("{shown}: {err}"))?;
+    let path = PathBuf::from(strip_verbatim(&path.to_string_lossy()));
     let dir = path.parent().unwrap_or(Path::new("."));
     let top = PathBuf::from(status::git(dir, &["rev-parse", "--show-toplevel"], READ)?.trim_end_matches('\n'));
     let bytes = fs::read(&path).map_err(|err| format!("{shown}: {err}"))?;

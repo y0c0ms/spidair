@@ -85,6 +85,13 @@ impl ToolChanges {
                 };
             }
         };
+        // A shorter conversation than a recorded change's position (compaction, a context edit): the change has no place
+        // left and would ride the end of the conversation, moving every turn, so the prefix from it would never repeat (a
+        // cache miss a turn). Pin it at the current end once; from then on it stays there. Changes that now share a
+        // position become one system turn on the wire.
+        for change in &mut current.changes {
+            change.at = change.at.min(at);
+        }
         // What the wire does not have yet, by name: a tool on the wire keeps the definition it was first sent with, so a
         // definition that comes back different (or a list in another order) is not a change. Recording one would put it
         // again at the tail of the conversation and move the cached prefix every request.

@@ -9,7 +9,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
-use super::IsolateState;
+use super::{IsolateState, plain_canonical};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -81,11 +81,10 @@ impl Provider {
 
     /// The fake provider: `node` running `engine/tools/fake-external-provider.mjs`.
     pub(crate) fn fake() -> Self {
-        let script =
-            Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-                .join("../../tools/fake-external-provider.mjs")
-                .canonicalize()
-                .unwrap();
+        let script = plain_canonical(
+            &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
+                .join("../../tools/fake-external-provider.mjs"),
+        );
         Self::new(
             "fake",
             "node",

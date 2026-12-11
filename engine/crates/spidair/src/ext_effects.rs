@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use spidair_proctree::ProcessTree;
+
 /// The longest the agent waits for one process, whatever the effect asks for.
 const MAX_WAIT_MS: u64 = 2000;
 /// How often the child is polled for its exit.
@@ -33,6 +35,9 @@ pub(crate) fn run_process(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {program}: {e}"))?;
+    // The child's tree: a timeout ends the processes it started too (on Windows `cmd` leaves its `ping` running, which
+    // holds the pipes open).
+    let mut tree = ProcessTree::assign(Some(child.id()));
     // Read on a thread: the pipe must drain while the child runs, or a chatty child would block on a full pipe.
     let stderr = child.stderr.take();
     let reader = thread::spawn(move || {
@@ -46,8 +51,11 @@ pub(crate) fn run_process(
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
+                tree.release();
+                if status.success() {
+                    return Ok(());
+                }
                 let code = status.code().map_or_else(|| status.to_string(), |c| c.to_string());
                 let stderr = reader.join().unwrap_or_default();
                 let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -59,10 +67,12 @@ pub(crate) fn run_process(
             }
             Ok(None) if started.elapsed() < limit => thread::sleep(POLL),
             Ok(None) => {
+                tree.kill();
                 stop(&mut child);
                 return Err(format!("timed out after {} ms", limit.as_millis()));
             }
             Err(e) => {
+                tree.kill();
                 stop(&mut child);
                 return Err(format!("cannot wait for {program}: {e}"));
             }

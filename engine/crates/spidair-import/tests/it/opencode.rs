@@ -217,15 +217,10 @@ fn on_path_alone_is_installed_and_empty() {
     let t = tempfile::tempdir().unwrap();
     let bin = t.path().join("bin");
     put(bin.join("opencode"), "");
-    let (home, bin) = (t.path().display().to_string(), bin.display().to_string());
-    let p = Paths::from_env(
-        &|k| match k {
-            "HOME" => Some(home.clone()),
-            "PATH" => Some(bin.clone()),
-            _ => None,
-        },
-        false,
-    );
+    let home = t.path().display().to_string();
+    let mut p = Paths::from_env(&|k| (k == "HOME").then(|| home.clone()), false);
+    // PATH by hand: the Unix split on `:` would cut the drive off a Windows temp dir.
+    p.path_dirs = vec![bin];
     let h = opencode(&p);
     assert_eq!(h.rows.len(), 0);
     assert_eq!(h.counts().summary(), "nothing to import");

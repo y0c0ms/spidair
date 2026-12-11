@@ -243,10 +243,27 @@ fn replace(temp: &Path, link: &Path) -> Result<()> {
 }
 
 fn remove_link(link: &Path) -> Result<()> {
-    match fs::remove_file(link) {
+    match remove_link_entry(link) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(unix)]
+fn remove_link_entry(link: &Path) -> std::io::Result<()> {
+    fs::remove_file(link)
+}
+
+/// Windows deletes a directory symlink only with `RemoveDirectory`: `remove_file` refuses it with "Access is denied".
+/// A real directory at the link's place is not a link, so it is still refused (as on Unix), not removed.
+#[cfg(windows)]
+fn remove_link_entry(link: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::FileTypeExt as _;
+    if fs::symlink_metadata(link)?.file_type().is_symlink_dir() {
+        fs::remove_dir(link)
+    } else {
+        fs::remove_file(link)
     }
 }
 

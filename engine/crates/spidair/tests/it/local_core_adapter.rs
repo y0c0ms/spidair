@@ -14,19 +14,20 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::support::external_provider::{Env, Expect, Provider, WAIT};
+use crate::support::plain_canonical;
 
 fn adapter() -> PathBuf {
-    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-        .join("../../../extensions/gemini-direct/engine-adapter.mjs")
-        .canonicalize()
-        .unwrap()
+    plain_canonical(
+        &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
+            .join("../../../extensions/gemini-direct/engine-adapter.mjs"),
+    )
 }
 
 fn fake_core() -> PathBuf {
-    Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-        .join("../../tools/fake-gemini-direct")
-        .canonicalize()
-        .unwrap()
+    plain_canonical(
+        &Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
+            .join("../../tools/fake-gemini-direct"),
+    )
 }
 
 /// Runs `node <adapter> <flag>` with a home and a core dir.

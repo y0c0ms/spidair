@@ -10,12 +10,24 @@ const FORMATTERS: [&str; 4] = ["newfs", "wipefs", "sgdisk", "mkswap"];
 /// A `/dev` path other than null, zero, full, the standard streams and `/dev/fd/*`. The path is normalized first, so
 /// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file.
 pub(super) fn is_device(t: &str) -> bool {
-    let path = normalize(Path::new(t));
-    let Ok(dev) = path.strip_prefix("/dev") else {
+    // The command's paths are POSIX on every host: read as Windows paths, `//dev/sda` would be a UNC share. So the
+    // segments are read as text: empty and `.` ones dropped, `..` taken back.
+    if !t.starts_with('/') {
+        return false;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in t.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => drop(segments.pop()),
+            other => segments.push(other),
+        }
+    }
+    let [first, rest @ ..] = segments.as_slice() else {
         return false;
     };
-    let dev = dev.to_string_lossy();
-    !SAFE_DEVICES.contains(&dev.as_ref()) && !dev.starts_with("fd/")
+    let dev = rest.join("/");
+    *first == "dev" && !SAFE_DEVICES.contains(&dev.as_str()) && !dev.starts_with("fd/")
 }
 
 fn rm_recursive(cmd: &Cmd<'_>) -> bool {

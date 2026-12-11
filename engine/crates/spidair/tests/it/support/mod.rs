@@ -245,6 +245,25 @@ fn read_all(r: &mut impl Read) -> String {
     s
 }
 
+/// The canonical absolute form of `path`, as Node reads a script path. On Windows `canonicalize` returns a verbatim
+/// path (`\\?\D:\...`), which node resolves as a drive named `D:`: the fake provider and the adapter never started
+/// (CI run 48673459816). The verbatim prefix is removed; a UNC share keeps its `\\server\share` form.
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper: a missing file should fail the test loudly"
+)]
+pub(crate) fn plain_canonical(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    let Some(text) = canonical.to_str() else {
+        return canonical;
+    };
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else {
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
+}
+
 /// Runs `git` in `dir`; its trimmed stdout. Panics on failure.
 #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
 pub(crate) fn git(dir: &Path, args: &[&str]) -> String {

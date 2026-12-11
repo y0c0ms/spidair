@@ -79,7 +79,7 @@ impl GitView {
             return;
         };
         let active = self.sources.as_ref().map_or(path.as_path(), |sources| sources.active());
-        let rel = path.strip_prefix(active).unwrap_or(path).display().to_string();
+        let rel = repos::slash_path(path.strip_prefix(active).unwrap_or(path));
         canvas.buf.set_stringn(
             rect.x,
             rect.y,

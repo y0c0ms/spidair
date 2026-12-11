@@ -86,6 +86,16 @@ fn is_repo(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
+/// A relative path as text with `/` between its parts, on every platform: a repository row names a folder, and on
+/// Windows a `\` would read as a different path than the one the user types.
+pub(crate) fn slash_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Breaks `text` into lines of at most `width` columns: at the last space before the limit, else inside a word (a
 /// path has no spaces to break at). Nothing is cut off.
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -135,7 +145,7 @@ mod tests {
         fs::create_dir_all(root.join("plain")).expect("plain");
         let names: Vec<String> = child_repos(root)
             .iter()
-            .map(|path| path.strip_prefix(root).expect("below root").display().to_string())
+            .map(|path| slash_path(path.strip_prefix(root).expect("below root")))
             .collect();
         assert_eq!(names, vec!["apps/web", "shelf"]);
     }

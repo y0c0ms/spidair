@@ -125,14 +125,15 @@ mod tests {
         dir.is_dir().then_some(dir)
     }
 
-    /// Every `*.md` of a directory, by file stem.
+    /// Every `*.md` of a directory, by file stem. Line endings are normalized: a Windows checkout with `core.autocrlf`
+    /// writes CRLF, and the agents are the same text either way.
     fn markdown(dir: &std::path::Path) -> BTreeMap<String, String> {
         let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         entries
             .map(|e| {
                 let path = e.unwrap().path();
                 let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-                (stem, std::fs::read_to_string(&path).unwrap())
+                (stem, std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n"))
             })
             .collect()
     }

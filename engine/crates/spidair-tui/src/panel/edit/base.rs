@@ -5,10 +5,11 @@
 //! the worktree no longer differs from `HEAD`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::jobs::{DiffRow, Reply, diff_rows};
 use super::{DIFF_LINES, EditView, Mode};
+use crate::panel::changes_local::strip_verbatim;
 use crate::panel::git::status::{self, TIMEOUT};
 use crate::widgets::Level;
 
@@ -95,6 +96,7 @@ pub(crate) fn diff_lines(file: &Path, rev: &str, max: usize) -> Vec<String> {
 /// The unified diff of `file` against `rev`, from the top of its repository.
 fn diff_text(file: &Path, rev: &str) -> Result<String, String> {
     let file = fs::canonicalize(file).map_err(|err| err.to_string())?;
+    let file = PathBuf::from(strip_verbatim(&file.to_string_lossy()));
     let dir = file.parent().unwrap_or(Path::new("."));
     let top = status::toplevel(dir).ok_or_else(|| "not in a git repository".to_owned())?;
     let rel = file

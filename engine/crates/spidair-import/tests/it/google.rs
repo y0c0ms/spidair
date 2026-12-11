@@ -20,11 +20,11 @@ fn lookup(vars: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
 }
 
 fn unix(home: &Path, path: &Path) -> Paths {
-    let vars = vec![
-        ("HOME".into(), home.display().to_string()),
-        ("PATH".into(), path.display().to_string()),
-    ];
-    Paths::from_env(&lookup(vars), false)
+    let vars = vec![("HOME".into(), home.display().to_string())];
+    let mut paths = Paths::from_env(&lookup(vars), false);
+    // The one PATH directory by hand: the Unix split on `:` would cut the drive off a Windows temp dir (`D:\...`).
+    paths.path_dirs = vec![path.to_path_buf()];
+    paths
 }
 
 /// As [`unix`], with the host's rules: a test that finds a program on PATH. On Windows the temp dir is `D:\...`, and
