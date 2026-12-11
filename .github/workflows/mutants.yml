@@ -134,7 +134,7 @@ jobs:
             0 | 2 | 3) exit 0 ;;
             *) exit "$status" ;;
           esac
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mutants-${{ matrix.crate }}-${{ matrix.shard }}
@@ -204,7 +204,7 @@ jobs:
               summary.write("\n".join(lines) + "\n\n")
               summary.write(f"Missed mutants by file: {len(missed)} files; full list in the mutants-summary artifact (missed.txt).\n")
           EOF
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-summary
           path: ${{ runner.temp }}/summary
