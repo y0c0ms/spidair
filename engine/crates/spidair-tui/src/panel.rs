@@ -1,4 +1,4 @@
-//! Run-tree side panel: the subagent runs of [`spidair_subagents::Registry::snapshot`] beside the conversation.
+//! Run-tree side panel: the subagent runs of [`spidair_subagents::tree::Registry::snapshot`] beside the conversation.
 //!
 //! [`RunPanel`] keeps what the snapshots alone do not carry: the transitions started by a change (a new run fades
 //! in, a finished run brightens and settles, a failed run flashes once), every node's activity history, the

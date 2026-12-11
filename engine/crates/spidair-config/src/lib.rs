@@ -4,7 +4,7 @@
 //! (default model, thinking level, enabled models), `models.json` (custom providers, overrides), `models-store.json`
 //! (Pi's cached model catalog) and `auth.json` (stored keys and OAuth logins). Nothing is written and OAuth tokens
 //! are never refreshed: an expired login asks the user to run Node spidair once. Secrets only travel inside
-//! [`Secret`], which never shows in `Debug` or errors.
+//! [`Secret`](spidair_types::Secret), which never shows in `Debug` or errors.
 //!
 //! References: pi-coding-agent `config.js`, `core/{settings-manager,model-runtime,provider-composer,model-resolver,
 //! auth-storage,resolve-config-value}.js`, pi-ai `auth/resolve.js`, `env-api-keys.js`, `providers/anthropic.js`.

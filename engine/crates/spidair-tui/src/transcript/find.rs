@@ -2,7 +2,7 @@
 //! to it and the highlights of a frame.
 //!
 //! The bar itself is [`crate::find`]'s and the app routes its keys (see [`App::open_find`](crate::app::App)); this
-//! module is what the transcript does for it. A search reads each block's text ([`Block::search_text`] — the whole
+//! module is what the transcript does for it. A search reads each block's text ([`Block::search_text`](crate::transcript::block::Block::search_text) — the whole
 //! output of a call, collapsed or not) and never lays a block out to count, so a long history costs one walk of its
 //! text; only the block holding the current match is laid out, to find the row to scroll to. A frame highlights the
 //! rows of the blocks with a match by searching those rows again, so it reads the screen and not the history.

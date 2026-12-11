@@ -3,7 +3,7 @@
 //!
 //! The grammar is `[count|duration] [--while|--until '<cmd>'] [prompt]`, plus the two arguments the host owns (`/loop
 //! off`, `/loop resume`). What an operator types, what a bound is worth, and whether a round continues are all decided
-//! in `spidair_loop`: [`parse`], [`Engine::decide_after_yield`], [`Condition`]'s verdict, the stall rule. This file is
+//! in `spidair_loop`: [`parse`](fn@spidair_loop::parse), [`Engine::decide_after_yield`], [`Condition`]'s verdict, the stall rule. This file is
 //! the I/O those decisions need and the wording the operator sees:
 //!
 //! - submitting the next round (through [`Controls::prepare`] and `Agent::start`, exactly like a typed prompt, so the

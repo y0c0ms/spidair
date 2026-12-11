@@ -62,7 +62,7 @@ pub struct VerifyInputs {
     pub redactor: Redactor,
     /// The session's entries (`None` for a run without a session).
     pub log: Option<Arc<dyn SessionLog>>,
-    /// The process runner ([`Process`] in a real run).
+    /// The process runner ([`Process`](crate::Process) in a real run).
     pub exec: Arc<dyn Exec>,
 }
 

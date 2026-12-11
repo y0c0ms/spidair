@@ -770,7 +770,7 @@ impl App {
     }
 
     /// A key while the side column is drawn: the panel's keys first (view switch, width, focus and, when focused, the
-    /// view's own), then whatever the view asked the app to do on its behalf (see [`ViewRequest`]). True when the panel
+    /// view's own), then whatever the view asked the app to do on its behalf (see [`ViewRequest`](crate::panel::side::ViewRequest)). True when the panel
     /// used it. Not while a dialog is open. The column counts as drawn while it holds the keys, and a screen wide enough
     /// can draw one at any time: `alt+1` on an empty, not-yet-drawn column must open it (that is how it is asked for),
     /// or the key reads as dead. Nothing is taken on a screen where not even the rail fits.
@@ -822,7 +822,7 @@ impl App {
         used
     }
 
-    /// Does what the current view left for the app after a key or a mouse event ([`ViewRequest`]): open the edit pane,
+    /// Does what the current view left for the app after a key or a mouse event ([`ViewRequest`](crate::panel::side::ViewRequest)): open the edit pane,
     /// put text in the prompt, copy to the clipboard.
     fn drain_view_request(&mut self, now: Instant) {
         if let Some(request) = self.side.take_request() {

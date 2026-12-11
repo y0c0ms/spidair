@@ -2,7 +2,7 @@
 //!
 //! sesync's journal is Pi's session shape: a `session` header line and one tree entry per line. The pi-shaped tools
 //! (`spidair`, `pi`, `omp`) write that shape too; `omp` adds a `title` line before the header and `claude` writes its
-//! own transcript. [`convert`] normalises any of them into what [`spidair_session`] opens: the header first, then the
+//! own transcript. [`convert`] normalises any of them into what `spidair_session` opens: the header first, then the
 //! entries with the ids, parent ids and timestamps every message needs (a journal's messages may carry less than a
 //! spidair file does — no `usage`, no `stopReason`, no message timestamp). Every message is validated against
 //! [`spidair_types::Message`] before it is written, so a foreign file that cannot be resumed says which line.

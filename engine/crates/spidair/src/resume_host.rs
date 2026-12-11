@@ -2,7 +2,7 @@
 //! and import a sesync session into spidair's own format.
 //!
 //! The panel holds no file access and no sesync path (see `spidair_tui::overlay::resume`): it asks with
-//! [`AppCommand::ResumeData`] and gets a [`ResumeData`] back as [`UiRequest::SetResume`]. The sesync rows come from
+//! [`AppCommand::ResumeData`](spidair_tui::app::AppCommand::ResumeData) and gets a [`ResumeData`] back as [`UiRequest::SetResume`]. The sesync rows come from
 //! [`spidair_sesync::sessions`], behind its `Source` trait: this module is where that source is registered (it is
 //! plugged in when sesync's state directory is present), so nothing in the TUI names a binary or a path. `/import`
 //! opens the same panel on its sesync tab.

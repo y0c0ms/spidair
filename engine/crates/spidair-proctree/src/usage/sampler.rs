@@ -1,4 +1,4 @@
-//! The Linux reader of [`Usage`](super::Usage): takes a reading of each process tree from `/proc` and keeps the counters
+//! The Linux reader of [`Usage`]: takes a reading of each process tree from `/proc` and keeps the counters
 //! the next reading needs. See [`super`] for what the numbers mean.
 
 use std::collections::HashMap;

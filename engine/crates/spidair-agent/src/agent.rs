@@ -25,7 +25,7 @@ pub(crate) struct State {
     pub(crate) cfg: AgentConfig,
     pub(crate) messages: Vec<Message>,
     steering: VecDeque<Message>,
-    /// True while the steering queue holds a message: what a waiting tool call hears (see [`Agent::preempt`]).
+    /// True while the steering queue holds a message: what a waiting tool call hears (see [`Agent::preempt_flag`]).
     steering_waiting: watch::Sender<bool>,
     follow_up: VecDeque<Message>,
     /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).

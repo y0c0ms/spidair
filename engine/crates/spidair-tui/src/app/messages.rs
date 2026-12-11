@@ -1,5 +1,5 @@
 //! The messages between the UI and its host: [`AppCommand`] (what the app asks of the agent or the host, read from
-//! [`App::run`]'s `out` channel), [`UiRequest`] (what the host asks of the UI) and [`Handover`] (the hand-over to
+//! [`App::run`](crate::app::App::run)'s `out` channel), [`UiRequest`] (what the host asks of the UI) and [`Handover`] (the hand-over to
 //! another build of the engine). The app re-exports them, so `crate::app::AppCommand` and its siblings stay.
 
 use std::ffi::OsString;
@@ -22,7 +22,7 @@ use crate::panel::browser_feed::BrowserRequest;
 use crate::settings::SaveKey;
 use crate::widgets::{Level, Placement};
 
-/// What the app asks of the agent (or the host): read from the `out` channel of [`App::run`].
+/// What the app asks of the agent (or the host): read from the `out` channel of [`App::run`](crate::app::App::run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     /// Enter while idle: start a run with this prompt.
@@ -39,7 +39,7 @@ pub enum AppCommand {
     Continuation(String),
     /// Esc while the agent runs.
     Abort,
-    /// Ctrl+C twice or Ctrl+D on an empty editor; [`App::run`] returns right after sending it.
+    /// Ctrl+C twice or Ctrl+D on an empty editor; [`App::run`](crate::app::App::run) returns right after sending it.
     Quit,
     /// `/model`: switch to this model of the host's catalogue, as the rpc `set_model` does.
     SetModel {
@@ -260,7 +260,7 @@ pub enum AppCommand {
     ImportProviders(crate::overlay::import::ImportRequest),
 }
 
-/// Extension UI calls (Pi's `ctx.ui`), sent to the app on the `ui` channel of [`App::run`]. Dialogs queue and show
+/// Extension UI calls (Pi's `ctx.ui`), sent to the app on the `ui` channel of [`App::run`](crate::app::App::run). Dialogs queue and show
 /// one at a time in place of the editor; their answer goes back on `reply` (`None`/`false` when cancelled).
 #[derive(Debug)]
 pub enum UiRequest {
@@ -431,7 +431,7 @@ pub enum UiRequest {
     /// Replaces the transcript with these events (a new or resumed session, a tree navigation); the events are shown
     /// as a live run would have shown them.
     ReplaceTranscript(Vec<AgentEvent>),
-    /// Appends the events of a session's history to the transcript (see [`App::load_history`]): a resume reads its file
+    /// Appends the events of a session's history to the transcript (see [`App::load_history`](crate::app::App::load_history)): a resume reads its file
     /// in chunks, so the screen fills in and draws while the rest is still being read.
     AppendHistory(Vec<AgentEvent>),
     /// Puts `text` in the editor when the editor is empty (Pi's editor text after a tree navigation).

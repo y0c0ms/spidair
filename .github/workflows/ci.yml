@@ -3,6 +3,9 @@
 # check. Test what ships: the Windows jobs run the x86_64-pc-windows-gnu target natively (the release archive's target; the
 # updater names that asset, engine/crates/spidair-update/src/release.rs). No secrets in these jobs, no `pull_request_target`,
 # no self-hosted runner: fork pull requests get none of this. Release reuses this file on the tag commit (release.yml).
+#
+# A change that touches none of engine/, extensions/, config/, package*.json or .github/ skips every job below (the `changes`
+# job decides); `required checks` still reports, and passes only because nothing it needs was supposed to run.
 name: ci
 
 on:
@@ -28,8 +31,52 @@ env:
   SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
 
 jobs:
+  changes:
+    name: changes (engine, extensions, config, packages, workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      engine: ${{ steps.paths.outputs.engine }}
+    steps:
+      # Full history: the base commit of the event must be in the checkout to diff against it.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: did the change touch a path the jobs test
+        id: paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -eu
+          case "$EVENT_NAME" in
+            pull_request) base=$PR_BASE_SHA ;;
+            merge_group) base=$MERGE_GROUP_BASE_SHA ;;
+            push) base=$PUSH_BEFORE_SHA ;;
+            *) base= ;;   # release calls (workflow_call on the tag commit): every job runs
+          esac
+          engine=true   # anything unexpected runs everything
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git diff --name-only "$base" "$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+            if grep -qE '^(engine/|extensions/|config/|package[^/]*\.json$|\.github/)' "$RUNNER_TEMP/changed.txt"; then
+              engine=true
+            else
+              engine=false
+            fi
+          fi
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+          echo "engine=$engine (event $EVENT_NAME, base ${base:-none})"
+
   lint:
     name: lint (fmt, typos, gitleaks, actionlint, zizmor)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -80,6 +127,8 @@ jobs:
 
   clippy-linux:
     name: clippy (linux)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -108,6 +157,8 @@ jobs:
 
   clippy-windows-gnu:
     name: clippy (windows-gnu, cross from linux)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -133,6 +184,8 @@ jobs:
 
   test-linux:
     name: test (linux, gate.sh full)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -162,14 +215,24 @@ jobs:
         with:
           workspaces: engine
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: gate.sh full (unchanged)
+      # GATE_CI=1 skips the steps that clippy-linux, clippy-windows-gnu, lint and deny-docs-machete run as their own
+      # required jobs (same commands). The coverage run is the one test run: its pass/fail and its budget come from it.
+      - name: gate.sh full (GATE_CI=1, the lint and clippy checks are the jobs above)
         working-directory: engine
+        env:
+          GATE_CI: "1"
         run: tools/gate.sh full
 
   test-windows-gnu:
-    name: test (windows-gnu, native, whole suite)
+    name: "test (windows-gnu, native, partition ${{ matrix.partition }} of 3)"
+    needs: [changes, windows-tests-build]
+    if: needs.changes.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
     runs-on: windows-2025
-    timeout-minutes: 180
+    timeout-minutes: 90
     permissions:
       contents: read
     defaults:
@@ -184,6 +247,37 @@ jobs:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/windows-tests
+      # The archive holds the test binaries of the whole workspace (built once by windows-tests-build); this partition runs
+      # its share of the tests. Run from engine/, the workspace root the archive was made in.
+      - name: whole nextest suite, partition ${{ matrix.partition }} of 3 (gemini on, the release target)
+        working-directory: engine
+        env:
+          TESTS_ARCHIVE: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
+          PARTITION: ${{ matrix.partition }}
+        run: cargo nextest run --archive-file "$TESTS_ARCHIVE" --partition count:"$PARTITION"/3 --no-fail-fast
+
+  windows-tests-build:
+    name: build the windows test archive (gemini on)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
@@ -202,12 +296,63 @@ jobs:
         with:
           workspaces: engine
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: whole nextest suite (gemini on, the release target)
+      - name: test archive (the whole workspace, gemini on, the release target)
         working-directory: engine
-        run: cargo nextest run --workspace --locked --features spidair/gemini --no-fail-fast
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-tests"
+          cargo nextest archive --workspace --locked --features spidair/gemini --archive-file "$RUNNER_TEMP/windows-tests/windows-tests.tar.zst"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0   # already zstd
+          retention-days: 1
+
+  windows-release-binary:
+    name: windows release binary (gemini on, as the archive)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: release binary (gemini on, as the archive)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair --features gemini
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: spidair-windows-release
+          path: engine/target/release/spidair.exe
+          if-no-files-found: error
+          retention-days: 1
 
   windows-file-io:
     name: windows file I/O (named nextest group)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -243,13 +388,11 @@ jobs:
         working-directory: engine
         run: cargo nextest run --profile windows-file-io --locked -p spidair-session -p spidair-types -p spidair-checkpoint --no-fail-fast
 
-  e2e-smoke:
-    name: e2e smoke (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
+  e2e-smoke-linux:
+    name: e2e smoke (ubuntu-24.04)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -262,16 +405,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ matrix.os == 'windows-2025' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
-      - name: mingw gcc (the gnu host's linker)
-        if: matrix.os == 'windows-2025'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            choco install mingw --no-progress -y
-            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
-            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
-          }
+          toolchain: stable
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.152
@@ -285,11 +419,47 @@ jobs:
       - name: golden path on the built binary (fake model, session file read back)
         working-directory: engine
         env:
-          SPIDAIR_SMOKE_BINARY: ${{ github.workspace }}/engine/target/release/spidair${{ matrix.os == 'windows-2025' && '.exe' || '' }}
+          SPIDAIR_SMOKE_BINARY: ${{ github.workspace }}/engine/target/release/spidair
         run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
+
+  e2e-smoke-windows:
+    name: e2e smoke (windows-2025)
+    needs: [changes, windows-tests-build, windows-release-binary]
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/windows-tests
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: spidair-windows-release
+          path: ${{ runner.temp }}/windows-release
+      # The golden path of the test archive, against the release binary (built by windows-release-binary).
+      - name: golden path on the release binary (fake model, session file read back)
+        working-directory: engine
+        env:
+          TESTS_ARCHIVE: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
+          SPIDAIR_SMOKE_BINARY: ${{ runner.temp }}/windows-release/spidair.exe
+        run: cargo nextest run --archive-file "$TESTS_ARCHIVE" -E 'binary_id(spidair::it) & test(golden_path)' --no-fail-fast
 
   msrv:
     name: msrv (cargo check on rust-version)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -314,6 +484,8 @@ jobs:
 
   deny-docs-machete:
     name: deny, docs, machete
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -338,8 +510,10 @@ jobs:
       - name: cargo doc (warnings are errors)
         working-directory: engine
         env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
+          # private_intra_doc_links stays allowed: the crates are internal, and public items' docs link private helpers
+          # (rustdoc still reports them under --document-private-items). Every other rustdoc lint is an error.
+          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
+        run: cargo doc --workspace --no-deps --locked --document-private-items
       - name: cargo machete
         working-directory: engine
         run: cargo machete
@@ -347,19 +521,23 @@ jobs:
   required-checks:
     name: required checks
     if: always()
-    needs: [lint, clippy-linux, clippy-windows-gnu, test-linux, test-windows-gnu, windows-file-io, e2e-smoke, msrv, deny-docs-machete]
+    needs: [changes, lint, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: every required job succeeded
+      - name: every required job succeeded (or was skipped because no path the jobs test changed)
         env:
           NEEDS: ${{ toJSON(needs) }}
+          ENGINE: ${{ needs.changes.outputs.engine }}
         run: |
           echo "$NEEDS" | python3 -c '
-          import json, sys
+          import json, os, sys
           needs = json.load(sys.stdin)
-          bad = {job: n["result"] for job, n in needs.items() if n["result"] != "success"}
+          # The changes job skips every other job when no tested path changed; a skip is then the expected result.
+          ok = {"success", "skipped"} if os.environ["ENGINE"] == "false" else {"success"}
+          bad = {job: n["result"] for job, n in needs.items() if n["result"] not in ok}
           for job, result in sorted(bad.items()):
               print(f"{job}: {result}")
+          if os.environ["ENGINE"] == "false": print("no engine, extensions, config, package or workflow path changed: the jobs were skipped")
           sys.exit(1 if bad else 0)'

@@ -3,7 +3,7 @@
 //!
 //! The bar itself is [`crate::find`]'s; the app routes its query here while the pane has the keys (see
 //! [`App::open_find`](crate::app::App)). The search is over the buffer as it is now, unsaved edits included, and it is
-//! counted again whenever the buffer changed ([`Area::generation`]), so typing in the pane moves the matches under an
+//! counted again whenever the buffer changed ([`Area::generation`](crate::editor::Area::generation)), so typing in the pane moves the matches under an
 //! open bar.
 
 use super::EditView;

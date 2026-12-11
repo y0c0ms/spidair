@@ -15,7 +15,7 @@
 //!
 //! The merge table is deliberately two entries ([`PROVIDERS`]): the opencode gateways, whose 45/146 models the operator
 //! could not find in the built-in snapshot. Adding a third is one more name there, plus its api/base URL example in
-//! the catalog: [`derive`] takes the mapping (which api, which base URL) from the models the catalog already has for
+//! the catalog: [`derive`](fn@derive) takes the mapping (which api, which base URL) from the models the catalog already has for
 //! that provider, so a provider with no model in the catalog gets the remote's own URL and may route wrongly.
 //!
 //! Nothing here prints, panics or keeps a credential: models.dev takes no key.
@@ -38,7 +38,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The providers whose models the engine takes from models.dev: the two opencode gateways. Deliberately two entries:
 /// a models.dev rename must not reshape the direct providers (anthropic, google) underneath the engine. To add one,
-/// add its name here; [`derive`] then maps its models from the same-provider models the catalog already has.
+/// add its name here; [`derive`](fn@derive) then maps its models from the same-provider models the catalog already has.
 pub const PROVIDERS: [&str; 2] = ["opencode", "opencode-go"];
 
 /// What went wrong reading models.dev, as the panel's source line says it: `models.dev: offline`, `models.dev: 503`,
@@ -102,7 +102,7 @@ pub struct Listed {
 }
 
 impl Listed {
-    /// The [`Stale`]-free model of `provider` in the catalog's own terms, or `None` for an entry with no id.
+    /// The `Stale`-free model of `provider` in the catalog's own terms, or `None` for an entry with no id.
     fn to_model(&self, provider: &str, catalog: &[Model]) -> Option<Model> {
         let (api, base_url) = derive(self, provider, catalog)?;
         Some(Model {
@@ -199,7 +199,7 @@ impl Remote {
         self.providers.values().all(Vec::is_empty)
     }
 
-    /// How many of `provider`'s listed models route to each wire API, in catalog terms ([`derive`]): the check that a
+    /// How many of `provider`'s listed models route to each wire API, in catalog terms ([`derive`](fn@derive)): the check that a
     /// models.dev change did not quietly re-route a provider (the opencode-go split is 36 openai-completions, 7
     /// anthropic-messages, 2 google-generative-ai).
     #[must_use]
@@ -409,7 +409,7 @@ pub fn user_defined(config: &ModelsConfig) -> BTreeSet<String> {
 
 /// Merges `remote` into `models`, the catalog the engine shows:
 ///
-/// - a model the remote lists and the catalog lacks is ADDED, with the api and base URL [`derive`] gives it;
+/// - a model the remote lists and the catalog lacks is ADDED, with the api and base URL [`derive`](fn@derive) gives it;
 /// - a model the catalog already has keeps everything it has (its api, base URL, prices, and the `models.json`
 ///   overrides the registry applied): only its stale mark is cleared;
 /// - a model of a merged provider the remote no longer lists is MARKED stale and never removed, unless `user_defined`

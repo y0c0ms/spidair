@@ -39,7 +39,7 @@ pub enum Mode {
     Subagent,
 }
 
-/// The column headings of the right pane: the label's, then the columns of [`rows::row`].
+/// The column headings of the right pane: the label's, then the columns of `rows::row`.
 const HEAD: [&str; 4] = ["model", "context", "thinking", "$/Mtok in·out"];
 
 /// The `/model` panel: the models of the host's data, grouped, with the favourites the panel has toggled.

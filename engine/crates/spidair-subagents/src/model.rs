@@ -75,7 +75,7 @@ pub struct AgentDef {
     #[serde(skip)]
     pub mcp: Option<Allow>,
     /// Limits of a run of this agent (`budget` in the file, a JSON object with `maxTurns`, `maxTokens`, `maxCost`).
-    /// A child run gets these narrowed by what its parent has left (see [`crate::Runner::launch_with`]).
+    /// A child run gets these narrowed by what its parent has left (see [`crate::runner::Runner::launch_with`]).
     pub budget: Limits,
     /// The markdown body: the agent's prompt.
     pub prompt: String,

@@ -1,4 +1,4 @@
-//! `/hotkeys`: show all keyboard shortcuts (Pi: `/hotkeys`), rendered from the key table ([`keys::TABLE`]). The answer
+//! `/hotkeys`: show all keyboard shortcuts (Pi: `/hotkeys`), rendered from the key table ([`keys::TABLE`](crate::keys::TABLE)). The answer
 //! is a multi-line notice: the first line is the title and each further line one shortcut (the app shows it as a
 //! read-only list).
 

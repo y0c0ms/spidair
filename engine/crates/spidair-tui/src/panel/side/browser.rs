@@ -3,7 +3,7 @@
 //! The header shows `Browser` with the page's host as meta. While a navigation is in flight on the stream and no frame has
 //! arrived, the body is a skeleton: four dim bars, with a brighter run sweeping across them (see
 //! [`motion::shimmer_column`]); with low motion the bars stay still. Otherwise the body is the page or, with no page
-//! requested, the view's idle hint ([`BrowserView::render_body`]). The app owns the
+//! requested, the view's idle hint (`BrowserView::render_body`). The app owns the
 //! feed: it applies the stream's events through [`BrowserSide::view_mut`] and takes the kitty writes from there too.
 //! The stop key (Ctrl+X) stays in the app, so the view takes no keys and no mouse events but the one that opens the
 //! URL row.

@@ -2,7 +2,7 @@
 //! a subagent run's transcript, one tab each.
 //!
 //! [`Tabs`] keeps which view is on ([`Current`]), the run tabs that were opened and the plan tab; the file tabs are the
-//! edit pane's own open files ([`EditViews`](crate::panel::edit::EditViews)), in the order they were opened. [`Tabs::items`]
+//! edit pane's own open files ([`EditViews`]), in the order they were opened. [`Tabs::items`]
 //! is that list as the strip and the collapsed rail draw it: the Agent first and never closable, then the files (each
 //! with a `●` while its buffer is dirty), then the plan, then the runs. The plan's content is kept by the app.
 //!

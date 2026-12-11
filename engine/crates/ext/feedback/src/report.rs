@@ -69,7 +69,7 @@ pub(crate) fn scrub(text: &str) -> String {
         .into_owned()
 }
 
-/// The title every report for one target shares: "feedback: <target>", target trimmed and lowercased.
+/// The title every report for one target shares: "feedback: `<target>`", target trimmed and lowercased.
 pub(crate) fn issue_title(target: &str) -> String {
     format!("feedback: {}", target.trim().to_lowercase())
 }

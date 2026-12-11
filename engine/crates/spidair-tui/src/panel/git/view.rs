@@ -1,6 +1,6 @@
 //! The Git tab's rows and its drawing: what the primary button says (the state machine), the rows of the three groups
 //! and of the branch tree, the button, the subline under it, the commit line, the dim hint rows and the red row of a
-//! failed write — the body of [`GitView::render`], which the side panel calls. The state, the keys and the read and
+//! failed write — the body of `GitView::render`, which the side panel calls. The state, the keys and the read and
 //! write plumbing are in `mod.rs`; the two are one `impl` of the same view, split so each file stays small.
 //!
 //! Rows are `letter path +N −M` with the letters M A D R U: the index letter of a staged row, the worktree letter of a

@@ -5,8 +5,8 @@
 //! - [`classify`] ([`Risk`]): read, edit (`edit`, `write`), shell (`bash`, with the read-only check of [`is_read_only`]),
 //!   or other. Shell is read-only only when every simple command is on a short allowlist and nothing redirects,
 //!   substitutes or wraps (`sudo`, `xargs`, `env`); when unsure it is not.
-//! - [`decide`] and [`Decision`]: allow, ask ([`AskRequest`]), or refuse ([`no_bridge`] gives the refusal text for
-//!   nobody-to-ask). Keys and grants are described in [`decide`]'s module ([`Key`], [`Grants`]).
+//! - [`decide`](fn@decide) and [`Decision`]: allow, ask ([`AskRequest`]), or refuse ([`no_bridge`] gives the refusal text for
+//!   nobody-to-ask). Keys and grants are described in [`decide`](mod@decide)'s module ([`Key`], [`Grants`]).
 //! - [`Approver`]: the session's mode and grants, with [`Approver::check`] that waits for an [`AskBridge`] answer.
 //!   `AllowSession` stores the key; a refusal is never stored.
 //!

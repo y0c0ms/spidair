@@ -38,7 +38,7 @@ const LOCK_STALE: Duration = Duration::from_mins(2);
 /// How long [`Lock::acquire`] waits for a live lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// What the model is told when a login is there but unusable (no account id, rejected, a refresh refused): the tools
-/// it can use instead. A missing login gets [`NOT_CONFIGURED`]. Neither points at the `/login` of another product,
+/// it can use instead. A missing login gets `NOT_CONFIGURED`. Neither points at the `/login` of another product,
 /// which an agent cannot use.
 pub(super) const LOGIN_HINT: &str = "use gemini_answer or web_search meanwhile";
 

@@ -2,7 +2,7 @@
 //! the screen layout.
 //!
 //! [`App`] is plain state: [`App::handle_terminal`], [`App::handle_agent`] and [`App::handle_ui`] change it,
-//! [`App::draw`] paints it into any ratatui [`Frame`] (a `TestBackend` in tests), [`App::needs_draw`] says whether
+//! [`App::draw`] paints it into any ratatui `Frame` (a `TestBackend` in tests), [`App::needs_draw`] says whether
 //! anything changed since the last draw and [`App::next_deadline`] when an animation wants the next tick. [`App::run`]
 //! owns the real terminal and loops over those on its own thread: input is read on a thread of its own, and the
 //! agent's events arrive over a channel, so the UI never waits on the agent's tasks.
@@ -166,10 +166,10 @@ pub struct App {
     /// [`side`]).
     side: SidePanel,
     /// The edit pane: a changed file's diff or a file's own contents in the main area, edited in place (see
-    /// [`panel::edit`]). One pane per open file tab, the one on show current; the transcript keeps its scroll under it.
+    /// [`panel::edit`](crate::panel::edit)). One pane per open file tab, the one on show current; the transcript keeps its scroll under it.
     edit: EditViews,
     /// The main area's views and the tab strip above them: the Agent, the edit pane's files and a run's transcript (see
-    /// [`panel::tabs`]). The transcript is the Agent's tab and the default.
+    /// [`panel::tabs`](crate::panel::tabs)). The transcript is the Agent's tab and the default.
     tabs: tabs::Tabs,
     /// Where the tab strip was drawn last (empty while it is hidden or the screen has no room): its clicks.
     tabs_area: Rect,

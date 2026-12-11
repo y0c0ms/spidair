@@ -2,7 +2,7 @@
 //! two hint rows, with the small helpers they need — the bars' line editor, the body's row layout, the chips, the
 //! marks' glyphs, the `…` cuts and the label a path is shown as.
 //!
-//! Everything here is pixels: the state lives in [`FilesView`](crate::panel::side::files::FilesView) (its fields are
+//! Everything here is pixels: the state lives in [`FilesView`] (its fields are
 //! `pub(crate)` so this module can read them) and the keys that change it live beside it in `panel/side/files.rs`.
 
 use std::collections::{HashMap, HashSet};

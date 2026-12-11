@@ -8,13 +8,13 @@
 //!    `wanted_width` (a width on a given screen).
 //! 4. `render` draws into `area` with the colours of `cx.theme`; it runs every frame, so keep it cheap.
 //! 5. `on_key` and `on_mouse` return `true` for what they use; the panel passes on the rest.
-//! 6. `as_any` / `as_any_mut` return `self`, so the host reaches the view with [`SidePanel::view_mut`].
+//! 6. `as_any` / `as_any_mut` return `self`, so the host reaches the view with [`SidePanel::view_mut`](crate::panel::side::SidePanel::view_mut).
 //! 7. The host builds the panel with the view in it and pushes data with `view_mut(..).set_state(..)`.
-//! 8. An extension adds its view after the built-ins with [`SidePanel::register`]: it takes the next `alt+N` number
+//! 8. An extension adds its view after the built-ins with [`SidePanel::register`](crate::panel::side::SidePanel::register): it takes the next `alt+N` number
 //!    and the built-ins keep theirs. The id must be unused (a duplicate is refused with `None`).
 //!
 //! This Todo tab is built in: `side_panel()` in `app/side.rs` puts it in the panel with the other views. Nothing calls
-//! [`SidePanel::register`] in the app yet, since Node has no side-tab registration API; step 8 is the hook for a
+//! [`SidePanel::register`](crate::panel::side::SidePanel::register) in the app yet, since Node has no side-tab registration API; step 8 is the hook for a
 //! future extension bridge. The unit tests in `panel/side/tests.rs` cover `register`.
 //!
 //! ```ignore

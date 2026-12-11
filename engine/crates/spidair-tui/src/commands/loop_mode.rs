@@ -4,7 +4,7 @@
 //!
 //! The argument text is only pre-checked here: the parser and the decisions (the bound, the condition, the stall and
 //! the decide-after-yield rule) live in the `spidair_loop` crate, and the driver in the host (`interactive`), which
-//! parses the same text again with [`spidair_loop::parse`]. A typo therefore becomes a notice at once, with the
+//! parses the same text again with [`spidair_loop::parse`](fn@spidair_loop::parse). A typo therefore becomes a notice at once, with the
 //! parser's own message and usage line, instead of a round trip to the host.
 //!
 //! Two arguments are the host's rather than the parser's: `/loop resume` picks a paused loop up and `/loop off`

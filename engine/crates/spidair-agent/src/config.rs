@@ -46,7 +46,7 @@ pub struct AgentConfig {
     /// Compacts the conversation: automatically when a run finishes over the model's threshold, or on demand.
     pub compaction: Option<Arc<dyn Compaction>>,
     /// A usage limit that ends a run waits for the reset and resumes it (on by default; see
-    /// [`Agent::set_usage_wait_enabled`]).
+    /// [`Agent::set_usage_wait_enabled`](crate::Agent::set_usage_wait_enabled)).
     pub usage_wait: bool,
     /// Looks up the usage windows the wait reads the reset from; `None`: the reset comes from the error text or a
     /// probe.

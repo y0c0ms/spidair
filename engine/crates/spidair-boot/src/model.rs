@@ -5,7 +5,7 @@
 //! point model ([`spider_pixel`], [`spider_key_edged`]) is the Node function. [`spider_prims`] lists the same drawing
 //! as ordered shapes for the anti-aliased rasteriser: the first shape that contains a point gives its key, and that
 //! reproduces [`spider_pixel`] exactly (the tests check it on a grid). Units: spider units (the centre at 0, 0, the
-//! drawing scale is 1); the scenes map them to columns and half-rows with [`SCALE`](super::pose::SCALE).
+//! drawing scale is 1); the scenes map them to columns and half-rows with [`SCALE`].
 
 use std::f64::consts::PI;
 

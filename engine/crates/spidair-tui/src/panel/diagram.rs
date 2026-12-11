@@ -1,10 +1,10 @@
 //! Mermaid fences in the side panel: a diagram drawn as Unicode text, or a placeholder that points to the panel.
 //!
-//! The caller renders a fence once with [`render`] and caches the result (the panel's transcript keeps the
+//! The caller renders a fence once with [`render`](fn@render) and caches the result (the panel's transcript keeps the
 //! [`Diagram`]); rendering is not repeated per frame, because the layout of a flowchart costs up to a few
 //! milliseconds. Then [`fits`] decides the path: a diagram at most as wide as the fit cap (see
 //! [`crate::panel::viewer::diagram_cap`], from the full terminal width, never the viewer state) is shown as a
-//! [`placeholder`] in the transcript that opens it in the panel; a wider one, or a fence [`render`] does not
+//! [`placeholder`] in the transcript that opens it in the panel; a wider one, or a fence [`render`](fn@render) does not
 //! support, is shown as the raw code block. [`DiagramStore`] holds the diagrams the panel
 //! has been asked to show and cycles through them; its key bindings belong to the app.
 //!

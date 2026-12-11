@@ -75,7 +75,7 @@ pub(crate) fn detect_loop(units: &[u16], unique_ngram_ratio: f64) -> Option<Loop
     find_low_ngram_ratio(&text, unique_ngram_ratio)
 }
 
-/// The last 4p units are periodic with period p when t[j] === t[j - p] for every j in the last 3p units.
+/// The last 4p units are periodic with period p when `t[j]` === `t[j - p]` for every j in the last 3p units.
 pub(crate) fn find_block_repeat(t: &[u16]) -> Option<LoopReport> {
     let n = t.len();
     for period in BLOCK_MIN_CHARS..=n / BLOCK_REPEATS {

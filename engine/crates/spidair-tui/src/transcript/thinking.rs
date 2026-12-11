@@ -1,6 +1,6 @@
 //! The collapsed thinking block, a port of Node's `extensions/view-mode/thinking-line.ts`. While the model thinks:
-//! "thinking•·· 4s · <latest thought>", a bright dot travelling across three dots (the three-dot wave). After: "· thought
-//! 6s · <first sentence> · ctrl+t". Shown while ctrl+t hides thinking; the transcript passes the clock and the time.
+//! "thinking•·· 4s · `<latest thought>`", a bright dot travelling across three dots (the three-dot wave). After: "· thought
+//! 6s · `<first sentence>` · ctrl+t". Shown while ctrl+t hides thinking; the transcript passes the clock and the time.
 
 use std::time::Instant;
 
@@ -155,8 +155,8 @@ pub(super) fn run_elapsed_ms(started: Option<Instant>, ended: Option<Instant>, n
     Some(u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The one line of a thinking run, `width` columns at most. Active: "thinking•·· 4s · <latest thought>", the wave
-/// moving across the dots. Done: "· thought 6s · <first sentence> · <hint>". `elapsed_ms` is the time since the run
+/// The one line of a thinking run, `width` columns at most. Active: "thinking•·· 4s · `<latest thought>`", the wave
+/// moving across the dots. Done: "· thought 6s · `<first sentence>` · `<hint>`". `elapsed_ms` is the time since the run
 /// started (active) or how long it took (done; None when unknown). `now_ms` is the same clock as `elapsed_ms` for the
 /// active wave.
 #[expect(

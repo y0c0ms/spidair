@@ -1,5 +1,5 @@
 //! CPU, memory and GPU use of a process tree: the parsers of `/proc` and the tree walk, which are plain text work and
-//! build on every platform. The Linux reader that takes the readings is [`sampler::Sampler`].
+//! build on every platform. The Linux reader that takes the readings is [`sampler::Sampler`](crate::usage::sampler::Sampler).
 //!
 //! CPU is the utime and stime deltas of each process over the wall time since the last reading, as a percentage of one
 //! core (100% is one core, so 340% is 3.4 cores). Memory is the resident set summed over the tree. GPU is the busiest DRM

@@ -1,5 +1,5 @@
 //! The side panel's host wiring: the `panel` block of `settings.json` and the browser view feed. The interactive
-//! host applies both to its [`App`](spidair_tui::app::App).
+//! host applies both to its [`App`].
 
 use std::path::{Path, PathBuf};
 

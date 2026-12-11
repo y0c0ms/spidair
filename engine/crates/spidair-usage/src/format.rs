@@ -108,7 +108,7 @@ pub fn format_report(results: &[ProviderUsage], now: SystemTime) -> String {
 }
 
 /// One short status-footer line: for each provider in `providers` (in that order) its most binding window
-/// ("Anthropic 5h window 82%"), or "<label> unavailable" when its live fetch failed with nothing cached. Only the
+/// ("Anthropic 5h window 82%"), or "`<label>` unavailable" when its live fetch failed with nothing cached. Only the
 /// providers the session uses are shown, at most [`MAX_FOOTER_PROVIDERS`]: a provider without a result is simply
 /// absent. `None` when there is nothing to show.
 ///

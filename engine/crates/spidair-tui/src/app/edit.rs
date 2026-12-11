@@ -60,7 +60,7 @@ impl App {
     /// is selected when nothing else was on screen (the design: "entering selects the side tab, Files by default").
     ///
     /// A buffer with unsaved edits is not thrown away silently either: the confirm dialog asks once ("Discard the
-    /// changes to <file> and open <file>?") and only a yes opens the other file ([`Reply::OpenEditView`]). The same file
+    /// changes to `<file>` and open `<file>`?") and only a yes opens the other file ([`Reply::OpenEditView`]). The same file
     /// keeps its buffer — no read, no question — so a second enter on the row that is already open loses nothing.
     pub(super) fn open_edit_view(&mut self, path: Option<PathBuf>, line: Option<u32>, now: Instant) {
         let open = EditOpen {
@@ -133,7 +133,7 @@ impl App {
     /// is given, in File mode and Edit focus under that title: what the Notes tab's `enter` asks for.
     ///
     /// A buffer with unsaved edits is not thrown away silently: the confirm dialog asks once ("Discard the changes to
-    /// <file> and open <note>?") and only a yes opens the note ([`Reply::OpenNote`]). Clean, it opens at once, as it
+    /// `<file>` and open `<note>`?") and only a yes opens the note ([`Reply::OpenNote`]). Clean, it opens at once, as it
     /// did before.
     pub(super) fn open_note(&mut self, path: PathBuf, title: String, now: Instant) {
         if self.edit.is_open() && self.edit.dirty() {
@@ -187,8 +187,8 @@ impl App {
         }
     }
 
-    /// The edit pane's `[`/`]` on a dirty buffer ([`EditView::take_switch`]): asks once ("Discard the changes to <file>
-    /// and open <file>?") and only a yes opens the file, so the text typed into the buffer is never lost to a walk. The
+    /// The edit pane's `[`/`]` on a dirty buffer ([`EditView::take_switch`](crate::panel::edit::EditView::take_switch)): asks once ("Discard the changes to `<file>`
+    /// and open `<file>`?") and only a yes opens the file, so the text typed into the buffer is never lost to a walk. The
     /// open is the pane's own, so the side column is left exactly as the operator has it.
     pub(super) fn switch_edit_view(&mut self, path: PathBuf) {
         let what = self.edit.display_path(&path);
@@ -202,7 +202,7 @@ impl App {
         self.show_main(Current::File(opened));
     }
 
-    /// Puts "Discard the changes to <open file> and open <what>?" in front of the operator, with `reply` answering it.
+    /// Puts "Discard the changes to `<open file>` and open `<what>`?" in front of the operator, with `reply` answering it.
     /// Enter is "no": the buffer is the thing that cannot be got back.
     fn ask_discard(&mut self, what: &str, reply: Reply) {
         let open = self.edit.title_text();

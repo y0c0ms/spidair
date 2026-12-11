@@ -233,20 +233,30 @@ if [ "$LEVEL" = fast ]; then SCOPE=$(scope); fi
 GEM=$(gemini "$SCOPE")
 printf '%-12s %s\n' scope "$SCOPE"
 
+# GATE_CI=1 (ci.yml's test-linux job, full only): fmt, clippy (every variant), typos, deny and machete run as required
+# jobs of ci.yml in parallel with this job (lint, clippy-linux, clippy-windows-gnu, deny-docs-machete: the same commands),
+# so they are skipped here. Local runs and the nightly gate run every step.
+ci_jobs=0; [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ] && ci_jobs=1
+[ "$ci_jobs" = 0 ] || echo "ci-jobs     fmt, clippy, typos, deny, machete: run by ci.yml's own required jobs (GATE_CI=1)"
+
 [ "$LEVEL" = fast ] || step changelog changelog  # first, so a missing line fails in seconds, not after the build
-step fmt      cargo fmt --all --check
-step clippy   cargo clippy $SCOPE --all-targets --locked $GEM -- -D warnings
+if [ "$ci_jobs" = 0 ]; then
+  step fmt      cargo fmt --all --check
+  step clippy   cargo clippy $SCOPE --all-targets --locked $GEM -- -D warnings
+fi
 if [ "$LEVEL" = full ]; then  # spidair-search without gemini: full only (fast skips it)
-  step clippy-nogemini cargo clippy -p spidair-search --all-targets --locked -- -D warnings
+  if [ "$ci_jobs" = 0 ]; then step clippy-nogemini cargo clippy -p spidair-search --all-targets --locked -- -D warnings; fi
   step check-nogemini cargo check -p spidair-search -p spidair --lib --bins --locked  # no dev-deps: they hide missing features
-  step clippy-tab-bench cargo clippy -p spidair-tui --all-targets --locked --features tab-bench -- -D warnings  # the render bench is behind this feature
-  # Windows: a unix-only import (nix, std::os::fd) once broke the Windows build and no step compiled for Windows.
-  # Off Windows the step needs the x86_64-pc-windows-gnu target (rustup target add) and mingw-w64 gcc.
-  if [ "$(uname -s)" = Linux ]; then
-    step windows cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu $GEM -- -D warnings
+  if [ "$ci_jobs" = 0 ]; then
+    step clippy-tab-bench cargo clippy -p spidair-tui --all-targets --locked --features tab-bench -- -D warnings  # the render bench is behind this feature
+    # Windows: a unix-only import (nix, std::os::fd) once broke the Windows build and no step compiled for Windows.
+    # Off Windows the step needs the x86_64-pc-windows-gnu target (rustup target add) and mingw-w64 gcc.
+    if [ "$(uname -s)" = Linux ]; then
+      step windows cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu $GEM -- -D warnings
+    fi
   fi
 fi
-step typos    typos
+if [ "$ci_jobs" = 0 ]; then step typos    typos; fi
 export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
 step budgets  budgets
 if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
@@ -266,10 +276,10 @@ fi
 step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn
 step doctest  cargo test --workspace --doc --locked --features spidair/gemini
 step coverage coverage
-step deny     cargo deny check
+if [ "$ci_jobs" = 0 ]; then step deny     cargo deny check; fi
 step pq-tls   pq_tls
 step audit    cargo audit --deny warnings
-step machete  cargo machete
+if [ "$ci_jobs" = 0 ]; then step machete  cargo machete; fi
 # Side tabs: the render bench (best of 3, release) and the idle pty check; budgets in tools/budgets.toml [perf].
 step tab-perf python3 tools/tab-perf.py gate
 [ "$LEVEL" = full ] && exit 0

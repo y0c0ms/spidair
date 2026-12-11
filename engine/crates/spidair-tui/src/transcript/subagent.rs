@@ -1,6 +1,6 @@
 //! The rows of the subagent tool, a port of Node's `extensions/view-mode/subagent-row.ts`:
 //!   ▸ name  task (cut to one line when collapsed; ctrl+o shows it whole)
-//!   └ Running in background (ID <run id>)          launch result of an async run
+//!   └ Running in background (ID `<run id>`)          launch result of an async run
 //!   └ Done · 7 tools · 8k tok · 19s                 foreground result that carries progress
 //! The completion of an async run arrives later as a notification, not on this row, so the row keeps its launch state.
 
