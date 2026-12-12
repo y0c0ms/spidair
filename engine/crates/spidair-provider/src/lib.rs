@@ -22,6 +22,7 @@ mod native_tools;
 mod openai;
 mod overflow;
 mod prefix;
+mod refusal;
 pub mod sse;
 mod stats;
 mod strict;
@@ -39,6 +40,7 @@ pub use expiry::{
 };
 pub use http::MAX_RETRIES;
 pub use overflow::is_context_overflow;
+pub use refusal::set_refusal_log_hook;
 pub use stats::{CacheStat, CacheStats, CacheTotals, CacheUsage, RECENT};
 
 /// Credentials for a provider.

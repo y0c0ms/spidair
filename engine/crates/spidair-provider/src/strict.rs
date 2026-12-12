@@ -414,4 +414,44 @@ mod tests {
         assert!(anthropic_unsupported_keyword("format", &json!(3)));
         assert!(!anthropic_unsupported_keyword("description", &json!("maximum")));
     }
+
+    #[test]
+    fn a_schema_is_structured_by_an_object_or_array_type_or_by_its_keys() {
+        assert!(is_structured(&json!({"type": "object"})));
+        assert!(is_structured(&json!({"type": "array"})));
+        assert!(!is_structured(&json!({"type": "string"})));
+        assert!(is_structured(&json!({"type": ["string", "object"]})));
+        assert!(!is_structured(&json!({"type": ["string", "null"]})));
+        assert!(is_structured(&json!({"properties": {}})));
+        assert!(is_structured(&json!({"items": {}})));
+        assert!(
+            is_structured(&json!({"properties": null})),
+            "a null properties key still counts as present"
+        );
+        assert!(!is_structured(&json!({})));
+        assert!(
+            !is_structured(&json!(true)),
+            "a schema that is not an object is not structured"
+        );
+    }
+
+    #[test]
+    fn a_schema_allows_null_by_its_type_const_enum_or_an_any_of_variant() {
+        assert!(schema_allows_null(&json!({"type": "null"})));
+        assert!(schema_allows_null(&json!({"type": ["string", "null"]})));
+        assert!(!schema_allows_null(&json!({"type": "string"})));
+        assert!(!schema_allows_null(&json!({"type": ["string", "number"]})));
+        assert!(schema_allows_null(&json!({"const": null})));
+        assert!(
+            !schema_allows_null(&json!({"const": "null"})),
+            "the string \"null\" is not the null value"
+        );
+        assert!(schema_allows_null(&json!({"enum": [1, null]})));
+        assert!(!schema_allows_null(&json!({"enum": [1, "null"]})));
+        assert!(schema_allows_null(
+            &json!({"anyOf": [{"type": "string"}, {"type": "null"}]})
+        ));
+        assert!(!schema_allows_null(&json!({"anyOf": [{"type": "string"}]})));
+        assert!(!schema_allows_null(&json!(null)));
+    }
 }

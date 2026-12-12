@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use spidair_types::{BoxFuture, CancelToken, Message, Model, Provider, Result, ThinkingLevel, Tool};
+use spidair_types::{BoxFuture, CancelToken, Message, Model, Provider, Result, ThinkingLevel, Tool, ToolLoads};
 
 use crate::compaction::Compaction;
 use crate::hook::{LifecycleHook, ToolHook};
@@ -54,6 +54,9 @@ pub struct AgentConfig {
     /// Dormant tool bundles (spidair-lazy): their loaded tools are declared and callable, a prompt that names a
     /// bundle loads it, and compaction resets the declaration (see [`crate::lazy`]). `None`: no dormant tools.
     pub lazy_tools: Option<spidair_lazy::Registry>,
+    /// The mid-conversation tool changes of a resumed session's earlier processes, sent with every request: the provider
+    /// uses them for the session's first request of this process and ignores them after (see [`ToolLoads`]).
+    pub tool_loads: Option<ToolLoads>,
     /// How long a tool call that went to the background is still awaited before its receipt is returned: a job
     /// that ends within it (a search that fails at once, a two-command browser script) is answered as a normal tool
     /// result, with no job and no later delivery. Zero (the default): every job returns its receipt at once.
@@ -80,6 +83,7 @@ impl AgentConfig {
             usage_wait: true,
             usage_source: None,
             lazy_tools: None,
+            tool_loads: None,
             job_grace: std::time::Duration::ZERO,
         }
     }

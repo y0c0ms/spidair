@@ -63,20 +63,34 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// A mid-conversation system turn (a tool change) follows a user or assistant turn.
+/// A mid-conversation system turn (a tool change) follows a user turn, or an assistant turn that ends in a server tool
+/// result. The API's own text: "role 'system' must follow a 'user' message or an 'assistant' message ending in a server
+/// tool result". The engine never produces a server tool result, so the second form is accepted only when the body carries
+/// one: a system turn after a plain assistant turn is refused, whatever the turn before it.
 fn check_system_turns(turns: &[Value]) -> Result<(), String> {
     for (i, turn) in turns.iter().enumerate() {
         if turn["role"] != "system" {
             continue;
         }
-        let follows_message = i > 0 && matches!(turns[i - 1]["role"].as_str(), Some("user" | "assistant"));
-        if !follows_message {
+        let follows = i > 0
+            && (turns[i - 1]["role"] == "user"
+                || (turns[i - 1]["role"] == "assistant" && ends_in_server_tool_result(&turns[i - 1])));
+        if !follows {
             return Err(format!(
-                "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message"
+                "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message ending in a server tool result"
             ));
         }
     }
     Ok(())
+}
+
+/// True when the last block of an assistant turn is a server tool result (`web_search_tool_result` and its kin).
+fn ends_in_server_tool_result(turn: &Value) -> bool {
+    turn["content"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block["type"].as_str())
+        .is_some_and(|kind| kind.ends_with("_tool_result") && kind != "tool_result")
 }
 
 /// Every `tool_use` of an assistant turn is answered by a `tool_result` in the next turn, and every `tool_result`
@@ -179,24 +193,82 @@ mod tests {
     }
 
     #[test]
-    fn a_system_turn_follows_a_user_or_assistant_turn() {
-        let valid = body(json!([
+    fn a_system_turn_follows_a_user_turn_or_a_server_tool_result_turn() {
+        let after_user = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&after_user).is_ok());
+        let after_tool_results = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&after_tool_results).is_ok());
+        let after_server_result = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "web_search_tool_result", "tool_use_id": "s1", "content": []}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&after_server_result).is_ok());
+    }
+
+    #[test]
+    fn a_system_turn_after_a_plain_assistant_turn_is_refused() {
+        // The live 400 (claude-opus-5-5, 2026-12-11): role[47]=assistant role[48]=system.
+        let after_assistant = body(json!([
             {"role": "user", "content": "a"},
             {"role": "assistant", "content": "b"},
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "user", "content": "c"},
         ]));
-        assert!(check(&valid).is_ok());
+        let error = check(&after_assistant).unwrap_err();
+        assert!(error.contains("must follow a 'user' message"), "{error}");
+        assert!(error.contains("messages.2"), "{error}");
+        let after_tool_tool_use = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        ]));
+        assert!(check(&after_tool_tool_use).unwrap_err().contains("messages.2"));
+    }
+
+    #[test]
+    fn a_system_turn_after_a_system_turn_is_refused() {
         let back_to_back = body(json!([
             {"role": "user", "content": "a"},
-            {"role": "assistant", "content": "b"},
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "system", "content": [{"type": "tool_removal"}]},
             {"role": "user", "content": "c"},
         ]));
         let error = check(&back_to_back).unwrap_err();
         assert!(error.contains("role 'system' must follow"), "{error}");
-        assert!(error.contains("messages.3"), "{error}");
+        assert!(error.contains("messages.2"), "{error}");
+    }
+
+    #[test]
+    fn a_system_turn_after_a_plain_user_turn_is_accepted_and_a_leading_one_is_not() {
+        let after_plain_user = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+        ]));
+        assert!(check(&after_plain_user).is_ok());
+        let leading = body(json!([
+            {"role": "user", "content": "a"},
+        ]));
+        assert!(check(&leading).is_ok());
+        let mut opening_system = body(json!([
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "a"},
+        ]));
+        assert!(check(&opening_system).unwrap_err().contains("messages.0.role"));
+        opening_system["messages"][0]["role"] = json!("user");
+        assert!(check(&opening_system).is_ok());
     }
 
     #[test]
@@ -229,7 +301,11 @@ mod tests {
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
         ]));
-        assert!(check(&system_between).unwrap_err().contains("immediately after"));
+        assert!(
+            check(&system_between)
+                .unwrap_err()
+                .contains("role 'system' must follow")
+        );
     }
 
     #[test]

@@ -1,13 +1,16 @@
-//! Bakes the commit this binary was built from into it, for the restart preflight's version line and the
-//! `engine restarted: <old> -> <new>` line (see `restart.rs`).
+//! Bakes what this binary says about its build into it, for `--version`, the restart line and `spidair.log` (see
+//! `build_identity.rs`): the commit, whether the tracked tree was dirty, the UTC build date, whether a release workflow
+//! built it, and the checkout it came from (the behind-main check reads that checkout).
 //!
 //! The commit is read from git at build time; a build outside a checkout (a shipped tarball) says `unknown`.
-//! `SPIDAIR_BUILD_COMMIT` overrides it. The script reruns when the git `HEAD` moves, so a commit made before a
-//! rebuild is what the new binary reports, and on any file of this crate, so an edit is a rebuild even without a
-//! commit.
+//! `SPIDAIR_BUILD_COMMIT` overrides it, and the release workflow sets it, which makes the build a release (`kind`).
+//! The script reruns when the git `HEAD` moves, so a commit made before a rebuild is what the new binary reports, and
+//! on any file of this crate, so an edit is a rebuild even without a commit. A dirty flag only changes on a rebuild of
+//! this crate: an edit to another crate after the last build is not seen until this one rebuilds.
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -22,15 +25,26 @@ fn main() {
         };
         println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
     }
+    let release = std::env::var("SPIDAIR_BUILD_COMMIT").is_ok_and(|value| !value.trim().is_empty());
     let commit = std::env::var("SPIDAIR_BUILD_COMMIT")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| git(&manifest, &["rev-parse", "--short=12", "HEAD"]).ok())
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=SPIDAIR_BUILD_COMMIT={commit}");
+    println!(
+        "cargo:rustc-env=SPIDAIR_BUILD_KIND={}",
+        if release { "release" } else { "dev" }
+    );
+    // Tracked changes only: an untracked file is not compiled in.
+    let dirty = git(&manifest, &["status", "--porcelain", "--untracked-files=no"]).is_ok();
+    println!("cargo:rustc-env=SPIDAIR_BUILD_DIRTY={}", u8::from(dirty));
+    println!("cargo:rustc-env=SPIDAIR_BUILD_DATE={}", utc_date(SystemTime::now()));
+    let repo = git(&manifest, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+    println!("cargo:rustc-env=SPIDAIR_BUILD_REPO={repo}");
 }
 
-/// The trimmed stdout of `git -C dir <args>`, or `None` when git is missing or the command fails.
+/// The trimmed stdout of `git -C dir <args>`, or `Err` when git is missing, the command fails or prints nothing.
 fn git(dir: &Path, args: &[&str]) -> Result<String, ()> {
     let out = Command::new("git")
         .arg("-C")
@@ -45,4 +59,27 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, ()> {
         .map(|text| text.trim().to_owned())
         .map_err(|_| ())
         .and_then(|text| if text.is_empty() { Err(()) } else { Ok(text) })
+}
+
+/// The UTC calendar date of `now`, `YYYY-MM-DD` (days since the epoch to a civil date: Howard Hinnant's algorithm).
+fn utc_date(now: SystemTime) -> String {
+    let days = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs() / 86_400).ok())
+        .unwrap_or(0);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }

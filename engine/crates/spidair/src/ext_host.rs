@@ -27,7 +27,6 @@
 //! are dropped (the RPC protocol has no extension UI event, see `docs/engine/rpc.md`), and `send_user_message`
 //! starts a run when idle or queues a follow-up when busy (`Agent::start`).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -613,15 +612,16 @@ static SPIDAIR_LOG: OnceLock<PathBuf> = OnceLock::new();
 pub fn set_spidair_log(path: PathBuf) {
     SPIDAIR_LOG.set(path).ok();
     spidair_session::set_log_hook(log_line);
+    // A refused request's line carries the start of the request body (the user's text): redacted like every other output.
+    let redactor = spidair_guard::Redactor::from_env();
+    spidair_provider::set_refusal_log_hook(move |line| log_line(&redactor.redact(line)));
 }
 
 /// Appends one line to the `spidair.log` set by [`set_spidair_log`]. Without one, or when it cannot be written, nothing
 /// happens.
 pub(crate) fn log_line(line: &str) {
     let Some(path) = SPIDAIR_LOG.get() else { return };
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        writeln!(file, "spidair: {line}").ok();
-    }
+    spidair_types::append_log_line(path, &format!("spidair: {line}")).ok();
 }
 
 /// Logs one away-mode activation (its `text`, from the entry the extension wrote) to the activation log.

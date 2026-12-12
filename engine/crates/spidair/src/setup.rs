@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use spidair::config::{AuthSource, Config, Env, ResolvedModel};
 use spidair::guard::composed_hook;
 use spidair::inbox;
@@ -13,13 +13,16 @@ use spidair::tools::web_tools;
 use spidair_agent::{Agent, AgentConfig, Compaction, JOB_TOOL_NAME, ToolHook};
 use spidair_approve::Approver;
 use spidair_compact::RecallTool;
-use spidair_lazy::{Bundle, CallGate, ENABLE_TOOL, Registry, STANDARD_BUNDLES, TOOL_SEARCH, is_core};
+use spidair_lazy::{Bundle, CallGate, Registry, STANDARD_BUNDLES, is_core};
 use spidair_provider::BearerToken;
 use spidair_provider::{Auth, BustNotifier, CacheOptions, CacheStats};
 use spidair_rolebash::RoleBashGate;
-use spidair_session::{Context, Entry, MessageEntry, Session};
+use spidair_session::{Context, Entry, Session};
 use spidair_todo::TodoStore;
-use spidair_types::{AgentEvent, BoxFuture, Error, Message, Model, Provider, Result, Secret, ThinkingLevel, Tool, ids};
+use spidair_types::{
+    AgentEvent, BoxFuture, Error, Model, Provider, Result, Secret, ThinkingLevel, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, ids,
+};
 
 use crate::approve;
 use crate::args::{Args, Mode};
@@ -239,6 +242,67 @@ fn bundle_of(name: &str) -> Option<String> {
     Some(standard_bundle_of(name).map_or_else(|| name.to_owned(), str::to_owned))
 }
 
+/// The tools a mode may not offer. The bundle table (and so the `enable_tools` menu) lists the same bundles in every mode:
+/// a mode that lacks one of these gets a stand-in for it (see [`ModeGated`]).
+const MODE_GATED_TOOLS: &[&str] = &["ask_user_question"];
+
+/// The mode a top-level run is in, for the mode-gated tools: rpc and print (`-p`, `--mode json`), else the interactive
+/// screen.
+fn run_mode(args: &Args) -> &'static str {
+    if args.mode == Some(Mode::Rpc) {
+        "rpc"
+    } else if args.print_mode() {
+        "print"
+    } else {
+        "interactive"
+    }
+}
+
+/// `tools` with a [`ModeGated`] stand-in for each mode-gated tool the run's mode does not offer.
+fn with_mode_gated(mut tools: Vec<Arc<dyn Tool>>, mode: &str) -> Vec<Arc<dyn Tool>> {
+    for name in MODE_GATED_TOOLS {
+        if !tools.iter().any(|tool| tool.definition().name == *name) {
+            tools.push(Arc::new(ModeGated {
+                name,
+                reason: format!("not available in {mode} mode"),
+            }));
+        }
+    }
+    tools
+}
+
+/// A tool that the run's mode does not offer (`ask_user_question` in print mode: there is no terminal to ask on). It rides
+/// its bundle like the real tool, so the menu is the same in every mode; loading it is refused with the mode's reason
+/// (see [`Tool::unavailable`]), and it is never declared or run.
+struct ModeGated {
+    name: &'static str,
+    reason: String,
+}
+
+impl Tool for ModeGated {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: self.name.to_owned(),
+            description: "Not available in this mode.".to_owned(),
+            parameters: json!({"type": "object"}),
+            ..ToolDef::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let text = format!("{} is {}", self.name, self.reason);
+        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::error(text))) })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        Some(self.reason.clone())
+    }
+
+    fn listed_when_unavailable(&self) -> bool {
+        true
+    }
+}
+
 /// Splits the top-level tools into the eager ones (the core tools: read, bash, edit, write, in their incoming order)
 /// and the bundles of every other tool.
 ///
@@ -292,33 +356,6 @@ impl CallGate for HookGate {
     }
 }
 
-/// The bundle ids and dormant tool names that the results of `enable_tools` (`details.bundle`) and `tool_search`
-/// (`details.loaded`) in `entries` loaded, in order, and whether a compaction is on the path at all. `entries` is the
-/// named lines of the branch (see `Session::path_named`), so the other lines are not parsed.
-fn loaded_names(entries: impl IntoIterator<Item = Entry>) -> (Vec<String>, bool) {
-    let mut names = Vec::new();
-    let mut compacted = false;
-    for entry in entries {
-        match entry {
-            Entry::Compaction(_) => compacted = true,
-            Entry::Message(MessageEntry {
-                message: Message::ToolResult(result),
-                ..
-            }) => {
-                let details = result.details.as_ref();
-                if result.tool_name == ENABLE_TOOL {
-                    names.extend(details.and_then(|d| d["bundle"].as_str()).map(str::to_owned));
-                } else if result.tool_name == TOOL_SEARCH {
-                    let loaded = details.and_then(|d| d["loaded"].as_array()).into_iter().flatten();
-                    names.extend(loaded.filter_map(Value::as_str).map(str::to_owned));
-                }
-            }
-            _ => {}
-        }
-    }
-    (names, compacted)
-}
-
 /// Whether `job` is offered: with `--tools` only when the list names it.
 fn job_offered(only: Option<&[String]>) -> bool {
     only.is_none_or(|only| only.iter().any(|name| name == JOB_TOOL_NAME))
@@ -331,10 +368,11 @@ fn job_offered(only: Option<&[String]>) -> bool {
 /// explicit `background: true` starts a job and the tool is rarely needed). `Bundle::new` appends the id as a trigger,
 /// so the bare word `job` loads it, beside the phrases of a status check or a cancellation.
 ///
-/// The restore of a resumed session runs after the bundle exists, so a branch that loaded `job` keeps it. It reads the
-/// session's named entries only (the index picks the `enable_tools` and `tool_search` results and the compactions of the
-/// whole active path, not the context: a compaction drops its earlier messages from the context, not from the branch).
-fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<&SharedSession>) {
+/// The restore of a resumed session runs after the bundle exists, so a branch that loaded `job` keeps it. It replays the
+/// registry over the whole active path (see [`crate::resume_loads`]): the loads the earlier processes made, by prompt,
+/// `enable_tools`, `tool_search` and compaction, in order. The agent then sends the tool changes of those loads with its
+/// requests, so the first request of this process places them where the earlier process did.
+fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<&SharedSession>) -> Result<()> {
     let tool = spidair_agent::job_tool(agent);
     registry.add_bundle(Bundle::new(
         JOB_TOOL_NAME,
@@ -342,20 +380,19 @@ fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<
         vec![tool],
     ));
     if let Some(shared) = session {
-        let entries = lock(shared)
-            .path_named(&[ENABLE_TOOL, TOOL_SEARCH], &[], true)
-            .unwrap_or_default();
-        let (names, compacted) = loaded_names(entries);
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        registry.restore(&refs);
-        // A resumed context that holds a compaction starts with the summary that tells the model to call `recall`:
-        // load it as the compaction itself did (`Registry::on_compaction`), so the tool is there when the model obeys.
-        // That keeps the tools the resumed run declares the same as the compacted run's, so the prompt cache prefix
-        // still matches, whether the summary was written here or by Node's pi-vcc under the name `vcc_recall`.
-        if compacted {
-            registry.on_compaction();
+        let (id, path) = {
+            let session = lock(shared);
+            (session.id().to_owned(), session.path_from(0)?)
+        };
+        let native = spidair_agent::declares_mid_conversation(&agent.config().model);
+        let config = agent.config();
+        let mut core: Vec<String> = config.tools.iter().map(|tool| tool.definition().name).collect();
+        if config.job_tool {
+            core.push(JOB_TOOL_NAME.into());
         }
+        agent.set_tool_loads(crate::resume_loads::tool_loads(&id, &path, registry, native, &core));
     }
+    Ok(())
 }
 
 /// Records the model and thinking level in the session: always for a new one, on change for a resumed one.
@@ -393,10 +430,21 @@ pub(crate) async fn register_llama_swap(config: &mut Config, env: &Env) {
 pub(crate) fn cache_options(agent_dir: &Path, stats: CacheStats, notify: Option<BustNotifier>) -> CacheOptions {
     CacheOptions {
         stats,
-        notify,
+        notify: Some(logged_bust(notify, crate::ext_host::log_line)),
         long_retention: Some(long_cache_retention(agent_dir)),
         ..CacheOptions::default()
     }
+}
+
+/// The bust notifier of a run: every bust is appended to `spidair.log` as `cache bust: <warning text>` (the warning
+/// names the cause), then shown through `notify` when there is one. The log keeps the bust where no warning is shown.
+fn logged_bust(notify: Option<BustNotifier>, log: impl Fn(&str) + Send + Sync + 'static) -> BustNotifier {
+    Arc::new(move |text: &str| {
+        log(&format!("cache bust: {text}"));
+        if let Some(notify) = &notify {
+            notify(text);
+        }
+    })
 }
 
 /// The provider for `model` with its credentials and the prompt-cache options: the bust warning and the stats the
@@ -689,6 +737,11 @@ pub(crate) fn build_with(
     // declare every tool they are offered, as before, so they get no registry.
     let top = !headless && args.tools.is_none() && spidair_subagents::settings::depth_from_env() == 0;
     let swarm = swarm_section(&tools, session.as_ref().is_some_and(|s| lock(s).leads_mode()));
+    let tools = if top {
+        with_mode_gated(tools, run_mode(args))
+    } else {
+        tools
+    };
     let (tools, bundles) = if top { split_dormant(tools) } else { (tools, Vec::new()) };
     let lazy = top.then(|| {
         let gate: Arc<dyn CallGate> = Arc::new(HookGate(Arc::clone(&wiring.tool_hook)));
@@ -767,7 +820,7 @@ pub(crate) fn build_with(
     }
     let agent = Agent::new(cfg);
     if let Some(registry) = &lazy {
-        register_job_and_restore(registry, &agent, session.as_ref());
+        register_job_and_restore(registry, &agent, session.as_ref())?;
     }
     spidair_types::startup_mark("job_restore");
     if let Some(ctx) = resumed {
@@ -822,12 +875,33 @@ mod tests {
 
     use clap::Parser;
     use serde_json::json;
-    use spidair_lazy::argument_problems;
+    use spidair_lazy::{ENABLE_TOOL, TOOL_SEARCH, argument_problems};
     use spidair_subagents::runner::Runner;
     use spidair_subagents::settings::Settings;
     use spidair_types::{ToolDef, without_nulls};
 
     use super::*;
+
+    #[test]
+    fn a_bust_is_logged_as_a_cache_bust_line_with_or_without_a_warning() {
+        let logged: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&logged);
+        let warned: Arc<Mutex<Vec<String>>> = Arc::default();
+        let shown = Arc::clone(&warned);
+        let text =
+            "Prompt cache will be busted: message 4 of 6 (system) changed. About 900 tokens will be reprocessed.";
+        let with_warning = logged_bust(
+            Some(Arc::new(move |t: &str| shown.lock().unwrap().push(t.to_owned()))),
+            move |line: &str| sink.lock().unwrap().push(line.to_owned()),
+        );
+        with_warning(text);
+        assert_eq!(*warned.lock().unwrap(), [text.to_owned()], "the warning is still shown");
+        let sink = Arc::clone(&logged);
+        let without_warning = logged_bust(None, move |line: &str| sink.lock().unwrap().push(line.to_owned()));
+        without_warning(text);
+        let expected = format!("cache bust: {text}");
+        assert_eq!(*logged.lock().unwrap(), [expected.clone(), expected]);
+    }
 
     #[test]
     fn the_main_session_caches_for_an_hour_unless_told_otherwise() {
@@ -1141,15 +1215,10 @@ mod tests {
             }
         }
 
-        fn execute(
-            &self,
-            _call_id: String,
-            _args: Value,
-            _ctx: spidair_types::ToolContext,
-        ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
-            Box::pin(std::future::ready(Ok(spidair_types::ToolOutcome::Done(
-                spidair_types::ToolOutput::text(String::new()),
-            ))))
+        fn execute(&self, _call_id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+            Box::pin(std::future::ready(Ok(ToolOutcome::Done(ToolOutput::text(
+                String::new(),
+            )))))
         }
     }
 
@@ -1690,7 +1759,7 @@ mod tests {
             Ok(())
         }
 
-        fn after(&self, _tool: &str, out: spidair_types::ToolOutput) -> spidair_types::ToolOutput {
+        fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
             out
         }
     }

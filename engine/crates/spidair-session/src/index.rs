@@ -630,4 +630,24 @@ mod tests {
         let saved: IndexFile = serde_json::from_slice(&fs::read(index_path(&path)).unwrap()).unwrap();
         assert_eq!(saved.covered, 7);
     }
+
+    #[test]
+    fn a_session_info_line_is_read_as_a_session_info_record() {
+        let line =
+            br#"{"type":"session_info","id":"n1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","name":"work"}"#;
+        match parse_line(line, 0) {
+            Some(Line::Entry(r)) => assert!(matches!(r.kind, Kind::SessionInfo { .. })),
+            _ => panic!("a session_info line is an entry record"),
+        }
+    }
+
+    #[test]
+    fn the_first_header_of_a_file_is_its_header_and_a_later_one_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let second = HEADER.replace("\"s1\"", "\"s2\"");
+        fs::write(&path, format!("{HEADER}\n{second}\n")).unwrap();
+        let found = scan(&path, 0).unwrap();
+        assert_eq!(found.header.unwrap().id, "s1");
+    }
 }
