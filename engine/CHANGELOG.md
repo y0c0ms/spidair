@@ -8,7 +8,21 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-12
+
+- logs: a line of `spidair.log` is written in one piece, so two spidair processes (or an external provider's adapter) appending to the same log no longer interleave inside a line (engine/log-atomic)
+- subagents: a subagent that has `bash` also gets `job`, so it can wait for a command that moved to the background instead of ending its run (engine/worker-job-tool)
+- provider: a session whose history holds imported text `system` sections works on Claude again (the API refused a system turn after an assistant turn) (engine/settle-system-turns)
+
 ## 2026-12-11
+- provider: a request whose messages would put two system turns together (a tool change next to another one, or a resumed path with a system turn) sends one system turn in place, and the API's 400 for one is logged to `spidair.log` with the error, the role of each message and the start of the body, redacted (engine/system-turn-order)
+- resume: a resumed session keeps the prompt cache: the first request after a `/restart` or `--session` resume declares the tools the session loaded where the earlier process did (no re-send of the conversation); the `enable_tools` menu is the same in rpc, print and interactive mode, and loading a bundle the mode cannot serve says so (`ask_user is not available in print mode`) (engine/resume-keeps-cache)
+- git tab: the commit graph is drawn as a picture by default on a terminal that shows kitty or sixel images (herdr panes included), the text lanes elsewhere; `panel.gitGraph: "text"` in settings.json or `SPIDAIR_GIT_GRAPH=text` keeps the text lanes, and `SPIDAIR_GIT_GRAPH=image` still asks for the picture (engine/git-graph-default)
+- tests: the mock Anthropic checks the prompt-cache invariant of every session it serves, so every e2e test is a cache test: a request that moves the cached prefix without a declared compaction, switch or new conversation fails the test (engine/mock-cache-invariant)
+- prompt cache: a replay gate runs one session in one process (a tool loaded before a compaction, the compaction, thinking turns, a provider rebuild) and fails on any request prefix that moves; every prompt-cache bust is also appended to spidair.log as `cache bust: ...` (engine/cache-replay-gate)
+- build: `spidair --version` and the first line of `spidair.log` name the build: `0.2.4 (dev, <commit>[+dirty], built <date>)` for a dev build (the commit, whether the tracked tree was dirty, the build date), and the version with its commit for a release; the restart line says the same (engine/build-identity)
+- startup: a dev build five or more merges behind `origin/main` shows one warning line in the transcript, naming the commit and up to three newer merges with cache, 400 or crash fixes; off with `build-identity.warn: false` in the settings (engine/build-identity)
+- update: `engine/tools/install.sh --from` names a dev build's folder `<version>-<commit>`, so a later dev build of the same version does not overwrite it, and prunes the old folders by modification time, so a hash-named folder no longer stops the prune (engine/build-identity)
 - tests: the gemini browser tests run one at a time with a longer fixture timeout and one retry, so a slow Chromium start on a CI runner is no longer a failure (engine/gemini-tests-serial)
 - sessions: a session opened while another pane is saving it waits for the save on Windows instead of failing with "another process has locked a portion of the file" (engine/session-read-lock)
 - tests: the tool e2e tests create their scratch dir first, so they also run from a nextest archive on another machine (CI's Windows partitions) (engine/ci-green-2)

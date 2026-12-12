@@ -65,11 +65,12 @@ pub(crate) struct Declared {
 }
 
 /// Converts the request's tools: the whole list for a model without native tool changes, else the session's fixed
-/// list (with Pi's deferred placeholder) and a system message per recorded change.
+/// list (with Pi's deferred placeholder) and a system message per recorded change. `marks` maps the request's messages to
+/// the prepared conversation (see `convert::transform_marked`).
 pub(crate) fn declare_tools(
     req: &StreamRequest,
     native: bool,
-    message_count: usize,
+    marks: &[usize],
     opts: &ToolOpts,
     tool_changes: &ToolChanges,
 ) -> spidair_types::Result<Declared> {
@@ -90,7 +91,12 @@ pub(crate) fn declare_tools(
             has_preferred,
         });
     }
-    let resolved = tool_changes.resolve(req.session_id.as_deref(), &req.tools, message_count);
+    let resolved = tool_changes.resolve(
+        req.session_id.as_deref(),
+        &req.tools,
+        req.messages.len(),
+        req.tool_loads.as_ref(),
+    );
     let (mut tools, mut has_preferred) = tools(&resolved.declared, opts)?;
     if let Value::Array(items) = &mut tools {
         items.push(deferred_placeholder());
@@ -99,7 +105,9 @@ pub(crate) fn declare_tools(
     for change in &resolved.changes {
         let (content, prefers) = change_blocks(change, opts)?;
         has_preferred |= prefers;
-        inserts.push(Insert { at: change.at, content });
+        // The change's message count, as a prepared index (the last mark is the end of the prepared conversation).
+        let at = marks[change.at.min(marks.len() - 1)];
+        inserts.push(Insert { at, content });
     }
     Ok(Declared {
         tools: Some(tools),
@@ -345,9 +353,9 @@ mod tests {
         let mut req = StreamRequest::new(Model::default());
         req.session_id = Some("s".into());
         req.tools = vec![prefer_tool("read")];
-        declare_tools(&req, true, 1, &opts(true), &changes).unwrap();
+        declare_tools(&req, true, &[0], &opts(true), &changes).unwrap();
         req.tools.push(plain_tool("web_search"));
-        let later = declare_tools(&req, true, 2, &opts(true), &changes).unwrap();
+        let later = declare_tools(&req, true, &[0, 0], &opts(true), &changes).unwrap();
         assert_eq!(later.inserts.len(), 1, "the added tool is a change");
         assert!(later.has_preferred, "the declared strict tool still prefers strictness");
     }

@@ -61,12 +61,24 @@ fn replace_images(blocks: &[ContentBlock], placeholder: &str) -> Vec<ContentBloc
 /// Pi's `transformMessages`: drops images for text-only models, thinking from other models, failed assistant
 /// turns, normalises tool call ids for other models, and answers orphaned tool calls with an error result.
 pub(crate) fn transform(req: &StreamRequest, normalize_id: &dyn Fn(&str) -> String) -> Vec<Prepared> {
+    transform_marked(req, normalize_id).0
+}
+
+/// [`transform`], and with it, for each message of `req.messages`, the index of the prepared message it starts at (one
+/// more entry at the end: the length of the prepared conversation). A tool change recorded at a message count is placed
+/// through this map, so it lands where the message count put it whatever the transform dropped or answered.
+pub(crate) fn transform_marked(
+    req: &StreamRequest,
+    normalize_id: &dyn Fn(&str) -> String,
+) -> (Vec<Prepared>, Vec<usize>) {
     let model = &req.model;
     let images = model.supports_images();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
+    let mut marks = Vec::with_capacity(req.messages.len() + 1);
     let mut pending: Vec<(String, String)> = Vec::new();
     for m in &req.messages {
+        marks.push(out.len());
         match m {
             Message::User(u) => {
                 close_pending(&mut out, &mut pending);
@@ -101,7 +113,8 @@ pub(crate) fn transform(req: &StreamRequest, normalize_id: &dyn Fn(&str) -> Stri
         }
     }
     close_pending(&mut out, &mut pending);
-    out
+    marks.push(out.len());
+    (out, marks)
 }
 
 fn close_pending(out: &mut Vec<Prepared>, pending: &mut Vec<(String, String)>) {
@@ -402,7 +415,7 @@ pub(crate) fn compat_str<'a>(model: &'a Model, key: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use spidair_types::{CostTier, ModelCost, ToolCall, UserMessage};
+    use spidair_types::{CostTier, Message, ModelCost, StreamRequest, ToolCall, UserMessage};
 
     fn model() -> Model {
         Model {
@@ -878,5 +891,25 @@ mod tests {
                 "{value:?}: {stdout}"
             );
         }
+    }
+
+    #[test]
+    fn transform_marked_maps_each_message_to_its_prepared_index() {
+        // A failed assistant turn is dropped by the transform: the message after it starts where it would have.
+        let failed = AssistantMessage {
+            stop_reason: StopReason::Error,
+            ..AssistantMessage::default()
+        };
+        let req = StreamRequest {
+            messages: vec![
+                Message::User(UserMessage::new("a")),
+                Message::Assistant(failed),
+                Message::User(UserMessage::new("b")),
+            ],
+            ..StreamRequest::default()
+        };
+        let (prepared, marks) = transform_marked(&req, &safe_id);
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(marks, [0, 1, 1, 2], "the dropped turn takes no prepared index");
     }
 }

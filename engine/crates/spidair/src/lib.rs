@@ -31,11 +31,13 @@ mod app;
 mod approval_forward;
 mod approve;
 mod args;
+mod behind_main;
 mod browser_host;
 mod browser_lookup;
 mod browser_setup;
 mod browser_tool;
 mod bug_report;
+mod build_identity;
 mod cache_notice;
 mod changelog;
 mod cmd_auto_compact;
@@ -74,6 +76,7 @@ mod rail_prefs;
 mod render;
 mod restart;
 mod resume_host;
+mod resume_loads;
 mod resume_preview;
 mod rpc_host;
 mod rpc_mode;
@@ -122,6 +125,8 @@ async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::
         restart::preflight_startup(&args).await?;
         return Ok(0);
     }
+    // The first line of every start: which build this is (`spidair.log` says it, as `--version` does).
+    ext_host::log_line(&format!("start {}", build_identity::version_string()));
     if args.mode == Some(args::Mode::Rpc) {
         return rpc_mode::run(&args, extra).await;
     }
@@ -139,7 +144,7 @@ async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::
 /// What `--version` prints: the engine's version and the commit it was built from (`SPIDAIR_BUILD_COMMIT`, which the
 /// release workflow sets; a local build says `dev`).
 pub(crate) fn version_string() -> String {
-    spidair_update::version_line()
+    build_identity::version_string()
 }
 
 /// Runs the whole CLI with the process arguments. `extra` are compiled-in user extensions and `user_manifests` their

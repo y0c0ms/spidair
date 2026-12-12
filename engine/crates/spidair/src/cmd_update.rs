@@ -42,7 +42,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
         crate::args::UpdateChannel::Stable => {}
     }
     let current = spidair_update::running_version();
-    println!("spidair {current} ({})", spidair_update::build_commit());
+    println!("spidair {}", crate::build_identity::version_string());
     if args.rollback {
         require_managed(layout)?;
         let (from, to) = rollback(layout)?;

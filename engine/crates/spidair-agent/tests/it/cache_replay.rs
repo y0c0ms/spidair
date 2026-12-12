@@ -1,0 +1,443 @@
+//! Cache replay gate (docs/engine/CACHE-INVARIANT.md): one session in one process, driven through the real agent and the
+//! real Anthropic provider against the scripted mock. The mock records every request body; each consecutive pair (k, k+1)
+//! must satisfy the invariant: the `tools`, the `system` prompt and `messages[0..len_k-1]` of request k are a byte-identical
+//! prefix of request k+1 (per block, roles included), and the last message of k only grows by appended blocks. Cache
+//! markers are not content and are ignored. The allowed exceptions are the first request after a compaction and the
+//! first request after a model switch: each must be reported by the provider's bust detector, and no other request may be.
+//!
+//! The session is the live case of 2026-12-11 (the `propose_plan` announcement after a compaction): a bundle loads before
+//! the compaction, the conversation shrinks below the position the load was recorded at, and the turns after it carry
+//! thinking blocks with their signatures. Every step of the run is one that a real session takes.
+
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "tests fail loudly")]
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
+use spidair_lazy::{Bundle, Registry};
+use spidair_provider::{Auth, CacheOptions, provider_with_cache};
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
+use spidair_types::{
+    BoxFuture, CancelToken, CustomMessage, Extra, Message, Model, Result, Secret, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, UserContent, UserMessage, ids,
+};
+
+/// The two models of the switch: the same family, both with native mid-conversation tool changes.
+const MODEL: &str = "claude-opus-5-5";
+const OTHER_MODEL: &str = "claude-opus-5-4";
+
+/// A tool that echoes its arguments.
+struct Echo;
+
+impl Tool for Echo {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "echo".into(),
+            description: "Echo the arguments".into(),
+            parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::text(args.to_string()))) })
+    }
+}
+
+/// A dormant tool of a bundle: it answers `ran <name>`.
+struct Dormant(&'static str);
+
+impl Tool for Dormant {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: self.0.into(),
+            description: format!("dormant {}", self.0),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let answer = format!("ran {}", self.0);
+        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::text(answer))) })
+    }
+}
+
+fn bundle(id: &str, tool: &'static str) -> Bundle {
+    Bundle::new(id, &[], vec![Arc::new(Dormant(tool)) as Arc<dyn Tool>])
+}
+
+/// A Claude 5.x model with native mid-conversation tool changes and system messages.
+fn native_model(id: &str, base_url: &str) -> Model {
+    Model {
+        id: id.into(),
+        name: id.into(),
+        api: "anthropic-messages".into(),
+        provider: "anthropic".into(),
+        base_url: base_url.to_owned(),
+        context_window: 200_000,
+        max_tokens: 8192,
+        // A model switch is reported only for a model whose input is billed: both models of the switch carry a price.
+        cost: spidair_types::ModelCost {
+            input: 1.0,
+            ..spidair_types::ModelCost::default()
+        },
+        compat: Some(json!({
+            "supportsMidConvoSystemMessages": true,
+            "supportsMidConvoToolChanges": true,
+        })),
+        ..Model::default()
+    }
+}
+
+fn user(text: &str) -> Message {
+    UserMessage::new(text).into()
+}
+
+/// A hidden custom message, as a notice the engine injects (a todo feed, a job result) arrives.
+fn notice(text: &str) -> Message {
+    Message::Custom(CustomMessage {
+        custom_type: "notice".into(),
+        content: UserContent::Text(text.to_owned()),
+        display: false,
+        details: None,
+        timestamp: ids::now_ms(),
+        extra: Extra::new(),
+    })
+}
+
+/// A reasoning reply: a thinking block with `signature`, then `text`.
+fn thinking(n: usize, text: &str) -> Reply {
+    Reply::Thinking {
+        thinking: format!("reasoning for turn {n}: the question has one answer"),
+        signature: format!("EqQBsignature{n:04}"),
+        text: text.into(),
+    }
+}
+
+fn tool_use(id: &str, name: &str, input: Value, then: &str) -> Reply {
+    Reply::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+        then_text: then.into(),
+    }
+}
+
+/// A prompt that fills the history (about 7000 tokens): the detector reports a rewrite only against a large request.
+fn large() -> String {
+    "lorem ipsum dolor sit amet ".repeat(1000)
+}
+
+/// One step of the session.
+enum Step {
+    /// A prompt, answered from `replies` in order (one per request it causes).
+    Prompt {
+        label: &'static str,
+        prompt: Box<Message>,
+        replies: Vec<Reply>,
+    },
+    /// A compaction: the history is rewritten to one summary message. Allowed to bust (the next request).
+    Compact,
+    /// A model switch within the same family. Allowed to bust (the next request).
+    Switch,
+    /// The provider is built again for the same model with the same cache stats (a sign-in or a settings change). Not
+    /// allowed to bust: the tools loaded so far must stay where they were declared.
+    Rebuild,
+}
+
+impl Step {
+    fn prompt(label: &'static str, prompt: Message, replies: Vec<Reply>) -> Self {
+        Self::Prompt {
+            label,
+            prompt: Box::new(prompt),
+            replies,
+        }
+    }
+}
+
+/// The steps before the compaction: plain turns, a tool call and result, a lazy bundle load, thinking turns, and the
+/// large turn that fills the history.
+fn before_compaction() -> Vec<Step> {
+    vec![
+        Step::prompt("plain turn", user("hello"), vec![thinking(1, "hi")]),
+        Step::prompt("plain turn", user("how are you"), vec![thinking(2, "fine")]),
+        Step::prompt(
+            "tool call and result (echo)",
+            user("echo this"),
+            vec![tool_use("toolu_echo", "echo", json!({"text": "a"}), "echoed")],
+        ),
+        // The lazy load BEFORE the compaction: its announcement is recorded at the message count it was loaded at.
+        Step::prompt(
+            "lazy bundle load before the compaction (enable_tools plan)",
+            user("make a plan tool available"),
+            vec![tool_use(
+                "toolu_plan",
+                "enable_tools",
+                json!({"bundle": "plan"}),
+                "plan tools are loaded",
+            )],
+        ),
+        Step::prompt("turn with thinking", user("plan the work"), vec![thinking(5, "a plan")]),
+        Step::prompt(
+            "turn with thinking",
+            user("and then?"),
+            vec![thinking(6, "then the rest")],
+        ),
+        Step::prompt(
+            "large turn (fills the history)",
+            user(&large()),
+            vec![thinking(7, "ok")],
+        ),
+    ]
+}
+
+/// The steps after the compaction, up to the model switch: the first turns, a notice, a lazy load after the
+/// compaction, thinking turns, and the large turn before the switch. `rebuild` adds a provider rebuild right after the
+/// compaction.
+fn after_compaction(rebuild: bool) -> Vec<Step> {
+    let mut steps = vec![
+        Step::Compact,
+        Step::prompt(
+            "first turn after the compaction (thinking)",
+            user("after compact"),
+            vec![thinking(8, "still here")],
+        ),
+        // The conversation grows past the announcement: the detector reports a move only when the part after it is over
+        // its tail tolerance (1024 tokens), as in the live session, where every turn after the compaction was reported.
+        Step::prompt(
+            "large turn after the compaction (the conversation grows past the announcement)",
+            user(&large()),
+            vec![thinking(10, "ok")],
+        ),
+    ];
+    if rebuild {
+        steps.push(Step::Rebuild);
+    }
+    steps.extend([
+        Step::prompt(
+            "hidden notice (todo feed)",
+            notice("Todo list: 1. a (pending)"),
+            vec![thinking(9, "noted")],
+        ),
+        Step::prompt(
+            "lazy bundle load after the compaction (enable_tools web)",
+            user("enable the web tools"),
+            vec![tool_use(
+                "toolu_web",
+                "enable_tools",
+                json!({"bundle": "web"}),
+                "web tools are loaded",
+            )],
+        ),
+        Step::prompt("turn with thinking", user("keep going"), vec![thinking(11, "going")]),
+        Step::prompt("turn with thinking", user("and more"), vec![thinking(12, "more")]),
+        Step::prompt("turn with thinking", user("one more"), vec![thinking(13, "one more")]),
+        Step::prompt("turn with thinking", user("and another"), vec![thinking(14, "another")]),
+        Step::prompt(
+            "large turn before the model switch",
+            user(&large()),
+            vec![thinking(15, "ok")],
+        ),
+    ]);
+    steps
+}
+
+/// The session: the steps before the compaction, the compaction and what follows it, then the model switch and the
+/// turns after it. `rebuild` adds a provider rebuild right after the compaction.
+fn session(rebuild: bool) -> Vec<Step> {
+    let mut steps = before_compaction();
+    steps.extend(after_compaction(rebuild));
+    steps.extend([
+        Step::Switch,
+        Step::prompt(
+            "first turn after the model switch",
+            user("still there?"),
+            vec![thinking(16, "yes")],
+        ),
+        Step::prompt(
+            "plain turn after the switch",
+            user("and now?"),
+            vec![Reply::Text("fine".into())],
+        ),
+    ]);
+    steps
+}
+
+/// The compaction of the replay: it answers with one summary message, long enough for the detector to report the rewrite.
+struct Summary;
+
+impl Compaction for Summary {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        None
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async move {
+            let mut text = String::from("The conversation history before this point was compacted:\n\n<summary>\n");
+            let _ = write!(text, "{} messages. ", messages.len());
+            text.push_str(&"the session wrote code and ran tests. ".repeat(400));
+            text.push_str("\n</summary>");
+            Ok(CompactOutcome {
+                messages: vec![user(&text)],
+                summary: "a summary of the session".into(),
+                tokens_before: 0,
+                first_kept_entry_id: None,
+            })
+        })
+    }
+}
+
+/// A run of the session: the capture server, the agent on the real provider, and the busts the provider reported.
+struct Replay {
+    mock: MockAnthropic,
+    agent: Agent,
+    /// The bust warnings the provider emitted, in order.
+    busts: Arc<Mutex<Vec<String>>>,
+    /// The model the agent runs on now (a switch changes it).
+    model_id: &'static str,
+    /// The cache options every provider of the run is built with (a rebuild reuses them, the stats included).
+    cache: CacheOptions,
+}
+
+impl Replay {
+    async fn start() -> Self {
+        let mock = MockAnthropic::start(Vec::new()).await;
+        let model = native_model(MODEL, &mock.base_url());
+        let busts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let collected = Arc::clone(&busts);
+        let cache = CacheOptions {
+            notify: Some(Arc::new(move |text: &str| {
+                collected.lock().unwrap().push(text.to_owned());
+            })),
+            long_retention: Some(false),
+            ..CacheOptions::default()
+        };
+        let provider =
+            provider_with_cache(&model, Auth::ApiKey(Secret("test-key".into())), cache.clone()).expect("provider");
+        let registry = Registry::new(
+            Vec::new(),
+            vec![bundle("plan", "propose_plan"), bundle("web", "web_search")],
+            None,
+        );
+        let mut cfg = AgentConfig::new(provider, model);
+        // A system prompt of the size of a real run (about 3000 tokens): a change in it or in `tools` is reported.
+        cfg.system_prompt = "You are a coding assistant running inside spidair.\n".repeat(200);
+        cfg.session_id = Some("cache-replay".into());
+        cfg.tools = vec![Arc::new(Echo)];
+        cfg.lazy_tools = Some(registry);
+        cfg.compaction = Some(Arc::new(Summary));
+        Self {
+            mock,
+            agent: Agent::new(cfg),
+            busts,
+            model_id: MODEL,
+            cache,
+        }
+    }
+
+    /// Sends one prompt and checks its busts against the expectation: exactly one after a compaction or a switch, none
+    /// otherwise. Returns the number of busts seen so far.
+    async fn prompt(
+        &mut self,
+        label: &'static str,
+        prompt: Message,
+        replies: Vec<Reply>,
+        expect_bust: bool,
+        seen: usize,
+    ) -> usize {
+        let before = self.mock.requests().len();
+        self.mock.push_replies(replies);
+        self.agent.prompt(prompt).await;
+        assert!(self.mock.requests().len() > before, "step {label:?} sent no request");
+        let new: Vec<String> = self.busts.lock().unwrap()[seen..].to_vec();
+        if expect_bust {
+            assert_eq!(
+                new.len(),
+                1,
+                "step {label:?} must report exactly one bust (the declared one): {new:#?}"
+            );
+        } else {
+            assert!(new.is_empty(), "step {label:?} busted the prompt cache: {new:#?}");
+        }
+        seen + new.len()
+    }
+
+    /// Provider rebuilt for the current model with the same cache options and stats.
+    fn rebuild(&mut self) {
+        let model = native_model(self.model_id, &self.mock.base_url());
+        let provider =
+            provider_with_cache(&model, Auth::ApiKey(Secret("test-key".into())), self.cache.clone()).expect("provider");
+        self.agent.set_selection(provider, model);
+    }
+
+    /// Runs the session. A prompt right after a compaction or a switch is the one allowed to bust.
+    async fn run(&mut self, steps: Vec<Step>) {
+        let mut seen = 0;
+        let mut expect_bust = false;
+        for step in steps {
+            match step {
+                Step::Prompt { label, prompt, replies } => {
+                    seen = self.prompt(label, *prompt, replies, expect_bust, seen).await;
+                    expect_bust = false;
+                }
+                Step::Compact => {
+                    self.mock.expect_bust("compaction");
+                    self.agent.compact().await.expect("compacts");
+                    expect_bust = true;
+                }
+                Step::Switch => {
+                    self.mock.expect_bust("model switch");
+                    self.model_id = other_model(self.model_id);
+                    self.agent.set_model(native_model(self.model_id, &self.mock.base_url()));
+                    expect_bust = true;
+                }
+                Step::Rebuild => self.rebuild(),
+            }
+        }
+    }
+}
+
+/// The other model of the switch.
+fn other_model(id: &str) -> &'static str {
+    if id == MODEL { OTHER_MODEL } else { MODEL }
+}
+
+/// Replays the session. The mock checks the invariant of every request against the one before it, with the compaction and
+/// the switch declared; this asserts that it refused none, and that the provider reported the busts it should.
+async fn replay(rebuild: bool) {
+    let mut replay = Replay::start().await;
+    replay.run(session(rebuild)).await;
+    let requests = replay.mock.requests();
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    assert!(
+        requests.len() >= 12,
+        "a replay of at least 12 turns: {} requests",
+        requests.len()
+    );
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved in {} of {} requests:\n{}\nprovider busts: {:#?}",
+        violations.len(),
+        requests.len(),
+        violations.join("\n"),
+        replay.busts.lock().unwrap()
+    );
+}
+
+/// The live case: a lazy bundle loaded before a compaction that shrinks the conversation below its position, then turns
+/// with thinking blocks, in one process. The announcement must stay where it was declared.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_lazy_load_before_a_compaction_keeps_the_prefix() {
+    replay(false).await;
+}
+
+/// The same session with the provider rebuilt right after the compaction (a sign-in or a settings change): the record of
+/// the loaded tools lives with the cache stats, so the rebuilt provider must not move the announcement either.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_provider_rebuild_after_the_compaction_keeps_the_prefix() {
+    replay(true).await;
+}
