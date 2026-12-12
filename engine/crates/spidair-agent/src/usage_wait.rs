@@ -147,24 +147,36 @@ fn give_up(st: &mut State, why: &str) {
 /// The reset is known: schedule the resume, or give up after [`MAX_CYCLES`] resumes in a row or when the reset is
 /// past [`MAX_WAIT_MS`] from the episode's first limit.
 fn decide(agent: &Agent, st: &mut State, text: &str, windows: &[UsageWindow]) {
-    if st.usage.resumes >= MAX_CYCLES {
-        give_up(st, &format!("the limit was hit again after {MAX_CYCLES} resumes"));
-        return;
+    match episode_verdict(&mut st.usage, now_ms(), text, windows) {
+        Verdict::Resume(plan) => schedule(agent, st, plan),
+        Verdict::GiveUp(why) => give_up(st, &why),
     }
-    let plan = plan_resume(windows, text, now_ms(), st.usage.resumes);
-    let since = *st.usage.since.get_or_insert_with(now_ms);
+}
+
+/// What the episode does with a limit seen at `now`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Resume(ResumePlan),
+    GiveUp(String),
+}
+
+/// The episode's verdict for a limit seen at `now` (epoch ms): the resume is planned from the usage windows or the
+/// error text, unless the resumes in a row are used up or the reset is past the wait cap counted from the episode's
+/// first limit (which is recorded here when this is the first).
+pub(crate) fn episode_verdict(wait: &mut WaitState, now: i64, text: &str, windows: &[UsageWindow]) -> Verdict {
+    if wait.resumes >= MAX_CYCLES {
+        return Verdict::GiveUp(format!("the limit was hit again after {MAX_CYCLES} resumes"));
+    }
+    let plan = plan_resume(windows, text, now, wait.resumes);
+    let since = *wait.since.get_or_insert(now);
     if plan.at - since > MAX_WAIT_MS {
-        give_up(
-            st,
-            &format!(
-                "the reset is at {}, past the {} h wait cap",
-                clock_time(plan.at),
-                MAX_WAIT_MS / 3_600_000
-            ),
-        );
-        return;
+        return Verdict::GiveUp(format!(
+            "the reset is at {}, past the {} h wait cap",
+            clock_time(plan.at),
+            MAX_WAIT_MS / 3_600_000
+        ));
     }
-    schedule(agent, st, plan);
+    Verdict::Resume(plan)
 }
 
 /// [`decide`] for a lookup that started at input count `epoch`: a user input since then has taken over.
@@ -247,5 +259,70 @@ impl Agent {
                 cancel(st);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_limit::parse_iso_ms;
+
+    const RESET_CAP_ISO_NOW: &str = "2026-11-25T12:00:00Z";
+
+    fn now() -> i64 {
+        parse_iso_ms(RESET_CAP_ISO_NOW).unwrap()
+    }
+
+    fn window_resetting_at(at: &str) -> UsageWindow {
+        UsageWindow {
+            label: "5h window".into(),
+            utilization_pct: 100.0,
+            resets_at: Some(at.into()),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn a_reset_exactly_at_the_wait_cap_is_waited_for_and_one_millisecond_past_it_is_not() {
+        // The resume fires one margin after the reset: 19:59:00 + 60 s is exactly the cap of 8 h from 12:00.
+        let at_cap = [window_resetting_at("2026-11-25T19:59:00Z")];
+        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &at_cap);
+        assert!(matches!(verdict, Verdict::Resume(_)), "{verdict:?}");
+
+        let past_cap = [window_resetting_at("2026-11-25T19:59:00.001Z")];
+        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &past_cap);
+        assert!(
+            matches!(verdict, Verdict::GiveUp(ref why) if why.contains("past the 8 h wait cap")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn the_wait_cap_counts_from_the_first_limit_of_the_episode() {
+        let mut wait = WaitState::default();
+        let first = episode_verdict(&mut wait, now(), "", &[]);
+        assert!(matches!(first, Verdict::Resume(_)), "{first:?}");
+        // An hour later the reset is 7 h 2 min away, but the episode has waited 8 h 2 min by then.
+        let later = [window_resetting_at("2026-11-25T20:01:00Z")];
+        let verdict = episode_verdict(&mut wait, now() + 3_600_000, "", &later);
+        assert!(
+            matches!(verdict, Verdict::GiveUp(ref why) if why.contains("past the 8 h wait cap")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn the_resume_is_refused_once_the_resumes_in_a_row_reach_the_cycle_limit() {
+        let mut wait = WaitState {
+            resumes: MAX_CYCLES - 1,
+            ..WaitState::default()
+        };
+        assert!(matches!(episode_verdict(&mut wait, now(), "", &[]), Verdict::Resume(_)));
+        wait.resumes = MAX_CYCLES;
+        let verdict = episode_verdict(&mut wait, now(), "", &[]);
+        assert_eq!(
+            verdict,
+            Verdict::GiveUp(format!("the limit was hit again after {MAX_CYCLES} resumes"))
+        );
     }
 }

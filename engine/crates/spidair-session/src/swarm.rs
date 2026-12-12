@@ -36,6 +36,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use spidair_types::{Message, UserMessage};
 
     #[test]
@@ -63,5 +64,15 @@ mod tests {
         assert_eq!(entry, Some(json!({"leadsMode": true})));
         let reopened = Session::open(session.path()).unwrap();
         assert!(reopened.leads_mode(), "read back at the next start");
+    }
+
+    #[test]
+    fn only_the_swarm_entry_sets_the_mode_not_another_custom_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_custom("other", Some(json!({"leadsMode": true})))
+            .unwrap();
+        assert!(!session.leads_mode());
     }
 }

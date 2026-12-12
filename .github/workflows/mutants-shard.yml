@@ -1,0 +1,124 @@
+# One mutation-test shard: cargo mutants for one crate, one shard index, one attempt. Called by mutants.yml (the plan, the
+# retry of lost shards and the summary live there). Results are not failures (exit codes 2 missed and 3 timeout are
+# recorded in outcomes.json); any other non-zero code (the baseline tests failed, a usage error) fails the shard.
+name: mutants shard
+
+on:
+  workflow_call:
+    inputs:
+      crate:
+        type: string
+        required: true
+      shard:
+        type: number
+        required: true
+      shards:
+        type: number
+        required: true
+      attempt:
+        type: number
+        required: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
+
+jobs:
+  shard:
+    name: "mutants ${{ inputs.crate }} ${{ inputs.shard }}/${{ inputs.shards }} (attempt ${{ inputs.attempt }})"
+    runs-on: ubuntu-24.04
+    # A shard sized to ~200 mutants finishes in 10-25 min; 60 min leaves room for a slow runner, not for a hang.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # cargo mutants -j 2 builds two copies of the workspace. Provider shard 3/4 lost its runner twice ("received a shutdown
+      # signal", exit 143, ~25 min in; 2026-12-11), with no output after its first mutant: the runner's disk is the likely
+      # cause. Drop preinstalled toolsets this job never uses (~30 GB) and log the free space before and after.
+      - name: free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: node packages (Pi, for the parity tests)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # cargo mutants copies the tree for each mutant (no --in-place: the checkout stays clean).
+      # The step is bounded (45 min) so a shard that hangs on one mutant ends with the output it has: the upload and the
+      # status below still run. A hang in a test whose child process keeps the output pipe open is the likely cause (the
+      # provider shard 7/8 of run 48910042515 ran past 38 min with no outcomes.json and no log).
+      - name: cargo mutants (one shard, nextest as the test tool)
+        id: mutants
+        timeout-minutes: 45
+        working-directory: engine
+        env:
+          CRATE: ${{ inputs.crate }}
+          SHARD: ${{ inputs.shard }}
+          SHARDS: ${{ inputs.shards }}
+          OUT: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          # cargo-mutants runs this as cargo: the test runs (nextest) get a 2 GiB virtual memory cap, so a mutant that makes
+          # a test allocate without bound fails that test (caught) instead of exhausting the runner (provider shard 0 lost
+          # its runner three times, 2026-12-12). The builds are not capped.
+          CARGO: ${{ github.workspace }}/engine/tools/cargo-capped
+          MUTANTS_TEST_VMEM_KB: "2097152"
+        run: |
+          mkdir -p "$RUNNER_TEMP/mutants"
+          set +e
+          # Streamed (not only tailed at the end): a runner that dies mid-shard still shows the last mutant it ran.
+          cargo mutants -p "$CRATE" --shard "$SHARD/$SHARDS" --no-shuffle -j 2 --test-tool nextest \
+            --timeout-multiplier 3 --output "$OUT" 2>&1 | tee "$RUNNER_TEMP/mutants-run.log"
+          status=${PIPESTATUS[0]}
+          df -h / | tail -1
+          case $status in
+            0 | 2 | 3) exit 0 ;;
+            *) exit "$status" ;;
+          esac
+      # complete: cargo mutants finished and its outcomes.json has an outcome for every mutant (the four counts add up to
+      # total_mutants). Anything else is partial, and the lost-shard job retries it (a shard with no complete status).
+      - name: shard status (complete or partial, written into the artifact)
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          STEP: ${{ steps.mutants.outcome }}
+        run: |
+          mkdir -p "$OUT"
+          python3 - <<'EOF'
+          import json, os, pathlib
+          out = pathlib.Path(os.environ["OUT"])
+          outcomes = out / "mutants.out" / "outcomes.json"
+          status = f"partial: the mutants step {os.environ['STEP']} and wrote no outcomes.json"
+          if outcomes.exists():
+              data = json.loads(outcomes.read_text())
+              done = sum(data.get(k, 0) for k in ("caught", "missed", "timeout", "unviable"))
+              total = data.get("total_mutants")
+              status = "complete" if done == total else f"partial: {done} of {total} mutants have an outcome"
+          (out / "status.txt").write_text(status + "\n")
+          print(status)
+          EOF
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}
+          path: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          if-no-files-found: warn
+          retention-days: 30

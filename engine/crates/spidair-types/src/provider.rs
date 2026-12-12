@@ -31,8 +31,83 @@ pub struct StreamRequest {
     pub temperature: Option<f64>,
     /// Session id, for prompt caching and session affinity.
     pub session_id: Option<String>,
+    /// The mid-conversation tool changes an earlier process of this session declared (see [`ToolLoads`]). Only the
+    /// Anthropic provider reads it; the others ignore it.
+    pub tool_loads: Option<ToolLoads>,
     /// Extra HTTP headers (added to the model's).
     pub headers: BTreeMap<String, String>,
+}
+
+/// The mid-conversation tool changes of a resumed session, from the session file: the tools its earlier processes
+/// announced, so the first request of this process places them where the first process did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolLoads {
+    /// The session the loads belong to: a provider applies them only to that session, and only when it holds no record
+    /// of the session yet (a record made in this process always wins).
+    pub session: String,
+    /// The tools the session's first request declared, by name (the fixed list): a resumed process declares these, and any
+    /// other tool it has at its first request (a bundle its first prompt names) is a change of that request. Empty when the
+    /// file has no prompt, which leaves the first request's list as the process sends it.
+    pub first: Vec<String>,
+    /// The loads, oldest first.
+    pub loads: Vec<ToolLoad>,
+}
+
+/// One mid-conversation tool change: the tools it declared and the turn it goes after.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolLoad {
+    /// The turn the change goes after: the last user or tool-result turn of the request that recorded it. `None` for a
+    /// load that no request of the file followed; the first request of the resumed process records it.
+    pub anchor: Option<ToolAnchor>,
+    /// The tools the change declared, by name, in declaration order.
+    pub names: Vec<String>,
+}
+
+/// A turn a tool change can go after, identified by what the turn is: a tool result by the id of the call it answers, a
+/// user turn by its time and a digest of its content. Compaction, context edits and notices move a message's index but
+/// not its identity, so a change placed by its anchor stays where it was placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolAnchor {
+    /// A tool result, by the id of the call it answers.
+    Result(String),
+    /// A user turn: its time (ms), and a digest of its content so two turns stamped in one millisecond stay apart.
+    User {
+        /// The turn's time (ms).
+        timestamp: u64,
+        /// A digest of the turn's content.
+        digest: u64,
+    },
+}
+
+impl ToolAnchor {
+    /// The anchor of `message` when it is a turn a change can go after (a user turn or a tool result), else `None`.
+    pub fn of(message: &Message) -> Option<Self> {
+        match message {
+            Message::User(user) => Some(Self::User {
+                timestamp: user.timestamp,
+                digest: fnv1a(&serde_json::to_vec(&user.content).unwrap_or_default()),
+            }),
+            Message::ToolResult(result) => Some(Self::Result(result.tool_call_id.clone())),
+            _ => None,
+        }
+    }
+
+    /// The turns of `messages` a change can go after, in order, each with its index in `messages`.
+    pub fn turns(messages: &[Message]) -> Vec<(usize, Self)> {
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| Self::of(message).map(|anchor| (index, anchor)))
+            .collect()
+    }
+}
+
+/// FNV-1a, 64 bit: the same digest in every process of the same build, which is all an anchor needs (a live record and
+/// a resumed one are compared by the build that makes both).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl StreamRequest {

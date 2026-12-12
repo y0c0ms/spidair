@@ -730,6 +730,24 @@ mod tests {
         (serde_json::from_slice(&http.body).unwrap(), http)
     }
 
+    /// The tool changes of a resumed session are for the Anthropic provider only: an OpenAI-compatible request declares its
+    /// tools as before, whether or not the request carries them.
+    #[test]
+    fn the_resumed_tool_loads_do_not_change_an_openai_body() {
+        let mut req = tools_req(None, None);
+        req.session_id = Some("s".into());
+        let plain = body(&req).0;
+        req.tool_loads = Some(spidair_types::ToolLoads {
+            session: "s".into(),
+            first: Vec::new(),
+            loads: vec![spidair_types::ToolLoad {
+                anchor: None,
+                names: vec!["find".into()],
+            }],
+        });
+        assert_eq!(body(&req).0, plain, "the body is the same with the loads");
+    }
+
     /// pi-ai's `withOpenCodeSessionHeader`: the `OpenCode` router rejects a request without its session header
     /// (`400 MissingSessionID`), and the header must not go to any other provider.
     #[test]
@@ -1303,5 +1321,233 @@ mod tests {
         assert_eq!(details.len(), 2);
         assert!(!is_reasoning_detail(&json!({"type": "x"})));
         assert!(reasoning_details(Some("[]")).is_none());
+    }
+
+    fn compat_for(provider: &str, base_url: &str) -> Compat {
+        compat(&Model {
+            provider: provider.into(),
+            base_url: base_url.into(),
+            ..Model::default()
+        })
+    }
+
+    /// The flags of a compat that the provider table below pins, in one line.
+    fn quirks(c: &Compat) -> String {
+        format!(
+            "store={} dev={} effort={} long={} max={} format={} affinity={} opencode={} reasoning_content={}",
+            c.store,
+            c.developer_role,
+            c.reasoning_effort,
+            c.long_cache,
+            c.max_tokens_field,
+            c.thinking_format,
+            c.session_affinity,
+            c.opencode_session,
+            c.reasoning_content_on_assistant
+        )
+    }
+
+    #[test]
+    fn each_named_provider_gets_its_own_quirks_by_name_or_host() {
+        let rows = [
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "store=true dev=true effort=true long=true max=max_completion_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "deepseek",
+                "https://api.deepseek.com",
+                "store=false dev=false effort=true long=true max=max_tokens format=deepseek affinity=false opencode=false reasoning_content=true",
+            ),
+            (
+                "zai",
+                "https://api.z.ai/api/paas/v4",
+                "store=false dev=false effort=false long=true max=max_tokens format=zai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "together",
+                "https://api.together.xyz/v1",
+                "store=false dev=false effort=false long=false max=max_tokens format=together affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "store=true dev=false effort=true long=true max=max_completion_tokens format=openrouter affinity=true opencode=false reasoning_content=false",
+            ),
+            (
+                "xai",
+                "https://api.x.ai/v1",
+                "store=false dev=false effort=false long=true max=max_completion_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "nvidia",
+                "https://integrate.api.nvidia.com/v1",
+                "store=false dev=false effort=false long=false max=max_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "cloudflare-workers-ai",
+                "https://api.cloudflare.com/client/v4",
+                "store=false dev=false effort=true long=false max=max_completion_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "moonshotai-cn",
+                "https://api.moonshot.cn/v1",
+                "store=false dev=false effort=false long=true max=max_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "opencode-go",
+                "https://example.test/v1",
+                "store=true dev=false effort=true long=true max=max_completion_tokens format=openai affinity=false opencode=true reasoning_content=false",
+            ),
+            (
+                "llama-swap",
+                "https://llm.chutes.ai/v1",
+                "store=false dev=false effort=true long=true max=max_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "cerebras",
+                "https://api.cerebras.ai/v1",
+                "store=false dev=false effort=true long=true max=max_completion_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "ant-ling",
+                "https://api.ant-ling.com/v1",
+                "store=false dev=false effort=false long=false max=max_tokens format=ant-ling affinity=false opencode=false reasoning_content=false",
+            ),
+            (
+                "llama-swap",
+                "http://localhost:8080/v1",
+                "store=true dev=false effort=true long=true max=max_completion_tokens format=openai affinity=false opencode=false reasoning_content=false",
+            ),
+        ];
+        for (provider, base_url, expected) in rows {
+            assert_eq!(
+                quirks(&compat_for(provider, base_url)),
+                expected,
+                "{provider} at {base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn openrouter_anthropic_models_take_the_anthropic_cache_markers() {
+        let model = |provider: &str, id: &str, compat: Option<Value>| Model {
+            provider: provider.into(),
+            id: id.into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            compat,
+            ..Model::default()
+        };
+        assert!(compat(&model("openrouter", "anthropic/claude-sonnet", None)).anthropic_cache);
+        assert!(!compat(&model("openrouter", "openai/gpt-5", None)).anthropic_cache);
+        assert!(
+            !compat(&model("llama-swap", "anthropic/claude", None)).anthropic_cache,
+            "only the openrouter provider"
+        );
+        let off = Some(json!({"cacheControlFormat": "none"}));
+        assert!(!compat(&model("openrouter", "anthropic/claude-sonnet", off)).anthropic_cache);
+    }
+
+    #[test]
+    fn compat_settings_of_the_model_override_each_default() {
+        let overrides = Model {
+            provider: "llama-swap".into(),
+            base_url: "http://localhost:8080/v1".into(),
+            compat: Some(json!({
+                "supportsStore": false,
+                "supportsDeveloperRole": true,
+                "supportsReasoningEffort": false,
+                "maxTokensField": "custom",
+                "thinkingFormat": "chat-template",
+                "cacheControlFormat": "anthropic",
+                "supportsStrictMode": true,
+                "sendSessionAffinityHeaders": true,
+                "sessionAffinityFormat": "x",
+                "promptCacheKeyMode": "off",
+                "supportsLongCacheRetention": false,
+                "requiresReasoningContentOnAssistantMessages": true,
+                "chatTemplateKwargs": {"enable_thinking": true}
+            })),
+            ..Model::default()
+        };
+        let c = compat(&overrides);
+        assert!(!c.store && c.developer_role && !c.reasoning_effort && !c.long_cache);
+        assert_eq!(
+            (c.max_tokens_field.as_str(), c.thinking_format.as_str()),
+            ("custom", "chat-template")
+        );
+        assert!(c.anthropic_cache && c.strict_mode && c.session_affinity && c.reasoning_content_on_assistant);
+        assert_eq!((c.affinity_format.as_str(), c.prompt_cache_key.as_str()), ("x", "off"));
+        assert_eq!(c.chat_template_kwargs, Some(json!({"enable_thinking": true})));
+
+        let not_an_object = Model {
+            compat: Some(json!({"chatTemplateKwargs": "yes"})),
+            ..overrides
+        };
+        assert_eq!(
+            compat(&not_an_object).chat_template_kwargs,
+            None,
+            "only an object is a template"
+        );
+    }
+
+    #[test]
+    fn a_responses_call_id_becomes_one_id_of_at_most_forty_characters() {
+        assert_eq!(normalize_id("call_1|item_2", true), "call_1_item_2");
+        assert_eq!(normalize_id("call_1|", true), "call_1", "an empty item is dropped");
+        let long_call = "c".repeat(50);
+        let id = format!("{long_call}|item");
+        let short = normalize_id(&id, true);
+        assert_eq!(short.len(), 40, "{short}");
+        assert!(short.starts_with(&"c".repeat(31)), "{short}");
+        assert_eq!(short.as_bytes()[31], b'_');
+        assert_eq!(short, normalize_id(&id, true), "the same id gives the same name");
+        assert_ne!(
+            short,
+            normalize_id(&format!("{long_call}|other"), true),
+            "the item tells the ids apart"
+        );
+    }
+
+    #[test]
+    fn an_openai_id_without_a_pipe_is_cut_to_forty_and_another_provider_keeps_it() {
+        let id = "x".repeat(50);
+        assert_eq!(normalize_id(&id, true).len(), 40);
+        assert_eq!(normalize_id(&id, false), id);
+    }
+
+    #[test]
+    fn usage_counts_cached_and_written_prompt_tokens_out_of_the_prompt() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 10},
+            "completion_tokens_details": {"reasoning_tokens": 5}
+        }));
+        assert_eq!(
+            (usage.input, usage.output, usage.cache_read, usage.cache_write),
+            (60, 20, 30, 10)
+        );
+        assert_eq!((usage.reasoning, usage.total_tokens), (Some(5), 120));
+    }
+
+    #[test]
+    fn a_zero_detail_reasoning_count_falls_back_to_the_top_level_count() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 50,
+            "prompt_cache_hit_tokens": 20,
+            "completion_tokens": 10,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "reasoning_tokens": 7
+        }));
+        assert_eq!((usage.cache_read, usage.input, usage.reasoning), (20, 30, Some(7)));
+        assert_eq!(usage.total_tokens, 60);
+    }
+
+    #[test]
+    fn cached_tokens_larger_than_the_prompt_leave_no_input_tokens() {
+        let usage = parse_usage(&json!({"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 9}}));
+        assert_eq!((usage.input, usage.cache_read, usage.total_tokens), (0, 9, 9));
     }
 }

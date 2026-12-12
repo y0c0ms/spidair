@@ -147,4 +147,17 @@ mod tests {
         assert_eq!(migrated[0]["version"], 3);
         assert_eq!(migrated[1]["id"], "m1", "ids of a v2 file are not reassigned");
     }
+
+    #[test]
+    fn only_message_entries_with_the_hook_role_are_renamed_to_custom() {
+        let mut entries = vec![
+            json!({"type": "session", "version": 2}),
+            json!({"type": "label", "message": {"role": "hookMessage"}}),
+            json!({"type": "message", "message": {"role": "hookMessage"}}),
+        ];
+        v2_to_v3(&mut entries);
+        assert_eq!(entries[0]["version"], json!(CURRENT_VERSION));
+        assert_eq!(entries[1]["message"]["role"], "hookMessage", "a label is not a message");
+        assert_eq!(entries[2]["message"]["role"], "custom");
+    }
 }

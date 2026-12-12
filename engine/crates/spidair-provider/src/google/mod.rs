@@ -47,6 +47,11 @@ pub(crate) struct Call<'a> {
 
 /// Starts `call` on the tokio runtime and returns the events of `model`'s response. A body or header that cannot
 /// be built ends the stream at once with an `Error` event.
+/// Whether a rejected request is sent to the fallback URL: a rate limit, a model not found there, or a server error.
+fn falls_back(status: u16) -> bool {
+    status == 429 || status == 404 || status >= 500
+}
+
 pub(crate) fn stream_gemini(
     client: &Client,
     call: &Call<'_>,
@@ -58,7 +63,7 @@ pub(crate) fn stream_gemini(
             if let Some(url) = call.fallback_url.clone() {
                 let (headers, body) = (req.headers.clone(), req.body.clone());
                 req.on_reject = Some(OnReject(Box::new(move |status, _| {
-                    (status == 429 || status == 404 || status >= 500).then(|| HttpRequest {
+                    falls_back(status).then(|| HttpRequest {
                         url: url.clone(),
                         headers: headers.clone(),
                         body: body.clone(),
@@ -138,4 +143,68 @@ pub(crate) fn reword_unauthorized(
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use spidair_types::StreamRequest;
+
+    use super::*;
+
+    #[expect(clippy::unnecessary_wraps, reason = "the Unwrap type of a chunk returns an Option")]
+    fn identity(v: &Value) -> Option<&Value> {
+        Some(v)
+    }
+
+    #[test]
+    fn a_rejected_request_falls_back_on_a_rate_limit_a_missing_model_or_a_server_error() {
+        for status in [429, 404, 500, 503] {
+            assert!(falls_back(status), "{status} falls back");
+        }
+        for status in [200, 400, 401, 403, 499] {
+            assert!(!falls_back(status), "{status} does not");
+        }
+    }
+
+    #[test]
+    fn the_model_headers_come_before_the_request_headers() {
+        let model = Model {
+            headers: Some(BTreeMap::from([("x-model".to_owned(), "1".to_owned())])),
+            ..Model::default()
+        };
+        let req = StreamRequest {
+            headers: BTreeMap::from([("x-request".to_owned(), "2".to_owned())]),
+            ..StreamRequest::default()
+        };
+        assert_eq!(extra_headers(&model, &req), [("x-model", "1"), ("x-request", "2")]);
+        assert_eq!(
+            extra_headers(&Model::default(), &StreamRequest::default()),
+            Vec::<(&str, &str)>::new()
+        );
+    }
+
+    #[test]
+    fn an_empty_or_done_event_is_skipped_and_anything_else_must_be_json() {
+        let model = Model::default();
+        let mut cx = Cx::new(&model);
+        let mut chunks = Chunks {
+            state: wire::ChunkState::default(),
+            unwrap: identity,
+        };
+        for data in ["", "   ", "[DONE]"] {
+            let ev = SseEvent {
+                event: None,
+                data: data.to_owned(),
+            };
+            assert!(chunks.on_event(ev, &mut cx).is_ok(), "{data:?} is skipped");
+        }
+        let ev = SseEvent {
+            event: None,
+            data: "not json".to_owned(),
+        };
+        let err = chunks.on_event(ev, &mut cx).unwrap_err();
+        assert!(err.starts_with("Invalid Gemini stream chunk"), "{err}");
+    }
 }

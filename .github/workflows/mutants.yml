@@ -1,7 +1,8 @@
 # Mutation tests on GitHub-hosted runners: cargo mutants on the core crates, one shard per job, one summary at the end. Not a
 # required check and not a merge gate: the results inform (a missed mutant does not fail the run; the summary lists them).
-# Started by hand (workflow_dispatch: crates, shards), weekly (schedule), or by pushing an export to mutants/<name> (push:
-# that run mutates spidair-types only, with the defaults). No secrets, read-only token, no pull_request_target.
+# Started by hand (workflow_dispatch: crates, mutants_per_shard), weekly (schedule), or by pushing an export to mutants/<name>
+# (push: that run mutates spidair-types only, with the defaults). No secrets, read-only token, no pull_request_target.
+# A shard whose runner was lost (no outcomes.json) is retried once (attempt 2); the summary takes the best attempt.
 name: mutants
 
 on:
@@ -12,26 +13,22 @@ on:
         type: string
         required: false
         default: "spidair-provider spidair-agent spidair-session spidair-types"
-      shards:
-        description: "shards per crate: cargo mutants --shard k/N runs k = 0..N-1 (a shard should finish within 2 h)"
+      mutants_per_shard:
+        description: "mutants per shard: a crate gets ceil(mutants / this) shards (each shard ~10-25 min at 200)"
         type: number
         required: false
-        default: 4
+        default: 200
   schedule:
     - cron: "23 2 * * 0"
   push:
     branches: ['mutants/**']
 
-# No token permissions by default: each job asks for `contents: read` and nothing else.
+# No token permissions by default: each job asks for what it needs and nothing else.
 permissions: {}
 
 concurrency:
   group: mutants-${{ github.ref }}
   cancel-in-progress: false
-
-env:
-  CARGO_TERM_COLOR: always
-  SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
 
 jobs:
   plan:
@@ -57,22 +54,23 @@ jobs:
         working-directory: engine
         env:
           CRATES: ${{ inputs.crates || (github.event_name == 'push' && 'spidair-types' || 'spidair-provider spidair-agent spidair-session spidair-types') }}
-          SHARDS: ${{ inputs.shards || 4 }}
+          PER_SHARD: ${{ inputs.mutants_per_shard || 200 }}
         run: |
           set -eu
           python3 - <<'EOF'
-          import json, os, re, subprocess, sys
+          import json, math, os, re, subprocess, sys
           crates = os.environ["CRATES"].split()
-          shards = int(os.environ["SHARDS"])
+          per_shard = int(os.environ["PER_SHARD"])
           if not crates or not all(re.fullmatch(r"[a-z0-9-]+", c) for c in crates):
               sys.exit("crates: package names, space-separated")
-          if not 1 <= shards <= 32:
-              sys.exit("shards: 1 to 32")
+          if per_shard < 1:
+              sys.exit("mutants_per_shard: at least 1")
           include, rows = [], []
           for crate in crates:
               listed = subprocess.run(["cargo", "mutants", "--list", "-p", crate], check=True,
                                       capture_output=True, text=True).stdout
               count = sum(1 for line in listed.splitlines() if line.strip())
+              shards = min(32, max(1, math.ceil(count / per_shard)))
               rows.append(f"| {crate} | {count} | {shards} | about {count // shards} |")
               include += [{"crate": crate, "shard": k, "shards": shards} for k in range(shards)]
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -83,81 +81,84 @@ jobs:
           EOF
 
   mutants:
-    name: "mutants ${{ matrix.crate }} shard ${{ matrix.shard }}/${{ matrix.shards }}"
+    name: "mutants ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }}"
     needs: plan
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
     permissions:
+      contents: read   # the called shard workflow checks out the tree
+    uses: ./.github/workflows/mutants-shard.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+    with:
+      crate: ${{ matrix.crate }}
+      shard: ${{ matrix.shard }}
+      shards: ${{ matrix.shards }}
+      attempt: 1
+
+  lost:
+    name: lost shards (no outcomes.json after attempt 1)
+    needs: [plan, mutants]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read     # download the shard artifacts of this run
       contents: read
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      retry_matrix: ${{ steps.lost.outputs.retry_matrix }}
+      retry_needed: ${{ steps.lost.outputs.retry_needed }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
-          persist-credentials: false
-      # cargo mutants -j 2 builds two copies of the workspace. Provider shard 3/4 lost its runner twice ("received a shutdown
-      # signal", exit 143, ~25 min in; the same shard finished locally in 13 min with no memory spike, 2026-12-11): most
-      # likely the runner's disk. Drop preinstalled toolsets this job never uses (~30 GB) and log the free space.
-      - name: free disk space
-        run: |
-          df -h / | tail -1
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h / | tail -1
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-      - name: node packages (Pi, for the parity tests)
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
-        with:
-          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.152
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: engine
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # cargo mutants copies the tree for each mutant (no --in-place: the checkout stays clean). Exit codes 2 (missed) and 3
-      # (timeout) are results, not failures; any other non-zero code (the baseline tests failed, a usage error) fails the job.
-      - name: cargo mutants (one shard, nextest as the test tool)
-        working-directory: engine
+          pattern: mutants-*
+          path: ${{ runner.temp }}/shards
+      - name: the shards without a complete status (lost runner, timeout, failed baseline, partial outcomes)
+        id: lost
         env:
-          CRATE: ${{ matrix.crate }}
-          SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ matrix.shards }}
-          OUT: ${{ runner.temp }}/mutants/${{ matrix.crate }}-${{ matrix.shard }}
+          PLANNED: ${{ needs.plan.outputs.matrix }}
+          SHARDS_DIR: ${{ runner.temp }}/shards
         run: |
-          mkdir -p "$RUNNER_TEMP/mutants"
-          set +e
-          # Streamed (not only tailed at the end): a runner that dies mid-shard still shows the last mutant it ran.
-          cargo mutants -p "$CRATE" --shard "$SHARD/$SHARDS" --no-shuffle -j 2 --test-tool nextest \
-            --timeout-multiplier 3 --output "$OUT" 2>&1 | tee "$RUNNER_TEMP/mutants-run.log"
-          status=${PIPESTATUS[0]}
-          df -h / | tail -1
-          case $status in
-            0 | 2 | 3) exit 0 ;;
-            *) exit "$status" ;;
-          esac
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
-        if: always()
-        with:
-          name: mutants-${{ matrix.crate }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/mutants/${{ matrix.crate }}-${{ matrix.shard }}
-          if-no-files-found: warn
-          retention-days: 30
+          set -eu
+          python3 - <<'EOF'
+          import json, os, pathlib, re
+          planned = json.loads(os.environ["PLANNED"])["include"]
+          complete = set()
+          for status in pathlib.Path(os.environ["SHARDS_DIR"]).glob("mutants-*/status.txt"):
+              m = re.fullmatch(r"mutants-(.+)-(\d+)-a\d+", status.parent.name)
+              if m and status.read_text().startswith("complete"):
+                  complete.add((m.group(1), int(m.group(2))))
+          retry = [s for s in planned if (s["crate"], s["shard"]) not in complete]
+          print("shards without a complete status:", retry or "none")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("retry_matrix=" + json.dumps({"include": retry}) + "\n")
+              out.write("retry_needed=" + ("true" if retry else "false") + "\n")
+          EOF
+
+  retry:
+    name: "retry ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }} (attempt 2)"
+    needs: lost
+    # always(): a failed shard upstream would otherwise skip this job, which exists for exactly that case
+    if: always() && needs.lost.result == 'success' && needs.lost.outputs.retry_needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.lost.outputs.retry_matrix) }}
+    permissions:
+      contents: read   # the called shard workflow checks out the tree
+    uses: ./.github/workflows/mutants-shard.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+    with:
+      crate: ${{ matrix.crate }}
+      shard: ${{ matrix.shard }}
+      shards: ${{ matrix.shards }}
+      attempt: 2
 
   summary:
-    name: summary (one table, one missed.txt)
-    needs: mutants
+    name: summary (one table per crate and file, one missed.txt)
+    needs: [mutants, lost, retry]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read     # download the shard artifacts of this run
       contents: read
     defaults:
       run:
@@ -167,7 +168,7 @@ jobs:
         with:
           pattern: mutants-*
           path: ${{ runner.temp }}/shards   # one directory per shard artifact
-      - name: one summary of every shard
+      - name: one summary of every shard (the best attempt of each)
         env:
           SHARDS_DIR: ${{ runner.temp }}/shards
           SUMMARY_DIR: ${{ runner.temp }}/summary
@@ -175,39 +176,75 @@ jobs:
           set -eu
           mkdir -p "$SUMMARY_DIR"
           python3 - <<'EOF'
-          import collections, json, os, pathlib
+          import collections, json, os, pathlib, re
           root = pathlib.Path(os.environ["SHARDS_DIR"])
-          counts = collections.defaultdict(collections.Counter)
-          missed = collections.defaultdict(list)   # (crate, file) -> missed mutant lines
+          # One entry per (crate, shard): the highest complete attempt, else the highest attempt with outcomes (partial).
+          best = {}
+          no_outcomes = collections.Counter()
           for shard in sorted(root.glob("mutants-*")):
-              crate = shard.name.removeprefix("mutants-").rsplit("-", 1)[0]
-              out = shard / "mutants.out"
-              outcomes = out / "outcomes.json"
-              if not outcomes.exists():
-                  counts[crate]["shards without outcomes"] += 1
+              m = re.fullmatch(r"mutants-(.+)-(\d+)-a(\d+)", shard.name)
+              if not m:
                   continue
-              data = json.loads(outcomes.read_text())
-              for key in ("caught", "missed", "timeout", "unviable"):
-                  counts[crate][key] += data.get(key, 0)
-              missed_file = out / "missed.txt"
-              for line in (missed_file.read_text().splitlines() if missed_file.exists() else []):
-                  if line.strip():
-                      missed[(crate, line.split(":", 1)[0])].append(line)
-          lines = ["## mutants: results", "",
-                   "| crate | caught | missed | timeout | unviable | score (caught / (caught + missed)) |",
-                   "|---|---|---|---|---|---|"]
-          for crate in sorted(counts):
-              c = counts[crate]
-              decided = c["caught"] + c["missed"]
-              score = f"{100 * c['caught'] / decided:.1f}%" if decided else "n/a"
-              lines.append(f"| {crate} | {c['caught']} | {c['missed']} | {c['timeout']} | {c['unviable']} | {score} |")
-          if any(counts[c]["shards without outcomes"] for c in counts):
-              lines.append("\nSome shards wrote no outcomes (baseline failed or the run was cancelled): see their logs.")
+              crate, index, attempt = m.group(1), int(m.group(2)), int(m.group(3))
+              out = shard / "mutants.out"
+              if not (out / "outcomes.json").exists():
+                  no_outcomes[crate] += 1
+                  continue
+              status_file = shard / "status.txt"
+              status = status_file.read_text().strip() if status_file.exists() else "partial: no status written"
+              rank = (status == "complete", attempt)
+              if (crate, index) not in best or rank > best[(crate, index)][0]:
+                  best[(crate, index)] = (rank, out, status)
+          partial = []
+          totals_by_shard = {}
+          retried = []
+          for (crate, index), ((complete, attempt), out, status) in sorted(best.items()):
+              if attempt > 1:
+                  retried.append(f"{crate} {index} (attempt {attempt})")
+              if not complete:
+                  partial.append(f"{crate} {index}: {status}")
+              totals_by_shard[(crate, index)] = out
+          totals = collections.defaultdict(collections.Counter)   # crate -> outcome -> count
+          per_file = collections.defaultdict(collections.Counter) # (crate, file) -> outcome -> count
+          missed = collections.defaultdict(list)                  # (crate, file) -> missed mutant lines
+          for (crate, index), out in sorted(totals_by_shard.items()):
+              data = json.loads((out / "outcomes.json").read_text())
+              for entry in data["outcomes"]:
+                  scenario = entry["scenario"]
+                  if not isinstance(scenario, dict) or "Mutant" not in scenario:
+                      continue   # the baseline
+                  mutant = scenario["Mutant"]
+                  outcome = entry["summary"]
+                  totals[crate][outcome] += 1
+                  per_file[(crate, mutant["file"])][outcome] += 1
+                  if outcome == "MissedMutant":
+                      missed[(crate, mutant["file"])].append(mutant["name"])
+          def score(c):
+              decided = c["CaughtMutant"] + c["MissedMutant"]
+              return f"{100 * c['CaughtMutant'] / decided:.1f}%" if decided else "n/a"
+          head = ["| caught | missed | timeout | unviable | score (caught / (caught + missed)) |",
+                  "|---|---|---|---|---|"]
+          def row(c):
+              return f"| {c['CaughtMutant']} | {c['MissedMutant']} | {c['Timeout']} | {c['Unviable']} | {score(c)} |"
+          lines = ["## mutants: results", "", "### per crate", "", "| crate " + head[0], "|---" + head[1]]
+          for crate in sorted(totals):
+              lines.append(f"| {crate} " + row(totals[crate]))
+          lines += ["", "### per file", "", "| crate | file " + head[0], "|---|---" + head[1]]
+          for (crate, file) in sorted(per_file):
+              lines.append(f"| {crate} | {file} " + row(per_file[(crate, file)]))
+          if retried:
+              lines += ["", "Shards retried (attempt 2, the first attempt had no complete status): " + "; ".join(retried) + "."]
+          if partial:
+              lines += ["", "Partial shards (their totals above are what finished; see the status in the artifact): "
+                        + "; ".join(partial) + "."]
+          if no_outcomes:
+              lines += ["", "Shards with no outcomes even after the retry (see their logs): " +
+                        ", ".join(f"{c} x{n}" for c, n in sorted(no_outcomes.items())) + "."]
           (pathlib.Path(os.environ["SUMMARY_DIR"]) / "summary.md").write_text("\n".join(lines) + "\n")
           grouped = []
-          for (crate, path), rows in sorted(missed.items()):
-              grouped.append(f"# {crate}: {path} ({len(rows)} missed)")
-              grouped.extend(f"  {row}" for row in rows)
+          for (crate, file), names in sorted(missed.items()):
+              grouped.append(f"# {crate}: {file} ({len(names)} missed)")
+              grouped.extend(f"  {name}" for name in names)
           (pathlib.Path(os.environ["SUMMARY_DIR"]) / "missed.txt").write_text("\n".join(grouped) + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write("\n".join(lines) + "\n\n")

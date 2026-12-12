@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# cargo for cargo-mutants (set as CARGO): the test runs (`cargo nextest run`) get a virtual memory cap, so a mutant that
+# makes a test allocate without bound fails that test (caught) instead of exhausting the runner. The builds
+# (`cargo test --no-run`) are not capped.
+case " $* " in
+  *" nextest "*) ulimit -v "${MUTANTS_TEST_VMEM_KB:-2097152}" ;;
+esac
+exec cargo "$@"

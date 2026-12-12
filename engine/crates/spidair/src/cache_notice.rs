@@ -83,19 +83,19 @@ pub(crate) fn agent_notice(text: &str) -> Message {
 /// `cache-control.warn`: the user settings' value when they set the key, else the config file's, else true. A value
 /// that is not a boolean gives true.
 pub(crate) fn warn_enabled(env: &Env) -> bool {
-    setting_enabled(env, WARN)
+    setting_enabled(env, NAMESPACE, WARN)
 }
 
 /// `cache-control.askAfterIdle` (default true): ask before a large prompt that follows an idle period longer than the
 /// provider cache (see `interactive::cache_idle`). Read as `warn_enabled` reads its key.
 pub(crate) fn ask_after_idle_enabled(env: &Env) -> bool {
-    setting_enabled(env, ASK_AFTER_IDLE)
+    setting_enabled(env, NAMESPACE, ASK_AFTER_IDLE)
 }
 
-/// A boolean of the `cache-control` namespace, as [`warn_enabled`] reads it.
-fn setting_enabled(env: &Env, key: &str) -> bool {
-    let user = namespace(&user_settings_path(env)).and_then(|mut m| m.remove(key));
-    let value = user.or_else(|| namespace(&config_path(env))?.remove(key));
+/// A boolean of `namespace_name` in the user settings, else in the config file, else true; as [`warn_enabled`] reads it.
+pub(crate) fn setting_enabled(env: &Env, namespace_name: &str, key: &str) -> bool {
+    let user = namespace(&user_settings_path(env), namespace_name).and_then(|mut m| m.remove(key));
+    let value = user.or_else(|| namespace(&config_path(env), namespace_name)?.remove(key));
     value.as_ref().and_then(Value::as_bool).unwrap_or(true)
 }
 
@@ -148,10 +148,10 @@ fn user_settings_path(env: &Env) -> PathBuf {
 }
 
 /// The `cache-control` object of a JSON file. A missing, unreadable, invalid or non-object file gives None.
-fn namespace(path: &PathBuf) -> Option<Map<String, Value>> {
+fn namespace(path: &PathBuf, namespace_name: &str) -> Option<Map<String, Value>> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    value.get(NAMESPACE)?.as_object().cloned()
+    value.get(namespace_name)?.as_object().cloned()
 }
 
 #[cfg(test)]

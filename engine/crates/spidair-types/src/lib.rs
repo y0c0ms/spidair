@@ -9,6 +9,7 @@ mod content;
 mod error;
 mod event;
 pub mod ids;
+mod log_file;
 mod message;
 mod model;
 mod provider;
@@ -22,6 +23,7 @@ pub use canonical::canonical_path;
 pub use content::{ContentBlock, ImageContent, TextContent, ThinkingContent, ToolCall, blocks_text, without_nulls};
 pub use error::{Error, Result};
 pub use event::{AgentEvent, run_aborted};
+pub use log_file::append_log_line;
 pub use message::{
     AssistantMessage, BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, BashExecutionMessage, BranchSummaryMessage,
     COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, CompactionSummaryMessage, CustomMessage, Extra, Message,
@@ -32,7 +34,7 @@ pub use model::{
     ModelsConfig, ProviderConfig, Secret, SubagentModel, ThinkingLevel, reference_names, subagent_capable,
     subagent_may_run, supported_thinking_levels,
 };
-pub use provider::{CancelToken, Provider, StreamRequest};
+pub use provider::{CancelToken, Provider, StreamRequest, ToolAnchor, ToolLoad, ToolLoads};
 pub use replace::replace_file;
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
 pub use stream::{AssistantAccumulator, AssistantEvent};

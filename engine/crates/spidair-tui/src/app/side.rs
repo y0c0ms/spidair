@@ -629,7 +629,7 @@ impl App {
             diagrams.set_images(mode, caps);
         }
         if let Some(git) = self.side.view_mut::<GitView>() {
-            git.set_graph_images(mode, caps);
+            git.set_graph_images(mode, caps, self.panel.git_graph);
         }
     }
 
@@ -728,7 +728,7 @@ impl App {
 
     /// Whether the side view `id` is on screen: the column is drawn and shows that tab. A tab's timers that only matter
     /// on screen (the Git poll, the Homelab refresh) run only then.
-    fn view_shown(&self, id: &str) -> bool {
+    pub(super) fn view_shown(&self, id: &str) -> bool {
         self.side_area.width > 0 && !self.side.shows_rail() && self.side.current_id() == Some(id)
     }
 

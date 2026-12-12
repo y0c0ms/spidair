@@ -674,4 +674,101 @@ mod tests {
         assert_eq!(s["properties"]["b"], json!({"const": true}));
         assert_eq!(s["properties"]["const"], json!({"type": "string"}));
     }
+
+    #[test]
+    fn the_budget_of_a_budget_style_model_is_its_table_row_for_the_level() {
+        use ThinkingLevel::{High, Low, Medium, Minimal, Off};
+        for (id, expected) in [
+            ("gemini-2.5-pro", [128, 128, 2048, 8192, 32768]),
+            ("gemini-2.5-flash-lite", [512, 512, 2048, 8192, 24576]),
+            ("gemini-2.5-flash", [128, 128, 2048, 8192, 24576]),
+        ] {
+            let got: Vec<i64> = [Off, Minimal, Low, Medium, High]
+                .into_iter()
+                .map(|l| budget(id, l))
+                .collect();
+            assert_eq!(got, expected, "{id}");
+        }
+        assert_eq!(budget("gemini-3-pro", High), -1, "a model without a table is dynamic");
+        assert_eq!(budget("gemini-3-pro", Off), -1);
+    }
+
+    #[test]
+    fn a_thinking_level_is_named_for_google_in_capitals() {
+        let model = Model {
+            id: "gemini-3-pro".into(),
+            ..Model::default()
+        };
+        let names: Vec<&str> = [
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
+        ]
+        .into_iter()
+        .map(|l| level_name(&model, l))
+        .collect();
+        assert_eq!(names, ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH", "XHIGH"]);
+    }
+
+    #[test]
+    fn a_thought_signature_is_base64_with_at_most_two_padding_characters() {
+        for ok in ["QUJD", "QUI=", "QQ==", "+/+/", "ab9+"] {
+            assert!(is_base64(ok), "{ok}");
+        }
+        for bad in ["", "=", "QUJ", "Q===", "QU!D", "QUJD=", "QU JD"] {
+            assert!(!is_base64(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strict_sampling_follows_the_model_version_unless_its_compat_says_otherwise() {
+        let model = |id: &str, compat: Option<Value>| Model {
+            id: id.into(),
+            compat,
+            ..Model::default()
+        };
+        assert!(
+            !supports_strict(&model("gemini-2.5-pro", None)),
+            "a version below 3 does not"
+        );
+        assert!(supports_strict(&model("gemini-3-pro", None)));
+        assert!(!supports_strict(&model(
+            "gemini-3-pro",
+            Some(json!({"supportsStrictMode": false}))
+        )));
+        assert!(supports_strict(&model(
+            "gemini-2.5-pro",
+            Some(json!({"supportsStrictMode": true}))
+        )));
+    }
+
+    #[test]
+    fn a_const_becomes_a_single_value_enum_wherever_a_schema_can_sit() {
+        let mut inside_items = json!({"anyOf": [{"const": "a"}]});
+        const_as_enum(&mut inside_items, false);
+        assert_eq!(
+            inside_items,
+            json!({"anyOf": [{"enum": ["a"]}]}),
+            "an array of subschemas"
+        );
+
+        let mut numbers = json!({"const": 3});
+        const_as_enum(&mut numbers, false);
+        assert_eq!(numbers, json!({"enum": [3]}));
+
+        let mut flags = json!({"const": true});
+        const_as_enum(&mut flags, false);
+        assert_eq!(flags, json!({"const": true}), "only a string or a number is rewritten");
+
+        let mut named = json!({"properties": {"const": {"const": "x"}}});
+        const_as_enum(&mut named, false);
+        assert_eq!(
+            named,
+            json!({"properties": {"const": {"enum": ["x"]}}}),
+            "a property named const is a name, the schema inside it is rewritten"
+        );
+    }
 }
