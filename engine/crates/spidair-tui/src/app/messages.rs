@@ -270,6 +270,12 @@ pub enum UiRequest {
         /// The warning text.
         text: String,
     },
+    /// A fact the operator must see once, such as a build behind main: a warning notice that fades, and a warning line in
+    /// the transcript that stays until it scrolls away.
+    Notice {
+        /// The warning text.
+        text: String,
+    },
     /// `ui.notify(message, type)`.
     Notify {
         /// The message.

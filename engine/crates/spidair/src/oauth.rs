@@ -372,7 +372,9 @@ pub(crate) fn write_store(path: &Path, map: &Map<String, Value>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
     }
-    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
+    // On Windows a rename over an auth.json another handle holds open (a scanner, another process reading it) fails
+    // with access denied; `replace_file` retries that rename, as the session index does.
+    spidair_types::replace_file(&tmp.into_temp_path(), path)?;
     Ok(())
 }
 
@@ -708,6 +710,55 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!lock.exists());
+    }
+
+    /// Windows: a store over an `auth.json` another handle holds without delete sharing fails its rename at once (access
+    /// denied). The handle is released after 150 ms, inside the retries of `replace_file`, so the store waits and writes.
+    #[cfg(windows)]
+    #[test]
+    fn a_store_over_an_auth_json_another_handle_holds_waits_for_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let login = Login {
+            access: Secret("a".into()),
+            refresh: Secret("r".into()),
+            expires_ms: 1,
+        };
+        store_login(&path, "anthropic", &login).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        store_login(&path, "openai", &login).unwrap();
+        closer.join().unwrap();
+        assert!(stored_login(&path, "openai").unwrap().is_some());
+    }
+
+    /// Two takers hand one lock back and forth: each takes it, drops it (removing the directory) and takes it again. A
+    /// taker that reads the directory's metadata while the other removes it leaves the removal pending, and creating the
+    /// lock then fails with access denied on Windows: the store test of google_oauth failed this way (run 48941688144).
+    /// Every acquire must succeed.
+    #[test]
+    fn a_lock_handed_back_and_forth_is_always_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..300 {
+                        Lock::acquire(path).unwrap();
+                    }
+                });
+            }
+        });
     }
 
     /// The holder's touch is the defence: a lock that a long step under it aged past the threshold it used to have

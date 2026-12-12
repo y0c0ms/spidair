@@ -6,6 +6,7 @@ mod common;
 mod after_batch;
 mod agent;
 mod cache_gate;
+mod cache_replay;
 mod compaction;
 mod hook;
 mod lazy;

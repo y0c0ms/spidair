@@ -8,11 +8,15 @@
 #   engine/tools/install.sh --from target/release          # a build's binary (a directory or the file)
 #
 # Layout (docs/engine/UPDATE.md):
-#   ~/.local/lib/spidair/versions/<version>/spidair   the real binaries
+#   ~/.local/lib/spidair/versions/<version>/spidair   the real binaries (a dev build: versions/<version>-<commit>/)
 #   ~/.local/lib/spidair/current -> versions/<version> the active one (swapped by rename)
 #   ~/.local/lib/spidair/previous -> versions/<version> the rollback target, kept for `spidair update --rollback`
 #   ~/.local/bin/spidair -> ../lib/spidair/current/spidair
 #   ~/.local/bin/spidair-node -> <this checkout>/bin/spidair.mjs (the Node launcher, if it is there)
+#
+# A dev build (its `--version` says `(dev, <commit>, built <date>)`) is named `<version>-<commit>`, so a later dev build
+# of the same version does not overwrite it. The prune keeps the newest versions by modification time, plus whatever
+# `current` and `previous` point to.
 #
 # Verification: a download is checked against SHA384SUMS from the same server (sha384sum). The ML-DSA-65 signature over
 # SHA384SUMS is verified by the engine (`spidair update` and every later install), which has the release public key
@@ -65,7 +69,7 @@ fi
 
 # work <archive-or-binary> <version>: stage, preflight, place, swap. The archive is already verified.
 place() {
-  local source=$1 version=$2 staging tmp
+  local source=$1 version=$2 staging tmp line reported dirname commit
   staging="$lib/versions/.install-$version.$$"
   rm -rf "$staging"; mkdir -p "$staging"
   case "$source" in
@@ -79,10 +83,13 @@ place() {
   [ -n "$candidate" ] || candidate=$(find "$staging" -type f -name spidair | head -1)
   [ -n "$candidate" ] || die "the archive has no spidair binary"
   chmod 755 "$candidate"
-  local reported
-  reported=$("$candidate" --version 2>/dev/null | awk 'NR==1 {print $2}') || die "the new binary does not run"
+  line=$("$candidate" --version 2>/dev/null | awk 'NR==1') || die "the new binary does not run"
+  reported=$(printf '%s\n' "$line" | awk '{print $2}')
   [ "$reported" = "$version" ] || die "the archive reports spidair $reported, expected $version"
-  local target="$lib/versions/$version"
+  dirname=$version
+  commit=$(printf '%s\n' "$line" | sed -n 's/^spidair [^ ]* (dev, \([^,+ )]*\).*/\1/p')
+  [ -z "$commit" ] || dirname="$version-$commit"
+  local target="$lib/versions/$dirname"
   if [ -e "$target" ]; then
     # Replacing an installed version (a repair): it must not be the one running.
     rm -rf "$target"
@@ -91,9 +98,9 @@ place() {
   local old tmp_link
   old=$(readlink "$lib/current" 2>/dev/null | sed 's#^versions/##' || true)
   tmp_link="$lib/.current.tmp.$$"
-  ln -s "versions/$version" "$tmp_link"
+  ln -s "versions/$dirname" "$tmp_link"
   mv -T "$tmp_link" "$lib/current"
-  if [ -n "$old" ] && [ "$old" != "$version" ] && [ -d "$lib/versions/$old" ]; then
+  if [ -n "$old" ] && [ "$old" != "$dirname" ] && [ -d "$lib/versions/$old" ]; then
     local prev_link="$lib/.previous.tmp.$$"
     ln -s "versions/$old" "$prev_link"
     mv -T "$prev_link" "$lib/previous"
@@ -102,12 +109,12 @@ place() {
   if [ -f "$repo/bin/spidair.mjs" ]; then
     ln -sfn "$repo/bin/spidair.mjs" "$bin/spidair-node"
   fi
-  if [ "$old" = "$version" ]; then
-    echo "reinstalled spidair $version"
+  if [ "$old" = "$dirname" ]; then
+    echo "reinstalled spidair $dirname"
   else
-    echo "installed spidair $version (previous: ${old:-none})"
+    echo "installed spidair $dirname (previous: ${old:-none})"
   fi
-  echo "  $lib/versions/$version/spidair"
+  echo "  $lib/versions/$dirname/spidair"
   echo "  $bin/spidair -> current"
   case ":$PATH:" in
     *":$bin:"*) ;;
@@ -117,22 +124,21 @@ place() {
 
 prune() {
   [ "$PRUNE" = 1 ] || return 0
+  # The newest $KEEP version folders by modification time (a numeric or a hash-named dev folder alike), plus whatever
+  # `current` and `previous` point to; a `.install-*` staging folder is not a version.
   python3 - "$lib" "$KEEP" <<'PY'
-import os, sys
+import os, shutil, sys
 lib, keep = sys.argv[1], int(sys.argv[2])
 versions = os.path.join(lib, "versions")
-current = os.path.realpath(os.path.join(lib, "current"))
-previous = os.path.realpath(os.path.join(lib, "previous"))
-def key(name):
-    return tuple(int(part) for part in name.split("."))
-names = sorted((n for n in os.listdir(versions) if n[0].isdigit()), key=key, reverse=True)
-keep_paths = {os.path.join(versions, n) for n in names[:keep]}
-keep_paths |= {current, previous}
-for name in names:
-    path = os.path.join(versions, name)
-    if path not in keep_paths:
-        print("removing old version " + name, file=sys.stderr)
-        import shutil; shutil.rmtree(path)
+linked = {os.path.realpath(os.path.join(lib, link)) for link in ("current", "previous")}
+dirs = [os.path.realpath(os.path.join(versions, n)) for n in os.listdir(versions)
+        if not n.startswith(".") and os.path.isdir(os.path.join(versions, n))]
+dirs.sort(key=lambda path: os.stat(path).st_mtime, reverse=True)
+kept = set(dirs[:keep]) | linked
+for path in dirs:
+    if path not in kept:
+        print("removing old version " + os.path.basename(path), file=sys.stderr)
+        shutil.rmtree(path)
 PY
 }
 

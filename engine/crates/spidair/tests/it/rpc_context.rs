@@ -295,6 +295,8 @@ async fn the_system_prompt_lists_the_package_roots_skills_when_injection_is_off(
     );
 
     // Homelab mode adds the homelab folder to the listing.
+    // A second process is a conversation of its own (its own session file), not a continuation of the first.
+    env.mock.new_session();
     let requests = env
         .run_rpc_with(Some("interactive"), &[PROMPT], &[("SPIDAIR_SKILLS", "homelab")])
         .await;
