@@ -26,12 +26,13 @@ pub struct ReleaseClient {
 impl ReleaseClient {
     /// A client for `config`.
     pub fn new(config: UpdateConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(format!("spidair/{RUNNING_VERSION}"))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_mins(2))
-            .build()
-            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        let http = spidair_http::build_client(|builder| {
+            builder
+                .user_agent(format!("spidair/{RUNNING_VERSION}"))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_mins(2))
+        })
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
         Ok(Self { http, config })
     }
 

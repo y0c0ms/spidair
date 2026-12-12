@@ -5,14 +5,17 @@
 //! The mock answers any path, so [`MockAnthropic::base_url`] has no `/v1` suffix: the provider appends `/v1/messages`
 //! itself.
 //!
-//! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the tokens of the
-//! unchanged prefix of the previous request as `cache_read_input_tokens` and every token after that as
-//! `cache_creation_input_tokens` (see `State::cache_usage`). A prompt-cache gate reads those numbers back.
+//! It also accounts for its prompt cache the way the real API does: the `usage` it reports counts the units (the tools, the
+//! system prompt, each block of each message) of the unchanged prefix of the previous request of the session as
+//! `cache_read_input_tokens` and every unit after that as `cache_creation_input_tokens` (see `State::cache_usage`). A
+//! prompt-cache gate reads those numbers back.
 //!
-//! It checks every body's shape with [`request_shape::check`] and answers a body the API would refuse with its 400; such a
-//! body consumes no scripted reply.
+//! It checks every body's shape with [`request_shape::check`] and the prompt-cache invariant ([`cache_invariant::check_pair`])
+//! against the previous request of its session. A body the API would refuse, or a request that moves the cached prefix the
+//! engine did not declare ([`MockAnthropic::expect_bust`]), is answered with a 400 and consumes no scripted reply. Every such
+//! refusal is recorded ([`MockAnthropic::cache_violations`]), and dropping the mock with one fails the test.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::cache_invariant;
 use crate::request_shape;
 
 /// What the mock answers to one request.
@@ -53,6 +57,21 @@ pub enum Reply {
         /// The pause before each text delta.
         chunk_delay: Duration,
     },
+    /// A thinking block (its text, then its signature) followed by a text block: a reasoning model's answer.
+    Thinking {
+        /// The thinking text, streamed in two `thinking_delta`s.
+        thinking: String,
+        /// The signature the API returns with the thinking block; the engine must send it back unchanged.
+        signature: String,
+        /// The text block after the thinking block.
+        text: String,
+    },
+}
+
+/// The last request of one session: its number (1-based, in arrival order) and its body.
+struct Earlier {
+    number: usize,
+    body: Value,
 }
 
 #[derive(Default)]
@@ -62,38 +81,24 @@ struct State {
     exhausted: usize,
     requests: Vec<Value>,
     headers: Vec<Vec<(String, String)>>,
-    /// The body of the request before the current one, for the cache accounting.
-    previous: Option<Value>,
+    /// The last request of each session (see [`session_key`]): the base of the invariant and of the cache accounting.
+    sessions: HashMap<String, Earlier>,
+    /// The busts the test declared, in order; each is consumed by the next request that has an earlier one in its session.
+    declared: VecDeque<String>,
+    /// The invariant violations refused so far, as the 400 message names them.
+    violations: Vec<String>,
     /// What the mock reported as reused and as freshly written tokens, per request.
     cache: Vec<(u64, u64)>,
 }
 
-/// The parts a cache reads in cache order: the tools, the system prompt, then one part per message. Cache markers are
-/// not content, so they are dropped at every depth (a `cache_control` that moves to the newest message must not look
-/// like a change).
-fn cache_parts(body: &Value) -> Vec<String> {
-    let mut parts = vec![
-        without_markers(body.get("tools").unwrap_or(&Value::Null)).to_string(),
-        without_markers(body.get("system").unwrap_or(&Value::Null)).to_string(),
-    ];
-    for message in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
-        parts.push(without_markers(message).to_string());
-    }
-    parts
-}
-
-/// `value` without every `cache_control` key.
-fn without_markers(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "cache_control")
-                .map(|(key, item)| (key.clone(), without_markers(item)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(without_markers).collect()),
-        other => other.clone(),
-    }
+/// The session a request belongs to: the session affinity header the engine sends when its provider asks for one, else the
+/// mock as a whole (one session, as the engine sends no session id in the body).
+fn session_key(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name == "x-session-affinity" || name == "x-session-id")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
 }
 
 /// About four characters per token, as the engine estimates.
@@ -101,24 +106,65 @@ fn tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4)
 }
 
+/// The `(cache_read, cache_creation)` tokens of `body` after `earlier`: every unit of the earlier request that is unchanged is
+/// read from the cache, and the units from the first change on are written. A first request of a session shares nothing,
+/// so all of it is a write.
+fn cache_usage(earlier: Option<&Value>, body: &Value) -> (u64, u64) {
+    let units = cache_invariant::cache_units(body);
+    let read: u64 = earlier.map_or(0, |prev| {
+        cache_invariant::cache_units(prev)
+            .iter()
+            .zip(&units)
+            .take_while(|(old, new)| old == new)
+            .map(|(old, _)| tokens(old))
+            .sum()
+    });
+    let written = units.iter().map(|unit| tokens(unit)).sum::<u64>().saturating_sub(read);
+    (read, written)
+}
+
 impl State {
-    /// The `(cache_read, cache_creation)` tokens of `body`: every part of the previous request that is unchanged is
-    /// read from the cache, and the parts from the first change on are written. A first request (or a different
-    /// conversation) shares nothing, so all of it is a write.
-    fn cache_usage(&mut self, body: &Value) -> (u64, u64) {
-        let parts = cache_parts(body);
-        let previous = self.previous.as_ref().map(cache_parts);
-        let read = previous.as_ref().map_or(0, |prev| {
-            prev.iter()
-                .zip(&parts)
-                .take_while(|(old, new)| old == new)
-                .map(|(old, _)| tokens(old))
-                .sum()
-        });
-        let written = parts.iter().map(|part| tokens(part)).sum::<u64>().saturating_sub(read);
-        self.previous = Some(body.clone());
-        self.cache.push((read, written));
-        (read, written)
+    /// Admits one request: its shape, then the invariant against the previous request of its session. A request the API would
+    /// refuse, or one that moves the prefix without a declared bust, is recorded and answered with its 400 message; a refused
+    /// shape is recorded but leaves the session as it was.
+    fn admit(&mut self, headers: &[(String, String)], body: Value) -> Result<(Reply, (u64, u64)), String> {
+        if let Err(message) = request_shape::check(&body) {
+            self.requests.push(body);
+            self.headers.push(headers.to_vec());
+            return Err(message);
+        }
+        let number = self.requests.len() + 1;
+        let key = session_key(headers);
+        let earlier = self.sessions.get(&key);
+        let usage = cache_usage(earlier.map(|e| &e.body), &body);
+        let verdict = match earlier {
+            // A declared bust is consumed by the request it is declared for, whether or not the prefix moved.
+            Some(earlier) => {
+                let declared = self.declared.pop_front().is_some();
+                match cache_invariant::check_pair(earlier.number, &earlier.body, number, &body) {
+                    Err(why) if !declared => Err(why),
+                    _ => Ok(()),
+                }
+            }
+            None => Ok(()),
+        };
+        self.cache.push(usage);
+        self.sessions.insert(
+            key,
+            Earlier {
+                number,
+                body: body.clone(),
+            },
+        );
+        self.requests.push(body);
+        self.headers.push(headers.to_vec());
+        match verdict {
+            Ok(()) => Ok((self.next_reply(), usage)),
+            Err(why) => {
+                self.violations.push(why.clone());
+                Err(why)
+            }
+        }
     }
 }
 
@@ -213,8 +259,50 @@ impl MockAnthropic {
         self.lock().cache.clone()
     }
 
+    /// Declares that the next request of a session may move its cached prefix (a compaction rewrites the history, a model
+    /// switch or a settings change busts it). The declaration covers that one request, and only that one: a declaration no
+    /// request consumes is a violation too.
+    pub fn expect_bust(&self, reason: &str) {
+        self.lock().declared.push_back(reason.to_owned());
+    }
+
+    /// Declares that the next request of a session starts a new conversation (a `/new`, a print run with `--no-session`, a
+    /// subagent child, a second process with its own session). It is not compared with the request before it. Call it
+    /// after the last request of the previous conversation and before the first one of the new conversation.
+    pub fn new_session(&self) {
+        self.lock().declared.push_back("a new conversation".to_owned());
+    }
+
+    /// The prompt-cache violations refused so far, in order: each names the request, the message, the block and the first
+    /// differing bytes. Dropping the mock with one (or with a declaration no request consumed) fails the test.
+    pub fn cache_violations(&self) -> Vec<String> {
+        let st = self.lock();
+        let mut all = st.violations.clone();
+        all.extend(
+            st.declared
+                .iter()
+                .map(|reason| format!("declared {reason:?} was never reached by a request")),
+        );
+        all
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for MockAnthropic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let violations = self.cache_violations();
+        assert!(
+            violations.is_empty(),
+            "the prompt cache invariant broke ({} violation(s)); see docs/engine/CACHE-INVARIANT.md:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
     }
 }
 
@@ -235,16 +323,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>) {
     let answer = {
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
         // A body the API would refuse consumes no scripted reply: the request was not answered.
-        let answer = match request_shape::check(&body) {
-            Ok(()) => {
-                let usage = st.cache_usage(&body);
-                Ok((st.next_reply(), usage))
-            }
-            Err(message) => Err(message),
-        };
-        st.requests.push(body);
-        st.headers.push(headers);
-        answer
+        st.admit(&headers, body)
     };
     let _ = match answer {
         Ok((reply, usage)) => respond(&mut sock, &reply, usage).await,
@@ -325,6 +404,11 @@ async fn respond(sock: &mut TcpStream, reply: &Reply, usage: (u64, u64)) -> std:
             .await
         }
         Reply::Slow { text, chunk_delay } => stream_slow(sock, text, *chunk_delay, usage).await,
+        Reply::Thinking {
+            thinking,
+            signature,
+            text,
+        } => sock.write_all(&sse(&thinking_events(thinking, signature, text, usage))).await,
     }
 }
 
@@ -370,6 +454,28 @@ fn text_events(text: &str, usage: (u64, u64)) -> Vec<String> {
         events.push(block_delta(0, &json!({"type": "text_delta", "text": piece})));
     }
     events.push(block_stop(0));
+    events.extend(message_end("end_turn"));
+    events
+}
+
+fn thinking_events(thinking: &str, signature: &str, text: &str, usage: (u64, u64)) -> Vec<String> {
+    let mut events = vec![
+        message_start(usage),
+        block_start(0, &json!({"type": "thinking", "thinking": "", "signature": ""})),
+    ];
+    for piece in halves(thinking) {
+        events.push(block_delta(0, &json!({"type": "thinking_delta", "thinking": piece})));
+    }
+    events.push(block_delta(
+        0,
+        &json!({"type": "signature_delta", "signature": signature}),
+    ));
+    events.push(block_stop(0));
+    events.push(block_start(1, &json!({"type": "text", "text": ""})));
+    for piece in halves(text) {
+        events.push(block_delta(1, &json!({"type": "text_delta", "text": piece})));
+    }
+    events.push(block_stop(1));
     events.extend(message_end("end_turn"));
     events
 }

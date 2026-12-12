@@ -120,7 +120,40 @@ fn apply_edit(messages: Vec<Message>, replacement: Option<&Value>) -> Vec<Messag
         .collect()
 }
 
-/// The model messages of the context entries (the newest compaction first, if any), context edits applied.
+/// The messages the model sees after the entries `path` (the active path up to some point, from the root): what
+/// [`crate::Session::build_context`] builds for the whole path, computed for a prefix of it. A resume uses it for the
+/// conversation as it stood at each earlier point (the message count of a tool change, see `spidair-types`' `ToolLoads`).
+pub fn messages_of_path(path: &[Entry]) -> Vec<Message> {
+    // The last compaction starts the context: its summary, then the kept entries before it (from its first kept entry),
+    // then every entry after it. Without a compaction, every entry.
+    let (positions, kept_before): (Vec<usize>, usize) =
+        match path.iter().rposition(|entry| matches!(entry, Entry::Compaction(_))) {
+            None => ((0..path.len()).collect(), 0),
+            Some(c) => {
+                let Entry::Compaction(compaction) = &path[c] else {
+                    unreachable!("rposition found a compaction");
+                };
+                let start = path[..c]
+                    .iter()
+                    .position(|entry| entry.id() == compaction.first_kept_entry_id);
+                let kept: Vec<usize> = start.map_or_else(Vec::new, |s| (s..c).collect());
+                let positions = std::iter::once(c)
+                    .chain(kept.iter().copied())
+                    .chain(c + 1..path.len())
+                    .collect();
+                (positions, kept.len())
+            }
+        };
+    let mut entries: Vec<&Entry> = positions.iter().map(|&p| &path[p]).collect();
+    let mut i = 0;
+    entries.retain(|e| {
+        i += 1;
+        let in_kept = (2..=kept_before + 1).contains(&i);
+        !(in_kept && matches!(e, Entry::Message(m) if matches!(m.message, Message::System(_))))
+    });
+    project(&entries)
+}
+
 pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
     let edits: HashMap<&str, Option<&Value>> = entries
         .iter()
@@ -305,5 +338,61 @@ mod tests {
                 "toolsAdded": [{"name": "bash"}, {"name": "edit"}]})
         );
         assert!(current_system_message(&msgs[1..2]).is_none());
+    }
+
+    fn message_entry(id: &str, role: &str, text: &str) -> Entry {
+        entry(json!({"type": "message", "id": id, "parentId": null, "timestamp": "",
+            "message": {"role": role, "content": text, "timestamp": 1}}))
+    }
+
+    #[test]
+    fn a_compaction_starts_the_context_with_its_summary_then_the_kept_entries_then_the_rest() {
+        // The system turn before the compaction is kept too, but a kept system turn is not part of the context.
+        let path = [
+            message_entry("sys", "system", "instructions"),
+            message_entry("u1", "user", "kept"),
+            entry(
+                json!({"type": "compaction", "id": "c", "parentId": null, "timestamp": "", "summary": "earlier",
+                "firstKeptEntryId": "sys", "tokensBefore": 1}),
+            ),
+            message_entry("u2", "user", "after"),
+        ];
+        let out = messages_of_path(&path);
+        let texts: Vec<Value> = out.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[0]["summary"], json!("earlier"));
+        assert_eq!(texts[1]["content"], json!("kept"));
+        assert_eq!(texts[2]["content"], json!("after"));
+    }
+
+    #[test]
+    fn the_kept_range_starts_at_its_first_kept_entry_and_drops_the_system_turns_in_it() {
+        let path = [
+            message_entry("u0", "user", "first"),
+            message_entry("sys", "system", "instructions"),
+            entry(
+                json!({"type": "compaction", "id": "c", "parentId": null, "timestamp": "", "summary": "earlier",
+                "firstKeptEntryId": "u0", "tokensBefore": 1}),
+            ),
+            message_entry("u2", "user", "after"),
+        ];
+        let out = messages_of_path(&path);
+        let texts: Vec<Value> = out.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[0]["summary"], json!("earlier"));
+        assert_eq!(texts[1]["content"], json!("first"));
+        assert_eq!(texts[2]["content"], json!("after"));
+    }
+
+    #[test]
+    fn without_a_compaction_every_entry_of_the_path_is_context_in_order() {
+        let path = [
+            message_entry("sys", "system", "instructions"),
+            message_entry("u1", "user", "first"),
+            message_entry("u2", "user", "second"),
+        ];
+        let out = messages_of_path(&path);
+        assert_eq!(out.len(), 3);
+        assert_eq!(serde_json::to_value(&out[2]).unwrap()["content"], json!("second"));
     }
 }

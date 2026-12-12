@@ -10,18 +10,19 @@ use spidair_usage::{AntigravityCredential, AntigravityLogin, Status, UsageServic
 
 use crate::google_oauth as g;
 
-/// The usage service of an agent dir.
-pub(crate) fn service(agent_dir: &Path) -> Arc<UsageService> {
+/// The usage service of an agent dir. `Err` when the HTTP client cannot be built.
+pub(crate) fn service(agent_dir: &Path) -> Result<Arc<UsageService>, reqwest::Error> {
     let auth = agent_dir.join("auth.json");
+    let client = spidair_http::client()?;
     let login = StoredLogin {
-        client: reqwest::Client::new(),
+        client: client.clone(),
         endpoints: g::Endpoints::default(),
         store: auth.clone(),
     };
-    Arc::new(
-        UsageService::new(reqwest::Client::new(), auth, Some(agent_dir.join("usage-cache.json")))
+    Ok(Arc::new(
+        UsageService::new(client, auth, Some(agent_dir.join("usage-cache.json")))
             .with_antigravity_login(Arc::new(login)),
-    )
+    ))
 }
 
 /// The stored Antigravity login, refreshed as the provider refreshes it ([`g::fresh_login`], under the store's lock).

@@ -1,5 +1,8 @@
-# Nightly checks on the default branch: never blocking (no job here is a required check). Only what is cheap enough for a
-# scheduled run: `gate.sh full` on Linux (the same gate as ci.yml's test-linux, on the day's main), and the RustSec audit.
+# Nightly checks on the default branch: never blocking (no job here is a required check). What runs: `gate.sh full` on Linux
+# (the same gate as ci.yml's test-linux, on the day's main), the RustSec audit, the security scans (security.yml, the file every
+# pull request runs), and the release's archive build and smoke tests (archive.yml, the file release.yml calls: both archives,
+# each unpacked on its own OS and run by the golden path with the mock model). Nothing here creates a release or writes to the
+# repository: the archive job grants no contents write.
 # Mutation testing (`gate.sh nightly`), Miri, fuzzing and the slow Windows tests run on the maintainer's machines, not here.
 name: nightly
 
@@ -27,11 +30,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
@@ -60,7 +63,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -72,3 +75,18 @@ jobs:
       - name: cargo audit (the advisory database is fetched fresh)
         working-directory: engine
         run: cargo audit
+
+  security:
+    name: security (zizmor, gitleaks)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+
+  archive:
+    name: archives and smoke tests (archive.yml, the release's build, creates nothing)
+    # archive.yml's jobs need these: contents read, the Sigstore identity and the attestation store (no contents write).
+    permissions:
+      contents: read
+      id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
+      attestations: write  # stores the build provenance as attestations of this repository
+    uses: ./.github/workflows/archive.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)

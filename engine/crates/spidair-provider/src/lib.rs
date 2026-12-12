@@ -22,6 +22,7 @@ mod native_tools;
 mod openai;
 mod overflow;
 mod prefix;
+mod refusal;
 pub mod sse;
 mod stats;
 mod strict;
@@ -39,6 +40,7 @@ pub use expiry::{
 };
 pub use http::MAX_RETRIES;
 pub use overflow::is_context_overflow;
+pub use refusal::set_refusal_log_hook;
 pub use stats::{CacheStat, CacheStats, CacheTotals, CacheUsage, RECENT};
 
 /// Credentials for a provider.
@@ -109,9 +111,7 @@ fn client() -> Result<reqwest::Client> {
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let built = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
+    let built = spidair_http::build_client(|builder| builder.connect_timeout(Duration::from_secs(30)))
         .map_err(|e| Error::Config(format!("http client: {e}")))?;
     Ok(CLIENT.get_or_init(|| built).clone())
 }

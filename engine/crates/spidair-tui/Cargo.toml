@@ -15,7 +15,6 @@ spidair-types.workspace = true
 spidair-anim.workspace = true
 spidair-text.workspace = true
 spidair-ask.workspace = true
-spidair-homelab.workspace = true
 spidair-subagents.workspace = true
 spidair-proctree.workspace = true
 spidair-session.workspace = true

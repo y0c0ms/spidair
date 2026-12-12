@@ -164,6 +164,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             thinking: cfg.thinking,
             max_tokens: cfg.max_tokens,
             session_id: cfg.session_id.clone(),
+            tool_loads: cfg.tool_loads.clone(),
             ..StreamRequest::new(cfg.model.clone())
         };
         (req, st.messages.clone(), cfg.provider.clone(), cfg.context_hook.clone())

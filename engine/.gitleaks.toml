@@ -1,20 +1,18 @@
-# gitleaks for the lint job of ci.yml: gitleaks dir --config engine/.gitleaks.toml --redact --exit-code 1 .
-# The scan covers the checkout as published (the tree, not its history: the public repository starts from one snapshot).
+# gitleaks for the security job (.github/workflows/security.yml): gitleaks dir and gitleaks git, --config engine/.gitleaks.toml.
+# The scans cover the repository as published: its tree, and its full history (the public repository starts from one
+# snapshot, and every later commit is scanned too). Production code carries no allowlist entry: a flagged value in a
+# source file is either changed or marked on its own line with `gitleaks:allow` and the reason (redact.rs and tab.rs
+# test lines). The entries below are whole test files and recorded fixtures, each named by what it holds.
 title = "spidair"
 
 [extend]
 useDefault = true
 
-# Redaction tests need key-shaped strings; the public copy replaces each one by a fake of the same shape (public-export).
+# The Gemini answer page is a recorded fixture: its citation markup and the page metadata key name (BardVeMetadataKey,
+# not a credential) are what the search tab parses.
 [[allowlists]]
-description = "redaction tests: key-shaped test values, not credentials"
-paths = ['''(^|/)crates/spidair-guard/src/redact\.rs$''']
-rules = ["generic-api-key"]
-
-# The name of Google's page metadata field (BardVeMetadataKey), not a credential: the Gemini search tab reads it.
-[[allowlists]]
-description = "Gemini page metadata key name, in the parser and its fixture"
-paths = ['''(^|/)crates/spidair-search/src/gemini/tab\.rs$''', '''(^|/)crates/spidair-search/tests/fixtures/gemini/answer-grounded\.html$''']
+description = "Gemini answer fixture: a recorded page (citation markup and the page metadata key name)"
+paths = ['''(^|/)crates/spidair-search/tests/fixtures/gemini/answer-grounded\.html$''']
 rules = ["generic-api-key"]
 
 # The extension test fixtures below carry key-shaped text on purpose (a detector input) or words the rules read as a

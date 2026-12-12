@@ -82,7 +82,9 @@ pub fn tools(cfg: SearchConfig) -> Vec<Arc<dyn Tool>> {
 
 /// What both tools share.
 struct Shared {
-    client: reqwest::Client,
+    /// The shared client for `DuckDuckGo`, Parallel, `SearXNG` and the codex tool. Its build error, if any, is reported by
+    /// the search that needs it.
+    client: Result<reqwest::Client, String>,
     /// The `fetch_content` client, guarded by `ssrf_allow`. Its build error, if any, is reported by the tool.
     fetch_client: Result<reqwest::Client, String>,
     ssrf_allow: Vec<Cidr>,
@@ -152,13 +154,9 @@ impl Shared {
             ddg_state: ddg_state::path(&cfg.agent_dir),
             log_dir: (!cfg.agent_dir.as_os_str().is_empty()).then(|| cfg.agent_dir.clone()),
             gemini: Arc::new(GeminiPool::new(&cfg)),
-            client: reqwest::Client::builder()
-                .user_agent(ddg::USER_AGENT)
-                .build()
-                .unwrap_or_default(),
-            fetch_client: ssrf::guarded_builder(cfg.ssrf_allow_ranges.clone())
-                .user_agent(ddg::USER_AGENT)
-                .build()
+            client: spidair_http::build_client(|builder| builder.user_agent(ddg::USER_AGENT))
+                .map_err(|e| e.to_string()),
+            fetch_client: ssrf::guarded_client(&cfg.ssrf_allow_ranges, |builder| builder.user_agent(ddg::USER_AGENT))
                 .map_err(|e| e.to_string()),
             ssrf_allow: cfg.ssrf_allow_ranges,
             searxng_url: Mutex::new(cfg.searxng_url),
@@ -227,9 +225,12 @@ impl Shared {
         match provider {
             Provider::Searxng => self.searxng(query).await.map_err(|e| named(provider, &e)),
             Provider::DuckDuckGo => self.duckduckgo(query).await,
-            Provider::Parallel => parallel::search(&self.client, &self.parallel_url, query)
-                .await
-                .map_err(|e| named(provider, &e)),
+            Provider::Parallel => {
+                let client = self.client.as_ref()?;
+                parallel::search(client, &self.parallel_url, query)
+                    .await
+                    .map_err(|e| named(provider, &e))
+            }
         }
     }
 
@@ -238,7 +239,8 @@ impl Shared {
     async fn duckduckgo(&self, query: &str) -> Result<Vec<Hit>, String> {
         self.ddg_pace().await?;
         let id = Provider::DuckDuckGo.id();
-        match ddg::search(&self.client, &self.ddg_url, query).await {
+        let client = self.client.as_ref()?;
+        match ddg::search(client, &self.ddg_url, query).await {
             Ok(hits) if !hits.is_empty() => {
                 self.ddg_update(ddg_state::record_success);
                 Ok(hits)
@@ -277,7 +279,11 @@ impl Shared {
 
     /// One `SearXNG` request at `url`, with the configured headers.
     async fn searxng_at(&self, url: &str, query: &str) -> Result<Vec<Hit>, SearchError> {
-        searxng::search(&self.client, url, query, self.searxng_timeout, &self.searxng_headers).await
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|e| SearchError::Http(format!("http client: {e}")))?;
+        searxng::search(client, url, query, self.searxng_timeout, &self.searxng_headers).await
     }
 
     /// The `SearXNG` address to use: while it names the local browser search server, the port that server advertises

@@ -325,7 +325,8 @@ fn gateway(env: &Env) -> String {
 async fn upload_bundle(gateway: &str, bundle: &Bundle) -> Result<String, String> {
     let boundary = format!("----spidair-{}", bundle.id);
     let body = multipart(&bundle.files, &boundary);
-    let response = reqwest::Client::new()
+    let client = spidair_http::client().map_err(|e| e.to_string())?;
+    let response = client
         .post(format!("{gateway}/v1/bug-reports"))
         .header(
             reqwest::header::CONTENT_TYPE,

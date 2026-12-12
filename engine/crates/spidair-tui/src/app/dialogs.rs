@@ -195,8 +195,9 @@ impl App {
         }
     }
 
-    /// A prompt-cache bust: a warning toast, and a warning line in the transcript that stays after the toast fades.
-    fn cache_bust(&mut self, text: &str, now: Instant) {
+    /// A warning: a toast, and a warning line in the transcript that stays after the toast fades (a prompt-cache bust,
+    /// or a notice the host sends once).
+    fn warning_notice(&mut self, text: &str, now: Instant) {
         self.widgets.notify(text, Level::Warning, now);
         self.transcript.push_note(text, Token::Warning, now);
     }
@@ -223,7 +224,7 @@ impl App {
         self.drop_abandoned_inputs();
         match req {
             UiRequest::Notify { text, level } => self.widgets.notify(text, level, now),
-            UiRequest::CacheBust { text } => self.cache_bust(&text, now),
+            UiRequest::CacheBust { text } | UiRequest::Notice { text } => self.warning_notice(&text, now),
             UiRequest::Select { title, items, reply } => {
                 self.push_dialog(Dialog::Select(Select::new(title, items)), Reply::Select(reply));
             }

@@ -449,7 +449,7 @@ mod tests {
                 self.gone.display().to_string(),
                 entry("claude", "c-gone", "", 1_799_999_940.0),
             );
-            serde_json::json!({"sources": sources, "shares": {"c-gone": ["HomelabTeam"]}}).to_string()
+            serde_json::json!({"sources": sources, "shares": {"c-gone": ["TeamAlpha"]}}).to_string()
         }
     }
 

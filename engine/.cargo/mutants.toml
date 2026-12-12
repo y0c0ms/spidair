@@ -28,4 +28,29 @@ exclude_re = [
     # Session::catch_up: when no record was added and the leaf was at the end, the leaf is already the last record,
     # so assigning it again changes nothing.
     'session\.rs:\d+:41: replace > with >= in Session::catch_up',
+    # uuid_bytes: the `|` operands share no bit (0x70 with a 4-bit value, 0x80 with a 6-bit value, and an even byte
+    # with bit 0), so `^` gives the same byte.
+    'session_id\.rs:.*replace \| with \^ in uuid_bytes',
+    # messages_of_path: the chain starts with the compaction (`c`) and then runs from `c * 1`, repeating it; project()
+    # skips every compaction after the first entry, so the repeat changes nothing.
+    'context\.rs:143:30: replace \+ with \* in messages_of_path',
+    # context_edit_follows_usage: a record is an usable assistant or a context edit or compaction, never both, so the
+    # two positions never coincide and `>` and `>=` agree.
+    'session\.rs:902:72: replace > with >= in Session::context_edit_follows_usage',
+    # context_of: the chain repeats the compaction (`c * 1` = `c`); project() skips every compaction after the first
+    # entry, so the repeat changes nothing (as messages_of_path).
+    'session\.rs:973:30: replace \+ with \* in Session::context_of',
+    # Session::load: pending lines exist only before the file is created, and disk_len is 0 until then (flush adds the
+    # pending length to it and clears the pending), so `off - disk_len` and `off + disk_len` are the same offset.
+    'session\.rs:815:55: replace - with \+ in Session::load',
+    # anthropic.rs messages(): the message counter `i += results.len()` (ToolResult arm, line 425) as `-=` or `*=`, and
+    # `i += 1` (line 429) as `*=`, do not advance `i`: the loop pushes a message per pass and does not end. Locally a
+    # test process of the `-=` or `*=` variant of line 425 grew past 2.5 GB within 7 s (killed by a watchdog), the `*=`
+    # variant of line 429 ran 214 s past its timeout with the same growth, and in the runs the shard lost its runner
+    # (provider shard 0/10: 48939562594, 48951607398 attempts 1 and 2, 48969275847 attempt 1). Run 48960178432 ran the
+    # same mutants to TIMEOUT and survived, so the loss is intermittent. Not run, not counted. The `-=` of line 429 is
+    # caught at once (underflow) and stays in the run.
+    'anthropic\.rs:425:19: replace \+= with -=',
+    'anthropic\.rs:425:19: replace \+= with \*=',
+    'anthropic\.rs:429:11: replace \+= with \*=',
 ]

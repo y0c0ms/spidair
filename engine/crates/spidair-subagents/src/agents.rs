@@ -365,6 +365,18 @@ pub fn with_always(defs: &mut [AgentDef], always: &[&str]) {
     }
 }
 
+/// Gives every definition that has `bash` the `job` tool too. A bash command that runs past 30 s moves to the background
+/// and its result arrives later; `job` is the only way to wait for it, so a child with `bash` and no `job` ends its run
+/// with its build still going. The vendored agent files cannot name `job` themselves (they are the pi-subagents package's
+/// files, kept byte-identical), so the engine adds it.
+pub fn with_job_for_bash(defs: &mut [AgentDef]) {
+    for tools in defs.iter_mut().filter_map(|d| d.tools.as_mut()) {
+        if tools.iter().any(|t| t == "bash") && !tools.iter().any(|t| t == "job") {
+            tools.push("job".to_owned());
+        }
+    }
+}
+
 /// Finds an agent by name, or by one of its aliases (frontmatter `aliases:`); a definition with that name wins over an
 /// alias of another one.
 ///
@@ -986,5 +998,50 @@ mod tests {
             problems.contains(&"agent tools: lead: tool reuse_scout is not in the Rust engine; dropped".to_owned()),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn an_agent_with_bash_gets_job_and_one_without_does_not() {
+        let mut defs = vec![
+            AgentDef {
+                name: "worker".into(),
+                tools: Some(vec!["read".into(), "bash".into()]),
+                ..AgentDef::default()
+            },
+            AgentDef {
+                name: "researcher".into(),
+                tools: Some(vec!["read".into(), "web_search".into()]),
+                ..AgentDef::default()
+            },
+            AgentDef {
+                name: "lead".into(),
+                tools: Some(vec!["bash".into(), "job".into()]),
+                ..AgentDef::default()
+            },
+            AgentDef {
+                name: "default".into(),
+                tools: None,
+                ..AgentDef::default()
+            },
+        ];
+        with_job_for_bash(&mut defs);
+        let tools = |i: usize| defs[i].tools.clone().unwrap();
+        assert_eq!(tools(0), ["read", "bash", "job"]);
+        assert_eq!(tools(1), ["read", "web_search"]);
+        assert_eq!(tools(2), ["bash", "job"], "not twice");
+        assert!(defs[3].tools.is_none(), "the default set is left alone");
+    }
+
+    #[test]
+    fn the_builtin_worker_resolves_with_job() {
+        let (mut defs, errors) = builtin::definitions();
+        assert!(errors.is_empty(), "{errors:?}");
+        resolve_tools(&mut defs, ENGINE_TOOLS);
+        with_job_for_bash(&mut defs);
+        for name in ["worker", "delegate", "scout"] {
+            let def = defs.iter().find(|d| d.name == name).unwrap();
+            let tools = def.tools.as_ref().unwrap();
+            assert!(tools.iter().any(|t| t == "job"), "{name}: {tools:?}");
+        }
     }
 }

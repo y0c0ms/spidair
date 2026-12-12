@@ -5,7 +5,7 @@
 //! instead, as Pi does for the launcher ([`prompt_listing`]).
 //!
 //! Skill folders are chosen at run time, never from the build tree, and are the launcher's (`findSkillDirs` in
-//! `bin/spidair.mjs`): the package root's `skills/` and its `skills-homelab/` in homelab mode, so a checkout or an
+//! `bin/spidair.mjs`): the package root's `skills/` and its `skills-cluster/` in cluster mode, so a checkout or an
 //! install holds them. `skillInject.dirs` replaces them when set.
 
 use std::fs;
@@ -27,7 +27,7 @@ pub(crate) struct Skills {
 
 impl Skills {
     /// The run's skills when injection is on; None when it is off. `cwd` is the run's working directory, `root` the
-    /// package root that holds `skills/` and `skills-homelab/` ([`package_root`]).
+    /// package root that holds `skills/` and `skills-cluster/` ([`package_root`]).
     pub(crate) fn for_run(env: &Env, cwd: &Path, root: Option<&Path>) -> Option<Self> {
         if !enabled(env) {
             return None;
@@ -74,7 +74,7 @@ fn skill_of(details: Option<&Value>) -> Option<&str> {
 
 /// The package root: the directory that holds `config/`, found through the config file the engine reads
 /// (`discovery::locate`: `SPIDAIR_CONFIG`, else `config/spidair.config.json` above the binary). It is what the
-/// launcher's `ROOT` is to Node, which takes `<ROOT>/skills` and `<ROOT>/skills-homelab`.
+/// launcher's `ROOT` is to Node, which takes `<ROOT>/skills` and `<ROOT>/skills-cluster`.
 ///
 /// None when no such file is found, or when the one found is not a `config/` file (the user config in
 /// `~/.config/spidair`): a bare install with no checkout has no shipped skills, and `skillInject.dirs` is the way to
@@ -104,7 +104,7 @@ pub(crate) fn prompt_listing(env: &Env, cwd: &Path, root: Option<&Path>) -> Opti
 }
 
 /// The skill folders in load order, as the launcher picks them: `skillInject.dirs` (relative ones under the cwd) when
-/// set, replacing the defaults; else the package root's `skills/`, then its `skills-homelab/` in homelab mode. No
+/// set, replacing the defaults; else the package root's `skills/`, then its `skills-cluster/` in cluster mode. No
 /// other folder: Node starts Pi with `--no-skills`, so neither the agent dir's `skills/` nor the project's
 /// `.spidair/skills/` is loaded.
 fn skill_dirs(env: &Env, cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
@@ -123,8 +123,8 @@ fn skill_dirs(env: &Env, cwd: &Path, root: Option<&Path>) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut dirs = vec![root.join("skills")];
-    if homelab(env, cwd) {
-        dirs.push(root.join("skills-homelab"));
+    if cluster(env, cwd) {
+        dirs.push(root.join("skills-cluster"));
     }
     dirs
 }
@@ -140,23 +140,23 @@ fn inject_setting(env: &Env, field: &str) -> Option<Value> {
     user.or_else(|| namespace(&config_path(env), "skillInject")?.remove(field))
 }
 
-/// Homelab mode: `SPIDAIR_SKILLS=homelab`, `skills.homelab` true, or the working directory inside a homelab path.
-fn homelab(env: &Env, cwd: &Path) -> bool {
-    if env.get("SPIDAIR_SKILLS").as_deref() == Some("homelab") {
+/// Cluster mode: `SPIDAIR_SKILLS=cluster`, `skills.cluster` true, or the working directory inside a cluster path.
+fn cluster(env: &Env, cwd: &Path) -> bool {
+    if env.get("SPIDAIR_SKILLS").as_deref() == Some("cluster") {
         return true;
     }
     let skills = namespace(&config_path(env), "skills").unwrap_or_default();
-    if skills.get("homelab") == Some(&Value::Bool(true)) {
+    if skills.get("cluster") == Some(&Value::Bool(true)) {
         return true;
     }
-    let paths: Vec<PathBuf> = match skills.get("homelabPaths").and_then(Value::as_array) {
+    let paths: Vec<PathBuf> = match skills.get("clusterPaths").and_then(Value::as_array) {
         Some(list) => list.iter().filter_map(Value::as_str).map(PathBuf::from).collect(),
         None => Vec::new(),
     };
     paths.iter().any(|base| cwd.starts_with(base))
 }
 
-/// The config file for the defaults and the homelab settings: `SPIDAIR_CONFIG`, else `~/.config/spidair/config.json`.
+/// The config file for the defaults and the cluster settings: `SPIDAIR_CONFIG`, else `~/.config/spidair/config.json`.
 /// A missing file is no config.
 pub(crate) fn config_path(env: &Env) -> PathBuf {
     env.get("SPIDAIR_CONFIG")
@@ -239,8 +239,8 @@ mod tests {
     const LAB: &str = "Reach cluster nodes with kubectl, SSH, sudo and k3s API tokens.";
 
     /// A package root as the launcher has one: `config/spidair.config.json`, the `bin/spidair` the engine finds it
-    /// by, `skills/` (always loaded, installed skills land here) and `skills-homelab/`. The working directory is
-    /// outside it, at a path that is no homelab path.
+    /// by, `skills/` (always loaded, installed skills land here) and `skills-cluster/`. The working directory is
+    /// outside it, at a path that is no cluster path.
     struct Fixture {
         dir: tempfile::TempDir,
         root: PathBuf,
@@ -259,7 +259,7 @@ mod tests {
             fs::create_dir_all(&cwd).expect("cwd");
             fillers(&root.join("skills"));
             skill(&root.join("skills"), "user-skill", "user-skill", USER);
-            skill(&root.join("skills-homelab"), "lab-skill", "lab-skill", LAB);
+            skill(&root.join("skills-cluster"), "lab-skill", "lab-skill", LAB);
             Self {
                 exe: root.join("bin").join("spidair"),
                 config,
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dirs_are_the_package_roots_skills_then_homelab_at_run_time() {
+    fn the_dirs_are_the_package_roots_skills_then_cluster_at_run_time() {
         let fx = Fixture::new();
         let env = fx.with_injection();
         let run = Skills::for_run(&env, &fx.cwd, Some(fx.root()));
@@ -308,11 +308,11 @@ mod tests {
         assert_eq!(
             injected(run.as_ref(), LAB),
             None,
-            "homelab is off: its skills are not loaded"
+            "cluster is off: its skills are not loaded"
         );
 
         let lab_env = fx.env(vec![
-            ("SPIDAIR_SKILLS", "homelab".to_owned()),
+            ("SPIDAIR_SKILLS", "cluster".to_owned()),
             (
                 "SPIDAIR_USER_SETTINGS",
                 fx.dir.path().join("user.json").display().to_string(),
@@ -386,10 +386,10 @@ mod tests {
             9,
             "the fillers and one skill: {listing}"
         );
-        assert!(!listing.contains("lab-skill"), "homelab is off: {listing}");
+        assert!(!listing.contains("lab-skill"), "cluster is off: {listing}");
 
-        // Homelab mode adds the homelab folder to the listing.
-        let lab_env = fx.env(vec![("SPIDAIR_SKILLS", "homelab".to_owned())]);
+        // Cluster mode adds the cluster folder to the listing.
+        let lab_env = fx.env(vec![("SPIDAIR_SKILLS", "cluster".to_owned())]);
         let listing = prompt_listing(&lab_env, &fx.cwd, Some(fx.root())).expect("a listing");
         assert!(listing.contains("<name>lab-skill</name>"), "{listing}");
 
@@ -443,31 +443,31 @@ mod tests {
     }
 
     #[test]
-    fn homelab_follows_the_env_the_config_and_the_cwd() {
+    fn cluster_follows_the_env_the_config_and_the_cwd() {
         let dir = tempfile::TempDir::new().expect("tmp");
         let root = dir.path();
         let plain = write_json(root, "plain.json", "{}");
-        let on = write_json(root, "on.json", r#"{"skills":{"homelab":true}}"#);
-        let lab = write_json(root, "lab.json", r#"{"skills":{"homelabPaths":["/srv/lab"]}}"#);
+        let on = write_json(root, "on.json", r#"{"skills":{"cluster":true}}"#);
+        let lab = write_json(root, "lab.json", r#"{"skills":{"clusterPaths":["/srv/lab"]}}"#);
         let at = |cfg: &Path, vars: &[(&str, &str)]| {
             let mut all = vec![("SPIDAIR_CONFIG".to_owned(), cfg.display().to_string())];
             all.extend(vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
             Env::fixed(all)
         };
-        assert!(!homelab(&at(&plain, &[]), Path::new("/tmp")));
-        assert!(homelab(
-            &at(&plain, &[("SPIDAIR_SKILLS", "homelab")]),
+        assert!(!cluster(&at(&plain, &[]), Path::new("/tmp")));
+        assert!(cluster(
+            &at(&plain, &[("SPIDAIR_SKILLS", "cluster")]),
             Path::new("/tmp")
         ));
-        assert!(homelab(&at(&on, &[]), Path::new("/tmp")));
+        assert!(cluster(&at(&on, &[]), Path::new("/tmp")));
         assert!(
-            !homelab(&at(&plain, &[]), Path::new("/home/user/ops-folder12/deep")),
-            "no folder is a homelab folder unless the config names it"
+            !cluster(&at(&plain, &[]), Path::new("/home/user/ops-folder12/deep")),
+            "no folder is a cluster folder unless the config names it"
         );
-        assert!(homelab(&at(&lab, &[]), Path::new("/srv/lab/x")));
-        assert!(homelab(&at(&lab, &[]), Path::new("/srv/lab")));
+        assert!(cluster(&at(&lab, &[]), Path::new("/srv/lab/x")));
+        assert!(cluster(&at(&lab, &[]), Path::new("/srv/lab")));
         assert!(
-            !homelab(&at(&lab, &[]), Path::new("/srv/labs")),
+            !cluster(&at(&lab, &[]), Path::new("/srv/labs")),
             "a sibling is not inside"
         );
     }

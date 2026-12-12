@@ -301,7 +301,7 @@ test("the token never appears in the tool result, the stored line, or the issue 
   for (const text of [r.content[0].text, readFileSync(file, "utf8"), ...bodies]) assert.ok(!text.includes(TOKEN));
 });
 
-test("the feedback config namespace names the Forgejo url, repo and token file; the defaults name the homelab", async () => {
+test("the feedback config namespace names the Forgejo url, repo and token file; the defaults name the cluster", async () => {
   assert.deepEqual(FEEDBACK_DEFAULTS, {
     forgejoUrl: "",
     forgejoRepo: "y0c0ms/spidair",

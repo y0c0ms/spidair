@@ -341,7 +341,7 @@
         "lib/",
         "package-lock.json",
         "package.json",
-        "skills-homelab/",
+        "skills-cluster/",
         "themes/",
         "tools/",
         "voice/",

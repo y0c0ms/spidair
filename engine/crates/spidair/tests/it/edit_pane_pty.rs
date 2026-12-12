@@ -7,6 +7,7 @@
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -71,18 +72,31 @@ fn edit_draws_the_panes_title_and_the_files_first_line() {
 }
 
 /// The pane's `e` hands the file to `$EDITOR` on the terminal and the app takes the keys back when it returns, so Ctrl+C
-/// twice quits after it. The editor is `true`: an editor left running (nano, the operator's fallback) would swallow the
-/// quit keys, which is what the chaos storm found.
+/// twice quits after it. The editor is a script that only leaves a marker: an editor left running (nano, the operator's
+/// fallback) would swallow the quit keys, which is what the chaos storm found. The keys wait for the marker and for the
+/// screen to settle: a Ctrl+C that reaches the terminal while the editor holds it is a SIGINT to the app, not a key.
 #[test]
 fn e_runs_the_editor_and_the_quit_keys_work_after_it() {
     let h = Harness::new(vec![]);
     commit(&h, "notes.txt", "first line\n");
-    let mut term = h.spawn_with(&[], &[("VISUAL", "true"), ("EDITOR", "true")]);
+    let tools = tempfile::tempdir().unwrap();
+    let ran = tools.path().join("editor-ran");
+    let editor = tools.path().join("editor.sh");
+    std::fs::write(&editor, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let editor = editor.display().to_string();
+    let mut term = h.spawn_with(&[], &[("VISUAL", editor.as_str()), ("EDITOR", editor.as_str())]);
     term.wait_for(MODEL);
 
     edit(&mut term, "notes.txt");
     term.wait_for("first line");
     term.send(b"e");
+    let ran_by = Instant::now() + WAIT;
+    while !ran.exists() {
+        assert!(Instant::now() < ran_by, "the editor did not run:\n{}", term.screen());
+        sleep(Duration::from_millis(20));
+    }
+    term.wait_settled(Duration::from_millis(500));
 
     let deadline = Instant::now() + WAIT;
     while term.is_running() {

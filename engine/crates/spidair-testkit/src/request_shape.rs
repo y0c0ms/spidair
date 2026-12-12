@@ -44,7 +44,7 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
         Value::Array(blocks) => blocks.is_empty(),
         _ => true,
     };
-    if empty && !(last && role == "assistant") {
+    if empty && !(last && role == "assistant") && !is_directive_only(turn) {
         return Err(format!(
             "messages.{i}.content: all messages must have non-empty content except for the optional final assistant message"
         ));
@@ -63,20 +63,46 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// A mid-conversation system turn (a tool change) follows a user or assistant turn.
+/// A mid-conversation text system turn (a tool change) is valid only between a user turn (or an assistant turn that ends
+/// in a server tool result) and an assistant turn, or at the very end of the array. The API's own texts: "role 'system'
+/// must follow a 'user' message or an 'assistant' message ending in a server tool result" and "role 'system' must precede
+/// an 'assistant' message or end the array". The engine never produces a server tool result, so the second form is accepted
+/// only when the body carries one. The directive-only form (`content: []` with `output_config`) is accepted at any position.
 fn check_system_turns(turns: &[Value]) -> Result<(), String> {
     for (i, turn) in turns.iter().enumerate() {
-        if turn["role"] != "system" {
+        if turn["role"] != "system" || is_directive_only(turn) {
             continue;
         }
-        let follows_message = i > 0 && matches!(turns[i - 1]["role"].as_str(), Some("user" | "assistant"));
-        if !follows_message {
+        let follows = i > 0
+            && (turns[i - 1]["role"] == "user"
+                || (turns[i - 1]["role"] == "assistant" && ends_in_server_tool_result(&turns[i - 1])));
+        if !follows {
             return Err(format!(
-                "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message"
+                "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message ending in a server tool result"
+            ));
+        }
+        let precedes = turns.get(i + 1).is_none_or(|next| next["role"] == "assistant");
+        if !precedes {
+            return Err(format!(
+                "messages.{i}: role 'system' must precede an 'assistant' message or end the array; the directive-only form (content: [] with output_config) is accepted at any position"
             ));
         }
     }
     Ok(())
+}
+
+/// The directive-only form of a system turn: no content, and an `output_config`. The API takes it at any position.
+fn is_directive_only(turn: &Value) -> bool {
+    turn["content"].as_array().is_some_and(Vec::is_empty) && turn.get("output_config").is_some()
+}
+
+/// True when the last block of an assistant turn is a server tool result (`web_search_tool_result` and its kin).
+fn ends_in_server_tool_result(turn: &Value) -> bool {
+    turn["content"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block["type"].as_str())
+        .is_some_and(|kind| kind.ends_with("_tool_result") && kind != "tool_result")
 }
 
 /// Every `tool_use` of an assistant turn is answered by a `tool_result` in the next turn, and every `tool_result`
@@ -179,24 +205,163 @@ mod tests {
     }
 
     #[test]
-    fn a_system_turn_follows_a_user_or_assistant_turn() {
-        let valid = body(json!([
+    fn a_system_turn_follows_a_user_turn_or_a_server_tool_result_turn() {
+        let after_user = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "assistant", "content": "c"},
+        ]));
+        assert!(check(&after_user).is_ok());
+        let after_tool_results = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "assistant", "content": "c"},
+        ]));
+        assert!(check(&after_tool_results).is_ok());
+        let after_server_result = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "web_search_tool_result", "tool_use_id": "s1", "content": []}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "assistant", "content": "c"},
+        ]));
+        assert!(check(&after_server_result).is_ok());
+    }
+
+    #[test]
+    fn a_system_turn_between_two_user_turns_is_refused() {
+        // The second rule (live 400, claude-opus-5-5 build 4fe60c82, 2026-12-12): a prompt followed by a queued or
+        // compaction user turn, with a tool change anchored to the first one.
+        let between_users = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+            {"role": "assistant", "content": "d"},
+        ]));
+        let error = check(&between_users).unwrap_err();
+        assert!(error.contains("messages.1"), "{error}");
+        assert!(
+            error.contains("must precede an 'assistant' message or end the array"),
+            "{error}"
+        );
+        assert!(error.contains("directive-only form"), "{error}");
+        let after_tool_results = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&after_tool_results).unwrap_err().contains("messages.3"));
+    }
+
+    #[test]
+    fn a_system_turn_at_the_end_or_before_an_assistant_turn_after_a_user_run_is_accepted() {
+        let run_then_assistant = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "assistant", "content": "c"},
+        ]));
+        assert!(check(&run_then_assistant).is_ok());
+        let run_at_end = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+        ]));
+        assert!(check(&run_at_end).is_ok());
+    }
+
+    #[test]
+    fn the_directive_only_form_is_accepted_at_any_position() {
+        // The API's text: "the directive-only form (content: [] with output_config) is accepted at any position".
+        let directive = json!({"role": "system", "content": [], "output_config": {"effort": "high"}});
+        let between_users = body(json!([
+            {"role": "user", "content": "a"},
+            directive,
+            {"role": "user", "content": "c"},
+            {"role": "assistant", "content": "d"},
+        ]));
+        assert!(check(&between_users).is_ok());
+        let after_assistant = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            directive,
+            {"role": "user", "content": "c"},
+        ]));
+        assert!(check(&after_assistant).is_ok());
+        // Without output_config, empty content is not the directive form: the position rules apply.
+        let empty_without_directive = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": []},
+            {"role": "user", "content": "c"},
+            {"role": "assistant", "content": "d"},
+        ]));
+        assert!(check(&empty_without_directive).unwrap_err().contains("messages.1"));
+    }
+
+    #[test]
+    fn a_system_turn_after_a_plain_assistant_turn_is_refused() {
+        // The live 400 (claude-opus-5-5, 2026-12-11): role[47]=assistant role[48]=system.
+        let after_assistant = body(json!([
             {"role": "user", "content": "a"},
             {"role": "assistant", "content": "b"},
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "user", "content": "c"},
         ]));
-        assert!(check(&valid).is_ok());
+        let error = check(&after_assistant).unwrap_err();
+        assert!(error.contains("must follow a 'user' message"), "{error}");
+        assert!(error.contains("messages.2"), "{error}");
+        let after_tool_tool_use = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        ]));
+        assert!(check(&after_tool_tool_use).unwrap_err().contains("messages.2"));
+    }
+
+    #[test]
+    fn a_system_turn_after_a_system_turn_is_refused() {
         let back_to_back = body(json!([
             {"role": "user", "content": "a"},
-            {"role": "assistant", "content": "b"},
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "system", "content": [{"type": "tool_removal"}]},
             {"role": "user", "content": "c"},
         ]));
+        // The first system turn is followed by a system turn, which the API refuses as "must precede": the position
+        // rule is checked first for it.
         let error = check(&back_to_back).unwrap_err();
-        assert!(error.contains("role 'system' must follow"), "{error}");
-        assert!(error.contains("messages.3"), "{error}");
+        assert!(error.contains("must precede an 'assistant' message"), "{error}");
+        assert!(error.contains("messages.1"), "{error}");
+        let after_system = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "assistant", "content": "c"},
+        ]));
+        assert!(check(&after_system).unwrap_err().contains("must follow"));
+    }
+
+    #[test]
+    fn a_system_turn_after_a_plain_user_turn_is_accepted_and_a_leading_one_is_not() {
+        let after_plain_user = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+        ]));
+        assert!(check(&after_plain_user).is_ok());
+        let leading = body(json!([
+            {"role": "user", "content": "a"},
+        ]));
+        assert!(check(&leading).is_ok());
+        let mut opening_system = body(json!([
+            {"role": "system", "content": [{"type": "tool_addition"}]},
+            {"role": "user", "content": "a"},
+        ]));
+        assert!(check(&opening_system).unwrap_err().contains("messages.0.role"));
+        opening_system["messages"][0]["role"] = json!("user");
+        assert!(check(&opening_system).is_ok());
     }
 
     #[test]
@@ -229,7 +394,11 @@ mod tests {
             {"role": "system", "content": [{"type": "tool_addition"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
         ]));
-        assert!(check(&system_between).unwrap_err().contains("immediately after"));
+        assert!(
+            check(&system_between)
+                .unwrap_err()
+                .contains("role 'system' must follow")
+        );
     }
 
     #[test]

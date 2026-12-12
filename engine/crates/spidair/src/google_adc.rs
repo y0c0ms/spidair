@@ -46,7 +46,6 @@ struct Inner {
     token_url: String,
     clock: Clock,
     runner: Runner,
-    client: reqwest::Client,
     cache: tokio::sync::Mutex<Option<Cached>>,
     /// Set by `invalidate`: the next read drops the cache.
     stale: AtomicBool,
@@ -101,7 +100,6 @@ impl AdcSource {
             token_url,
             clock,
             runner,
-            client: reqwest::Client::new(),
             cache: tokio::sync::Mutex::new(None),
             stale: AtomicBool::new(false),
         }))
@@ -206,9 +204,9 @@ impl AdcSource {
             ("client_secret", field("client_secret")?),
             ("refresh_token", field("refresh_token")?),
         ];
-        let response = self
-            .0
-            .client
+        let client = spidair_http::client()
+            .map_err(|e| Error::Config(format!("Google ADC token request failed: {}", e.without_url())))?;
+        let response = client
             .post(&self.0.token_url)
             .header("Accept", "application/json")
             .form(&form)

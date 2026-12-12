@@ -43,7 +43,6 @@ pub mod diagrams;
 pub mod files;
 pub mod git;
 mod header;
-pub mod homelab;
 pub mod icons;
 pub mod inbox;
 pub mod jobs;
@@ -203,7 +202,7 @@ pub enum ViewRequest {
         /// The run's title, for the confirm box.
         title: String,
     },
-    /// Open this web address in the operator's browser (the Homelab tab's `o`: Grafana).
+    /// Open this web address in the operator's browser (an extension tab's `o`, such as a dashboard).
     OpenUrl(String),
     /// Ask the operator for the text to send to subagent run `id` (the Jobs tab's `r`): a reply when the run waits
     /// for one, else a steering message.
@@ -331,6 +330,15 @@ pub trait SideView: Any {
     fn as_any(&self) -> &dyn Any;
     /// The view as mutable [`Any`], for [`SidePanel::view_mut`].
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// Advances the view's own timers to `now`. `shown` says whether the column draws this view now. Returns true when
+    /// the screen must be drawn again. A view with no timers keeps the default.
+    fn tick_shown(&mut self, _now: Instant, _shown: bool) -> bool {
+        false
+    }
+    /// When the view next needs [`SideView::tick_shown`], given whether it is shown. `None` while it needs none.
+    fn deadline_shown(&self, _now: Instant, _shown: bool) -> Option<Instant> {
+        None
+    }
 }
 
 /// What the panel did with a mouse event.
@@ -1050,6 +1058,24 @@ impl SidePanel {
         Some(end.map_or(next, |e| e.min(next)))
     }
 
+    /// Ticks every view's own timers ([`SideView::tick_shown`]). `shown` is the tab the column draws now, if any.
+    pub fn tick_views(&mut self, now: Instant, shown: Option<&str>) -> bool {
+        let mut moved = false;
+        for view in &mut self.views {
+            moved |= view.tick_shown(now, shown == Some(view.id()));
+        }
+        moved
+    }
+
+    /// The earliest of the views' own deadlines (see [`SideView::deadline_shown`]).
+    #[must_use]
+    pub fn views_deadline(&self, now: Instant, shown: Option<&str>) -> Option<Instant> {
+        self.views
+            .iter()
+            .filter_map(|view| view.deadline_shown(now, shown == Some(view.id())))
+            .min()
+    }
+
     /// Whether view `id` has unseen content (its tab carries the dot while it is not current).
     #[must_use]
     pub fn is_unseen(&self, id: &str) -> bool {
@@ -1158,7 +1184,7 @@ impl SidePanel {
 /// draws its keys through this, so all of them read the same way (`key action · key action`, lowercase keys, `P` for a
 /// shifted key as the key prints, `esc …` last, at most two rows) and truncate the same way. Rows outside `area` are
 /// dropped.
-pub(crate) fn foot_row(area: Rect, y: u16, buf: &mut Buffer, theme: &Theme, text: &str, token: Token) {
+pub fn foot_row(area: Rect, y: u16, buf: &mut Buffer, theme: &Theme, text: &str, token: Token) {
     if y < area.y || y >= area.bottom() {
         return;
     }
@@ -1169,7 +1195,7 @@ pub(crate) fn foot_row(area: Rect, y: u16, buf: &mut Buffer, theme: &Theme, text
 
 /// `rows` as the dim foot of `area`: the last row of `rows` on the last row of `area` (see [`foot_row`]). The rows that
 /// do not fit are dropped from the top, so the last line — the one with `esc` in it — always shows.
-pub(crate) fn foot(area: Rect, buf: &mut Buffer, theme: &Theme, rows: &[&str]) {
+pub fn foot(area: Rect, buf: &mut Buffer, theme: &Theme, rows: &[&str]) {
     let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
     let first = area.bottom().saturating_sub(count).max(area.y);
     for (i, text) in rows.iter().enumerate() {

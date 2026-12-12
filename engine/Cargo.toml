@@ -54,7 +54,7 @@ spidair-sesync = { path = "crates/spidair-sesync" }
 spidair-rolebash = { path = "crates/spidair-rolebash" }
 spidair-import = { path = "crates/spidair-import" }
 spidair-proctree = { path = "crates/spidair-proctree" }
-spidair-homelab = { path = "crates/spidair-homelab" }
+spidair-http = { path = "crates/spidair-http" }
 spidair-update = { path = "crates/spidair-update" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
@@ -119,6 +119,9 @@ strsim = "0.11.1"
 time = { version = "0.3", default-features = false, features = ["parsing", "local-offset"] }
 # HTTP: rustls with the aws-lc-rs provider (reqwest 0.13 `rustls` = aws-lc-rs), no OpenSSL, no ring
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json", "gzip", "query", "form"] }
+# The Mozilla roots bundled for the HTTP clients when the platform store is empty (spidair-http). DER, so reqwest's own
+# TLS configuration is used as it is; already in Cargo.lock through rustls-platform-verifier.
+webpki-root-certs = "1.0.12"
 dom_smoothie = "0.20.0"
 dom_query = "0.30.0"
 htmd = "0.6.1"

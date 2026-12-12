@@ -110,7 +110,7 @@ fn file_mock(route: &str, body: &str) -> Mock {
 async fn run(server: &MockServer, url: &str) -> Result<Page, SearchError> {
     let target = parse(url).expect("a GitHub page this module reads");
     let allow = [Cidr::from_str(LOOPBACK).unwrap()];
-    let client = ssrf::guarded_builder(allow.to_vec()).build().unwrap();
+    let client = ssrf::guarded_client(&allow, |builder| builder).unwrap();
     let bases = Bases {
         api: server.uri(),
         raw: server.uri(),

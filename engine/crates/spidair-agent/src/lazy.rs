@@ -29,6 +29,12 @@ pub(crate) fn native(model: &Model) -> bool {
     model.api == "anthropic-messages" && flag("supportsMidConvoSystemMessages") && flag("supportsMidConvoToolChanges")
 }
 
+/// True when a model declares tools mid-conversation (see [`native`]): the only models a resumed session's tool changes
+/// apply to.
+pub fn declares_mid_conversation(model: &Model) -> bool {
+    native(model)
+}
+
 /// The dormant tools the registry declares for the next request (empty without a registry).
 pub(crate) fn declared(cfg: &AgentConfig) -> Vec<Arc<dyn Tool>> {
     cfg.lazy_tools

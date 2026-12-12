@@ -26,6 +26,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 reqwest.workspace = true
+spidair-http.workspace = true
 dom_smoothie.workspace = true
 dom_query.workspace = true
 htmd.workspace = true

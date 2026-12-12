@@ -44,18 +44,20 @@ pub use verify::{ReleaseTrust, Sums};
 /// The version of the running engine (the workspace version, which a release tag must match).
 pub const RUNNING_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The commit the running binary was built from: `SPIDAIR_BUILD_COMMIT` when the build set it (the release workflow
-/// sets the tag's commit), else `dev`. `engine/restart-away` adds a `build.rs` that sets the same variable from git.
-pub fn build_commit() -> &'static str {
-    option_env!("SPIDAIR_BUILD_COMMIT")
-        .map(str::trim)
-        .filter(|commit| !commit.is_empty())
-        .unwrap_or("dev")
-}
-
-/// What `--version` prints after the name: the version and the commit it was built from.
-pub fn version_line() -> String {
-    format!("{} ({})", RUNNING_VERSION, build_commit())
+/// The commit in a `--version` line: `spidair 0.2.4 (dev, <commit>[+dirty], built <date>)` or `spidair 0.2.4 (<commit>)`
+/// (a release). `None` when the line names no commit, as a `dev` line without one does.
+pub fn commit_of_version_line(line: &str) -> Option<&str> {
+    let inner = line
+        .trim()
+        .strip_prefix("spidair ")?
+        .split_once('(')?
+        .1
+        .strip_suffix(')')?;
+    let mut parts = inner.split(',').map(str::trim);
+    let first = parts.next()?;
+    let commit = if first == "dev" { parts.next()? } else { first };
+    let commit = commit.trim_end_matches("+dirty");
+    (!commit.is_empty()).then_some(commit)
 }
 
 /// The parsed [`RUNNING_VERSION`].
@@ -68,10 +70,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_line_names_the_version_and_the_commit() {
-        let line = version_line();
-        assert!(line.starts_with(RUNNING_VERSION), "{line}");
-        assert!(line.ends_with(&format!("({})", build_commit())), "{line}");
+    fn the_commit_of_a_version_line_is_read_from_a_dev_or_a_release_build() {
+        assert_eq!(
+            commit_of_version_line("spidair 0.2.4 (dev, 4cc5dadc4fa2+dirty, built 2026-12-11)"),
+            Some("4cc5dadc4fa2")
+        );
+        assert_eq!(
+            commit_of_version_line("spidair 0.2.4 (dev, 4cc5dadc4fa2, built 2026-12-11)"),
+            Some("4cc5dadc4fa2")
+        );
+        assert_eq!(
+            commit_of_version_line("spidair 0.2.4 (4cc5dadc4fa2)"),
+            Some("4cc5dadc4fa2")
+        );
+        assert_eq!(commit_of_version_line("spidair 0.2.4 (dev)"), None);
+        assert_eq!(commit_of_version_line("spidair 0.2.4"), None);
+        assert_eq!(commit_of_version_line("0.2.4 (abc)"), None);
+    }
+
+    #[test]
+    fn the_running_version_parses() {
         assert_eq!(running_version().to_string(), RUNNING_VERSION);
     }
 }

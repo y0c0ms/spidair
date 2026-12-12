@@ -46,6 +46,7 @@ pub(crate) struct Opts {
     pub(crate) tabs: usize,
     pub(crate) base_url: String,
     pub(crate) timeout: Duration,
+    pub(crate) launch_timeout: Duration,
     pub(crate) idle: Duration,
     pub(crate) cooldown: Duration,
 }
@@ -58,6 +59,7 @@ impl Opts {
             tabs: cfg.gemini_tabs.max(1),
             base_url: "https://gemini.google.com".into(),
             timeout: Duration::from_mins(1),
+            launch_timeout: Duration::from_secs(20),
             idle: Duration::from_mins(10),
             cooldown: Duration::from_mins(1),
         }
@@ -474,7 +476,7 @@ impl Inner {
         let exe = platform::find_browser(self.opts.browser.as_deref()).ok_or_else(|| {
             SearchError::Unavailable("no Chrome or Chromium found (set `browser` or SPIDAIR_BROWSER)".into())
         })?;
-        let session = browser::launch(&exe, &self.opts.profile).await?;
+        let session = browser::launch(&exe, &self.opts.profile, self.opts.launch_timeout).await?;
         let url = self.app_url();
         let open = (0..self.opts.tabs).map(|_| tokio::time::timeout(TAB_OPEN, session.open_tab(&url)));
         let pages = futures::future::join_all(open).await;

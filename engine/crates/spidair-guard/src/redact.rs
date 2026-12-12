@@ -791,7 +791,7 @@ mod tests {
     fn a_twenty_character_cf_token_is_a_generic_field() {
         let r = Redactor::new([]);
         assert_eq!(
-            r.redact("CF_API_TOKEN=c3Tk2dVr8Ib2Zz1Tn1An"),
+            r.redact("CF_API_TOKEN=c3Tk2dVr8Ib2Zz1Tn1An"), // gitleaks:allow: a test token shape, not a credential
             "CF_API_TOKEN=[REDACTED:Generic Password Field]"
         );
     }
@@ -812,7 +812,7 @@ mod tests {
     fn a_forty_character_cf_assignment_is_a_cloudflare_token() {
         let r = Redactor::new([]);
         assert_eq!(
-            r.redact("CF_API_TOKEN=y6Oq4hTs3As4Fz4Me4Xmf2Zq0zYp8Yw1Qi1Yt3Kb"),
+            r.redact("CF_API_TOKEN=y6Oq4hTs3As4Fz4Me4Xmf2Zq0zYp8Yw1Qi1Yt3Kb"), // gitleaks:allow: a test token shape, not a credential
             "CF_API_TOKEN=[REDACTED:cloudflare-token-pattern]"
         );
     }

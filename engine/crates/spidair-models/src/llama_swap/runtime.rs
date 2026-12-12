@@ -102,10 +102,7 @@ pub fn parse_running(body: &Value) -> Result<Vec<RunningModel>, String> {
 
 /// A client that ignores proxy variables, as Node's fetch does for these local servers.
 fn client() -> Result<Client, String> {
-    Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|_| "fetch failed".to_owned())
+    spidair_http::build_client(reqwest::ClientBuilder::no_proxy).map_err(|_| "fetch failed".to_owned())
 }
 
 /// The error text of a failed call, as Node's fetch reports it; a non-2xx status is the path and the status.

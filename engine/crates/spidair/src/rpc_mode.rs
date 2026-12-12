@@ -11,7 +11,7 @@ use spidair_ext::registry::Extension;
 use spidair_rpc::ServeInfo;
 use spidair_session::{Saver, new_session_id};
 use spidair_subagents::settings::depth_from_env;
-use spidair_types::{AgentEvent, Message, Result, Tool};
+use spidair_types::{AgentEvent, Error, Message, Result, Tool};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 
@@ -89,7 +89,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         },
     )?;
     let Some(ext) = ext else {
-        return Err(spidair_types::Error::Config("the extensions did not start".into()));
+        return Err(Error::Config("the extensions did not start".into()));
     };
     let info = ServeInfo {
         session_id: session
@@ -117,7 +117,13 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         ext_stop_rx,
     ));
     let host = Arc::new(
-        RpcHost::new(config.clone(), usage_host::service(config.dir().path()), &env, &cwd).with_saver(saver.handle()),
+        RpcHost::new(
+            config.clone(),
+            usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?,
+            &env,
+            &cwd,
+        )
+        .with_saver(saver.handle()),
     );
     let mut stops = signals::stop_requests()?;
     let served = tokio::select! {

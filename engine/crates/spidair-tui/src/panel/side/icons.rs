@@ -35,8 +35,8 @@ pub enum ViewIcon {
     Jobs,
     /// What the agent asked, answered and reported: answers, questions and progress (the Inbox tab).
     Inbox,
-    /// The homelab's health from Prometheus (the Homelab tab).
-    Homelab,
+    /// Health of a set of servers, such as a cluster's nodes and alerts (an extension tab).
+    Server,
 }
 
 /// The glyph of `icon` in `mode`: one cell wide, no emoji.
@@ -100,7 +100,7 @@ pub const ALL: [ViewIcon; 13] = [
     ViewIcon::Logs,
     ViewIcon::Jobs,
     ViewIcon::Inbox,
-    ViewIcon::Homelab,
+    ViewIcon::Server,
 ];
 
 /// Nerd Font glyphs (Material Design set `nf-md-*`, plus `nf-dev-git_branch`). Each code point is the one the Nerd
@@ -121,7 +121,7 @@ fn nerd(icon: ViewIcon) -> &'static str {
         ViewIcon::Logs => "\u{F021A}",    // nf-md-text_box
         ViewIcon::Jobs => "\u{F018D}",    // nf-md-console
         ViewIcon::Inbox => "\u{F01EE}",   // nf-md-email
-        ViewIcon::Homelab => "\u{F048B}", // nf-md-server
+        ViewIcon::Server => "\u{F048B}",  // nf-md-server
     }
 }
 
@@ -140,7 +140,7 @@ fn unicode(icon: ViewIcon) -> &'static str {
         ViewIcon::Logs => "≡",
         ViewIcon::Jobs => "❯",
         ViewIcon::Inbox => "✉",
-        ViewIcon::Homelab => "▦",
+        ViewIcon::Server => "▦",
     }
 }
 
@@ -158,7 +158,7 @@ fn ascii(icon: ViewIcon) -> &'static str {
         ViewIcon::Usage => "%",
         ViewIcon::Logs => "=",
         ViewIcon::Jobs => ">_",
-        ViewIcon::Homelab => "[]",
+        ViewIcon::Server => "[]",
     }
 }
 

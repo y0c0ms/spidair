@@ -8,9 +8,9 @@ maintainer's setup note, not by any workflow.
 
 | workflow | when | what | blocking |
 |---|---|---|---|
-| `ci` | pull request, merge group, push to `main`, and inside `release` | lint (fmt, typos, gitleaks, actionlint, zizmor); clippy on Linux and on Windows (gnu, cross); `gate.sh full` on Linux (the gate's fmt, clippy, typos, budgets, changelog, tests, doc tests, coverage, deny, audit, machete, tab perf); the whole nextest suite natively on Windows-gnu; the `windows-file-io` nextest group; the golden path and `cache_prefix_stability` on Linux and Windows; `cargo check` on the `rust-version`; `cargo deny`, `cargo doc -D warnings`, `cargo machete` | yes: the `required checks` job names them all |
-| `nightly` | 03:17 UTC daily, and by hand | `gate.sh full` on the day's `main`; `cargo audit` | no |
-| `release` | a `v*` tag, and by hand (dry run) | `ci` on the tag commit; archives per OS; each archive smoke-tested on its own OS; `SHA384SUMS`; build provenance; a draft release; the publish job | the publish job waits for the `release` environment's approval |
+| `ci` | pull request, merge group, push to `main`, and inside `release` | lint (fmt, typos, actionlint); `security` (zizmor and gitleaks on the published tree, `security.yml`, not path-gated); clippy on Linux and on Windows (gnu, cross); `gate.sh full` on Linux (the gate's fmt, clippy, typos, budgets, changelog, tests, doc tests, coverage, deny, audit, machete, tab perf); the whole nextest suite natively on Windows-gnu; the `windows-file-io` nextest group; the golden path and `cache_prefix_stability` on Linux and Windows; `cargo check` on the `rust-version`; `cargo deny`, `cargo doc -D warnings`, `cargo machete` | yes: the `required checks` job names them all |
+| `nightly` | 03:17 UTC daily, and by hand | `gate.sh full` on the day's `main`; `cargo audit`; `security` (zizmor, gitleaks); `archive` (`archive.yml`: both archives built and smoke-tested on their own OS, exactly as a release does; creates no release) | no |
+| `release` | a `v*` tag, and by hand (dry run) | `ci` on the tag commit; `archive` (`archive.yml`: archives per OS, each smoke-tested on its own OS, `SHA384SUMS`, build provenance); a draft release; the publish job | the draft needs `ci` and every smoke test, so a failed smoke test publishes nothing; the publish job waits for the `release` environment's approval |
 
 Mutation testing (`gate.sh nightly`), Miri, fuzzing and the slow Windows tests are not on Actions: they run on the
 maintainer's machines. `ci.yml` is the same file that `release` calls, so a release cannot skip a check.
@@ -51,10 +51,14 @@ so a pull request cannot write a cache that a later run on `main` restores.
 
 ## Secret scanning
 
-`gitleaks dir --config engine/.gitleaks.toml` scans the checkout as it is published: the public repository starts from
-one snapshot, so the tree is what must be clean, not the history. The allowlist is by path and rule only:
-the redaction tests' key-shaped values (`spidair-guard`) and the Gemini page's metadata key name
-(`spidair-search`). Each entry says why.
+`security.yml` runs `gitleaks dir --config engine/.gitleaks.toml` on the checkout as published, on every pull request,
+push and release run, and nightly. The public repository starts from one snapshot, so the tree is what each run must
+keep clean. The full history was scanned once by hand (2026-12-12): no secret; five reviewed hits in the 2026-12-10
+snapshot commit, the test lines that the allowlist used to cover by file (see the change record). History is not
+scanned on every run: a finding in an old commit would fail every later run.
+
+The allowlist is for test files and recorded fixtures only, each entry naming what it holds. A flagged value in production
+code is changed, or, when it is test data, marked on its own line with `gitleaks:allow` and the reason.
 
 ## Release procedure
 
