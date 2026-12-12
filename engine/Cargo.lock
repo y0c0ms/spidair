@@ -2394,18 +2394,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.2.2",
- "libc",
-]
-
-[[package]]
-name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -3877,7 +3865,7 @@ dependencies = [
  "ext-builtin",
  "flate2",
  "getrandom 0.3.4",
- "nix 0.31.4",
+ "nix 0.32.0",
  "portable-pty",
  "ratatui",
  "regex",
@@ -3984,7 +3972,7 @@ dependencies = [
  "crossterm",
  "flate2",
  "insta",
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "ratatui",
  "spidair-anim",
@@ -4104,7 +4092,7 @@ dependencies = [
 name = "spidair-hooks"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "spidair-agent",
@@ -4200,7 +4188,7 @@ dependencies = [
 name = "spidair-proctree"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -4210,7 +4198,7 @@ dependencies = [
 name = "spidair-provider"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "reqwest",
  "serde",
@@ -4311,7 +4299,7 @@ dependencies = [
 name = "spidair-subagents"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "spidair-budget",
@@ -4373,7 +4361,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "similar",
@@ -4399,7 +4387,7 @@ dependencies = [
  "insta",
  "mermaid-text",
  "mio",
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "pulldown-cmark",
  "rat-text",
@@ -4502,7 +4490,7 @@ dependencies = [
 name = "spidair-verify"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "regex",
  "serde_json",
  "spidair-agent",
@@ -5991,7 +5979,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.31.4",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
