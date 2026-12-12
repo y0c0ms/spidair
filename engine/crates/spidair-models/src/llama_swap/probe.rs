@@ -30,10 +30,7 @@ pub struct Found {
 
 /// A client that ignores proxy variables, as Node's fetch does for these local servers.
 fn client() -> Result<Client, String> {
-    Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|_| FETCH_FAILED.to_owned())
+    spidair_http::build_client(reqwest::ClientBuilder::no_proxy).map_err(|_| FETCH_FAILED.to_owned())
 }
 
 /// The error text of a failed request, as Node's fetch reports it: a timeout, or a failed fetch.

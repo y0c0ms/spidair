@@ -415,7 +415,10 @@ async fn finish(
         Err(e) => return notify(ui, format!("Login to Anthropic failed: {e}"), Level::Error),
     };
     notify(ui, "Exchanging the authorization code for tokens...", Level::Info);
-    let client = reqwest::Client::new();
+    let client = match spidair_http::client() {
+        Ok(client) => client,
+        Err(e) => return notify(ui, format!("Login to Anthropic failed: {e}"), Level::Error),
+    };
     let login: Result<Login, _> = oauth::exchange(&client, token_url, &code, &state, pkce, redirect).await;
     let stored = match login {
         Ok(login) => oauth::store_login_async(path, "anthropic", &login).await,

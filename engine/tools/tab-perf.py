@@ -7,7 +7,7 @@
 
 render runs `cargo test --release -p spidair-tui --lib --features tab-bench tab_render_bench -- --ignored` (the bench is in
 crates/spidair-tui/src/panel/side/perf_tests.rs) and reads its TABPERF lines. idle drives the release `spidair` binary in
-a pty (tools/tui-bench.py's Tty and SSE server), with a fake Prometheus for the Homelab tab, the models.dev catalogue off
+a pty (tools/tui-bench.py's Tty and SSE server), the models.dev catalogue off
 and the layout pref set to show one tab, and reads /proc for the process and its threads. Its frames come from the
 SPIDAIR_INPUT_TRACE file (one line per draw and per wait).
 
@@ -28,12 +28,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tomllib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 ENGINE = Path(__file__).resolve().parent.parent
 BUDGETS = tomllib.loads((ENGINE / "tools" / "budgets.toml").read_text())["perf"]
@@ -132,53 +129,6 @@ def print_render(best):
 # ---- idle ------------------------------------------------------------------------------------------------------------
 
 
-def fake_prometheus_answers():
-    """The query string -> the live answer fixture the homelab tests replay, read from the crate's own sources."""
-    crate = ENGINE / "crates" / "spidair-homelab"
-    consts = {}
-    text = (crate / "src" / "queries.rs").read_text()
-    for m in re.finditer(r'pub const (\w+): &str\s*=\s*(?:r#"(.*?)"#|r"(.*?)")\s*;', text, re.S):
-        consts[m.group(1)] = m.group(2) if m.group(2) is not None else m.group(3)
-    answers = {}
-    test = (crate / "tests" / "fake_prometheus.rs").read_text()
-    for m in re.finditer(r'queries::(\w+),\s*include_str!\("fixtures/([\w.]+)"\)', test, re.S):
-        query = consts[m.group(1)]
-        answers[query] = (crate / "tests" / "fixtures" / m.group(2)).read_bytes()
-    alerts = re.search(r'const ALERTS: &str = include_str!\("fixtures/([\w.]+)"\)', test).group(1)
-    return answers, (crate / "tests" / "fixtures" / alerts).read_bytes()
-
-
-class _PromHandler(BaseHTTPRequestHandler):
-    def do_GET(self):  # noqa: N802 (http.server's name)
-        url = urlparse(self.path)
-        if url.path == "/api/v1/alerts":
-            body = self.server.alerts
-        elif url.path == "/api/v1/query":
-            query = parse_qs(url.query).get("query", [""])[0]
-            body = self.server.answers.get(query, b'{"status":"success","data":{"resultType":"vector","result":[]}}')
-        else:
-            self.send_response(404)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):  # the bench's output is its own
-        pass
-
-
-def fake_prometheus():
-    answers, alerts = fake_prometheus_answers()
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PromHandler)
-    httpd.daemon_threads = True
-    httpd.answers, httpd.alerts = answers, alerts
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
-
-
 def git_repo(root):
     """A repository with 500 commits and 200 changed files: the git tab's state in the bench."""
 
@@ -237,7 +187,7 @@ def trace_window(path, start):
     return {"frames": len(draws), "draw_us": sum(draws), "waits": waits, "returned": returned, "applies": applies}
 
 
-def idle_run(tb, tab, seconds, repo, prom_url):
+def idle_run(tb, tab, seconds, repo):
     """One tab shown (or the rail: `tab` None), idle for `seconds`, in a fresh release binary. Returns the measurements."""
     bin_path = ENGINE / "target" / "release" / "spidair"
     if not bin_path.exists():
@@ -248,10 +198,6 @@ def idle_run(tb, tab, seconds, repo, prom_url):
     agent_dir = Path(tempfile.mkdtemp(prefix="tab-idle-agent-"))
     try:
         env = tb.app_env(str(agent_dir), "http://127.0.0.1:9")
-        settings = json.loads((agent_dir / "settings.json").read_text())
-        settings["homelab"] = {"enabled": True, "url": prom_url, "refreshSecs": 30,
-                               "grafana_url": ""}
-        (agent_dir / "settings.json").write_text(json.dumps(settings))
         if tab is not None:
             prefs = {"subagents-tree": {"sidePanelCollapsed": False, "sidePanelTab": tab}}
             (agent_dir / "ui-prefs.json").write_text(json.dumps(prefs))
@@ -292,10 +238,10 @@ def idle_run(tb, tab, seconds, repo, prom_url):
         shutil.rmtree(agent_dir, ignore_errors=True)
 
 
-def idle_tabs(tb, tabs, seconds, repo, prom_url):
+def idle_tabs(tb, tabs, seconds, repo):
     results = []
     for tab in tabs:
-        results.append(idle_run(tb, tab, seconds, repo, prom_url))
+        results.append(idle_run(tb, tab, seconds, repo))
     return results
 
 
@@ -320,11 +266,10 @@ def check_idle(results, budgets=BUDGETS["idle"]):
 
 
 def setup_idle():
-    """The shared fixtures of an idle run: the fake Prometheus, the git repository the Git and Files tabs read."""
-    httpd, url = fake_prometheus()
+    """The shared fixture of an idle run: the git repository the Git and Files tabs read."""
     repo = Path(tempfile.mkdtemp(prefix="tab-idle-repo-"))
     git_repo(repo)
-    return httpd, url, repo
+    return repo
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------
@@ -339,11 +284,10 @@ def cmd_idle(args):
     tb = _tui_bench()
     tabs = BUDGETS["idle"]["gate_tabs"] if args.tabs == "gate" else (
         [None] + [t for t in args.tabs.split(",")] if args.tabs != "all" else [None, *BUDGETS["idle"]["tabs"]])
-    httpd, url, repo = setup_idle()
+    repo = setup_idle()
     try:
-        print_idle(idle_tabs(tb, tabs, args.seconds, repo, url))
+        print_idle(idle_tabs(tb, tabs, args.seconds, repo))
     finally:
-        httpd.shutdown()
         shutil.rmtree(repo, ignore_errors=True)
 
 
@@ -368,11 +312,10 @@ def cmd_gate(_args):
         print(f"SKIPPED: idle check, 1-min load {load:.1f} > {IDLE_MAX_LOAD} (the CPU numbers would be noise)")
     else:
         tb = _tui_bench()
-        httpd, url, repo = setup_idle()
+        repo = setup_idle()
         try:
-            results = idle_tabs(tb, idle["gate_tabs"], idle["gate_seconds"], repo, url)
+            results = idle_tabs(tb, idle["gate_tabs"], idle["gate_seconds"], repo)
         finally:
-            httpd.shutdown()
             shutil.rmtree(repo, ignore_errors=True)
         print(f"idle at 1-min load {load:.1f}")
         print_idle(results)

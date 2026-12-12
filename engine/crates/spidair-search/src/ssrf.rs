@@ -135,14 +135,22 @@ impl Resolve for GuardedResolver {
     }
 }
 
-/// A reqwest client builder with the guard. It connects directly (`no_proxy`: an env proxy would connect to the target
-/// itself, so the resolver would never see it), resolves through [`GuardedResolver`] and checks every redirect hop.
-pub(crate) fn guarded_builder(allow: Vec<Cidr>) -> reqwest::ClientBuilder {
-    let redirect_allow = allow.clone();
-    reqwest::Client::builder()
-        .no_proxy()
-        .dns_resolver(GuardedResolver { allow })
-        .redirect(Policy::custom(move |attempt| redirect_hop(attempt, &redirect_allow)))
+/// A reqwest client with the guard, built with `configure` (the user agent). It connects directly (`no_proxy`: an env
+/// proxy would connect to the target itself, so the resolver would never see it), resolves through [`GuardedResolver`]
+/// and checks every redirect hop.
+pub(crate) fn guarded_client(
+    allow: &[Cidr],
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    spidair_http::build_client(|builder| {
+        let redirect_allow = allow.to_vec();
+        configure(
+            builder
+                .no_proxy()
+                .dns_resolver(GuardedResolver { allow: allow.to_vec() })
+                .redirect(Policy::custom(move |attempt| redirect_hop(attempt, &redirect_allow))),
+        )
+    })
 }
 
 #[cfg(test)]

@@ -8,7 +8,41 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-12
+- mcp: MCP support moves to rmcp 3.12.1 (upstream fixes: the SSE retry interval is kept across reconnects, a Router's requests are validated; process-wrap 11 underneath) (engine/dep-rmcp)
+- ci: the nightly gate runs the gemini browser tests with Chrome's sandbox off on GitHub's Linux runners, as the merge gate does: `tools/gate.sh` sets `SPIDAIR_BROWSER_NO_SANDBOX` there (it was only in ci.yml, so nightly failed 9 browser tests on 2026-12-12) (engine/nightly-sandbox)
+- extensions: an optional side-panel tab is no longer in the core binary; the core shows no such tab and ignores its old settings block (engine/cluster-extension)
+- release: no change for a user; the nightly run builds both archives and runs each unpacked binary through the golden path, as a release does, and zizmor and gitleaks are one required job on every pull request, push and release (engine/release-gates)
+- subagents: a subagent run whose spidair process died (a crash, a kill, a power cut) no longer stays `running` forever: the next start marks it `interrupted`, with the reason in its output file and as its last activity; `subagent reply` on it revives it from its session as a finished run is revived (engine/orphan-runs)
+- usage-wait: no change for a user; the 8 h wait cap and the local-time handling across a DST change are now tested at the exact millisecond and the exact offset change (engine/mutants-followups)
+- session: no change for a user; session ids, the compaction projection of a context and the token sums of the session statistics are pinned by tests (engine/mutants-followups)
+- provider: no change for a user; SSE events split across reads, the server's retry delay and the backoff are pinned by tests (engine/mutants-followups)
+- ci: the mutation run is sized per crate, a shard whose runner was lost is retried once, and its summary lists caught, missed, timeout and unviable per file; caught mutants go from provider 79.4 % to 93.3 % and session from 95.6 % to 99.5 % (run 48972302365) (engine/mutants-followups)
+
+- startup: spidair starts on a machine or container image with no CA certificates (an empty `SSL_CERT_FILE` or `SSL_CERT_DIR`, a minimal image): it no longer exits with "No CA certificates were loaded"; HTTPS uses the Mozilla roots bundled in the binary, one line on stderr says so, and a plain `http://` provider answers as before (engine/no-ca-certs)
+- config: a `settings.json` that is not valid JSON (cut by a power cut) no longer stops spidair from starting: the defaults are used, the file is left as it is, and the reason goes to the terminal and to `spidair.log` (engine/robustness-crash)
+- auth: a login or token refresh after a crash no longer fails with "auth.json is locked by another process" for up to two minutes: the lock records its holder's pid, and a lock whose process is gone is taken over at once (engine/robustness-crash)
+
+- provider: a model run is no longer refused with "role 'system' must precede an 'assistant' message" when a tool change is anchored to a prompt that another prompt follows before the reply (a queued prompt or a compaction summary): the change goes after the run of prompts, before the reply; the request validator enforces this rule with the follow rule (engine/system-turn-precede)
+- auth: signing in or storing a login on Windows waits for another process's lock on `auth.json` instead of failing with "Access is denied" when the lock is being released (engine/lock-pending)
+- auth: storing a login on Windows waits for an `auth.json` another program has open (a scanner, a reader) instead of failing with "Access is denied" (engine/deflake)
+- tests: the edit pane's quit-keys test and the gemini browser test no longer fail under load: the keys wait for the external editor to hand the terminal back, and the browser launch allows 60 s in the test (the product keeps 20 s); the CI runner's apt step no longer depends on the Microsoft source (engine/deflake)
+- logs: a line of `spidair.log` is written in one piece, so two spidair processes (or an external provider's adapter) appending to the same log no longer interleave inside a line (engine/log-atomic)
+- subagents: a subagent that has `bash` also gets `job`, so it can wait for a command that moved to the background instead of ending its run (engine/worker-job-tool)
+- provider: a tool loaded mid-session (`enable_tools`, `tool_search`, an MCP bundle, a prompt that names a bundle) is placed after the turn it was loaded on, not after a message count, so it never costs a prompt-cache rebuild and a request never carries a system turn after an assistant turn (the API's 400, claude-opus-5-5, 2026-12-11); a resumed session places each load where the earlier process did, and a compaction that removes that turn moves the load once to the first user turn (engine/tool-change-anchor)
+- update: an install (`install.sh --from`, `spidair update`) keeps the version folder a running spidair executes from, also when its binary was replaced while it ran; an install no longer fails when an old folder cannot be removed, and on macOS it removes no old folder (no list of running programs is read there) (engine/prune-in-use)
+- subagents: a subagent started after the running spidair's binary was replaced or removed starts from the running copy instead of failing with `(deleted)` until a restart; the engine's own startup re-exec uses the same fallback (engine/prune-in-use)
+
 ## 2026-12-11
+- docs: the engine's knowledge bundle (`knowledge/`, OKF v0.1): an index, 10 architecture pages, one concept per crate (49), policies, decisions and playbooks; `gate.sh fast` and CI check its format, links, one Crate concept per crate, and warn when a crate's public surface changed after its concept's `verified:` date (docs/okf-bundle)
+- provider: a request whose messages would put two system turns together (a tool change next to another one, or a resumed path with a system turn) sends one system turn in place, and the API's 400 for one is logged to `spidair.log` with the error, the role of each message and the start of the body, redacted (engine/system-turn-order)
+- resume: a resumed session keeps the prompt cache: the first request after a `/restart` or `--session` resume declares the tools the session loaded where the earlier process did (no re-send of the conversation); the `enable_tools` menu is the same in rpc, print and interactive mode, and loading a bundle the mode cannot serve says so (`ask_user is not available in print mode`) (engine/resume-keeps-cache)
+- git tab: the commit graph is drawn as a picture by default on a terminal that shows kitty or sixel images (herdr panes included), the text lanes elsewhere; `panel.gitGraph: "text"` in settings.json or `SPIDAIR_GIT_GRAPH=text` keeps the text lanes, and `SPIDAIR_GIT_GRAPH=image` still asks for the picture (engine/git-graph-default)
+- tests: the mock Anthropic checks the prompt-cache invariant of every session it serves, so every e2e test is a cache test: a request that moves the cached prefix without a declared compaction, switch or new conversation fails the test (engine/mock-cache-invariant)
+- prompt cache: a replay gate runs one session in one process (a tool loaded before a compaction, the compaction, thinking turns, a provider rebuild) and fails on any request prefix that moves; every prompt-cache bust is also appended to spidair.log as `cache bust: ...` (engine/cache-replay-gate)
+- build: `spidair --version` and the first line of `spidair.log` name the build: `0.2.4 (dev, <commit>[+dirty], built <date>)` for a dev build (the commit, whether the tracked tree was dirty, the build date), and the version with its commit for a release; the restart line says the same (engine/build-identity)
+- startup: a dev build five or more merges behind `origin/main` shows one warning line in the transcript, naming the commit and up to three newer merges with cache, 400 or crash fixes; off with `build-identity.warn: false` in the settings (engine/build-identity)
+- update: `engine/tools/install.sh --from` names a dev build's folder `<version>-<commit>`, so a later dev build of the same version does not overwrite it, and prunes the old folders by modification time, so a hash-named folder no longer stops the prune (engine/build-identity)
 - tests: the gemini browser tests run one at a time with a longer fixture timeout and one retry, so a slow Chromium start on a CI runner is no longer a failure (engine/gemini-tests-serial)
 - sessions: a session opened while another pane is saving it waits for the save on Windows instead of failing with "another process has locked a portion of the file" (engine/session-read-lock)
 - tests: the tool e2e tests create their scratch dir first, so they also run from a nextest archive on another machine (CI's Windows partitions) (engine/ci-green-2)
@@ -65,11 +99,11 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - tests: mutation-gap tests for spidair-lazy (10/10 survivors killed), spidair-search (27/40; the rest are stderr-only or equivalent) and spidair-boot first_frame (20/24).
 - tui: `/usage` shows its report read-only: no filter line, no highlighted row, typing changes nothing; Esc, Enter or q closes it, PageUp and PageDown scroll a long one. `/changelog` is the same read-only report (usage-readonly)
 - sessions: `spidair --session <id>` opens that session (a full id or a unique prefix of six characters or more, this folder first, then every folder); an unknown id is an error and no empty session is created. Before, the id was taken as a file name and a new empty session opened on the welcome screen (session-by-id).
-- homelab: no Prometheus, Grafana or GPU address is built in: with `enabled` but no `homelab.url` the tab says "Homelab not configured" and fetches nothing; `homelab.url`, `homelab.grafana_url` and `homelab.gpu_boxes` come from settings.json (public-cleanup)
+- cluster: no Prometheus, Grafana or GPU address is built in: with `enabled` but no `cluster.url` the tab says "Cluster not configured" and fetches nothing; `cluster.url`, `cluster.grafana_url` and `cluster.gpu_boxes` come from settings.json (public-cleanup)
 - search: no SearXNG URL is built in; without one the SearXNG step is unavailable and the chain goes on to DuckDuckGo; set `searxngBaseUrl` in web-search.json or `SPIDAIR_SEARXNG_URL` (public-cleanup)
 - update: the default release source is the public GitHub releases of `y0c0ms/spidair`; `update.repo` or `SPIDAIR_UPDATE_REPO` names another repository, and a Forgejo `update.baseUrl` is read through its own API; the ML-DSA-65 check of SHA384SUMS is unchanged (public-cleanup)
 - browser: `spidair browser setup` names no fork repository: set `SPIDAIR_BROWSERMCP_REPO` or pass `--repo` when a checkout is missing (public-cleanup)
-- skills: no homelab folder is built in; `skills.homelabPaths` names them, and the repo's example config has none (public-cleanup)
+- skills: no cluster folder is built in; `skills.clusterPaths` names them, and the repo's example config has none (public-cleanup)
 - feedback: no Forgejo URL by default; a report queues an issue only when `forgejo_url` is set (public-cleanup)
 - install: `engine/tools/install.sh` installs from GitHub `y0c0ms/spidair` unless `SPIDAIR_UPDATE_URL` and `SPIDAIR_UPDATE_REPO` say otherwise (public-cleanup)
 
@@ -137,16 +171,16 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - agent: an operator's steer no longer waits for a long tool call: a foreground command moves to the background, `job wait` returns with the job still running (its result arrives as a message), and a synchronous subagent detaches into a background run; the steer is answered at the next batch boundary as before (engine/steer-ends-waits).
 - inbox: question options are readable: one per line as radio marks in the text colours (the picked one bold in accent, the recommended one tagged), instead of dim text on coloured button backgrounds.
 - ui: the idle screen no longer redraws about twice a second: a timer draws only when the value it shows changed (the prompt's git branch, the git tab's poll, the notes list's ages at minute precision), so an idle rail or tab stays quiet (engine/idle-redraw)
-- homelab: the feed polls Prometheus every refresh interval only while its tab is shown, and every five minutes while hidden, so the badge stays current (engine/idle-redraw)
-- tabs: a saved side tab that a view registers later (Homelab) starts shown; an operator's pick before that wins (engine/side-tab-restore)
+- cluster: the feed polls Prometheus every refresh interval only while its tab is shown, and every five minutes while hidden, so the badge stays current (engine/idle-redraw)
+- tabs: a saved side tab that a view registers later (Cluster) starts shown; an operator's pick before that wins (engine/side-tab-restore)
 - tests: mutation gaps closed in the session inbox, index and catch-up, guard kill checks, agent job exit codes and compact exit status; no behaviour change (engine/mutation-gaps-2)
 - side tabs: Inbox redraws in about 80 µs a frame at 200 threads (was 11 ms: the body was re-wrapped every frame) and Todo in about 50 µs at 300 items (was 1.1 ms); a key press or a new snapshot still rebuilds them (engine/tab-perf-baseline).
 - side tabs: every tab has a render bench fixture (`tools/tab-perf.py render`); `gate.sh full` fails when a tab's render or idle cost goes over its budget in tools/budgets.toml [perf] (engine/tab-perf-baseline).
 - inbox: a selected thread taller than the panel no longer shakes (the scroll flipped between its top and bottom on every frame); the body follows the selection only when it changes, so the wheel scrolls a long thread freely.
-- homelab: nodes and the GPU are no longer selectable or clickable (their details only repeated the row's numbers and added the IP); the selection and details stay for unhealthy pods and alerts.
+- cluster: nodes and the GPU are no longer selectable or clickable (their details only repeated the row's numbers and added the IP); the selection and details stay for unhealthy pods and alerts.
 - inbox: the progress log is readable: seen milestones keep the plain text colour (they were dim, and showing the list marks all seen), unread ones are bold with an accent time, the track is a muted tag, and a blank line separates items.
-- homelab: a node's cpu, memory and disk are numbers in fixed columns (the bars are gone; a value with no sample shows `–`, and the letters or the worst one only when the panel is narrow); a btrfs root counts for the disk, so node00main shows its values instead of `no exporter` (engine/side-tabs-mouse)
-- side panel: the Inbox and Homelab tabs take the mouse: a click on a list name in the Inbox strip shows that list; a click on an option picks it, and the [send], [write], [dismiss], [reply] and [done] buttons do what their keys do; a click on a Homelab row opens its details, and a second click on it closes them (engine/side-tabs-mouse)
+- cluster: a node's cpu, memory and disk are numbers in fixed columns (the bars are gone; a value with no sample shows `–`, and the letters or the worst one only when the panel is narrow); a btrfs root counts for the disk, so node00main shows its values instead of `no exporter` (engine/side-tabs-mouse)
+- side panel: the Inbox and Cluster tabs take the mouse: a click on a list name in the Inbox strip shows that list; a click on an option picks it, and the [send], [write], [dismiss], [reply] and [done] buttons do what their keys do; a click on a Cluster row opens its details, and a second click on it closes them (engine/side-tabs-mouse)
 - resume: a long session opens on its newest messages; the older history is turned into transcript blocks only when the view scrolls up to it, and Home, search and find go to the first entry through the whole history (engine/lazy-transcript)
 - deps: serde_json 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649: RawValue from Map skipped validation).
 - gate: the coverage step drops profraw files with a corrupt header (a test child killed mid-exit) before the report, instead of failing a green test run.
@@ -168,7 +202,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 
 ## 2026-12-06
 - tui: a running job or subagent run shows its process tree's use on its Jobs row, at the right of the title: `cpu 340% · 2.1G · gpu 12%` (cpu as a percentage of one core, resident memory, the busiest GPU engine when the driver reports one), refreshed every 2 s and dimmed while idle; `s` sorts the rows by start time, cpu or memory; Linux only (jobs-usage)
-- tui: a Homelab side tab (the tenth, reached by its strip icon or the wheel: no alt+N key) shows the nodes' cpu, memory and disk, the unhealthy pods (a failed CronJob pod only as its newest, dimmed, within a day), the firing alerts grouped by name, the GPU and the PVCs, refreshed every 30 s; `o` opens Grafana; it appears only when `homelab.enabled` is true (homelab-tab)
+- tui: a Cluster side tab (the tenth, reached by its strip icon or the wheel: no alt+N key) shows the nodes' cpu, memory and disk, the unhealthy pods (a failed CronJob pod only as its newest, dimmed, within a day), the firing alerts grouped by name, the GPU and the PVCs, refreshed every 30 s; `o` opens Grafana; it appears only when `cluster.enabled` is true (cluster-tab)
 - tui: SIGTERM and SIGHUP end the interactive UI the way Ctrl+C quits: the terminal is restored, the session is shut down cleanly, and the process exits 143 or 129 (was: killed mid-frame, leaving the terminal in its modes) (engine/scenario-tests)
 - tests: scenario suite in the pty group (flows, /rename with hostile names, /restart, queued messages with Esc abort, 50k-entry session, 200 side-tab cycles, Files tab on a hostile tree, file and diff views under resize, key storms in the ask, plan, confirm and side-filter surfaces) (engine/scenario-tests)
 - tui: a new Inbox side tab (alt+9, icon 󰇮 / ✉ / @): answers as threads with the agent's replies, questions with option buttons (← → pick, enter sends, e writes, d dismisses), a dated progress log; enter on a thread puts a reply chip in the prompt, and the send links the thread (engine/inbox-tab)
@@ -178,7 +212,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - inbox: a busy message (sent while the agent runs) opens an answer thread with the agent's reply; the agent can answer, ask (without blocking, with a default) or report progress through `answer`, `ask` and `progress`; the items are kept in the session file and counted as unread (inbox-core).
 - tui: a double Ctrl+C quits when the second press comes within the window of the first, even if the screen was being drawn in between (a long transcript): the window does not count the time spent drawing (engine/bug-hunt-dynamic-2)
 - tui: a new Jobs tab in the side panel lists what the session has running, background bash jobs and subagent runs in one list (id, command or task, state, elapsed, last output line or activity, log path); enter opens the log or output, x stops after a confirm, r sends a reply or steer to a run, / filters, f shows the finished rows; a row with no new output for ten minutes is marked stale, the strip badge counts the running rows and the dot marks a job or run that ended unseen (jobs-tab)
-- homelab: the `homelab` settings block (`enabled`, off by default; `url`; `refreshSecs`) and a data layer for a Homelab side-panel tab: one Prometheus round per refresh (nodes, unhealthy pods, firing alerts, usage, PVCs, GPUs) on a worker thread, "Prometheus unreachable" when it does not answer (homelab-tab)
+- cluster: the `cluster` settings block (`enabled`, off by default; `url`; `refreshSecs`) and a data layer for a Cluster side-panel tab: one Prometheus round per refresh (nodes, unhealthy pods, firing alerts, usage, PVCs, GPUs) on a worker thread, "Prometheus unreachable" when it does not answer (cluster-tab)
 - herdr: the sidebar shows the real model ("spidair: provider/id") instead of "no model", and the state is sent again at each tool call during a run, so herdr gets it back after it drops the agent's status (herdr-status-steady).
 - session: a line that is not JSON (garbage, a torn write, including a torn line sealed by the next append) is skipped and no longer makes a session read-only; every other line keeps its earlier meaning, and unknown kinds stay writable tree nodes (session-tail-lock)
 - session: a torn last line (a crash mid-write) no longer makes the session read-only: the next append seals it with a newline, the torn bytes stay in the file and nothing is truncated; two panes appending at once take turns under a file lock, so the resumed path keeps every entry in one line (session-tail-lock)
@@ -342,7 +376,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - update: `release.yml` publishes a `v<version>` tag on main as a signed release (Linux built with cargo-zigbuild
   against glibc 2.35, Windows gnu, `SHA384SUMS` and `SHA384SUMS.mldsa`), and `spidair --version` prints the version and
   the commit it was built from (engine/update)
-- search: the default search endpoint is a homelab search-gateway (SearXNG's JSON contract from 4get's ranking, SearXNG
+- search: the default search endpoint is a cluster search-gateway (SearXNG's JSON contract from 4get's ranking, SearXNG
   as its fallback; its URL is set by the operator, see the 2026-12-10 entry) instead of SearXNG itself: a blind grading of 54 real agent
   queries gave 4get 2.22 top-5 relevance and a direct hit in the top 3 for 80% vs SearXNG's 1.16 and 59%
   (harness/search-gateway-default)
@@ -422,8 +456,8 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
   instead of reading the test runner's (engine/windows-1204)
 
 - skills: a session finds the same skills as the Node harness again, the checkout's or install's `skills/` (and
-  `skills-homelab/` in homelab mode) instead of folders next to the agent config, and with skill injection off the
-  system prompt lists them (`<available_skills>`) as Pi does, so a session in a homelab folder no longer runs with no
+  `skills-cluster/` in cluster mode) instead of folders next to the agent config, and with skill injection off the
+  system prompt lists them (`<available_skills>`) as Pi does, so a session in a cluster folder no longer runs with no
   skill list at all (engine/skills-root-null-args)
 - tools: a `null` for an optional argument is read as absent, so a model that fills every property of a strict schema
   runs its call instead of being told the arguments are invalid (a `subagent` call with `action: null` was refused)

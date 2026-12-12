@@ -378,8 +378,14 @@ pub(crate) fn spawn_refresher(token: BearerToken, path: PathBuf, ep: Endpoints, 
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let client = match spidair_http::client() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("spidair: Google token refresh is off: {e}");
+            return;
+        }
+    };
     handle.spawn(async move {
-        let client = reqwest::Client::new();
         while token.holders() > 1 {
             let wait = refresh_tick(&client, &ep, &google, &path, &token).await;
             tokio::time::sleep(wait.min(Duration::from_mins(30))).await;

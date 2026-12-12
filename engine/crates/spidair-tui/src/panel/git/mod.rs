@@ -71,6 +71,7 @@ use ratatui::layout::Rect;
 
 use crate::overlay::git_commit::GitBox;
 use crate::panel::image::ImageView;
+use crate::panel::settings::GitGraph;
 use crate::panel::side::ViewRequest;
 use crate::prompt_frame::icons::IconMode;
 
@@ -338,13 +339,14 @@ pub struct GitView {
     graph_area: Rect,
     /// The rows the last render drew for the graph, with their screen row: the index is into the shown commits.
     graph_hits: Vec<(u16, usize)>,
-    /// The picture the commit column draws through, when `SPIDAIR_GIT_GRAPH=image` asked for it and the terminal shows
-    /// kitty or sixel pictures (see [`GitView::set_graph_images`]).
+    /// The picture the commit column draws through, when the graph is wanted and the terminal shows kitty or sixel
+    /// pictures (see [`GitView::set_graph_images`]).
     graph_image: Option<ImageView>,
     /// What the picture on screen was drawn for (see `graph_image::picture_key`).
     graph_image_key: Option<u64>,
-    /// Whether `SPIDAIR_GIT_GRAPH=image` asks for the image graph, read once when the view is made.
-    graph_image_wanted: bool,
+    /// The graph `SPIDAIR_GIT_GRAPH` chooses (`image` or `text`), read once when the view is made; it overrides
+    /// `panel.gitGraph`.
+    graph_env: Option<GitGraph>,
     /// The request a key left for the app ([`ViewRequest`]).
     request: Option<ViewRequest>,
     read_tx: Sender<ReadResult>,
@@ -420,7 +422,9 @@ impl GitView {
             graph_hits: Vec::new(),
             graph_image: None,
             graph_image_key: None,
-            graph_image_wanted: std::env::var(graph_image::GRAPH_ENV).is_ok_and(|value| value == "image"),
+            graph_env: std::env::var(graph_image::GRAPH_ENV)
+                .ok()
+                .and_then(|value| GitGraph::parse(&value)),
             request: None,
             read_tx,
             read_rx,

@@ -211,7 +211,10 @@ pub(crate) fn reload(ui: &UnboundedSender<UiRequest>) {
 }
 
 fn reload_in(ui: &UnboundedSender<UiRequest>, dir: &AgentDir) {
-    if let Err(e) = Config::load(dir.clone(), Env::process()) {
+    // A reload is asked for, so a broken settings.json is reported here; at startup `Config::load` uses the defaults instead.
+    let checked = spidair_config::Settings::load(&dir.path().join("settings.json"))
+        .and_then(|_| Config::load(dir.clone(), Env::process()));
+    if let Err(e) = checked {
         return notify(ui, format!("Reload failed: {e}"), Level::Error);
     }
     let digests: Vec<Option<u64>> = RELOADED

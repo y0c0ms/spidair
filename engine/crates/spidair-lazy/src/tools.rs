@@ -44,6 +44,12 @@ impl EnableTools {
             (inner.already_loaded(index), inner.state.loaded_bundles.insert(index))
         };
         let (defs, skipped) = shared.load_defs(index);
+        // A bundle none of whose tools can run here is refused, not loaded: the reason completes "<bundle> is ...", as in
+        // "ask_user is not available in print mode" (the mode's tools are left out, see `Tool::unavailable`).
+        if defs.is_empty() && !skipped.is_empty() {
+            let reasons: Vec<&str> = skipped.iter().map(|(_, reason)| reason.as_str()).collect();
+            return ToolOutput::error(format!("{id} is {}", reasons.join("; ")));
+        }
         // The tools this load brought in: the ones that were not already loaded, by `tool_search` or an earlier load.
         let new: Vec<ToolDef> = defs.iter().filter(|d| !already.contains(&d.name)).cloned().collect();
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -73,7 +79,11 @@ impl EnableTools {
                 &mut text,
                 format_args!(
                     "\n\nNot loaded, its tools cannot run on this machine: {}.",
-                    skipped.join("; ")
+                    skipped
+                        .iter()
+                        .map(|(name, reason)| format!("{name}: {reason}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             );
         }

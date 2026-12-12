@@ -270,7 +270,9 @@ mod tests {
         let (program, args) = sleeps();
         let err = run_process(&program, &args, &BTreeMap::new(), 60_000).unwrap_err();
         assert_eq!(err, "timed out after 2000 ms");
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        // The cap is the message above; the wall time only has to show that the 60 s asked for was not waited. A 3 s bound
+        // measured the scheduler under load (a Windows runner took 3.03 s, CI run 48758037235).
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     }
 
     #[test]

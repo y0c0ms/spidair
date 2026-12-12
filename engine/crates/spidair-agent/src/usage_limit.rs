@@ -172,14 +172,19 @@ fn parse_naive(text: &str) -> Option<PrimitiveDateTime> {
 /// The earliest instant at which the local clock shows `naive` (none when a DST gap skips it). The offset is looked
 /// up a day either side, so a transition near the time is found too.
 fn local_instant(naive: PrimitiveDateTime) -> Option<i64> {
+    local_instant_in(naive, local_offset)
+}
+
+/// [`local_instant`] for a clock whose UTC offset at an instant is `offset_at` (the system's, or a test zone's).
+fn local_instant_in(naive: PrimitiveDateTime, offset_at: impl Fn(OffsetDateTime) -> Option<UtcOffset>) -> Option<i64> {
     let as_utc = naive.assume_utc();
     [-DAY_SECS, DAY_SECS]
         .into_iter()
         .filter_map(|shift| {
             let near = as_utc.checked_add(TimeDuration::seconds(shift))?;
-            let offset = local_offset(near)?;
+            let offset = offset_at(near)?;
             let instant = as_utc.checked_sub(TimeDuration::seconds(i64::from(offset.whole_seconds())))?;
-            (local_offset(instant)? == offset).then(|| millis_of(instant))
+            (offset_at(instant)? == offset).then(|| millis_of(instant))
         })
         .min()
 }
@@ -476,5 +481,60 @@ mod tests {
         let utc = OffsetDateTime::from_unix_timestamp(at / 1_000).unwrap();
         let local = utc.to_offset(local_offset(utc).unwrap());
         assert_eq!(clock_time(at), format!("{:02}:{:02}", local.hour(), local.minute()));
+    }
+
+    /// A zone whose UTC offset is `before` until the instant `at` (epoch seconds) and `after` from it on.
+    fn zone_changing_at(at: i64, before: i32, after: i32) -> impl Fn(OffsetDateTime) -> Option<UtcOffset> {
+        move |instant| UtcOffset::from_whole_seconds(if instant.unix_timestamp() < at { before } else { after }).ok()
+    }
+
+    #[test]
+    fn a_local_clock_time_in_a_spring_forward_gap_is_no_instant() {
+        // 2026-03-29 01:00 UTC: the clock jumps from 02:00 (UTC+1) to 03:00 (UTC+2), so 02:30 never shows.
+        let jump = parse_naive("2026-03-29T01:00:00")
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let zone = zone_changing_at(jump, 3_600, 7_200);
+        assert_eq!(
+            local_instant_in(parse_naive("2026-03-29T02:30:00").unwrap(), zone),
+            None
+        );
+    }
+
+    #[test]
+    fn a_local_clock_time_repeated_after_a_fall_back_is_its_earliest_instant() {
+        // 2026-10-25 01:00 UTC: 02:30 shows twice, at 00:30 UTC (UTC+2) and 01:30 UTC (UTC+1); the earlier is meant.
+        let fall = parse_naive("2026-10-25T01:00:00")
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let zone = zone_changing_at(fall, 7_200, 3_600);
+        let naive = parse_naive("2026-10-25T02:30:00").unwrap();
+        assert_eq!(
+            local_instant_in(naive, zone),
+            Some(millis_of(naive.assume_utc() - TimeDuration::hours(2)))
+        );
+    }
+
+    #[test]
+    fn a_local_clock_time_just_before_a_spring_forward_is_read_at_the_earlier_offset() {
+        let jump = parse_naive("2026-03-29T01:00:00")
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let zone = zone_changing_at(jump, 3_600, 7_200);
+        let naive = parse_naive("2026-03-29T00:30:00").unwrap();
+        assert_eq!(
+            local_instant_in(naive, zone),
+            Some(millis_of(naive.assume_utc() - TimeDuration::hours(1)))
+        );
+    }
+
+    #[test]
+    fn a_zone_without_an_offset_change_reads_the_clock_as_utc() {
+        let naive = parse_naive("2026-11-25T18:30:00").unwrap();
+        let utc = |_: OffsetDateTime| UtcOffset::from_whole_seconds(0).ok();
+        assert_eq!(local_instant_in(naive, utc), Some(millis_of(naive.assume_utc())));
     }
 }

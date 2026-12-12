@@ -10,7 +10,7 @@ import { MAX_CHARS } from "./match.ts";
 import { ENTRY, install, SEARCH_TOOL } from "./index.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SKILLS = join(HERE, "..", "..", "skills-homelab");
+const SKILLS = join(HERE, "..", "..", "skills-cluster");
 
 // A skill as Pi lists it: the description comes from the shipped SKILL.md frontmatter.
 function skill(dir: string, extra: Record<string, unknown> = {}) {

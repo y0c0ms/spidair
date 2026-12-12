@@ -216,7 +216,7 @@ const MAX_SOURCES: usize = 12;
 /// `#:~:text=` fragment pointing at the cited words). `None` when there is no such URL.
 ///
 /// ```text
-/// jslog="262206;track:generic_click,impression,attention;BardVeMetadataKey:W1sicl82MDA3YjVm...;mutable:true"
+/// jslog="262206;track:generic_click,impression,attention;BardVeMetadataKey:<base64>;mutable:true"
 /// ```
 fn chip_url(meta: &str) -> Option<String> {
     let encoded = meta.split("BardVeMetadataKey:").nth(1)?.split(';').next()?;
@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// The `jslog` of the fixture's first citation chip: a live chip's metadata with an invented URL.
-    const CHIP_JSLOG: &str = "262206;track:generic_click,impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTEiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0sbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxbImh0dHBzOi8vZXhhbXBsZS50ZXN0L3J1c3QvcmVsZWFzZXMjOn46dGV4dD1WZXJzaW9uJTIwMS4xMDAuMSUyMHdhcyUyMHJlbGVhc2VkJTIwb24lMjBOb3ZlbWJlciUyMDI3LiJdXQ==;mutable:true";
+    const CHIP_JSLOG: &str = "262206;track:generic_click,impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTEiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0sbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxbImh0dHBzOi8vZXhhbXBsZS50ZXN0L3J1c3QvcmVsZWFzZXMjOn46dGV4dD1WZXJzaW9uJTIwMS4xMDAuMSUyMHdhcyUyMHJlbGVhc2VkJTIwb24lMjBOb3ZlbWJlciUyMDI3LiJdXQ==;mutable:true"; // gitleaks:allow: a recorded jslog attribute, not a credential
 
     #[test]
     fn a_citation_chip_s_url_is_in_its_metadata() {
@@ -471,7 +471,7 @@ mod tests {
         // The response container's own jslog: ids only, no URL.
         assert_eq!(
             chip_url(
-                "188576;track:impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTEiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0=;mutable:true"
+                "188576;track:impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTEiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0=;mutable:true" // gitleaks:allow: a recorded jslog attribute, not a credential
             ),
             None
         );

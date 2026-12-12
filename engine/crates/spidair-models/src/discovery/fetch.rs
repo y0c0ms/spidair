@@ -54,9 +54,7 @@ pub(super) fn write_cache(agent_dir: &Path, provider: &str, base_url: &str, mode
 /// GET `{base_url}/models`, with the key as a bearer token when there is one.
 pub(super) async fn fetch(base_url: &str, key: Option<&Secret>, timeout: Duration) -> Result<Vec<Found>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .build()
-        .map_err(|e| Error::Config(format!("http client: {}", e.without_url())))?;
+    let client = spidair_http::client().map_err(|e| Error::Config(format!("http client: {}", e.without_url())))?;
     let mut request = client.get(&url).timeout(timeout);
     if let Some(key) = key {
         request = request.bearer_auth(&key.0);

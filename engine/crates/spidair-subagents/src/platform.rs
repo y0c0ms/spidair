@@ -80,6 +80,22 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// The start time of process `pid`, in clock ticks since boot (Linux, `/proc/<pid>/stat` field 22): with the pid, it tells
+/// the owner of a run from a process that reused its pid. `None` where the platform keeps no such record.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is in parentheses and may hold spaces: the fields after its last `)` start at the state (field 3).
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The start time of process `pid`; no record on this platform.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// Whether a process with `pid` exists. The Win32 probe lives in `spidair-proctree`, the crate that holds the Win32
 /// process FFI.
 #[cfg(windows)]

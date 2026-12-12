@@ -160,4 +160,26 @@ mod tests {
         assert!(text.contains("text_delta"), "{text}");
         assert!(matches!(step(json!({"type": "start"})), Step::Skip));
     }
+
+    #[test]
+    fn a_tilde_alone_or_before_a_separator_is_the_home_directory_and_other_text_is_kept() {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .expect("the test environment has a home directory");
+        let home = home.trim_end_matches(['/', '\\']);
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/notes"), format!("{home}/notes"));
+        assert_eq!(expand_home("~\\notes"), format!("{home}\\notes"));
+        assert_eq!(
+            expand_home("~user/notes"),
+            "~user/notes",
+            "another user's home is not expanded"
+        );
+        assert_eq!(
+            expand_home("a/~/notes"),
+            "a/~/notes",
+            "a tilde inside a path is not expanded"
+        );
+        assert_eq!(expand_home(""), "");
+    }
 }

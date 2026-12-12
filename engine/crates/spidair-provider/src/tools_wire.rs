@@ -5,7 +5,7 @@
 //! mid-conversation system message (see [`crate::native_tools`]); every other model sends the list it has.
 
 use serde_json::{Value, json};
-use spidair_types::{ConstrainedSampling, Model, StreamRequest, StrictMode, ToolDef};
+use spidair_types::{ConstrainedSampling, Model, StreamRequest, StrictMode, ToolAnchor, ToolDef};
 
 use crate::anthropic::to_claude_code_name;
 use crate::convert::compat_bool;
@@ -65,11 +65,13 @@ pub(crate) struct Declared {
 }
 
 /// Converts the request's tools: the whole list for a model without native tool changes, else the session's fixed
-/// list (with Pi's deferred placeholder) and a system message per recorded change.
+/// list (with Pi's deferred placeholder) and a system message per recorded change. A change goes after the turn it is
+/// anchored to: `marks` maps the request's messages to the prepared conversation (see `convert::transform_marked`), so
+/// the anchor's message gives the prepared index the change follows.
 pub(crate) fn declare_tools(
     req: &StreamRequest,
     native: bool,
-    message_count: usize,
+    marks: &[usize],
     opts: &ToolOpts,
     tool_changes: &ToolChanges,
 ) -> spidair_types::Result<Declared> {
@@ -90,7 +92,9 @@ pub(crate) fn declare_tools(
             has_preferred,
         });
     }
-    let resolved = tool_changes.resolve(req.session_id.as_deref(), &req.tools, message_count);
+    let turns = ToolAnchor::turns(&req.messages);
+    let anchors: Vec<ToolAnchor> = turns.iter().map(|(_, anchor)| anchor.clone()).collect();
+    let resolved = tool_changes.resolve(req.session_id.as_deref(), &req.tools, &anchors, req.tool_loads.as_ref());
     let (mut tools, mut has_preferred) = tools(&resolved.declared, opts)?;
     if let Value::Array(items) = &mut tools {
         items.push(deferred_placeholder());
@@ -99,7 +103,14 @@ pub(crate) fn declare_tools(
     for change in &resolved.changes {
         let (content, prefers) = change_blocks(change, opts)?;
         has_preferred |= prefers;
-        inserts.push(Insert { at: change.at, content });
+        // The prepared index of the turn the change goes after. A turn no longer in the request (or none) puts the change
+        // at the front, which `anthropic::messages` opens as a user turn.
+        let at = change
+            .anchor
+            .as_ref()
+            .and_then(|anchor| turns.iter().rev().find(|(_, turn)| turn == anchor))
+            .map(|(index, _)| marks[*index]);
+        inserts.push(Insert { at, content });
     }
     Ok(Declared {
         tools: Some(tools),
@@ -171,10 +182,11 @@ pub(crate) fn tool_json(def: &ToolDef, opts: &ToolOpts) -> spidair_types::Result
     Ok((tool, prefers && is_strict))
 }
 
-/// A mid-conversation system message that declares tool changes, at the prepared-message index it goes before.
+/// A mid-conversation system message that declares tool changes, after the prepared message of the turn it is anchored to
+/// (`None`: before the first message).
 pub(crate) struct Insert {
-    /// The prepared-message index the message goes before.
-    pub(crate) at: usize,
+    /// The prepared index of the anchored turn's message.
+    pub(crate) at: Option<usize>,
     pub(crate) content: Vec<Value>,
 }
 
@@ -300,7 +312,7 @@ mod tests {
     #[test]
     fn a_change_that_removes_and_re_adds_a_tool_sends_only_the_addition() {
         let change = Change {
-            at: 0,
+            anchor: None,
             added: vec![plain_tool("bash")],
             removed: vec!["bash".into()],
         };
@@ -312,7 +324,7 @@ mod tests {
     #[test]
     fn a_withdrawn_tool_is_removed_in_the_same_change_as_a_new_one() {
         let change = Change {
-            at: 0,
+            anchor: None,
             added: vec![plain_tool("web_search")],
             removed: vec!["bash".into()],
         };
@@ -326,13 +338,13 @@ mod tests {
     #[test]
     fn a_change_reports_whether_an_added_tool_prefers_strictness() {
         let strict = Change {
-            at: 0,
+            anchor: None,
             added: vec![prefer_tool("lookup")],
             removed: Vec::new(),
         };
         assert!(change_blocks(&strict, &opts(true)).unwrap().1);
         let plain = Change {
-            at: 0,
+            anchor: None,
             added: vec![plain_tool("bash")],
             removed: Vec::new(),
         };
@@ -345,9 +357,9 @@ mod tests {
         let mut req = StreamRequest::new(Model::default());
         req.session_id = Some("s".into());
         req.tools = vec![prefer_tool("read")];
-        declare_tools(&req, true, 1, &opts(true), &changes).unwrap();
+        declare_tools(&req, true, &[0], &opts(true), &changes).unwrap();
         req.tools.push(plain_tool("web_search"));
-        let later = declare_tools(&req, true, 2, &opts(true), &changes).unwrap();
+        let later = declare_tools(&req, true, &[0, 0], &opts(true), &changes).unwrap();
         assert_eq!(later.inserts.len(), 1, "the added tool is a change");
         assert!(later.has_preferred, "the declared strict tool still prefers strictness");
     }

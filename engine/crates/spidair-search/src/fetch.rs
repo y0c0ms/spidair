@@ -45,7 +45,7 @@ pub(crate) struct Page {
 }
 
 /// Fetches `url` (http or https only, redirects followed) and returns it in `mode`. `client` must be built by
-/// [`ssrf::guarded_builder`] with the same `allow` ranges: they guard the first URL here, the resolver and every
+/// [`ssrf::guarded_client`] with the same `allow` ranges: they guard the first URL here, the resolver and every
 /// redirect inside the client.
 pub(crate) async fn fetch_page(
     client: &reqwest::Client,
@@ -226,7 +226,7 @@ mod tests {
     /// The fetch client for `allow` ranges, as `Shared::new` builds it.
     fn client(allow: &[&str]) -> reqwest::Client {
         let allow: Vec<Cidr> = allow.iter().map(|s| Cidr::from_str(s).unwrap()).collect();
-        ssrf::guarded_builder(allow).build().unwrap()
+        ssrf::guarded_client(&allow, |builder| builder).unwrap()
     }
 
     /// Fetches `url` with the loopback range allowed (the mock servers listen on 127.0.0.1).

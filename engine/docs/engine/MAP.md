@@ -37,7 +37,7 @@ Port of `extensions/thinking-guard/index.ts` (with `detect.ts`, `_shared/repetit
 
 ## spidair
 spidair: the lean Rust engine of the spidair coding harness (library part of the binary crate).
-- 39,260 lines, 588 pub items; uses: ext-builtin, spidair-agent, spidair-approve, spidair-ask, spidair-brief, spidair-browser-view, spidair-budget, spidair-checkpoint, spidair-compact, spidair-config, spidair-ext, spidair-extmgr, spidair-guard, spidair-homelab, spidair-hooks, spidair-import, spidair-lazy, spidair-loop, spidair-mcp, spidair-models, spidair-plan, spidair-proctree, spidair-provider, spidair-rolebash, spidair-rpc, spidair-search, spidair-session, spidair-sesync, spidair-skills, spidair-subagents, spidair-todo, spidair-tools, spidair-tui, spidair-types, spidair-update, spidair-usage, spidair-userexts, spidair-verify; used by: -
+- 39,260 lines, 588 pub items; uses: ext-builtin, spidair-agent, spidair-approve, spidair-ask, spidair-brief, spidair-browser-view, spidair-budget, spidair-checkpoint, spidair-compact, spidair-config, spidair-ext, spidair-extmgr, spidair-guard, spidair-hooks, spidair-import, spidair-lazy, spidair-loop, spidair-mcp, spidair-models, spidair-plan, spidair-proctree, spidair-provider, spidair-rolebash, spidair-rpc, spidair-search, spidair-session, spidair-sesync, spidair-skills, spidair-subagents, spidair-todo, spidair-tools, spidair-tui, spidair-types, spidair-update, spidair-usage, spidair-userexts, spidair-verify; used by: -
 - top refs: wait_for (137), Reply (117), lock (90), Harness (87), screen (84), send (82), agent (81), agent (77), SharedSession (76), MODEL (74)
 
 ## spidair-agent
@@ -109,11 +109,6 @@ Extension manifests, discovery, settings and state for the spidair engine.
 Guards for the spidair engine, run around tool calls.
 - 2,433 lines, 39 pub items; uses: -; used by: ext-feedback, spidair, spidair-verify
 - top refs: fill (40), ALNUM (33), Redactor (32), redact (32), Cmd (31), Verdict (29), Context (24), send (22), args (20), blocked (20)
-
-## spidair-homelab
-The data behind the Homelab side-panel tab: a read-only Prometheus client, one snapshot per refresh (nodes, unhealthy pods, firing alerts, node usage, PVCs, GPUs), and a worker thread that refreshes it every 30 s off...
-- 1,089 lines, 56 pub items; uses: -; used by: spidair, spidair-tui
-- top refs: PromError (35), Status (35), label (29), NodeState (27), Sample (26), HomelabSettings (24), PodIssue (18), Snapshot (18), Ready (16), unhealthy_pods (16)
 
 ## spidair-hooks
 Shell hooks: Claude Code's `hooks` settings bridged to the agent's tool and lifecycle hooks.
@@ -222,7 +217,7 @@ Core tools: read, bash, edit, write, grep, find, ls.
 
 ## spidair-tui
 Terminal UI of the spidair engine.
-- 84,837 lines, 2016 pub items; uses: spidair-anim, spidair-approve, spidair-ask, spidair-boot, spidair-browser-view, spidair-homelab, spidair-loop, spidair-plan, spidair-proctree, spidair-session, spidair-subagents, spidair-text, spidair-theme, spidair-todo, spidair-types; used by: spidair
+- 84,837 lines, 2016 pub items; uses: spidair-anim, spidair-approve, spidair-ask, spidair-boot, spidair-browser-view, spidair-loop, spidair-plan, spidair-proctree, spidair-session, spidair-subagents, spidair-text, spidair-theme, spidair-todo, spidair-types; used by: spidair
 - top refs: AppCommand (699), App (656), UiRequest (573), IconMode (507), Level (364), CommandOutcome (208), side (205), new (197), side (197), app (191)
 
 ## spidair-types

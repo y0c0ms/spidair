@@ -126,6 +126,8 @@ pub(crate) fn subagent_runner(
     let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
     // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too.
     agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME]);
+    // A child with `bash` needs `job` to wait for a command that moved to the background.
+    agents::with_job_for_bash(&mut defs);
     let runs = runner::runs_dir(agent_dir);
     (
         Runner::new(settings, defs, runs, depth, Some(with_profile(child, config.profile()))),
@@ -169,18 +171,8 @@ pub(crate) fn on_screen(problems: &[String]) -> impl Iterator<Item = &String> {
 /// Appends the problems to the agent dir's `spidair.log`: the interactive start shows them on the screen and keeps
 /// them here, since the terminal is the UI's from the alternate screen on.
 pub(crate) fn append_log(agent_dir: &Path, lines: &[String]) {
-    use std::io::Write;
-    if lines.is_empty() {
-        return;
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(agent_dir.join("spidair.log"));
-    if let Ok(mut file) = file {
-        for line in lines {
-            writeln!(file, "spidair: {line}").ok();
-        }
+    for line in lines {
+        spidair_types::append_log_line(&agent_dir.join("spidair.log"), &format!("spidair: {line}")).ok();
     }
 }
 

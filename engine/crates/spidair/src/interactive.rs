@@ -26,6 +26,7 @@ use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
 use spidair_rpc::Host;
 
+use crate::SideViewsFn;
 use crate::resume_host;
 use crate::signals;
 use spidair_subagents::runner::Runner;
@@ -118,13 +119,13 @@ pub(crate) fn wanted(args: &Args) -> bool {
 }
 
 /// Runs the terminal UI until the user quits, then stops the agent. The terminal is restored by [`App::run`]. `extra` are
-/// the compiled-in user extensions, hosted as in print and line mode.
+/// the compiled-in user extensions, hosted as in print and line mode; `side_views` gives the tabs a binary adds.
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     reason = "startup assembly (agent, plan approver, subagents, footer, relays); each part needs the ones before it"
 )]
-pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u8> {
+pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> Result<u8> {
     let cwd = std::env::current_dir()?;
     let env = Env::process();
     let mut config = Config::load(AgentDir::locate()?, env.clone())?;
@@ -134,8 +135,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     crate::external_host::register_external(&mut config, &env).await;
     // A bad `panel` value stops the start here, before the agent is built.
     let panel = panel_host::panel_settings(config.settings())?;
-    // The Homelab tab is off unless its `homelab` block enables it (see `spidair_homelab::HomelabSettings`).
-    let homelab = spidair_homelab::HomelabSettings::from_json(&config.settings().homelab);
     // Whether this start fetches models.dev itself, once and in the background: a fresh agent dir (no cache, or one
     // that holds no model) fills its catalogue without the operator pressing Ctrl+R. Read before the config is shared.
     let fill_the_catalog = config.wants_models_dev_fetch();
@@ -265,7 +264,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         scope,
         idle_asked: None,
     }));
-    let usage = usage_host::service(config.dir().path());
+    let usage = usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?;
     let prompts =
         prompts_for(&config, &env, &cwd, rewind.clone(), ui_tx.clone()).with_plan(wiring.clone(), base_prompt);
     let controls = Controls {
@@ -351,6 +350,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     tokio::spawn(approval_forward::forward_asks(ask_rx, ui_tx.clone(), stop_asks_rx));
     // A local model that is starting or stopping says so in the prompt frame (llama-swap's `GET /running`).
     crate::local_state::watch(ui_tx.clone(), agent.clone(), &env);
+    // A dev build behind main says so once (off the hot path: a background git read, see `behind_main`).
+    crate::behind_main::watch(ui_tx.clone(), &env);
 
     let keys_file = config.dir().path().join("keybindings.json");
     let welcome = welcome_info(&agent.config().model);
@@ -383,7 +384,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
                 .with_edit_baselines(baselines.clone())
                 .with_boot_animation(boot)
                 .with_welcome_info(welcome);
-            panel_host::mount(app, panel, feed, prefs_dir, &homelab)
+            panel_host::mount(app, panel, feed, prefs_dir, side_views())
         },
         app_rx,
         ui_rx,
@@ -1794,7 +1795,7 @@ mod tests {
         let controls = Controls {
             host: Arc::new(RpcHost::new(
                 Arc::clone(&config),
-                usage_host::service(dir.path()),
+                usage_host::service(dir.path()).unwrap(),
                 &env,
                 dir.path(),
             )),
@@ -2304,6 +2305,8 @@ mod tests {
         );
 
         assert!(apply(&controls, AppCommand::Resume(first_id.clone())).await);
+        // The resumed conversation is not the one the first request of its session id belonged to: a new conversation.
+        mock.new_session();
         controls.agent.prompt(UserMessage::new("after resume")).await;
         assert_eq!(
             affinity(&mock)[2],

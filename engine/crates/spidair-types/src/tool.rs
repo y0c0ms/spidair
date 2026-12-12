@@ -282,6 +282,13 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// True when a tool that reports itself unavailable is still named in its bundle's `enable_tools` menu. Only a mode's
+    /// stand-in for a tool the mode does not offer says so, so the menu is the same in every mode; any other unavailable
+    /// tool stays out of the menu.
+    fn listed_when_unavailable(&self) -> bool {
+        false
+    }
+
     /// Runs call `call_id` with `args` (a JSON object, not yet validated against the schema).
     ///
     /// Bad arguments and ordinary failures are `Ok(ToolOutcome::Done(ToolOutput::error(..)))` so the model sees

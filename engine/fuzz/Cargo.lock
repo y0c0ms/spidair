@@ -3027,18 +3027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spidair-homelab"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "time",
- "tokio",
-]
-
-[[package]]
 name = "spidair-hooks"
 version = "0.1.0"
 dependencies = [
@@ -3210,7 +3198,6 @@ dependencies = [
  "spidair-ask",
  "spidair-boot",
  "spidair-browser-view",
- "spidair-homelab",
  "spidair-loop",
  "spidair-plan",
  "spidair-proctree",

@@ -296,7 +296,7 @@ pub async fn fetch(url: &str, timeout: Duration) -> Result<Remote, SourceError> 
     if !is_url(url) {
         return Err(SourceError::BadUrl);
     }
-    let client = reqwest::Client::builder().build().map_err(|_| SourceError::BadUrl)?;
+    let client = spidair_http::client().map_err(|_| SourceError::BadUrl)?;
     let response = client.get(url).timeout(timeout).send().await.map_err(|e| {
         if e.is_builder() {
             SourceError::BadUrl

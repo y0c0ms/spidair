@@ -13,8 +13,20 @@ use tokio::sync::mpsc::UnboundedSender;
 /// The report's first line (Node's `Provider Usage` header), the dialog's title.
 const TITLE: &str = "Provider Usage";
 
-/// `/usage`: the report of the connected providers, fetched in a task of its own so the command loop keeps reading.
-pub(crate) fn spawn(ui: UnboundedSender<UiRequest>, service: Arc<UsageService>) {
+/// `/usage`: the report of the connected providers, fetched in a task of its own so the command loop keeps reading. A
+/// service that could not be built (no HTTP client) is a notice that says why.
+pub(crate) fn spawn(ui: UnboundedSender<UiRequest>, service: Result<Arc<UsageService>, reqwest::Error>) {
+    let service = match service {
+        Ok(service) => service,
+        Err(e) => {
+            ui.send(UiRequest::Notify {
+                text: format!("Usage is unavailable: {e}"),
+                level: Level::Error,
+            })
+            .ok();
+            return;
+        }
+    };
     tokio::spawn(async move {
         let results = service.report().await;
         show(&ui, &results, SystemTime::now());

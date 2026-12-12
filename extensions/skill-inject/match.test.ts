@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildIndex, capText, estimateTokens, MAX_CHARS, MAX_TOKENS, parseTriggers, search, stripFrontmatter, THRESHOLD, topAboveThreshold, type SkillDoc } from "./match.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SKILLS = join(HERE, "..", "..", "skills-homelab");
+const SKILLS = join(HERE, "..", "..", "skills-cluster");
 
 function loadShipped(): SkillDoc[] {
   return readdirSync(SKILLS).map((dir) => {
@@ -18,7 +18,7 @@ function loadShipped(): SkillDoc[] {
   });
 }
 
-// Labelled set, written before the test ran. Each positive names the homelab skill it should match.
+// Labelled set, written before the test ran. Each positive names the cluster skill it should match.
 const POSITIVE: [string, string][] = [
   ["Run kubectl get pods against the k3s API from this machine.", "cluster-access"],
   ["How do I ssh into the worker node and use sudo there?", "cluster-access"],
@@ -31,14 +31,14 @@ const POSITIVE: [string, string][] = [
   ["Roll out the new release of the app to the cluster registry.", "deploying-apps"],
   ["Edit the manifests in the gitops repo and commit the change.", "gitops-workflow"],
   ["Sync the ArgoCD app once the pre-commit gate passes.", "gitops-workflow"],
-  ["What is in the ops-folder12 workspace and where are the runbooks?", "homelab-overview"],
-  ["Orient me in this repo: which script runs the backup?", "homelab-overview"],
+  ["What is in the ops-folder12 workspace and where are the runbooks?", "cluster-overview"],
+  ["Orient me in this repo: which script runs the backup?", "cluster-overview"],
   ["Add a hostname route in nginx-proxy-manager for the new service.", "ingress-npm"],
   ["Expose the internal endpoint port through the LAN ACL.", "ingress-npm"],
   ["Before you report, verify the live state and write the report in English.", "working-style"],
   ["Give me an honest assessment of the working setup.", "working-style"],
   ["Check the cluster-access permission boundaries before I use sudo.", "cluster-access"],
-  ["Ship this app to the homelab registry.", "deploying-apps"],
+  ["Ship this app to the cluster registry.", "deploying-apps"],
   ["Which cryptography policy applies when I configure key negotiation?", "crypto-policy"],
 ];
 

@@ -309,7 +309,7 @@ mod tests {
             raw: server.uri(),
         };
         let tool = FetchContent::new(
-            Ok(crate::ssrf::guarded_builder(allow.clone()).build().unwrap()),
+            Ok(crate::ssrf::guarded_client(&allow, |builder| builder).unwrap()),
             allow,
             Arc::clone(&store),
             None,

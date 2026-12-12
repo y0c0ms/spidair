@@ -44,25 +44,6 @@ pub struct ChildCommand {
     pub cwd: PathBuf,
 }
 
-/// This executable, for starting children. When the binary was replaced on disk while this process runs (a rebuild
-/// installed over it), Linux reports `<path> (deleted)`: the children then start from `/proc/self/exe`, the running
-/// binary's own inode, so they are the same version as their parent and still start at all (2026-11-29: every spawn of
-/// a long lead failed with "cannot start .../spidair-rust (deleted)" after a rebuild).
-pub fn self_exe() -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    Ok(running_exe(exe, Path::new("/proc/self/exe")))
-}
-
-/// `exe`, or `proc_exe` when `exe` is a replaced binary (`... (deleted)`) and `proc_exe` exists.
-fn running_exe(exe: PathBuf, proc_exe: &Path) -> PathBuf {
-    let replaced = exe.to_string_lossy().ends_with(" (deleted)");
-    if cfg!(target_os = "linux") && replaced && proc_exe.exists() {
-        proc_exe.to_owned()
-    } else {
-        exe
-    }
-}
-
 /// Whether `name` is one of herdr's pane variables (`HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`, ...).
 fn is_herdr_var(name: &str) -> bool {
     name.starts_with("HERDR_")
@@ -89,7 +70,7 @@ pub fn command_for(
 ) -> Result<ChildCommand> {
     let (program, mut args) = match program.split_first() {
         Some((first, rest)) => (PathBuf::from(first), rest.to_vec()),
-        None => (self_exe()?, Vec::new()),
+        None => (spidair_types::self_exe()?, Vec::new()),
     };
     args.extend(["--mode", "rpc"].map(String::from));
     let mut flag = |name: &str, value: &str| args.extend([name.to_owned(), value.to_owned()]);
@@ -528,23 +509,6 @@ fn clip(s: &str, max: usize) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn a_replaced_binary_starts_children_from_the_running_inode() {
-        let dir = tempfile::tempdir().unwrap();
-        let proc_exe = dir.path().join("exe");
-        std::fs::write(&proc_exe, "x").unwrap();
-        let live = PathBuf::from("/opt/spidair");
-        assert_eq!(running_exe(live.clone(), &proc_exe), live);
-        let gone = PathBuf::from("/opt/spidair (deleted)");
-        let want = if cfg!(target_os = "linux") {
-            proc_exe.clone()
-        } else {
-            gone.clone()
-        };
-        assert_eq!(running_exe(gone, &proc_exe), want);
-        let missing = PathBuf::from("/opt/x (deleted)");
-        assert_eq!(running_exe(missing.clone(), &dir.path().join("none")), missing);
-    }
     use std::io::BufRead as _;
     use std::time::Instant;
 

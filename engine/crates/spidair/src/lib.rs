@@ -20,6 +20,8 @@ pub mod guard;
 pub mod inbox;
 pub mod input;
 mod local_state;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod malloc_tuning;
 pub mod mcp_tools;
 pub mod panel_host;
 pub mod rewind;
@@ -31,11 +33,13 @@ mod app;
 mod approval_forward;
 mod approve;
 mod args;
+mod behind_main;
 mod browser_host;
 mod browser_lookup;
 mod browser_setup;
 mod browser_tool;
 mod bug_report;
+mod build_identity;
 mod cache_notice;
 mod changelog;
 mod cmd_auto_compact;
@@ -74,6 +78,7 @@ mod rail_prefs;
 mod render;
 mod restart;
 mod resume_host;
+mod resume_loads;
 mod resume_preview;
 mod rpc_host;
 mod rpc_mode;
@@ -102,14 +107,14 @@ struct Compiled {
     manifests: Vec<&'static str>,
 }
 
-async fn run(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::Result<u8> {
-    let code = run_mode(args, extra).await;
+async fn run(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> spidair_types::Result<u8> {
+    let code = run_mode(args, extra, side_views).await;
     // The external provider programs stop with the engine, whatever the mode and the outcome.
     spidair_provider::external::shutdown_all().await;
     code
 }
 
-async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::Result<u8> {
+async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> spidair_types::Result<u8> {
     // The log sink is set before any extension runs, in every mode: a command an extension runs at session start
     // (herdr's first pane report) logs its failure to spidair.log like the later ones. A missing agent dir is reported
     // by the config load below.
@@ -122,11 +127,13 @@ async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::
         restart::preflight_startup(&args).await?;
         return Ok(0);
     }
+    // The first line of every start: which build this is (`spidair.log` says it, as `--version` does).
+    ext_host::log_line(&format!("start {}", build_identity::version_string()));
     if args.mode == Some(args::Mode::Rpc) {
         return rpc_mode::run(&args, extra).await;
     }
     if interactive::wanted(&args) {
-        return interactive::run(&args, extra).await;
+        return interactive::run(&args, extra, side_views).await;
     }
     let app = app::App::start(&args, extra).await?;
     Ok(if args.print_mode() {
@@ -139,7 +146,7 @@ async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>) -> spidair_types::
 /// What `--version` prints: the engine's version and the commit it was built from (`SPIDAIR_BUILD_COMMIT`, which the
 /// release workflow sets; a local build says `dev`).
 pub(crate) fn version_string() -> String {
-    spidair_update::version_line()
+    build_identity::version_string()
 }
 
 /// Runs the whole CLI with the process arguments. `extra` are compiled-in user extensions and `user_manifests` their
@@ -149,8 +156,25 @@ pub(crate) fn version_string() -> String {
 /// In print, line and rpc mode the extensions run after the default-on ones, in the order given, unless
 /// `nativeExtensions.disabled` names them (see [`ext_host::ExtHost`]).
 pub fn run_cli_with(extra: Vec<Box<dyn Extension>>, user_manifests: Vec<&'static str>) -> ExitCode {
+    run_cli_with_views(extra, user_manifests, no_side_views)
+}
+
+/// Where a binary's side-panel tabs come from: a function, called once on the UI thread at start. The `spidair` binary
+/// passes none. A binary that adds tabs (an optional extension) passes its own.
+pub type SideViewsFn = fn() -> Vec<Box<dyn spidair_tui::panel::side::SideView>>;
+
+/// [`run_cli_with`] with `side_views` adding tabs to the interactive UI.
+pub fn run_cli_with_views(
+    extra: Vec<Box<dyn Extension>>,
+    user_manifests: Vec<&'static str>,
+    side_views: SideViewsFn,
+) -> ExitCode {
     spidair_types::startup_mark("start");
-    run_with_args(std::env::args_os(), extra, user_manifests)
+    run_with_views(std::env::args_os(), extra, user_manifests, side_views)
+}
+
+fn no_side_views() -> Vec<Box<dyn spidair_tui::panel::side::SideView>> {
+    Vec::new()
 }
 
 /// Drops the compiled-in user extensions the registry marks `Incompatible` (its API requirement does not admit
@@ -203,6 +227,20 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    run_with_views(args, extra, user_manifests, no_side_views)
+}
+
+/// The body of [`run_with_args`], with the side views of [`SideViewsFn`].
+fn run_with_views<I, T>(
+    args: I,
+    extra: Vec<Box<dyn Extension>>,
+    user_manifests: Vec<&'static str>,
+    side_views: SideViewsFn,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
     let compiled = Compiled {
         extra,
         manifests: user_manifests,
@@ -242,7 +280,7 @@ where
     let extra = skip_incompatible(compiled.extra, &compiled.manifests);
     let code = match tokio::runtime::Runtime::new() {
         Ok(rt) => {
-            let code = rt.block_on(run(args, extra));
+            let code = rt.block_on(run(args, extra, side_views));
             // stdin is read on a blocking thread that may never return: do not wait for it
             rt.shutdown_background();
             code

@@ -249,10 +249,7 @@ fn panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
 
 /// Appends a panic report to `path`; a log that cannot be written is skipped (the report is on stderr).
 fn append_report(path: &Path, report: &str) {
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        writeln!(file, "{report}").ok();
-    }
+    spidair_types::append_log_line(path, report).ok();
 }
 
 /// The sequences that give the terminal back, in the order they must run: the keyboard flags, paste reporting, mouse

@@ -329,7 +329,7 @@ mod tests {
     fn host(config: &Arc<Config>, dir: &std::path::Path) -> RpcHost {
         RpcHost::new(
             config.clone(),
-            usage_host::service(dir),
+            usage_host::service(dir).unwrap(),
             &Env::fixed(std::iter::empty::<(&str, &str)>()),
             dir,
         )
@@ -411,7 +411,7 @@ mod tests {
         let config = config(&dir, &[]);
         let env = Env::fixed(std::iter::empty::<(&str, &str)>());
         (
-            RpcHost::new(config, usage_host::service(dir.path()), &env, dir.path()),
+            RpcHost::new(config, usage_host::service(dir.path()).unwrap(), &env, dir.path()),
             dir,
         )
     }
@@ -465,7 +465,8 @@ mod tests {
         // The list the tool was built with: the built-in catalog, which has no glm-5.2.
         let live = spidair_subagents::tool::catalogue(config.available().into_iter().cloned().collect());
         assert!(!live.read().unwrap().iter().any(|m| m.id == "glm-5.2"));
-        let host = RpcHost::new(config, usage_host::service(dir.path()), &env, dir.path()).with_catalogue(&live);
+        let host =
+            RpcHost::new(config, usage_host::service(dir.path()).unwrap(), &env, dir.path()).with_catalogue(&live);
 
         let answer = Host::refresh_models(&host).await;
         let models = answer.models;

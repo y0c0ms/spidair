@@ -1,4 +1,4 @@
-//! Skill loading, matching and injection through the public API, on temp dirs and the shipped homelab skills. The cases
+//! Skill loading, matching and injection through the public API, on temp dirs and the shipped cluster skills. The cases
 //! are the Node skill-inject tests (`extensions/skill-inject/{match,index}.test.ts`).
 
 #![expect(
@@ -21,10 +21,10 @@ fn write(root: &Path, rel: &str, text: &str) {
 const CLUSTER: &str = "---\nname: cluster-access\ndescription: Reach cluster nodes with kubectl, SSH, sudo and k3s API tokens.\ntriggers: [\"kubectl\", \"k3s api\"]\n---\nFixture body line.\n";
 const CLUSTER_PROMPT: &str = "Reach cluster nodes with kubectl, SSH, sudo and k3s API tokens.";
 
-/// The homelab skills, copied from the repo's `skills-homelab` into the crate (the eb build host ships only `engine/`).
+/// The cluster skills, copied from the repo's `skills-cluster` into the crate (the eb build host ships only `engine/`).
 fn shipped_dir() -> PathBuf {
     Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-        .join("tests/fixtures/skills-homelab")
+        .join("tests/fixtures/skills-cluster")
 }
 
 /// Unrelated skills. BM25 idf depends on corpus size, so a one-skill roster never reaches the threshold (as in Node).
@@ -164,23 +164,23 @@ fn missing_and_unreadable_dirs_give_no_skills_without_panicking() {
 #[test]
 fn earlier_directory_wins_a_name_collision() {
     let user = TempDir::new().expect("tmp");
-    let homelab = TempDir::new().expect("tmp");
+    let cluster = TempDir::new().expect("tmp");
     write(
         user.path(),
         "x/SKILL.md",
         "---\nname: same\ndescription: From the user folder.\n---\n",
     );
     write(
-        homelab.path(),
+        cluster.path(),
         "y/SKILL.md",
-        "---\nname: same\ndescription: From homelab.\n---\n",
+        "---\nname: same\ndescription: From cluster.\n---\n",
     );
     write(
-        homelab.path(),
+        cluster.path(),
         "z/SKILL.md",
-        "---\nname: other\ndescription: Only homelab.\n---\n",
+        "---\nname: other\ndescription: Only cluster.\n---\n",
     );
-    let skills = load_skills(&[user.path().to_path_buf(), homelab.path().to_path_buf()]);
+    let skills = load_skills(&[user.path().to_path_buf(), cluster.path().to_path_buf()]);
     assert_eq!(names(&skills), vec!["same", "other"]);
     assert_eq!(skills[0].description, "From the user folder.");
 }
@@ -305,7 +305,7 @@ fn paths_round_trip_through_the_skill_struct() {
     assert_eq!(skills[0].path, dir.path().join("cluster/SKILL.md"));
 }
 
-// The labelled set from match.test.ts, written before the Node test ran. Each positive names the homelab skill it
+// The labelled set from match.test.ts, written before the Node test ran. Each positive names the cluster skill it
 // should match.
 const POSITIVE: [(&str, &str); 20] = [
     (
@@ -348,11 +348,11 @@ const POSITIVE: [(&str, &str); 20] = [
     ),
     (
         "What is in the ops-folder12 workspace and where are the runbooks?",
-        "homelab-overview",
+        "cluster-overview",
     ),
     (
         "Orient me in this repo: which script runs the backup?",
-        "homelab-overview",
+        "cluster-overview",
     ),
     (
         "Add a hostname route in nginx-proxy-manager for the new service.",
@@ -368,7 +368,7 @@ const POSITIVE: [(&str, &str); 20] = [
         "Check the cluster-access permission boundaries before I use sudo.",
         "cluster-access",
     ),
-    ("Ship this app to the homelab registry.", "deploying-apps"),
+    ("Ship this app to the cluster registry.", "deploying-apps"),
     (
         "Which cryptography policy applies when I configure key negotiation?",
         "crypto-policy",
@@ -402,7 +402,7 @@ const NEGATIVE: [&str; 20] = [
 #[test]
 fn shipped_skills_match_like_the_node_test_recall_and_false_activation() {
     let skills = load_skills(&[shipped_dir()]);
-    assert_eq!(skills.len(), 8, "the eight homelab skills load");
+    assert_eq!(skills.len(), 8, "the eight cluster skills load");
     let correct = POSITIVE
         .iter()
         .filter(|(prompt, want)| best_match(prompt, &skills).is_some_and(|s| s.name == *want))

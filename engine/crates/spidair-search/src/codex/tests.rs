@@ -299,8 +299,11 @@ async fn a_missing_login_says_how_to_log_in() {
         text.contains("codex_answer is not configured on this machine") && text.contains("openai-codex"),
         "{text}"
     );
+    // Whole words: the message carries a random temp dir path, which can itself contain "Pi" (CI run 48781221558:
+    // `.tmp3T2NPi`).
+    let names_pi = text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Pi");
     assert!(
-        !text.contains("Pi") && !text.contains("/login"),
+        !names_pi && !text.contains("/login"),
         "nothing the agent cannot act on, and no other product's login: {text}"
     );
     assert!(matches!(err, SearchError::Unavailable(_)), "{err:?}");
@@ -420,7 +423,7 @@ fn an_excerpt_is_the_first_line_shortened() {
 #[test]
 fn the_auth_file_path_of_a_tool_without_an_agent_dir_is_empty() {
     // The tool still builds (its login error then names no file), which keeps the tool list stable.
-    let _ = crate::codex_tool::codex_answer(reqwest::Client::new(), Path::new(""));
+    let _ = crate::codex_tool::codex_answer(Ok(reqwest::Client::new()), Path::new(""));
 }
 
 /// The account id of the fixture token, decoded from its payload as the module does it.

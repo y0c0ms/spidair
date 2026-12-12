@@ -15,7 +15,7 @@ const SAVED = "Saved in web-search.json; both engines read it at the next sessio
 
 // What a user should know before turning a provider on.
 const HELP: Record<string, string> = {
-  searxng: `Searches the homelab SearXNG, or the local browser search server answering for it. ${SAVED}`,
+  searxng: `Searches the cluster SearXNG, or the local browser search server answering for it. ${SAVED}`,
   duckduckgo: `Keyless DuckDuckGo. It answers a bot check on many queries, so it often finds nothing. ${SAVED}`,
   "parallel-mcp": `Parallel's free search: no key and no account needed, and it is not private. ${SAVED}`,
 };

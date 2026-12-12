@@ -30,7 +30,6 @@ use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
-use crate::panel::side::homelab::HomelabView;
 use crate::panel::side::inbox::InboxView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
@@ -38,7 +37,6 @@ use crate::panel::side::todo::TodoView;
 use crate::panel::side::{MouseOutcome, SidePanel, SideView, SlashRoute};
 use crate::panel::viewer::{self, DiagramId, ViewerConfig};
 use crate::widgets::Level;
-use spidair_homelab::HomelabSettings;
 
 /// A divider drag in progress or not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,7 +120,7 @@ impl App {
     pub fn with_side_layout(mut self, collapsed: bool, tab: Option<String>, save: LayoutHook) -> Self {
         self.side.set_collapsed(collapsed);
         if let Some(tab) = tab {
-            // A tab that registers later (the Homelab tab, see `with_homelab`) is selected when it does.
+            // A tab that registers later (an extension's, see `with_side_views`) is selected when it does.
             self.side.select_when_registered(&tab);
         }
         // An expanded layout is the operator's choice from last time: the column stays on screen, its tab's empty state
@@ -629,7 +627,7 @@ impl App {
             diagrams.set_images(mode, caps);
         }
         if let Some(git) = self.side.view_mut::<GitView>() {
-            git.set_graph_images(mode, caps);
+            git.set_graph_images(mode, caps, self.panel.git_graph);
         }
     }
 
@@ -701,11 +699,8 @@ impl App {
         }
         let agents = self.side.view_mut::<AgentsView>().is_some_and(|a| a.tick(now));
         let jobs = self.side.view_mut::<JobsView>().is_some_and(|j| j.tick(now));
-        let homelab_shown = self.view_shown("homelab");
-        let homelab = self
-            .side
-            .view_mut::<HomelabView>()
-            .is_some_and(|h| h.tick(now, homelab_shown));
+        let shown = self.shown_tab();
+        let views = self.side.tick_views(now, shown);
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
@@ -718,7 +713,7 @@ impl App {
             ("diagrams", opened),
             ("agents", agents),
             ("jobs", jobs),
-            ("homelab", homelab),
+            ("views", views),
             ("git", git),
             ("notes", notes),
             ("files", files),
@@ -726,10 +721,19 @@ impl App {
         ]
     }
 
-    /// Whether the side view `id` is on screen: the column is drawn and shows that tab. A tab's timers that only matter
-    /// on screen (the Git poll, the Homelab refresh) run only then.
-    fn view_shown(&self, id: &str) -> bool {
-        self.side_area.width > 0 && !self.side.shows_rail() && self.side.current_id() == Some(id)
+    /// The side tab on screen: the current one while the column is drawn and not collapsed to the rail, else `None`.
+    pub(super) fn shown_tab(&self) -> Option<&'static str> {
+        if self.side_area.width > 0 && !self.side.shows_rail() {
+            self.side.current_id()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the side view `id` is on screen (see [`App::shown_tab`]). A tab's timers that only matter on screen (the
+    /// Git poll) run only then.
+    pub(super) fn view_shown(&self, id: &str) -> bool {
+        self.shown_tab() == Some(id)
     }
 
     /// Each side view's next deadline with its name (see [`App::next_wake`]): the Agents, Git, Notes and Files views' next
@@ -740,7 +744,7 @@ impl App {
                 ("diagrams", Some(now)),
                 ("agents", None),
                 ("jobs", None),
-                ("homelab", None),
+                ("views", None),
                 ("git", None),
                 ("notes", None),
                 ("files", None),
@@ -748,10 +752,7 @@ impl App {
         }
         let agents = self.side.view::<AgentsView>().and_then(|a| a.next_deadline(now));
         let jobs = self.side.view::<JobsView>().and_then(|j| j.next_deadline(now));
-        let homelab = self
-            .side
-            .view::<HomelabView>()
-            .and_then(|h| h.next_deadline(now, self.view_shown("homelab")));
+        let views = self.side.views_deadline(now, self.shown_tab());
         let git = self
             .side
             .view::<GitView>()
@@ -761,7 +762,7 @@ impl App {
         [
             ("agents", agents),
             ("jobs", jobs),
-            ("homelab", homelab),
+            ("views", views),
             ("git", git),
             ("notes", notes),
             ("files", files),
@@ -995,16 +996,12 @@ impl App {
 }
 
 impl App {
-    /// Adds the Homelab tab, after the built-ins, when `settings` enable it, and starts its refresh worker. The tab has no
-    /// `alt+N` key (it would be the tenth): its strip icon and the wheel over the header reach it. A worker that cannot
-    /// start leaves the tab out.
+    /// Adds an extension's side views after the built-ins, in the order given. A view whose id a built-in or an earlier
+    /// view already has is not added (see [`SidePanel::register`]).
     #[must_use]
-    pub fn with_homelab(mut self, settings: &HomelabSettings) -> Self {
-        if !settings.enabled {
-            return self;
-        }
-        if let Ok(view) = HomelabView::connect(settings) {
-            self.side.register(Box::new(view));
+    pub fn with_side_views(mut self, views: Vec<Box<dyn SideView>>) -> Self {
+        for view in views {
+            self.side.register(view);
         }
         self
     }

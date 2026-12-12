@@ -17,6 +17,7 @@ tracing.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "process", "io-util"] }
 reqwest.workspace = true
+spidair-http.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal"] }
