@@ -167,6 +167,8 @@ async fn golden_path_three_turns_resume_and_read_back() {
     golden
         .rpc_prompts(&session, &["turn one", "turn two: read notes.txt", "turn three"])
         .await;
+    // The resumed print turn keeps the tool list of the RPC run (the tool changes are rebuilt from the session, and the
+    // enable_tools menu is the same in every mode; see docs/engine/changes/2026-12-11-resume-keeps-cache.md).
     let answer = golden.print_turn(&session, "turn four").await;
     assert_eq!(answer, "answer four\n");
 

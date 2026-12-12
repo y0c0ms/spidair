@@ -535,6 +535,11 @@ impl Agent {
         self.lock().cfg.model = model;
     }
 
+    /// Sets the mid-conversation tool changes of the resumed session, sent with every request (see [`AgentConfig::tool_loads`]).
+    pub fn set_tool_loads(&self, loads: Option<spidair_types::ToolLoads>) {
+        self.lock().cfg.tool_loads = loads;
+    }
+
     /// Sends the next request to `provider` (the previous one gets no further request).
     pub fn set_provider(&self, provider: Arc<dyn Provider>) {
         self.lock().cfg.provider = provider;

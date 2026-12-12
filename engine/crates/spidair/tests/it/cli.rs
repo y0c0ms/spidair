@@ -243,15 +243,13 @@ fn version() {
     let mock = Mock::start(vec![Reply::Text("x")]);
     let out = Env::new("version", &mock).run(&["--version"], "");
     assert!(out.status.success());
-    // The version line names the commit the build came from (`dev` outside the release workflow).
-    assert_eq!(
-        text(&out.stdout).trim(),
-        format!(
-            "spidair {} ({})",
-            env!("CARGO_PKG_VERSION"),
-            spidair_update::build_commit()
-        )
+    // The version line names the version and the commit the build came from (see `build_identity`).
+    let line = text(&out.stdout);
+    assert!(
+        line.starts_with(&format!("spidair {} (", env!("CARGO_PKG_VERSION"))),
+        "{line}"
     );
+    assert!(spidair_update::commit_of_version_line(line.trim()).is_some(), "{line}");
 }
 
 #[test]

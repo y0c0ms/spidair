@@ -173,7 +173,11 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-gnu
       - name: mingw-w64 (the C toolchain of the gnu target)
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+        run: |
+          # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
+          # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-*
+          sudo apt-get update && sudo apt-get install -y mingw-w64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
@@ -210,7 +214,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-machete@0.10.1,typos-cli@1.52.2
       - name: mingw-w64 and python tools (gate.sh full's windows step and budgets)
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+        run: |
+          # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
+          # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-*
+          sudo apt-get update && sudo apt-get install -y mingw-w64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine

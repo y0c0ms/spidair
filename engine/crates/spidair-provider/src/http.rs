@@ -312,6 +312,9 @@ async fn send(client: &Client, req: &mut HttpRequest) -> Result<Response, Fail> 
             Ok(resp) if resp.status().is_success() => return Ok(resp),
             Ok(resp) => {
                 let (status, body, fail) = http_failure(resp).await;
+                if status == 400 {
+                    crate::refusal::log_refused(&req.body, status, &body);
+                }
                 if replace_rejected(req, status, &body) {
                     continue;
                 }

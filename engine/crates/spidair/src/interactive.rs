@@ -351,6 +351,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     tokio::spawn(approval_forward::forward_asks(ask_rx, ui_tx.clone(), stop_asks_rx));
     // A local model that is starting or stopping says so in the prompt frame (llama-swap's `GET /running`).
     crate::local_state::watch(ui_tx.clone(), agent.clone(), &env);
+    // A dev build behind main says so once (off the hot path: a background git read, see `behind_main`).
+    crate::behind_main::watch(ui_tx.clone(), &env);
 
     let keys_file = config.dir().path().join("keybindings.json");
     let welcome = welcome_info(&agent.config().model);
@@ -2304,6 +2306,8 @@ mod tests {
         );
 
         assert!(apply(&controls, AppCommand::Resume(first_id.clone())).await);
+        // The resumed conversation is not the one the first request of its session id belonged to: a new conversation.
+        mock.new_session();
         controls.agent.prompt(UserMessage::new("after resume")).await;
         assert_eq!(
             affinity(&mock)[2],

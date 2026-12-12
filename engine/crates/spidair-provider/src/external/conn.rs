@@ -1,7 +1,6 @@
 //! One running program: pipes, reader/writer tasks, request and stream tables, UI bridge, exit handling.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write as _;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -69,9 +68,7 @@ impl Shared {
     pub(super) fn log(&self, text: &str) {
         tracing::debug!("external {}: {text}", self.name);
         let Some(path) = &self.log_file else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "external {}: {text}", self.name);
-        }
+        spidair_types::append_log_line(path, &format!("external {}: {text}", self.name)).ok();
     }
 
     /// A fresh request id with `prefix`.
