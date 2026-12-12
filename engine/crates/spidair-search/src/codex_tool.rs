@@ -24,7 +24,7 @@ struct Args {
 }
 
 /// The `codex_answer` tool: the agent's `auth.json` holds the `openai-codex` login it asks with.
-pub(crate) fn codex_answer(client: reqwest::Client, agent_dir: &std::path::Path) -> Arc<dyn Tool> {
+pub(crate) fn codex_answer(client: Result<reqwest::Client, String>, agent_dir: &std::path::Path) -> Arc<dyn Tool> {
     let auth_file = if agent_dir.as_os_str().is_empty() {
         PathBuf::new()
     } else {
@@ -41,7 +41,8 @@ pub(crate) fn codex_answer(client: reqwest::Client, agent_dir: &std::path::Path)
 }
 
 struct CodexAnswer {
-    client: reqwest::Client,
+    /// The shared client, or its build error (reported by each call).
+    client: Result<reqwest::Client, String>,
     opts: Opts,
 }
 
@@ -98,7 +99,11 @@ impl CodexAnswer {
             Ok(args) => args,
             Err(out) => return Ok(ToolOutcome::Done(out)),
         };
-        let out = match codex::ask(&self.client, &self.opts, &args.query, &cancel).await {
+        let client = match &self.client {
+            Ok(client) => client,
+            Err(e) => return Ok(ToolOutcome::Done(ToolOutput::error(e.clone()))),
+        };
+        let out = match codex::ask(client, &self.opts, &args.query, &cancel).await {
             Ok(answer) => Self::output(&answer, &args.query),
             Err(err) => ToolOutput::error(failure(&err)),
         };
@@ -135,7 +140,7 @@ mod tests {
     /// The definition the model sees: one required `query` and the schema the tool was written for.
     #[test]
     fn definition_is_the_query_tool() {
-        let def = codex_answer(reqwest::Client::new(), std::path::Path::new("/nonexistent/agent")).definition();
+        let def = codex_answer(Ok(reqwest::Client::new()), std::path::Path::new("/nonexistent/agent")).definition();
         assert_eq!(def.name, "codex_answer");
         assert_eq!(def.description, DESCRIPTION);
         assert_eq!(
@@ -159,7 +164,7 @@ mod tests {
     #[test]
     fn the_tool_is_unavailable_without_a_login() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = codex_answer(reqwest::Client::new(), dir.path());
+        let tool = codex_answer(Ok(reqwest::Client::new()), dir.path());
         assert_eq!(
             tool.unavailable().as_deref(),
             Some("not configured on this machine (no OpenAI Codex login)")

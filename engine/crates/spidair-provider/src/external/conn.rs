@@ -1,7 +1,6 @@
 //! One running program: pipes, reader/writer tasks, request and stream tables, UI bridge, exit handling.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write as _;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -69,9 +68,7 @@ impl Shared {
     pub(super) fn log(&self, text: &str) {
         tracing::debug!("external {}: {text}", self.name);
         let Some(path) = &self.log_file else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "external {}: {text}", self.name);
-        }
+        spidair_types::append_log_line(path, &format!("external {}: {text}", self.name)).ok();
     }
 
     /// A fresh request id with `prefix`.
@@ -507,5 +504,168 @@ async fn watch_idle(shared: Arc<Shared>, idle: Duration) {
             Some(left) => wait = left,
             None => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spidair_types::BoxFuture;
+
+    fn ten_seconds_ago() -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("the monotonic clock is more than ten seconds old")
+    }
+
+    fn shared() -> Arc<Shared> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Arc::new(Shared {
+            name: "test".into(),
+            log_file: None,
+            tables: Mutex::new(Tables::default()),
+            tx,
+            stop: watch::channel(false).0,
+            closed: watch::channel(false).0,
+            ids: AtomicU64::new(0),
+        })
+    }
+
+    #[test]
+    fn a_request_is_refused_while_the_program_is_closed_or_stopping() {
+        let sh = shared();
+        lock(&sh.tables).closed = true;
+        assert!(matches!(sh.add_pending("r1"), Err(Failure::Gone)));
+        assert!(matches!(sh.add_stream("s1"), Err(Failure::Gone)));
+        lock(&sh.tables).closed = false;
+        lock(&sh.tables).stopping = true;
+        assert!(matches!(sh.add_pending("r2"), Err(Failure::Gone)));
+        assert!(matches!(sh.add_stream("s2"), Err(Failure::Gone)));
+    }
+
+    #[test]
+    fn a_dropped_guard_forgets_its_request_and_its_stream() {
+        let sh = shared();
+        let Ok((_rx, guard)) = sh.add_pending("r1") else {
+            panic!("an open program takes a request");
+        };
+        assert!(lock(&sh.tables).pending.contains_key("r1"));
+        drop(guard);
+        assert!(!lock(&sh.tables).pending.contains_key("r1"));
+        let Ok((_events, stream)) = sh.add_stream("s1") else {
+            panic!("an open program takes a stream");
+        };
+        assert!(lock(&sh.tables).streams.contains_key("s1"));
+        drop(stream);
+        assert!(!lock(&sh.tables).streams.contains_key("s1"));
+    }
+
+    #[test]
+    fn an_idle_program_stops_only_when_nothing_is_in_flight_and_the_idle_time_has_passed() {
+        let sh = shared();
+        let stop = sh.stop.subscribe();
+        lock(&sh.tables).last = Some(Instant::now());
+        let left = sh
+            .idle_check(Duration::from_secs(60))
+            .expect("still within the idle time");
+        assert!(
+            left > Duration::from_secs(50) && left <= Duration::from_secs(60),
+            "{left:?}"
+        );
+
+        let Ok((_rx, guard)) = sh.add_pending("r1") else {
+            panic!("an open program takes a request");
+        };
+        lock(&sh.tables).last = Some(ten_seconds_ago());
+        assert_eq!(
+            sh.idle_check(Duration::from_secs(5)),
+            Some(Duration::from_secs(5)),
+            "a request in flight does not count as idle"
+        );
+        assert!(!*sh.stop.borrow());
+        drop(guard);
+
+        lock(&sh.tables).last = Some(ten_seconds_ago());
+        assert_eq!(sh.idle_check(Duration::from_secs(5)), None);
+        assert!(lock(&sh.tables).stopping && *stop.borrow());
+    }
+
+    #[test]
+    fn a_stream_in_flight_is_not_idle_either() {
+        let sh = shared();
+        let Ok((_events, _stream)) = sh.add_stream("s1") else {
+            panic!("an open program takes a stream");
+        };
+        lock(&sh.tables).last = Some(ten_seconds_ago());
+        assert_eq!(sh.idle_check(Duration::from_secs(5)), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_closed_program_is_never_stopped_by_the_idle_check() {
+        let sh = shared();
+        lock(&sh.tables).closed = true;
+        assert_eq!(sh.idle_check(Duration::ZERO), None);
+        assert!(!*sh.stop.borrow());
+    }
+
+    #[tokio::test]
+    async fn wait_closed_waits_for_the_close_or_the_limit() {
+        let sh = shared();
+        let started = Instant::now();
+        sh.wait_closed(Duration::from_millis(200)).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "returned before the limit"
+        );
+        sh.closed.send_replace(true);
+        let started = Instant::now();
+        sh.wait_closed(Duration::from_secs(10)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a closed program returns at once"
+        );
+    }
+
+    /// Records the level of each notice.
+    #[derive(Default)]
+    struct Notes(Mutex<Vec<&'static str>>);
+
+    impl LoginUi for Notes {
+        fn select(&self, _title: String, _options: Vec<String>) -> BoxFuture<'static, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn input(
+            &self,
+            _title: String,
+            _placeholder: Option<String>,
+            _masked: bool,
+        ) -> BoxFuture<'static, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn open_url(&self, _url: String, _title: Option<String>) {}
+
+        fn notify(&self, _message: String, level: NotifyLevel) {
+            let name = match level {
+                NotifyLevel::Info => "info",
+                NotifyLevel::Warning => "warning",
+                NotifyLevel::Error => "error",
+            };
+            self.0.lock().unwrap().push(name);
+        }
+    }
+
+    #[test]
+    fn a_notice_keeps_its_warning_or_error_level_and_any_other_is_info() {
+        let sh = shared();
+        let notes = Arc::new(Notes::default());
+        let ui: Arc<dyn LoginUi> = notes.clone();
+        lock(&sh.tables).login_ui = Some(ui);
+        for kind in ["warning", "error", "other"] {
+            let req = json!({"id": "n", "method": "notify", "notifyType": kind, "message": "m"});
+            ui_request(&sh, req.as_object().unwrap());
+        }
+        assert_eq!(*notes.0.lock().unwrap(), ["warning", "error", "info"]);
     }
 }

@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -49,8 +49,6 @@ use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
-use crate::panel::side::homelab::HomelabView;
-use crate::panel::side::homelab::tests::live;
 use crate::panel::side::inbox::{InboxView, List};
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
@@ -59,7 +57,6 @@ use crate::panel::side::{SidePanel, SideView};
 use crate::panel::viewer::ViewerConfig;
 use crate::prompt_frame::icons::IconMode;
 use crate::theme::Theme;
-use spidair_homelab::Status;
 use spidair_proctree::usage::Usage;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message, StopReason, UserMessage};
 
@@ -90,7 +87,6 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
         "todo" => Box::new(todo_fixture()),
         "jobs" => Box::new(jobs_fixture(now)),
         "inbox" => Box::new(inbox_fixture()),
-        "homelab" => Box::new(homelab_fixture()),
         other => panic!("no bench fixture for the side tab `{other}`: add one to perf_tests.rs"),
     };
     assert_eq!(view.id(), id, "the fixture for `{id}` is a different view");
@@ -271,14 +267,6 @@ fn inbox_fixture() -> InboxView {
     let mut view = InboxView::new();
     view.set_items(items, day + 21 * 3_600_000, 0);
     view.select_list(List::Answers);
-    view
-}
-
-/// The live Prometheus answers of the homelab fixtures.
-fn homelab_fixture() -> HomelabView {
-    let mut view = HomelabView::new(None, "http://graf.test:30030");
-    view.set_status(Status::Ready(Box::new(live())));
-    view.set_clock(SystemTime::now());
     view
 }
 

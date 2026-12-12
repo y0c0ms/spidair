@@ -11,7 +11,7 @@ use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 
 use super::graph::{Node, Ref};
 
-/// The environment variable that asks the Git tab for the image graph (`image`); the text lanes are the default.
+/// The environment variable that chooses the Git tab's graph (`image` or `text`); it overrides `panel.gitGraph`.
 pub(crate) const GRAPH_ENV: &str = "SPIDAIR_GIT_GRAPH";
 
 /// Supersampling factor per axis.

@@ -8,7 +8,8 @@
 //! `panel.browserSearchUrl` (default `https://duckduckgo.com/?q={query}`) is the search the browser's URL bar runs for
 //! text that is not an address (a template without `{query}`, or not `http(s)`, falls back to the default);
 //! `panel.wheelLines` and `panel.wheelRows` (1 to 10, default 1) are how far one wheel event scrolls a text view and a
-//! list (see [`Wheel`]). Unknown keys are ignored. An invalid value is an error that names its key, so the caller can
+//! list (see [`Wheel`]); `panel.gitGraph` (`image` or `text`, default `image`) is the [`GitGraph`] of the Git tab's commit
+//! column, where `image` falls back to the text lanes on a terminal without kitty or sixel pictures. Unknown keys are ignored. An invalid value is an error that names its key, so the caller can
 //! tell the user what to fix.
 
 use std::fmt;
@@ -20,6 +21,27 @@ use super::wheel::{DEFAULT_STEP, MAX_STEP, Wheel};
 
 /// The search the URL bar uses for text that is not an address: `{query}` is replaced by the percent-encoded text.
 pub const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
+
+/// The commit column of the Git tab: the picture (kitty or sixel, where the terminal has them) or the text lanes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GitGraph {
+    /// The picture; the text lanes stay on a terminal without pictures and with `panel.images` off.
+    #[default]
+    Image,
+    /// The text lanes.
+    Text,
+}
+
+impl GitGraph {
+    /// `image` or `text`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "image" => Some(Self::Image),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
 
 /// The panel settings (defaults when the block or a key is absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +64,8 @@ pub struct PanelSettings {
     pub search_url: String,
     /// The wheel steps: text lines (`panel.wheelLines`) and list rows (`panel.wheelRows`) per wheel event.
     pub wheel: Wheel,
+    /// The Git tab's commit column (`panel.gitGraph`).
+    pub git_graph: GitGraph,
 }
 
 impl Default for PanelSettings {
@@ -55,6 +79,7 @@ impl Default for PanelSettings {
             low_motion: false,
             search_url: DEFAULT_SEARCH_URL.to_owned(),
             wheel: Wheel::default(),
+            git_graph: GitGraph::default(),
         }
     }
 }
@@ -186,12 +211,20 @@ impl PanelSettings {
             lines: wheel_step(block, "panel.wheelLines", "wheelLines")?,
             rows: wheel_step(block, "panel.wheelRows", "wheelRows")?,
         };
+        let git_graph = match block.get("gitGraph") {
+            None => defaults.git_graph,
+            Some(v) => v.as_str().and_then(GitGraph::parse).ok_or_else(|| InvalidSetting {
+                key: "panel.gitGraph",
+                reason: format!("must be \"image\" or \"text\", got {v}"),
+            })?,
+        };
         Ok(Self {
             browser_tab,
             width_pct,
             low_motion,
             search_url,
             wheel,
+            git_graph,
             ..Self::new(max_width_pct, images, auto_open_browser)?
         })
     }
@@ -237,6 +270,15 @@ mod tests {
         }
         let top = PanelSettings::from_json(&json!({ "panel": { "wheelLines": 10 } })).unwrap();
         assert_eq!(top.wheel.lines, 10);
+    }
+
+    #[test]
+    fn the_git_graph_is_the_picture_unless_the_setting_says_text() {
+        assert_eq!(PanelSettings::from_json(&json!({})).unwrap().git_graph, GitGraph::Image);
+        let text = PanelSettings::from_json(&json!({ "panel": { "gitGraph": "text" } })).unwrap();
+        assert_eq!(text.git_graph, GitGraph::Text);
+        let err = PanelSettings::from_json(&json!({ "panel": { "gitGraph": "dots" } })).unwrap_err();
+        assert_eq!(err.key, "panel.gitGraph");
     }
 
     #[test]

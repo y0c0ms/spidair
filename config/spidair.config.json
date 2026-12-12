@@ -3,8 +3,8 @@
     "mascot": false
   },
   "skills": {
-    "homelab": false,
-    "homelabPaths": []
+    "cluster": false,
+    "clusterPaths": []
   },
   "packages": {
     "safety": true,

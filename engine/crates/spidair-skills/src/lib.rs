@@ -169,7 +169,7 @@ mod tests {
         Skill {
             name: name.to_owned(),
             description: description.to_owned(),
-            path: PathBuf::from(format!("/pkg/skills-homelab/{name}/SKILL.md")),
+            path: PathBuf::from(format!("/pkg/skills-cluster/{name}/SKILL.md")),
             body: String::new(),
             triggers: Vec::new(),
             hidden,
@@ -193,7 +193,7 @@ mod tests {
              \x20 <skill>\n\
              \x20   <name>cluster-access</name>\n\
              \x20   <description>Reach cluster nodes &amp; &lt;pods&gt;.</description>\n\
-             \x20   <location>/pkg/skills-homelab/cluster-access/SKILL.md</location>\n\
+             \x20   <location>/pkg/skills-cluster/cluster-access/SKILL.md</location>\n\
              \x20 </skill>\n\
              </available_skills>"
         );

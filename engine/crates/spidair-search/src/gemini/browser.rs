@@ -35,7 +35,7 @@ const FLAGS: [&str; 15] = [
     "blink-settings=imagesEnabled=false",
 ];
 
-/// Set to `1` by CI (the gemini browser tests on the Linux runner) to start Chrome with `--no-sandbox`.
+/// Set to `1` by `tools/gate.sh` on GitHub's Linux runners (where Chrome's sandbox cannot start) to run Chrome with `--no-sandbox`.
 const NO_SANDBOX_ENV: &str = "SPIDAIR_BROWSER_NO_SANDBOX";
 
 /// Requests every tab blocks (fonts, images and media Gemini does not need for text answers).
@@ -73,7 +73,7 @@ pub(crate) struct Session {
 }
 
 /// Launches `exe` headless on `profile` and sets Google's consent cookie.
-pub(crate) async fn launch(exe: &Path, profile: &Path) -> Result<Session, SearchError> {
+pub(crate) async fn launch(exe: &Path, profile: &Path, launch_timeout: Duration) -> Result<Session, SearchError> {
     let unavailable = |e: &dyn std::fmt::Display| SearchError::Unavailable(format!("browser {}: {e}", exe.display()));
     std::fs::create_dir_all(profile).map_err(|e| unavailable(&e))?;
     let builder = BrowserConfig::builder()
@@ -84,7 +84,7 @@ pub(crate) async fn launch(exe: &Path, profile: &Path) -> Result<Session, Search
         .args(FLAGS)
         .viewport(None)
         .window_size(1280, 900)
-        .launch_timeout(Duration::from_secs(20))
+        .launch_timeout(launch_timeout)
         .request_timeout(Duration::from_secs(15));
     // Chrome's own sandbox needs unprivileged user namespaces, which Ubuntu 24.04 restricts by AppArmor: the CI runner
     // sets this to run the browser tests. A user never needs it, so it is not on by default.

@@ -4,8 +4,8 @@
 # updater names that asset, engine/crates/spidair-update/src/release.rs). No secrets in these jobs, no `pull_request_target`,
 # no self-hosted runner: fork pull requests get none of this. Release reuses this file on the tag commit (release.yml).
 #
-# A change that touches none of engine/, extensions/, config/, package*.json or .github/ skips every job below (the `changes`
-# job decides); `required checks` still reports, and passes only because nothing it needs was supposed to run.
+# A change that touches none of engine/, extensions/, config/, package*.json or .github/ skips every job below but `security` (the
+# `changes` job decides); `required checks` still reports, and passes only because nothing it needs was supposed to run.
 name: ci
 
 on:
@@ -41,7 +41,7 @@ jobs:
       engine: ${{ steps.paths.outputs.engine }}
     steps:
       # Full history: the base commit of the event must be in the checkout to diff against it.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -74,7 +74,7 @@ jobs:
           echo "engine=$engine (event $EVENT_NAME, base ${base:-none})"
 
   lint:
-    name: lint (fmt, typos, gitleaks, actionlint, zizmor)
+    name: lint (fmt, typos, actionlint)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
@@ -82,7 +82,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -98,17 +98,6 @@ jobs:
       - name: typos
         working-directory: engine
         run: typos
-      - name: gitleaks (the tree of the checkout; the pinned release, sha256 checked)
-        env:
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-        run: |
-          set -eu
-          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" dir --config engine/.gitleaks.toml --redact --no-banner --exit-code 1 .
       - name: actionlint (pinned release, sha256 checked)
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -120,10 +109,14 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
-      - name: zizmor (the workflows under .github)
-        env:
-          GH_TOKEN: ${{ github.token }}   # read-only: zizmor's online audits look up action pins
-        run: pipx run zizmor==1.33.1 --min-severity low .github/workflows
+
+  security:
+    name: security (zizmor, gitleaks)
+    # Not path-gated: a workflow or allowlist change needs the scans as much as an engine change. Reusable: nightly.yml calls
+    # the same file.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
 
   clippy-linux:
     name: clippy (linux)
@@ -134,7 +127,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -164,7 +157,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -173,7 +166,11 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-gnu
       - name: mingw-w64 (the C toolchain of the gnu target)
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+        run: |
+          # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
+          # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-*
+          sudo apt-get update && sudo apt-get install -y mingw-w64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
@@ -192,11 +189,11 @@ jobs:
       contents: read
     steps:
       # Full history: gate.sh's changelog step compares with origin/main.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
@@ -210,7 +207,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-machete@0.10.1,typos-cli@1.52.2
       - name: mingw-w64 and python tools (gate.sh full's windows step and budgets)
-        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+        run: |
+          # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
+          # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-*
+          sudo apt-get update && sudo apt-get install -y mingw-w64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
@@ -219,11 +220,8 @@ jobs:
       # required jobs (same commands). The coverage run is the one test run: its pass/fail and its budget come from it.
       - name: gate.sh full (GATE_CI=1, the lint and clippy checks are the jobs above)
         working-directory: engine
-        # The gemini browser tests launch Chrome as this unprivileged user, where Ubuntu 24.04's AppArmor denies Chrome's
-        # sandbox: the browser runs without it here only.
         env:
           GATE_CI: "1"
-          SPIDAIR_BROWSER_NO_SANDBOX: "1"
         run: tools/gate.sh full
 
   test-windows-gnu:
@@ -242,10 +240,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: node packages (Pi, for the parity tests)
@@ -253,7 +251,7 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.152
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-tests
           path: ${{ runner.temp }}/windows-tests
@@ -278,7 +276,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -304,7 +302,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/windows-tests"
           cargo nextest archive --workspace --locked --features spidair/gemini --archive-file "$RUNNER_TEMP/windows-tests/windows-tests.tar.zst"
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-tests
           path: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
@@ -324,7 +322,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -345,7 +343,7 @@ jobs:
       - name: release binary (gemini on, as the archive)
         working-directory: engine
         run: cargo build --release --locked -p spidair --features gemini
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spidair-windows-release
           path: engine/target/release/spidair.exe
@@ -364,7 +362,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -403,7 +401,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -437,17 +435,17 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.152
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-tests
           path: ${{ runner.temp }}/windows-tests
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: spidair-windows-release
           path: ${{ runner.temp }}/windows-release
@@ -468,7 +466,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: the toolchain of the workspace rust-version
@@ -494,7 +492,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -521,10 +519,35 @@ jobs:
         working-directory: engine
         run: cargo machete
 
+  knowledge:
+    name: knowledge bundle (OKF lint, one Crate concept per crate, STALE warnings)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Full history: the STALE check diffs engine/crates/*/src from the commit a concept was verified at.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: pyyaml (the frontmatter parser of the bundle's lint)
+        if: hashFiles('knowledge/index.md') != ''
+        run: sudo apt-get update && sudo apt-get install -y python3-yaml
+      - name: okf lint
+        if: hashFiles('knowledge/index.md') != ''
+        run: python3 knowledge/tools/okf_lint.py
+      - name: one Crate concept per crate; STALE crate concepts are listed as warnings
+        if: hashFiles('knowledge/index.md') != ''
+        run: python3 knowledge/tools/coverage_check.py
+      - name: no knowledge/ in this copy (the public export ships engine/, config/, extensions/ and .github/ only)
+        if: hashFiles('knowledge/index.md') == ''
+        run: echo 'knowledge/ is not in this checkout, nothing to check'
+
   required-checks:
     name: required checks
     if: always()
-    needs: [changes, lint, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete]
+    needs: [changes, lint, security, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete, knowledge]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

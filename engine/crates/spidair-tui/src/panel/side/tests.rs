@@ -156,7 +156,7 @@ fn register_appends_after_the_built_ins_and_keeps_their_numbers() {
 #[test]
 fn a_tab_asked_for_before_its_view_registers_is_selected_when_it_registers() {
     let mut p = five();
-    assert!(!p.select_when_registered("homelab"), "no such view yet");
+    assert!(!p.select_when_registered("wanted"), "no such view yet");
     assert_eq!(
         p.current_id(),
         Some("a"),
@@ -164,20 +164,16 @@ fn a_tab_asked_for_before_its_view_registers_is_selected_when_it_registers() {
     );
     assert_eq!(p.register(Box::new(Fake::new("ext"))), Some(5));
     assert_eq!(p.current_id(), Some("a"), "another view's registration does not select");
-    assert_eq!(p.register(Box::new(Fake::new("homelab"))), Some(6));
-    assert_eq!(
-        p.current_id(),
-        Some("homelab"),
-        "the wanted tab shows once it registers"
-    );
+    assert_eq!(p.register(Box::new(Fake::new("wanted"))), Some(6));
+    assert_eq!(p.current_id(), Some("wanted"), "the wanted tab shows once it registers");
 }
 
 #[test]
 fn a_pick_before_the_late_registration_wins() {
     let mut p = five();
-    assert!(!p.select_when_registered("homelab"));
+    assert!(!p.select_when_registered("wanted"));
     assert!(p.select("c"), "the operator picks another tab");
-    assert_eq!(p.register(Box::new(Fake::new("homelab"))), Some(5));
+    assert_eq!(p.register(Box::new(Fake::new("wanted"))), Some(5));
     assert_eq!(p.current_id(), Some("c"), "the late view does not steal the tab");
 }
 

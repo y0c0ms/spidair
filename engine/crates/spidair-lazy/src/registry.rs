@@ -80,6 +80,8 @@ pub(crate) struct Dormant {
     /// announced, searched or listed. Decided when the registry is built and re-checked when its bundle loads; a tool
     /// absent from the start stays absent, so the declared list never grows mid-session.
     pub(crate) unavailable: Option<String>,
+    /// Whether the menu names the tool although it is unavailable ([`Tool::listed_when_unavailable`]).
+    pub(crate) listed: bool,
 }
 
 /// A bundle as the registry keeps it: id, lowercase phrases, and the names of its dormant tools.
@@ -124,6 +126,7 @@ impl Table {
                 continue;
             }
             let unavailable = tool.unavailable();
+            let listed = tool.listed_when_unavailable();
             names.push(def.name.clone());
             self.order.push(def.name.clone());
             self.dormant.insert(
@@ -133,6 +136,7 @@ impl Table {
                     tool,
                     bundle: index,
                     unavailable,
+                    listed,
                 },
             );
         }
@@ -141,16 +145,6 @@ impl Table {
             phrases: bundle.phrases,
             tools: names,
         });
-    }
-
-    /// Definitions of bundle `index`'s dormant tools that can run here, in bundle order.
-    fn bundle_defs(&self, index: usize) -> Vec<ToolDef> {
-        self.bundles[index]
-            .tools
-            .iter()
-            .filter_map(|name| self.dormant.get(name).filter(|d| d.unavailable.is_none()))
-            .map(|d| d.def.clone())
-            .collect()
     }
 }
 
@@ -219,21 +213,25 @@ impl Inner {
     /// stays out silently (a tool absent from the start stays absent). A tool that reports it only now (its credential
     /// went away, its browser was uninstalled) is skipped at this load, and the reason goes into the result the model
     /// reads.
-    fn load_defs(&mut self, index: usize) -> (Vec<ToolDef>, Vec<String>) {
+    fn load_defs(&mut self, index: usize) -> (Vec<ToolDef>, Vec<(String, String)>) {
         let mut ready = Vec::new();
         let mut skipped = Vec::new();
         for name in &self.table.bundles[index].tools {
             let Some(dormant) = self.table.dormant.get_mut(name) else {
                 continue;
             };
-            if dormant.unavailable.is_some() {
-                continue;
-            }
-            match dormant.tool.unavailable() {
-                Some(reason) => {
-                    dormant.unavailable = Some(reason.clone());
-                    skipped.push(format!("{name}: {reason}"));
-                }
+            // A tool unavailable from the start stays silent, except a mode's listed stand-in (see `Table::add`): the model
+            // asked for a bundle whose tool cannot run in this mode, and the result says why.
+            let reason = match &dormant.unavailable {
+                Some(reason) if dormant.listed => Some(reason.clone()),
+                Some(_) => continue,
+                None => dormant
+                    .tool
+                    .unavailable()
+                    .inspect(|reason| dormant.unavailable = Some(reason.clone())),
+            };
+            match reason {
+                Some(reason) => skipped.push((name.clone(), reason)),
                 None => ready.push(dormant.def.clone()),
             }
         }
@@ -309,7 +307,7 @@ impl Shared {
     }
 
     /// Bundle `index`'s tools for a load now, and the names of its tools that cannot run with the reason.
-    pub(crate) fn load_defs(&self, index: usize) -> (Vec<ToolDef>, Vec<String>) {
+    pub(crate) fn load_defs(&self, index: usize) -> (Vec<ToolDef>, Vec<(String, String)>) {
         self.lock().load_defs(index)
     }
 
@@ -344,8 +342,8 @@ impl Shared {
     /// The bundles as `enable_tools` describes them: their ids (the enum of the `bundle` field) and one line each, in
     /// table order: the id, the tools it adds, and its summary: a standard bundle's, a single engine tool's
     /// ([`triggers::tool_bundle_summary`]). An MCP server's bundle has no summary (its tools are the summary), and a
-    /// bundle whose tools are all taken, missing or unavailable here says so. The lines never change during a session
-    /// (a tool that cannot run is left out from the start), so the tool description stays in the cached prefix.
+    /// bundle with no tool in the table (every name taken or missing) says so. The lines never change during a session,
+    /// so the tool description stays in the cached prefix.
     pub(crate) fn bundle_menu(&self) -> (Vec<String>, Vec<String>) {
         let inner = self.lock();
         let ids = inner.table.bundles.iter().map(|bundle| bundle.id.clone()).collect();
@@ -355,11 +353,19 @@ impl Shared {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                let names: Vec<String> = inner
-                    .table
-                    .bundle_defs(index)
+                // The tools that can run here, and the mode's stand-ins for the ones a mode cannot offer (listed, so the menu is the
+                // same in every mode; a stand-in is refused at its load, see `load_defs`).
+                let names: Vec<String> = inner.table.bundles[index]
+                    .tools
                     .iter()
-                    .map(|def| def.name.clone())
+                    .filter(|name| {
+                        inner
+                            .table
+                            .dormant
+                            .get(*name)
+                            .is_some_and(|d| d.unavailable.is_none() || d.listed)
+                    })
+                    .cloned()
                     .collect();
                 let mut line = format!("- {}", entry.id);
                 // A bundle whose only tool has the bundle's name says it once: `- job`, not `- job (job)`.
@@ -541,7 +547,11 @@ impl Registry {
             let _ = write!(
                 notice,
                 "\n\nNot loaded, they cannot run on this machine: {}.",
-                skipped.join("; ")
+                skipped
+                    .iter()
+                    .map(|(name, reason)| format!("{name}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
             );
         }
         Some(notice)

@@ -7,19 +7,59 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde::{Deserialize, Serialize};
 use spidair_types::ThinkingLevel;
 use spidair_types::ids::{now_iso, now_ms};
 use tokio::sync::watch;
 
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
+use crate::platform;
 
 /// A local run: its node without children, plus the subtree its child process reported.
 struct Entry {
     node: RunNode,
     remote: Vec<RunNode>,
+}
+
+/// The file of a run's node and owner: `runs_dir/<id>/run.json`. A run whose owner is gone is adopted at startup.
+const RECORD_FILE: &str = "run.json";
+/// The output file of a run: `runs_dir/<id>/output.md`.
+const OUTPUT_FILE: &str = "output.md";
+
+/// The process that owns a run: the spidair process that started or revived it. `start` is its start time where the
+/// platform keeps one, so a process that reused the pid is not taken for the owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Owner {
+    pid: u32,
+    start: Option<u64>,
+}
+
+impl Owner {
+    fn current() -> Self {
+        let pid = std::process::id();
+        Self {
+            pid,
+            start: platform::process_start(pid),
+        }
+    }
+
+    /// Whether the owner still runs: its pid is alive and, when a start time is recorded, is the same process.
+    fn alive(&self) -> bool {
+        platform::pid_alive(self.pid)
+            && self
+                .start
+                .is_none_or(|start| platform::process_start(self.pid) == Some(start))
+    }
+}
+
+/// What `run.json` holds: the run's node and its owner.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    owner: Owner,
+    node: RunNode,
 }
 
 /// Registry of the runs started by this process; the source of the run tree.
@@ -87,6 +127,7 @@ impl Registry {
             node: node.clone(),
             remote: Vec::new(),
         };
+        write_record(&dir, Owner::current(), &node)?;
         self.lock().insert(id, entry);
         self.bump();
         Ok(node)
@@ -151,15 +192,68 @@ impl Registry {
             .get(id)
             .map(|e| e.node.output.clone())
             .ok_or_else(|| Error::UnknownRun(id.into()))?;
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-        write!(
-            file,
-            "## {} {}\n\n{}\n\n",
-            status_name(status),
-            now_iso(),
-            text.trim_end()
-        )?;
-        Ok(())
+        append_section(&path, status, text)
+    }
+
+    /// Makes this process the owner of run `id` (a reply revives the run here), so a later process does not adopt it as
+    /// an orphan while this one runs it.
+    pub fn claim(&self, id: &str) -> Result<()> {
+        let node = self
+            .lock()
+            .get(id)
+            .map(|e| e.node.clone())
+            .ok_or_else(|| Error::UnknownRun(id.into()))?;
+        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+    }
+
+    /// Adopts the runs whose owner process is gone (a crash, a kill, a power cut). A run with no final output (`done`,
+    /// `failed` or `stopped`) becomes `interrupted`: its output file gets a section with the reason, which is also its
+    /// last activity, and a reply revives it from its session. A run whose owner is alive belongs to another process and
+    /// is left alone; a finished run is not listed. Runs without a record (made before records existed) are left alone.
+    pub fn adopt_orphans(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.runs_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Some(record) = std::fs::read_to_string(dir.join(RECORD_FILE))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+            else {
+                continue;
+            };
+            if record.owner.alive() || entry.file_name().to_str() != Some(record.node.id.as_str()) {
+                continue;
+            }
+            let output_path = dir.join(OUTPUT_FILE);
+            let output = std::fs::read_to_string(&output_path).unwrap_or_default();
+            let last = last_section_status(&output);
+            if matches!(last, Some(RunStatus::Done | RunStatus::Failed | RunStatus::Stopped)) {
+                continue;
+            }
+            let reason = format!(
+                "interrupted: the spidair process that ran it (pid {}) ended before the run did; reply resumes it from its session",
+                record.owner.pid
+            );
+            if last != Some(RunStatus::Interrupted)
+                && let Err(e) = append_section(&output_path, RunStatus::Interrupted, &reason)
+            {
+                eprintln!("spidair: could not record run {} as interrupted: {e}", record.node.id);
+            }
+            let mut node = record.node;
+            node.status = RunStatus::Interrupted;
+            node.activity = reason;
+            node.question = None;
+            let id = node.id.clone();
+            self.lock().insert(
+                id,
+                Entry {
+                    node,
+                    remote: Vec::new(),
+                },
+            );
+        }
+        self.bump();
     }
 
     /// A local run with its remote subtree as children.
@@ -223,6 +317,53 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
+/// Writes `node` and its owner to the run's record file in `dir`.
+fn write_record(dir: &Path, owner: Owner, node: &RunNode) -> Result<()> {
+    let record = Record {
+        owner,
+        node: node.clone(),
+    };
+    let text = serde_json::to_string(&record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    std::fs::write(dir.join(RECORD_FILE), text)?;
+    Ok(())
+}
+
+/// Appends a section `## <status> <timestamp>` with `text` to an output file.
+fn append_section(path: &Path, status: RunStatus, text: &str) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    write!(
+        file,
+        "## {} {}\n\n{}\n\n",
+        status_name(status),
+        now_iso(),
+        text.trim_end()
+    )?;
+    Ok(())
+}
+
+/// The status named by the last section header of an output file. A line of the report that starts with `## ` is a
+/// header only when it names a status and has a timestamp after it.
+fn last_section_status(output: &str) -> Option<RunStatus> {
+    output.lines().rev().find_map(|line| {
+        let mut words = line.strip_prefix("## ")?.split_whitespace();
+        let status = status_from_name(words.next()?)?;
+        words.next().is_some().then_some(status)
+    })
+}
+
+fn status_from_name(name: &str) -> Option<RunStatus> {
+    Some(match name {
+        "queued" => RunStatus::Queued,
+        "running" => RunStatus::Running,
+        "waiting" => RunStatus::Waiting,
+        "done" => RunStatus::Done,
+        "failed" => RunStatus::Failed,
+        "interrupted" => RunStatus::Interrupted,
+        "stopped" => RunStatus::Stopped,
+        _ => return None,
+    })
+}
+
 /// The run tree as text, one line per run, children indented by two spaces per level:
 /// `<id> <agent> <status> <turns>t <tool calls> tools <tokens> <elapsed> - <activity or "asks: <question>">`;
 /// the line ends after `<elapsed>` while there is neither activity nor a question.
@@ -280,6 +421,83 @@ fn fmt_elapsed(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pid of a process that has exited and been reaped: no live process has it.
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// Makes run `id`'s record name `pid` as its owner, as the run of a process that has since exited.
+    #[cfg(unix)]
+    fn owned_by(r: &Registry, id: &str, pid: u32) {
+        let path = r.runs_dir.join(id).join(RECORD_FILE);
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        record["owner"] = serde_json::json!({"pid": pid, "start": null});
+        std::fs::write(&path, record.to_string()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopts_a_run_whose_owner_is_gone() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_orphans();
+        let adopted = fresh.get(&node.id).unwrap();
+        assert_eq!(
+            (adopted.status, adopted.agent.as_str()),
+            (RunStatus::Interrupted, "worker")
+        );
+        assert!(
+            adopted
+                .activity
+                .starts_with("interrupted: the spidair process that ran it"),
+            "{}",
+            adopted.activity
+        );
+        let output = std::fs::read_to_string(&node.output).unwrap();
+        assert!(output.starts_with("## interrupted "), "{output}");
+    }
+
+    #[test]
+    fn keeps_a_run_whose_owner_is_alive() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_orphans();
+        assert!(fresh.get(&node.id).is_none(), "this process owns the run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_a_finished_run_alone() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        r.write_output(&node.id, RunStatus::Done, "report").unwrap();
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_orphans();
+        assert!(fresh.get(&node.id).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopting_twice_writes_one_interrupted_section() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        Registry::new(dir.path().join("runs")).adopt_orphans();
+        let again = Registry::new(dir.path().join("runs"));
+        again.adopt_orphans();
+        assert_eq!(again.get(&node.id).unwrap().status, RunStatus::Interrupted);
+        let output = std::fs::read_to_string(&node.output).unwrap();
+        assert_eq!(output.matches("## interrupted ").count(), 1, "{output}");
+    }
 
     fn reg() -> (tempfile::TempDir, Arc<Registry>) {
         let dir = tempfile::tempdir().unwrap();

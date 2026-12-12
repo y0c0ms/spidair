@@ -234,9 +234,7 @@ async fn http_transport(
         let value = HeaderValue::from_str(value).map_err(|_| format!("invalid value for header {name}"))?;
         custom.insert(header, value);
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = spidair_http::build_client(|builder| builder.redirect(reqwest::redirect::Policy::none()))
         .map_err(|e| e.to_string())?;
     let mut manager = AuthorizationManager::new(without_query(url))
         .await

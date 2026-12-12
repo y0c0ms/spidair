@@ -397,6 +397,8 @@ fn rewind_after_new_points_at_the_new_sessions_checkpoints() {
 
     term.type_line("/new");
     term.wait_for("New session started");
+    // /new starts a new conversation: its first request is not compared with the first session's last one.
+    h.mock.new_session();
     term.type_line("second prompt");
     term.wait_for("Made b.");
     term.wait_settled(Duration::from_millis(300));

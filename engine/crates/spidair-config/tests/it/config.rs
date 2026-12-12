@@ -182,8 +182,23 @@ fn settings_and_sessions_dir() {
     assert_eq!(cfg.sessions_dir(Path::new("/w")).unwrap(), Path::new("/env/s"));
     dir.write("settings.json", &json!({"defaultThinkingLevel": "ultra"}));
     assert_eq!(dir.config(&[]).settings().thinking_level(), None);
-    std::fs::write(dir.0.join("settings.json"), "{").unwrap();
-    assert!(Config::load(AgentDir::new(&dir.0), Env::fixed::<&str, &str>([])).is_err());
+}
+
+/// A `settings.json` cut by a power cut is not valid JSON: the engine still starts on the defaults, the file is left
+/// as it is, and the reason is in `spidair.log`.
+#[test]
+fn config_broken_settings_fall_back_to_defaults() {
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("settings.json"), "{\"defaultProvider\": \"anth").unwrap();
+    let cfg = Config::load(AgentDir::new(&dir.0), Env::fixed::<&str, &str>([])).expect("a broken settings.json starts");
+    assert_eq!(cfg.settings().default_provider, None, "the defaults are used");
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("settings.json")).unwrap(),
+        "{\"defaultProvider\": \"anth",
+        "the file is left as it is"
+    );
+    let log = std::fs::read_to_string(dir.0.join("spidair.log")).expect("the reason is logged");
+    assert!(log.contains("ignoring settings.json, using defaults"), "{log}");
 }
 
 #[test]

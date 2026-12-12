@@ -125,7 +125,10 @@ fn import(
         {
             return notify(&ui, already_current(&current, has_client), Level::Info);
         }
-        let client = reqwest::Client::new();
+        let client = match spidair_http::client() {
+            Ok(client) => client,
+            Err(e) => return notify(&ui, format!("Not imported: {e}"), Level::Error),
+        };
         let onboarded = match g::onboard(&client, &ep, &login.access).await {
             Ok(o) => o,
             Err(e) => {
@@ -346,7 +349,10 @@ async fn finish(ui: &UnboundedSender<UiRequest>, flow: Flow<'_>, code: Result<St
         }
         Err(e) => return notify(ui, format!("Login to {NAME} failed: {e}"), Level::Error),
     };
-    let client = reqwest::Client::new();
+    let client = match spidair_http::client() {
+        Ok(client) => client,
+        Err(e) => return notify(ui, format!("Login to {NAME} failed: {e}"), Level::Error),
+    };
     notify(ui, "Exchanging the authorization code for tokens...", Level::Info);
     let tokens = match g::exchange(&client, ep, google, &code, &pkce.verifier, redirect).await {
         Ok(t) => t,

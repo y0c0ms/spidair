@@ -28,7 +28,7 @@ const ALLOWED_KEY: [&str; 2] = ["webSearch", "allowedProviders"];
 /// the Node engine and this one read one list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
-    /// The homelab `SearXNG`, or a local browser search server answering the same JSON.
+    /// A `SearXNG` server, or a local browser search server answering the same JSON.
     Searxng,
     /// Keyless `DuckDuckGo` over its plain HTML endpoint.
     DuckDuckGo,
@@ -69,7 +69,7 @@ impl Provider {
     pub fn help(self) -> &'static str {
         match self {
             Provider::Searxng => {
-                "The homelab SearXNG, or the local browser search server answering for it. Takes effect at the next start."
+                "A SearXNG server, or the local browser search server answering for it. Takes effect at the next start."
             }
             Provider::DuckDuckGo => {
                 "Keyless DuckDuckGo. It answers a bot check on many queries, so it often finds nothing. Takes effect at \

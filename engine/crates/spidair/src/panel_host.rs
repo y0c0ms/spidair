@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use spidair_browser_view::read_daemon_info;
-use spidair_homelab::HomelabSettings;
 use spidair_tui::app::App;
 use spidair_tui::panel::RAIL_WIDTH_PCT;
 use spidair_tui::panel::browser_feed::BrowserFeed;
 use spidair_tui::panel::settings::PanelSettings;
+use spidair_tui::panel::side::SideView;
 
 use spidair_types::{Error, Result};
 
@@ -31,15 +31,15 @@ pub fn panel_settings(settings: &Settings) -> Result<PanelSettings> {
     }
 }
 
-/// Applies the side panel's wiring to the interactive `app`: the `panel` settings, the Homelab tab when `homelab` enables
-/// it, the run panel's width as it was saved under `agent_dir` (each width the user sets is saved there, with the side
+/// Applies the side panel's wiring to the interactive `app`: the `panel` settings, the extension's side `views` (see
+/// [`crate::SideViewsFn`]), the run panel's width as it was saved under `agent_dir` (each width the user sets is saved there, with the side
 /// panel's collapsed state and tab), and the browser view `feed`, if any.
 pub fn mount(
     app: App,
     panel: PanelSettings,
     feed: Option<BrowserFeed>,
     agent_dir: PathBuf,
-    homelab: &HomelabSettings,
+    views: Vec<Box<dyn SideView>>,
 ) -> App {
     let rail_pct = rail_prefs::read(&agent_dir).unwrap_or(RAIL_WIDTH_PCT);
     let layout = rail_prefs::read_layout(&agent_dir);
@@ -56,7 +56,7 @@ pub fn mount(
         .with_panel_settings(panel)
         .with_rail_width(rail_pct, save)
         .with_side_layout(layout.collapsed, layout.tab, save_layout)
-        .with_homelab(homelab);
+        .with_side_views(views);
     match feed {
         Some(feed) => app.with_browser_feed(feed),
         None => app,

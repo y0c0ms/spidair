@@ -10,7 +10,7 @@ use super::super::App;
 use crate::panel::browser::{BrowserView, ViewEvent};
 use crate::panel::browser_feed::BrowserFeed;
 use crate::panel::settings::PanelSettings;
-use crate::panel::side::homelab::HomelabView;
+use crate::panel::side::{RenderCtx, SideView, ViewIcon};
 use crate::theme::Theme;
 
 fn hello(driving: bool, reason: Option<PauseReason>) -> ViewEvent {
@@ -92,12 +92,34 @@ fn a_saved_built_in_tab_is_shown_after_start() {
     }
 }
 
+/// A view an extension adds after the built-ins (the tab the saved layout names).
+struct LateView;
+
+impl SideView for LateView {
+    fn id(&self) -> &'static str {
+        "late"
+    }
+    fn title(&self) -> &'static str {
+        "Late"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn render(&mut self, _area: ratatui::layout::Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 #[test]
-fn a_saved_homelab_tab_is_shown_once_the_tab_registers() {
-    let mut app = App::new(Theme::default()).with_side_layout(false, Some("homelab".to_owned()), Box::new(|_, _| {}));
+fn a_saved_extension_tab_is_shown_once_the_tab_registers() {
+    let mut app = App::new(Theme::default()).with_side_layout(false, Some("late".to_owned()), Box::new(|_, _| {}));
     assert_eq!(app.side.current_id(), Some("agents"), "the tab is not there yet");
-    app.side.register(Box::new(HomelabView::new(None, "")));
-    assert_eq!(app.side.current_id(), Some("homelab"), "the saved tab starts shown");
+    app.side.register(Box::new(LateView));
+    assert_eq!(app.side.current_id(), Some("late"), "the saved tab starts shown");
 }
 
 #[test]

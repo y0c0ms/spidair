@@ -224,3 +224,134 @@ fn mark_text(m: &mut Value, cc: &Value) -> bool {
         .and_then(|parts| parts.iter_mut().rev().find(|p| p["type"] == "text"));
     part.map(|p| p["cache_control"] = cc.clone()).is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openai::compat;
+    use spidair_types::{Model, ToolResultMessage};
+
+    fn text_block(text: &str) -> ContentBlock {
+        serde_json::from_value(json!({"type": "text", "text": text})).unwrap()
+    }
+
+    fn image_block() -> ContentBlock {
+        serde_json::from_value(json!({"type": "image", "data": "QUJD", "mimeType": "image/png"})).unwrap()
+    }
+
+    fn result(tool_name: &str, content: Vec<ContentBlock>) -> ToolResultMessage {
+        ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: tool_name.into(),
+            content,
+            ..ToolResultMessage::default()
+        }
+    }
+
+    fn with_compat(compat_json: Value) -> Compat {
+        compat(&Model {
+            compat: Some(compat_json),
+            ..Model::default()
+        })
+    }
+
+    #[test]
+    fn a_user_turn_drops_empty_text_and_is_absent_when_nothing_is_left() {
+        assert!(user(&[text_block("")], false).is_none());
+        let msg = user(&[text_block(""), text_block("hi"), image_block()], false).unwrap();
+        let parts = msg["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0], json!({"type": "text", "text": "hi"}));
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn a_tool_result_without_text_says_what_it_holds_instead() {
+        let c = with_compat(json!({}));
+        let results = [
+            result("read", vec![text_block("   ")]),
+            result("read", vec![image_block()]),
+            result("read", vec![text_block("ok")]),
+        ];
+        let refs: Vec<&ToolResultMessage> = results.iter().collect();
+        let mut out = Vec::new();
+        assert!(
+            tool_results(&refs, &c, false, &mut out),
+            "no image message: the last message is the tool result"
+        );
+        let contents: Vec<&str> = out.iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(contents, ["(no tool output)", "(see attached image)", "ok"]);
+    }
+
+    #[test]
+    fn a_tool_result_carries_its_name_only_when_the_compat_wants_one_and_it_has_one() {
+        let named = with_compat(json!({"requiresToolResultName": true}));
+        let mut out = Vec::new();
+        let read = result("read", vec![text_block("ok")]);
+        tool_results(&[&read], &named, false, &mut out);
+        assert_eq!(out[0]["name"], "read");
+
+        let unnamed = result("", vec![text_block("ok")]);
+        let mut out = Vec::new();
+        tool_results(&[&unnamed], &named, false, &mut out);
+        assert!(out[0].get("name").is_none(), "an empty tool name is not sent");
+
+        let mut out = Vec::new();
+        tool_results(&[&read], &with_compat(json!({})), false, &mut out);
+        assert!(out[0].get("name").is_none(), "the compat does not ask for a name");
+    }
+
+    #[test]
+    fn images_of_tool_results_follow_the_tool_messages_in_one_user_turn() {
+        let c = with_compat(json!({}));
+        let with_image = result("read", vec![text_block("see"), image_block()]);
+        let mut out = Vec::new();
+        let last_is_tool = tool_results(&[&with_image], &c, true, &mut out);
+        assert!(!last_is_tool, "the image turn comes last");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[1]["content"][0]["text"], "Attached image(s) from tool result:");
+        assert_eq!(out[1]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
+
+        let bridged = with_compat(json!({"requiresAssistantAfterToolResult": true}));
+        let mut out = Vec::new();
+        tool_results(&[&with_image], &bridged, true, &mut out);
+        assert_eq!(
+            out.len(),
+            3,
+            "a bridge turn sits between the tool message and the images"
+        );
+        assert_eq!(out[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn each_reasoning_detail_type_needs_its_own_text_field() {
+        assert!(is_reasoning_detail(
+            &json!({"type": "reasoning.summary", "summary": "s"})
+        ));
+        assert!(is_reasoning_detail(
+            &json!({"type": "reasoning.encrypted", "data": "d"})
+        ));
+        assert!(is_reasoning_detail(&json!({"type": "reasoning.text", "text": "t"})));
+        assert!(!is_reasoning_detail(&json!({"type": "reasoning.summary", "data": "d"})));
+        assert!(!is_reasoning_detail(&json!({"type": "reasoning.text", "summary": "s"})));
+        assert!(!is_reasoning_detail(&json!({"type": "other", "text": "t"})));
+    }
+
+    #[test]
+    fn reasoning_details_are_kept_only_when_the_array_is_not_empty_and_every_item_is_one() {
+        let valid = json!([{"type": "reasoning.text", "text": "t"}]).to_string();
+        assert_eq!(
+            reasoning_details(Some(&valid)),
+            Some(json!([{"type": "reasoning.text", "text": "t"}]))
+        );
+        assert!(reasoning_details(Some("[]")).is_none(), "an empty array is no details");
+        assert!(reasoning_details(Some("[{\"type\": \"other\"}]")).is_none());
+        let mixed = json!([{"type": "reasoning.text", "text": "t"}, {"type": "other"}]).to_string();
+        assert!(
+            reasoning_details(Some(&mixed)).is_none(),
+            "one item that is not a detail spoils the array"
+        );
+        assert!(reasoning_details(None).is_none());
+    }
+}

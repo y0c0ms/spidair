@@ -169,11 +169,13 @@ impl Runner {
         if !agents.iter().any(|a| a.name == agents::delegate().name) {
             agents.insert(0, agents::delegate());
         }
+        let registry = Registry::new(runs_dir);
+        registry.adopt_orphans();
         let runner = Arc::new(Runner {
             budget: Budget::new(&settings, depth),
             settings,
             agents,
-            registry: Registry::new(runs_dir),
+            registry,
             timeout,
             parent,
             child_hook,
@@ -276,8 +278,8 @@ impl Runner {
     }
 
     /// Answers a waiting or interrupted run with a new prompt, or steers a working one. A paused run first waits
-    /// (status `Queued`) for an active-run slot. A finished run (done or failed) is revived with the message (see
-    /// [`Runner::revive`]).
+    /// (status `Queued`) for an active-run slot. A finished run (done or failed), or an interrupted run with no child (its
+    /// owner process ended), is revived with the message (see [`Runner::revive`]).
     ///
     /// # Errors
     /// [`Error::UnknownRun`]; [`Error::Child`] when the run has no live child, has ended meanwhile or the child cannot
@@ -287,6 +289,7 @@ impl Runner {
         let status = run.segment.borrow().as_ref().map(|s| s.status);
         match status {
             Some(RunStatus::Done | RunStatus::Failed) => return self.revive(&run, id, text).await,
+            Some(RunStatus::Interrupted) if run.live().child.is_none() => return self.revive(&run, id, text).await,
             Some(RunStatus::Stopped) => {
                 return Err(Error::Child(format!(
                     "run {id} was stopped and cannot be resumed; start a new run instead"
@@ -355,7 +358,7 @@ impl Runner {
                 .segment
                 .borrow()
                 .clone()
-                .filter(|s| matches!(s.status, RunStatus::Done | RunStatus::Failed))
+                .filter(|s| matches!(s.status, RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted))
             else {
                 return Err(Error::Child(format!("run {id} is not working")));
             };
@@ -363,6 +366,10 @@ impl Runner {
             run.segment.send_replace(None);
             prev
         };
+        if let Err(e) = self.registry.claim(id) {
+            self.unclaim(run, id, prev);
+            return Err(e);
+        }
         match self.restart(run, id, &cwd, text).await {
             Ok(Some(rx)) => {
                 let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
@@ -461,7 +468,34 @@ impl Runner {
     }
 
     fn run(&self, id: &str) -> Result<Arc<Run>> {
-        self.lock().get(id).cloned().ok_or_else(|| Error::UnknownRun(id.into()))
+        let mut runs = self.lock();
+        if let Some(run) = runs.get(id) {
+            return Ok(Arc::clone(run));
+        }
+        // A run adopted from a dead process (see `Registry::adopt_orphans`) has no live state yet: it gets an interrupted
+        // segment and its agent's definition here, so a reply can revive it from its session.
+        let node = self
+            .registry
+            .get(id)
+            .filter(|n| n.status == RunStatus::Interrupted)
+            .ok_or_else(|| Error::UnknownRun(id.into()))?;
+        let def = agents::find(&self.agents, &node.agent)?.clone();
+        let run = Arc::new(Run {
+            limits: Limits::for_child(&def.budget, &Limits::NONE),
+            model: node.model.clone(),
+            thinking: node.thinking,
+            def,
+            live: Mutex::default(),
+            segment: watch::channel(Some(Segment {
+                id: id.to_owned(),
+                status: RunStatus::Interrupted,
+                text: node.activity,
+            }))
+            .0,
+            stopped: watch::channel(false).0,
+        });
+        runs.insert(id.to_owned(), Arc::clone(&run));
+        Ok(run)
     }
 
     /// The run and its child when it is working: a live child, a slot and no ended segment.
@@ -943,6 +977,42 @@ mod tests {
         let output = std::fs::read_to_string(&node.output).unwrap();
         assert_eq!(output.matches("## done ").count(), 2, "{output}");
         assert!(output.contains("done: again"), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reply_revives_an_orphaned_run_from_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: hello");
+        // The process that ran it is gone: a dead pid owns the run's record.
+        let record = r.registry().session_path(&id).with_file_name("run.json");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        json["owner"] = serde_json::json!({"pid": dead, "start": null});
+        std::fs::write(&record, json.to_string()).unwrap();
+        // The run was cut before it ended: its output has no final section (a crash mid-run).
+        std::fs::write(record.with_file_name("output.md"), "").unwrap();
+        // A later process over the same run dirs adopts it as interrupted; a reply revives it from its session.
+        let later = runner(dir.path(), 4, None);
+        let node = later.registry().get(&id).unwrap();
+        assert_eq!(node.status, RunStatus::Interrupted);
+        assert!(node.activity.starts_with("interrupted: "), "{}", node.activity);
+        later.reply(&id, "more").await.unwrap();
+        assert_eq!(wait(&later, &id).await.text, "done: more", "revived from the session");
+        let owner: serde_json::Value = serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(&record).unwrap(),
+        )
+        .unwrap()["owner"]["pid"]
+            .clone();
+        assert_eq!(
+            owner,
+            serde_json::json!(std::process::id()),
+            "the reviving process owns the run"
+        );
     }
 
     #[tokio::test]

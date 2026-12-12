@@ -25,7 +25,7 @@ const MODEL: &str = "claude-sonnet-4-5";
 const PROMPT: &str = "Reach cluster nodes with kubectl, SSH, sudo and k3s API tokens.";
 /// The body of the fixture skill, which must appear in the request when the skill is injected.
 const SKILL_BODY: &str = "Fixture body of fixture-access.";
-/// The description of the homelab fixture skill (in the system prompt's listing in homelab mode).
+/// The description of the cluster fixture skill (in the system prompt's listing in cluster mode).
 const LAB_PROMPT: &str = "Reach cluster nodes with kubectl and k3s.";
 
 /// Temporary dirs and the mock for one test. Removed on drop.
@@ -85,8 +85,8 @@ impl Env {
                 &format!("Notes on {topic}."),
             );
         }
-        // Homelab mode's folder, next to the always-loaded one (see `is_homelab_session` in the launcher).
-        let lab = root.path().join("pkg/skills-homelab");
+        // Cluster mode's folder, next to the always-loaded one (see `is_cluster_session` in the launcher).
+        let lab = root.path().join("pkg/skills-cluster");
         write_skill(&lab, "fixture-lab", "fixture-lab", LAB_PROMPT);
         Self { root, mock }
     }
@@ -263,9 +263,9 @@ async fn brief_setting_on_and_skill_injection_are_separate_in_interactive() {
 
 #[tokio::test]
 async fn the_system_prompt_lists_the_package_roots_skills_when_injection_is_off() {
-    // The report: an interactive session in a homelab folder got no skill list at all, while the Node harness lists
+    // The report: an interactive session in a cluster folder got no skill list at all, while the Node harness lists
     // them. Injection off (its default): the prompt carries Pi's `<skills>` listing of `<root>/skills`, and of
-    // `<root>/skills-homelab` in homelab mode, not the homelab folder otherwise.
+    // `<root>/skills-cluster` in cluster mode, not the cluster folder otherwise.
     let env = Env::new(1, json!({"workspaceBrief": {"enabled": false}}), false).await;
     let requests = env.run_rpc(Some("interactive"), &[PROMPT]).await;
     let prompt = system(&requests[0]);
@@ -287,16 +287,18 @@ async fn the_system_prompt_lists_the_package_roots_skills_when_injection_is_off(
         prompt.contains("</skills>\n\n<cwd>"),
         "the listing sits before the working directory: {prompt}"
     );
-    assert!(!prompt.contains("<name>fixture-lab</name>"), "homelab is off: {prompt}");
+    assert!(!prompt.contains("<name>fixture-lab</name>"), "cluster is off: {prompt}");
     let texts = user_texts(&requests[0]);
     assert!(
         position_of(&texts, SKILL_BODY).is_none(),
         "injection off: no skill text after the prompt: {texts:?}"
     );
 
-    // Homelab mode adds the homelab folder to the listing.
+    // Cluster mode adds the cluster folder to the listing.
+    // A second process is a conversation of its own (its own session file), not a continuation of the first.
+    env.mock.new_session();
     let requests = env
-        .run_rpc_with(Some("interactive"), &[PROMPT], &[("SPIDAIR_SKILLS", "homelab")])
+        .run_rpc_with(Some("interactive"), &[PROMPT], &[("SPIDAIR_SKILLS", "cluster")])
         .await;
     let listed = system(requests.last().unwrap());
     assert!(listed.contains("<name>fixture-lab</name>"), "{listed}");

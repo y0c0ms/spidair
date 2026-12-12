@@ -17,6 +17,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OB
 # Nor the engine's own runtime env: a worker runs the gate from inside a subagent child, whose depth/run/budget made
 # the setup tests believe they were a child (2026-12-05: 12 false failures on a green main).
 unset SPIDAIR_SUBAGENT_DEPTH SPIDAIR_SUBAGENT_RUN SPIDAIR_SUBAGENT_BUDGET SPIDAIR_RESTARTED SPIDAIR_RESTART_AGENT SPIDAIR_RESTART_REASON SPIDAIR_RESTART_TO SPIDAIR_RESTART_PREFLIGHT SPIDAIR_APPROVAL_MODE SPIDAIR_APPROVAL_GRANTS
+# GitHub's Linux runners (ci.yml and nightly.yml both run this script there) deny Chrome's sandbox to an unprivileged user
+# (Ubuntu 24.04's AppArmor), so the gemini browser tests need it off. Set here, once, so no workflow can forget it (the
+# nightly gate lacked it and failed 9 browser tests on 2026-12-12, 18:27 UTC). A user's machine keeps the sandbox.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then export SPIDAIR_BROWSER_NO_SANDBOX=1; fi
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 LEVEL=${1:-fast}
@@ -33,6 +37,15 @@ changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.
   git diff --quiet "$base" -- CHANGELOG.md || return 0
   echo "engine/ changed since $base but engine/CHANGELOG.md did not: add a line under today's date (see the file's head)"
   return 1
+}
+
+knowledge() {  # the OKF bundle (knowledge/): format and links, then one Crate concept per crate (fails)
+  [ -d ../knowledge ] || return 0  # not in the public copy (public-export ships engine/, config/, extensions/ and .github/)
+  python3 ../knowledge/tools/okf_lint.py && python3 ../knowledge/tools/coverage_check.py
+}
+knowledge_stale() {  # crate concepts whose public surface changed after their verified: date (warnings only)
+  [ -d ../knowledge ] || return 0
+  python3 ../knowledge/tools/coverage_check.py | sed -n 's/^WARN /  knowledge warn: /p'
 }
 
 budgets() {  # production lines per crate vs tools/budgets.toml (tokei counts code only; tests/ and #[cfg(test)] excluded)
@@ -276,12 +289,16 @@ if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WAR
 step git-env  git_env
 step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
+step install-test bash tools/test_install.sh
+step knowledge knowledge
+knowledge_stale
 if [ "$LEVEL" = fast ]; then
   step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM
   # Release stop-ship gates: the request prefix stays byte-identical across a session (bundle loads, away mode on and
   # off, a subagent load, a model switch and a compaction as the only allowed busts). A bust here is a stop-ship.
   step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
   step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
+  step cache_replay cargo nextest run -p spidair-agent --test it cache_replay:: --locked
   exit 0
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the

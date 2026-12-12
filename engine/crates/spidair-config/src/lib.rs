@@ -200,10 +200,6 @@ pub struct Settings {
     /// it. Null when absent.
     #[serde(rename = "update", default)]
     pub update: serde_json::Value,
-    /// The `homelab` block (`enabled`, `url`, `refreshSecs`), raw: `spidair_homelab::HomelabSettings::from_json` reads it.
-    /// Null when absent, which keeps the Homelab tab off.
-    #[serde(rename = "homelab", default)]
-    pub homelab: serde_json::Value,
 }
 
 impl Settings {
@@ -299,7 +295,19 @@ impl Config {
 
     /// Reads the agent dir's files (missing files are empty).
     pub fn load(dir: AgentDir, env: Env) -> Result<Self> {
-        let settings = Settings::load(&dir.file("settings.json"))?;
+        // A settings.json that is not valid JSON (a power cut while it was written) must not stop the engine from starting:
+        // the defaults are used, the file is left as it is, and the reason goes to the terminal and to spidair.log. A file
+        // that cannot be read at all still fails the load.
+        let settings = match Settings::load(&dir.file("settings.json")) {
+            Ok(settings) => settings,
+            Err(e @ Error::Json(_)) => {
+                let line = format!("spidair: ignoring settings.json, using defaults ({e}); the file is left as it is");
+                eprintln!("{line}");
+                let _ = spidair_types::append_log_line(&dir.file("spidair.log"), &line);
+                Settings::default()
+            }
+            Err(e) => return Err(e),
+        };
         let registry = registry::Registry::load(&dir.file(MODELS_JSON), &dir.file("models-store.json"))?;
         let auth = auth::AuthFile::load(&dir.file("auth.json"))?;
         Ok(Self {

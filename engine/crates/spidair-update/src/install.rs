@@ -289,13 +289,10 @@ fn parse_version(stdout: &str) -> Option<Version> {
     Version::parse(version.trim_start_matches('v')).ok()
 }
 
-/// The parenthesized commit of `spidair 0.1.1 (abc123)`, when it printed one.
+/// The commit of `spidair 0.1.1 (abc123)` (or of a dev line), when it printed one.
 fn parse_commit(stdout: &str) -> Option<String> {
     let line = stdout.lines().next()?;
-    let start = line.rfind('(')?;
-    let end = line.rfind(')')?;
-    let commit = line.get(start + 1..end)?.trim();
-    (!commit.is_empty() && commit != "dev").then(|| commit.to_owned())
+    crate::commit_of_version_line(line).map(str::to_owned)
 }
 
 fn tail(text: &str) -> String {
@@ -370,5 +367,9 @@ mod tests {
         assert_eq!(parse_commit("spidair 0.1.1 (abc123)\n").as_deref(), Some("abc123"));
         assert_eq!(parse_commit("spidair 0.1.1\n"), None);
         assert_eq!(parse_commit("spidair 0.1.1 (dev)\n"), None);
+        assert_eq!(
+            parse_commit("spidair 0.1.1 (dev, abc123, built 2026-12-11)\n").as_deref(),
+            Some("abc123")
+        );
     }
 }

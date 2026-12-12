@@ -312,6 +312,9 @@ async fn send(client: &Client, req: &mut HttpRequest) -> Result<Response, Fail> 
             Ok(resp) if resp.status().is_success() => return Ok(resp),
             Ok(resp) => {
                 let (status, body, fail) = http_failure(resp).await;
+                if status == 400 {
+                    crate::refusal::log_refused(&req.body, status, &body);
+                }
                 if replace_rejected(req, status, &body) {
                     continue;
                 }
@@ -423,7 +426,6 @@ fn is_limit_message(message: &str) -> bool {
     .any(|p| m.contains(p))
 }
 
-/// True when an error text looks transient (Pi's `isRetryableAssistantError`, the common patterns).
 /// Feeds SSE chunks through a handler the way [`run`] does and returns the number of events it accepted.
 pub(crate) fn decode_chunks(handler: &mut impl Handler, model: &Model, chunks: &[&[u8]]) -> Result<usize, String> {
     let mut cx = Cx::new(model);
@@ -443,6 +445,7 @@ pub(crate) fn decode_chunks(handler: &mut impl Handler, model: &Model, chunks: &
     Ok(events)
 }
 
+/// True when an error text looks transient (Pi's `isRetryableAssistantError`, the common patterns).
 pub(crate) fn is_retryable_message(message: &str) -> bool {
     const PATTERNS: [&str; 22] = [
         "overloaded",
@@ -512,5 +515,78 @@ mod tests {
         let ok = HttpRequest::new("u".into(), [("x", "1")], Some(("x-api-key", "k")), &body).unwrap();
         assert!(ok.headers["x-api-key"].is_sensitive());
         assert_eq!(ok.body, b"{}");
+    }
+
+    /// Records the data of every event and whether the body ended.
+    #[derive(Default)]
+    struct Recorder {
+        seen: Vec<String>,
+        finished: bool,
+    }
+
+    impl Handler for Recorder {
+        fn on_event(&mut self, ev: SseEvent, _cx: &mut Cx) -> Result<(), String> {
+            self.seen.push(ev.data);
+            Ok(())
+        }
+
+        fn finish(&mut self, _cx: &mut Cx) -> Result<(), String> {
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_event_split_across_chunks_is_decoded_once_and_a_trailing_event_is_kept() {
+        let mut rec = Recorder::default();
+        let chunks: [&[u8]; 3] = [b"data: he", b"llo\n\ndata: wor", b"ld\n\ndata: tail"];
+        let events = decode_chunks(&mut rec, &Model::default(), &chunks).unwrap();
+        assert_eq!(events, 3);
+        assert_eq!(rec.seen, ["hello", "world", "tail"]);
+        assert!(rec.finished, "the body end reaches the handler");
+    }
+
+    #[test]
+    fn a_handler_error_ends_the_stream_with_that_message() {
+        struct Refuse;
+        impl Handler for Refuse {
+            fn on_event(&mut self, _ev: SseEvent, _cx: &mut Cx) -> Result<(), String> {
+                Err("bad event".to_owned())
+            }
+            fn finish(&mut self, _cx: &mut Cx) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let chunks: [&[u8]; 1] = [b"data: one\n\ndata: two\n\n"];
+        assert_eq!(
+            decode_chunks(&mut Refuse, &Model::default(), &chunks),
+            Err("bad event".to_owned())
+        );
+    }
+
+    #[test]
+    fn retry_after_prefers_milliseconds_and_refuses_negative_or_non_finite_values() {
+        assert_eq!(retry_after(Some("1500"), Some("9")), Some(Duration::from_millis(1500)));
+        assert_eq!(
+            retry_after(Some("-5"), Some("2")),
+            Some(Duration::from_secs(2)),
+            "a negative millisecond value falls back to the seconds header"
+        );
+        assert_eq!(retry_after(None, Some("0.5")), Some(Duration::from_millis(500)));
+        assert_eq!(retry_after(Some("NaN"), None), None);
+        assert_eq!(retry_after(Some("inf"), None), None);
+        assert_eq!(retry_after(None, Some("soon")), None);
+    }
+
+    #[test]
+    fn backoff_doubles_from_half_a_second_to_eight_seconds_with_at_most_a_quarter_jitter() {
+        for (attempt, base) in [(0u32, 0.5f64), (1, 1.0), (2, 2.0), (3, 4.0), (4, 8.0), (20, 8.0)] {
+            let wait = backoff(attempt).as_secs_f64();
+            assert!(
+                wait <= base && wait >= base * 0.75,
+                "attempt {attempt}: {wait} s, expected between {} and {base} s",
+                base * 0.75
+            );
+        }
     }
 }

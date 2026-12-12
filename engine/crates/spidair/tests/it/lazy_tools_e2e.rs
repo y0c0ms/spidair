@@ -449,6 +449,8 @@ async fn a_resumed_session_keeps_the_bundle_it_loaded_and_calls_its_tool() {
         2,
         "run 1: the enable_tools call, then the reply"
     );
+    // Run 2 is a new process on the same session: its first request keeps the tool list of run 1 (the loaded bundle is
+    // a mid-conversation addition at the place run 1 recorded, see docs/engine/changes/2026-12-11-resume-keeps-cache.md).
     print_run(&env, &session, "again").await;
     let requests = env.mock.requests();
     // The search fails at once (closed port), within the job grace: its error comes back in the next request as the

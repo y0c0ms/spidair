@@ -7,19 +7,19 @@
 //! change.
 //!
 //! What a session declared is not on the wire side (`StreamRequest.tools` grows with what the agent may call); this
-//! keeps the difference per session, which is also where the recorded position of each change lives: the change
-//! belongs before the message that came after the request that recorded it, so it stays in place as the conversation
-//! grows.
+//! keeps the difference per session. Each change records the turn it goes after (its [`ToolAnchor`]: the tool result
+//! that loaded it, or the user turn of the prompt that named a bundle), not a message count: the change stays after that
+//! turn as the conversation grows, compacts or is edited around it.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use spidair_types::ToolDef;
+use spidair_types::{ToolAnchor, ToolDef, ToolLoads};
 
 /// A tool change as the request sends it.
 pub(crate) struct Change {
-    /// The prepared-message index the system message goes before (the message count when it was recorded: the
-    /// change lands after the tool result that loaded the tool, before the next assistant message, as Pi does).
-    pub(crate) at: usize,
+    /// The turn the change goes after (see [`spidair_types::ToolLoad::anchor`]). `None` only while no turn exists to record
+    /// it on: a load no request of the file followed takes the first request's turn when that request is made.
+    pub(crate) anchor: Option<ToolAnchor>,
     /// Definitions added (or redefined) by value.
     pub(crate) added: Vec<ToolDef>,
     /// Names withdrawn.
@@ -67,30 +67,36 @@ impl ToolChanges {
     }
 
     /// What the request for `session` declares: on its first request, `defs` become the fixed list; on every later
-    /// one, only what differs from that list becomes a change. `at` is the number of messages the request sends.
-    pub(crate) fn resolve(&self, session: Option<&str>, defs: &[ToolDef], at: usize) -> Resolved {
+    /// one, only what differs from that list becomes a change. `turns` are the anchors of the request's turns, in order
+    /// (see [`ToolAnchor::turns`]). `loads` are the changes an earlier process of the session declared (see
+    /// [`Session::start`]).
+    pub(crate) fn resolve(
+        &self,
+        session: Option<&str>,
+        defs: &[ToolDef],
+        turns: &[ToolAnchor],
+        loads: Option<&ToolLoads>,
+    ) -> Resolved {
         let mut guard = self.lock();
-        let current = match guard.as_mut() {
+        let mut current = match guard.take() {
             Some(current) if current.id.as_deref() == session => current,
-            _ => {
-                *guard = Some(Session {
-                    id: session.map(str::to_owned),
-                    declared: defs.to_vec(),
-                    sent: defs.to_vec(),
-                    changes: Vec::new(),
-                });
-                return Resolved {
-                    declared: defs.to_vec(),
-                    changes: Vec::new(),
-                };
-            }
+            _ => Session::start(session, defs, loads),
         };
-        // A shorter conversation than a recorded change's position (compaction, a context edit): the change has no place
-        // left and would ride the end of the conversation, moving every turn, so the prefix from it would never repeat (a
-        // cache miss a turn). Pin it at the current end once; from then on it stays there. Changes that now share a
-        // position become one system turn on the wire.
+        let last = turns.last().cloned();
+        // A change whose turn is gone (a compaction left the conversation without it) goes after the first user turn of
+        // this conversation, and stays there: that is the one prefix a compaction moves anyway. A change without a turn
+        // (a load no request followed) takes this request's last turn.
+        let first_user = turns
+            .iter()
+            .find(|turn| matches!(turn, ToolAnchor::User { .. }))
+            .cloned();
         for change in &mut current.changes {
-            change.at = change.at.min(at);
+            let repinned = match &change.anchor {
+                None => last.clone(),
+                Some(anchor) if !turns.contains(anchor) => first_user.clone(),
+                Some(_) => continue,
+            };
+            change.anchor = repinned;
         }
         // What the wire does not have yet, by name: a tool on the wire keeps the definition it was first sent with, so a
         // definition that comes back different (or a list in another order) is not a change. Recording one would put it
@@ -109,20 +115,107 @@ impl ToolChanges {
         if !added.is_empty() || !removed.is_empty() {
             current.sent.retain(|old| !removed.contains(&old.name));
             current.sent.extend(added.iter().cloned());
-            current.changes.push(Change { at, added, removed });
+            current.changes.push(Change {
+                anchor: last,
+                added,
+                removed,
+            });
         }
-        Resolved {
+        let resolved = Resolved {
             declared: current.declared.clone(),
             changes: current
                 .changes
                 .iter()
                 .map(|c| Change {
-                    at: c.at,
+                    anchor: c.anchor.clone(),
                     added: c.added.clone(),
                     removed: c.removed.clone(),
                 })
                 .collect(),
+        };
+        *guard = Some(current);
+        resolved
+    }
+}
+
+impl Session {
+    /// The record of a session whose first request this process makes. Without `loads` (a new conversation, or a
+    /// session this process has not seen but whose file holds no loads) the first request's list is fixed as it is.
+    ///
+    /// With `loads` for this session (a resumed session, from its file), the fixed list is the file's first list
+    /// (`ToolLoads::first`): the tools its first request declared. A tool this process has at its first request that is not
+    /// in that list (a bundle its first prompt names) is not declared with the list: `resolve` records it as a change of that
+    /// request, as the live session did. Each load of the file is recorded after the turn the earlier process recorded it
+    /// on, so the first request is byte-identical to the request the earlier process sent. A process that already holds a
+    /// record of the session never gets here: its record wins.
+    fn start(session: Option<&str>, defs: &[ToolDef], loads: Option<&ToolLoads>) -> Self {
+        let mut state = Self {
+            id: session.map(str::to_owned),
+            declared: defs.to_vec(),
+            sent: defs.to_vec(),
+            changes: Vec::new(),
+        };
+        let Some(loads) = loads.filter(|loads| Some(loads.session.as_str()) == session) else {
+            return state;
+        };
+        if loads.first.is_empty() {
+            let loaded: Vec<&str> = loads
+                .loads
+                .iter()
+                .flat_map(|load| load.names.iter().map(String::as_str))
+                .collect();
+            state.declared.retain(|def| !loaded.contains(&def.name.as_str()));
+        } else {
+            state.declared.retain(|def| loads.first.contains(&def.name));
         }
+        state.sent.clone_from(&state.declared);
+        for load in &loads.loads {
+            let added: Vec<ToolDef> = load
+                .names
+                .iter()
+                .filter_map(|name| defs.iter().find(|def| def.name == *name))
+                .cloned()
+                .collect();
+            if added.is_empty() {
+                continue;
+            }
+            state.sent.extend(added.iter().cloned());
+            state.changes.push(Change {
+                anchor: load.anchor.clone(),
+                added,
+                removed: Vec::new(),
+            });
+        }
+        state
+    }
+}
+
+#[cfg(test)]
+impl ToolChanges {
+    /// The record of `session` as a resumed process reads it from the file: each change's anchor and the tools it added.
+    /// `None` when a change withdrew a tool: the file cannot say that (the engine never withdraws a loaded tool), so such a
+    /// session has no record to resume.
+    pub(crate) fn record(&self, session: &str) -> Option<ToolLoads> {
+        let guard = self.lock();
+        let current = guard.as_ref().filter(|s| s.id.as_deref() == Some(session))?;
+        let mut loads = Vec::with_capacity(current.changes.len());
+        for change in &current.changes {
+            if !change.removed.is_empty() {
+                return None;
+            }
+            let names: Vec<String> = change.added.iter().map(|def| def.name.clone()).collect();
+            if !names.is_empty() {
+                loads.push(spidair_types::ToolLoad {
+                    anchor: change.anchor.clone(),
+                    names,
+                });
+            }
+        }
+        Some(ToolLoads {
+            session: session.to_owned(),
+            first: current.declared.iter().map(|def| def.name.clone()).collect(),
+            loads,
+        })
     }
 }
 
@@ -146,6 +239,7 @@ pub(crate) fn tool_names(resolved: &Resolved) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use spidair_types::ToolLoad;
 
     fn def(name: &str) -> ToolDef {
         ToolDef {
@@ -156,17 +250,32 @@ mod tests {
         }
     }
 
+    /// The anchor of a tool result that answered call `id`.
+    fn result(id: &str) -> ToolAnchor {
+        ToolAnchor::Result(id.into())
+    }
+
+    /// The anchor of a user turn stamped `timestamp`.
+    fn turn(timestamp: u64) -> ToolAnchor {
+        ToolAnchor::User { timestamp, digest: 0 }
+    }
+
     #[test]
     fn the_first_request_declares_its_tools_and_later_ones_are_changes() {
         let state = ToolChanges::default();
-        let first = state.resolve(Some("s"), &[def("read"), def("bash")], 3);
+        let first = state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1)], None);
         assert_eq!(first.declared, [def("read"), def("bash")]);
         assert!(first.changes.is_empty());
 
-        let later = state.resolve(Some("s"), &[def("read"), def("bash"), def("web_search")], 7);
+        let later = state.resolve(
+            Some("s"),
+            &[def("read"), def("bash"), def("web_search")],
+            &[turn(1), result("t2")],
+            None,
+        );
         assert_eq!(later.declared, [def("read"), def("bash")], "the list stays fixed");
         assert_eq!(later.changes.len(), 1);
-        assert_eq!(later.changes[0].at, 7);
+        assert_eq!(later.changes[0].anchor, Some(result("t2")));
         assert_eq!(later.changes[0].added, [def("web_search")]);
         assert_eq!(later.changes[0].removed, Vec::<String>::new());
         assert_eq!(tool_names(&later), ["read", "bash", "web_search"]);
@@ -174,42 +283,54 @@ mod tests {
         // A tool already on the wire keeps its first definition: a redefinition records no change, and a withdrawal does.
         let mut redefined = def("read");
         redefined.description = "reads a file".into();
-        let third = state.resolve(Some("s"), &[redefined, def("web_search")], 9);
+        let third = state.resolve(
+            Some("s"),
+            &[redefined, def("web_search")],
+            &[turn(1), result("t2"), result("t3")],
+            None,
+        );
         assert_eq!(third.declared, [def("read"), def("bash")]);
         assert_eq!(third.changes.len(), 2, "the redefinition is not a change");
         assert_eq!(third.changes[1].added, Vec::<ToolDef>::new());
         assert_eq!(third.changes[1].removed, ["bash"]);
+        assert_eq!(third.changes[1].anchor, Some(result("t3")));
         assert_eq!(tool_names(&third), ["read", "web_search"]);
     }
 
     #[test]
-    fn a_reordered_or_redefined_list_records_no_change_and_a_later_addition_keeps_its_position() {
+    fn a_reordered_or_redefined_list_records_no_change_and_a_later_addition_keeps_its_turn() {
         let state = ToolChanges::default();
-        state.resolve(Some("s"), &[def("read"), def("bash")], 3);
-        let reordered = state.resolve(Some("s"), &[def("bash"), def("read")], 5);
+        state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1)], None);
+        let reordered = state.resolve(Some("s"), &[def("bash"), def("read")], &[turn(1), result("t2")], None);
         assert!(reordered.changes.is_empty(), "the order is not a change");
         let mut redefined = def("read");
         redefined.description = "reads a file".into();
-        let redefined = state.resolve(Some("s"), &[redefined, def("bash")], 7);
+        let redefined = state.resolve(Some("s"), &[redefined, def("bash")], &[turn(1), result("t2")], None);
         assert!(redefined.changes.is_empty(), "a re-read definition is not a change");
-        let added = state.resolve(Some("s"), &[def("read"), def("bash"), def("web_search")], 9);
+        let added = state.resolve(
+            Some("s"),
+            &[def("read"), def("bash"), def("web_search")],
+            &[turn(1), result("t2"), result("t3")],
+            None,
+        );
         assert_eq!(added.changes.len(), 1);
         assert_eq!(
-            added.changes[0].at, 9,
-            "the addition is recorded where it was first seen"
+            added.changes[0].anchor,
+            Some(result("t3")),
+            "the addition is recorded on the turn it was first seen after"
         );
     }
 
     #[test]
     fn an_unchanged_list_records_no_change_and_a_new_session_starts_over() {
         let state = ToolChanges::default();
-        state.resolve(Some("s"), &[def("read")], 1);
-        let same = state.resolve(Some("s"), &[def("read")], 2);
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let same = state.resolve(Some("s"), &[def("read")], &[turn(1), result("t2")], None);
         assert!(same.changes.is_empty());
-        let other = state.resolve(Some("other"), &[def("read"), def("bash")], 1);
+        let other = state.resolve(Some("other"), &[def("read"), def("bash")], &[turn(1)], None);
         assert_eq!(other.declared, [def("read"), def("bash")]);
         assert!(other.changes.is_empty(), "another session declares its own list");
-        let back = state.resolve(Some("s"), &[def("read"), def("bash")], 3);
+        let back = state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1), result("t3")], None);
         assert_eq!(
             back.declared,
             [def("read"), def("bash")],
@@ -221,8 +342,129 @@ mod tests {
     fn the_debug_text_counts_the_declared_tools_and_the_changes() {
         let state = ToolChanges::default();
         assert_eq!(format!("{state:?}"), "ToolChanges { declared: 0, changes: 0 }");
-        state.resolve(Some("s"), &[def("read"), def("bash")], 3);
-        state.resolve(Some("s"), &[def("read"), def("bash"), def("web_search")], 7);
+        state.resolve(Some("s"), &[def("read"), def("bash")], &[turn(1)], None);
+        state.resolve(
+            Some("s"),
+            &[def("read"), def("bash"), def("web_search")],
+            &[turn(1), result("t2")],
+            None,
+        );
         assert_eq!(format!("{state:?}"), "ToolChanges { declared: 2, changes: 1 }");
+    }
+
+    fn loads(session: &str, loads: Vec<ToolLoad>) -> ToolLoads {
+        ToolLoads {
+            session: session.into(),
+            first: Vec::new(),
+            loads,
+        }
+    }
+
+    fn load(anchor: Option<ToolAnchor>, names: &[&str]) -> ToolLoad {
+        ToolLoad {
+            anchor,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_seed_declares_the_resumed_list_without_its_loads_and_records_them_where_they_were() {
+        let state = ToolChanges::default();
+        let seed = loads("s", vec![load(Some(result("t2")), &["web_search"])]);
+        let defs = [def("read"), def("bash"), def("web_search")];
+        let first = state.resolve(Some("s"), &defs, &[turn(1), result("t2")], Some(&seed));
+        assert_eq!(
+            first.declared,
+            [def("read"), def("bash")],
+            "the load is not in the first list"
+        );
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(
+            first.changes[0].anchor,
+            Some(result("t2")),
+            "recorded on the turn the earlier process recorded it on"
+        );
+        assert_eq!(first.changes[0].added, [def("web_search")]);
+        assert_eq!(tool_names(&first), ["read", "bash", "web_search"]);
+        let second = state.resolve(Some("s"), &defs, &[turn(1), result("t2"), result("t3")], Some(&seed));
+        assert_eq!(second.changes.len(), 1, "a later request adds no change");
+        assert_eq!(second.changes[0].anchor, Some(result("t2")));
+    }
+
+    #[test]
+    fn a_tool_the_first_prompt_named_is_a_change_of_the_first_request_not_part_of_the_fixed_list() {
+        // The file's first request declared read and bash. This process, resumed, has a bundle its first prompt named
+        // (web_search) before its first request: it is recorded as a change of that request, the list stays the file's.
+        let state = ToolChanges::default();
+        let seed = ToolLoads {
+            session: "s".into(),
+            first: vec!["read".into(), "bash".into()],
+            loads: Vec::new(),
+        };
+        let defs = [def("read"), def("bash"), def("web_search")];
+        let first = state.resolve(Some("s"), &defs, &[turn(1), result("t2")], Some(&seed));
+        assert_eq!(first.declared, [def("read"), def("bash")], "the file's first list");
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(first.changes[0].added, [def("web_search")]);
+        assert_eq!(
+            first.changes[0].anchor,
+            Some(result("t2")),
+            "on the first request's last turn"
+        );
+    }
+
+    #[test]
+    fn a_seeded_change_whose_turn_is_gone_goes_after_the_first_user_turn_once() {
+        // A compaction left the conversation without the tool result that loaded the tool: the change moves to the first
+        // user turn (the compaction's summary) and stays there, whatever the conversation grows into.
+        let state = ToolChanges::default();
+        let seed = loads("s", vec![load(Some(result("gone")), &["web_search"])]);
+        let defs = [def("read"), def("web_search")];
+        let first = state.resolve(Some("s"), &defs, &[turn(5), result("t9")], Some(&seed));
+        assert_eq!(first.changes[0].anchor, Some(turn(5)));
+        let later = state.resolve(Some("s"), &defs, &[turn(5), result("t9"), turn(7)], Some(&seed));
+        assert_eq!(later.changes[0].anchor, Some(turn(5)), "it moved once");
+    }
+
+    #[test]
+    fn a_change_whose_request_is_not_sent_yet_is_recorded_on_the_first_request_turn() {
+        let state = ToolChanges::default();
+        let seed = loads("s", vec![load(None, &["recall"])]);
+        let resolved = state.resolve(Some("s"), &[def("read"), def("recall")], &[turn(7)], Some(&seed));
+        assert_eq!(
+            resolved.changes[0].anchor,
+            Some(turn(7)),
+            "on the first request's last turn"
+        );
+    }
+
+    #[test]
+    fn a_record_of_the_session_wins_over_a_seed() {
+        let state = ToolChanges::default();
+        state.resolve(Some("s"), &[def("read")], &[turn(1)], None);
+        let seed = loads("s", vec![load(Some(result("t0")), &["web_search"])]);
+        let later = state.resolve(
+            Some("s"),
+            &[def("read"), def("web_search")],
+            &[turn(1), result("t2")],
+            Some(&seed),
+        );
+        assert_eq!(later.declared, [def("read")]);
+        assert_eq!(later.changes.len(), 1, "the record's own change, not the seed's");
+        assert_eq!(later.changes[0].anchor, Some(result("t2")));
+    }
+
+    #[test]
+    fn a_seed_of_another_session_is_not_applied() {
+        let state = ToolChanges::default();
+        let seed = loads("other", vec![load(Some(result("t1")), &["web_search"])]);
+        let resolved = state.resolve(
+            Some("s"),
+            &[def("read"), def("web_search")],
+            &[turn(1), result("t1")],
+            Some(&seed),
+        );
+        assert_eq!(resolved.declared, [def("read"), def("web_search")]);
+        assert!(resolved.changes.is_empty());
     }
 }

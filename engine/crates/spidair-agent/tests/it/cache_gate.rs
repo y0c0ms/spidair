@@ -17,13 +17,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
-use spidair_lazy::{Bundle, Registry};
+use spidair_lazy::Registry;
 use spidair_provider::{Auth, CacheOptions, provider_with_cache};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 use spidair_types::{
-    BoxFuture, CancelToken, CustomMessage, Extra, Job, JobCompleter, Message, Model, Result, Secret, Tool, ToolContext,
-    ToolDef, ToolOutcome, ToolOutput, UserContent, UserMessage, ids,
+    BoxFuture, CancelToken, Job, JobCompleter, Message, Model, Result, Secret, Tool, ToolContext, ToolDef, ToolOutcome,
+    ToolOutput,
 };
+
+use crate::cache_common::{bundle, notice, tool_use, user};
 
 /// A tool that echoes its arguments.
 struct Echo;
@@ -68,28 +70,6 @@ impl Tool for Background {
 }
 
 /// A dormant tool of a bundle: it answers `ran <name>`.
-struct Dormant(&'static str);
-
-impl Tool for Dormant {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: self.0.into(),
-            description: format!("dormant {}", self.0),
-            parameters: json!({"type": "object"}),
-            ..Default::default()
-        }
-    }
-
-    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
-        let answer = format!("ran {}", self.0);
-        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::text(answer))) })
-    }
-}
-
-fn bundle(id: &str, tool: &'static str) -> Bundle {
-    Bundle::new(id, &[], vec![Arc::new(Dormant(tool)) as Arc<dyn Tool>])
-}
-
 /// A Claude 5.x model: native mid-conversation tool changes and mid-conversation system messages.
 fn native_model(base_url: &str) -> Model {
     Model {
@@ -171,31 +151,7 @@ impl Step {
     }
 }
 
-fn user(text: &str) -> Message {
-    UserMessage::new(text).into()
-}
-
 /// A hidden custom message, as a notice (skills, todo feed, a job result) arrives.
-fn notice(text: &str) -> Message {
-    Message::Custom(CustomMessage {
-        custom_type: "notice".into(),
-        content: UserContent::Text(text.to_owned()),
-        display: false,
-        details: None,
-        timestamp: ids::now_ms(),
-        extra: Extra::new(),
-    })
-}
-
-fn tool_use(id: &str, name: &str, input: Value, then: &str) -> Reply {
-    Reply::ToolUse {
-        id: id.into(),
-        name: name.into(),
-        input,
-        then_text: then.into(),
-    }
-}
-
 /// The scenario: every kind of mid-session change except a model switch and a compaction, which are the only allowed
 /// busts. Each request is answered from the step's reply list, in order.
 fn scenario(with_allowed: bool) -> Vec<Step> {
@@ -442,9 +398,11 @@ impl Gate {
             }
             Step::Compact { replies } => {
                 self.mock.push_replies(replies);
+                self.mock.expect_bust("compaction");
                 self.agent.compact().await.expect("compacts");
             }
             Step::Switch => {
+                self.mock.expect_bust("model switch");
                 self.kind = if self.kind == "native" { "dispatcher" } else { "native" };
                 self.agent.set_model(model_of(self.kind, &self.mock.base_url()));
             }

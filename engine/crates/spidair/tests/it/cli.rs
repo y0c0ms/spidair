@@ -243,15 +243,13 @@ fn version() {
     let mock = Mock::start(vec![Reply::Text("x")]);
     let out = Env::new("version", &mock).run(&["--version"], "");
     assert!(out.status.success());
-    // The version line names the commit the build came from (`dev` outside the release workflow).
-    assert_eq!(
-        text(&out.stdout).trim(),
-        format!(
-            "spidair {} ({})",
-            env!("CARGO_PKG_VERSION"),
-            spidair_update::build_commit()
-        )
+    // The version line names the version and the commit the build came from (see `build_identity`).
+    let line = text(&out.stdout);
+    assert!(
+        line.starts_with(&format!("spidair {} (", env!("CARGO_PKG_VERSION"))),
+        "{line}"
     );
+    assert!(spidair_update::commit_of_version_line(line.trim()).is_some(), "{line}");
 }
 
 #[test]
@@ -290,6 +288,26 @@ fn print_mode_answers_with_the_default_system_prompt() {
             "{t} is folded into bash and must not be offered: {tools:?}"
         );
     }
+}
+
+#[test]
+fn print_mode_starts_with_no_ca_certificates() {
+    // A minimal image has no certificate store: SSL_CERT_FILE is an empty file and SSL_CERT_DIR an empty dir, so the
+    // platform store loads nothing. The plain http provider must still answer.
+    let mock = Mock::start(vec![Reply::Text("Hello there")]);
+    let env = Env::new("no-ca", &mock);
+    let cert_dir = env.root.path().join("no-certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let cert_file = env.root.path().join("no-certs.pem");
+    std::fs::write(&cert_file, "").unwrap();
+    let mut cmd = env.command(&["-p", "say hi"]);
+    cmd.env("SSL_CERT_FILE", &cert_file).env("SSL_CERT_DIR", &cert_dir);
+    let mut child = cmd.spawn().unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Hello there\n");
+    assert_eq!(mock.requests().len(), 1);
 }
 
 #[test]
@@ -722,8 +740,8 @@ fn saved_setting_overrides_the_profile_default_for_the_brief() {
 
 #[test]
 fn skill_text_follows_the_briefed_prompt() {
-    // Skill injection on (user settings), homelab skills from the package root `SPIDAIR_CONFIG` names (a fixture
-    // written here, not the checkout's skills-homelab), a brief-on prompt.
+    // Skill injection on (user settings), cluster skills from the package root `SPIDAIR_CONFIG` names (a fixture
+    // written here, not the checkout's skills-cluster), a brief-on prompt.
     let mock = Mock::start(vec![Reply::Text("ok")]);
     let env = Env::new("skill-order", &mock);
     std::fs::write(env.cwd.join("README.md"), "Project readme.\n").unwrap();
@@ -731,9 +749,9 @@ fn skill_text_follows_the_briefed_prompt() {
     std::fs::write(env.agent.join("settings.json"), settings.to_string()).unwrap();
     let user_settings = env.agent.join("user-settings.json");
     std::fs::write(&user_settings, r#"{"skillInject":{"enabled":true}}"#).unwrap();
-    let homelab = env.root.path().join("pkg/skills-homelab");
+    let cluster = env.root.path().join("pkg/skills-cluster");
     let prompt = "Reach cluster nodes with kubectl, SSH, sudo and k3s API tokens.";
-    write_skill(&homelab, "fixture-access", "fixture-access", prompt);
+    write_skill(&cluster, "fixture-access", "fixture-access", prompt);
     for (i, topic) in [
         "gardening tomatoes basil",
         "baking sourdough bread",
@@ -743,7 +761,7 @@ fn skill_text_follows_the_briefed_prompt() {
     .enumerate()
     {
         write_skill(
-            &homelab,
+            &cluster,
             &format!("filler-{i}"),
             &format!("filler-{i}"),
             &format!("Notes on {topic}."),
@@ -752,7 +770,7 @@ fn skill_text_follows_the_briefed_prompt() {
     // The interactive profile: skill injection is off in headless. The brief is on here by the saved setting (and
     // by default).
     let mut cmd = env.command(&["-p", prompt]);
-    cmd.env("SPIDAIR_SKILLS", "homelab")
+    cmd.env("SPIDAIR_SKILLS", "cluster")
         .env("SPIDAIR_USER_SETTINGS", &user_settings)
         .env("SPIDAIR_CONFIG", env.package())
         .env("SPIDAIR_PROFILE", "interactive");
