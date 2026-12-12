@@ -104,7 +104,7 @@ grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 nix = { version = "0.31", default-features = false }
 vte = "0.15.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 getrandom = "0.3.4"
 flate2 = "1.1.11"
 # Anti-aliased rasteriser of the boot spider (spidair-tui boot::raster): pure Rust, BSD-3-Clause; no PNG codec
