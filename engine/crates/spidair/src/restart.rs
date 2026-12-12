@@ -123,14 +123,9 @@ fn original_exe() -> std::result::Result<(&'static Path, Stamp), String> {
     }
 }
 
-/// The commit this binary was built from (see `build.rs`).
-pub(crate) fn build_commit() -> &'static str {
-    option_env!("SPIDAIR_BUILD_COMMIT").unwrap_or("unknown")
-}
-
-/// The line the preflight child prints: its version and commit.
+/// The line the preflight child prints: `spidair` and the build's version string (see `build_identity`).
 pub(crate) fn version_line() -> String {
-    format!("spidair {} ({})", env!("CARGO_PKG_VERSION"), build_commit())
+    format!("spidair {}", crate::build_identity::version_string())
 }
 
 /// Who asked for the restart: the model's tool call, or the operator's `/restart`.
@@ -283,7 +278,7 @@ impl Handle {
         let started = Instant::now();
         let preflight = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
         let meta = Meta {
-            from: build_commit().to_owned(),
+            from: crate::build_identity::build_commit().to_owned(),
             to: preflight,
             preflight: started.elapsed(),
             reason: reason.map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned),
@@ -696,7 +691,7 @@ pub(crate) fn report_from(env: impl Fn(&str) -> Option<String>) -> Option<Report
         from,
         to: env("SPIDAIR_RESTART_TO")
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| build_commit().to_owned()),
+            .unwrap_or_else(|| crate::build_identity::build_commit().to_owned()),
         preflight_secs: env("SPIDAIR_RESTART_PREFLIGHT")
             .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0.0),
@@ -1102,7 +1097,7 @@ mod tests {
     fn a_start_without_the_restart_variable_reports_nothing() {
         assert!(report_from(|_| None).is_none());
         let report = report_from(|key| (key == "SPIDAIR_RESTARTED").then(|| "abc".to_owned())).unwrap();
-        assert_eq!(report.to, build_commit());
+        assert_eq!(report.to, crate::build_identity::build_commit());
         assert!(!report.agent);
     }
 

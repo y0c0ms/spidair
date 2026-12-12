@@ -30,7 +30,7 @@ use spidair_subagents::{RunNode, RunStatus};
 use spidair_tui::Theme;
 use spidair_tui::app::{App, UiRequest};
 use spidair_tui::panel::files::icons::{self, Kind};
-use spidair_tui::panel::settings::PanelSettings;
+use spidair_tui::panel::settings::{GitGraph, PanelSettings};
 use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
 
@@ -93,10 +93,12 @@ fn changed(dir: &Path) {
 
 /// The settings the tests run with: low motion, so nothing slides, fades or spins under a fixed clock, and a column a
 /// shade wider than the default, where the Git tab's hint rows end on whole words (a cut one would be a typo in the
-/// snapshots, which `typos` reads).
+/// snapshots, which `typos` reads). The Git graph is the text lanes: by default it is the picture on a terminal that
+/// shows pictures, and the test host may be one (herdr sets `TERM_PROGRAM`).
 fn settings() -> PanelSettings {
     PanelSettings {
         width_pct: 34,
+        git_graph: GitGraph::Text,
         ..PanelSettings::default()
     }
     .with_low_motion(true)

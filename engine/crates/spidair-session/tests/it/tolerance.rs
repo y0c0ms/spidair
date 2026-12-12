@@ -671,3 +671,47 @@ fn an_inbox_entry_an_older_build_does_not_know_stays_a_writable_tree_node() {
     let reopened = Session::open(&path).unwrap();
     assert_eq!(reopened.build_context().unwrap().messages.len(), 3);
 }
+
+/// A power cut on a journalling filesystem can leave a run of NUL bytes where the last append was (the blocks were
+/// allocated, the data was not written). The session opens with every entry before the run, the run is not an entry,
+/// and the next append seals it with a newline: no earlier line is lost, and the NULs stay in the file as written.
+#[test]
+fn a_nul_run_after_the_last_entry_resumes_and_keeps_earlier_entries() {
+    for tail in ["\0\0\0\0\0\0\0\0", "\0\0\0\0\n"] {
+        let path = temp_file("nul_tail");
+        let mut text = serde_json::to_string(&header()).unwrap();
+        text.push('\n');
+        text.push_str(&user_entry("u1", None, "one").to_string());
+        text.push('\n');
+        text.push_str(&user_entry("u2", Some("u1"), "two").to_string());
+        text.push('\n');
+        text.push_str(tail);
+        fs::write(&path, &text).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mut session = Session::open(&path).unwrap_or_else(|e| panic!("tail {tail:?} refused: {e}"));
+        assert_eq!(
+            texts(&session),
+            ["one", "two"],
+            "tail {tail:?}: earlier entries are kept"
+        );
+        assert!(
+            !session.is_read_only(),
+            "tail {tail:?}: a NUL run does not make the session read-only"
+        );
+        session.append_message(user("three")).expect("append after the NUL run");
+        drop(session);
+
+        let after = fs::read(&path).unwrap();
+        assert!(
+            after.starts_with(&before),
+            "tail {tail:?}: the NUL bytes are kept, not truncated"
+        );
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(
+            texts(&reopened),
+            ["one", "two", "three"],
+            "tail {tail:?}: the new entry reads back"
+        );
+    }
+}

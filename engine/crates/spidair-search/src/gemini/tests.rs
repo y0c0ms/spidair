@@ -22,6 +22,9 @@ fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
         // The fixture answers at once; the time is Chromium's cold start, which on a shared 4-vCPU CI runner under
         // coverage instrumentation took longer than 15 s (Timeout in CI, 2026-12-11). The product's default is unchanged.
         timeout: Duration::from_secs(45),
+        // The launch has its own bound (chromiumoxide waits this long for the DevTools URL on stderr): the same cold start
+        // under coverage ran past the product's 20 s (Timeout while resolving websocket URL, GitHub run 48908512012).
+        launch_timeout: Duration::from_secs(60),
         idle: Duration::from_mins(10),
         cooldown: Duration::from_mins(1),
     }

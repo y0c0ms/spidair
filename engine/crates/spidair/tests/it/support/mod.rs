@@ -5,6 +5,7 @@
 pub(crate) mod external_provider;
 pub(crate) mod mock;
 pub(crate) mod pi;
+pub(crate) mod resume;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

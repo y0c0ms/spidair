@@ -45,6 +45,9 @@ const LOCK_STALE: Duration = Duration::from_mins(2);
 /// How long [`Lock::acquire`] waits for a live lock before giving up (Pi: 30 s). Waiting is not a takeover: nothing
 /// is written and no token is spent.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// The file in the lock directory that names the holder's pid. Pi's lock has no such file: a lock without one stays
+/// stale by its clock only. A holder that crashed (a power cut) leaves its lock behind, and the pid says it is gone.
+const OWNER_FILE: &str = "owner";
 const _: () = assert!(
     LOCK_STALE.as_secs() >= 2 * NETWORK_TIMEOUT.as_secs(),
     "LOCK_STALE must stay above twice the longest network step made under the lock (NETWORK_TIMEOUT)"
@@ -285,6 +288,8 @@ impl Lock {
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
         }
+        // Best effort: without the file the lock is judged by its clock alone, as before.
+        let _ = std::fs::write(dir.join(OWNER_FILE), std::process::id().to_string());
         Ok(Self(dir))
     }
 
@@ -303,6 +308,7 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
+                let _ = std::fs::remove_file(dir.join(OWNER_FILE));
                 let _ = std::fs::remove_dir(dir);
                 Ok(std::fs::create_dir(dir).is_ok())
             }
@@ -311,13 +317,26 @@ impl Lock {
                 std::fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
                 Ok(std::fs::create_dir(dir).is_ok())
             }
+            // Windows: a lock directory another taker has just removed stays pending deletion while a handle on it is open
+            // (the metadata read of `is_stale` on another thread), and creating it then fails with access denied (os 5).
+            // The lock is being released, so it is waited for like a live one, until `LOCK_WAIT`.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 }
 
-/// A lock directory last touched more than [`LOCK_STALE`] ago (its holder died or stopped touching it; Pi's `stale`).
+/// A lock directory whose holder is gone: its owner pid is not running, or it was last touched more than [`LOCK_STALE`]
+/// ago (its holder died or stopped touching it; Pi's `stale`). A live owner pid is not enough to keep the lock: the
+/// clock still applies, so a holder that hangs without exiting is taken over like before.
 fn is_stale(dir: &Path) -> bool {
+    if let Some(pid) = std::fs::read_to_string(dir.join(OWNER_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        && !holder_alive(pid)
+    {
+        return true;
+    }
     std::fs::metadata(dir)
         .and_then(|m| m.modified())
         .ok()
@@ -327,8 +346,27 @@ fn is_stale(dir: &Path) -> bool {
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join(OWNER_FILE));
         let _ = std::fs::remove_dir(&self.0);
     }
+}
+
+/// Whether the process `pid` exists. A pid that cannot be probed counts as alive.
+#[cfg(unix)]
+fn holder_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+/// Whether the process `pid` exists (the Win32 probe lives in `spidair-proctree`).
+#[cfg(windows)]
+fn holder_alive(pid: u32) -> bool {
+    spidair_proctree::pid_alive(pid)
 }
 
 /// `dir` open for its timestamps: `File::open` on a directory works on unix, while Windows refuses it without
@@ -372,7 +410,9 @@ pub(crate) fn write_store(path: &Path, map: &Map<String, Value>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
     }
-    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
+    // On Windows a rename over an auth.json another handle holds open (a scanner, another process reading it) fails
+    // with access denied; `replace_file` retries that rename, as the session index does.
+    spidair_types::replace_file(&tmp.into_temp_path(), path)?;
     Ok(())
 }
 
@@ -689,6 +729,36 @@ pub(crate) mod tests {
         open_dir(dir).unwrap().set_modified(when).unwrap();
     }
 
+    /// A pid no process has: above the kernel's pid limit, so a probe of it finds nothing (unix) or no such process
+    /// (Windows).
+    const DEAD_PID: u32 = 2_147_483_646;
+
+    /// The owner pid is written on acquire and removed on release; a lock whose owner is gone is taken over at once,
+    /// with a fresh clock, and a lock of a live owner (this process) is still waited for.
+    #[test]
+    fn a_lock_whose_owner_pid_is_gone_is_taken_over_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let lockdir = dir.path().join("auth.json.lock");
+        let lock = Lock::acquire(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lockdir.join(OWNER_FILE)).unwrap(),
+            std::process::id().to_string(),
+            "the owner pid is written"
+        );
+        assert!(!Lock::try_take(&lockdir, &path).unwrap(), "a live owner is waited for");
+        drop(lock);
+        assert!(!lockdir.exists(), "the owner file goes with the lock");
+
+        // A crashed holder: its lock is left behind with a fresh clock and a pid that no longer runs.
+        std::fs::create_dir(&lockdir).unwrap();
+        std::fs::write(lockdir.join(OWNER_FILE), DEAD_PID.to_string()).unwrap();
+        assert!(
+            Lock::try_take(&lockdir, &path).unwrap(),
+            "a dead owner's lock is taken over without waiting for LOCK_STALE"
+        );
+    }
+
     #[test]
     fn a_stale_lock_is_taken_over_and_a_live_one_waited_for() {
         let dir = tempfile::tempdir().unwrap();
@@ -708,6 +778,58 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!lock.exists());
+    }
+
+    /// Windows: a store over an `auth.json` another handle holds without delete sharing fails its rename at once (access
+    /// denied). The handle is released after 150 ms, inside the retries of `replace_file`, so the store waits and writes.
+    #[cfg(windows)]
+    #[test]
+    fn a_store_over_an_auth_json_another_handle_holds_waits_for_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let login = Login {
+            access: Secret("a".into()),
+            refresh: Secret("r".into()),
+            expires_ms: 1,
+        };
+        store_login(&path, "anthropic", &login).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        store_login(&path, "openai", &login).unwrap();
+        closer.join().unwrap();
+        assert!(stored_login(&path, "openai").unwrap().is_some());
+    }
+
+    /// Takes the lock at `path` `times` times, dropping each one at once.
+    fn take_and_drop(path: &Path, times: usize) {
+        for _ in 0..times {
+            Lock::acquire(path).unwrap();
+        }
+    }
+
+    /// Two takers hand one lock back and forth: each takes it, drops it (removing the directory) and takes it again. A
+    /// taker that reads the directory's metadata while the other removes it leaves the removal pending, and creating the
+    /// lock then fails with access denied on Windows: the store test of `google_oauth` failed this way (run 48941688144).
+    /// Every acquire must succeed.
+    #[test]
+    fn a_lock_handed_back_and_forth_is_always_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let path = &path;
+                s.spawn(move || take_and_drop(path, 300));
+            }
+        });
     }
 
     /// The holder's touch is the defence: a lock that a long step under it aged past the threshold it used to have

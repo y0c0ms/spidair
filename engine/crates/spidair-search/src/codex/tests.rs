@@ -299,8 +299,11 @@ async fn a_missing_login_says_how_to_log_in() {
         text.contains("codex_answer is not configured on this machine") && text.contains("openai-codex"),
         "{text}"
     );
+    // Whole words: the message carries a random temp dir path, which can itself contain "Pi" (CI run 48781221558:
+    // `.tmp3T2NPi`).
+    let names_pi = text.split(|c: char| !c.is_alphanumeric()).any(|word| word == "Pi");
     assert!(
-        !text.contains("Pi") && !text.contains("/login"),
+        !names_pi && !text.contains("/login"),
         "nothing the agent cannot act on, and no other product's login: {text}"
     );
     assert!(matches!(err, SearchError::Unavailable(_)), "{err:?}");
