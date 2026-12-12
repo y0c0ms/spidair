@@ -126,6 +126,8 @@ pub(crate) fn subagent_runner(
     let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
     // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too.
     agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME]);
+    // A child with `bash` needs `job` to wait for a command that moved to the background.
+    agents::with_job_for_bash(&mut defs);
     let runs = runner::runs_dir(agent_dir);
     (
         Runner::new(settings, defs, runs, depth, Some(with_profile(child, config.profile()))),

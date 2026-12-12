@@ -276,12 +276,14 @@ if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WAR
 step git-env  git_env
 step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
+step install-test bash tools/test_install.sh
 if [ "$LEVEL" = fast ]; then
   step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM
   # Release stop-ship gates: the request prefix stays byte-identical across a session (bundle loads, away mode on and
   # off, a subagent load, a model switch and a compaction as the only allowed busts). A bust here is a stop-ship.
   step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
   step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
+  step cache_replay cargo nextest run -p spidair-agent --test it cache_replay:: --locked
   exit 0
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the
