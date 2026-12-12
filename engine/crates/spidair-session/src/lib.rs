@@ -30,7 +30,7 @@ mod stats;
 mod swarm;
 mod tree;
 
-pub use context::{Context, ModelRef};
+pub use context::{Context, ModelRef, messages_of_path};
 pub use entry::{
     BranchSummaryEntry, CURRENT_VERSION, CompactionEntry, ContextEditEntry, CustomEntry, CustomMessageEntry, Entry,
     InboxEntry, MessageEntry, ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,

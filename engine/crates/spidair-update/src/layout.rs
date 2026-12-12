@@ -185,25 +185,95 @@ impl Layout {
         Ok((from, to))
     }
 
-    /// Removes all but the newest `keep` versions, always keeping `current` and `previous`. Returns what was removed.
+    /// Removes all but the newest `keep` versions, always keeping `current`, `previous` and every version a running
+    /// process executes from. Returns what was removed. A folder that cannot be removed is kept, not an error: the
+    /// install that prunes has already swapped, and Windows refuses to delete a running binary.
     pub fn prune(&self, keep: usize) -> Result<Vec<Version>> {
-        let keep_set: BTreeSet<Version> = self
-            .installed()?
-            .into_iter()
+        match running_exes() {
+            Some(running) => self.prune_except(keep, &running),
+            // Nothing says which versions run here (no /proc): every version stays.
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// [`Layout::prune`] with the running executables given as the kernel names them (a replaced one with ` (deleted)`).
+    fn prune_except(&self, keep: usize, running: &[PathBuf]) -> Result<Vec<Version>> {
+        let in_use = running_versions(&self.versions(), running);
+        let installed = self.installed()?;
+        let keep_set: BTreeSet<Version> = installed
+            .iter()
             .rev()
             .take(keep)
+            .cloned()
             .chain(self.current()?)
             .chain(self.previous()?)
+            .chain(in_use)
             .collect();
         let mut removed = Vec::new();
-        for version in self.installed()? {
-            if !keep_set.contains(&version) {
-                fs::remove_dir_all(self.version_dir(&version))?;
+        for version in installed {
+            if !keep_set.contains(&version) && fs::remove_dir_all(self.version_dir(&version)).is_ok() {
                 removed.push(version);
             }
         }
         Ok(removed)
     }
+}
+
+/// The suffix the kernel adds to a `/proc/<pid>/exe` whose file was replaced or removed while the process ran.
+const DELETED: &str = " (deleted)";
+
+/// The executables of the running processes, as the kernel names them. Linux reads `/proc/<pid>/exe` (a process this
+/// user cannot read is skipped). Windows has no such list, but it refuses to delete a running binary, so a failed delete
+/// is the check: an empty list. Elsewhere (macOS) a running binary can be unlinked and still run and nothing lists the
+/// executables here, so `None`: nothing is pruned.
+#[cfg(target_os = "linux")]
+fn running_exes() -> Option<Vec<PathBuf>> {
+    let procs = fs::read_dir("/proc").ok()?;
+    Some(
+        procs
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .filter_map(|entry| fs::read_link(entry.path().join("exe")).ok())
+            .collect(),
+    )
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the other platforms answer None when nothing lists the running binaries"
+)]
+fn running_exes() -> Option<Vec<PathBuf>> {
+    Some(Vec::new())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn running_exes() -> Option<Vec<PathBuf>> {
+    None
+}
+
+/// The version folders the running executables are in: an executable under `versions` (as given, or resolved, since
+/// the kernel reports the resolved path) names its version. A ` (deleted)` suffix is not part of the path.
+fn running_versions(versions: &Path, running: &[PathBuf]) -> BTreeSet<Version> {
+    let resolved = fs::canonicalize(versions).unwrap_or_else(|_| versions.to_path_buf());
+    running
+        .iter()
+        .filter_map(|exe| {
+            let text = exe.to_string_lossy();
+            let path = Path::new(text.strip_suffix(DELETED).unwrap_or(&text));
+            let inside = path
+                .strip_prefix(versions)
+                .or_else(|_| path.strip_prefix(&resolved))
+                .ok()?;
+            let name = inside.components().next()?.as_os_str().to_str()?;
+            Version::parse(name).ok()
+        })
+        .collect()
 }
 
 /// The version a link names, when it is a link to `versions/<version>`.
@@ -403,6 +473,59 @@ mod tests {
         );
         assert_eq!(layout.current().unwrap(), Some(version("0.0.5")));
         assert_eq!(layout.previous().unwrap(), Some(version("0.0.1")));
+    }
+
+    /// A running process keeps its version folder, even when the version is not among the newest ones and its binary was
+    /// replaced (`... (deleted)`): the 2026-12-12 incident, where the install pruned the folder of the running spidair.
+    #[test]
+    fn prune_keeps_a_version_a_running_process_executes_from() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5"]);
+        let deleted = PathBuf::from(format!("{} (deleted)", layout.binary(&version("0.0.2")).display()));
+        let running = [deleted, layout.binary(&version("0.0.3"))];
+        assert_eq!(layout.prune_except(KEEP, &running).unwrap(), Vec::<Version>::new());
+        assert_eq!(layout.installed().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn prune_removes_the_same_version_when_no_process_runs_it() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5"]);
+        assert_eq!(layout.prune_except(KEEP, &[]).unwrap(), vec![version("0.0.2")]);
+    }
+
+    /// The kernel reports the resolved path: a `HOME` that is a symlink still finds its running version.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_version_is_found_under_a_symlinked_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let home = dir.path().join("home");
+        std::os::unix::fs::symlink(&real, &home).unwrap();
+        let layout = with_versions(&home, &["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5"]);
+        let resolved = layout.binary(&version("0.0.2")).canonicalize().unwrap();
+        assert!(!resolved.starts_with(layout.root()));
+        assert_eq!(layout.prune_except(KEEP, &[resolved]).unwrap(), Vec::<Version>::new());
+    }
+
+    /// On Linux, a real process: a copy of `sleep` runs from its version folder, then its binary is removed while it runs
+    /// (the kernel then names `... (deleted)`). The prune must keep that folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prune_keeps_the_folder_of_a_real_process_whose_binary_was_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = with_versions(home.path(), &["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5"]);
+        let binary = layout.binary(&version("0.0.2"));
+        fs::copy("/bin/sleep", &binary).unwrap();
+        // spawn returns once exec has happened, so the process's /proc/<pid>/exe is the copy before it is removed.
+        let mut child = std::process::Command::new(&binary).arg("30").spawn().unwrap();
+        fs::remove_file(&binary).unwrap();
+        let removed = layout.prune(KEEP);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(removed.unwrap(), Vec::<Version>::new());
+        assert!(layout.version_dir(&version("0.0.2")).is_dir());
     }
 
     #[test]

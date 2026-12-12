@@ -730,6 +730,24 @@ mod tests {
         (serde_json::from_slice(&http.body).unwrap(), http)
     }
 
+    /// The tool changes of a resumed session are for the Anthropic provider only: an OpenAI-compatible request declares its
+    /// tools as before, whether or not the request carries them.
+    #[test]
+    fn the_resumed_tool_loads_do_not_change_an_openai_body() {
+        let mut req = tools_req(None, None);
+        req.session_id = Some("s".into());
+        let plain = body(&req).0;
+        req.tool_loads = Some(spidair_types::ToolLoads {
+            session: "s".into(),
+            first: Vec::new(),
+            loads: vec![spidair_types::ToolLoad {
+                anchor: None,
+                names: vec!["find".into()],
+            }],
+        });
+        assert_eq!(body(&req).0, plain, "the body is the same with the loads");
+    }
+
     /// pi-ai's `withOpenCodeSessionHeader`: the `OpenCode` router rejects a request without its session header
     /// (`400 MissingSessionID`), and the header must not go to any other provider.
     #[test]

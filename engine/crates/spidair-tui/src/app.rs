@@ -851,6 +851,12 @@ impl App {
     /// physical pixels at the cell size. Nothing is sent without a feed, and nothing while no column is drawn (the
     /// column's size is taken from its last draw, so a resize or a show is sent a moment after it is drawn).
     fn sync_viewport(&mut self, now: Instant) {
+        // The Diagrams tab's images and the Git graph's picture need the same probe (once per process, see `detect`)
+        // unless images are off. The Git graph probes when its tab is shown, so a start without a feed does not query.
+        if self.panel.images != ImageMode::Off && (self.browser_feed.is_some() || self.view_shown("git")) {
+            let caps = self.browser_caps.unwrap_or_else(detect);
+            self.set_image_caps(caps);
+        }
         if self.browser_feed.is_none() {
             return;
         }
@@ -861,11 +867,6 @@ impl App {
             .and_then(|area| browser::viewport_for(area, self.browser_cell, self.browser_dpr));
         if let (Some(size), Some(feed)) = (self.viewport.observe(want, now), &self.browser_feed) {
             feed.set_viewport(size.width, size.height, size.scale);
-        }
-        // The Diagrams tab's images need the same probe (once per process, see `detect`) unless images are off.
-        if self.panel.images != ImageMode::Off {
-            let caps = self.browser_caps.unwrap_or_else(detect);
-            self.set_image_caps(caps);
         }
     }
 

@@ -18,6 +18,7 @@ use super::view::Canvas;
 use super::{GitView, status};
 use crate::panel::cell::cell_px;
 use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan};
+use crate::panel::settings::GitGraph;
 use crate::panel::side::ViewRequest;
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
@@ -412,14 +413,22 @@ impl GitView {
         view.render(Rect::new(area.x, area.y + 2, width, height), buf);
     }
 
-    /// Makes the graph draw its commit column as an image, when `SPIDAIR_GIT_GRAPH=image` asked for it and the terminal
-    /// shows kitty or sixel pictures. Otherwise (the default, or a terminal without them) the text lanes stay.
-    pub(crate) fn set_graph_images(&mut self, mode: ImageMode, caps: Caps) {
-        if !self.graph_image_wanted {
+    /// Makes the graph draw its commit column as an image: the picture when the graph is wanted (`SPIDAIR_GIT_GRAPH`
+    /// when it is set, else `setting`, `panel.gitGraph`) and the terminal shows kitty or sixel pictures. Otherwise the
+    /// text lanes stay. Runs on every tick: a picture view of the same plan is kept, since a new one has no picture.
+    pub(crate) fn set_graph_images(&mut self, mode: ImageMode, caps: Caps, setting: GitGraph) {
+        let view = ImageView::with_caps(mode, caps);
+        let picture =
+            self.graph_env.unwrap_or(setting) == GitGraph::Image && matches!(view.plan(), Plan::Kitty | Plan::Sixel);
+        if !picture {
+            self.graph_image = None;
             return;
         }
-        let view = ImageView::with_caps(mode, caps);
-        self.graph_image = matches!(view.plan(), Plan::Kitty | Plan::Sixel).then_some(view);
+        if self.graph_image.as_ref().map(ImageView::plan) == Some(view.plan()) {
+            return;
+        }
+        self.graph_image = Some(view);
+        self.graph_image_key = None;
     }
 
     /// The escapes that place the graph's picture, to write after the frame (see [`ImageView::take_pending_write`]).

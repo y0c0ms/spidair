@@ -35,6 +35,15 @@ changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.
   return 1
 }
 
+knowledge() {  # the OKF bundle (knowledge/): format and links, then one Crate concept per crate (fails)
+  [ -d ../knowledge ] || return 0  # not in the public copy (public-export ships engine/, config/, extensions/ and .github/)
+  python3 ../knowledge/tools/okf_lint.py && python3 ../knowledge/tools/coverage_check.py
+}
+knowledge_stale() {  # crate concepts whose public surface changed after their verified: date (warnings only)
+  [ -d ../knowledge ] || return 0
+  python3 ../knowledge/tools/coverage_check.py | sed -n 's/^WARN /  knowledge warn: /p'
+}
+
 budgets() {  # production lines per crate vs tools/budgets.toml (tokei counts code only; tests/ and #[cfg(test)] excluded)
   python3 - <<'EOF'
 import json, re, subprocess, sys, tomllib, pathlib
@@ -276,12 +285,16 @@ if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WAR
 step git-env  git_env
 step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
+step install-test bash tools/test_install.sh
+step knowledge knowledge
+knowledge_stale
 if [ "$LEVEL" = fast ]; then
   step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM
   # Release stop-ship gates: the request prefix stays byte-identical across a session (bundle loads, away mode on and
   # off, a subagent load, a model switch and a compaction as the only allowed busts). A bust here is a stop-ship.
   step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
   step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
+  step cache_replay cargo nextest run -p spidair-agent --test it cache_replay:: --locked
   exit 0
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the

@@ -29,7 +29,7 @@ mod malloc_tuning {
         if missing.is_empty() || std::env::var_os(DONE).is_some() {
             return;
         }
-        let Ok(exe) = std::env::current_exe() else {
+        let Ok(exe) = spidair_types::self_exe() else {
             return;
         };
         let mut args = std::env::args_os();

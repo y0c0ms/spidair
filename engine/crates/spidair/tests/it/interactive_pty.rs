@@ -756,6 +756,8 @@ fn a_system_prompt_edit_between_two_prompts_warns_that_the_cache_will_be_busted(
     term.wait_for("first answer");
     term.type_line("/plan");
     term.wait_for("Plan mode on");
+    // Deliberate: the system prompt is edited by the plan mode switch, and the test asserts the warning it causes.
+    h.mock.expect_bust("system prompt edit (plan mode)");
     term.type_line("again");
     term.wait_for("Warning: Prompt cache will be busted: system prompt changed (first difference at char");
     term.wait_for("second answer");
@@ -784,6 +786,8 @@ fn cache_control_warn_false_in_the_user_settings_shows_no_warning() {
     term.wait_for("first answer");
     term.type_line("/plan");
     term.wait_for("Plan mode on");
+    // Deliberate: the system prompt is edited by the plan mode switch; the test asserts that no warning is shown.
+    h.mock.expect_bust("system prompt edit (plan mode), warn off");
     term.type_line("again");
     term.wait_for("second answer");
     assert!(
@@ -902,6 +906,10 @@ fn a_capable_model_spawns_exactly_one_child_run() {
     h.refuse_one_model();
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
+    // Two boundaries, declared in order before the prompt: the child process's first request starts a new conversation,
+    // and the parent's answer after the child is the parent's again (not a continuation of the child's conversation).
+    h.mock.new_session();
+    h.mock.new_session();
     term.type_line(DELEGATE);
     // The parent's answer comes after the tool result, so the run has ended by the time it is on the screen.
     term.wait_for("the parent is done");
