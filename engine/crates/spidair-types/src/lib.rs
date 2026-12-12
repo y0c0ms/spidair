@@ -32,7 +32,7 @@ pub use model::{
     ModelsConfig, ProviderConfig, Secret, SubagentModel, ThinkingLevel, reference_names, subagent_capable,
     subagent_may_run, supported_thinking_levels,
 };
-pub use provider::{CancelToken, Provider, StreamRequest};
+pub use provider::{CancelToken, Provider, StreamRequest, ToolLoad, ToolLoads};
 pub use replace::replace_file;
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
 pub use stream::{AssistantAccumulator, AssistantEvent};

@@ -31,8 +31,35 @@ pub struct StreamRequest {
     pub temperature: Option<f64>,
     /// Session id, for prompt caching and session affinity.
     pub session_id: Option<String>,
+    /// The mid-conversation tool changes an earlier process of this session declared (see [`ToolLoads`]). Only the
+    /// Anthropic provider reads it; the others ignore it.
+    pub tool_loads: Option<ToolLoads>,
     /// Extra HTTP headers (added to the model's).
     pub headers: BTreeMap<String, String>,
+}
+
+/// The mid-conversation tool changes of a resumed session, from the session file: the tools its earlier processes
+/// announced, so the first request of this process places them where the first process did. Positions are counts of
+/// the request's messages (the conversation as [`StreamRequest::messages`] holds it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolLoads {
+    /// The session the loads belong to: a provider applies them only to that session, and only when it holds no record
+    /// of the session yet (a record made in this process always wins).
+    pub session: String,
+    /// The loads, oldest first.
+    pub loads: Vec<ToolLoad>,
+}
+
+/// One mid-conversation tool change: the tools it declared and where it stood.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolLoad {
+    /// The message count the change was recorded at (the change goes before the message at that index).
+    pub at: usize,
+    /// The tools the change declared, by name, in declaration order.
+    pub names: Vec<String>,
+    /// The message counts of the compactions after the change, oldest first: a compaction that leaves fewer messages than
+    /// `at` pins the change at the shorter conversation's end, as it did when the change was recorded.
+    pub shrinks: Vec<usize>,
 }
 
 impl StreamRequest {

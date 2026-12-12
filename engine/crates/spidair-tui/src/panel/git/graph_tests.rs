@@ -10,6 +10,7 @@ use super::graph::{self, Commit, Filter, Ref};
 use super::tests::{ch, git, key, sample_view, screen, settle, view_of, write};
 use super::view::Canvas;
 use super::*;
+use crate::panel::settings::GitGraph;
 use crate::panel::side::{RenderCtx, SideView};
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
@@ -454,34 +455,104 @@ fn kitty_caps() -> crate::panel::image::Caps {
 }
 
 #[test]
-fn the_graph_is_text_lanes_unless_the_env_asks_for_images_and_the_terminal_shows_them() {
+fn the_graph_is_the_picture_on_a_picture_terminal_unless_the_setting_or_the_env_says_text() {
+    use crate::panel::image::ImageMode;
     let mut view = view_with_graph();
-    view.graph_image_wanted = false;
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
-    assert!(view.graph_image.is_none(), "the default is the text lanes");
-
-    view.graph_image_wanted = true;
-    view.set_graph_images(
-        crate::panel::image::ImageMode::Auto,
-        crate::panel::image::Caps::default(),
-    );
-    assert!(
-        view.graph_image.is_none(),
-        "a terminal without images falls back to the text lanes"
-    );
-
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
+    view.graph_env = None;
+    view.set_graph_images(ImageMode::Auto, kitty_caps(), GitGraph::Image);
     assert!(
         view.graph_image.is_some(),
-        "SPIDAIR_GIT_GRAPH=image on a kitty terminal draws the picture"
+        "the default draws the picture on a kitty terminal"
+    );
+
+    view.set_graph_images(ImageMode::Auto, crate::panel::image::Caps::default(), GitGraph::Image);
+    assert!(
+        view.graph_image.is_none(),
+        "a terminal without pictures falls back to the text lanes"
+    );
+
+    view.set_graph_images(ImageMode::Off, kitty_caps(), GitGraph::Image);
+    assert!(view.graph_image.is_none(), "panel.images off keeps the text lanes");
+
+    view.set_graph_images(ImageMode::Auto, kitty_caps(), GitGraph::Text);
+    assert!(view.graph_image.is_none(), "panel.gitGraph text forces the text lanes");
+
+    view.graph_env = Some(GitGraph::Text);
+    view.set_graph_images(ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    assert!(
+        view.graph_image.is_none(),
+        "SPIDAIR_GIT_GRAPH=text forces the text lanes over the setting"
+    );
+
+    view.graph_env = Some(GitGraph::Image);
+    view.set_graph_images(ImageMode::Auto, kitty_caps(), GitGraph::Text);
+    assert!(
+        view.graph_image.is_some(),
+        "SPIDAIR_GIT_GRAPH=image draws the picture over the setting"
+    );
+}
+
+#[test]
+fn herdr_is_a_picture_terminal_for_the_graph() {
+    use crate::panel::image::{EnvHint, ImageMode, env_hint};
+    let herdr = |key: &str| match key {
+        "TERM" => Some("xterm-256color".to_owned()),
+        "TERM_PROGRAM" => Some("herdr".to_owned()),
+        _ => None,
+    };
+    let EnvHint { kitty, color } = env_hint(herdr);
+    let caps = crate::panel::image::Caps {
+        kitty,
+        sixel: false,
+        color,
+    };
+    let mut view = view_with_graph();
+    view.graph_env = None;
+    view.set_graph_images(ImageMode::Auto, caps, GitGraph::Image);
+    assert!(
+        view.graph_image.is_some(),
+        "a herdr pane (TERM stays xterm-256color) draws the picture"
+    );
+}
+
+#[test]
+fn a_tick_keeps_the_picture_it_drew() {
+    let mut view = view_with_graph();
+    view.graph_env = None;
+    let theme = Theme::default();
+    let area = Rect::new(0, 0, 60, 8);
+    let frame = |view: &mut GitView| {
+        let mut buf = Buffer::empty(area);
+        view.draw_graph(
+            area,
+            &mut Canvas {
+                buf: &mut buf,
+                theme: &theme,
+            },
+        );
+        String::from_utf8_lossy(&view.take_graph_image_write().unwrap_or_default()).into_owned()
+    };
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    until_transmitted(|| frame(&mut view));
+    let key = view.graph_image_key;
+
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
+    assert_eq!(view.graph_image_key, key, "the same plan keeps the picture on a tick");
+    let after_tick = frame(&mut view);
+    assert!(
+        !after_tick.contains("a=t,"),
+        "nothing is transmitted again after a tick: {after_tick}"
+    );
+    assert!(
+        after_tick.contains("a=p,"),
+        "the picture is still placed after a tick: {after_tick}"
     );
 }
 
 #[test]
 fn the_image_graph_puts_the_text_after_the_picture_columns() {
     let mut view = view_with_graph();
-    view.graph_image_wanted = true;
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
     let theme = Theme::default();
     let area = Rect::new(0, 0, 60, 8);
     let mut buf = Buffer::empty(area);
@@ -530,8 +601,7 @@ fn until_transmitted(mut frame: impl FnMut() -> String) -> String {
 #[test]
 fn moving_the_selection_one_row_keeps_the_picture_and_transmits_nothing() {
     let mut view = view_with_graph();
-    view.graph_image_wanted = true;
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
     let theme = Theme::default();
     let area = Rect::new(0, 0, 60, 8);
     let frame = |view: &mut GitView| {
@@ -578,8 +648,7 @@ fn moving_the_selection_one_row_keeps_the_picture_and_transmits_nothing() {
 #[test]
 fn a_font_size_change_draws_the_picture_again_at_the_new_cell_size() {
     let mut view = view_with_graph();
-    view.graph_image_wanted = true;
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
     let area = Rect::new(0, 0, 60, 8);
     let drawn = [0, 1, 2, 3];
     let frame = |view: &mut GitView, cell: (u16, u16)| {
@@ -618,8 +687,7 @@ fn linear_graph(count: usize) -> GitView {
 #[test]
 fn holding_j_for_200_steps_sends_one_picture_per_encode() {
     let mut view = linear_graph(300);
-    view.graph_image_wanted = true;
-    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps());
+    view.set_graph_images(crate::panel::image::ImageMode::Auto, kitty_caps(), GitGraph::Image);
     let theme = Theme::default();
     let area = Rect::new(0, 0, 60, 8);
     let frame = |view: &mut GitView| {

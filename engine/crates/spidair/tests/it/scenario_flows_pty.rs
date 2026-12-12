@@ -97,6 +97,8 @@ fn resume_new_fork_and_tree_in_quick_succession_leave_valid_sessions() {
     // A fresh bare start, then the chain, with no settling between the commands.
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
+    // The chain's /new starts a new conversation: the prompt after it is not compared with the first session's last request.
+    h.mock.new_session();
     type_fast(&mut term, "/resume");
     type_fast(&mut term, "/new");
     type_fast(&mut term, "/fork");
