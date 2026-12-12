@@ -710,6 +710,35 @@ pub(crate) mod tests {
         assert!(!lock.exists());
     }
 
+    /// Windows: a store over an `auth.json` another handle holds without delete sharing fails its rename at once (access
+    /// denied). The handle is released after 150 ms, inside the retries of `replace_file`, so the store waits and writes.
+    #[cfg(windows)]
+    #[test]
+    fn a_store_over_an_auth_json_another_handle_holds_waits_for_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let login = Login {
+            access: Secret("a".into()),
+            refresh: Secret("r".into()),
+            expires_ms: 1,
+        };
+        store_login(&path, "anthropic", &login).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        store_login(&path, "openai", &login).unwrap();
+        closer.join().unwrap();
+        assert!(stored_login(&path, "openai").unwrap().is_some());
+    }
+
     /// The holder's touch is the defence: a lock that a long step under it aged past the threshold it used to have
     /// (30 s, now `LOCK_STALE`) is not taken over, while one nobody touched past `LOCK_STALE` still is.
     #[test]

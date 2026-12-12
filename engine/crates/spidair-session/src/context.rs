@@ -121,6 +121,40 @@ fn apply_edit(messages: Vec<Message>, replacement: Option<&Value>) -> Vec<Messag
 }
 
 /// The model messages of the context entries (the newest compaction first, if any), context edits applied.
+/// The messages the model sees after the entries `path` (the active path up to some point, from the root): what
+/// [`crate::Session::build_context`] builds for the whole path, computed for a prefix of it. A resume uses it for the
+/// conversation as it stood at each earlier point (the message count of a tool change, see `spidair-types`' `ToolLoads`).
+pub fn messages_of_path(path: &[Entry]) -> Vec<Message> {
+    // The last compaction starts the context: its summary, then the kept entries before it (from its first kept entry),
+    // then every entry after it. Without a compaction, every entry.
+    let (positions, kept_before): (Vec<usize>, usize) =
+        match path.iter().rposition(|entry| matches!(entry, Entry::Compaction(_))) {
+            None => ((0..path.len()).collect(), 0),
+            Some(c) => {
+                let Entry::Compaction(compaction) = &path[c] else {
+                    unreachable!("rposition found a compaction");
+                };
+                let start = path[..c]
+                    .iter()
+                    .position(|entry| entry.id() == compaction.first_kept_entry_id);
+                let kept: Vec<usize> = start.map_or_else(Vec::new, |s| (s..c).collect());
+                let positions = std::iter::once(c)
+                    .chain(kept.iter().copied())
+                    .chain(c + 1..path.len())
+                    .collect();
+                (positions, kept.len())
+            }
+        };
+    let mut entries: Vec<&Entry> = positions.iter().map(|&p| &path[p]).collect();
+    let mut i = 0;
+    entries.retain(|e| {
+        i += 1;
+        let in_kept = (2..=kept_before + 1).contains(&i);
+        !(in_kept && matches!(e, Entry::Message(m) if matches!(m.message, Message::System(_))))
+    });
+    project(&entries)
+}
+
 pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
     let edits: HashMap<&str, Option<&Value>> = entries
         .iter()

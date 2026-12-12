@@ -21,7 +21,7 @@ use crate::Auth;
 use crate::cache::Control;
 use crate::convert::{
     MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, parse_arguments, safe_id,
-    system_text, thinking_budget, transform,
+    system_text, thinking_budget, transform_marked,
 };
 use crate::http::{Cx, Handler, HttpRequest, OnReject};
 use crate::native_tools::ToolChanges;
@@ -170,7 +170,7 @@ fn build(
         supported: compat_bool(model, "supportsStrictTools").unwrap_or(false),
         disable_preferred,
     };
-    let prepared = transform(req, &normalize_id);
+    let (prepared, marks) = transform_marked(req, &normalize_id);
     let native = native_tool_changes(model) && !req.tools.is_empty();
     let tool_opts = ToolOpts {
         oauth,
@@ -182,7 +182,7 @@ fn build(
             .cloned(),
         strict,
     };
-    let converted = declare_tools(req, native, prepared.len(), &tool_opts, tool_changes)?;
+    let converted = declare_tools(req, native, &marks, &tool_opts, tool_changes)?;
     let has_preferred = converted.has_preferred;
     let mut body = Map::new();
     body.insert("model".into(), json!(model.id));
@@ -424,35 +424,53 @@ fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
     for insert in &inserts[next.min(inserts.len())..] {
         push_insert(&mut out, insert.message());
     }
+    join_system_turns(&mut out);
     if let Some(cc) = &opts.cache {
         mark_last(&mut out, cc);
     }
     out
 }
 
+/// The API refuses a `system` turn that does not follow a user or assistant turn. [`push_insert`] already keeps tool changes
+/// apart; this makes the rule hold for any source: a run of system turns becomes one, its blocks in order and in place. The
+/// request is unchanged when there is no such run.
+fn join_system_turns(out: &mut Vec<Value>) {
+    let mut joined: Vec<Value> = Vec::with_capacity(out.len());
+    for turn in out.drain(..) {
+        if let Some(last) = joined
+            .last_mut()
+            .filter(|last| last["role"] == "system" && turn["role"] == "system")
+        {
+            let mut content = blocks_of(&last["content"]);
+            content.extend(blocks_of(&turn["content"]));
+            last["content"] = json!(content);
+        } else {
+            joined.push(turn);
+        }
+    }
+    *out = joined;
+}
+
+/// The content of a message as blocks: an array as it is, a string as one text block.
+fn blocks_of(content: &Value) -> Vec<Value> {
+    match content.as_array() {
+        Some(a) => a.clone(),
+        None => vec![json!({"type": "text", "text": content.as_str().unwrap_or_default()})],
+    }
+}
+
 /// Adds a mid-conversation system message (a tool change). Two changes can land at the same point, and the API refuses a
 /// `system` turn that does not follow a user or assistant one, so a second one is folded into the message before it. A
 /// change ahead of the first message becomes a user message, so the request still opens on a user turn.
 fn push_insert(out: &mut Vec<Value>, system: Value) {
-    let blocks = |v: &Value| -> Vec<Value> {
-        match v.as_array() {
-            Some(a) => a.clone(),
-            None => vec![json!({"type": "text", "text": v.as_str().unwrap_or_default()})],
-        }
-    };
     if out.is_empty() {
         out.push(json!({"role": "user", "content": system["content"].clone()}));
         return;
     }
     if let Some(last) = out.last_mut().filter(|last| last["role"] == "system") {
-        let add = blocks(&system["content"]);
-        if let Some(content) = last["content"].as_array_mut() {
-            content.extend(add);
-        } else {
-            let mut content = blocks(&last["content"]);
-            content.extend(add);
-            last["content"] = json!(content);
-        }
+        let mut content = blocks_of(&last["content"]);
+        content.extend(blocks_of(&system["content"]));
+        last["content"] = json!(content);
     } else {
         out.push(system);
     }
@@ -1371,6 +1389,109 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_system_turns_joins_into_one_in_place() {
+        let mut out = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "system", "content": [{"type": "tool_addition"}]}),
+            json!({"role": "system", "content": "b"}),
+            json!({"role": "assistant", "content": "c"}),
+        ];
+        join_system_turns(&mut out);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[1]["role"], "system");
+        assert_eq!(
+            out[1]["content"],
+            json!([{"type": "tool_addition"}, {"type": "text", "text": "b"}])
+        );
+        assert_eq!(out[2]["role"], "assistant");
+    }
+
+    #[test]
+    fn inserts_at_one_point_become_one_system_turn_before_the_message_they_name() {
+        let opts = Opts {
+            oauth: false,
+            cache: None,
+            allow_empty_signature: false,
+        };
+        let prepared = vec![
+            Prepared::User(vec![ContentBlock::text("one")], true),
+            Prepared::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("two")],
+                ..AssistantMessage::default()
+            }),
+        ];
+        let insert = |at, kind: &str| Insert {
+            at,
+            content: vec![json!({"type": kind})],
+        };
+        // A change ahead of the first message, then two changes before the assistant turn.
+        let inserts = [
+            insert(0, "tool_addition"),
+            insert(1, "tool_removal"),
+            insert(1, "tool_addition"),
+        ];
+        let out = messages(&prepared, &opts, &inserts);
+        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "user", "system", "assistant"], "{out:?}");
+        assert_eq!(
+            out[0]["content"],
+            json!([{"type": "tool_addition"}]),
+            "a leading change opens the request"
+        );
+        assert_eq!(
+            out[2]["content"],
+            json!([{"type": "tool_removal"}, {"type": "tool_addition"}]),
+            "the two changes at one point are one system turn"
+        );
+    }
+
+    /// A load recorded just before an imported system message (a `Message::System` of the session, which the wire folds
+    /// into the system prompt) sends a valid body, and the next requests extend it: the change keeps its place.
+    #[test]
+    fn a_load_before_an_imported_system_message_keeps_the_body_valid_and_the_prefix_stable() {
+        let changes = ToolChanges::default();
+        let mut req = req_with(
+            Some(native_compat()),
+            vec![tool("read", "reads"), tool("web_search", "searches")],
+        );
+        req.session_id = Some("s".into());
+        req.tool_loads = Some(spidair_types::ToolLoads {
+            session: "s".into(),
+            loads: vec![spidair_types::ToolLoad {
+                at: 3,
+                names: vec!["web_search".into()],
+                shrinks: Vec::new(),
+            }],
+        });
+        req.messages.push(UserMessage::new("one").into());
+        req.messages.push(assistant_text("two"));
+        req.messages.push(Message::System(spidair_types::SystemMessage {
+            content: "imported section".into(),
+            ..spidair_types::SystemMessage::default()
+        }));
+        req.messages.push(UserMessage::new("three").into());
+        let (first, _, _) = session_body(&req, &changes);
+        assert!(spidair_testkit::request_shape::check(&first).is_ok(), "{first}");
+        let roles: Vec<&str> = first["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "user", "assistant", "system", "user"], "{first}");
+        let before = cached_blocks(&first);
+        req.messages.push(assistant_text("four"));
+        req.messages.push(UserMessage::new("five").into());
+        let (second, _, _) = session_body(&req, &changes);
+        assert!(spidair_testkit::request_shape::check(&second).is_ok(), "{second}");
+        let now = cached_blocks(&second);
+        assert!(
+            now.len() >= before.len() && now[..before.len()] == before[..],
+            "the cached prefix moved: {before:?} is not a prefix of {now:?}"
+        );
+    }
+
+    #[test]
     fn a_tool_change_stays_in_place_after_the_conversation_shrinks() {
         // Compaction replaces the conversation with a shorter one under the same session. A change recorded at a
         // position the shorter conversation no longer reaches must not ride the end of the conversation from then on:
@@ -1686,6 +1807,7 @@ mod tests {
         User,
         Assistant,
         Failed,
+        Import,
         Load(usize),
         Unload(usize),
         Compact(usize),
@@ -1697,6 +1819,7 @@ mod tests {
             3 => Just(Step::User),
             3 => Just(Step::Assistant),
             1 => Just(Step::Failed),
+            2 => Just(Step::Import),
             2 => any::<usize>().prop_map(Step::Load),
             2 => any::<usize>().prop_map(Step::Unload),
             1 => any::<usize>().prop_map(Step::Compact),
@@ -1760,6 +1883,9 @@ mod tests {
             let last_is_user = matches!(req.messages.last(), Some(Message::User(_)));
             match *step {
                 Step::User => req.messages.push(UserMessage::new(format!("u{n}")).into()),
+                Step::Import => req
+                    .messages
+                    .push(Message::System(spidair_types::SystemMessage::default())),
                 Step::Assistant if last_is_user => req.messages.push(assistant_text(&format!("a{n}"))),
                 Step::Load(k) => load_tool(&mut req.tools, k),
                 Step::Unload(k) if req.tools.len() > 1 => {

@@ -166,13 +166,8 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<
 
 /// The commit in the candidate's `spidair <version> (<commit>)` line, from the first line that has one.
 pub(super) fn parse_version(out: &str) -> Option<String> {
-    out.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("spidair ")?;
-        let open = rest.rfind(" (")?;
-        let version = rest[..open].trim();
-        let commit = rest[open + 2..].strip_suffix(')')?.trim();
-        (!version.is_empty() && !commit.is_empty()).then(|| commit.to_owned())
-    })
+    out.lines()
+        .find_map(|line| spidair_update::commit_of_version_line(line).map(str::to_owned))
 }
 
 /// The end of the candidate's output, for a refusal: the last lines, capped.

@@ -612,6 +612,8 @@ fn new_session_sends_only_the_new_message_to_the_model() {
     term.wait_for("Answer to the first question.");
     term.type_line("/new");
     term.wait_for("New session started");
+    // /new starts a new conversation: its first request is not compared with the first session's last one.
+    h.mock.new_session();
     term.type_line("second question");
     term.wait_for("Answer in the new session.");
     let requests = wait_for_requests(&h.mock, 2);

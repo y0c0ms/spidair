@@ -217,6 +217,8 @@ async fn rpc_lead_child_sed_is_refused_and_git_status_is_allowed() {
     let runner = env.runner(vec![agent("spidair-lead", "You lead one area.")]);
     let first = env.run_agent(&runner, "spidair-lead", "edit f").await;
     assert_eq!(first.status, RunStatus::Done, "{first:?}");
+    // The second run of the lead is a conversation of its own: the runner does not carry the first one's messages.
+    env.mock.new_session();
     let second = env.run_agent(&runner, "spidair-lead", "check the status").await;
     assert_eq!(second.status, RunStatus::Done, "{second:?}");
     assert_lead_policy(&env, &env.mock.requests());
@@ -226,6 +228,8 @@ async fn rpc_lead_child_sed_is_refused_and_git_status_is_allowed() {
 async fn print_mode_lead_tag_sed_is_refused_and_git_status_is_allowed() {
     let env = Env::new(two_calls()).await;
     env.print(LEAD_TAG, "edit f").await;
+    // Each print run is its own conversation (--no-session), so the second one starts with a new session.
+    env.mock.new_session();
     env.print(LEAD_TAG, "check the status").await;
     assert_lead_policy(&env, &env.mock.requests());
 }

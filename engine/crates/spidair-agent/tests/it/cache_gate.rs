@@ -442,9 +442,11 @@ impl Gate {
             }
             Step::Compact { replies } => {
                 self.mock.push_replies(replies);
+                self.mock.expect_bust("compaction");
                 self.agent.compact().await.expect("compacts");
             }
             Step::Switch => {
+                self.mock.expect_bust("model switch");
                 self.kind = if self.kind == "native" { "dispatcher" } else { "native" };
                 self.agent.set_model(model_of(self.kind, &self.mock.base_url()));
             }
