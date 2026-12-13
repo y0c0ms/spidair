@@ -125,10 +125,12 @@ fn event_types(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Children of this process that are zombies or still carry this test's root dir in their environment.
+/// Children of this process that belong to this test: the run's own child (`run_pids`, from the run's registry record)
+/// and any process still carrying this test's root dir in its environment. A zombie has no environment, so its pid must
+/// come from `run_pids`. Other tests' children are not counted: the tests of this binary share one process.
 /// Linux only: other unixes return nothing (the check is not run there).
 #[cfg(target_os = "linux")]
-fn leftover_children(root: &Path) -> Vec<u32> {
+fn leftover_children(root: &Path, run_pids: &[u32]) -> Vec<u32> {
     let me = std::process::id();
     let marker = root.as_os_str().as_encoded_bytes();
     let mut left = vec![];
@@ -143,15 +145,14 @@ fn leftover_children(root: &Path) -> Vec<u32> {
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        let state = fields.next();
-        let parent = fields.next().and_then(|p| p.parse::<u32>().ok());
+        // Fields after the command name: state, then the parent pid.
+        let parent = rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok());
         if parent != Some(me) {
             continue;
         }
         let environ = std::fs::read(entry.path().join("environ")).unwrap_or_default();
-        let ours = environ.windows(marker.len()).any(|w| w == marker);
-        if state == Some("Z") || ours {
+        let ours = run_pids.contains(&process) || environ.windows(marker.len()).any(|w| w == marker);
+        if ours {
             left.push(process);
         }
     }
@@ -202,11 +203,15 @@ async fn subagent_child_events_end_at_settled_and_the_child_is_reaped() {
 
     // The runner stops the child before it publishes the final segment, so it has exited and been reaped.
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        leftover_children(env.root.path()),
-        Vec::<u32>::new(),
-        "child left running or a zombie"
-    );
+    {
+        let run_pids: Vec<u32> = runner.registry().get(&id).and_then(|n| n.pid).into_iter().collect();
+        assert!(!run_pids.is_empty(), "the run recorded its child pid");
+        assert_eq!(
+            leftover_children(env.root.path(), &run_pids),
+            Vec::<u32>::new(),
+            "child left running or a zombie"
+        );
+    }
 }
 
 #[tokio::test]

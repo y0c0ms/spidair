@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use spidair::config::{CompactionSettings, auto_threshold};
+use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed};
 use spidair_agent::{CompactOutcome, Compaction, context_tokens};
 use spidair_compact::{CompactInput, Source};
 use spidair_session::{Entry, NewCompaction, Session};
@@ -44,6 +44,10 @@ impl HostCompaction {
 impl Compaction for HostCompaction {
     fn threshold(&self, model: &Model) -> Option<u64> {
         auto_threshold(&self.settings, model)
+    }
+
+    fn overflow_retry(&self, model: &Model) -> bool {
+        overflow_retry_allowed(&self.settings, model)
     }
 
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {

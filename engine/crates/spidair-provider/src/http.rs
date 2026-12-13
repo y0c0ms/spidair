@@ -6,11 +6,12 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response};
 use spidair_types::{AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, StopReason, Usage};
 use tokio::sync::mpsc;
 
+use crate::BearerToken;
 use crate::convert::{calculate_cost, compat_secs};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::stats::{CacheTicket, CacheUsage};
@@ -89,6 +90,8 @@ pub(crate) struct HttpRequest {
     pub(crate) cache: Option<CacheTicket>,
     /// Replaces the request when the server rejects it (none for most requests).
     pub(crate) on_reject: Option<OnReject>,
+    /// The bearer token the `authorization` header carries: a 401 renews it, and the request is sent once more.
+    pub(crate) bearer: Option<BearerToken>,
 }
 
 impl HttpRequest {
@@ -121,6 +124,7 @@ impl HttpRequest {
             body: serde_json::to_vec(body)?,
             cache: None,
             on_reject: None,
+            bearer: None,
         })
     }
 }
@@ -374,9 +378,11 @@ async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Opt
 
 /// Sends `req`, retrying retryable failures up to [`MAX_RETRIES`] times with backoff (or the server's
 /// `retry-after`). A failed response first goes to the request's [`OnReject`] hook, which may replace `req`; that is
-/// not a retry. `head` is the longest wait for the response head of each attempt.
+/// not a retry. A 401 on a bearer request renews its token once and sends it again. `head` is the longest wait for the
+/// response head of each attempt.
 async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<Response, Fail> {
     let mut attempt = 0;
+    let mut renewed = false;
     loop {
         let sent = tokio::time::timeout(
             head,
@@ -392,6 +398,9 @@ async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
             Ok(Ok(resp)) => {
                 let (status, body, fail) = http_failure(resp).await;
+                if status == 401 && renew_after_401(req, &mut renewed).await {
+                    continue;
+                }
                 if status == 400 {
                     crate::refusal::log_refused(&req.body, status, &body);
                 }
@@ -421,6 +430,42 @@ async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<
         tokio::time::sleep(delay).await;
         attempt += 1;
     }
+}
+
+/// Renews the bearer token of `req` after a 401, once per request (`renewed` records it): true when `req` now carries a
+/// fresh token and is sent again.
+async fn renew_after_401(req: &mut HttpRequest, renewed: &mut bool) -> bool {
+    if *renewed {
+        return false;
+    }
+    let Some(bearer) = req.bearer.clone() else {
+        return false;
+    };
+    *renewed = true;
+    let Some(fresh) = bearer.renew(&sent_bearer(req)).await else {
+        return false;
+    };
+    set_bearer(req, &fresh)
+}
+
+/// The token the `authorization` header of `req` carries (empty when it has none).
+fn sent_bearer(req: &HttpRequest) -> String {
+    req.headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Puts `token` in the `authorization` header of `req`; false when the token cannot be a header value.
+fn set_bearer(req: &mut HttpRequest, token: &spidair_types::Secret) -> bool {
+    let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {}", token.0)) else {
+        return false;
+    };
+    value.set_sensitive(true);
+    req.headers.insert(AUTHORIZATION, value);
+    true
 }
 
 /// Replaces `req` with the request its [`OnReject`] hook gives for a failed response (true when it did). The rejected
@@ -686,7 +731,7 @@ mod stall_tests {
 
     /// Accepts every event and the end of the body.
     #[derive(Default)]
-    struct Quiet;
+    pub(super) struct Quiet;
 
     impl Handler for Quiet {
         fn on_event(&mut self, _ev: SseEvent, _cx: &mut Cx) -> Result<(), String> {
@@ -898,5 +943,182 @@ mod stall_tests {
                 if message.error_message.as_deref().unwrap_or_default().contains("stalled")),
             "{events:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use serde_json::json;
+    use spidair_types::{AssistantEvent, BoxFuture, CancelToken, Model, Secret};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    use super::stall_tests::Quiet;
+    use super::{HttpRequest, StreamLimits, run};
+    use crate::{BearerToken, Renew};
+
+    /// Renews a rejected `stale` token with `fresh` (none: declines), counting the calls.
+    struct Renewer {
+        fresh: Option<&'static str>,
+        calls: AtomicUsize,
+    }
+
+    impl Renew for Renewer {
+        fn renew<'a>(&'a self, rejected: &'a str) -> BoxFuture<'a, Option<Secret>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                (rejected == "stale")
+                    .then(|| self.fresh.map(|s| Secret(s.to_owned())))
+                    .flatten()
+            })
+        }
+    }
+
+    /// The `authorization` header of a raw HTTP request (empty when it has none).
+    fn authorization_of(request: &str) -> String {
+        request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The answer to a request whose `authorization` is `auth`: the stream when it is `accepted`'s bearer, else a 401.
+    fn gate_response(auth: &str, accepted: &str) -> String {
+        if auth == format!("Bearer {accepted}") {
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: one\n\n".to_owned()
+        } else {
+            let body = r#"{"error":"token expired"}"#;
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+    }
+
+    /// A local endpoint that accepts only the bearer token `accepted` and answers any other with a 401. Returns its URL
+    /// and the `authorization` header of each request, in order.
+    async fn gate(accepted: &'static str) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let auth = authorization_of(&String::from_utf8_lossy(&buf[..n]));
+                let response = gate_response(&auth, accepted);
+                log.lock().expect("log").push(auth);
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// One request to `url` sent with `token` (its `authorization` header is the stored token, as the providers build it).
+    async fn run_with(url: String, token: BearerToken) -> Vec<AssistantEvent> {
+        let sent = format!("Bearer {}", token.get().0);
+        let mut req = HttpRequest::new(url, [], Some(("authorization", sent.as_str())), &json!({})).expect("request");
+        req.bearer = Some(token);
+        let (tx, mut rx) = mpsc::channel(64);
+        let limits = StreamLimits {
+            head: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        };
+        run(
+            reqwest::Client::new(),
+            req,
+            Quiet,
+            Model::default(),
+            CancelToken::new(),
+            tx,
+            limits,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_401_renews_the_token_and_retries_once_with_the_fresh_one() {
+        let (url, seen) = gate("fresh").await;
+        let renewer = std::sync::Arc::new(Renewer {
+            fresh: Some("fresh"),
+            calls: AtomicUsize::new(0),
+        });
+        let token = BearerToken::with_renewer(Secret("stale".into()), renewer.clone());
+        let events = run_with(url, token.clone()).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { .. })),
+            "the retry with the fresh token succeeds: {:?}",
+            events.last()
+        );
+        assert_eq!(*seen.lock().expect("log"), ["Bearer stale", "Bearer fresh"]);
+        assert_eq!(renewer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            token.get().0,
+            "fresh",
+            "the renewed token is stored for the next request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_401_after_the_renewal_ends_the_request_with_the_error() {
+        let (url, seen) = gate("other").await;
+        let renewer = std::sync::Arc::new(Renewer {
+            fresh: Some("fresh"),
+            calls: AtomicUsize::new(0),
+        });
+        let token = BearerToken::with_renewer(Secret("stale".into()), renewer.clone());
+        let events = run_with(url, token).await;
+        match events.last() {
+            Some(AssistantEvent::Error { message, .. }) => {
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.starts_with("401"), "the 401 is the error: {text}");
+            }
+            other => panic!("expected the second 401 to end the request, got {other:?}"),
+        }
+        assert_eq!(*seen.lock().expect("log"), ["Bearer stale", "Bearer fresh"]);
+        assert_eq!(renewer.calls.load(Ordering::SeqCst), 1, "one renewal per request");
+    }
+
+    #[tokio::test]
+    async fn a_401_with_a_renewer_that_declines_ends_the_request_at_once() {
+        let (url, seen) = gate("fresh").await;
+        let renewer = std::sync::Arc::new(Renewer {
+            fresh: None,
+            calls: AtomicUsize::new(0),
+        });
+        let token = BearerToken::with_renewer(Secret("stale".into()), renewer.clone());
+        let events = run_with(url, token).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { .. })),
+            "no token, no retry: {:?}",
+            events.last()
+        );
+        assert_eq!(*seen.lock().expect("log"), ["Bearer stale"]);
+        assert_eq!(renewer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_401_without_a_renewer_ends_the_request_at_once() {
+        let (url, seen) = gate("fresh").await;
+        let events = run_with(url, BearerToken::new(Secret("stale".into()))).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { .. })),
+            "{:?}",
+            events.last()
+        );
+        assert_eq!(*seen.lock().expect("log"), ["Bearer stale"]);
     }
 }

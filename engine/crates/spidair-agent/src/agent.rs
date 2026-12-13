@@ -41,6 +41,9 @@ pub(crate) struct State {
     pub(crate) usage: WaitState,
     /// End the run after this turn's tool results, without another model request (see [`Agent::stop_after_turn`]).
     stop_after_turn: bool,
+    /// An overflow was compacted and retried, and no response has come since: the next overflow ends the run (see
+    /// `turn::overflow_retry`).
+    pub(crate) overflow_retried: bool,
 }
 
 impl State {
@@ -139,6 +142,7 @@ impl Agent {
             shut_down: false,
             usage: WaitState::default(),
             stop_after_turn: false,
+            overflow_retried: false,
         };
         Self {
             inner: Arc::new(Inner {
@@ -301,6 +305,19 @@ impl Agent {
     /// its own (the engine's prompt-cache bust notice).
     pub fn notice(&self, message: impl Into<Message>) {
         self.lock().riders.push(message.into());
+    }
+
+    /// Tells the agent `message` without a turn of its own (`Effect::SystemNotice`). Idle, it joins the conversation now:
+    /// its events are emitted and it is saved like any message. While a run is active it waits in the riders, for that
+    /// run's next request (see [`Agent::notice`]). Queued steering and follow-ups are left alone, so `dequeue` cannot take
+    /// it back.
+    pub fn tell(&self, message: impl Into<Message>) {
+        let mut st = self.lock();
+        if st.run.is_some() {
+            st.riders.push(message.into());
+        } else {
+            st.add_message(message.into());
+        }
     }
 
     /// Queues `message` for when the agent would stop (Pi's `followUp`). Only queues: it never starts a run. A
@@ -493,6 +510,32 @@ impl Agent {
     /// Whether the compaction checks the threshold after every model response (false without a compaction).
     pub(crate) fn checks_each_response(&self) -> bool {
         self.with(|st| st.cfg.compaction.as_ref().is_some_and(|c| c.checks_each_response()))
+    }
+
+    /// Compacts after a request overflowed the context window (the retry of `turn::overflow_retry`). Returns the number of
+    /// entries the summary replaced. `None`: no compaction is configured, the model does not retry an overflow, the run
+    /// was cancelled, or the compaction failed (reported on stderr; the conversation is unchanged).
+    pub(crate) async fn overflow_compact(&self, cancel: &CancelToken) -> Option<usize> {
+        let compaction = self.with(|st| {
+            let compaction = st.cfg.compaction.clone()?;
+            compaction.overflow_retry(&st.cfg.model).then_some(compaction)
+        })?;
+        let messages = self.settled_messages(cancel).await.ok()?;
+        let before = messages.len();
+        match compaction.compact(&messages, cancel.clone()).await {
+            Ok(outcome) => {
+                let after = outcome.messages.len();
+                self.replace_messages(outcome.messages);
+                self.with(|st| lazy::on_compaction(&st.cfg));
+                // The summary takes the place of one entry: the entries it replaced are the ones that are gone.
+                Some((before + 1).saturating_sub(after))
+            }
+            Err(Error::Aborted) => None,
+            Err(e) => {
+                eprintln!("spidair: context overflow: compaction failed, the run ends with the error: {e}");
+                None
+            }
+        }
     }
 
     /// Auto-compaction at the end of a run (called while the run is still active, so [`Agent::wait_idle`] returns

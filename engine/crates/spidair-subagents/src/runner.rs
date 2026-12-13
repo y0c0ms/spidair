@@ -108,9 +108,13 @@ fn spent_axis(limits: &Limits) -> Option<&'static str> {
 /// The agent a child is started from: its definition, with one line added to its prompt when its level withholds
 /// `subagent` (the agent lists it, or uses the default set, but the child is at the depth limit). Without the line the
 /// missing tool looks like a mistake, and the child keeps trying to start workers.
+/// Whether an agent's definition lists `subagent`; a definition without a tool list gets the default set, which has it.
+pub(crate) fn lists_subagent(def: &AgentDef) -> bool {
+    def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"))
+}
+
 fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
-    let lists_subagent = def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"));
-    if may_spawn || !lists_subagent {
+    if may_spawn || !lists_subagent(def) {
         return def.clone();
     }
     let mut out = def.clone();

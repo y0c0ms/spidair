@@ -34,13 +34,13 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 use spidair_agent::{Agent, JobStatus, ToolHook};
-use spidair_ext::effect::Effect;
+use spidair_ext::effect::{Effect, SYSTEM_NOTICE_TYPE};
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Extension, Registry, RunningJob, ToolCall as ExtToolCall};
 use spidair_todo::TodoStore;
 use spidair_types::{
-    AgentEvent, BoxFuture, ContentBlock, Error, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
-    UserMessage,
+    AgentEvent, BoxFuture, ContentBlock, CustomMessage, Error, Extra, Message, Result, Tool, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, UserContent, UserMessage,
 };
 
 use crate::ext_effects::{Notes, failure_log_line, run_process};
@@ -642,6 +642,7 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
         }
         Effect::Log { message } => log_line(&format!("[ext {extension}] {message}")),
         Effect::SendMessage { text, trigger_turn } => send(agent, text, trigger_turn),
+        Effect::SystemNotice { text } => agent.tell(system_notice(text)),
         Effect::SendUserMessage { text, .. } if mode != Mode::Print => agent.start(UserMessage::new(text)),
         Effect::SetStatus { key, text } if mode == Mode::Tui => out.set_status(&key, text.as_deref()),
         Effect::AppendEntry { entry_type, data } => {
@@ -695,6 +696,19 @@ fn send(agent: &Agent, text: String, trigger_turn: bool) {
     } else {
         agent.steer(UserMessage::new(text));
     }
+}
+
+/// The hidden message of an [`Effect::SystemNotice`]: a custom message of [`SYSTEM_NOTICE_TYPE`] that the screen does not
+/// show.
+fn system_notice(text: String) -> Message {
+    Message::Custom(CustomMessage {
+        custom_type: SYSTEM_NOTICE_TYPE.to_owned(),
+        content: UserContent::Text(text),
+        display: false,
+        details: None,
+        timestamp: spidair_types::ids::now_ms(),
+        extra: Extra::new(),
+    })
 }
 
 impl ToolHook for ExtHost {
