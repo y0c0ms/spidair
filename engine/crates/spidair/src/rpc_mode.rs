@@ -10,7 +10,6 @@ use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_rpc::ServeInfo;
 use spidair_session::{Saver, new_session_id};
-use spidair_subagents::settings::depth_from_env;
 use spidair_types::{AgentEvent, Error, Message, Result, Tool};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
@@ -47,10 +46,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let config = Arc::new(config);
     // The approver of this process: its children start in the mode it has when they are spawned (see `subagents`).
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
-    let budget = BudgetLink::new(&config.settings().budget, &args.budget)?;
-    let mut tools =
-        subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), budget.remaining()).await;
-    let ask_rx = if depth_from_env() == 0 {
+    let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
+    let host_budget = budget.clone();
+    let (mut tools, runner) = subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), &budget).await;
+    let ask_rx = if subagents::spawn_depth(&env) == 0 {
         let (ask_tx, ask_rx) = mpsc::unbounded_channel();
         tools.push(Arc::new(spidair_ask::tool(ask_tx)) as Arc<dyn Tool>);
         ask_rx
@@ -88,6 +87,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             edit_baselines: None,
         },
     )?;
+    subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };
@@ -102,6 +102,14 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     ext.spawn_tick(&agent);
     // Subscribed before serve starts, so every event of every run reaches the saver and the extensions.
     let saver = Saver::start(agent.subscribe(), session.clone());
+    // A run's first request goes out once its prompt is written: a child killed during that request is resumable.
+    let written = saver.handle();
+    agent.set_request_barrier(Arc::new(move || {
+        let written = written.clone();
+        Box::pin(async move {
+            let _ = written.saved().await;
+        })
+    }));
     let ext_events = agent.subscribe_effects();
     let facts = session_facts(session.as_ref());
     ext.set_session(facts.as_ref().map(|(id, file)| (id.as_str(), file.as_path())));
@@ -123,7 +131,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             &env,
             &cwd,
         )
-        .with_saver(saver.handle()),
+        .with_saver(saver.handle())
+        .with_budget(host_budget),
     );
     let mut stops = signals::stop_requests()?;
     let served = tokio::select! {

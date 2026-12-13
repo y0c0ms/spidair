@@ -902,4 +902,135 @@ pub(crate) mod tests {
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].lines().count(), 9, "the head, then eight items");
     }
+    #[test]
+    fn a_multibyte_char_before_a_line_break_splits_the_sentences_at_the_char_boundary() {
+        assert_eq!(sentences("aé\nB"), ["aé", "B"]);
+    }
+
+    #[test]
+    fn a_long_rule_sentence_is_clipped_to_one_rule_clause() {
+        let text = format!("Never {}", "word ".repeat(60));
+        assert_eq!(
+            rule_text(&text, 7),
+            format!("{} [cut; recall expand #7]", clip(text.trim(), RULE_CLAUSE_TOKENS * 4))
+        );
+    }
+
+    #[test]
+    fn a_path_of_sixty_chars_is_shown_whole_and_a_longer_one_keeps_its_last_fifty_nine() {
+        let sixty = format!("d/{}", "x".repeat(58));
+        assert_eq!(
+            Card {
+                read: true,
+                ..Default::default()
+            }
+            .render(&sixty),
+            format!("{sixty} R")
+        );
+        let sixty_one = format!("d/{}", "x".repeat(59));
+        assert_eq!(
+            Card {
+                read: true,
+                ..Default::default()
+            }
+            .render(&sixty_one),
+            format!("…{} R", "x".repeat(59))
+        );
+    }
+
+    #[test]
+    fn an_edit_without_a_line_is_shown_only_with_a_snippet() {
+        let card = |snippet: &str| Card {
+            read: true,
+            edit: Some((None, snippet.to_owned())),
+            ..Default::default()
+        };
+        assert_eq!(card("").render("a"), "a R");
+        assert_eq!(card("x").render("a"), r#"a R edit "x""#);
+    }
+
+    #[test]
+    fn a_message_after_a_statement_is_not_an_answer() {
+        assert_eq!(
+            fresh(&[said("Done."), user("Never push to main")]).instructions,
+            ["Never push to main (#1)"]
+        );
+    }
+
+    #[test]
+    fn a_failed_edit_does_not_change_the_working_set() {
+        let failed_edit = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "2".into(),
+            content: vec![ContentBlock::text("boom")],
+            details: Some(json!({"firstChangedLine": 9})),
+            is_error: true,
+            ..Default::default()
+        });
+        let s = fresh(&[
+            call("2", "edit", json!({"path": "src/a.rs", "edits": [{"newText": "x"}]})),
+            failed_edit,
+        ]);
+        assert_eq!(s.working, [r#"src/a.rs W edit "x""#]);
+    }
+
+    #[test]
+    fn a_failed_commit_is_no_commit() {
+        let s = fresh(&[
+            call("c", "bash", json!({"command": "git commit -m \"fix: y\""})),
+            failed("c", "[main abc1234] fix: y"),
+        ]);
+        assert_eq!(s.commits, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_turn_keeps_eight_list_items_from_its_last_text_first() {
+        let a = "A\n- a1\n- a2\n- a3\n- a4\n- a5";
+        let b = format!(
+            "B\n{}",
+            (1..=10).map(|i| format!("- b{i}")).collect::<Vec<_>>().join("\n")
+        );
+        let decisions = fresh(&[said(a), said(&b)]).decisions;
+        let expected = format!(
+            "B (#1)\n{}",
+            (1..=8).map(|i| format!("- b{i}")).collect::<Vec<_>>().join("\n")
+        );
+        assert_eq!(decisions, [expected]);
+    }
+
+    #[test]
+    fn a_turn_with_a_head_and_no_items_or_only_items_is_a_decision() {
+        assert_eq!(fresh(&[said("Done.")]).decisions, ["Done. (#0)"]);
+        let items_only = fresh(&[said("- only item")]).decisions;
+        assert_eq!(items_only.len(), 1);
+        assert!(items_only[0].ends_with("- only item"), "{items_only:?}");
+    }
+
+    #[test]
+    fn a_cd_before_a_test_command_is_kept_in_the_probe_line() {
+        assert_eq!(probe("cd /r"), None);
+        assert_eq!(probe("cd a && cd b test"), Some("cd b test".into()));
+    }
+
+    #[test]
+    fn a_hash_needs_seven_hex_digits_to_be_a_commit_hash() {
+        assert_eq!(
+            commit("git commit -m \"fix: y\"", "[main abcde] other").as_deref(),
+            Some("fix: y")
+        );
+        assert_eq!(
+            commit("git commit -m \"fix: y\"", "[main abc1234] other").as_deref(),
+            Some("abc1234: other")
+        );
+    }
+
+    #[test]
+    fn a_fenced_block_in_the_middle_of_a_head_is_skipped_and_the_text_after_it_is_kept() {
+        assert_eq!(head_line("Intro\n```\ncode\n```\nAfter"), "Intro After");
+    }
+
+    #[test]
+    fn a_list_item_is_indented_at_most_six_spaces() {
+        assert_eq!(list_item("      - x"), Some("x"));
+        assert_eq!(list_item("       - x"), None);
+    }
 }

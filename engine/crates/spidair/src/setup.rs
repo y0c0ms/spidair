@@ -555,7 +555,18 @@ fn adc_token(source: crate::google_adc::AdcSource) -> Result<BearerToken> {
 /// login is refreshed before the first request (blocking, when a multi-thread runtime runs this), and a background
 /// task refreshes it before it expires (`oauth::spawn_refresher`; also picks up a login another process refreshed).
 fn oauth_token(provider: &str, token: &Secret, expires_ms: i64, store: &Path) -> BearerToken {
-    let bearer = BearerToken::new(token.clone());
+    let bearer = match spidair_http::client() {
+        Ok(client) => BearerToken::with_renewer(
+            token.clone(),
+            Arc::new(crate::oauth::Renewal::new(
+                client,
+                store.to_owned(),
+                provider.to_owned(),
+                crate::oauth::TOKEN_URL.to_owned(),
+            )),
+        ),
+        Err(_) => BearerToken::new(token.clone()),
+    };
     let soon = crate::oauth::now_ms() + 5 * 60 * 1000 >= expires_ms;
     let multi = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
@@ -604,17 +615,17 @@ fn swarm_section(tools: &[Arc<dyn Tool>], leads: bool) -> Option<String> {
 }
 
 /// Builds the agent the arguments ask for, with its session, in the approval mode the arguments and settings give.
-/// `extra` are tools besides the built-in ones (empty when there are none). The modes call [`build_with`] with the
-/// approver they made; this is the test helper, and the restart preflight's real startup path without the TUI.
-pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn Tool>>) -> Result<Built> {
-    let env = Env::process();
-    let approver = approve::approver(args, config.dir().path(), &env, cwd)?;
-    let budget = crate::wiring::BudgetLink::new(&config.settings().budget, &args.budget)?;
+/// `extra` are tools besides the built-in ones (empty when there are none). `env` is the environment the build reads:
+/// the process's for the restart preflight (its real startup path without the TUI), a fixed one for the tests. The modes
+/// call [`build_with`] with the approver they made.
+pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn Tool>>, env: &Env) -> Result<Built> {
+    let approver = approve::approver(args, config.dir().path(), env, cwd)?;
+    let budget = crate::wiring::BudgetLink::new(&config.settings().budget, &args.budget, env)?;
     build_with(
         args,
         config,
         cwd,
-        &env,
+        env,
         extra,
         approver,
         |hook| Ok((hook, Vec::new())),
@@ -656,7 +667,7 @@ pub(crate) fn build_with(
     wrap: impl FnOnce(Arc<dyn ToolHook>) -> Result<(Arc<dyn ToolHook>, Vec<Arc<dyn Tool>>)>,
     links: Links,
 ) -> Result<Built> {
-    let web = web_tools(config.dir().path(), |k| std::env::var(k).ok());
+    let web = web_tools(config.dir().path(), |k| env.get(k));
     let mut session = open_session(args, config, cwd)?;
     spidair_types::startup_mark("session_open");
     let todo = todo_tool(session.as_ref())?;
@@ -734,7 +745,7 @@ pub(crate) fn build_with(
     };
     // Dormant bundles apply to a top-level run only. `--tools` runs and subagent children (depth from the environment)
     // declare every tool they are offered, as before, so they get no registry.
-    let top = !headless && args.tools.is_none() && spidair_subagents::settings::depth_from_env() == 0;
+    let top = !headless && args.tools.is_none() && crate::subagents::spawn_depth(env) == 0;
     let swarm = swarm_section(&tools, session.as_ref().is_some_and(|s| lock(s).leads_mode()));
     let tools = if top {
         with_mode_gated(tools, run_mode(args))
@@ -795,8 +806,7 @@ pub(crate) fn build_with(
     // inline: the receipt, then a `job wait` and a delivery cost the model two steps for a result it could have had.
     // SPIDAIR_JOB_GRACE_MS overrides it (0: every job returns its receipt at once, as the job tests need).
     cfg.job_grace = std::time::Duration::from_millis(
-        std::env::var("SPIDAIR_JOB_GRACE_MS")
-            .ok()
+        env.get("SPIDAIR_JOB_GRACE_MS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1500),
     );
@@ -1005,13 +1015,10 @@ mod tests {
         use spidair::config::{AgentDir, Config, Env};
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("models.json"), MODELS_JSON).expect("models.json");
-        let config = Config::load(
-            AgentDir::new(dir.path()),
-            Env::fixed(std::iter::empty::<(&str, &str)>()),
-        )
-        .expect("config");
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
+        let config = Config::load(AgentDir::new(dir.path()), env.clone()).expect("config");
         let args = Args::try_parse_from(["spidair", "--no-session", flag, prompt]).expect("args");
-        let built = build(&args, &config, dir.path(), Vec::new()).expect("build");
+        let built = build(&args, &config, dir.path(), Vec::new(), &env).expect("build");
         (built, dir)
     }
 
@@ -1051,14 +1058,11 @@ mod tests {
         use spidair::config::{AgentDir, Config, Env};
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("models.json"), MODELS_JSON).expect("models.json");
-        let mut config = Config::load(
-            AgentDir::new(dir.path()),
-            Env::fixed(std::iter::empty::<(&str, &str)>()),
-        )
-        .expect("config");
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
+        let mut config = Config::load(AgentDir::new(dir.path()), env.clone()).expect("config");
         config.set_profile(profile.map(str::to_owned));
         let args = Args::try_parse_from(std::iter::once("spidair").chain(args.iter().copied())).expect("args");
-        let built = build(&args, &config, dir.path(), Vec::new()).expect("build");
+        let built = build(&args, &config, dir.path(), Vec::new(), &env).expect("build");
         (built, dir)
     }
 

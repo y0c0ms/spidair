@@ -3,6 +3,10 @@
 # Started by hand (workflow_dispatch: crates, mutants_per_shard), weekly (schedule), or by pushing an export to mutants/<name>
 # (push: that run mutates spidair-types only, with the defaults). No secrets, read-only token, no pull_request_target.
 # A shard whose runner was lost (no outcomes.json) is retried once (attempt 2); the summary takes the best attempt.
+# The weekly run includes spidair-subagents again: its shard 0/5 completes since the Child::pid and runaway exclusions (issue #11).
+# Weekly, the summary also writes scores.json, and the compare job checks each crate's score with its stored baseline
+# (.github/mutants-baseline/<crate>.json, one file per crate): a drop of more than 1 point, or a planned shard with
+# no complete status, fails the compare job.
 name: mutants
 
 on:
@@ -12,7 +16,7 @@ on:
         description: "crates to mutate, space-separated (empty: the core crates)"
         type: string
         required: false
-        default: "spidair-provider spidair-agent spidair-session spidair-types"
+        default: "spidair-agent spidair-checkpoint spidair-compact spidair-config spidair-provider spidair-session spidair-subagents spidair-types"
       mutants_per_shard:
         description: "mutants per shard: a crate gets ceil(mutants / this) shards (each shard ~10-25 min at 200)"
         type: number
@@ -53,7 +57,7 @@ jobs:
         id: plan
         working-directory: engine
         env:
-          CRATES: ${{ inputs.crates || (github.event_name == 'push' && 'spidair-types' || 'spidair-provider spidair-agent spidair-session spidair-types') }}
+          CRATES: ${{ inputs.crates || (github.event_name == 'push' && 'spidair-types' || 'spidair-agent spidair-checkpoint spidair-compact spidair-config spidair-provider spidair-session spidair-subagents spidair-types') }}
           PER_SHARD: ${{ inputs.mutants_per_shard || 200 }}
         run: |
           set -eu
@@ -152,8 +156,8 @@ jobs:
       attempt: 2
 
   summary:
-    name: summary (one table per crate and file, one missed.txt)
-    needs: [mutants, lost, retry]
+    name: summary (one table per crate and file, one missed.txt, scores.json)
+    needs: [plan, mutants, lost, retry]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -172,6 +176,8 @@ jobs:
         env:
           SHARDS_DIR: ${{ runner.temp }}/shards
           SUMMARY_DIR: ${{ runner.temp }}/summary
+          PLANNED: ${{ needs.plan.outputs.matrix }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -eu
           mkdir -p "$SUMMARY_DIR"
@@ -240,6 +246,24 @@ jobs:
           if no_outcomes:
               lines += ["", "Shards with no outcomes even after the retry (see their logs): " +
                         ", ".join(f"{c} x{n}" for c, n in sorted(no_outcomes.items())) + "."]
+          planned = json.loads(os.environ["PLANNED"])["include"]
+          done_shards = {key for key, ((complete, _), _, _) in best.items() if complete}
+          incomplete = [f"{s['crate']} {s['shard']}/{s['shards']}" for s in planned if (s["crate"], s["shard"]) not in done_shards]
+          scores = []
+          for crate in sorted({s["crate"] for s in planned}):
+              c = totals.get(crate, collections.Counter())
+              decided = c["CaughtMutant"] + c["MissedMutant"]
+              shards = [s for s in planned if s["crate"] == crate]
+              scores.append({
+                  "crate": crate, "caught": c["CaughtMutant"], "missed": c["MissedMutant"],
+                  "timeout": c["Timeout"], "unviable": c["Unviable"],
+                  "score": round(100 * c["CaughtMutant"] / decided, 1) if decided else None,
+                  "shards_incomplete": [f"{s['shard']}/{s['shards']}" for s in shards if (s["crate"], s["shard"]) not in done_shards],
+                  "run": os.environ["RUN_ID"],
+              })
+          (pathlib.Path(os.environ["SUMMARY_DIR"]) / "scores.json").write_text(json.dumps(scores, indent=2) + "\n")
+          if incomplete:
+              lines += ["", "Planned shards with no complete status (their crate's score is not a measurement): " + "; ".join(incomplete) + "."]
           (pathlib.Path(os.environ["SUMMARY_DIR"]) / "summary.md").write_text("\n".join(lines) + "\n")
           grouped = []
           for (crate, file), names in sorted(missed.items()):
@@ -256,3 +280,61 @@ jobs:
           path: ${{ runner.temp }}/summary
           if-no-files-found: error
           retention-days: 30
+
+  compare:
+    name: scores against the stored baselines (a drop of more than 1 point fails)
+    needs: [plan, summary]
+    if: always() && needs.summary.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read     # download the summary artifact of this run
+      contents: read    # the baselines are in the checkout
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-summary
+          path: ${{ runner.temp }}/summary
+      - name: each crate's score against .github/mutants-baseline/<crate>.json
+        env:
+          SCORES: ${{ runner.temp }}/summary/scores.json
+          BASELINES: .github/mutants-baseline
+        run: |
+          set -eu
+          python3 - <<'EOF'
+          import json, os, pathlib, sys
+          scores = json.loads(pathlib.Path(os.environ["SCORES"]).read_text())
+          rows = ["## mutants: scores against the stored baselines", "",
+                  "| crate | baseline | now | change | verdict |", "|---|---|---|---|---|"]
+          failures = []
+          for s in scores:
+              path = pathlib.Path(os.environ["BASELINES"]) / f"{s['crate']}.json"
+              base = json.loads(path.read_text())["score"] if path.exists() else None
+              now = s["score"]
+              change = f"{now - base:+.1f}" if now is not None and base is not None else "n/a"
+              if s["shards_incomplete"]:
+                  verdict = f"FAIL: planned shards without a complete status: {', '.join(s['shards_incomplete'])}"
+              elif now is None:
+                  verdict = "FAIL: no mutant was decided"
+              elif base is None:
+                  verdict = "no baseline file (add .github/mutants-baseline/<crate>.json)"
+              elif now < base - 1:
+                  verdict = "FAIL: dropped more than 1 point"
+              else:
+                  verdict = "ok"
+              if verdict.startswith("FAIL"):
+                  failures.append(f"{s['crate']}: {verdict}")
+              rows.append(f"| {s['crate']} | {base if base is not None else 'n/a'} | {now if now is not None else 'n/a'} | {change} | {verdict} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("\n".join(rows) + "\n")
+          for failure in failures:
+              print(f"::error::{failure}")
+          sys.exit(1 if failures else 0)
+          EOF
+

@@ -106,4 +106,39 @@ mod tests {
         ok.stop_reason = StopReason::ToolUse;
         assert!(!is_context_overflow(&ok, 10));
     }
+
+    #[test]
+    fn a_413_status_is_overflow_with_a_colon_or_a_space_after_it() {
+        assert!(is_context_overflow(&failed("413: payload too large"), 0));
+        assert!(is_context_overflow(&failed("413 {\"error\":{}}"), 0));
+        assert!(!is_context_overflow(&failed("4131 bytes"), 0));
+    }
+
+    #[test]
+    fn a_stop_is_overflow_only_above_the_window() {
+        let stop = |input: u64| AssistantMessage {
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        assert!(!is_context_overflow(&stop(1000), 1000));
+        assert!(is_context_overflow(&stop(1001), 1000));
+    }
+
+    #[test]
+    fn a_length_cut_with_no_output_is_overflow_from_ninety_nine_percent_of_the_window() {
+        let cut = |input: u64| AssistantMessage {
+            stop_reason: StopReason::Length,
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        assert!(!is_context_overflow(&cut(989), 1000));
+        assert!(is_context_overflow(&cut(990), 1000));
+    }
 }

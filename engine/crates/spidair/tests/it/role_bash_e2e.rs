@@ -136,6 +136,7 @@ impl Env {
             worktree: false,
             model: None,
             thinking: None,
+            budget: None,
         };
         let id = runner.launch(req).unwrap();
         tokio::time::timeout(TIMEOUT, runner.wait(&id)).await.unwrap().unwrap()

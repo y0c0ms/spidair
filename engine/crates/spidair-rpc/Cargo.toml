@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 spidair-types.workspace = true
 spidair-agent.workspace = true
+spidair-budget = { path = "../spidair-budget" }
+spidair-ext.workspace = true
 spidair-usage.workspace = true
 spidair-ask.workspace = true
 serde.workspace = true

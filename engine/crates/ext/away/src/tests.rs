@@ -90,6 +90,17 @@ fn sends(effects: &[Effect]) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The text of every `system_notice` effect, in order (the away report reaches the agent this way).
+fn system_notices(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SystemNotice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn notices(effects: &[Effect]) -> Vec<String> {
     effects
         .iter()
@@ -169,6 +180,14 @@ fn ask_user_question_is_blocked_only_while_away() {
     assert!(other.is_null());
 }
 
+/// The effect after the status line of the return: the rules the activation sent are taken back (see `turn_off`).
+fn assert_withdraws_the_rules(effect: &Effect) {
+    assert!(
+        matches!(effect, Effect::WithdrawQueued { texts } if texts.len() == 1 && texts[0].starts_with("The user is away")),
+        "the rules sent with the activation are taken back: {effect:?}"
+    );
+}
+
 #[test]
 fn the_return_report_lists_what_was_answered_for_the_user() {
     let mut h = Harness::new();
@@ -178,11 +197,12 @@ fn the_return_report_lists_what_was_answered_for_the_user() {
     h.take();
     h.event(EventName::Input, json!({"text": "back", "source": "interactive"}));
     // The todo read (getBranch) is recorded as unsupported before the report; then the status line is cleared (has_ui
-    // defaults to true), then the report.
+    // defaults to true), then the prompts away sent while on are taken back (#24), then the report.
     let effects = h.take();
     assert!(matches!(&effects[0], Effect::Unsupported { detail } if detail == "ctx.sessionManager.getBranch"));
     assert!(matches!(&effects[1], Effect::SetStatus { key, text: None } if key == "spidair-away"));
-    let report_text = match &effects[2] {
+    assert_withdraws_the_rules(&effects[2]);
+    let report_text = match &effects[3] {
         Effect::Notify { level, message } => {
             assert_eq!(level, "info");
             message.clone()
@@ -195,7 +215,8 @@ fn the_return_report_lists_what_was_answered_for_the_user() {
     );
     assert!(report_text.contains("Answered for you:"));
     assert!(report_text.contains("the agent wanted to ask {\"question\":\"which one?\"}: blocked, it decided itself"));
-    assert_eq!(sends(&effects), vec![(report_text, false)]);
+    assert_eq!(system_notices(&effects), vec![report_text]);
+    assert!(sends(&effects).is_empty(), "the report is not a steer");
     assert!(!h.ext.dialog_hook_active());
 }
 
@@ -861,7 +882,62 @@ fn away_off_carries_nothing() {
     h.command("");
     assert!(h.ext.carried_state().is_some());
     h.command("off");
-    assert_eq!(h.ext.carried_state(), None, "away off is nothing to carry");
+    assert!(
+        h.ext.carried_state().is_some(),
+        "away off carries the report until the agent has it"
+    );
+    let notice = json!({"role": "custom", "customType": "system_notice", "content": h.ext.report_notice.clone()});
+    h.event(EventName::MessageEnd, json!({"message": notice}));
+    assert_eq!(
+        h.ext.carried_state(),
+        None,
+        "away off and delivered is nothing to carry"
+    );
+}
+
+/// The report reaches the agent as a notice, and stays pending until the notice is a message: a restart before that
+/// carries it, and the new engine sends it once at its session start.
+#[test]
+fn the_report_waits_for_the_agent_across_a_restart_and_is_sent_once() {
+    let mut h = Harness::new();
+    h.command("");
+    h.take();
+    h.command("off");
+    let sent = system_notices(&h.take());
+    assert_eq!(sent.len(), 1, "one report");
+    let carried = h.ext.carried_state().expect("the unsent report is carried");
+
+    let mut new = Harness::new();
+    new.ext.restore_carried(&carried);
+    assert_eq!(
+        new.ext.carried_state(),
+        Some(carried.clone()),
+        "still pending in the new engine"
+    );
+    new.event(EventName::SessionStart, json!({}));
+    assert_eq!(system_notices(&new.take()), sent, "sent once at the session start");
+
+    // The notice is a message now: the message_end clears it, so the next restart carries nothing.
+    let notice = json!({"role": "custom", "customType": "system_notice", "content": sent[0]});
+    new.event(EventName::MessageEnd, json!({"message": notice}));
+    assert_eq!(new.ext.carried_state(), None, "delivered: nothing to carry");
+    new.event(EventName::SessionStart, json!({}));
+    assert!(system_notices(&new.take()).is_empty(), "not sent again");
+}
+
+/// The report is cleared only by its own notice: another message with the same text is not the report.
+#[test]
+fn another_message_does_not_clear_the_pending_report() {
+    let mut h = Harness::new();
+    h.command("");
+    h.command("off");
+    h.take();
+    let report = h.ext.report_notice.clone().expect("pending");
+    h.event(
+        EventName::MessageEnd,
+        json!({"message": {"role": "user", "content": &report}}),
+    );
+    assert_eq!(h.ext.report_notice.as_deref(), Some(report.as_str()));
 }
 
 #[test]
@@ -913,10 +989,9 @@ fn the_report_of_a_restarted_away_run_counts_both_engines() {
     // The operator types when they are back: the report counts what both engines did.
     new.event(EventName::Input, json!({"text": "back", "source": "interactive"}));
     let effects = new.take();
-    let report = sends(&effects)
+    let report = system_notices(&effects)
         .into_iter()
-        .find(|(text, _)| text.starts_with("Away mode off"))
-        .map(|(text, _)| text)
+        .find(|text| text.starts_with("Away mode off"))
         .expect("the report is sent");
     assert!(report.contains("What the engine did while you were away:"), "{report}");
     assert!(

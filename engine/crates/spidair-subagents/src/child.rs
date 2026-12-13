@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+use spidair_budget::Limits;
 use spidair_proctree::ProcessTree;
 use spidair_types::ThinkingLevel;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -204,6 +205,12 @@ impl Child {
         Ok((child, rx))
     }
 
+    /// Kills the child's process group now, without waiting: the engine is about to `exec` over itself (a restart), so
+    /// nothing may keep writing the session the new engine resumes.
+    pub fn kill_now(&self) {
+        platform::kill_group(self.pid, &self.tree.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
     /// Stops the child: abort, close stdin and wait up to [`STOP_GRACE`] for it to exit; then SIGTERM its process
     /// group, and SIGKILL it after another [`TERM_GRACE`].
     pub async fn stop(&self) {
@@ -254,6 +261,21 @@ impl Child {
     /// Aborts the running turn; the child stays alive.
     pub async fn abort(&self) -> Result<()> {
         self.send(&json!({"type": "abort"}))
+    }
+
+    /// Tells the child a hidden notice: it joins the child's conversation without a turn of its own.
+    pub async fn notice(&self, text: &str) -> Result<()> {
+        self.send(&json!({"type": "notice", "message": text}))
+    }
+
+    /// Gives the child the run limits its allocation leaves for its current prompt; the child keeps at most its own.
+    pub async fn budget(&self, left: &Limits) -> Result<()> {
+        self.send(&json!({
+            "type": "budget",
+            "maxTurns": left.max_turns,
+            "maxTokens": left.max_tokens,
+            "maxCost": left.max_cost_usd,
+        }))
     }
 }
 
@@ -415,6 +437,7 @@ impl Reader {
                 self.emit(ChildEvent::Usage {
                     tokens,
                     cache_read: count("cacheRead"),
+                    cost_usd: usage["cost"]["total"].as_f64().unwrap_or(0.0),
                 });
                 let text = text(&v["message"]);
                 if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
@@ -459,10 +482,18 @@ impl Reader {
     fn tool_start(&self, tool: &str, args: &Value) {
         self.emit(ChildEvent::ToolCall);
         self.emit(ChildEvent::Activity(format!("{tool} {}", clip(&args.to_string(), 80))));
-        let asks = matches!(args["reason"].as_str(), Some("need_decision" | "interview_request"));
+        let asks = matches!(
+            args["reason"].as_str(),
+            Some("need_decision" | "interview_request" | "budget_request")
+        );
         if tool == "contact_supervisor" && asks {
             let message = args["message"].as_str().unwrap_or_default();
-            self.emit(ChildEvent::Question(message.to_owned()));
+            let question = if args["reason"] == "budget_request" {
+                format!("budget request {}: {message}", args["amount"])
+            } else {
+                message.to_owned()
+            };
+            self.emit(ChildEvent::Question(question));
         }
     }
 }
@@ -720,11 +751,13 @@ pub(crate) mod tests {
             ChildEvent::Usage {
                 tokens: 10,
                 cache_read: 0,
+                cost_usd: 0.0,
             },
             ChildEvent::Activity("y".repeat(120)),
             ChildEvent::Usage {
                 tokens: 5,
                 cache_read: 0,
+                cost_usd: 0.0,
             },
             ChildEvent::ToolCall,
             ChildEvent::Activity(r#"contact_supervisor {"message":"fyi","reason":"progress_update"}"#.into()),
@@ -873,7 +906,8 @@ pub(crate) mod tests {
         assert!(
             got.contains(&ChildEvent::Usage {
                 tokens: 100,
-                cache_read: 0
+                cache_read: 0,
+                cost_usd: 0.0
             }),
             "{got:?}"
         );
@@ -1100,6 +1134,11 @@ pub(crate) mod tests {
                 agent_end("asking", "stop");
             }
             "fail" => agent_end("", "error"),
+            // spends 100 tokens every 50 ms (40 messages at most) while the parent reads it; the commands it reads are
+            // echoed by the command loop (`budget_seen`, `notice_seen`)
+            "watch" => {
+                std::thread::spawn(spend_every_50_ms);
+            }
             "retry" => {
                 out(&json!({"type": "agent_end", "messages": [assistant("", "error", 0)], "willRetry": true}));
                 agent_end("recovered", "stop");
@@ -1123,12 +1162,38 @@ pub(crate) mod tests {
             }
             // works until steered or aborted
             "slow" => out(&json!({"type": "message_end", "message": assistant("thinking", "toolUse", 7)})),
+            // asks its supervisor for 500 more tokens, and ends its turn
+            "budget" => {
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "budget_request", "message": "need more for the sweep",
+                                     "amount": {"tokens": 500}}}),
+                );
+                out(&json!({"type": "turn_end"}));
+                agent_end("asking for budget", "stop");
+            }
+            // a looping child: 100 tokens a message, until its parent stops it (or 1000 messages)
+            "loop" => {
+                for _ in 0..1000 {
+                    out(&json!({"type": "message_end", "message": assistant("again", "toolUse", 100)}));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                agent_end("the loop ended", "stop");
+            }
             _ => {
                 out(&json!({"type": "response", "command": "prompt", "success": true}));
                 out(&json!({"type": "message_end", "message": assistant(&format!("done: {message}"), "stop", 10)}));
                 out(&json!({"type": "turn_end"}));
                 agent_end(&format!("done: {message}"), "stop");
             }
+        }
+    }
+
+    /// The `watch` scenario's spending: 40 messages of 100 tokens, 50 ms apart.
+    fn spend_every_50_ms() {
+        for _ in 0..40 {
+            out(&json!({"type": "message_end", "message": assistant("again", "toolUse", 100)}));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -1184,6 +1249,8 @@ pub(crate) mod tests {
                 "steer" => agent_end(&format!("steered: {message}"), "stop"),
                 "abort" => agent_end("", "aborted"),
                 "extension_ui_response" => agent_end(&line, "stop"),
+                "budget" => out(&json!({"type": "budget_seen", "line": cmd})),
+                "notice" => out(&json!({"type": "notice_seen", "message": cmd["message"]})),
                 _ => {}
             }
         }

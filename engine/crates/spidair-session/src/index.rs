@@ -594,6 +594,21 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_the_index_does_not_need_has_no_kind_in_its_record() {
+        let plain = Record {
+            off: 0,
+            len: 1,
+            id: "i1".into(),
+            parent: None,
+            kind: Kind::Other,
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("kind").is_none(), "{json}");
+        let back: Record = serde_json::from_value(json).unwrap();
+        assert_eq!(back, plain);
+    }
+
+    #[test]
     fn a_record_describes_only_the_line_it_was_made_from() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");

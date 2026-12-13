@@ -250,3 +250,33 @@ async fn session_events_are_not_fired_by_the_agent() {
     agent.prompt(UserMessage::new("go")).await;
     assert!(log.lock().unwrap().iter().all(|e| !e.contains("session_")));
 }
+
+#[tokio::test]
+async fn the_first_request_of_a_run_waits_for_the_request_barrier() {
+    let mock = Mock::new(vec![]);
+    let agent = agent_with(&mock, vec![]);
+    let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier_flag = Arc::clone(&written);
+    agent.set_request_barrier(Arc::new(move || {
+        let flag = Arc::clone(&barrier_flag);
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    }));
+    // The provider reads the flag when the request arrives: the barrier must have finished before it.
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (request_flag, seen_flag) = (Arc::clone(&written), Arc::clone(&seen));
+    mock.push_fn(move |_| {
+        seen_flag.store(
+            request_flag.load(std::sync::atomic::Ordering::SeqCst),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        text("ok")
+    });
+    agent.prompt(UserMessage::new("go")).await;
+    assert!(
+        seen.load(std::sync::atomic::Ordering::SeqCst),
+        "the request went out before the barrier"
+    );
+}

@@ -69,6 +69,7 @@ pub(crate) fn stream_gemini(
                         body: body.clone(),
                         cache: None,
                         on_reject: None,
+                        bearer: None,
                     })
                 })));
             }
