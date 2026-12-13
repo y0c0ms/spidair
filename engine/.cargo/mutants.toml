@@ -53,4 +53,7 @@ exclude_re = [
     'anthropic\.rs:425:19: replace \+= with -=',
     'anthropic\.rs:425:19: replace \+= with \*=',
     'anthropic\.rs:429:11: replace \+= with \*=',
+    # pi_context_tokens: the search for a usage starts at the last compaction summary's own index (`i + 1` as `i * 1`);
+    # only assistant messages carry usage, so the summary itself is never the usage and the range gives the same result.
+    'headless\.rs:58:26: replace \+ with \* in pi_context_tokens',
 ]

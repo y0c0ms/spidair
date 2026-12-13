@@ -32,7 +32,7 @@ mod tools_wire;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use spidair_types::{Error, Model, Provider, Result, Secret};
+use spidair_types::{BoxFuture, Error, Model, Provider, Result, Secret};
 
 pub use cache::{
     BustNotifier, CacheBust, CacheOptions, bills_input, model_switch_warning, reread_cost, thinking_switch_warning,
@@ -67,31 +67,68 @@ impl Auth {
             Self::Bearer(t) => (t.get().0, true),
         }
     }
+
+    /// The bearer token, when the auth is one.
+    fn bearer(&self) -> Option<BearerToken> {
+        match self {
+            Self::ApiKey(_) => None,
+            Self::Bearer(t) => Some(t.clone()),
+        }
+    }
 }
 
 /// A bearer token shared between the provider and whoever refreshes it. `Debug` never shows the secret.
 #[derive(Clone, Default)]
-pub struct BearerToken(Arc<RwLock<Secret>>);
+pub struct BearerToken {
+    secret: Arc<RwLock<Secret>>,
+    renewer: Option<Arc<dyn Renew>>,
+}
+
+/// Gets a fresh access token when the server rejects the one a request was sent with (HTTP 401): the host's OAuth
+/// refresh. A renewer must not hold the [`BearerToken`] it renews, or the holder count that stops a refresher never drops.
+pub trait Renew: Send + Sync {
+    /// A fresh access token in place of `rejected`; `None` when there is none, and the request fails.
+    fn renew<'a>(&'a self, rejected: &'a str) -> BoxFuture<'a, Option<Secret>>;
+}
 
 impl BearerToken {
     /// A token holding `secret`.
     pub fn new(secret: Secret) -> Self {
-        Self(Arc::new(RwLock::new(secret)))
+        Self {
+            secret: Arc::new(RwLock::new(secret)),
+            renewer: None,
+        }
+    }
+
+    /// A token holding `secret` that `renewer` replaces when the server rejects it.
+    pub fn with_renewer(secret: Secret, renewer: Arc<dyn Renew>) -> Self {
+        Self {
+            secret: Arc::new(RwLock::new(secret)),
+            renewer: Some(renewer),
+        }
     }
 
     /// The current token.
     pub fn get(&self) -> Secret {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.secret.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// How many handles share this token (a refresher stops when it holds the last one).
     pub fn holders(&self) -> usize {
-        Arc::strong_count(&self.0)
+        Arc::strong_count(&self.secret)
     }
 
     /// Replaces the token; the next request sends the new one.
     pub fn set(&self, secret: Secret) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = secret;
+        *self.secret.write().unwrap_or_else(PoisonError::into_inner) = secret;
+    }
+
+    /// The token after the server rejected `rejected`: the renewer's fresh one, which is stored. `None` without a renewer,
+    /// or when the renewer has none.
+    pub async fn renew(&self, rejected: &str) -> Option<Secret> {
+        let fresh = self.renewer.as_ref()?.renew(rejected).await?;
+        self.set(fresh.clone());
+        Some(fresh)
     }
 }
 

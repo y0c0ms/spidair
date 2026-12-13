@@ -2,6 +2,7 @@
 
 use spidair_types::{ModelCost, Usage};
 
+use crate::commitments::Commitment;
 use crate::limits::Limits;
 use crate::meter::{Kind, Meter, Notice, Status};
 
@@ -54,14 +55,24 @@ impl Budget {
         out
     }
 
-    /// Checks both scopes before a model request. `Err` names the scope that is over its limit, and the request
-    /// must not be sent.
+    /// Checks both scopes before a model request. `Err` names the scope that is over its limit, and the request must
+    /// not be sent.
     pub fn before_turn(&self, run_limits: &Limits, session_limits: &Limits) -> Result<(), String> {
+        self.before_turn_with(run_limits, session_limits, &Commitment::default())
+    }
+
+    /// [`Budget::before_turn`] with `committed` counted as spent (see [`crate::Commitments`]).
+    pub fn before_turn_with(
+        &self,
+        run_limits: &Limits,
+        session_limits: &Limits,
+        committed: &Commitment,
+    ) -> Result<(), String> {
         for (scope, meter, limits) in [
             ("run", &self.run, run_limits),
             ("session", &self.session, session_limits),
         ] {
-            if let Status::Exceeded(n) = meter.check(limits) {
+            if let Status::Exceeded(n) = meter.with_commitment(committed).check(limits) {
                 return Err(format!("{scope} {}", n.message));
             }
         }
@@ -81,14 +92,23 @@ fn unenforced_cost(run_limits: &Limits, session_limits: &Limits) -> Option<Notic
 }
 
 impl Budget {
-    /// What is left of `limits` in the run scope, for a child run (see [`Limits::for_child`]). An axis without a
-    /// limit stays unlimited; a spent axis is `Some(0)`, which [`Limits::validate`] rejects: a caller that hands
-    /// the remainder on must refuse to start the child while any axis is `Some(0)`.
+    /// What is left of `limits` in the run scope once `committed` is counted as spent. An axis without a limit stays
+    /// unlimited; a spent axis is `Some(0)`, which [`Limits::validate`] rejects: a caller that hands the remainder on
+    /// must refuse to start the child while any axis is `Some(0)`.
     pub fn remaining(&self, limits: &Limits) -> Limits {
+        self.remaining_with(limits, &Commitment::default())
+    }
+
+    /// [`Budget::remaining`] with `committed` counted as spent (see [`crate::Commitments`]).
+    pub fn remaining_with(&self, limits: &Limits, committed: &Commitment) -> Limits {
         Limits {
             max_turns: limits.max_turns.map(|n| n.saturating_sub(self.run.turns())),
-            max_tokens: limits.max_tokens.map(|n| n.saturating_sub(self.run.tokens())),
-            max_cost_usd: limits.max_cost_usd.map(|n| (n - self.run.cost_usd()).max(0.0)),
+            max_tokens: limits
+                .max_tokens
+                .map(|n| n.saturating_sub(self.run.tokens().saturating_add(committed.tokens))),
+            max_cost_usd: limits
+                .max_cost_usd
+                .map(|n| (n - self.run.cost_usd() - committed.cost_usd).max(0.0)),
         }
     }
 }

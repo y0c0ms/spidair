@@ -19,8 +19,8 @@ use spidair_types::{
 use tokio::time::Instant;
 
 use crate::agents;
-use crate::model::{AgentDef, RunId, RunStatus, Segment};
-use crate::runner::{LaunchRequest, Runner};
+use crate::model::{AgentDef, RunId, RunNode, RunStatus, Segment};
+use crate::runner::{LaunchRequest, Runner, lists_subagent};
 use crate::tree::render;
 
 /// Minimum time between two progress updates.
@@ -28,7 +28,8 @@ const THROTTLE: Duration = Duration::from_millis(200);
 
 const USAGE: &str = "Give exactly one of: action, task (single run), tasks (parallel runs) or chain (sequential runs).";
 
-/// What the parent run has left, read when a call launches runs (see [`SubagentTool::with_budget`]).
+/// What the parent run has left, read when a call launches runs (see [`SubagentTool::with_budget`]). It counts what the
+/// run's children have committed, so it is what a new allocation may be taken from.
 pub type Remaining = Arc<dyn Fn() -> Limits + Send + Sync>;
 
 /// The catalogue a call's model check reads ([`SubagentTool::with_catalogue`]): the host's live list, which a refresh
@@ -64,6 +65,23 @@ enum Action {
     Steer,
     Interrupt,
     Stop,
+    Budget,
+}
+
+/// Tokens and dollars a call names: an allocation for a spawn, or the new allocation of a run (`budget`).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllocationArg {
+    tokens: Option<u64>,
+    cost: Option<f64>,
+}
+
+/// A change to a run's allocation (`delta`): added to it, negative to take away.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaArg {
+    tokens: Option<i64>,
+    cost: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,6 +93,7 @@ struct Step {
     model: Option<String>,
     thinking: Option<ThinkingLevel>,
     worktree: Option<bool>,
+    budget: Option<AllocationArg>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +112,8 @@ struct Args {
     action: Option<Action>,
     id: Option<String>,
     message: Option<String>,
+    budget: Option<AllocationArg>,
+    delta: Option<DeltaArg>,
 }
 
 /// What a call waits for: runs already launched, then chain steps still to launch (each after the previous is done).
@@ -218,6 +239,82 @@ fn parent_remaining(remaining: Option<&Remaining>) -> Limits {
     remaining.map_or(Limits::NONE, |remaining| remaining())
 }
 
+/// The limits a call names in `budget` as an allocation. Turns are not allocated (no commitment counts them).
+fn limits_of(amount: AllocationArg) -> Limits {
+    Limits {
+        max_turns: None,
+        max_tokens: amount.tokens,
+        max_cost_usd: amount.cost,
+    }
+}
+
+/// The allocation a spawn gets: the limits its call names, else a quarter of what the parent has left on each axis the
+/// parent limits. More than the parent has left is refused. An axis the parent does not limit is unlimited, unless the
+/// call names it.
+fn allocation_of(remaining: Option<&Remaining>, requested: Option<Limits>) -> std::result::Result<Limits, String> {
+    let asked = requested.unwrap_or_default();
+    asked.validate().map_err(|e| e.to_string())?;
+    let left = parent_remaining(remaining);
+    let max_tokens = match (asked.max_tokens, left.max_tokens) {
+        (Some(want), Some(have)) if want > have => {
+            return Err(format!(
+                "the allocation asks for {want} tokens but the parent has {have} left"
+            ));
+        }
+        (Some(want), _) => Some(want),
+        (None, have) => have.map(|have| have / 4),
+    };
+    let max_cost_usd = match (asked.max_cost_usd, left.max_cost_usd) {
+        (Some(want), Some(have)) if want > have => {
+            return Err(format!(
+                "the allocation asks for ${want:.2} but the parent has ${have:.2} left"
+            ));
+        }
+        (Some(want), _) => Some(want),
+        (None, have) => have.map(|have| have / 4.0),
+    };
+    Ok(Limits {
+        max_turns: left.max_turns,
+        max_tokens,
+        max_cost_usd,
+    })
+}
+
+/// Sets the axes `set` names on `next`: zero revokes an axis (its allocation becomes what the run has spent).
+fn set_axes(next: &mut Limits, set: AllocationArg, node: &RunNode) -> std::result::Result<(), String> {
+    if let Some(tokens) = set.tokens {
+        next.max_tokens = Some(if tokens == 0 { node.spent_tokens() } else { tokens });
+    }
+    if let Some(cost) = set.cost {
+        if !cost.is_finite() || cost < 0.0 {
+            return Err(format!("a cost allocation must be a finite amount, not {cost}"));
+        }
+        next.max_cost_usd = Some(if cost > 0.0 { cost } else { node.spent_cost() });
+    }
+    Ok(())
+}
+
+/// Adds `delta` to the axes it names on `next`; an allocation below zero is refused.
+fn add_delta(next: &mut Limits, delta: DeltaArg) -> std::result::Result<(), String> {
+    if let Some(by) = delta.tokens {
+        next.max_tokens = Some(shifted(next.max_tokens.unwrap_or(0), by)?);
+    }
+    if let Some(by) = delta.cost {
+        let cost = next.max_cost_usd.unwrap_or(0.0) + by;
+        if !cost.is_finite() || cost < 0.0 {
+            return Err(format!("a delta of ${by:.2} would take the cost allocation below zero"));
+        }
+        next.max_cost_usd = Some(cost);
+    }
+    Ok(())
+}
+
+/// `current` moved by `by` (a delta), refused below zero.
+fn shifted(current: u64, by: i64) -> std::result::Result<u64, String> {
+    u64::try_from(i128::from(current) + i128::from(by))
+        .map_err(|_| format!("a delta of {by} would take the allocation below zero"))
+}
+
 impl SubagentTool {
     /// The tool, launching through `runner`. Children get the limits of their agent without a parent remainder.
     pub fn new(runner: Arc<Runner>) -> Self {
@@ -302,9 +399,16 @@ impl SubagentTool {
             }
         }
         let agents: Vec<String> = plan.launched.iter().map(|id| agent_of(&runner, id)).collect();
+        let budget = runner.budget();
+        let withheld = withheld_note(
+            &agents,
+            runner.agents(),
+            budget.may_spawn(budget.depth() + 1),
+            budget.limit(),
+        );
         let receipt = format!(
             "Started {} ({}). The result arrives as a message. Control: subagent action=status|steer|reply|interrupt|stop \
-             id=<id>.",
+             id=<id>.{withheld}",
             plan.launched.join(", "),
             agents.join(", ")
         );
@@ -333,14 +437,20 @@ impl SubagentTool {
             worktree: s.worktree.unwrap_or(args.worktree),
             model: s.model,
             thinking: s.thinking,
+            budget: s.budget.map(limits_of),
         };
         let (reqs, chain): (Vec<LaunchRequest>, bool) = match (args.action, args.task, args.tasks, args.chain) {
-            (Some(action), ..) => return self.action(action, args.id, args.message).await,
+            (Some(action), ..) => {
+                return self
+                    .action(action, args.id, args.message, args.budget, args.delta)
+                    .await;
+            }
             (_, Some(task), ..) => {
                 let step = Step {
                     task,
                     model: args.model.clone(),
                     thinking: args.thinking,
+                    budget: args.budget,
                     ..Step::default()
                 };
                 (vec![req(step)], false)
@@ -389,11 +499,13 @@ impl SubagentTool {
         let n = count(reqs.len());
         self.runner.budget().reserve(n).map_err(|e| done_err(e.to_string()))?;
         let rest = if chain { reqs.split_off(1) } else { Vec::new() };
-        let parent = parent_remaining(self.remaining.as_ref());
         let mut launched = Vec::new();
-        let launch = reqs
-            .into_iter()
-            .try_for_each(|r| self.runner.launch_with(r, parent).map(|id| launched.push(id)));
+        // Each allocation is taken from what is left after the runs before it were launched (they are reserved as soon
+        // as they are registered).
+        let launch = reqs.into_iter().try_for_each(|r| {
+            let allocation = allocation_of(self.remaining.as_ref(), r.budget).map_err(crate::model::Error::Budget)?;
+            self.runner.launch_with(r, allocation).map(|id| launched.push(id))
+        });
         if let Err(e) = launch {
             for id in &launched {
                 let _ = self.runner.stop(id).await;
@@ -416,6 +528,8 @@ impl SubagentTool {
         action: Action,
         id: Option<String>,
         message: Option<String>,
+        budget: Option<AllocationArg>,
+        delta: Option<DeltaArg>,
     ) -> std::result::Result<Plan, ToolOutcome> {
         let registry = self.runner.registry();
         let Some(id) = id else {
@@ -433,6 +547,12 @@ impl SubagentTool {
         if needs_message && message.is_empty() {
             return Err(done_err(format!("action {action:?} needs message")));
         }
+        if matches!(action, Action::Budget) {
+            return Err(match self.change_budget(&id, budget, delta).await {
+                Ok(text) => done(ToolOutput::text(text).with_details(json!({"runs": registry.snapshot()}))),
+                Err(e) => done_err(e),
+            });
+        }
         let r = &self.runner;
         let (result, verb) = match action {
             Action::List => return Err(done(ToolOutput::text(self.agent_list(true)))),
@@ -440,7 +560,14 @@ impl SubagentTool {
                 let (tree, path) = (render(std::slice::from_ref(&node)), node.output.display());
                 return Err(done(ToolOutput::text(format!("{tree}Output: {path}"))));
             }
+            Action::Budget => unreachable!("handled above"),
             Action::Reply => {
+                // A reply that revives the run takes its allocation's rest back from the parent: that must be there.
+                if let Some(allocation) = node.allocation
+                    && let Err(e) = self.headroom_for(&id, allocation)
+                {
+                    return Err(done_err(e));
+                }
                 let runner = Arc::clone(r);
                 let target = id.clone();
                 let send = Box::pin(async move { runner.reply(&target, &message).await.map_err(|e| e.to_string()) });
@@ -465,6 +592,64 @@ impl SubagentTool {
             }
             Err(e) => done_err(e.to_string()),
         })
+    }
+
+    /// `action=budget`: sets the allocation of run `id` (`set`: the axes it names, zero revokes, the allocation becomes
+    /// what the run has spent) or changes it by `delta`. Raising it takes what the parent has left, refused above that.
+    async fn change_budget(
+        &self,
+        id: &str,
+        set: Option<AllocationArg>,
+        delta: Option<DeltaArg>,
+    ) -> std::result::Result<String, String> {
+        if set.is_none() && delta.is_none() {
+            return Err("action budget needs budget (the new allocation) or delta (a change)".to_owned());
+        }
+        let node = self
+            .runner
+            .registry()
+            .get(id)
+            .ok_or_else(|| format!("unknown run {id}"))?;
+        let mut next = node.allocation.unwrap_or_default();
+        if let Some(set) = set {
+            set_axes(&mut next, set, &node)?;
+        }
+        if let Some(delta) = delta {
+            add_delta(&mut next, delta)?;
+        }
+        self.headroom_for(id, next)?;
+        self.runner.set_allocation(id, next).await.map_err(|e| e.to_string())?;
+        let line = self
+            .runner
+            .registry()
+            .get(id)
+            .and_then(|n| n.budget_line())
+            .unwrap_or_else(|| "no limit".to_owned());
+        Ok(format!("Budget of {id}: {line}"))
+    }
+
+    /// Whether the parent has what run `id` would take with `allocation`: the part of it the run does not already hold
+    /// (its charge). A spent run that is revived takes back its unspent allocation, so this is also checked for a reply.
+    fn headroom_for(&self, id: &str, allocation: Limits) -> std::result::Result<(), String> {
+        let charge = self.runner.charge_of(id);
+        let left = parent_remaining(self.remaining.as_ref());
+        if let (Some(want), Some(have)) = (allocation.max_tokens, left.max_tokens) {
+            let need = want.saturating_sub(charge.tokens);
+            if need > have {
+                return Err(format!(
+                    "the parent has {have} tokens left; {id} would take {need} more"
+                ));
+            }
+        }
+        if let (Some(want), Some(have)) = (allocation.max_cost_usd, left.max_cost_usd) {
+            let need = (want - charge.cost_usd).max(0.0);
+            if need > have {
+                return Err(format!(
+                    "the parent has ${have:.2} left; {id} would take ${need:.2} more"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `- name: description`, with the aliases it also answers to, and its tools and model when `detailed`.
@@ -498,6 +683,28 @@ impl SubagentTool {
     }
 }
 
+/// The sentence the spawn result adds when a started child's level withholds `subagent` (the depth limit, see
+/// `runner::prompt_for_level`): the parent must not wait for workers the child cannot start. Empty when none is withheld.
+fn withheld_note(started: &[String], defs: &[AgentDef], may_spawn: bool, limit: u32) -> String {
+    if may_spawn {
+        return String::new();
+    }
+    let mut names: Vec<&str> = defs
+        .iter()
+        .filter(|def| started.contains(&def.name) && lists_subagent(def))
+        .map(|def| def.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        " The subagent tool is withheld from {} at the depth limit {limit}: they do the work themselves.",
+        names.join(", ")
+    )
+}
+
 /// The tool names an agent is listed with: `subagent` is left out when the agent's level may not spawn.
 fn listed_tools(tools: &[String], may_spawn: bool) -> String {
     tools
@@ -519,6 +726,16 @@ fn model_property(marked: &[String]) -> Value {
         schema["enum"] = json!(marked);
     }
     schema
+}
+
+/// The `budget` property: the tokens and dollars a spawn may spend, its subtree included, or the new allocation of a run
+/// (`action=budget`). Without it a spawn gets a quarter of what the parent has left on each limited axis.
+fn budget_property() -> Value {
+    json!({
+        "type": "object",
+        "description": "Allocation: the tokens and/or dollars the run may spend, its subtree included. A spawn without it gets a quarter of what the parent has left; action=budget sets it (0 revokes: the run may spend nothing more)",
+        "properties": {"tokens": {"type": "integer"}, "cost": {"type": "number"}}
+    })
 }
 
 /// The `thinking` property of a spawn: the engine's levels. A model supports only some of them; a call asking for one
@@ -544,7 +761,7 @@ impl Tool for SubagentTool {
             "type": "object",
             "properties": {
                 "agent": {"type": "string"}, "task": {"type": "string"}, "cwd": {"type": "string"},
-                "model": model, "thinking": thinking, "worktree": {"type": "boolean"}
+                "model": model, "thinking": thinking, "worktree": {"type": "boolean"}, "budget": budget_property()
             },
             "required": ["task", "model", "thinking"]
         });
@@ -578,7 +795,13 @@ impl Tool for SubagentTool {
                     "model": model,
                     "thinking": thinking,
                     "worktree": {"type": "boolean", "description": "Run in a new git worktree"},
-                    "action": {"type": "string", "enum": ["list", "status", "reply", "steer", "interrupt", "stop"]},
+                    "action": {"type": "string", "enum": ["list", "status", "reply", "steer", "interrupt", "stop", "budget"]},
+                    "budget": budget_property(),
+                    "delta": {
+                        "type": "object",
+                        "description": "action=budget: change the run's allocation by this (negative takes away)",
+                        "properties": {"tokens": {"type": "integer"}, "cost": {"type": "number"}}
+                    },
                     "id": {"type": "string", "description": "Run id for actions"},
                     "message": {"type": "string", "description": "Text for reply and steer. A reply to a finished (done or failed) run revives it: its session continues with this message, under the same id"}
                 }
@@ -694,7 +917,10 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
             break;
         }
         req.task = req.task.replace("{previous}", &prev.text);
-        match runner.launch_with(req, parent_remaining(remaining.as_ref())) {
+        let launched = allocation_of(remaining.as_ref(), req.budget)
+            .map_err(crate::model::Error::Budget)
+            .and_then(|allocation| runner.launch_with(req, allocation));
+        match launched {
             Ok(id) => {
                 unused -= 1;
                 lock(&ids).push(id.clone());
@@ -751,6 +977,9 @@ fn result(runner: &Runner, segments: &[Segment], note: &str) -> ToolOutput {
         if let Some(n) = &run {
             let _ = writeln!(text, "output: {}", n.output.display());
         }
+        if let Some(budget) = run.as_ref().and_then(RunNode::budget_line) {
+            let _ = writeln!(text, "budget: {budget}");
+        }
         let _ = write!(text, "\n{}\n\n", s.text);
     }
     text.push_str(note);
@@ -772,7 +1001,7 @@ fn result(runner: &Runner, segments: &[Segment], note: &str) -> ToolOutput {
 }
 
 /// The whole run tree, or `No runs.`.
-fn status_all(nodes: &[crate::model::RunNode]) -> String {
+fn status_all(nodes: &[RunNode]) -> String {
     if nodes.is_empty() {
         "No runs.".to_owned()
     } else {
@@ -811,6 +1040,7 @@ pub struct ContactSupervisorTool;
 enum Reason {
     NeedDecision,
     InterviewRequest,
+    BudgetRequest,
     ProgressUpdate,
 }
 
@@ -822,6 +1052,8 @@ struct ContactArgs {
         reason = "the parent reads it from the child's tool_execution_start event"
     )]
     message: String,
+    /// What a `budget_request` asks for: tokens and dollars.
+    amount: Option<AllocationArg>,
 }
 
 impl Tool for ContactSupervisorTool {
@@ -829,14 +1061,20 @@ impl Tool for ContactSupervisorTool {
         ToolDef {
             name: "contact_supervisor".into(),
             description: "Contact your supervisor: need_decision or interview_request when blocked (then end your \
-                          turn), progress_update for news that changes the plan."
+                          turn), budget_request with an amount and the reason when your allocation runs out (then end \
+                          your turn), progress_update for news that changes the plan."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "reason": {"type": "string", "enum": ["need_decision", "interview_request", "progress_update"]},
+                    "reason": {"type": "string", "enum": ["need_decision", "interview_request", "budget_request", "progress_update"]},
                     "message": {"type": "string"},
-                    "interview": {"type": "object"}
+                    "interview": {"type": "object"},
+                    "amount": {
+                        "type": "object",
+                        "description": "budget_request: the tokens and/or dollars you need more of",
+                        "properties": {"tokens": {"type": "integer"}, "cost": {"type": "number"}}
+                    }
                 },
                 "required": ["reason", "message"]
             }),
@@ -848,6 +1086,16 @@ impl Tool for ContactSupervisorTool {
         let out = match serde_json::from_value::<ContactArgs>(args) {
             Err(e) => ToolOutput::error(format!("bad arguments: {e}")),
             Ok(a) => match a.reason {
+                Reason::NeedDecision | Reason::InterviewRequest if a.amount.is_none() => ToolOutput::text(
+                    "Sent to your supervisor. End your turn now; the answer arrives as your next message.",
+                ),
+                Reason::BudgetRequest if a.amount.is_none() => {
+                    ToolOutput::error("budget_request needs amount: the tokens and/or dollars you need")
+                }
+                Reason::BudgetRequest => ToolOutput::text(
+                    "Sent to your supervisor. End your turn now; the answer arrives as your next message: a grant of \
+                     the amount, or a denial with its reason.",
+                ),
                 Reason::NeedDecision | Reason::InterviewRequest => ToolOutput::text(
                     "Sent to your supervisor. End your turn now; the answer arrives as your next message.",
                 ),
@@ -872,7 +1120,7 @@ mod tests {
     use super::*;
     use crate::child::tests::fake_program;
     use crate::settings::Settings;
-    use spidair_budget::Limits;
+    use spidair_budget::{Commitments, Limits};
     use spidair_types::{ToolUpdates, blocks_text};
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1078,6 +1326,31 @@ mod tests {
 
     /// A spawn names its model and its thinking level: a call without either is refused before anything starts, and
     /// the refusal says what to pass. An agent's own `model:` decides nothing for a call. Actions need neither.
+    /// A spawn result says which started children have no `subagent` tool at the limit: a child that lists it, not one
+    /// that does not, and nothing below the limit.
+    #[test]
+    fn a_spawn_result_names_the_children_whose_subagent_tool_is_withheld() {
+        let defs = [
+            AgentDef {
+                name: "worker".into(),
+                tools: Some(vec!["read".into(), "subagent".into()]),
+                ..AgentDef::default()
+            },
+            AgentDef {
+                name: "reader".into(),
+                tools: Some(vec!["read".into()]),
+                ..AgentDef::default()
+            },
+        ];
+        let started = ["worker".to_owned(), "reader".to_owned()];
+        assert_eq!(withheld_note(&started, &defs, true, 3), "");
+        assert_eq!(
+            withheld_note(&started, &defs, false, 2),
+            " The subagent tool is withheld from worker at the depth limit 2: they do the work themselves."
+        );
+        assert_eq!(withheld_note(&["reader".to_owned()], &defs, false, 2), "");
+    }
+
     #[tokio::test]
     async fn a_spawn_without_model_or_thinking_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1314,7 +1587,7 @@ mod tests {
         ] {
             assert!(props.get(key).is_some(), "{key}");
         }
-        assert_eq!(props["action"]["enum"].as_array().unwrap().len(), 6);
+        assert_eq!(props["action"]["enum"].as_array().unwrap().len(), 7);
         assert_eq!(
             props["tasks"]["items"]["required"],
             json!(["task", "model", "thinking"])
@@ -1736,7 +2009,82 @@ mod tests {
         assert!(!out.is_error, "{}", text(&out));
         let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "read once per launching call");
-        assert_eq!(r.child_limits(&id).unwrap().max_turns, Some(2));
+        assert_eq!(r.child_budget(&id).unwrap().max_turns, Some(2));
+    }
+
+    /// A lead asks its supervisor for more budget with a reason; the parent grants it (over what it has left is refused),
+    /// and its reply restarts the lead with the new allocation, which the lead then works in.
+    #[tokio::test]
+    async fn lead_asks_for_more_and_parent_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let lead = AgentDef {
+            name: "lead".into(),
+            description: "Leads".into(),
+            tools: Some(vec!["subagent".into()]),
+            ..AgentDef::default()
+        };
+        let r = runner_with(dir.path(), 0, vec![lead]);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        // The parent has 1000 tokens; what its runs have committed is not left.
+        let pool = commitments.clone();
+        let remaining: Remaining = Arc::new(move || Limits {
+            max_tokens: Some(1000 - pool.get().tokens),
+            ..Limits::NONE
+        });
+        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining);
+        let spawn = json!({"agent": "lead", "task": "budget", "model": "a/m", "thinking": "off",
+                           "budget": {"tokens": 200}});
+        let out = done(&tool, spawn, ctx(dir.path())).await;
+        assert!(!out.is_error, "{}", text(&out));
+        let id = waiting_id(&out);
+        let question = runs(&out)[0]["question"].clone();
+        assert!(
+            question.is_null() || question.to_string().contains("budget request"),
+            "{question}"
+        );
+        assert!(
+            r.registry()
+                .get(&id)
+                .unwrap()
+                .question
+                .unwrap()
+                .starts_with("budget request {\"tokens\":500}: need more"),
+        );
+        assert_eq!(commitments.get().tokens, 200, "the lead holds its 200 while it waits");
+
+        // A grant above what the parent has left is refused; the allocation stays.
+        let too_much = json!({"action": "budget", "id": id, "budget": {"tokens": 1100}});
+        let refused = done(&tool, too_much, ctx(dir.path())).await;
+        assert!(refused.is_error, "{}", text(&refused));
+        assert!(
+            text(&refused).contains("the parent has 800 tokens left"),
+            "{}",
+            text(&refused)
+        );
+        assert_eq!(r.registry().get(&id).unwrap().allocation.unwrap().max_tokens, Some(200));
+
+        // The grant: 1000 in all, the 800 the parent has left.
+        let grant = json!({"action": "budget", "id": id, "budget": {"tokens": 1000}});
+        let granted = done(&tool, grant, ctx(dir.path())).await;
+        assert!(!granted.is_error, "{}", text(&granted));
+        assert!(text(&granted).contains("Budget of"), "{}", text(&granted));
+        assert_eq!(
+            r.registry().get(&id).unwrap().allocation.unwrap().max_tokens,
+            Some(1000)
+        );
+
+        // Nothing is left for another child now: its default share is zero and it is refused.
+        let no_room = json!({"agent": "lead", "task": "hi", "model": "a/m", "thinking": "off"});
+        let refused = done(&tool, no_room, ctx(dir.path())).await;
+        assert!(refused.is_error, "{}", text(&refused));
+
+        // The reply revives the lead with the new allocation: its report comes back.
+        let reply = json!({"action": "reply", "id": id, "message": "granted"});
+        let resumed = done(&tool, reply, ctx(dir.path())).await;
+        assert!(!resumed.is_error, "{}", text(&resumed));
+        assert!(text(&resumed).contains("done: granted"), "{}", text(&resumed));
+        assert_eq!(r.registry().get(&id).unwrap().status, RunStatus::Done);
     }
 
     #[tokio::test]

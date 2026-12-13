@@ -24,7 +24,7 @@ use spidair_subagents::settings::Settings;
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 /// How long any single step of a run may take before the test fails.
-const TIMEOUT: Duration = Duration::from_mins(1);
+pub(super) const TIMEOUT: Duration = Duration::from_mins(1);
 /// The mock's answer to the prompt.
 const MOCK_TEXT: &str = "hello back";
 /// The prompt the runner sends.
@@ -32,22 +32,22 @@ const TASK: &str = "hi";
 /// The key of the models.json provider. Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
 /// The built-in Anthropic model.
-const MODEL: &str = "claude-sonnet-4-5";
+pub(super) const MODEL: &str = "claude-sonnet-4-5";
 /// Wrapper run as `sh -c SCRIPT <root> <spidair> <child args...>`: `$0` is the root dir, `$1` the binary.
 /// The child runs the interactive profile: these tests check the child's first request as the interactive run sends
 /// it (no workspace brief on the task, which a headless child would add).
-const WRAPPER: &str = r#"export HOME="$0/home" SPIDAIR_AGENT_DIR="$0/agent" SPIDAIR_PROFILE=interactive; unset ANTHROPIC_API_KEY ANTHROPIC_OAUTH_TOKEN; bin="$1"; shift; exec "$bin" "$@""#;
+pub(super) const WRAPPER: &str = r#"export HOME="$0/home" SPIDAIR_AGENT_DIR="$0/agent" SPIDAIR_PROFILE=interactive; unset ANTHROPIC_API_KEY ANTHROPIC_OAUTH_TOKEN; bin="$1"; shift; exec "$bin" "$@""#;
 
 /// Temporary directories and the runner for one test. Removed on drop.
-struct Env {
-    root: tempfile::TempDir,
-    cwd: PathBuf,
-    mock: MockAnthropic,
+pub(super) struct Env {
+    pub(super) root: tempfile::TempDir,
+    pub(super) cwd: PathBuf,
+    pub(super) mock: MockAnthropic,
 }
 
 impl Env {
     /// Starts the mock with `script` and writes the agent dir (models.json pointing at the mock, settings.json).
-    async fn new(script: Vec<Reply>) -> Self {
+    pub(super) async fn new(script: Vec<Reply>) -> Self {
         let root = tempfile::Builder::new().prefix("rpc-subagent-e2e").tempdir().unwrap();
         let (agent, cwd, home) = (
             root.path().join("agent"),
@@ -66,7 +66,12 @@ impl Env {
     }
 
     /// A runner at spawn depth `depth` whose children are this crate's `spidair` binary, run through the wrapper.
-    fn runner(&self, depth: u32) -> Arc<Runner> {
+    pub(super) fn runner(&self, depth: u32) -> Arc<Runner> {
+        self.runner_with_slots(depth, 0)
+    }
+
+    /// A runner at spawn depth `depth` with at most `max_active_runs` runs working at once (0: no cap).
+    pub(super) fn runner_with_slots(&self, depth: u32, max_active_runs: usize) -> Arc<Runner> {
         let bin = std::env::var_os("NEXTEST_BIN_EXE_spidair")
             .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_spidair")), PathBuf::from);
         let child_command = ["/bin/sh", "-c", WRAPPER, path_str(self.root.path()), path_str(&bin)]
@@ -74,13 +79,14 @@ impl Env {
             .to_vec();
         let settings = Settings {
             child_command,
+            max_active_runs,
             ..Settings::default()
         };
         Runner::new(settings, vec![], self.root.path().join("runs"), depth, None)
     }
 
     /// Launches the task "hi" as a delegate run and waits for its first segment.
-    async fn run_hi(&self, runner: &Arc<Runner>) -> (String, Segment) {
+    pub(super) async fn run_hi(&self, runner: &Arc<Runner>) -> (String, Segment) {
         let req = LaunchRequest {
             agent: None,
             task: TASK.into(),
@@ -88,6 +94,7 @@ impl Env {
             worktree: false,
             model: None,
             thinking: None,
+            budget: None,
         };
         let id = runner.launch(req).unwrap();
         let segment = tokio::time::timeout(TIMEOUT, runner.wait(&id)).await.unwrap().unwrap();
@@ -100,7 +107,7 @@ fn path_str(p: &Path) -> &str {
 }
 
 /// The text of every user message in a request body (plain string or text blocks).
-fn user_texts(body: &Value) -> Vec<String> {
+pub(super) fn user_texts(body: &Value) -> Vec<String> {
     let messages = body["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
     messages
         .iter()
@@ -125,10 +132,12 @@ fn event_types(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Children of this process that are zombies or still carry this test's root dir in their environment.
+/// Children of this process that belong to this test: the run's own child (`run_pids`, from the run's registry record)
+/// and any process still carrying this test's root dir in its environment. A zombie has no environment, so its pid must
+/// come from `run_pids`. Other tests' children are not counted: the tests of this binary share one process.
 /// Linux only: other unixes return nothing (the check is not run there).
 #[cfg(target_os = "linux")]
-fn leftover_children(root: &Path) -> Vec<u32> {
+fn leftover_children(root: &Path, run_pids: &[u32]) -> Vec<u32> {
     let me = std::process::id();
     let marker = root.as_os_str().as_encoded_bytes();
     let mut left = vec![];
@@ -143,15 +152,14 @@ fn leftover_children(root: &Path) -> Vec<u32> {
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        let state = fields.next();
-        let parent = fields.next().and_then(|p| p.parse::<u32>().ok());
+        // Fields after the command name: state, then the parent pid.
+        let parent = rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok());
         if parent != Some(me) {
             continue;
         }
         let environ = std::fs::read(entry.path().join("environ")).unwrap_or_default();
-        let ours = environ.windows(marker.len()).any(|w| w == marker);
-        if state == Some("Z") || ours {
+        let ours = run_pids.contains(&process) || environ.windows(marker.len()).any(|w| w == marker);
+        if ours {
             left.push(process);
         }
     }
@@ -202,11 +210,15 @@ async fn subagent_child_events_end_at_settled_and_the_child_is_reaped() {
 
     // The runner stops the child before it publishes the final segment, so it has exited and been reaped.
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        leftover_children(env.root.path()),
-        Vec::<u32>::new(),
-        "child left running or a zombie"
-    );
+    {
+        let run_pids: Vec<u32> = runner.registry().get(&id).and_then(|n| n.pid).into_iter().collect();
+        assert!(!run_pids.is_empty(), "the run recorded its child pid");
+        assert_eq!(
+            leftover_children(env.root.path(), &run_pids),
+            Vec::<u32>::new(),
+            "child left running or a zombie"
+        );
+    }
 }
 
 #[tokio::test]

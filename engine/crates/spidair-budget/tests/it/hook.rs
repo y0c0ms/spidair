@@ -192,6 +192,16 @@ async fn remaining_reports_what_a_child_may_use() {
 }
 
 #[tokio::test]
+async fn a_run_limit_set_while_running_is_the_one_checked_next() {
+    let (hook, _) = hook(tokens(100), Limits::NONE);
+    let agent = agent(&[40], &hook);
+    agent.prompt(UserMessage::new("one")).await;
+    hook.set_run(tokens(200));
+    // 41 tokens are spent (40 input, 1 output), so 159 are left of the new limit.
+    assert_eq!(hook.remaining(), tokens(159));
+}
+
+#[tokio::test]
 async fn tool_calling_responses_are_counted_per_response() {
     // Two responses that call tools and a final one: all three are metered, not only the final turn.
     let (hook, _) = hook(Limits::NONE, Limits::NONE);

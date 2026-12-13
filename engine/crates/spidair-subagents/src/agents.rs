@@ -398,9 +398,13 @@ mod tests {
     /// Committed copies of the repo's `config/agents` files. Read at run time from the package root (nextest and cargo
     /// set the test cwd there, also under `--workspace-remap`): a compile-time path would point outside `engine/`,
     /// which a Windows test copy does not have.
-    /// The agent files the repository ships (`config/agents`), not the frozen fixtures.
+    /// The agent files the repository ships (`config/agents`), not the frozen fixtures. cargo-mutants copies only `engine/`
+    /// for each mutant, so on the mutants runner the repository root comes from `SPIDAIR_HARNESS` (set by the workflow).
     fn shipped_agents() -> PathBuf {
-        std::env::current_dir().unwrap().join("../../../config/agents")
+        match std::env::var_os("SPIDAIR_HARNESS") {
+            Some(root) => PathBuf::from(root).join("config/agents"),
+            None => std::env::current_dir().unwrap().join("../../../config/agents"),
+        }
     }
 
     fn config_agents() -> PathBuf {

@@ -89,6 +89,11 @@ impl Provider for Anthropic {
             }
             (http, handler)
         });
+        let bearer = self.auth.bearer();
+        let built = built.map(|(mut http, handler)| {
+            http.bearer = bearer;
+            (http, handler)
+        });
         crate::http::start(&self.client, built, req.model, cancel)
     }
 }
