@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -27,10 +27,15 @@ pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
 /// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
 pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
 
-/// Swarm mode: decides the default depth limit.
+/// Environment variable with the depth limit of the tree the current child belongs to: the limit its parent had when it
+/// spawned the child (the session's swarm mode at that spawn). Unset in the top-level session.
+pub const LIMIT_ENV: &str = "SPIDAIR_SUBAGENT_LIMIT";
+
+/// Swarm mode of the config file (`subagents.mode`). `Lead` fixes the depth limit at 3; `Flat` leaves it to the
+/// session's swarm mode (see [`Settings::depth_limit_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// Children may not spawn children (depth limit 1).
+    /// The session's swarm mode decides: Simple (manager and workers, depth limit 2) or Leads (depth limit 3).
     #[default]
     Flat,
     /// Manager, leads and workers (depth limit 3).
@@ -114,13 +119,19 @@ impl Settings {
         }
     }
 
-    /// The spawn depth limit: `max_depth` when set, else 1 in flat mode and 3 in lead mode.
-    pub fn depth_limit(&self) -> u32 {
-        match (self.max_depth, self.mode) {
-            (0, Mode::Flat) => 1,
-            (0, Mode::Lead) => 3,
-            (n, _) => n,
+    /// The spawn depth limit when the session is in Leads mode (`leads`) or not: `max_depth` when set; else 3 in lead
+    /// mode and in Leads mode; else 2 in Simple mode (a manager at depth 1 starts workers at depth 2).
+    pub fn depth_limit_for(&self, leads: bool) -> u32 {
+        match (self.max_depth, self.mode, leads) {
+            (n, _, _) if n > 0 => n,
+            (_, Mode::Lead, _) | (_, Mode::Flat, true) => 3,
+            (_, Mode::Flat, false) => 2,
         }
+    }
+
+    /// The depth limit of a session in Simple mode: [`Settings::depth_limit_for`] with `leads` off.
+    pub fn depth_limit(&self) -> u32 {
+        self.depth_limit_for(false)
     }
 
     /// The time limit of a child run, `None` for no limit.
@@ -146,11 +157,26 @@ impl Settings {
     pub fn offered(&self, depth: u32) -> (bool, bool) {
         (depth < self.depth_limit(), depth > 0)
     }
+
+    /// The settings of a child process: when its parent set [`LIMIT_ENV`], that limit (the parent's swarm mode at the
+    /// spawn) replaces the limit this process's own config would give.
+    #[must_use]
+    pub fn with_inherited_limit(mut self) -> Self {
+        if let Some(limit) = parse_limit(std::env::var(LIMIT_ENV).ok().as_deref()) {
+            self.max_depth = limit;
+        }
+        self
+    }
 }
 
 /// The spawn depth of this process from [`DEPTH_ENV`]; 0 when unset or bad.
 pub fn depth_from_env() -> u32 {
     parse_depth(std::env::var(DEPTH_ENV).ok().as_deref())
+}
+
+/// A depth limit from its text: a positive integer; `None` when unset, empty, zero or not a number.
+fn parse_limit(v: Option<&str>) -> Option<u32> {
+    v?.trim().parse::<u32>().ok().filter(|n| *n > 0)
 }
 
 /// The limits of this child run from [`BUDGET_ENV`]: no limits when unset.
@@ -169,14 +195,17 @@ fn parse_depth(v: Option<&str>) -> u32 {
 #[derive(Debug)]
 pub struct Budget {
     depth: u32,
-    limit: u32,
+    settings: Settings,
+    /// The session's Leads flag. Read at every spawn: a switch of the swarm mode sets the limit of the children started
+    /// after it (see [`Budget::limit`]).
+    leads: Arc<AtomicBool>,
     cap: u32,
     spawned: AtomicU32,
     slots: Arc<Semaphore>,
 }
 
 impl Budget {
-    /// A budget for a process at spawn depth `depth`.
+    /// A budget for a process at spawn depth `depth`, in Simple mode until [`Budget::leads`] is set.
     pub fn new(settings: &Settings, depth: u32) -> Self {
         let permits = match settings.max_active_runs {
             0 => Semaphore::MAX_PERMITS,
@@ -184,17 +213,33 @@ impl Budget {
         };
         Self {
             depth,
-            limit: settings.depth_limit(),
+            settings: settings.clone(),
+            leads: Arc::new(AtomicBool::new(false)),
             cap: settings.max_spawns_per_session,
             spawned: AtomicU32::new(0),
             slots: Arc::new(Semaphore::new(permits)),
         }
     }
 
+    /// The session's Leads flag: store the swarm mode here when it switches.
+    pub fn leads(&self) -> &Arc<AtomicBool> {
+        &self.leads
+    }
+
+    /// The depth limit now, for the session's current swarm mode.
+    pub fn limit(&self) -> u32 {
+        self.settings.depth_limit_for(self.leads.load(Ordering::SeqCst))
+    }
+
+    /// Whether a process at spawn depth `depth` may start children now.
+    pub fn may_spawn(&self, depth: u32) -> bool {
+        depth < self.limit()
+    }
+
     /// Reserves `n` spawns, all or nothing. Fails at the depth limit or when the session cap would be exceeded.
     pub fn reserve(&self, n: u32) -> Result<()> {
-        if self.depth + 1 > self.limit {
-            return Err(Error::Budget(format!("depth limit {} reached", self.limit)));
+        if !self.may_spawn(self.depth) {
+            return Err(Error::Budget(format!("depth limit {} reached", self.limit())));
         }
         let cap = self.cap;
         let mut s = self.spawned.load(Ordering::SeqCst);
@@ -305,11 +350,42 @@ mod tests {
     #[test]
     fn depth_limit_by_mode_or_explicit() {
         let mut s = Settings::default();
-        assert_eq!(s.depth_limit(), 1);
+        assert_eq!(
+            s.depth_limit(),
+            2,
+            "Simple: a manager at depth 1 starts workers at depth 2"
+        );
+        assert_eq!(s.depth_limit_for(true), 3, "Leads mode, as the session sets it");
         s.mode = Mode::Lead;
         assert_eq!(s.depth_limit(), 3);
+        assert_eq!(s.depth_limit_for(false), 3, "lead mode fixes the limit");
         s.max_depth = 2;
         assert_eq!(s.depth_limit(), 2);
+        assert_eq!(s.depth_limit_for(true), 2, "an explicit limit wins over the swarm mode");
+    }
+
+    #[test]
+    fn the_limit_read_at_a_spawn_follows_the_leads_flag() {
+        let s = Settings::default();
+        let manager = Budget::new(&s, 1);
+        let worker = Budget::new(&s, 2);
+        assert!(manager.may_spawn(1), "a manager starts workers in Simple mode");
+        assert!(!worker.may_spawn(2), "a worker starts nothing in Simple mode");
+        let err = worker.reserve(1).unwrap_err();
+        assert!(err.to_string().contains("depth limit 2 reached"), "{err}");
+        worker.leads().store(true, Ordering::SeqCst);
+        assert_eq!(worker.limit(), 3);
+        worker
+            .reserve(1)
+            .expect("after a switch to Leads the worker's level may spawn");
+    }
+
+    #[test]
+    fn a_limit_from_the_environment_is_a_positive_number() {
+        assert_eq!(parse_limit(Some(" 3 ")), Some(3));
+        assert_eq!(parse_limit(Some("0")), None);
+        assert_eq!(parse_limit(Some("x")), None);
+        assert_eq!(parse_limit(None), None);
     }
 
     #[test]
@@ -351,9 +427,9 @@ mod tests {
         assert_eq!(b.depth(), 0);
         b.reserve(5).unwrap();
         assert_eq!(b.spawned(), 5);
-        let child = Budget::new(&s, 1);
+        let child = Budget::new(&s, 2);
         let err = child.reserve(1).unwrap_err();
-        assert!(err.to_string().contains("depth limit 1 reached"), "{err}");
+        assert!(err.to_string().contains("depth limit 2 reached"), "{err}");
         assert_eq!(child.spawned(), 0);
     }
 
@@ -449,7 +525,12 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(flat.offered(0), (true, false), "top level: spawn, no supervisor");
-        assert_eq!(flat.offered(1), (false, true), "flat child: at the limit");
+        assert_eq!(
+            flat.offered(1),
+            (true, true),
+            "Simple child (a manager): may spawn the workers"
+        );
+        assert_eq!(flat.offered(2), (false, true), "Simple worker: at the limit");
         assert_eq!(lead.offered(1), (true, true), "lead child may spawn");
         assert_eq!(lead.offered(3), (false, true), "at the lead limit");
         let capped = Settings {

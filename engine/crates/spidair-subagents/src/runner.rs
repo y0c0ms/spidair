@@ -10,6 +10,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use spidair_budget::Limits;
 use crate::agents;
 use crate::child::{Child, command_for};
 use crate::model::{AgentDef, ChildEvent, Error, Result, RunId, RunStatus, Segment, WorktreeInfo, child_model};
-use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, MCP_BROKER_ENV, RUN_ENV, Settings};
+use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RUN_ENV, Settings};
 use crate::tree::Registry;
 use crate::worktree;
 
@@ -104,13 +105,31 @@ fn spent_axis(limits: &Limits) -> Option<&'static str> {
     }
 }
 
-/// The environment of a child process: its spawn depth, its run id and its limits.
-fn spawn_env(depth: u32, id: &str, limits: &Limits) -> Vec<(String, String)> {
+/// The agent a child is started from: its definition, with one line added to its prompt when its level withholds
+/// `subagent` (the agent lists it, or uses the default set, but the child is at the depth limit). Without the line the
+/// missing tool looks like a mistake, and the child keeps trying to start workers.
+fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
+    let lists_subagent = def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"));
+    if may_spawn || !lists_subagent {
+        return def.clone();
+    }
+    let mut out = def.clone();
+    out.prompt = format!(
+        "{}\n\nYou cannot start subagents: this run is at the depth limit {limit} of the swarm, so the subagent tool is \
+         not offered. Do the work yourself with the tools you have.",
+        out.prompt
+    );
+    out
+}
+
+/// The environment of a child process: its spawn depth, its run id, its limits and the depth limit of its tree.
+fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(String, String)> {
     let budget = serde_json::to_string(limits).unwrap_or_default();
     vec![
         (DEPTH_ENV.to_owned(), depth.to_string()),
         (RUN_ENV.to_owned(), id.to_owned()),
         (BUDGET_ENV.to_owned(), budget),
+        (LIMIT_ENV.to_owned(), tree_limit.to_string()),
     ]
 }
 
@@ -229,6 +248,12 @@ impl Runner {
     /// The spawn budget. Callers reserve spawns before [`Runner::launch`]; launching does not.
     pub fn budget(&self) -> &Budget {
         &self.budget
+    }
+
+    /// The session's Leads flag (see [`Budget::leads`]): store the swarm mode here when it switches. The children
+    /// started after the switch get the depth limit of that mode.
+    pub fn swarm_leads(&self) -> &Arc<AtomicBool> {
+        self.budget.leads()
     }
 
     /// Registers a queued run without a parent budget (no limits from the parent); see [`Runner::launch_with`].
@@ -586,7 +611,7 @@ impl Runner {
     ) -> Result<Option<(Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>)>> {
         // The limits and ids first (see `spawn_env`), then the broker variable: empty when the hook gives none, an empty
         // one and not an inherited one.
-        let mut env = spawn_env(self.budget.depth() + 1, id, &run.limits);
+        let mut env = spawn_env(self.budget.depth() + 1, id, &run.limits, self.budget.limit());
         env.push((MCP_BROKER_ENV.to_owned(), String::new()));
         // A child's turns come seconds apart: the 5 min prompt cache, whatever the parent's (1 h writes cost 2x).
         env.push(("PI_CACHE_RETENTION".to_owned(), "short".to_owned()));
@@ -609,9 +634,14 @@ impl Runner {
             Some(&run.def),
             self.settings.default_model.as_deref(),
         );
+        let def = prompt_for_level(
+            &run.def,
+            self.budget.may_spawn(self.budget.depth() + 1),
+            self.budget.limit(),
+        );
         let cmd = command_for(
             &self.settings.child_command,
-            &run.def,
+            &def,
             model,
             run.thinking,
             cwd,
@@ -924,6 +954,32 @@ mod tests {
         assert!(matches!(r.child_limits("run-00000000"), Err(Error::UnknownRun(_))));
     }
 
+    /// A child whose level withholds `subagent` is told so; one that may spawn, or lists no `subagent`, keeps its prompt.
+    #[test]
+    fn a_child_at_the_limit_is_told_that_subagent_is_withheld() {
+        let def = AgentDef {
+            name: "worker".into(),
+            prompt: "You work.".into(),
+            tools: Some(vec!["read".into(), "subagent".into()]),
+            ..AgentDef::default()
+        };
+        let at_limit = prompt_for_level(&def, false, 2);
+        assert!(at_limit.prompt.starts_with("You work."), "{}", at_limit.prompt);
+        assert!(at_limit.prompt.contains("depth limit 2"), "{}", at_limit.prompt);
+        assert_eq!(prompt_for_level(&def, true, 2).prompt, "You work.");
+        let no_subagent = AgentDef {
+            tools: Some(vec!["read".into()]),
+            ..def.clone()
+        };
+        assert_eq!(prompt_for_level(&no_subagent, false, 2).prompt, "You work.");
+        let default_set = AgentDef { tools: None, ..def };
+        assert!(
+            prompt_for_level(&default_set, false, 2)
+                .prompt
+                .contains("cannot start subagents")
+        );
+    }
+
     #[test]
     fn spawn_env_carries_the_child_limits() {
         let limits = Limits {
@@ -931,13 +987,14 @@ mod tests {
             max_tokens: None,
             max_cost_usd: Some(0.25),
         };
-        let env = spawn_env(3, "run-0000000a", &limits);
+        let env = spawn_env(3, "run-0000000a", &limits, 2);
         assert_eq!(env[0], (DEPTH_ENV.to_owned(), "3".to_owned()));
         assert_eq!(env[1], (RUN_ENV.to_owned(), "run-0000000a".to_owned()));
         assert_eq!(env[2].0, BUDGET_ENV);
         let back: Limits = serde_json::from_str(&env[2].1).unwrap();
         assert_eq!(back, limits);
-        let none: Limits = serde_json::from_str(&spawn_env(1, "r", &Limits::NONE)[2].1).unwrap();
+        assert_eq!(env[3], (LIMIT_ENV.to_owned(), "2".to_owned()));
+        let none: Limits = serde_json::from_str(&spawn_env(1, "r", &Limits::NONE, 2)[2].1).unwrap();
         assert_eq!(none, Limits::NONE);
     }
 

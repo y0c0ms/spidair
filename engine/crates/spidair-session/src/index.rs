@@ -284,17 +284,24 @@ pub(crate) fn scan_file(file: &mut File, from: u64) -> Result<Scan> {
         }
         let complete = line.last() == Some(&b'\n');
         let body = if complete { &line[..line.len() - 1] } else { &line[..] };
+        let mut entry = false;
         match parse_line(body, off) {
             Some(Line::Header(h)) if out.header.is_none() && out.records.is_empty() => out.header = Some(*h),
-            Some(Line::Entry(r)) => out.records.push(r),
+            Some(Line::Entry(r)) => {
+                out.records.push(r);
+                entry = true;
+            }
             Some(Line::Garbage) if complete => out.garbage += 1,
             Some(Line::Unknown) if complete => out.unknown += 1,
             _ => {}
         }
         off += n;
-        if complete {
+        // A whole entry whose newline was cut off is complete: it is kept and covered, and the next append seals its
+        // line. Anything else unterminated is a torn write, covered by nothing until its newline is written.
+        if complete || entry {
             out.covered = off;
-        } else {
+        }
+        if !complete {
             out.partial = true;
         }
     }
@@ -526,25 +533,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
         let complete = format!("{HEADER}\n{INBOX}\n");
-        // A cut-off line is garbage; a whole JSON object without its newline is unknown. Neither is counted yet.
+        // A cut-off line is garbage; a whole JSON object that is not an entry is unknown. Neither is counted yet.
         for torn in [r#"{"type":"inbox","id":"i2""#, r#"{"foo":1}"#] {
             fs::write(&path, format!("{complete}{torn}")).unwrap();
             let scan = scan(&path, 0).unwrap();
             assert_eq!((scan.garbage, scan.unknown), (0, 0), "{torn}");
+            assert_eq!(scan.records.len(), 1, "{torn}: only the complete entry is indexed");
             assert!(scan.partial, "{torn}");
             assert_eq!(scan.covered, complete.len() as u64, "{torn}");
         }
-        fs::write(&path, format!("{complete}{}", r#"{"type":"inbox","id":"i2"}"#)).unwrap();
+    }
+
+    #[test]
+    fn a_whole_entry_whose_newline_was_cut_off_is_counted_and_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let complete = format!("{HEADER}\n{INBOX}\n");
+        let text = format!("{complete}{}", r#"{"type":"inbox","id":"i2"}"#);
+        fs::write(&path, &text).unwrap();
         let scan = scan(&path, 0).unwrap();
-        let [_, torn] = scan.records.as_slice() else {
+        let [_, last] = scan.records.as_slice() else {
             panic!("two entries: {:?}", scan.records);
         };
         assert_eq!(
-            torn.off,
+            last.off,
             complete.len() as u64,
-            "the unterminated entry starts where coverage stops"
+            "the unterminated entry starts where the complete ones end"
         );
-        assert_eq!(scan.covered, complete.len() as u64);
+        assert_eq!(
+            scan.covered,
+            text.len() as u64,
+            "its bytes are covered: the index can hold the record"
+        );
+        assert!(scan.partial, "the next append starts a newline first");
     }
 
     #[test]

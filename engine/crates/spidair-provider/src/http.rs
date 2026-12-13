@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -10,7 +11,7 @@ use reqwest::{Client, Response};
 use spidair_types::{AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, StopReason, Usage};
 use tokio::sync::mpsc;
 
-use crate::convert::calculate_cost;
+use crate::convert::{calculate_cost, compat_secs};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::stats::{CacheTicket, CacheUsage};
 
@@ -20,9 +21,60 @@ pub const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
-/// Longest silence of a model request (no response head, or no bytes of the body) before it fails as stalled. A local
-/// model prefills a long context before its first token, so this is minutes; a retryable failure, as a dropped connection.
+/// Longest silence within a model response's body (no bytes for this long) before the request fails as stalled, for every
+/// provider; a retryable failure, as a dropped connection. `idleTimeoutSecs` in the provider's `compat` sets it.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
+/// Longest wait for a cloud endpoint's response head. `responseTimeoutSecs` in the provider's `compat` sets it.
+const CLOUD_RESPONSE_TIMEOUT: Duration = Duration::from_mins(5);
+/// Longest wait for a local OpenAI-compatible endpoint's response head (llama-swap on the LAN): a cold model load and a
+/// long prefill come before the first byte.
+const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
+
+/// The silence one model request may have: the wait for its response head, and the gap allowed between the bytes of
+/// its body (see [`StreamLimits::for_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamLimits {
+    pub(crate) head: Duration,
+    pub(crate) idle: Duration,
+}
+
+impl StreamLimits {
+    /// The limits of a request to `url` for `model`. A local endpoint of the OpenAI-compatible API (loopback, private LAN
+    /// address or `localhost`) waits [`LOCAL_RESPONSE_TIMEOUT`] for its head; any other waits [`CLOUD_RESPONSE_TIMEOUT`].
+    /// The provider's `compat` keys `responseTimeoutSecs` and `idleTimeoutSecs` replace the defaults.
+    pub(crate) fn for_request(model: &Model, url: &str) -> Self {
+        let local = model.api == "openai-completions" && is_local_endpoint(url);
+        let head_default = if local {
+            LOCAL_RESPONSE_TIMEOUT
+        } else {
+            CLOUD_RESPONSE_TIMEOUT
+        };
+        Self {
+            head: compat_secs(model, "responseTimeoutSecs").unwrap_or(head_default),
+            idle: compat_secs(model, "idleTimeoutSecs").unwrap_or(STREAM_IDLE_TIMEOUT),
+        }
+    }
+}
+
+/// True when `url` names `localhost`, or a loopback or private (LAN) IP address. A host name that resolves to a LAN address
+/// is not local: its provider sets `responseTimeoutSecs` instead.
+fn is_local_endpoint(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
 
 /// One HTTP request of a model API.
 #[derive(Debug)]
@@ -207,15 +259,8 @@ pub(crate) fn start<H: Handler + 'static>(
     let (tx, rx) = mpsc::channel(64);
     match built {
         Ok((req, handler)) => {
-            tokio::spawn(run(
-                client.clone(),
-                req,
-                handler,
-                model,
-                cancel,
-                tx,
-                STREAM_IDLE_TIMEOUT,
-            ));
+            let limits = StreamLimits::for_request(&model, &req.url);
+            tokio::spawn(run(client.clone(), req, handler, model, cancel, tx, limits));
         }
         Err(e) => {
             let mut message = AssistantAccumulator::new(&model).into_message();
@@ -231,11 +276,11 @@ pub(crate) fn start<H: Handler + 'static>(
     rx
 }
 
-/// Runs `req`, streaming its events into `tx`; ends with one `Done` or `Error`. `idle` is the longest silence allowed
-/// (see [`STREAM_IDLE_TIMEOUT`]).
+/// Runs `req`, streaming its events into `tx`; ends with one `Done` or `Error`. `limits` are the longest silences allowed
+/// (see [`StreamLimits`]).
 #[expect(
     clippy::too_many_arguments,
-    reason = "the request driver's inputs; idle is the one tests vary"
+    reason = "the request driver's inputs; limits is the one tests vary"
 )]
 pub(crate) async fn run(
     client: Client,
@@ -244,13 +289,13 @@ pub(crate) async fn run(
     model: Model,
     cancel: CancelToken,
     tx: mpsc::Sender<AssistantEvent>,
-    idle: Duration,
+    limits: StreamLimits,
 ) {
     let mut cx = Cx::new(&model);
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Some(Fail::aborted())),
-        r = stream(&client, &mut req, &mut handler, &mut cx, &tx, idle) => r,
+        r = stream(&client, &mut req, &mut handler, &mut cx, &tx, limits) => r,
     };
     // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).
     if let Some(ticket) = req.cache.take() {
@@ -296,16 +341,16 @@ async fn stream(
     handler: &mut impl Handler,
     cx: &mut Cx,
     tx: &mpsc::Sender<AssistantEvent>,
-    idle: Duration,
+    limits: StreamLimits,
 ) -> Result<(), Option<Fail>> {
-    let mut resp = send(client, req, idle).await?;
+    let mut resp = send(client, req, limits.head).await?;
     cx.emit(AssistantEvent::Start);
     flush(cx, tx).await?;
     let mut sse = SseDecoder::default();
     loop {
-        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+        let chunk = match tokio::time::timeout(limits.idle, resp.chunk()).await {
             Ok(read) => read.map_err(|e| Fail::network(&e))?,
-            Err(_) => return Err(Some(Fail::stalled(idle))),
+            Err(_) => return Err(Some(Fail::stalled(limits.idle))),
         };
         let Some(chunk) = chunk else { break };
         for ev in sse.push(&chunk) {
@@ -329,12 +374,12 @@ async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Opt
 
 /// Sends `req`, retrying retryable failures up to [`MAX_RETRIES`] times with backoff (or the server's
 /// `retry-after`). A failed response first goes to the request's [`OnReject`] hook, which may replace `req`; that is
-/// not a retry.
-async fn send(client: &Client, req: &mut HttpRequest, idle: Duration) -> Result<Response, Fail> {
+/// not a retry. `head` is the longest wait for the response head of each attempt.
+async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<Response, Fail> {
     let mut attempt = 0;
     loop {
         let sent = tokio::time::timeout(
-            idle,
+            head,
             client
                 .post(&req.url)
                 .headers(req.headers.clone())
@@ -343,7 +388,7 @@ async fn send(client: &Client, req: &mut HttpRequest, idle: Duration) -> Result<
         )
         .await;
         let fail = match sent {
-            Err(_) => Fail::stalled(idle),
+            Err(_) => Fail::stalled(head),
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
             Ok(Ok(resp)) => {
                 let (status, body, fail) = http_failure(resp).await;
@@ -636,7 +681,7 @@ mod stall_tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
-    use super::{Cx, Handler, HttpRequest, run};
+    use super::{Cx, Handler, HttpRequest, StreamLimits, run};
     use crate::sse::SseEvent;
 
     /// Accepts every event and the end of the body.
@@ -696,8 +741,8 @@ mod stall_tests {
         tokio::time::sleep(Duration::from_mins(10)).await;
     }
 
-    /// Runs one request to its end against `url` with the given idle limit; returns every event sent.
-    async fn run_to_end(url: String, idle: Duration) -> Vec<AssistantEvent> {
+    /// Runs one request to its end against `url` with the given limits; returns every event sent.
+    async fn run_to_end(url: String, limits: StreamLimits) -> Vec<AssistantEvent> {
         let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
         let (tx, mut rx) = mpsc::channel(64);
         run(
@@ -707,7 +752,7 @@ mod stall_tests {
             Model::default(),
             CancelToken::new(),
             tx,
-            idle,
+            limits,
         )
         .await;
         let mut events = Vec::new();
@@ -725,7 +770,7 @@ mod stall_tests {
             Duration::from_mins(10),
         )
         .await;
-        let events = run_to_end(url, Duration::from_millis(400)).await;
+        let events = run_to_end(url, both(Duration::from_millis(400))).await;
         assert!(
             events.iter().any(|ev| matches!(ev, AssistantEvent::Start)),
             "the head arrived, so the stream started"
@@ -748,7 +793,7 @@ mod stall_tests {
             Duration::ZERO,
         )
         .await;
-        let events = run_to_end(url, Duration::from_millis(600)).await;
+        let events = run_to_end(url, both(Duration::from_millis(600))).await;
         assert!(
             matches!(events.last(), Some(AssistantEvent::Done { .. })),
             "each gap is shorter than the idle limit, so the stream ends normally: {:?}",
@@ -759,7 +804,7 @@ mod stall_tests {
     #[tokio::test]
     async fn a_request_with_no_response_is_retried_then_ends_as_a_stall() {
         let url = silent_server().await;
-        let events = run_to_end(url, Duration::from_millis(100)).await;
+        let events = run_to_end(url, both(Duration::from_millis(100))).await;
         match events.last() {
             Some(AssistantEvent::Error { message, retryable, .. }) => {
                 assert!(retryable);
@@ -768,5 +813,90 @@ mod stall_tests {
             }
             other => panic!("expected an error after the retries, got {other:?}"),
         }
+    }
+
+    /// A model of `api` with the `compat` switches given (provider-level `compat` is what a models.json entry sets).
+    fn model(api: &str, compat: Option<serde_json::Value>) -> Model {
+        Model {
+            api: api.to_owned(),
+            compat,
+            ..Model::default()
+        }
+    }
+
+    fn both(idle: Duration) -> StreamLimits {
+        StreamLimits { head: idle, idle }
+    }
+
+    #[test]
+    fn a_local_openai_compatible_endpoint_waits_fifteen_minutes_for_its_head() {
+        let local = model("openai-completions", None);
+        for url in [
+            "http://10.0.0.5:8080/v1/chat/completions",
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://localhost:8080/v1/chat/completions",
+            "http://[::1]:8080/v1/chat/completions",
+        ] {
+            assert_eq!(
+                StreamLimits::for_request(&local, url),
+                StreamLimits {
+                    head: Duration::from_mins(15),
+                    idle: Duration::from_mins(5),
+                },
+                "{url}"
+            );
+        }
+        assert_eq!(
+            StreamLimits::for_request(&local, "https://api.openai.com/v1/chat/completions"),
+            both(Duration::from_mins(5)),
+            "a cloud endpoint keeps the five-minute head limit"
+        );
+        assert_eq!(
+            StreamLimits::for_request(&model("anthropic-messages", None), "http://10.0.0.5:8080/v1/messages"),
+            both(Duration::from_mins(5)),
+            "the local default is for OpenAI-compatible APIs"
+        );
+    }
+
+    #[test]
+    fn compat_sets_a_providers_limits_and_a_bad_value_keeps_the_default() {
+        let set = model(
+            "openai-completions",
+            Some(json!({"responseTimeoutSecs": 600, "idleTimeoutSecs": 42})),
+        );
+        assert_eq!(
+            StreamLimits::for_request(&set, "http://10.0.0.5:8080/v1/chat/completions"),
+            StreamLimits {
+                head: Duration::from_mins(10),
+                idle: Duration::from_secs(42),
+            }
+        );
+        let bad = model(
+            "openai-completions",
+            Some(json!({"responseTimeoutSecs": 0, "idleTimeoutSecs": "soon"})),
+        );
+        assert_eq!(
+            StreamLimits::for_request(&bad, "https://api.example.com/v1/chat/completions"),
+            both(Duration::from_mins(5)),
+            "zero and non-numbers are not limits"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_response_head_wait_has_its_own_limit_apart_from_the_body_idle_limit() {
+        let url = silent_server().await;
+        let limits = StreamLimits {
+            head: Duration::from_millis(100),
+            idle: Duration::from_mins(10),
+        };
+        // The head limit ends the wait at once; a wait on the body limit would run past this bound.
+        let events = tokio::time::timeout(Duration::from_secs(5), run_to_end(url, limits))
+            .await
+            .expect("the head limit, not the body limit, ends the silent request");
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { message, .. })
+                if message.error_message.as_deref().unwrap_or_default().contains("stalled")),
+            "{events:?}"
+        );
     }
 }

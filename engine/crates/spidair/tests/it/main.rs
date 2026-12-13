@@ -45,6 +45,8 @@ mod local_core_adapter;
 mod login_external_pty;
 mod mcp_e2e;
 mod models_dev_auto_pty;
+mod night_sessions_truncate;
+mod night_subagents_hierarchy;
 mod operator_replay;
 mod panel_host;
 mod paste_file_pty;

@@ -153,8 +153,9 @@ async fn spidair_config_wins_over_the_repo_config() {
     let repo = Repo::new(Some(&lead())).await;
     let flat = repo.path("flat.json");
     std::fs::write(&flat, json!({"subagents": {"mode": "flat"}}).to_string()).unwrap();
+    // Depth 2: a Simple worker is at the limit, a lead-mode worker is not.
     let tools = repo
-        .tools_at_depth("1", &[("SPIDAIR_CONFIG", flat.to_str().unwrap())])
+        .tools_at_depth("2", &[("SPIDAIR_CONFIG", flat.to_str().unwrap())])
         .await;
     assert!(!tools.contains(&"subagent".to_owned()), "flat named by env: {tools:?}");
     assert!(tools.contains(&"contact_supervisor".to_owned()), "{tools:?}");
@@ -163,7 +164,8 @@ async fn spidair_config_wins_over_the_repo_config() {
 #[tokio::test]
 async fn no_config_anywhere_gives_the_flat_defaults() {
     let repo = Repo::new(None).await;
-    let tools = repo.tools_at_depth("1", &[]).await;
+    // Simple mode (no config): a depth-1 manager may start workers; a depth-2 worker may not.
+    let tools = repo.tools_at_depth("2", &[]).await;
     assert!(!tools.contains(&"subagent".to_owned()), "{tools:?}");
     assert!(tools.contains(&"contact_supervisor".to_owned()), "{tools:?}");
 }

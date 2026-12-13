@@ -672,6 +672,47 @@ fn an_inbox_entry_an_older_build_does_not_know_stays_a_writable_tree_node() {
     assert_eq!(reopened.build_context().unwrap().messages.len(), 3);
 }
 
+/// A power cut, or a write cut right before its newline, leaves the last entry as whole JSON with no newline. The entry
+/// is complete, so it is kept: the session opens with it, its context is built from it, and the next append seals the
+/// newline and reads every entry back.
+#[test]
+fn an_entry_whose_newline_was_cut_off_resumes_and_is_kept() {
+    let path = temp_file("unterminated_entry");
+    let mut text = serde_json::to_string(&header()).unwrap();
+    text.push('\n');
+    text.push_str(&user_entry("u1", None, "one").to_string());
+    text.push('\n');
+    text.push_str(&user_entry("u2", Some("u1"), "two").to_string());
+    fs::write(&path, &text).unwrap();
+
+    let mut session = Session::open(&path).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(texts(&session), ["one", "two"], "the unterminated entry is kept");
+    session.append_message(user("three")).expect("append after the cut");
+    drop(session);
+
+    let reopened = Session::open(&path).unwrap();
+    assert_eq!(texts(&reopened), ["one", "two", "three"], "the sealed entry reads back");
+}
+
+/// A write cut inside a multi-byte character of the first prompt leaves a line that is not UTF-8. The session's label (its
+/// first user message) skips that line, as it skips any other garbage, and reads the next user message.
+#[test]
+fn a_first_prompt_cut_inside_a_character_does_not_break_the_label() {
+    let path = temp_file("label_torn_utf8");
+    let mut bytes = serde_json::to_string(&header()).unwrap().into_bytes();
+    bytes.push(b'\n');
+    // The first prompt, cut after the first byte of "\u{e9}" (0xC3 without its continuation byte), and no newline.
+    bytes.extend_from_slice(br#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-13T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"ok "#);
+    bytes.push(0xC3);
+    bytes.push(b'\n');
+    bytes.extend_from_slice(user_entry("u2", Some("u1"), "the next prompt").to_string().as_bytes());
+    bytes.push(b'\n');
+    fs::write(&path, &bytes).unwrap();
+
+    let first = Session::first_user_text(&path).unwrap_or_else(|e| panic!("the label fails: {e}"));
+    assert_eq!(first.as_deref(), Some("the next prompt"));
+}
+
 /// A power cut on a journalling filesystem can leave a run of NUL bytes where the last append was (the blocks were
 /// allocated, the data was not written). The session opens with every entry before the run, the run is not an entry,
 /// and the next append seals it with a newline: no earlier line is lost, and the NULs stay in the file as written.

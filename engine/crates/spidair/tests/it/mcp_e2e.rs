@@ -84,8 +84,10 @@ fn tool_use(name: &str, input: Value) -> Reply {
 }
 
 /// Whether the request is the parent's: it offers the dispatcher or the subagent tool.
-fn is_parent(names: &[String]) -> bool {
-    names.iter().any(|t| t == "use_tool" || t == "subagent")
+/// The top session's request: its first user message is the prompt the test gave it. A tool list cannot tell it from a
+/// child's: a child that may spawn (Simple mode, a depth-1 agent) offers `subagent` too.
+fn is_parent(body: &Value) -> bool {
+    crate::support::mock::first_user_text(body) == "delegate this"
 }
 
 /// Calls `name` the way the request allows: directly when it is declared, else through `use_tool` (a dormant MCP
@@ -146,7 +148,7 @@ async fn subagent_reaches_servers_only_through_its_parents_broker_and_only_when_
     let env = Env::new(
         |body| {
             let names = tool_names(body);
-            if is_parent(&names) {
+            if is_parent(body) {
                 return match results(body) {
                     0 => call_tool(&names, "subagent", json!({"agent": "echoer", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "echo it"})),
                     1 => call_tool(&names, "subagent", json!({"agent": "plain", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "plain task"})),
@@ -181,7 +183,7 @@ async fn subagent_reaches_servers_only_through_its_parents_broker_and_only_when_
     let out = env.spidair_with(&["-p", "--no-session", "delegate this"], INTERACTIVE);
     assert!(out.success, "{}\n{}", out.stdout, out.stderr);
     let requests = env.mock.requests();
-    let parent_last = requests.iter().rfind(|r| is_parent(&tool_names(r))).unwrap();
+    let parent_last = requests.iter().rfind(|r| is_parent(r)).unwrap();
     assert!(
         has_result_with(parent_last, "echo done"),
         "the echoer's report reached the parent"
@@ -190,7 +192,7 @@ async fn subagent_reaches_servers_only_through_its_parents_broker_and_only_when_
         .iter()
         .filter(|r| {
             let n = tool_names(r);
-            !is_parent(&n) && n.contains(&"mcp__fake__echo".to_owned())
+            !is_parent(r) && n.contains(&"mcp__fake__echo".to_owned())
         })
         .collect();
     assert!(
@@ -205,7 +207,7 @@ async fn subagent_reaches_servers_only_through_its_parents_broker_and_only_when_
         .iter()
         .filter(|r| {
             let n = tool_names(r);
-            !is_parent(&n) && !n.iter().any(|t| t.starts_with("mcp__"))
+            !is_parent(r) && !n.iter().any(|t| t.starts_with("mcp__"))
         })
         .collect();
     assert!(!plain.is_empty(), "the plain child ran with no MCP tool offered");

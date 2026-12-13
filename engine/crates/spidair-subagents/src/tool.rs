@@ -469,6 +469,10 @@ impl SubagentTool {
 
     /// `- name: description`, with the aliases it also answers to, and its tools and model when `detailed`.
     fn agent_list(&self, detailed: bool) -> String {
+        // An agent started now runs one level down: when that level may not spawn, `subagent` is not listed for it, as
+        // the child would not be offered it.
+        let budget = self.runner.budget();
+        let child_spawns = budget.may_spawn(budget.depth() + 1);
         let mut out = String::new();
         for a in self.runner.agents() {
             let _ = write!(out, "- {}: {}", a.name, a.description);
@@ -477,7 +481,10 @@ impl SubagentTool {
                 notes.push(format!("aliases: {}", a.aliases.join(", ")));
             }
             if detailed {
-                let tools = a.tools.as_ref().map_or_else(|| "default".to_owned(), |t| t.join(", "));
+                let tools = a
+                    .tools
+                    .as_ref()
+                    .map_or_else(|| "default".to_owned(), |t| listed_tools(t, child_spawns));
                 let model = a.model.as_deref().unwrap_or("default");
                 notes.push(format!("tools: {tools}"));
                 notes.push(format!("model: {model}"));
@@ -489,6 +496,16 @@ impl SubagentTool {
         }
         out
     }
+}
+
+/// The tool names an agent is listed with: `subagent` is left out when the agent's level may not spawn.
+fn listed_tools(tools: &[String], may_spawn: bool) -> String {
+    tools
+        .iter()
+        .filter(|name| may_spawn || name.as_str() != "subagent")
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The `model` property of a spawn: an enum of the subagent-marked models when there are any (the model sees only
@@ -1586,6 +1603,54 @@ mod tests {
         .await;
         assert!(!out.is_error, "{}", text(&out));
         assert!(text(&out).contains("done: again"), "{}", text(&out));
+    }
+
+    /// The `action=list` text of a tool whose runner sits at spawn depth `depth`.
+    async fn list_at(runner: Arc<Runner>, dir: &Path) -> String {
+        let tool = SubagentTool::new(runner);
+        text(&done(&tool, json!({"action": "list"}), ctx(dir)).await)
+    }
+
+    /// A manager that lists `subagent` is shown with it only where its children may spawn: at the top (its workers are
+    /// at depth 1) in Simple mode, and at depth 1 once the session is in Leads mode, where a worker is at depth 2 and
+    /// the limit is 3. At depth 1 in Simple mode its workers would be at depth 2 = the limit, so the list leaves
+    /// `subagent` out of the manager.
+    #[tokio::test]
+    async fn the_agent_list_leaves_subagent_out_of_a_level_that_may_not_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = AgentDef {
+            name: "manager".into(),
+            description: "Starts workers".into(),
+            tools: Some(vec!["read".into(), "subagent".into()]),
+            model: Some("a/m".into()),
+            ..AgentDef::default()
+        };
+        let settings = Settings {
+            child_command: fake_program("rpc"),
+            ..Settings::default()
+        };
+        let runs = dir.path().join("runs");
+        let top = Runner::new(settings.clone(), vec![manager.clone()], runs.clone(), 0, None);
+        let list = list_at(top, dir.path()).await;
+        assert!(
+            list.contains("- manager: Starts workers (tools: read, subagent; model: a/m)"),
+            "{list}"
+        );
+
+        let at_depth_one = Runner::new(settings, vec![manager], runs, 1, None);
+        let simple = list_at(Arc::clone(&at_depth_one), dir.path()).await;
+        assert!(
+            simple.contains("- manager: Starts workers (tools: read; model: a/m)"),
+            "{simple}"
+        );
+        assert!(!simple.contains("read, subagent"), "{simple}");
+
+        at_depth_one.swarm_leads().store(true, Ordering::SeqCst);
+        let leads = list_at(at_depth_one, dir.path()).await;
+        assert!(
+            leads.contains("- manager: Starts workers (tools: read, subagent; model: a/m)"),
+            "{leads}"
+        );
     }
 
     #[tokio::test]
