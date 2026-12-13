@@ -9,9 +9,11 @@ pub(crate) mod resume;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -173,16 +175,8 @@ impl Env {
         std::fs::write(self.agent_dir.join("agents").join(format!("{name}.md")), md).unwrap();
     }
 
-    /// Runs the `spidair` binary in the repo with `args` and the test home, and waits for it (at most [`TIMEOUT`]).
-    /// The Anthropic key variables are removed so only the mock is reachable.
-    pub(crate) fn spidair(&self, args: &[&str]) -> Finished {
-        self.spidair_with(args, &[])
-    }
-
-    /// [`Env::spidair`] with extra environment variables (`SPIDAIR_PROFILE` for a test that names its profile). The
-    /// profile variable is removed first, so a run never inherits the profile of the test runner's shell.
-    #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
-    pub(crate) fn spidair_with(&self, args: &[&str], vars: &[(&str, &str)]) -> Finished {
+    /// The command of a `spidair` run with `args` and `vars` in the test home (not spawned).
+    fn command(&self, args: &[&str], vars: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(
             &*std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()),
         );
@@ -194,13 +188,25 @@ impl Env {
             .env("SPIDAIR_CONFIG", &self.config)
             .env_remove("SPIDAIR_PROFILE")
             .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("ANTHROPIC_OAUTH_TOKEN")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env_remove("ANTHROPIC_OAUTH_TOKEN");
         for (k, v) in vars {
             cmd.env(k, v);
         }
+        cmd
+    }
+
+    /// Runs the `spidair` binary in the repo with `args` and the test home, and waits for it (at most [`TIMEOUT`]).
+    /// The Anthropic key variables are removed so only the mock is reachable.
+    pub(crate) fn spidair(&self, args: &[&str]) -> Finished {
+        self.spidair_with(args, &[])
+    }
+
+    /// [`Env::spidair`] with extra environment variables (`SPIDAIR_PROFILE` for a test that names its profile). The
+    /// profile variable is removed first, so a run never inherits the profile of the test runner's shell.
+    #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
+    pub(crate) fn spidair_with(&self, args: &[&str], vars: &[(&str, &str)]) -> Finished {
+        let mut cmd = self.command(args, vars);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
@@ -225,6 +231,51 @@ impl Env {
         }
     }
 
+    /// Runs the `spidair` binary in rpc mode with `args` and `vars`: sends `prompt` as one prompt on stdin, waits for the
+    /// run to settle (`agent_settled` on stdout), closes stdin and waits for the exit (at most [`TIMEOUT`]). `stdout` is
+    /// every protocol line the process wrote.
+    #[expect(clippy::unwrap_used, reason = "test helper: a failure should fail the test loudly")]
+    pub(crate) fn spidair_rpc(&self, args: &[&str], vars: &[(&str, &str)], prompt: &str) -> Finished {
+        let mut cmd = self.command(args, vars);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!({"type": "prompt", "message": prompt})).unwrap();
+        stdin.flush().unwrap();
+        let out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        let settled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&settled);
+        let out_reader = thread::spawn(move || collect_protocol_lines(out, &seen));
+        let err_reader = thread::spawn(move || read_all(&mut err));
+        let deadline = Instant::now() + TIMEOUT;
+        while !settled.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("spidair {args:?} did not settle within {TIMEOUT:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(stdin);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("spidair {args:?} did not exit within {TIMEOUT:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        Finished {
+            success: status.success(),
+            stdout: out_reader.join().unwrap(),
+            stderr: err_reader.join().unwrap(),
+        }
+    }
+
     /// Processes still carrying this test's home in their environment (its children, if they were not reaped or
     /// stopped). Waits up to three seconds for them to go away. Linux only; other systems return nothing.
     pub(crate) fn leftover_processes(&self) -> Vec<u32> {
@@ -238,6 +289,20 @@ impl Env {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The text of every line `out` writes (read to its end), each followed by a newline. `seen` is set when a line is the
+/// `agent_settled` event of an rpc run.
+fn collect_protocol_lines(out: impl Read, seen: &AtomicBool) -> String {
+    let mut lines = String::new();
+    for line in BufReader::new(out).lines().map_while(Result::ok) {
+        if line.contains("\"agent_settled\"") {
+            seen.store(true, Ordering::SeqCst);
+        }
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    lines
 }
 
 fn read_all(r: &mut impl Read) -> String {

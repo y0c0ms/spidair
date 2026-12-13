@@ -153,6 +153,22 @@ fn a_restore_cut_short_is_run_again_without_a_conflict() {
     assert_eq!(cp.list().len(), 1, "the restored turns are dropped");
 }
 
+/// A power cut can leave a turn's manifest empty (written, not flushed). That turn is lost, but the store must still open
+/// and restore the other turns: an unreadable manifest used to turn the checkpoints off for the whole session.
+#[test]
+fn an_empty_turn_manifest_from_a_power_cut_does_not_stop_the_store() {
+    let fx = Fixture::new();
+    let cp = three_turns(&fx);
+    drop(cp);
+    fs::write(fx.session.path().join("checkpoints/turns/2.json"), b"").expect("empty manifest");
+
+    let mut cp = fx.open();
+    let ids: Vec<u64> = cp.list().iter().map(|t| t.id).collect();
+    assert_eq!(ids, [3, 1], "the readable turns are listed, newest first");
+    cp.restore(3, false).expect("restore 3");
+    assert_eq!(fx.read("b.txt").as_deref(), Some("two"), "turn 3's file is restored");
+}
+
 #[test]
 fn restore_of_a_created_file_deletes_it() {
     let fx = Fixture::new();

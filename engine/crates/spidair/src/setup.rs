@@ -555,7 +555,18 @@ fn adc_token(source: crate::google_adc::AdcSource) -> Result<BearerToken> {
 /// login is refreshed before the first request (blocking, when a multi-thread runtime runs this), and a background
 /// task refreshes it before it expires (`oauth::spawn_refresher`; also picks up a login another process refreshed).
 fn oauth_token(provider: &str, token: &Secret, expires_ms: i64, store: &Path) -> BearerToken {
-    let bearer = BearerToken::new(token.clone());
+    let bearer = match spidair_http::client() {
+        Ok(client) => BearerToken::with_renewer(
+            token.clone(),
+            Arc::new(crate::oauth::Renewal::new(
+                client,
+                store.to_owned(),
+                provider.to_owned(),
+                crate::oauth::TOKEN_URL.to_owned(),
+            )),
+        ),
+        Err(_) => BearerToken::new(token.clone()),
+    };
     let soon = crate::oauth::now_ms() + 5 * 60 * 1000 >= expires_ms;
     let multi = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);

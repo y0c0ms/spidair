@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use serde_json::Value;
 use spidair_agent::{Agent, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
-use spidair_budget::{BudgetHook, Limits, Meter, Notifier};
+use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
 use spidair_guard::Redactor;
 use spidair_hooks::{HooksConfig, ShellHooks};
 use spidair_plan::{Approval, PLAN_PROMPT_SECTION, PlanApproval, PlanGate, PlanMode, ProposePlan};
@@ -61,6 +61,8 @@ pub(crate) struct BudgetLink {
     meter: Arc<OnceLock<Arc<BudgetHook>>>,
     run: Limits,
     session: Limits,
+    /// What this process's runs have committed to their children; the runner reports it, the budget counts it.
+    commitments: Commitments,
 }
 
 impl BudgetLink {
@@ -78,14 +80,20 @@ impl BudgetLink {
             meter: Arc::new(OnceLock::new()),
             run,
             session,
+            commitments: Commitments::default(),
         })
     }
 
-    /// What the run has left: the subagent tools narrow their children by it.
+    /// What the run has left once its children's commitments are counted: a child's allocation is taken from it.
     pub(crate) fn remaining(&self) -> Remaining {
         let meter = Arc::clone(&self.meter);
         let run = self.run;
-        Arc::new(move || meter.get().map_or(run, |m| m.snapshot().remaining(&run)))
+        Arc::new(move || meter.get().map_or(run, |m| m.remaining()))
+    }
+
+    /// The commitments handle the subagent runner reports its runs' commitments to (see `Runner::track_commitments`).
+    pub(crate) fn commitments(&self) -> Commitments {
+        self.commitments.clone()
     }
 }
 
@@ -286,12 +294,10 @@ impl Wiring {
         ));
         // The notifier reaches the hooks through a weak reference: the two do not keep each other alive.
         let _ = slot.set(Arc::downgrade(&shell));
-        let budget = Arc::new(BudgetHook::new(
-            parts.link.run,
-            parts.link.session,
-            parts.price,
-            notifier(slot),
-        ));
+        let budget = Arc::new(
+            BudgetHook::new(parts.link.run, parts.link.session, parts.price, notifier(slot))
+                .with_commitments(parts.link.commitments.clone()),
+        );
         // The subagent tools read the meter from here (before any run, they see the run limits unspent).
         let _ = parts.link.meter.set(Arc::clone(&budget));
         let plan = PlanMode::default();

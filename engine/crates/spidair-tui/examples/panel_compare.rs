@@ -220,6 +220,10 @@ fn node(run: &Run, depth: u32, children: &HashMap<&str, Vec<&Run>>) -> RunNode {
         tool_calls: run.tool_calls,
         tokens: run.tokens,
         cache_read: 0,
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
         activity: run.activity.clone(),
         question: None,
         children: children

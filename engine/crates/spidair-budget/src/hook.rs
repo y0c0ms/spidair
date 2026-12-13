@@ -6,6 +6,7 @@ use spidair_agent::LifecycleHook;
 use spidair_types::{ModelCost, Usage};
 
 use crate::budget::Budget;
+use crate::commitments::Commitments;
 use crate::limits::Limits;
 
 /// Receives each warning or stop message, e.g. to print it on stderr or show it in the TUI.
@@ -22,6 +23,7 @@ pub struct BudgetHook {
     session: Limits,
     price: Option<ModelCost>,
     notifier: Notifier,
+    commitments: Commitments,
 }
 
 impl BudgetHook {
@@ -34,7 +36,21 @@ impl BudgetHook {
             session,
             price,
             notifier,
+            commitments: Commitments::default(),
         }
+    }
+
+    /// Counts `commitments` (what this process has reserved for its children, see [`Commitments`]) as spent in every
+    /// check, so a process cannot spend what it has promised away.
+    #[must_use]
+    pub fn with_commitments(mut self, commitments: Commitments) -> Self {
+        self.commitments = commitments;
+        self
+    }
+
+    /// What is left of the run limit for a child run now (see [`Budget::remaining`]).
+    pub fn remaining(&self) -> Limits {
+        self.lock().remaining_with(&self.run, &self.commitments.get())
     }
 
     /// A copy of the budget as it is now (for reports and for narrowing child runs with [`Budget::remaining`]).
@@ -54,7 +70,8 @@ impl LifecycleHook for BudgetHook {
     }
 
     fn before_turn(&self, _turn: u32) -> Result<(), String> {
-        self.lock().before_turn(&self.run, &self.session)
+        self.lock()
+            .before_turn_with(&self.run, &self.session, &self.commitments.get())
     }
 
     fn after_response(&self, _turn: u32, usage: &Usage) {

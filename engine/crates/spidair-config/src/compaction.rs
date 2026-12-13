@@ -5,7 +5,7 @@
 //! context exceeds `contextWindow - reserveTokens`, so the threshold of a listed model is `tokens` (or the window
 //! minus the stored reserve, when one is there). Malformed parts are ignored: a bad block never stops startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,6 +30,9 @@ pub struct CompactionSettings {
     pub auto_models: Vec<String>,
     /// `reserveTokens` of each `modelOverrides` entry that has one, by `provider/id` key.
     pub reserve_overrides: BTreeMap<String, u64>,
+    /// `provider/id` keys whose `modelOverrides` entry says `overflowRetry: false`: a request that overflows the context
+    /// ends the run at once for them, with no compact-and-retry.
+    pub overflow_retry_off: BTreeSet<String>,
 }
 
 impl Default for CompactionSettings {
@@ -40,6 +43,7 @@ impl Default for CompactionSettings {
             auto_tokens: None,
             auto_models: Vec::new(),
             reserve_overrides: BTreeMap::new(),
+            overflow_retry_off: BTreeSet::new(),
         }
     }
 }
@@ -75,13 +79,32 @@ pub fn parse_compaction(v: Option<&Value>) -> CompactionSettings {
                 .collect()
         })
         .unwrap_or_default();
+    let overflow_retry_off = block
+        .get("modelOverrides")
+        .and_then(Value::as_object)
+        .map(|overrides| {
+            overrides
+                .iter()
+                .filter(|(_, entry)| entry.get("overflowRetry").and_then(Value::as_bool) == Some(false))
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     CompactionSettings {
         enabled: block.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         reserve_tokens: block.get("reserveTokens").and_then(whole),
         auto_tokens,
         auto_models,
         reserve_overrides,
+        overflow_retry_off,
     }
+}
+
+/// Whether a request that overflowed the context window of `model` is compacted and retried once: false when its
+/// `modelOverrides` entry sets `overflowRetry: false`.
+pub fn overflow_retry_allowed(s: &CompactionSettings, model: &Model) -> bool {
+    !s.overflow_retry_off
+        .contains(&format!("{}/{}", model.provider, model.id))
 }
 
 /// The auto-compaction threshold in tokens for `model`, or `None` when it is not auto-compacted.
@@ -405,5 +428,32 @@ mod tests {
         assert_eq!(bad.compaction, CompactionSettings::default());
         let null: Settings = serde_json::from_str(r#"{"compaction": null}"#).expect("null block");
         assert_eq!(null.compaction, CompactionSettings::default());
+    }
+
+    #[test]
+    fn an_overflow_retry_override_turns_the_retry_off_for_its_model_only() {
+        let block = json!({
+            "modelOverrides": {
+                "llama/qwen": { "overflowRetry": false },
+                "a/b": { "reserveTokens": 5, "overflowRetry": true },
+                "c/d": { "overflowRetry": "no" }
+            }
+        });
+        let s = parse_compaction(Some(&block));
+        let model = |provider: &str, id: &str| Model {
+            provider: provider.into(),
+            id: id.into(),
+            ..Model::default()
+        };
+        assert!(!overflow_retry_allowed(&s, &model("llama", "qwen")));
+        assert!(
+            overflow_retry_allowed(&s, &model("a", "b")),
+            "an explicit true keeps the retry"
+        );
+        assert!(
+            overflow_retry_allowed(&s, &model("c", "d")),
+            "a non-boolean is not an opt-out"
+        );
+        assert!(overflow_retry_allowed(&s, &model("llama", "other")));
     }
 }

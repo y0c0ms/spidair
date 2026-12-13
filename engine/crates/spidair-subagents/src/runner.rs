@@ -18,12 +18,14 @@ use spidair_types::{BoxFuture, ThinkingLevel};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::Instant;
 
-use spidair_budget::Limits;
+use spidair_budget::{Commitment, Commitments, Limits};
 
 use crate::agents;
 use crate::child::{Child, command_for};
-use crate::model::{AgentDef, ChildEvent, Error, Result, RunId, RunStatus, Segment, WorktreeInfo, child_model};
-use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RUN_ENV, Settings};
+use crate::model::{
+    AgentDef, ChildEvent, Error, Result, RunId, RunNode, RunStatus, Segment, WorktreeInfo, child_model,
+};
+use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RESTARTED_ENV, RUN_ENV, Settings};
 use crate::tree::Registry;
 use crate::worktree;
 
@@ -41,7 +43,7 @@ pub struct ChildSetup {
 pub type ChildHook = Arc<dyn Fn(&AgentDef) -> BoxFuture<'static, ChildSetup> + Send + Sync>;
 
 /// What to run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaunchRequest {
     /// Agent name; `None` runs the built-in delegate agent.
     pub agent: Option<String>,
@@ -55,6 +57,9 @@ pub struct LaunchRequest {
     pub model: Option<String>,
     /// The thinking level the child runs with (`--thinking`); `None` leaves the child's own default.
     pub thinking: Option<ThinkingLevel>,
+    /// The tokens and dollars the run is allocated (see [`Runner::launch_with`]), as the call asked for them; `None`
+    /// takes the parent's default share. Only the limits the call set are `Some`.
+    pub budget: Option<Limits>,
 }
 
 /// The live part of a run, shared by its driver task and the commands.
@@ -65,6 +70,8 @@ struct Live {
     slot: Option<OwnedSemaphorePermit>,
     /// The child's [`ChildSetup`] guard, released when the run ends for good.
     guard: Option<Box<dyn Any + Send + Sync>>,
+    /// The allocation the current child was started with: a reply after a change restarts the child with the new one.
+    started_with: Option<Limits>,
     interrupted: bool,
     /// The run has ended for good (or is ending); no further segment may be published.
     ended: bool,
@@ -77,8 +84,6 @@ struct Run {
     model: Option<String>,
     /// The thinking level the run was launched with.
     thinking: Option<ThinkingLevel>,
-    /// The child's own limits, narrowed by the parent's remainder (see [`Runner::launch_with`]).
-    limits: Limits,
     live: Mutex<Live>,
     /// The end of the current segment; `None` while the run is queued or working.
     segment: watch::Sender<Option<Segment>>,
@@ -90,6 +95,35 @@ impl Run {
     fn live(&self) -> MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// What a run's allocation has committed to its parent: the allocation while the run is live (its spend when that is
+/// more), and its spend once it has ended, so the unused rest is back with the parent.
+fn charge(node: &RunNode) -> Commitment {
+    let (spent_tokens, spent_cost) = (node.spent_tokens(), node.spent_cost());
+    if node.status.is_final() {
+        return Commitment {
+            tokens: spent_tokens,
+            cost_usd: spent_cost,
+        };
+    }
+    let allocation = node.allocation.unwrap_or_default();
+    Commitment {
+        tokens: allocation.max_tokens.map_or(spent_tokens, |max| max.max(spent_tokens)),
+        cost_usd: allocation.max_cost_usd.map_or(spent_cost, |max| max.max(spent_cost)),
+    }
+}
+
+/// What the runs this process started have committed, in total (see [`charge`]).
+fn committed(registry: &Registry) -> Commitment {
+    registry
+        .snapshot()
+        .iter()
+        .map(charge)
+        .fold(Commitment::default(), |sum, c| Commitment {
+            tokens: sum.tokens.saturating_add(c.tokens),
+            cost_usd: sum.cost_usd + c.cost_usd,
+        })
 }
 
 /// The first axis of `limits` at zero (a parent limit that is spent, see [`spidair_budget::Budget::remaining`]).
@@ -108,9 +142,13 @@ fn spent_axis(limits: &Limits) -> Option<&'static str> {
 /// The agent a child is started from: its definition, with one line added to its prompt when its level withholds
 /// `subagent` (the agent lists it, or uses the default set, but the child is at the depth limit). Without the line the
 /// missing tool looks like a mistake, and the child keeps trying to start workers.
+/// Whether an agent's definition lists `subagent`; a definition without a tool list gets the default set, which has it.
+pub(crate) fn lists_subagent(def: &AgentDef) -> bool {
+    def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"))
+}
+
 fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
-    let lists_subagent = def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"));
-    if may_spawn || !lists_subagent {
+    if may_spawn || !lists_subagent(def) {
         return def.clone();
     }
     let mut out = def.clone();
@@ -133,8 +171,8 @@ fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(Str
     ]
 }
 
-/// Receives the child's events and the worktree, if any, of a started run.
-type Started = (mpsc::UnboundedReceiver<ChildEvent>, Option<WorktreeInfo>);
+/// The child of a started run, its events and the worktree, if any.
+type Started = (Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>, Option<WorktreeInfo>);
 
 /// Every runner made in this process (weak: a runner lives as long as its tool). [`stop_live`] stops them all.
 static LIVE: Mutex<Vec<Weak<Runner>>> = Mutex::new(Vec::new());
@@ -217,7 +255,11 @@ impl Runner {
             agents.insert(0, agents::delegate());
         }
         let registry = Registry::new(runs_dir);
-        registry.adopt_orphans();
+        if std::env::var_os(RESTARTED_ENV).is_some() {
+            registry.adopt_after_restart();
+        } else {
+            registry.adopt_orphans();
+        }
         let runner = Arc::new(Runner {
             budget: Budget::new(&settings, depth),
             settings,
@@ -256,7 +298,7 @@ impl Runner {
         self.budget.leads()
     }
 
-    /// Registers a queued run without a parent budget (no limits from the parent); see [`Runner::launch_with`].
+    /// Registers a queued run without an allocation (nothing reserved from a parent); see [`Runner::launch_with`].
     ///
     /// # Errors
     /// As [`Runner::launch_with`].
@@ -266,22 +308,23 @@ impl Runner {
 
     /// Registers a queued run and starts its driver task; returns the run id at once. Must run on a tokio runtime.
     ///
-    /// The child's limits are the agent's `budget` narrowed by `parent_remaining`, what the parent's run has left
-    /// ([`spidair_budget::Budget::remaining`]). They are exposed by [`Runner::child_limits`] and given to the child
-    /// process in [`BUDGET_ENV`]. The child's budget is a RUN scope of its own.
+    /// `allocation` is what the parent gives the run to spend, its subtree included: it is reserved from the parent
+    /// while the run is live, and the run's spend returns the unused rest when it ends (see [`charge`]). The agent's own
+    /// `budget` narrows it: the stricter limit of the two is kept on the run ([`RunNode::allocation`]). The child process
+    /// gets what is left of it ([`Runner::child_budget`]).
     ///
     /// # Errors
-    /// [`Error::UnknownAgent`] for an unknown agent name, [`Error::Budget`] when the parent's remainder has a spent
-    /// axis (`Some(0)`: no child may start), I/O errors creating the run directory.
-    pub fn launch_with(self: &Arc<Self>, req: LaunchRequest, parent_remaining: Limits) -> Result<RunId> {
+    /// [`Error::UnknownAgent`] for an unknown agent name, [`Error::Budget`] when the allocation has a spent axis
+    /// (`Some(0)`: no child may start), I/O errors creating the run directory.
+    pub fn launch_with(self: &Arc<Self>, req: LaunchRequest, allocation: Limits) -> Result<RunId> {
         let agent = match &req.agent {
             None => agents::delegate(),
             Some(name) => agents::find(&self.agents, name)?.clone(),
         };
-        if let Some(axis) = spent_axis(&parent_remaining) {
+        if let Some(axis) = spent_axis(&allocation) {
             return Err(Error::Budget(format!("parent run has no {axis} left")));
         }
-        let limits = Limits::for_child(&agent.budget, &parent_remaining);
+        let limits = Limits::for_child(&agent.budget, &allocation);
         let depth = self.budget.depth() + 1;
         // The model the child runs on when it has one of its own (the tool's override first, then its agent's); `None`
         // when it inherits this process's model, which is what `command_for` passes (no `--model` then).
@@ -298,11 +341,11 @@ impl Runner {
                 req.thinking,
             )?
             .id;
+        self.registry.set_allocation(&id, Some(limits))?;
         let run = Arc::new(Run {
             model: req.model.clone(),
             thinking: req.thinking,
             def: agent,
-            limits,
             live: Mutex::default(),
             segment: watch::channel(None).0,
             stopped: watch::channel(false).0,
@@ -312,12 +355,75 @@ impl Runner {
         Ok(id)
     }
 
-    /// The limits the child of run `id` runs with (see [`Runner::launch_with`]).
+    /// The budget the next child process of run `id` gets: what is left of its allocation after its spend. A revived
+    /// run's new process counts from zero, so it gets only what is left.
+    ///
+    /// # Errors
+    /// [`Error::UnknownRun`]; [`Error::Budget`] when an allocated axis is spent (the run needs a top-up first).
+    pub fn child_budget(&self, id: &str) -> Result<Limits> {
+        let node = self.registry.get(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
+        let allocation = node.allocation.unwrap_or_default();
+        let left = Limits {
+            max_turns: allocation.max_turns,
+            max_tokens: allocation.max_tokens.map(|max| max.saturating_sub(node.spent_tokens())),
+            max_cost_usd: allocation.max_cost_usd.map(|max| (max - node.spent_cost()).max(0.0)),
+        };
+        if let Some(axis) = spent_axis(&left) {
+            return Err(Error::Budget(format!(
+                "run {id} has no {axis} left in its allocation; top it up with action=budget, then reply"
+            )));
+        }
+        Ok(left)
+    }
+
+    /// The commitments of this process's runs as the budget checks read them (see [`Commitments`]).
+    pub fn track_commitments(&self, commitments: &Commitments) {
+        let registry = Arc::clone(&self.registry);
+        commitments.set(move || committed(&registry));
+    }
+
+    /// What run `id` has committed to its parent now (see [`charge`]); zero for an unknown run.
+    pub fn charge_of(&self, id: &str) -> Commitment {
+        self.registry.get(id).map(|n| charge(&n)).unwrap_or_default()
+    }
+
+    /// Sets run `id`'s allocation. A child that is running keeps the budget it started with until it next starts; a
+    /// waiting or failed run restarts with the new one when it is replied to. A run over its new allocation is stopped
+    /// now (see [`Runner::over_allocation`]).
     ///
     /// # Errors
     /// [`Error::UnknownRun`].
-    pub fn child_limits(&self, id: &str) -> Result<Limits> {
-        Ok(self.run(id)?.limits)
+    pub async fn set_allocation(&self, id: &str, allocation: Limits) -> Result<()> {
+        self.registry.set_allocation(id, Some(allocation))?;
+        let run = self.run(id)?;
+        if let Some(text) = self.over_allocation(id) {
+            self.end(&run, id, RunStatus::Failed, text).await;
+        }
+        Ok(())
+    }
+
+    /// The reason run `id` is over its allocation, `None` while it is within it (or has none). Tokens and dollars are
+    /// checked; the run's spend includes its subtree.
+    fn over_allocation(&self, id: &str) -> Option<String> {
+        let node = self.registry.get(id)?;
+        let allocation = node.allocation?;
+        if let Some(max) = allocation.max_tokens
+            && node.spent_tokens() >= max
+        {
+            return Some(format!(
+                "budget: tokens {}/{max} reached the allocation; reply after a top-up resumes it",
+                node.spent_tokens()
+            ));
+        }
+        if let Some(max) = allocation.max_cost_usd
+            && node.spent_cost() >= max
+        {
+            return Some(format!(
+                "budget: cost ${:.2}/${max:.2} reached the allocation; reply after a top-up resumes it",
+                node.spent_cost()
+            ));
+        }
+        None
     }
 
     /// Waits for the end of the run's current segment; returns at once when it has already ended.
@@ -354,6 +460,16 @@ impl Runner {
             _ => {}
         }
         let paused = matches!(status, Some(RunStatus::Waiting | RunStatus::Interrupted));
+        // A paused run whose allocation changed since its child started restarts with the new budget: the child resumes
+        // from its session under the same id. The new budget is checked first, so a run that cannot start stays paused.
+        if paused && self.allocation_changed(&run, id) {
+            self.child_budget(id)?;
+            let child = run.live().child.take();
+            if let Some(child) = child {
+                child.stop().await;
+            }
+            return self.revive(&run, id, text).await;
+        }
         let child = {
             let live = run.live();
             live.child.clone().filter(|_| paused && !live.ended)
@@ -377,18 +493,24 @@ impl Runner {
         child.prompt(text).await
     }
 
+    /// Whether a live child of run `id` was started with an allocation the run no longer has.
+    fn allocation_changed(&self, run: &Run, id: &str) -> bool {
+        let live = run.live();
+        live.child.is_some() && live.started_with != self.registry.get(id).and_then(|n| n.allocation)
+    }
+
     /// Revives a finished run from its session file: a new child resumes the conversation with `text`, and the run
     /// works again under the same id. Its next segment is what [`Runner::wait`] returns then.
     ///
     /// # Errors
-    /// [`Error::Child`] when the run's session file or working directory is gone (the run cannot be resumed), or
+    /// [`Error::Child`] when the run's session file was never written or its working directory is gone (the run cannot be resumed), or
     /// when the child cannot be started; the run stays finished then.
     async fn revive(self: &Arc<Self>, run: &Arc<Run>, id: &str, text: &str) -> Result<()> {
         let node = self.registry.get(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
         let session = self.registry.session_path(id);
         if !session.is_file() {
             return Err(Error::Child(format!(
-                "run {id} cannot be resumed: its session file {} is gone",
+                "run {id} cannot be resumed: it stopped before its first model call, so its session file {} was never written; start a new run instead",
                 session.display()
             )));
         }
@@ -409,12 +531,12 @@ impl Runner {
         // Claim the run under its lock: the end segment goes, so a concurrent reply finds no finished run.
         let prev = {
             let mut live = run.live();
-            let Some(prev) = run
-                .segment
-                .borrow()
-                .clone()
-                .filter(|s| matches!(s.status, RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted))
-            else {
+            let Some(prev) = run.segment.borrow().clone().filter(|s| {
+                matches!(
+                    s.status,
+                    RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted | RunStatus::Waiting
+                )
+            }) else {
                 return Err(Error::Child(format!("run {id} is not working")));
             };
             live.ended = false;
@@ -426,9 +548,9 @@ impl Runner {
             return Err(e);
         }
         match self.restart(run, id, &cwd, text, slot).await {
-            Ok(Some(rx)) => {
+            Ok(Some((child, rx))) => {
                 let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
-                tokio::spawn(async move { this.pump(&run, &id, rx, node.worktree).await });
+                tokio::spawn(async move { this.pump(&run, &id, child, rx, node.worktree).await });
                 Ok(())
             }
             Ok(None) => Err(Error::Child(format!("run {id} has ended"))),
@@ -448,7 +570,7 @@ impl Runner {
         cwd: &Path,
         text: &str,
         slot: OwnedSemaphorePermit,
-    ) -> Result<Option<mpsc::UnboundedReceiver<ChildEvent>>> {
+    ) -> Result<Option<(Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>)>> {
         {
             let mut live = run.live();
             if live.ended {
@@ -461,7 +583,7 @@ impl Runner {
         };
         self.registry.set_status(id, RunStatus::Running)?;
         child.prompt(text).await?;
-        Ok(Some(rx))
+        Ok(Some((child, rx)))
     }
 
     /// Puts back the finished segment `prev` of a run whose revival failed, and stops the child it may have started.
@@ -536,7 +658,6 @@ impl Runner {
             .ok_or_else(|| Error::UnknownRun(id.into()))?;
         let def = agents::find(&self.agents, &node.agent)?.clone();
         let run = Arc::new(Run {
-            limits: Limits::for_child(&def.budget, &Limits::NONE),
             model: node.model.clone(),
             thinking: node.thinking,
             def,
@@ -562,6 +683,9 @@ impl Runner {
         };
         match child {
             Some(child) if run.segment.borrow().is_none() => Ok((run, child)),
+            _ if self.registry.get(id).is_some_and(|n| n.status == RunStatus::Queued) => Err(Error::Child(format!(
+                "run {id} is queued: it waits for a free active-run slot and has not started, so it takes no steer yet"
+            ))),
             _ => Err(Error::Child(format!("run {id} is not working"))),
         }
     }
@@ -577,7 +701,7 @@ impl Runner {
             live.slot = Some(slot);
         }
         match self.start(&run, &id, &req).await {
-            Ok(Some((rx, worktree))) => self.pump(&run, &id, rx, worktree).await,
+            Ok(Some((child, rx, worktree))) => self.pump(&run, &id, child, rx, worktree).await,
             Ok(None) => {}
             Err(e) => self.end(&run, &id, RunStatus::Failed, e.to_string()).await,
         }
@@ -597,7 +721,7 @@ impl Runner {
         };
         self.registry.set_status(id, RunStatus::Running)?;
         child.prompt(&req.task).await?;
-        Ok(Some((rx, wt)))
+        Ok(Some((child, rx, wt)))
     }
 
     /// Starts the child process of run `id` in `cwd` on the run's session file, and records it as the run's child.
@@ -609,9 +733,11 @@ impl Runner {
         cwd: &Path,
         wt: Option<&WorktreeInfo>,
     ) -> Result<Option<(Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>)>> {
-        // The limits and ids first (see `spawn_env`), then the broker variable: empty when the hook gives none, an empty
-        // one and not an inherited one.
-        let mut env = spawn_env(self.budget.depth() + 1, id, &run.limits, self.budget.limit());
+        // The budget first: a run whose allocation is spent starts no child. Then the limits and ids (see `spawn_env`),
+        // and the broker variable: empty when the hook gives none, an empty one and not an inherited one.
+        let budget = self.child_budget(id)?;
+        let allocation = self.registry.get(id).and_then(|n| n.allocation);
+        let mut env = spawn_env(self.budget.depth() + 1, id, &budget, self.budget.limit());
         env.push((MCP_BROKER_ENV.to_owned(), String::new()));
         // A child's turns come seconds apart: the 5 min prompt cache, whatever the parent's (1 h writes cost 2x).
         env.push(("PI_CACHE_RETENTION".to_owned(), "short".to_owned()));
@@ -655,6 +781,7 @@ impl Runner {
             let mut live = run.live();
             if !live.ended {
                 live.child = Some(Arc::clone(&child));
+                live.started_with = allocation;
             }
             live.ended
         };
@@ -670,8 +797,15 @@ impl Runner {
     }
 
     /// Feeds the child's events to the registry and ends segments until the run has ended for good (even when the
-    /// child never reports its exit).
-    async fn pump(&self, run: &Run, id: &str, mut rx: mpsc::UnboundedReceiver<ChildEvent>, wt: Option<WorktreeInfo>) {
+    /// child never reports its exit). A child that a reply replaced (see [`Runner::reply`]) no longer reports for the run.
+    async fn pump(
+        &self,
+        run: &Run,
+        id: &str,
+        child: Arc<Child>,
+        mut rx: mpsc::UnboundedReceiver<ChildEvent>,
+        wt: Option<WorktreeInfo>,
+    ) {
         let deadline = self.timeout.map(|t| Instant::now() + t);
         let mut segment = run.segment.subscribe();
         loop {
@@ -683,13 +817,17 @@ impl Runner {
                     return self.halt(run, id, &format!("timed out after {minutes} min")).await;
                 }
             };
-            if run.live().ended {
+            if run.live().ended || !is_current(run, &child) {
                 return;
             }
             let Some(event) = event else {
                 return self.end(run, id, RunStatus::Failed, "child events ended".into()).await;
             };
+            let spend = matches!(event, ChildEvent::Usage { .. } | ChildEvent::Subtree(_));
             let _ = self.registry.apply(id, &event);
+            if spend && let Some(text) = self.over_allocation(id) {
+                return self.end(run, id, RunStatus::Failed, text).await;
+            }
             match event {
                 ChildEvent::Idle { text, is_error } => self.idle(run, id, text, is_error, wt.as_ref()).await,
                 ChildEvent::Exited { code, stderr_tail } => {
@@ -778,6 +916,32 @@ impl Runner {
     }
 }
 
+/// Kills the children of every runner of this process before the engine `exec`s over itself (a restart). Nothing may keep
+/// writing a session the new engine resumes. The runs end without a status here (they are marked `ended` first, so a
+/// child's exit writes nothing): the new engine reports each one interrupted as it adopts its record (see
+/// [`Registry::adopt_after_restart`]).
+pub fn kill_children_for_restart() {
+    let runners: Vec<Arc<Runner>> = LIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for runner in runners {
+        let runs: Vec<Arc<Run>> = runner.lock().values().cloned().collect();
+        for run in runs {
+            let child = {
+                let mut live = run.live();
+                live.ended = true;
+                live.child.take()
+            };
+            if let Some(child) = child {
+                child.kill_now();
+            }
+        }
+    }
+}
+
 /// Stops every run of every runner of this process, the way the top-level process does when it exits: no child
 /// process outlives it. Runners are stopped one after another; each stop is bounded by the child's stop grace.
 pub async fn stop_live() {
@@ -790,6 +954,14 @@ pub async fn stop_live() {
     for runner in runners {
         runner.stop_all().await;
     }
+}
+
+/// Whether `child` is the run's current child (see [`Runner::pump`]).
+fn is_current(run: &Run, child: &Arc<Child>) -> bool {
+    run.live()
+        .child
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, child))
 }
 
 /// Waits until the segment is final: the run has ended for good.
@@ -851,6 +1023,7 @@ mod tests {
             worktree: false,
             model: None,
             thinking: None,
+            budget: None,
         }
     }
 
@@ -900,12 +1073,12 @@ mod tests {
             max_tokens: Some(100),
             max_cost_usd: Some(1.0),
         };
-        assert_eq!(r.child_limits(&id).unwrap(), expected);
+        assert_eq!(r.child_budget(&id).unwrap(), expected);
         // The parent's remainder is not widened by an unlimited child: no parent limit, own limits as they are.
         let mut q = req("hi", dir.path());
         q.agent = Some("worker".into());
         let own_only = r.launch(q).unwrap();
-        assert_eq!(r.child_limits(&own_only).unwrap(), own);
+        assert_eq!(r.child_budget(&own_only).unwrap(), own);
         wait(&r, &id).await;
         wait(&r, &own_only).await;
     }
@@ -951,7 +1124,7 @@ mod tests {
         let err = r.launch_with(req("hi", dir.path()), spent).unwrap_err();
         assert_eq!(err.to_string(), "spawn budget: parent run has no tokens left");
         assert_eq!(r.registry().snapshot().len(), 0);
-        assert!(matches!(r.child_limits("run-00000000"), Err(Error::UnknownRun(_))));
+        assert!(matches!(r.child_budget("run-00000000"), Err(Error::UnknownRun(_))));
     }
 
     /// A child whose level withholds `subagent` is told so; one that may spawn, or lists no `subagent`, keeps its prompt.
@@ -981,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_env_carries_the_child_limits() {
+    fn spawn_env_carries_the_child_budget() {
         let limits = Limits {
             max_turns: Some(2),
             max_tokens: None,
@@ -1121,7 +1294,7 @@ mod tests {
         std::fs::remove_file(r.registry().session_path(&id)).unwrap();
         let err = r.reply(&id, "again").await.unwrap_err();
         assert!(
-            matches!(&err, Error::Child(m) if m.contains("cannot be resumed") && m.contains("session file") && m.contains("is gone")),
+            matches!(&err, Error::Child(m) if m.contains("cannot be resumed") && m.contains("never written")),
             "{err}"
         );
         let seg = r.wait(&id).await.unwrap();
@@ -1266,24 +1439,98 @@ mod tests {
             .add(None, "delegate", "t", 1, dir.path().into(), None, None)
             .unwrap()
             .id;
+        let session = dir.path().join("session.jsonl");
+        let cmd = command_for(
+            &fake_program("rpc"),
+            &agents::delegate(),
+            None,
+            None,
+            dir.path(),
+            vec![],
+            &session,
+        )
+        .unwrap();
+        let (child, rx) = Child::spawn(cmd, None).await.unwrap();
+        let child = Arc::new(child);
         let run = Arc::new(Run {
             def: agents::delegate(),
             model: None,
             thinking: None,
-            limits: Limits::NONE,
             live: Mutex::new(Live {
                 slot: Some(r.budget().slot().await),
+                child: Some(Arc::clone(&child)),
                 ..Live::default()
             }),
             segment: watch::channel(None).0,
             stopped: watch::channel(false).0,
         });
-        let (_tx, rx) = mpsc::unbounded_channel();
         let (r2, run2, id2) = (Arc::clone(&r), Arc::clone(&run), id.clone());
-        let pump = tokio::spawn(async move { r2.pump(&run2, &id2, rx, None).await });
+        let child2 = Arc::clone(&child);
+        let pump = tokio::spawn(async move { r2.pump(&run2, &id2, child2, rx, None).await });
         r.end(&run, &id, RunStatus::Stopped, "stopped".into()).await;
         tokio::time::timeout(LONG, pump).await.unwrap().unwrap();
         drop(tokio::time::timeout(LONG, r.budget().slot()).await.unwrap());
+    }
+
+    /// The tokens of run `id` reach `tokens` (its spend, its subtree included).
+    async fn until_spent(r: &Runner, id: &str, tokens: u64) {
+        let mut rx = r.registry().subscribe();
+        let reached = rx.wait_for(|_| r.registry().get(id).is_some_and(|n| n.spent_tokens() >= tokens));
+        tokio::time::timeout(LONG, reached).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn looping_child_stops_at_its_allocation_and_the_parent_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        let allocation = Limits {
+            max_tokens: Some(350),
+            ..Limits::NONE
+        };
+        let looping = r.launch_with(req("loop", dir.path()), allocation).unwrap();
+        let steady = r.launch(req("hi", dir.path())).unwrap();
+        let stopped = wait(&r, &looping).await;
+        assert_eq!(stopped.status, RunStatus::Failed, "{}", stopped.text);
+        assert!(stopped.text.contains("reached the allocation"), "{}", stopped.text);
+        // The looping child is stopped after the message that takes it over its allocation, not after 1000 messages.
+        let spent = r.registry().get(&looping).unwrap().spent_tokens();
+        assert!((350..500).contains(&spent), "spent {spent}");
+        // The parent is not stopped with it: its other child runs to its report.
+        assert_eq!(wait(&r, &steady).await.status, RunStatus::Done);
+        let steady_spent = r.registry().get(&steady).unwrap().spent_tokens();
+        assert_eq!(
+            commitments.get().tokens,
+            spent + steady_spent,
+            "both ended: their spend is what the parent has committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_allocation_returns_to_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        let allocation = Limits {
+            max_tokens: Some(1000),
+            ..Limits::NONE
+        };
+        // `slow` reports 7 tokens and then works on until it is stopped.
+        let id = r.launch_with(req("slow", dir.path()), allocation).unwrap();
+        until_spent(&r, &id, 7).await;
+        assert_eq!(
+            commitments.get().tokens,
+            1000,
+            "the whole allocation is reserved while the run is live"
+        );
+        r.stop(&id).await.unwrap();
+        assert_eq!(
+            commitments.get().tokens,
+            7,
+            "the unused 993 tokens are back with the parent"
+        );
     }
 
     #[tokio::test]

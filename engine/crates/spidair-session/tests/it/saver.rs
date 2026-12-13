@@ -178,6 +178,23 @@ async fn a_request_is_applied_after_the_events_the_agent_queued_before_it() {
 }
 
 #[tokio::test]
+async fn saved_is_answered_once_the_events_queued_before_it_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    tx.send(user("hi")).unwrap();
+    tx.send(assistant("hello")).unwrap();
+    saver.handle().saved().await.unwrap();
+
+    // The first turn's file holds both messages when the request is answered: a reader that waits for the answer finds
+    // them.
+    let written = kinds(&files(dir.path()).remove(0));
+    assert_eq!(&written[..2], ["message", "message"]);
+    saver.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_custom_message_is_written_as_a_custom_message_entry() {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::create(dir.path(), dir.path()).unwrap();

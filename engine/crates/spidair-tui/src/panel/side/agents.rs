@@ -200,6 +200,10 @@ mod tests {
 
     fn node(id: &str, agent: &str, status: RunStatus, depth: u32, children: Vec<RunNode>) -> RunNode {
         RunNode {
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             pid: None,
             id: id.to_owned(),
             parent: None,

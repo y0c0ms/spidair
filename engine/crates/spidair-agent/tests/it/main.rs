@@ -12,6 +12,7 @@ mod compaction;
 mod hook;
 mod lazy;
 mod lifecycle;
+mod overflow_retry;
 mod queue;
 mod settle;
 mod stop_after_turn;
