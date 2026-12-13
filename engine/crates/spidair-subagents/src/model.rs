@@ -171,6 +171,19 @@ pub struct RunNode {
     /// Cache-read tokens so far: cheap, so they are not in `tokens`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read: u64,
+    /// Dollars this run's own model turns have cost so far (as the provider priced them).
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    pub cost_usd: f64,
+    /// Tokens the run's subtree has cost beyond its own: its children's spent totals (see [`RunNode::spent_tokens`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subtree_tokens: u64,
+    /// Dollars the run's subtree has cost beyond its own.
+    #[serde(default, skip_serializing_if = "is_no_cost")]
+    pub subtree_cost_usd: f64,
+    /// What the run may spend, its subtree included: reserved from the parent while the run is live (see
+    /// [`crate::runner`]). `None`: no allocation on that axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation: Option<Limits>,
     /// The last thing the child did.
     pub activity: String,
     /// Open question to the supervisor.
@@ -187,6 +200,44 @@ pub struct RunNode {
 )]
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// Whether a dollar amount is nothing (not positive): kept out of the serialized form.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_no_cost(cost: &f64) -> bool {
+    *cost <= 0.0
+}
+
+impl RunNode {
+    /// The run's spend against its allocation, one `tokens spent/limit` and `$spent/limit` per limited axis, `None`
+    /// without an allocation.
+    #[must_use]
+    pub fn budget_line(&self) -> Option<String> {
+        let limits = self.allocation?;
+        let mut parts = Vec::new();
+        if let Some(max) = limits.max_tokens {
+            parts.push(format!("tokens {}/{max}", self.spent_tokens()));
+        }
+        if let Some(max) = limits.max_cost_usd {
+            parts.push(format!("cost ${:.2}/${max:.2}", self.spent_cost()));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Tokens the run and its subtree have cost: its own plus [`RunNode::subtree_tokens`]. What its allocation bounds.
+    #[must_use]
+    pub fn spent_tokens(&self) -> u64 {
+        self.tokens.saturating_add(self.subtree_tokens)
+    }
+
+    /// Dollars the run and its subtree have cost.
+    #[must_use]
+    pub fn spent_cost(&self) -> f64 {
+        self.cost_usd + self.subtree_cost_usd
+    }
 }
 
 /// The file a run's child keeps its conversation in, beside its output file (`runs_dir/<id>/session.jsonl`).
@@ -211,6 +262,8 @@ pub enum ChildEvent {
         tokens: u64,
         /// Cache-read tokens of the message.
         cache_read: u64,
+        /// Dollars the message cost, as the provider reported them (0 when it did not).
+        cost_usd: f64,
     },
     /// A turn ended.
     TurnEnd,
@@ -329,6 +382,10 @@ mod tests {
             }),
             output: PathBuf::from("/o.md"),
             started_ms: 5,
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             ended_ms: None,
             turns: 2,
             tool_calls: 3,

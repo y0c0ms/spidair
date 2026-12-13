@@ -4,7 +4,10 @@
 #![cfg(unix)]
 use crate::support;
 
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
+use spidair_session::Session;
 use support::Env;
 use support::mock::{Reply, role, tool_results, turns};
 
@@ -168,5 +171,217 @@ async fn a_worker_two_levels_down_is_not_offered_subagent_in_simple_mode() {
             "a worker has no supervisor tool: {o:?}"
         );
     }
+    assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// The Leads route: the top session starts a manager, the manager starts a lead, the lead starts a worker.
+fn leads_route(body: &Value) -> Reply {
+    let (name, input) = match (role(body).as_str(), turns(body)) {
+        ("night-top", 0) => (
+            "subagent",
+            json!({"agent": "spidair-manager", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-mgr split the goal"}),
+        ),
+        ("night-top", _) => return Reply::Text("NIGHT-TOP-FINAL: the manager reported".into()),
+        ("night-mgr", 0) => (
+            "subagent",
+            json!({"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-lead split the area"}),
+        ),
+        ("night-mgr", _) => return Reply::Text("NIGHT-MGR-REPORT: the lead reported".into()),
+        ("night-lead", 0) => (
+            "subagent",
+            json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "night-dev write your report"}),
+        ),
+        ("night-lead", _) => return Reply::Text("NIGHT-LEAD-REPORT: the worker reported".into()),
+        ("night-dev", _) => return Reply::Text("NIGHT-DEV-REPORT: done".into()),
+        (other, _) => {
+            return Reply::Error {
+                status: 400,
+                body: format!("unrouted request for role {other:?}"),
+            };
+        }
+    };
+    Reply::ToolUse {
+        name: name.into(),
+        input,
+    }
+}
+
+/// The arguments of a top session that runs the Leads route in print or rpc mode (`mode` is `-p` or `--mode rpc`).
+/// The session file is the one `seed_leads_session` wrote, when `session` is given.
+fn top_args<'a>(mode: &[&'a str], session: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = mode.to_vec();
+    if let Some(path) = session {
+        args.extend(["--session", path]);
+    }
+    args.extend(["--tools", "subagent", "--system-prompt", TOP_PROMPT]);
+    args
+}
+
+/// A session file in the test home whose stored swarm mode is Leads (`leadsMode: true`), as a TUI session keeps it.
+#[expect(clippy::unwrap_used, reason = "test setup: a failure should fail the test loudly")]
+fn seed_leads_session(env: &Env) -> PathBuf {
+    let path = env.home.join("leads-session.jsonl");
+    let mut seeded = Session::create_at(&path, &env.repo).unwrap();
+    seeded.set_leads_mode(true).unwrap();
+    seeded.flush_pending().unwrap();
+    path
+}
+
+/// The Leads chain as the mock recorded it: the lead is offered `subagent`, the worker (at the Leads limit) is not,
+/// and each result reaches the session that started its child.
+fn assert_leads_chain(env: &Env, stdout: &str) {
+    assert!(stdout.contains("NIGHT-TOP-FINAL"), "final text missing: {stdout}");
+    let requests = env.mock.requests();
+    let lead = requests
+        .iter()
+        .filter(|b| role(b) == "night-lead")
+        .map(offered)
+        .collect::<Vec<_>>();
+    assert!(!lead.is_empty(), "the lead never ran");
+    assert!(
+        lead.iter().all(|o| o.iter().any(|n| n == "subagent")),
+        "a lead in Leads mode must be offered subagent: {lead:?}"
+    );
+    let worker = requests
+        .iter()
+        .filter(|b| role(b) == "night-dev")
+        .map(offered)
+        .collect::<Vec<_>>();
+    assert!(!worker.is_empty(), "the worker never ran");
+    for o in &worker {
+        assert!(
+            !o.iter().any(|n| n == "subagent"),
+            "a worker at the Leads limit was offered subagent: {o:?}"
+        );
+        assert!(
+            o.iter().any(|n| n == "contact_supervisor"),
+            "a worker has no supervisor tool: {o:?}"
+        );
+    }
+    let results_of = |who: &str| {
+        requests
+            .iter()
+            .filter(|b| role(b) == who)
+            .flat_map(tool_results)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        results_of("night-lead").contains("NIGHT-DEV-REPORT"),
+        "the worker's result did not reach the lead"
+    );
+    assert!(
+        results_of("night-mgr").contains("NIGHT-LEAD-REPORT"),
+        "the lead's result did not reach the manager"
+    );
+    assert!(
+        results_of("night-top").contains("NIGHT-MGR-REPORT"),
+        "the manager's result did not reach the top session"
+    );
+    assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// Leads mode in print mode: a `-p` top that opens a session whose stored swarm mode is Leads starts its children at
+/// the Leads depth (limit 3): manager, then lead (depth 2, offered `subagent`), then worker (depth 3, not offered it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_session_runs_manager_lead_worker_in_print_mode() {
+    let env = Env::new(leads_route, &json!({})).await;
+    env.write_agent(
+        "spidair-manager",
+        "read, bash, subagent, subagent_supervisor, bg_wait, contact_supervisor",
+    );
+    env.write_agent("spidair-worker", "read, bash, subagent, contact_supervisor");
+    let session = seed_leads_session(&env);
+    let session = session.to_str().unwrap();
+
+    let fin = env.spidair_with(
+        &[
+            top_args(&["-p", "--mode", "json"], Some(session)),
+            vec!["--no-context-files", "--no-skills", "night-top start the team"],
+        ]
+        .concat(),
+        &[("SPIDAIR_PROFILE", "interactive")],
+    );
+    assert!(
+        fin.success,
+        "spidair failed\nstderr: {}\nstdout: {}",
+        fin.stderr, fin.stdout
+    );
+    assert_leads_chain(&env, &fin.stdout);
+}
+
+/// Leads mode in rpc mode: an rpc top that opens a Leads session starts the same chain as the print top above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_session_runs_manager_lead_worker_in_rpc_mode() {
+    let env = Env::new(leads_route, &json!({})).await;
+    env.write_agent(
+        "spidair-manager",
+        "read, bash, subagent, subagent_supervisor, bg_wait, contact_supervisor",
+    );
+    env.write_agent("spidair-worker", "read, bash, subagent, contact_supervisor");
+    let session = seed_leads_session(&env);
+    let session = session.to_str().unwrap();
+
+    let fin = env.spidair_rpc(
+        &top_args(&["--mode", "rpc"], Some(session)),
+        &[("SPIDAIR_PROFILE", "interactive")],
+        "night-top start the team",
+    );
+    assert!(
+        fin.success,
+        "spidair failed\nstderr: {}\nstdout: {}",
+        fin.stderr, fin.stdout
+    );
+    assert_leads_chain(&env, &fin.stdout);
+}
+
+/// An explicit `subagents.maxDepth` wins over the stored Leads mode: with a limit of 2 the lead (depth 2) is not offered
+/// `subagent`, and no worker is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_session_with_an_explicit_max_depth_keeps_that_limit() {
+    let env = Env::new(leads_route, &json!({"maxDepth": 2})).await;
+    env.write_agent(
+        "spidair-manager",
+        "read, bash, subagent, subagent_supervisor, bg_wait, contact_supervisor",
+    );
+    env.write_agent("spidair-worker", "read, bash, subagent, contact_supervisor");
+    let session = seed_leads_session(&env);
+    let session = session.to_str().unwrap();
+
+    let fin = env.spidair_with(
+        &[
+            top_args(&["-p", "--mode", "json"], Some(session)),
+            vec!["--no-context-files", "--no-skills", "night-top start the team"],
+        ]
+        .concat(),
+        &[("SPIDAIR_PROFILE", "interactive")],
+    );
+    assert!(
+        fin.success,
+        "spidair failed\nstderr: {}\nstdout: {}",
+        fin.stderr, fin.stdout
+    );
+    assert!(
+        fin.stdout.contains("NIGHT-TOP-FINAL"),
+        "final text missing: {}",
+        fin.stdout
+    );
+    let requests = env.mock.requests();
+    let lead = requests
+        .iter()
+        .filter(|b| role(b) == "night-lead")
+        .map(offered)
+        .collect::<Vec<_>>();
+    assert!(!lead.is_empty(), "the lead never ran");
+    for o in &lead {
+        assert!(
+            !o.iter().any(|n| n == "subagent"),
+            "a lead at the explicit limit 2 was offered subagent: {o:?}"
+        );
+    }
+    assert!(
+        !requests.iter().any(|b| role(b) == "night-dev"),
+        "a worker was started past the explicit limit"
+    );
     assert_eq!(env.leftover_processes(), Vec::<u32>::new(), "processes left behind");
 }

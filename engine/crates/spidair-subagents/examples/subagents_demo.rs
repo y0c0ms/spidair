@@ -219,6 +219,7 @@ async fn hold(o: &Opts) -> Res<()> {
         worktree: false,
         model: o.model.clone(),
         thinking: None,
+        budget: None,
     };
     let ids: Vec<_> = (0..o.count)
         .map(|_| runner.launch(req.clone()))

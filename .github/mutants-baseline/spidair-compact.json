@@ -1,0 +1,10 @@
+{
+  "crate": "spidair-compact",
+  "score": 95.1,
+  "caught": 1037,
+  "missed": 53,
+  "timeout": 6,
+  "unviable": 15,
+  "run": "49122530130",
+  "tree": "df0f79b6"
+}

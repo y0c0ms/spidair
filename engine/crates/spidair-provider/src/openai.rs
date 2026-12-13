@@ -1552,4 +1552,361 @@ mod tests {
         let usage = parse_usage(&json!({"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 9}}));
         assert_eq!((usage.input, usage.cache_read, usage.total_tokens), (0, 9, 9));
     }
+
+    /// Builds the request body of `req` with the long-retention switch as given.
+    fn build_body(req: &StreamRequest, long: bool) -> Value {
+        let (http, _) = build(req, &Auth::ApiKey(Secret("k".into())), long, &Control::default()).unwrap();
+        serde_json::from_slice(&http.body).unwrap()
+    }
+
+    /// Feeds `chunks` to a stream of `model`, then ends it: the result of the end and the message built.
+    fn streamed(model: &Model, needs_finish_reason: bool, chunks: &[Value]) -> (Result<(), String>, AssistantMessage) {
+        let mut cx = Cx::new(model);
+        let mut stream = Stream::new(model.id.clone(), needs_finish_reason);
+        for chunk in chunks {
+            let ev = SseEvent {
+                event: None,
+                data: chunk.to_string(),
+            };
+            stream.on_event(ev, &mut cx).unwrap();
+        }
+        let end = stream.finish(&mut cx);
+        (end, cx.msg().clone())
+    }
+
+    /// The reasoning details of a streamed message, read from its thinking block's signature.
+    fn details_of(msg: &AssistantMessage) -> Value {
+        let signature = msg.content.iter().find_map(|b| match b {
+            ContentBlock::Thinking(t) => t.thinking_signature.clone(),
+            _ => None,
+        });
+        serde_json::from_str(&signature.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_zai_model_is_named_by_its_provider_or_by_its_host() {
+        for (provider, base_url) in [
+            ("zai-coding-cn", "https://example.test/v1"),
+            ("llama-swap", "https://open.bigmodel.cn/api/paas/v4"),
+        ] {
+            let mut req = StreamRequest::new(Model {
+                provider: provider.into(),
+                base_url: base_url.into(),
+                ..model()
+            });
+            req.thinking = ThinkingLevel::High;
+            assert_eq!(
+                body(&req).0["thinking"],
+                json!({"type": "enabled", "clear_thinking": false}),
+                "{provider} at {base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moonshot_model_sends_no_store_flag() {
+        assert_eq!(
+            body(&StreamRequest::new(model())).0["store"],
+            false,
+            "the control sends it"
+        );
+        for (provider, base_url) in [
+            ("moonshotai-cn", "https://example.test/v1"),
+            ("llama-swap", "https://api.moonshot.cn/v1"),
+        ] {
+            let req = StreamRequest::new(Model {
+                provider: provider.into(),
+                base_url: base_url.into(),
+                ..model()
+            });
+            assert!(body(&req).0.get("store").is_none(), "{provider} at {base_url}");
+        }
+    }
+
+    #[test]
+    fn a_deepseek_model_is_named_by_its_provider_or_by_its_host() {
+        for (provider, base_url) in [
+            ("deepseek", "https://example.test/v1"),
+            ("llama-swap", "https://api.deepseek.com/v1"),
+        ] {
+            let mut req = StreamRequest::new(Model {
+                provider: provider.into(),
+                base_url: base_url.into(),
+                ..model()
+            });
+            req.thinking = ThinkingLevel::High;
+            assert_eq!(
+                body(&req).0["thinking"],
+                json!({"type": "enabled"}),
+                "{provider} at {base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_one_hour_cache_needs_a_long_request_and_a_model_that_allows_it() {
+        let router = |compat: Option<Value>| {
+            let mut req = StreamRequest::new(Model {
+                provider: "openrouter".into(),
+                id: "anthropic/claude-sonnet".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                compat,
+                ..model()
+            });
+            req.messages = vec![UserMessage::new("hi").into()];
+            req
+        };
+        let cases = [
+            (false, None, json!({"type": "ephemeral"})),
+            (
+                true,
+                Some(json!({"supportsLongCacheRetention": false})),
+                json!({"type": "ephemeral"}),
+            ),
+            (true, None, json!({"type": "ephemeral", "ttl": "1h"})),
+        ];
+        for (long, compat, want) in cases {
+            let v = build_body(&router(compat), long);
+            assert_eq!(v["messages"][0]["content"][0]["cache_control"], want, "long={long}");
+        }
+    }
+
+    #[test]
+    fn the_24_hour_prompt_cache_needs_a_long_request_and_a_model_that_allows_it() {
+        let openai = |compat: Option<Value>| Model {
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            compat,
+            ..model()
+        };
+        let cases = [
+            (false, None, None),
+            (true, Some(json!({"supportsLongCacheRetention": false})), None),
+            (true, None, Some("24h")),
+        ];
+        for (long, compat, retention) in cases {
+            let v = build_body(&StreamRequest::new(openai(compat)), long);
+            assert_eq!(
+                v.get("prompt_cache_retention"),
+                retention.map(|r| json!(r)).as_ref(),
+                "long={long}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_affinity_headers_follow_the_affinity_format() {
+        let mut req = StreamRequest::new(Model {
+            compat: Some(json!({"sendSessionAffinityHeaders": true})),
+            ..model()
+        });
+        req.session_id = Some("s1".into());
+        let (_, http) = body(&req);
+        assert_eq!(http.headers["session_id"], "s1");
+        assert_eq!(http.headers["x-session-affinity"], "s1");
+    }
+
+    #[test]
+    fn an_empty_tool_list_goes_only_with_tool_history_and_where_the_compat_asks_for_it() {
+        let compat = Some(json!({"requiresToolsWithToolHistory": true}));
+        let turn = AssistantMessage {
+            api: "openai-completions".into(),
+            provider: "llama-swap".into(),
+            model: "qwen".into(),
+            content: vec![ContentBlock::ToolCall(ToolCall::new("c1", "read", json!({})))],
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        };
+        let answer = ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::text("ok")],
+            ..ToolResultMessage::default()
+        };
+        let plain = StreamRequest {
+            messages: vec![UserMessage::new("hi").into()],
+            ..StreamRequest::new(Model {
+                compat: compat.clone(),
+                ..model()
+            })
+        };
+        let with_history = |compat: Option<Value>| StreamRequest {
+            messages: vec![
+                UserMessage::new("hi").into(),
+                turn.clone().into(),
+                answer.clone().into(),
+            ],
+            ..StreamRequest::new(Model { compat, ..model() })
+        };
+        assert!(body(&plain).0.get("tools").is_none(), "no history, no tools");
+        assert_eq!(body(&with_history(compat)).0["tools"], json!([]));
+        assert!(
+            body(&with_history(None)).0.get("tools").is_none(),
+            "the compat does not ask for it"
+        );
+    }
+
+    #[test]
+    fn a_mapped_thinking_level_is_the_effort_the_model_names() {
+        let mut req = StreamRequest::new(Model {
+            thinking_level_map: Some(std::collections::BTreeMap::from([(
+                "high".to_owned(),
+                Some("medium".to_owned()),
+            )])),
+            ..model()
+        });
+        req.thinking = ThinkingLevel::High;
+        assert_eq!(body(&req).0["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn a_zai_model_sends_an_effort_only_when_its_compat_allows_one() {
+        let zai = |compat: Option<Value>| Model {
+            provider: "zai".into(),
+            base_url: "https://example.test/v1".into(),
+            compat,
+            ..model()
+        };
+        let mut req = StreamRequest::new(zai(None));
+        req.thinking = ThinkingLevel::High;
+        assert!(body(&req).0.get("reasoning_effort").is_none(), "no effort by default");
+        let mut req = StreamRequest::new(zai(Some(json!({"supportsReasoningEffort": true}))));
+        req.thinking = ThinkingLevel::High;
+        assert_eq!(body(&req).0["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn openrouter_sends_effort_none_when_thinking_is_off_unless_the_model_has_no_off_level() {
+        let router = |map: Option<std::collections::BTreeMap<String, Option<String>>>| Model {
+            provider: "openrouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            thinking_level_map: map,
+            ..model()
+        };
+        let v = body(&StreamRequest::new(router(None))).0;
+        assert_eq!(v["reasoning"], json!({"effort": "none"}));
+        let no_off = std::collections::BTreeMap::from([("off".to_owned(), None)]);
+        let v = body(&StreamRequest::new(router(Some(no_off)))).0;
+        assert_eq!(
+            v["reasoning"],
+            json!({"effort": "minimal"}),
+            "off is unsupported: the lowest level is sent"
+        );
+        let no_level = ["off", "minimal", "low", "medium", "high", "xhigh", "max"].map(|l| (l.to_owned(), None));
+        let v = body(&StreamRequest::new(router(Some(no_level.into())))).0;
+        assert!(v.get("reasoning").is_none(), "no level is supported: nothing is sent");
+    }
+
+    #[test]
+    fn a_thinking_off_effort_is_sent_only_when_thinking_is_off_and_the_compat_takes_an_effort() {
+        let off_is_none = |compat: Option<Value>| Model {
+            compat,
+            thinking_level_map: Some(std::collections::BTreeMap::from([(
+                "off".to_owned(),
+                Some("none".to_owned()),
+            )])),
+            ..model()
+        };
+        let v = body(&StreamRequest::new(off_is_none(None))).0;
+        assert_eq!(
+            v["reasoning_effort"], "none",
+            "thinking off, the compat takes an effort"
+        );
+        let mut req = StreamRequest::new(off_is_none(Some(json!({"supportsReasoningEffort": false}))));
+        req.thinking = ThinkingLevel::High;
+        assert!(body(&req).0.get("reasoning_effort").is_none(), "thinking on, no effort");
+        let req = StreamRequest::new(off_is_none(Some(json!({"supportsReasoningEffort": false}))));
+        assert!(
+            body(&req).0.get("reasoning_effort").is_none(),
+            "thinking off, no effort"
+        );
+    }
+
+    #[test]
+    fn a_response_model_is_recorded_only_when_it_is_named_and_differs_from_the_request() {
+        for (name, want) in [("", None), ("qwen", None), ("qwen-72b", Some("qwen-72b"))] {
+            let chunk = json!({"model": name, "choices": [{"delta": {"content": "x"}}]});
+            let (_, msg) = streamed(&model(), false, &[chunk]);
+            assert_eq!(msg.response_model.as_deref(), want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_tool_call_whose_first_delta_has_no_id_takes_the_id_of_its_later_delta() {
+        let (_, msg) = streamed(
+            &model(),
+            false,
+            &[
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "read", "arguments": "{\"p\":"}}]}}]}),
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"arguments": "1}"}}]}}]}),
+            ],
+        );
+        let calls: Vec<&ToolCall> = msg.tool_calls().collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].id.as_str(), &calls[0].arguments), ("c1", &json!({"p": 1})));
+    }
+
+    #[test]
+    fn a_delta_without_an_id_continues_the_call_with_its_own_index() {
+        let (_, msg) = streamed(
+            &model(),
+            false,
+            &[
+                json!({"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "a", "function": {"name": "read", "arguments": "{\"p\":"}},
+                    {"index": 1, "id": "b", "function": {"name": "read", "arguments": "{}"}},
+                ]}}]}),
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}}]}),
+            ],
+        );
+        let calls: Vec<&ToolCall> = msg.tool_calls().collect();
+        assert_eq!(calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(calls[0].arguments, json!({"p": 1}));
+        assert_eq!(calls[1].arguments, json!({}));
+    }
+
+    #[test]
+    fn reasoning_summaries_join_and_other_detail_types_stay_apart() {
+        let (_, msg) = streamed(
+            &model(),
+            false,
+            &[json!({"choices": [{"delta": {"reasoning_details": [
+                {"type": "reasoning.summary", "summary": "a"},
+                {"type": "reasoning.summary", "summary": "b"},
+            ]}}]})],
+        );
+        assert_eq!(
+            details_of(&msg),
+            json!([{"type": "reasoning.summary", "summary": "ab"}])
+        );
+        let (_, msg) = streamed(
+            &model(),
+            false,
+            &[json!({"choices": [{"delta": {"reasoning_details": [
+                {"type": "reasoning.text", "text": "t"},
+                {"type": "reasoning.summary", "summary": "s"},
+            ]}}]})],
+        );
+        assert_eq!(
+            details_of(&msg),
+            json!([{"type": "reasoning.text", "text": "t"}, {"type": "reasoning.summary", "summary": "s"}])
+        );
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_an_error_only_where_the_provider_must_send_one() {
+        let text = json!({"choices": [{"delta": {"content": "cut"}}]});
+        let (end, _) = streamed(&model(), true, std::slice::from_ref(&text));
+        assert_eq!(end, Err("Stream ended without finish_reason".to_owned()));
+        let (end, msg) = streamed(&model(), false, &[text]);
+        assert_eq!(end, Ok(()));
+        assert_eq!(msg.stop_reason, StopReason::Stop);
+    }
+
+    #[test]
+    fn a_finish_reason_the_provider_sent_is_kept_when_the_provider_need_not_send_one() {
+        let chunk = json!({"choices": [{"finish_reason": "length", "delta": {"content": "x"}}]});
+        let (_, msg) = streamed(&model(), false, &[chunk]);
+        assert_eq!(msg.stop_reason, StopReason::Length);
+    }
 }

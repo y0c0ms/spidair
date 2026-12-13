@@ -242,6 +242,30 @@ fn machine_neutral(value: &Value) -> Value {
     replace_in_strings(value, "ls, rg, find", "ls, grep, find")
 }
 
+/// The saved request as this build offers it. `gemini_answer` exists only with the `gemini` feature (the release build
+/// has it): it is named in the web line of the `enable_tools` menu and added by a `tool_addition` of the web bundle. A
+/// build without the feature has neither, so the saved request is read without them. With the feature it is unchanged.
+fn as_this_build_offers_it(mut request: Value) -> Value {
+    if cfg!(feature = "gemini") {
+        return request;
+    }
+    if let Some(menu) = request["tools"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|tool| tool["name"] == "enable_tools")
+    {
+        let description = menu["description"].as_str().unwrap().replace(", gemini_answer", "");
+        menu["description"] = Value::from(description);
+    }
+    for message in request["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(content) = message["content"].as_array_mut() {
+            content.retain(|item| item["tool"]["definition"]["name"] != "gemini_answer");
+        }
+    }
+    request
+}
+
 #[tokio::test]
 async fn a_session_written_by_origin_main_keeps_its_prefix() {
     // The fixture is a session file and the last request that origin/main's build (7b3a9a5f, before this change) sent for
@@ -265,7 +289,7 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         let (was, now) = (tagged(saved_system, tag), tagged(now_system, tag));
         saved = replace_in_strings(&saved, was, now);
     }
-    let saved = machine_neutral(&saved);
+    let saved = as_this_build_offers_it(machine_neutral(&saved));
     let first = machine_neutral(&requests[0]);
     let first = &first;
     assert_eq!(
