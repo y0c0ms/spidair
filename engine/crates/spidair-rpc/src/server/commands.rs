@@ -4,10 +4,12 @@
 //! fake success.
 
 use serde_json::json;
+use spidair_budget::Limits;
 use spidair_types::Message;
 
 use super::Context;
 use super::{compact, models, runs, sessions, state, usage};
+use crate::notice::system_notice;
 use crate::protocol::Command;
 
 /// Runs `command` and writes its response (or responses, for a run's `started` reply followed by events).
@@ -43,6 +45,26 @@ pub(crate) async fn dispatch(cx: &Context, command: Command) {
         // The engine exposes no slash commands, prompt templates or skills yet.
         Command::GetCommands { .. } => cx.ok(id, name, Some(json!({"commands": []}))),
         Command::Usage { .. } => usage::start(cx, id),
+        Command::Notice { message, .. } => {
+            cx.agent.tell(system_notice(message));
+            cx.ok(id, name, None);
+        }
+        Command::Budget {
+            max_turns,
+            max_tokens,
+            max_cost,
+            ..
+        } => {
+            let limits = Limits {
+                max_turns,
+                max_tokens,
+                max_cost_usd: max_cost,
+            };
+            match cx.host.set_run_limits(limits) {
+                Ok(()) => cx.ok(id, name, None),
+                Err(message) => cx.fail(id, name, &message),
+            }
+        }
         // Enabling retry needs a retry, which the engine does not have.
         Command::SetAutoRetry { enabled: true, .. } => unsupported(cx, id, name, "automatic retry"),
         // Automatic compaction follows the compaction settings of the host, not this command.

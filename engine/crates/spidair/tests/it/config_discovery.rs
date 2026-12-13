@@ -55,10 +55,10 @@ impl Repo {
         let mut std_cmd = StdCommand::new(self.path("bin/spidair"));
         // The subagent and contact_supervisor tools are the interactive tool set (headless offers four tools).
         std_cmd
+            .isolate_state(&self.path("home"))
             .env("SPIDAIR_PROFILE", "interactive")
             .env("SPIDAIR_AGENT_DIR", self.path("agent"))
             .env("HOME", self.path("home"))
-            .isolate_state(&self.path("home"))
             .current_dir(self.path("cwd"))
             .env_remove("SPIDAIR_CONFIG")
             .env_remove("ANTHROPIC_API_KEY")

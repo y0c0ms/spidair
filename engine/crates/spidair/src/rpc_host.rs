@@ -9,6 +9,7 @@ use serde_json::Value;
 use spidair::config::{Config, Env};
 use spidair::ext_host::Output;
 use spidair_brief::{add_brief, brief_enabled};
+use spidair_budget::Limits;
 use spidair_provider::CacheOptions;
 use spidair_rpc::{Prepared, Refresh, ServeInfo};
 use spidair_session::SaverHandle;
@@ -20,6 +21,7 @@ use crate::compact_host::{SharedSession, lock};
 use crate::prompt;
 use crate::setup::build_provider_with;
 use crate::skills::{self, Skills};
+use crate::wiring::BudgetLink;
 
 /// Where the rpc host's extension effects go: the session for custom entries, stderr for the lines print mode also
 /// writes. Stdout is the protocol, so nothing is written there.
@@ -72,6 +74,8 @@ pub(crate) struct RpcHost {
     /// The prompt-cache options of the providers this host builds: a model switch gets the run's shared stats and
     /// bust warning (see `setup::cache_options`). The default for a host with no notice channel.
     cache: CacheOptions,
+    /// The run's budget, which the `budget` command sets (see `wiring::BudgetLink::set_parent_left`); `None` refuses it.
+    budget: Option<BudgetLink>,
 }
 
 impl RpcHost {
@@ -97,7 +101,15 @@ impl RpcHost {
             reads: AtomicU64::new(0),
             catalogue: None,
             cache: CacheOptions::default(),
+            budget: None,
         }
+    }
+
+    /// The same host, setting `budget` for the `budget` command.
+    #[must_use]
+    pub(crate) fn with_budget(mut self, budget: BudgetLink) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// The same host, publishing every catalogue it reads to `catalogue`
@@ -144,6 +156,11 @@ impl RpcHost {
 }
 
 impl spidair_rpc::Host for RpcHost {
+    fn set_run_limits(&self, limits: Limits) -> Result<(), String> {
+        let budget = self.budget.as_ref().ok_or("budget is not supported by this host")?;
+        budget.set_parent_left(limits)
+    }
+
     fn available_models(&self) -> Vec<Model> {
         match self.refreshed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             Some((_, models)) => models.clone(),
@@ -179,6 +196,15 @@ impl spidair_rpc::Host for RpcHost {
                 generation,
                 models,
                 errors,
+            }
+        })
+    }
+
+    fn session_saved(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // A saver that has stopped has nothing more to write: the run's lines go on.
+            if let Some(saver) = &self.saver {
+                let _ = saver.saved().await;
             }
         })
     }

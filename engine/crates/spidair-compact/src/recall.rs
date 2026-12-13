@@ -556,4 +556,12 @@ mod tests {
         assert!(!err);
         assert!(!text.contains("more:"), "{text}");
     }
+
+    #[test]
+    fn digits_are_ascii_digits_only_so_a_sign_is_refused() {
+        assert_eq!(digits("+5"), None);
+        assert_eq!(digits("5a"), None);
+        assert_eq!(digits(""), None);
+        assert_eq!(digits("15"), Some(15));
+    }
 }

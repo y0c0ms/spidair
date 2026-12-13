@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use spidair::config::{CompactionSettings, auto_threshold};
+use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed};
 use spidair_agent::{CompactOutcome, Compaction, context_tokens};
 use spidair_compact::{CompactInput, Source};
 use spidair_session::{Entry, NewCompaction, Session};
@@ -44,6 +44,10 @@ impl HostCompaction {
 impl Compaction for HostCompaction {
     fn threshold(&self, model: &Model) -> Option<u64> {
         auto_threshold(&self.settings, model)
+    }
+
+    fn overflow_retry(&self, model: &Model) -> bool {
+        overflow_retry_allowed(&self.settings, model)
     }
 
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
@@ -529,11 +533,12 @@ pub(crate) mod tests {
     async fn manual_compact_of_a_built_file_session_persists_one_entry() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = config(dir.path());
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
         let session = big_session(dir.path());
         let path: PathBuf = session.path().to_owned();
         drop(session);
         let args = Args::try_parse_from(["spidair", "--session", path.to_str().expect("utf-8 path")]).expect("args");
-        let built = crate::setup::build(&args, &config, dir.path(), Vec::new()).expect("build");
+        let built = crate::setup::build(&args, &config, dir.path(), Vec::new(), &env).expect("build");
         built
             .agent
             .compact()
@@ -546,6 +551,7 @@ pub(crate) mod tests {
     async fn recall_is_offered_for_file_sessions_only() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = config(dir.path());
+        let env = Env::fixed(std::iter::empty::<(&str, &str)>());
         let session = big_session(dir.path());
         let path = session.path().to_owned();
         drop(session);
@@ -558,12 +564,12 @@ pub(crate) mod tests {
         ])
         .expect("args");
         assert!(
-            crate::setup::build(&file, &config, dir.path(), Vec::new()).is_ok(),
+            crate::setup::build(&file, &config, dir.path(), Vec::new(), &env).is_ok(),
             "recall for a file session"
         );
         let memory = Args::try_parse_from(["spidair", "--no-session", "--tools", "recall"]).expect("args");
         assert!(
-            crate::setup::build(&memory, &config, dir.path(), Vec::new()).is_err(),
+            crate::setup::build(&memory, &config, dir.path(), Vec::new(), &env).is_err(),
             "no recall without a session file"
         );
     }

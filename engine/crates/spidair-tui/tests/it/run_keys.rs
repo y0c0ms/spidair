@@ -29,6 +29,10 @@ const IN_PANEL: u16 = BORDER + 8;
 
 fn run(id: &str, agent: &str, status: RunStatus, children: Vec<RunNode>) -> RunNode {
     RunNode {
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
         pid: None,
         id: id.into(),
         parent: None,
@@ -52,6 +56,10 @@ fn run(id: &str, agent: &str, status: RunStatus, children: Vec<RunNode>) -> RunN
         children: children
             .into_iter()
             .map(|c| RunNode {
+                cost_usd: 0.0,
+                subtree_tokens: 0,
+                subtree_cost_usd: 0.0,
+                allocation: None,
                 pid: None,
                 parent: Some(id.into()),
                 depth: 1,

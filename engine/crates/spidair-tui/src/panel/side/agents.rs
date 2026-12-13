@@ -197,9 +197,14 @@ mod tests {
     use super::*;
     use crate::panel::side::{MouseOutcome, SidePanel};
     use crate::theme::Theme;
+    use spidair_budget::Limits;
 
     fn node(id: &str, agent: &str, status: RunStatus, depth: u32, children: Vec<RunNode>) -> RunNode {
         RunNode {
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             pid: None,
             id: id.to_owned(),
             parent: None,
@@ -222,6 +227,23 @@ mod tests {
             question: None,
             children,
         }
+    }
+
+    #[test]
+    fn a_run_row_shows_its_spend_against_its_allocation_and_a_new_snapshot_moves_it() {
+        let mut runs = three();
+        runs[0].allocation = Some(Limits {
+            max_tokens: Some(5_000),
+            ..Limits::NONE
+        });
+        runs[0].tokens = 1_200;
+        runs[0].subtree_tokens = 1_800;
+        let mut p = panel_with(&runs);
+        assert!(joined(&screen(&mut p, 80, 12)).contains("3.0k/5.0k"));
+        runs[0].subtree_tokens = 3_800;
+        view(&mut p).set_runs(&runs, Instant::now());
+        let after = joined(&screen(&mut p, 80, 12));
+        assert!(after.contains("5.0k/5.0k"), "{after}");
     }
 
     /// Two running (one a worker under `run-a`), one done: meta `2/3 running`.

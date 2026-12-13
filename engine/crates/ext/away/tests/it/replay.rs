@@ -58,8 +58,13 @@ fn run_line(ext: &mut PortedExt, ui: &mut UiState, effects: &mut Vec<Effect>, va
         }
         json!({"command": command, "returns": returns})
     };
-    let produced =
-        serde_json::to_value(std::mem::take(effects)).unwrap_or_else(|error| panic!("effects serialize: {error}"));
+    // `withdraw_queued` is the engine's own effect (#24): Node's away never takes back a prompt it sent, so the recording
+    // has none. The replay compares what away does, so the effect is left out here; the withdrawal has its own tests.
+    let produced: Vec<Effect> = std::mem::take(effects)
+        .into_iter()
+        .filter(|effect| !matches!(effect, Effect::WithdrawQueued { .. }))
+        .collect();
+    let produced = serde_json::to_value(produced).unwrap_or_else(|error| panic!("effects serialize: {error}"));
     let mut record = record;
     record["effects"] = produced;
     record

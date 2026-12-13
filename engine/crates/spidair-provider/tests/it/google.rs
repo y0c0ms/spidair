@@ -12,12 +12,12 @@ use spidair_types::{
     ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
 };
 
-const API: &str = "google-generative-ai";
+pub(crate) const API: &str = "google-generative-ai";
 const KEY: &str = "FAKE-GEMINI-KEY-0001";
 /// Valid base64, as Google's signatures are.
-const SIG: &str = "c2lnbmF0dXJlLTE=";
+pub(crate) const SIG: &str = "c2lnbmF0dXJlLTE=";
 
-fn gemini(url: &str, id: &str) -> Model {
+pub(crate) fn gemini(url: &str, id: &str) -> Model {
     Model {
         id: id.into(),
         provider: "google".into(),
@@ -26,25 +26,25 @@ fn gemini(url: &str, id: &str) -> Model {
     }
 }
 
-fn provider(m: &Model) -> std::sync::Arc<dyn Provider> {
+pub(crate) fn provider(m: &Model) -> std::sync::Arc<dyn Provider> {
     provider_for(m, Auth::ApiKey(Secret(KEY.into()))).unwrap()
 }
 
-fn request(m: &Model) -> StreamRequest {
+pub(crate) fn request(m: &Model) -> StreamRequest {
     let mut req = StreamRequest::new(m.clone());
     req.messages = vec![UserMessage::new("hi").into()];
     req
 }
 
-fn chunk(parts: &Value) -> String {
+pub(crate) fn chunk(parts: &Value) -> String {
     data(&json!({"responseId": "r1", "candidates": [{"content": {"role": "model", "parts": parts}}]}))
 }
 
-fn finish(reason: &str, usage: &Value) -> String {
+pub(crate) fn finish(reason: &str, usage: &Value) -> String {
     data(&json!({"candidates": [{"finishReason": reason}], "usageMetadata": usage}))
 }
 
-fn usage() -> Value {
+pub(crate) fn usage() -> Value {
     json!({"promptTokenCount": 100, "cachedContentTokenCount": 30, "candidatesTokenCount": 10, "thoughtsTokenCount": 5, "totalTokenCount": 115})
 }
 

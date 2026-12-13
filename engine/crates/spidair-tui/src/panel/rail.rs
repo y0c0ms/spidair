@@ -310,7 +310,12 @@ fn tree_row(
     } else {
         String::new()
     };
-    let meta = format!(" {:>5} {:>5}", fmt_elapsed(st.elapsed_ms(n)), fmt_tokens(n.tokens));
+    let meta = format!(
+        " {:>5} {:>5}{}",
+        fmt_elapsed(st.elapsed_ms(n)),
+        fmt_tokens(n.tokens),
+        allocation_column(n)
+    );
     let effect = st.effect(&n.id);
     let selected = st.selected.as_deref() == Some(n.id.as_str());
     let style = |part| part_style(part, n.status, effect, selected, theme);
@@ -482,6 +487,26 @@ pub(super) fn write_with_activity(
     for (line, row) in lines.iter().zip(0..rect.height) {
         put(buf, rect, row, line);
     }
+}
+
+/// The run's spend against its allocation for each axis it has: ` 3.0k/5.0k` tokens, ` $0.12/$0.50` dollars. Empty for a run
+/// with no allocation. The spend is the run's own and its subtree's.
+fn allocation_column(n: &RunNode) -> String {
+    let Some(allocation) = n.allocation else {
+        return String::new();
+    };
+    let mut column = String::new();
+    if let Some(max) = allocation.max_tokens {
+        let spent = match n.spent_tokens() {
+            0 => "0".to_owned(),
+            tokens => fmt_tokens(tokens),
+        };
+        let _ = write!(column, " {spent}/{}", fmt_tokens(max));
+    }
+    if let Some(max) = allocation.max_cost_usd {
+        let _ = write!(column, " ${:.2}/${max:.2}", n.spent_cost());
+    }
+    column
 }
 
 /// State glyph, role glyph and the run's label, the status word on the right; then id, elapsed, tokens, turns and

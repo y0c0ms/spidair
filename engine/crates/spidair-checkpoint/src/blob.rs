@@ -63,4 +63,14 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
+
+    #[test]
+    fn hash_file_is_none_for_a_missing_file_and_an_error_for_any_other_read_failure() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        assert_eq!(hash_file(&dir.path().join("missing")).expect("missing file"), None);
+        let err = hash_file(dir.path()).expect_err("a directory is not a file");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        fs::write(dir.path().join("f"), b"").expect("write");
+        assert_eq!(hash_file(&dir.path().join("f")).expect("empty file"), Some(hash(b"")));
+    }
 }

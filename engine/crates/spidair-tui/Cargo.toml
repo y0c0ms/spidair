@@ -71,6 +71,7 @@ clipboard-win = "5.5"
 tab-bench = ["dep:stats_alloc"]
 
 [dev-dependencies]
+spidair-budget = { path = "../spidair-budget" }
 spidair-testkit.workspace = true
 proptest.workspace = true
 insta.workspace = true
