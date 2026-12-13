@@ -22,8 +22,8 @@ use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 use crate::support::mock as loop_mock;
 
-const COLS: u16 = 120;
-const ROWS: u16 = 36;
+pub(crate) const COLS: u16 = 120;
+pub(crate) const ROWS: u16 = 36;
 /// How long any single step may take before the test fails.
 pub(crate) const WAIT: Duration = Duration::from_secs(15);
 /// How often the screen is read while waiting.
@@ -135,7 +135,7 @@ impl Harness {
 
     /// Replaces the scripted mock with a route that answers by the request: the scripted one answers a tool call and
     /// then text, so a loop of calls needs this. Points models.json at it; the returned mock records the requests.
-    fn route(&self, route: impl Fn(&Value) -> loop_mock::Reply + Send + Sync + 'static) -> loop_mock::Mock {
+    pub(crate) fn route(&self, route: impl Fn(&Value) -> loop_mock::Reply + Send + Sync + 'static) -> loop_mock::Mock {
         let mock = self.runtime.block_on(loop_mock::Mock::start(route));
         let models = json!({"providers": {"anthropic": {"baseUrl": mock.base_url(), "apiKey": DUMMY_KEY,
             "modelOverrides": {MODEL: {"subagent": true}}}}});
@@ -163,65 +163,90 @@ impl Harness {
 
     /// [`Harness::spawn_with`] in a `cols` by `rows` terminal.
     pub(crate) fn spawn_sized(&self, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
-        let size = PtySize {
-            rows,
+        let home = self.root.path().join("home");
+        spawn_term(
+            &Dirs {
+                home: &home,
+                agent: &self.agent,
+                cwd: &self.cwd,
+            },
+            args,
+            extra,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        let pair = native_pty_system().openpty(size).unwrap();
-        let mut cmd = CommandBuilder::new(binary());
-        cmd.args(args);
-        cmd.cwd(&self.cwd);
-        cmd.env("HOME", self.root.path().join("home"));
-        cmd.isolate_state(&self.root.path().join("home"));
-        cmd.env("SPIDAIR_AGENT_DIR", &self.agent);
-        cmd.env("TERM", "xterm-256color");
-        // The boot animation is for people at a terminal; these tests script the first screen.
-        cmd.env("SPIDAIR_BOOT", "0");
-        for var in [
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_OAUTH_TOKEN",
-            "SPIDAIR_CONFIG",
-            "SPIDAIR_SUBAGENT_DEPTH",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            cmd.env_remove(var);
+            rows,
+        )
+    }
+}
+
+/// The directories of a started `spidair`: its HOME, its agent dir and its working dir.
+pub(crate) struct Dirs<'a> {
+    pub(crate) home: &'a Path,
+    pub(crate) agent: &'a Path,
+    pub(crate) cwd: &'a Path,
+}
+
+/// Starts `spidair` in a pty over `dirs`. `extra` is set in its environment on top of the test defaults; `cols` by `rows`
+/// is the terminal size.
+pub(crate) fn spawn_term(dirs: &Dirs<'_>, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
+    let (home, agent, cwd) = (dirs.home, dirs.agent, dirs.cwd);
+    let size = PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let pair = native_pty_system().openpty(size).unwrap();
+    let mut cmd = CommandBuilder::new(binary());
+    cmd.args(args);
+    cmd.cwd(cwd);
+    cmd.env("HOME", home);
+    cmd.isolate_state(home);
+    cmd.env("SPIDAIR_AGENT_DIR", agent);
+    cmd.env("TERM", "xterm-256color");
+    // The boot animation is for people at a terminal; these tests script the first screen.
+    cmd.env("SPIDAIR_BOOT", "0");
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "SPIDAIR_CONFIG",
+        "SPIDAIR_SUBAGENT_DEPTH",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    let child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let screen = Arc::new(Mutex::new(vt100::Parser::new(
+        NonZeroU16::new(rows).unwrap(),
+        NonZeroU16::new(cols).unwrap(),
+        0,
+    )));
+    let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+    let output = pair.master.try_clone_reader().unwrap();
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    // The answers to the app's queries go through their own writer: the pump keeps reading the output while a test's
+    // write blocks on a full input queue, which the app cannot drain while its output is backed up (a deadlock).
+    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let answer_input = Arc::clone(&input);
+    thread::spawn(move || {
+        for reply in answers_rx {
+            write_input(&answer_input, &reply);
         }
-        for (key, value) in extra {
-            cmd.env(key, value);
-        }
-        let child = pair.slave.spawn_command(cmd).unwrap();
-        drop(pair.slave);
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(
-            NonZeroU16::new(rows).unwrap(),
-            NonZeroU16::new(cols).unwrap(),
-            0,
-        )));
-        let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let output = pair.master.try_clone_reader().unwrap();
-        let raw = Arc::new(Mutex::new(Vec::new()));
-        // The answers to the app's queries go through their own writer: the pump keeps reading the output while a test's
-        // write blocks on a full input queue, which the app cannot drain while its output is backed up (a deadlock).
-        let (answers_tx, answers_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let answer_input = Arc::clone(&input);
-        thread::spawn(move || {
-            for reply in answers_rx {
-                write_input(&answer_input, &reply);
-            }
-        });
-        let pump_screen = Arc::clone(&screen);
-        let pump_raw = Arc::clone(&raw);
-        thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx));
-        Term {
-            child,
-            input,
-            master: pair.master,
-            screen,
-            raw,
-        }
+    });
+    let pump_screen = Arc::clone(&screen);
+    let pump_raw = Arc::clone(&raw);
+    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx));
+    Term {
+        child,
+        input,
+        master: pair.master,
+        screen,
+        raw,
     }
 }
 
@@ -232,7 +257,7 @@ pub(crate) fn binary() -> String {
 
 /// `git init` on [`BRANCH`] with one commit (an unborn branch has no name to show). The git environment of the test
 /// process is dropped, so the commands act on the temp dir only.
-fn init_repo(dir: &Path) {
+pub(crate) fn init_repo(dir: &Path) {
     let git = |args: &[&str]| {
         let status = Command::new("git")
             .args([

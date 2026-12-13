@@ -20,6 +20,9 @@ pub const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
+/// Longest silence of a model request (no response head, or no bytes of the body) before it fails as stalled. A local
+/// model prefills a long context before its first token, so this is minutes; a retryable failure, as a dropped connection.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// One HTTP request of a model API.
 #[derive(Debug)]
@@ -165,6 +168,14 @@ impl Fail {
         Self::new(message, retryable)
     }
 
+    /// No bytes for `idle`: a dropped connection, so the request may be sent again.
+    fn stalled(idle: Duration) -> Self {
+        Self::new(
+            format!("Connection stalled: no data from the server for {} s", idle.as_secs()),
+            true,
+        )
+    }
+
     fn network(e: &reqwest::Error) -> Self {
         let mut message = format!("Connection error: {e}");
         let mut source = std::error::Error::source(e);
@@ -196,7 +207,15 @@ pub(crate) fn start<H: Handler + 'static>(
     let (tx, rx) = mpsc::channel(64);
     match built {
         Ok((req, handler)) => {
-            tokio::spawn(run(client.clone(), req, handler, model, cancel, tx));
+            tokio::spawn(run(
+                client.clone(),
+                req,
+                handler,
+                model,
+                cancel,
+                tx,
+                STREAM_IDLE_TIMEOUT,
+            ));
         }
         Err(e) => {
             let mut message = AssistantAccumulator::new(&model).into_message();
@@ -212,7 +231,12 @@ pub(crate) fn start<H: Handler + 'static>(
     rx
 }
 
-/// Runs `req`, streaming its events into `tx`; ends with one `Done` or `Error`.
+/// Runs `req`, streaming its events into `tx`; ends with one `Done` or `Error`. `idle` is the longest silence allowed
+/// (see [`STREAM_IDLE_TIMEOUT`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request driver's inputs; idle is the one tests vary"
+)]
 pub(crate) async fn run(
     client: Client,
     mut req: HttpRequest,
@@ -220,12 +244,13 @@ pub(crate) async fn run(
     model: Model,
     cancel: CancelToken,
     tx: mpsc::Sender<AssistantEvent>,
+    idle: Duration,
 ) {
     let mut cx = Cx::new(&model);
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Some(Fail::aborted())),
-        r = stream(&client, &mut req, &mut handler, &mut cx, &tx) => r,
+        r = stream(&client, &mut req, &mut handler, &mut cx, &tx, idle) => r,
     };
     // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).
     if let Some(ticket) = req.cache.take() {
@@ -271,12 +296,18 @@ async fn stream(
     handler: &mut impl Handler,
     cx: &mut Cx,
     tx: &mpsc::Sender<AssistantEvent>,
+    idle: Duration,
 ) -> Result<(), Option<Fail>> {
-    let mut resp = send(client, req).await?;
+    let mut resp = send(client, req, idle).await?;
     cx.emit(AssistantEvent::Start);
     flush(cx, tx).await?;
     let mut sse = SseDecoder::default();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| Fail::network(&e))? {
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Ok(read) => read.map_err(|e| Fail::network(&e))?,
+            Err(_) => return Err(Some(Fail::stalled(idle))),
+        };
+        let Some(chunk) = chunk else { break };
         for ev in sse.push(&chunk) {
             handler.on_event(ev, cx).map_err(Fail::stream)?;
             flush(cx, tx).await?;
@@ -299,18 +330,22 @@ async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Opt
 /// Sends `req`, retrying retryable failures up to [`MAX_RETRIES`] times with backoff (or the server's
 /// `retry-after`). A failed response first goes to the request's [`OnReject`] hook, which may replace `req`; that is
 /// not a retry.
-async fn send(client: &Client, req: &mut HttpRequest) -> Result<Response, Fail> {
+async fn send(client: &Client, req: &mut HttpRequest, idle: Duration) -> Result<Response, Fail> {
     let mut attempt = 0;
     loop {
-        let sent = client
-            .post(&req.url)
-            .headers(req.headers.clone())
-            .body(req.body.clone())
-            .send()
-            .await;
+        let sent = tokio::time::timeout(
+            idle,
+            client
+                .post(&req.url)
+                .headers(req.headers.clone())
+                .body(req.body.clone())
+                .send(),
+        )
+        .await;
         let fail = match sent {
-            Ok(resp) if resp.status().is_success() => return Ok(resp),
-            Ok(resp) => {
+            Err(_) => Fail::stalled(idle),
+            Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
+            Ok(Ok(resp)) => {
                 let (status, body, fail) = http_failure(resp).await;
                 if status == 400 {
                     crate::refusal::log_refused(&req.body, status, &body);
@@ -320,7 +355,7 @@ async fn send(client: &Client, req: &mut HttpRequest) -> Result<Response, Fail> 
                 }
                 fail
             }
-            Err(e) => Fail::network(&e),
+            Ok(Err(e)) => Fail::network(&e),
         };
         if attempt >= MAX_RETRIES || !fail.retryable {
             return Err(fail);
@@ -587,6 +622,151 @@ mod tests {
                 "attempt {attempt}: {wait} s, expected between {} and {base} s",
                 base * 0.75
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use spidair_types::{AssistantEvent, CancelToken, Model};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+
+    use super::{Cx, Handler, HttpRequest, run};
+    use crate::sse::SseEvent;
+
+    /// Accepts every event and the end of the body.
+    #[derive(Default)]
+    struct Quiet;
+
+    impl Handler for Quiet {
+        fn on_event(&mut self, _ev: SseEvent, _cx: &mut Cx) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn finish(&mut self, _cx: &mut Cx) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A local server that answers each request with an SSE head, then `events` `gap` apart, then keeps the socket open
+    /// for `hold` (a stall) before it closes. Returns the request URL.
+    async fn sse_server(events: Vec<&'static str>, gap: Duration, hold: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(answer_sse(sock, events.clone(), gap, hold));
+            }
+        });
+        url
+    }
+
+    async fn answer_sse(mut sock: TcpStream, events: Vec<&'static str>, gap: Duration, hold: Duration) {
+        let mut buf = [0u8; 8192];
+        let _ = sock.read(&mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = sock.write_all(head.as_bytes()).await;
+        for ev in events {
+            tokio::time::sleep(gap).await;
+            let _ = sock.write_all(ev.as_bytes()).await;
+        }
+        tokio::time::sleep(hold).await;
+    }
+
+    /// A local server that reads each request and never answers it.
+    async fn silent_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(hold_silently(sock));
+            }
+        });
+        url
+    }
+
+    async fn hold_silently(mut sock: TcpStream) {
+        let mut buf = [0u8; 8192];
+        let _ = sock.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_mins(10)).await;
+    }
+
+    /// Runs one request to its end against `url` with the given idle limit; returns every event sent.
+    async fn run_to_end(url: String, idle: Duration) -> Vec<AssistantEvent> {
+        let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
+        let (tx, mut rx) = mpsc::channel(64);
+        run(
+            reqwest::Client::new(),
+            req,
+            Quiet,
+            Model::default(),
+            CancelToken::new(),
+            tx,
+            idle,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_stream_silent_past_the_idle_limit_ends_as_a_retryable_stall() {
+        let url = sse_server(
+            vec!["data: one\n\n"],
+            Duration::from_millis(10),
+            Duration::from_mins(10),
+        )
+        .await;
+        let events = run_to_end(url, Duration::from_millis(400)).await;
+        assert!(
+            events.iter().any(|ev| matches!(ev, AssistantEvent::Start)),
+            "the head arrived, so the stream started"
+        );
+        match events.last() {
+            Some(AssistantEvent::Error { message, retryable, .. }) => {
+                assert!(retryable, "a stall may be sent again");
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.contains("stalled"), "the stall is named: {text}");
+            }
+            other => panic!("expected the stall to end the stream, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_stream_that_keeps_sending_is_not_stalled() {
+        let url = sse_server(
+            vec!["data: a\n\n", "data: b\n\n", "data: c\n\n"],
+            Duration::from_millis(150),
+            Duration::ZERO,
+        )
+        .await;
+        let events = run_to_end(url, Duration::from_millis(600)).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { .. })),
+            "each gap is shorter than the idle limit, so the stream ends normally: {:?}",
+            events.last()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_response_is_retried_then_ends_as_a_stall() {
+        let url = silent_server().await;
+        let events = run_to_end(url, Duration::from_millis(100)).await;
+        match events.last() {
+            Some(AssistantEvent::Error { message, retryable, .. }) => {
+                assert!(retryable);
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.contains("stalled"), "{text}");
+            }
+            other => panic!("expected an error after the retries, got {other:?}"),
         }
     }
 }

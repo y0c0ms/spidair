@@ -555,3 +555,47 @@ async fn openai_failures() {
     let events = collect(provider(&mock.url).as_ref(), req).await;
     assert_eq!(last(&events).0.stop_reason, StopReason::Stop);
 }
+
+#[tokio::test]
+async fn parallel_tool_calls_that_all_say_index_zero_stay_separate_calls() {
+    // Some OpenAI-compatible servers number every tool call 0. A delta with a new id is a new call, and a delta with no id
+    // continues the latest call with its index.
+    let chunk = |delta: Value, finish: Value| {
+        data(
+            &json!({"id": "chatcmpl-2", "model": "m1-q4", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}),
+        )
+    };
+    let chunks = vec![
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"path\":"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"a\"}"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_b", "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}}]}),
+            Value::Null,
+        ),
+        chunk(json!({}), json!("tool_calls")),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let mock = Mock::start(vec![Reply::Sse(chunks)]).await;
+    let req = request(OPENAI, &mock.url);
+    let provider = provider_for(&req.model, Auth::Bearer(Secret("tok".into()).into())).unwrap();
+    let events = collect(provider.as_ref(), req).await;
+    let (msg, _) = last(&events);
+    assert_eq!(msg.stop_reason, StopReason::ToolUse);
+    let calls: Vec<_> = msg
+        .tool_calls()
+        .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("call_a", "read", json!({"path": "a"})),
+            ("call_b", "bash", json!({"cmd": "ls"})),
+        ]
+    );
+}

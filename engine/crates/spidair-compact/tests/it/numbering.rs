@@ -1,14 +1,12 @@
 //! `#N` numbering parity with Node's pi-vcc extension: the recall index counts the entries pi-vcc counts, in the
 //! order it counts them, so a compaction summary written by either engine cites the same entry to the other one.
 //!
-//! The expected numbering is not restated here: it comes from the extension itself, run under node (pi-tuck, the
-//! renamed pi-vcc, `dist/src/tuck/core/global-indices.js`), the way `spidair/tests/it/support/pi.rs` runs Pi for its
-//! parity tests. Without node or the package the test is skipped.
+//! The expected numbering is a fixture (`tests/fixtures/pi-vcc-numbering.json`): pi-tuck's own `global-indices.js` run
+//! under node on this test's session, recorded once. The test needs neither node nor the package.
 
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use spidair_compact::RecallIndex;
@@ -104,65 +102,10 @@ fn write_session(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(path)
 }
 
-/// The pi-vcc extension's numbering module, or `None` (skip): `SPIDAIR_PI_TUCK`, when set, is the only candidate
-/// (its path); otherwise the package under the repo's `node_modules`, else under the operator checkout (worktrees
-/// have no `node_modules`).
-fn pi_vcc_index() -> Option<PathBuf> {
-    let rel = "node_modules/pi-tuck/dist/src/tuck/core/global-indices.js";
-    if let Some(explicit) = std::env::var_os("SPIDAIR_PI_TUCK") {
-        let explicit = PathBuf::from(explicit);
-        return explicit.is_file().then_some(explicit);
-    }
-    let repo =
-        Path::new(&*std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned()))
-            .join("../../../")
-            .join(rel);
-    let mut candidates = vec![repo];
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join("projects/spidair-dev").join(rel));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// The session's numbering as pi-vcc computes it: `counted` (the entries it numbers) and `refs`, the `{index, id}` of
-/// each numbered entry with an id, in index order. Its own JS runs the count; nothing here restates the rule.
-const NUMBERING: &str = r#"
-const { pathToFileURL } = await import("node:url");
-const { readFileSync } = await import("node:fs");
-const pi_vcc = await import(pathToFileURL(process.env.PI_VCC_INDEX).href);
-const entries = readFileSync(process.env.PI_VCC_SESSION, "utf8").split("\n").filter((line) => line.trim())
-  .map((line) => JSON.parse(line));
-const refs = [...pi_vcc.buildGlobalIndexById(entries)].map(([id, index]) => ({ id, index }));
-refs.sort((a, b) => a.index - b.index);
-const counted = entries.filter((entry) => pi_vcc.isCountedMessageEntry(entry)).length;
-console.log(JSON.stringify({ counted, refs }));
-"#;
-
-/// pi-vcc's numbering of the session at `session`, computed by running the extension under node.
-fn node_numbering(module: &Path, session: &Path) -> Result<Value, Box<dyn Error>> {
-    let out = Command::new("node")
-        .args(["--input-type=module", "-e", NUMBERING])
-        .env("PI_VCC_INDEX", module)
-        .env("PI_VCC_SESSION", session)
-        .output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "node could not run pi-vcc's numbering: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
 #[test]
 fn every_ref_names_the_entry_node_pi_vcc_numbers() -> Result<(), Box<dyn Error>> {
-    let Some(module) = pi_vcc_index() else {
-        eprintln!("skipped: pi-tuck's global-indices.js is not installed (set SPIDAIR_PI_TUCK to its path)");
-        return Ok(());
-    };
     let path = write_session("pi-vcc-numbering")?;
-    let expected = node_numbering(&module, &path)?;
+    let expected: Value = serde_json::from_str(include_str!("../fixtures/pi-vcc-numbering.json"))?;
     let index = RecallIndex::open(&path)?;
     let counted = expected["counted"].as_u64().ok_or("no counted")?;
     assert_eq!(

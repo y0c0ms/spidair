@@ -43,6 +43,7 @@ use self::history::HISTORY_SCREENS;
 use self::thinking::{ThinkingStyle, next_step_ms};
 use self::tool::Tool;
 use crate::component::Component;
+use crate::panel::diagram;
 use crate::panel::viewer::DiagramId;
 use crate::prompt_frame::icons::IconMode;
 use crate::scrollbar;
@@ -412,7 +413,7 @@ impl Transcript {
             }
             AssistantEvent::ThinkingEnd { content_index, .. } => {
                 if let Some(i) = self.content_block(*content_index) {
-                    self.end_thinking(i);
+                    self.end_run(i);
                 }
             }
             AssistantEvent::TextDelta { content_index, delta }
@@ -488,13 +489,17 @@ impl Transcript {
         for (ci, content) in a.content.iter().enumerate() {
             let existing = self.content_block(ci);
             match (content, existing) {
-                (ContentBlock::Text(t), Some(i)) => self.reveal_complete(i, &t.text),
+                (ContentBlock::Text(t), Some(i)) => {
+                    self.reveal_complete(i, &t.text);
+                    self.end_run(i);
+                }
                 (ContentBlock::Thinking(t), Some(i)) => {
                     self.reveal_complete(i, &t.thinking);
-                    self.end_thinking(i);
+                    self.end_run(i);
                 }
                 (ContentBlock::Text(t), None) => {
-                    self.add(Kind::Text(Reveal::done(&t.text, self.now)));
+                    let i = self.add(Kind::Text(Reveal::done(&t.text, self.now)));
+                    self.end_run(i);
                 }
                 (ContentBlock::Thinking(t), None) => {
                     self.add(Kind::Thinking(Reveal::done(&t.thinking, self.now)));
@@ -576,12 +581,26 @@ impl Transcript {
         }
     }
 
-    /// Marks the thinking run of block `i` as over, at `self.now` (the first end counts).
-    fn end_thinking(&mut self, i: usize) {
+    /// Marks the run of block `i` (a thinking run or a text) as over, at `self.now` (the first end counts). A text's
+    /// layout depends on the end (an open mermaid fence falls back to its source), so the block is laid out again.
+    fn end_run(&mut self, i: usize) {
         let now = self.now;
         if let Some(r) = self.reveal_mut(i) {
             r.ended.get_or_insert(now);
+            if let Some(block) = self.blocks.get_mut(i) {
+                block.invalidate();
+            }
         }
+    }
+
+    /// Body lines received so far of the mermaid fence that the streamed answer is drawing, `None` when no streamed
+    /// text ends inside one. The side panel shows it while the answer streams.
+    pub fn drawing_lines(&self) -> Option<usize> {
+        let text = self.blocks.iter().rev().find_map(|b| match &b.kind {
+            Kind::Text(r) if r.ended.is_none() => Some(r.stream.text()),
+            _ => None,
+        })?;
+        diagram::drawing_lines(text)
     }
 
     fn reveal_push(&mut self, i: usize, delta: &str) {

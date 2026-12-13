@@ -9,7 +9,14 @@ use crate::PlanMode;
 use crate::classify::{Verdict, classify_bash};
 
 /// Tools that never change the working tree and pass while planning. Extension and MCP tools are refused unless
-/// listed here: add a tool only when it cannot write files or run commands.
+/// listed here: add a tool only when it cannot write files or run commands. The loaders (`enable_tools`, `tool_search`)
+/// only load tools into the registry, and the tools they load are gated when they run. `use_tool` is not listed: it is
+/// judged by the tool it runs (see [`PlanGate`]).
+///
+/// The session tools (`todo`, `afk`, `feedback`, `answer`, `ask`, `progress`, `ask_user_question`) change the session's
+/// state, not files or processes; `recall`, `describe_image` and the web and model answers only read. `job` is judged by
+/// its action (see [`PlanGate`]): `wait` and `status` pass, `cancel` is refused, since it stops a process. `subagent`
+/// and `restart_engine` are not listed (a child can write; a restart replaces the engine).
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "read",
     "grep",
@@ -19,10 +26,25 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "fetch_content",
     "get_search_content",
     "propose_plan",
+    "enable_tools",
+    "tool_search",
+    "todo",
+    "afk",
+    "feedback",
+    "answer",
+    "ask",
+    "progress",
+    "ask_user_question",
+    "recall",
+    "describe_image",
+    "gemini_answer",
+    "codex_answer",
+    "source_check",
 ];
 
 /// Checks tool calls while plan mode is on: `edit` and `write` are refused, `bash` only when its classifier says it is
-/// read-only, the [`READ_ONLY_TOOLS`] pass, and any other tool is refused. With plan mode off every call passes.
+/// read-only, `use_tool` runs the tool it names only when that tool passes, the [`READ_ONLY_TOOLS`] pass, and any other
+/// tool is refused. With plan mode off every call passes.
 #[derive(Debug, Clone)]
 pub struct PlanGate {
     mode: PlanMode,
@@ -57,11 +79,36 @@ impl PlanGate {
                     ))),
                 },
             },
+            // The registry's dispatcher (spidair-lazy's `USE_TOOL`): the call is the tool it names, with its arguments.
+            "use_tool" => match args.get("name").and_then(Value::as_str) {
+                None => Err(refusal("\"use_tool\" call has no tool name")),
+                Some(name) => self.check(name, &dispatched_arguments(args)),
+            },
+            // `job` is judged by its action: waiting for or reading a job is read-only, stopping one is not.
+            "job" => match args.get("action").and_then(Value::as_str) {
+                Some("wait" | "status") => Ok(()),
+                Some("cancel") => Err(refusal(
+                    "\"job\" cancel is refused while planning (it stops a running job)",
+                )),
+                _ => Err(refusal(
+                    "\"job\" call needs action \"wait\" or \"status\" while planning",
+                )),
+            },
             _ if READ_ONLY_TOOLS.contains(&tool) => Ok(()),
             _ => Err(refusal(&format!(
                 "\"{tool}\" is refused while planning (read-only): not on the read-only tool list"
             ))),
         }
+    }
+}
+
+/// The `arguments` of a `use_tool` call as the tool it runs sees them: an object, or a JSON object string (the registry
+/// takes both). Anything else is `null`, which a bash call refuses for having no command.
+fn dispatched_arguments(args: &Value) -> Value {
+    match args.get("arguments") {
+        Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
     }
 }
 

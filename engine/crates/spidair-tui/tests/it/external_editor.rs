@@ -3,66 +3,48 @@
 #![cfg(unix)]
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use spidair_tui::external_editor::{FALLBACK_NOTICE, choose, edit_with};
 
-/// An executable script that runs `body` with the file's path as `$1`.
+/// The command that runs a script with `body` and the file's path as `$1`: `sh <path>`. The script is not made
+/// executable and never exec'd: a script written just before an `exec` can fail with `ETXTBSY` ("Text file busy"),
+/// because another test thread's fork holds the script's write descriptor until that child execs. `sh` only reads it.
 fn script(dir: &Path, name: &str, body: &str) -> io::Result<String> {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    Ok(path.display().to_string())
+    std::fs::write(&path, format!("{body}\n"))?;
+    Ok(format!("sh {}", path.display()))
 }
-
-/// Runs the editor on `text`, retrying while the script is still busy. Another test thread's fork can hold the
-/// script's write descriptor open until that child execs, and exec then fails with `ETXTBSY` ("Text file busy").
-fn edit(command: &str, text: &str) -> io::Result<Option<String>> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match edit_with(command, text) {
-            Err(e) if e.raw_os_error() == Some(ETXTBSY) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => return result,
-        }
-    }
-}
-
-/// `ETXTBSY` on Linux and macOS.
-const ETXTBSY: i32 = 26;
 
 #[test]
 fn text_round_trips_through_the_editor() {
     let dir = tempfile::tempdir().unwrap();
     // Reads the text back and appends to it, so the edit is visible in the result.
     let editor = script(dir.path(), "append.sh", r#"printf '%s and more' "$(cat "$1")" > "$1""#).unwrap();
-    assert_eq!(edit(&editor, "draft").unwrap(), Some("draft and more".into()));
+    assert_eq!(edit_with(&editor, "draft").unwrap(), Some("draft and more".into()));
 }
 
 #[test]
 fn an_unchanged_text_is_none() {
     let dir = tempfile::tempdir().unwrap();
     let editor = script(dir.path(), "noop.sh", "true").unwrap();
-    assert_eq!(edit(&editor, "same").unwrap(), None);
+    assert_eq!(edit_with(&editor, "same").unwrap(), None);
     // The editor's added newline does not make a change either.
     let add_newline = script(dir.path(), "newline.sh", r#"printf 'same\n' > "$1""#).unwrap();
-    assert_eq!(edit(&add_newline, "same").unwrap(), None);
+    assert_eq!(edit_with(&add_newline, "same").unwrap(), None);
 }
 
 #[test]
 fn the_trailing_newline_the_editor_adds_is_trimmed_as_pi_does() {
     let dir = tempfile::tempdir().unwrap();
     let editor = script(dir.path(), "kept.sh", r#"printf 'kept\n' > "$1""#).unwrap();
-    assert_eq!(edit(&editor, "draft").unwrap(), Some("kept".into()));
+    assert_eq!(edit_with(&editor, "draft").unwrap(), Some("kept".into()));
     // Only one newline goes; a second one is part of the text.
     let two = script(dir.path(), "two.sh", r#"printf 'a\n\n' > "$1""#).unwrap();
-    assert_eq!(edit(&two, "draft").unwrap(), Some("a\n".into()));
+    assert_eq!(edit_with(&two, "draft").unwrap(), Some("a\n".into()));
     // A byte-order mark is not part of the text.
     let bom = script(dir.path(), "bom.sh", r#"printf '\357\273\277bom\n' > "$1""#).unwrap();
-    assert_eq!(edit(&bom, "draft").unwrap(), Some("bom".into()));
+    assert_eq!(edit_with(&bom, "draft").unwrap(), Some("bom".into()));
 }
 
 #[test]
@@ -70,7 +52,7 @@ fn a_non_zero_exit_is_an_error_so_the_text_stays() {
     let dir = tempfile::tempdir().unwrap();
     // The editor writes something before it fails: the failure still wins.
     let editor = script(dir.path(), "fails.sh", r#"printf 'lost' > "$1"; exit 3"#).unwrap();
-    let err = edit(&editor, "keep me").unwrap_err();
+    let err = edit_with(&editor, "keep me").unwrap_err();
     assert!(err.to_string().contains("exited with code 3"), "{err}");
     assert!(err.to_string().contains("prompt unchanged"), "{err}");
 }

@@ -81,6 +81,12 @@ fn text_reason(mode: ImageMode) -> &'static str {
     }
 }
 
+/// The progress row while a mermaid fence streams: how many of its lines arrived.
+fn drawing_text(lines: usize) -> String {
+    let noun = if lines == 1 { "line" } else { "lines" };
+    format!("drawing… {lines} {noun}")
+}
+
 /// An image entry: its label, the view that draws it (its plan is text when the mode is off), and its decoded file for
 /// the system viewer (`None` for a type the decoder does not take).
 struct Image {
@@ -117,6 +123,8 @@ pub struct DiagramsView {
     caps: Caps,
     /// Opens a file in the system viewer (`open_in_system_viewer` in production, a recorder in tests).
     opener: fn(&Path) -> io::Result<()>,
+    /// Body lines received so far of the mermaid fence the answer is drawing, see [`Self::set_drawing`].
+    drawing: Option<usize>,
 }
 
 impl DiagramsView {
@@ -131,7 +139,22 @@ impl DiagramsView {
             images: ImageMode::Auto,
             caps: Caps::default(),
             opener: open_in_system_viewer,
+            drawing: None,
         }
+    }
+
+    /// Sets the body lines received of the mermaid fence the answer is drawing (`None` when no fence streams). Returns
+    /// `true` when a fence started to draw.
+    pub fn set_drawing(&mut self, lines: Option<usize>) -> bool {
+        let started = self.drawing.is_none() && lines.is_some();
+        self.drawing = lines;
+        started
+    }
+
+    /// The body lines received of the mermaid fence the answer is drawing, `None` when none streams.
+    #[must_use]
+    pub fn drawing(&self) -> Option<usize> {
+        self.drawing
     }
 
     /// Sets the image mode and the terminal's capabilities for the images added from now on (an image already listed
@@ -403,6 +426,15 @@ impl SideView for DiagramsView {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        let area = match self.drawing {
+            Some(lines) if area.height > 0 => {
+                let progress = Line::styled(drawing_text(lines), cx.theme.fg(Token::Dim));
+                let cut = text::truncate(&progress, usize::from(area.width), "…");
+                buf.set_line(area.x, area.y, &cut, area.width);
+                Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+            }
+            _ => area,
+        };
         match self.shown() {
             Some(Shown::Diagram(_)) if self.viewer.diagram().is_some() => {
                 // The chart takes the rows above the last; the last row is the hint, cut with an ellipsis when narrow.

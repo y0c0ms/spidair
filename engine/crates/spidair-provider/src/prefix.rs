@@ -18,8 +18,9 @@ use crate::cache::CacheBust;
 pub(crate) const STABILITY_TAIL_TOKENS: u64 = 1024;
 
 /// Request keys that are not part of the cached prefix: output limits and sampling (Pi trims `max_tokens` as the
-/// context fills and the prefix is still read from cache), streaming, thinking or effort (a level change does not
-/// rewrite the cache), and an abort signal (not a setting).
+/// context fills and the prefix is still read from cache), streaming, effort (a level change does not rewrite the
+/// cache), and an abort signal (not a setting). `thinking` is not a setting either: it is its own component, see
+/// [`Kind::Thinking`].
 const NOT_IN_PREFIX: [&str; 17] = [
     "max_tokens",
     "max_output_tokens",
@@ -47,6 +48,9 @@ enum Kind {
     Settings,
     Tools,
     System,
+    /// The `thinking` setting of an Anthropic request. A change reprocesses the messages after it; the tools and the
+    /// system prompt stay cached.
+    Thinking,
     Message,
 }
 
@@ -205,6 +209,7 @@ pub(crate) fn fingerprint(body: &Value) -> Fingerprint {
         component(Kind::Settings, 0, None, &Value::Object(settings_map)),
         component(Kind::Tools, 0, None, tools),
         component(Kind::System, 0, None, system),
+        component(Kind::Thinking, 0, None, obj.get("thinking").unwrap_or(&null)),
     ];
     if let Some(messages) = CONVERSATION.iter().find_map(|k| obj.get(*k)).and_then(Value::as_array) {
         for (i, m) in messages.iter().enumerate() {
@@ -297,6 +302,11 @@ fn reason(prev: &Fingerprint, next: &Fingerprint, i: usize) -> String {
         }
         Kind::Tools => format!("tool list changed ({})", tools_diff(&prev.tool_names, &next.tool_names)),
         Kind::System => format!("system prompt changed ({})", text_diff(&old.text, now_text)),
+        Kind::Thinking => format!(
+            "thinking changed ({} → {})",
+            short(Some(old.text.as_str())),
+            short(Some(now_text))
+        ),
         Kind::Message => {
             let role = old.role.as_deref().unwrap_or("?");
             if now.is_none() {
@@ -488,6 +498,26 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_thinking_budget_busts_the_messages_and_keeps_the_system_and_tools() {
+        // The system prompt is about 10k tokens and the messages about 10k: a thinking change reprocesses the messages
+        // only (Anthropic keeps the tools and the system prompt cached across it).
+        let system = "s".repeat(40_000);
+        let big: Vec<Value> = (0..20)
+            .map(|i| user(&format!("message {i} {}", "x".repeat(2000))))
+            .collect();
+        let base = json!({"model": "claude-sonnet-4-5", "max_tokens": 8000, "system": [{"type": "text", "text": system}], "tools": [{"name": "read"}], "thinking": {"type": "enabled", "budget_tokens": 8192}, "messages": big});
+        let mut lower = base.clone();
+        lower["thinking"] = json!({"type": "enabled", "budget_tokens": 2048});
+        let bust = find_bust(&fingerprint(&base), &fingerprint(&lower)).expect("bust");
+        assert!(bust.reason.starts_with("thinking changed ("), "{}", bust.reason);
+        assert!(
+            (9_000..13_000).contains(&bust.reprocessed_tokens),
+            "the messages only, not the 10k-token system prompt too: {}",
+            bust.reprocessed_tokens
+        );
+    }
+
+    #[test]
     fn a_payload_that_keeps_its_conversation_in_contents_is_not_a_settings_bust_when_it_grows() {
         let turn = |i: usize| json!({"role": "user", "parts": [{"text": format!("message {i} {}", "x".repeat(400))}]});
         let a = json!({"model": "gemini-4-neon", "system": "sys", "tools": [], "signal": {}, "contents": (0..40).map(turn).collect::<Vec<_>>()});
@@ -524,17 +554,17 @@ mod tests {
         let message = |content: Value| fingerprint(&json!({"messages": [{"role": "user", "content": content}]}));
         let plain = message(json!("ab"));
         assert_ne!(
-            message(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])).components[3],
-            plain.components[3]
+            message(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])).components[4],
+            plain.components[4]
         );
         assert_ne!(
             message(json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ab"}}]))
-                .components[3],
-            message(json!("ab")).components[3]
+                .components[4],
+            message(json!("ab")).components[4]
         );
         assert_ne!(
-            message(json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ab"}])).components[3],
-            plain.components[3]
+            message(json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ab"}])).components[4],
+            plain.components[4]
         );
     }
 
