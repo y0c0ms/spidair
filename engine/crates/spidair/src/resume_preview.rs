@@ -316,13 +316,24 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         spawn(first, None, tx.clone());
         spawn(second.clone(), None, tx);
+        // The newest row's read answers once its debounce has run; a loaded runner (CI's Windows partitions) can take
+        // longer than a fixed sleep, so wait for the answer up to a deadline, then give the skipped row its debounce.
+        let answers = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>| -> Vec<PathBuf> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|answer| match answer {
+                    UiRequest::SetResumePreview { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut answered = Vec::new();
+        while answered.is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(DEBOUNCE);
+            answered.extend(answers(&mut rx));
+        }
         thread::sleep(DEBOUNCE * 4);
-        let answered: Vec<PathBuf> = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|answer| match answer {
-                UiRequest::SetResumePreview { path, .. } => Some(path),
-                _ => None,
-            })
-            .collect();
+        answered.extend(answers(&mut rx));
         assert_eq!(answered, vec![second]);
     }
 

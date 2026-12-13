@@ -122,11 +122,15 @@ fn a_fifty_thousand_entry_session_resumes_and_pages_both_ways() {
     let start = Instant::now();
     let trace_path = trace.display().to_string();
     let mut term = h.spawn_with(&["-c"], &[("SPIDAIR_STARTUP_TRACE", trace_path.as_str())]);
-    let deadline = start + first_frame_budget;
+    // The wall clock only bounds the wait (a hung app must still fail); the budget itself is checked against the app's
+    // own `first_draw` trace below. A shared CI runner under coverage can be slow to spawn and read the 1 MB+ file for
+    // reasons the app does not control, which failed this test once on 2026-12-13 with the trace never consulted.
+    let wait_cap = (first_frame_budget * 4).max(Duration::from_secs(60));
+    let deadline = start + wait_cap;
     while !term.screen().contains(&format!("reply {}", ENTRIES - 1)) {
         assert!(
             Instant::now() < deadline,
-            "the first frame (the newest reply) was not drawn within {first_frame_budget:?}:\n{}",
+            "the first frame (the newest reply) was not drawn within {wait_cap:?} of wall clock:\n{}",
             term.screen()
         );
         thread::sleep(Duration::from_millis(20));

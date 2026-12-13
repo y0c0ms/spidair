@@ -856,3 +856,63 @@ async fn discovery_is_off_without_the_catalog_variable() {
     config.discover_models().await;
     assert!(config.models().iter().all(|m| m.provider != "omniroute"));
 }
+
+/// `enabled_ids` lists each model once, in pattern order, and keeps a pattern that matches nothing as written.
+#[test]
+fn enabled_ids_lists_each_match_once_and_keeps_unmatched_patterns_as_written() {
+    let dir = Dir::new();
+    dir.write("models.json", &local(Some("k")));
+    let cfg = dir.config(&[]);
+    let models: Vec<&spidair_types::Model> = cfg.models().iter().filter(|m| m.provider == "local").collect();
+    let patterns: Vec<String> = ["local/*", "tiny", "nothing-matches", "local/tiny"]
+        .map(String::from)
+        .into();
+    assert_eq!(
+        spidair_config::enabled_ids(&patterns, &models),
+        ["local/qwen-big", "local/tiny", "nothing-matches"]
+    );
+}
+
+/// A glob matches `provider/id` or the id alone; `*` takes any run of characters (backtracking as needed), `?` one.
+#[test]
+fn enabled_ids_globs_match_provider_slash_id_or_the_id_alone() {
+    let dir = Dir::new();
+    dir.write("models.json", &local(Some("k")));
+    let cfg = dir.config(&[]);
+    let models: Vec<&spidair_types::Model> = cfg.models().iter().filter(|m| m.provider == "local").collect();
+    let ids = |glob: &str| spidair_config::enabled_ids(&[glob.to_owned()], &models);
+    assert_eq!(ids("?ocal/*iny"), ["local/tiny"]);
+    assert_eq!(ids("*-big"), ["local/qwen-big"]);
+    assert_eq!(ids("*b?g"), ["local/qwen-big"]);
+    assert_eq!(ids("qwen*"), ["local/qwen-big"]);
+    assert_eq!(ids("*x*"), ["*x*"], "no model matches: the pattern is kept as written");
+}
+
+/// The built-in catalog lists its providers (Anthropic among them) and no empty id.
+#[test]
+fn builtin_providers_lists_the_catalog_providers() {
+    let providers = spidair_config::builtin_providers();
+    assert!(providers.iter().any(|p| p == "anthropic"), "{providers:?}");
+    assert!(providers.iter().all(|p| !p.is_empty()), "{providers:?}");
+}
+
+/// The launch profile is `None` until it is set, reads back what was set, and can be cleared.
+#[test]
+fn the_launch_profile_is_set_once_and_read_back() {
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[]);
+    assert_eq!(cfg.profile(), None);
+    cfg.set_profile(Some("headless".into()));
+    assert_eq!(cfg.profile().as_deref(), Some("headless"));
+    cfg.set_profile(None);
+    assert_eq!(cfg.profile(), None);
+}
+
+/// `reserveTokens` is a JavaScript safe integer: 2^53 - 1 is kept, 2^53 is not a whole number Node can write exactly.
+#[test]
+fn a_reserve_tokens_above_the_javascript_safe_integer_is_ignored() {
+    let kept = spidair_config::parse_compaction(Some(&json!({"reserveTokens": 9_007_199_254_740_991u64})));
+    assert_eq!(kept.reserve_tokens, Some(9_007_199_254_740_991));
+    let refused = spidair_config::parse_compaction(Some(&json!({"reserveTokens": 9_007_199_254_740_992u64})));
+    assert_eq!(refused.reserve_tokens, None);
+}

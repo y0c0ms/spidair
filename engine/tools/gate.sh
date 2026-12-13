@@ -29,6 +29,8 @@ step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
   if out=$("$@" 2>&1); then  # a step that skipped part of its check says so on its own line (SKIPPED: ...)
     skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
     echo "ok ($((SECONDS - t))s)${skipped:+ $skipped}"
+    # full gate: the step's nextest PASS lines, one per test (merge-lead's proof check reads them from the CI log)
+    if [ "$LEVEL" = full ]; then printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *PASS \[' || true; fi
   else echo "FAIL"; echo "$out" | tail -400; exit 1; fi; }
 
 changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.md (the rule is at the file's head)
@@ -164,7 +166,7 @@ coverage() {
   # as 39 crates "below 80%" (merge gates under load, 2026-12-08). --no-fail-fast completes the run; a test failure is
   # reported by name and fails the step.
   local nlog="$TARGET/cov-nextest.log"
-  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --no-report >"$nlog" 2>&1; then
+  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
     # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
     local failed='^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'
@@ -186,6 +188,8 @@ coverage() {
   fi
   # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge
   # though every test passed (merge gates 2026-12-06 and 12-07). Drop such files (a loaded machine kills a few), but fail when more than 20 are bad.
+  # the PASS lines of the run (step prints them in the full gate; the proof check of merge-lead reads them)
+  sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E '^ *PASS \[' || true
   local pd bad total
   pd=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata | head -1)
   total=$(find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' | wc -l)
@@ -303,7 +307,7 @@ if [ "$LEVEL" = fast ]; then
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the
 # gemini-on run never compiles spidair-search's non-gemini code paths, so this pass adds coverage it lacks.
-step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn
+step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn --status-level pass --hide-progress-bar
 step doctest  cargo test --workspace --doc --locked --features spidair/gemini
 step coverage coverage
 if [ "$ci_jobs" = 0 ]; then step deny     cargo deny check; fi

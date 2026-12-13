@@ -10,6 +10,7 @@
 
 mod support;
 
+mod afk_note_pty;
 mod browser_setup;
 mod builtin_agents;
 mod cache_idle_pty;
@@ -45,7 +46,13 @@ mod local_core_adapter;
 mod login_external_pty;
 mod mcp_e2e;
 mod models_dev_auto_pty;
+mod night_sessions_big;
+mod night_sessions_compact;
+mod night_sessions_first_turn;
+mod night_sessions_kill;
 mod night_sessions_truncate;
+mod night_sessions_two_panes;
+mod night_sessions_writers;
 mod night_subagents_hierarchy;
 mod operator_replay;
 mod panel_host;
@@ -87,6 +94,11 @@ mod session_by_id_pty;
 mod side_focus_pty;
 mod steer_queue_pty;
 mod stop_on_exit;
+mod subagent_budget_e2e;
+mod subagent_first_request_e2e;
+mod subagent_hang_e2e;
+mod subagent_queue_e2e;
+mod subagent_restart_e2e;
 mod subagent_tools;
 mod swarm_depth;
 mod swarm_e2e;

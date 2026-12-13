@@ -67,7 +67,7 @@ fn after_passes_the_result_through() {
     let work = TempDir::new().expect("work");
     let session = TempDir::new().expect("session");
     let shared = open(session.path(), work.path()).expect("open");
-    let out = ToolOutput::default();
+    let out = ToolOutput::text("the edit's result");
     let kept = hook(&shared).after("edit", out.clone());
     assert_eq!(kept, out);
 }

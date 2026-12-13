@@ -6,6 +6,7 @@
 
 use spidair_types::{ModelCost, Usage};
 
+use crate::commitments::Commitment;
 use crate::limits::Limits;
 
 /// Percent of a limit at which a warning is due.
@@ -119,6 +120,16 @@ impl Meter {
                 self.cost_unknown_turns = self.cost_unknown_turns.saturating_add(1);
             }
         }
+    }
+
+    /// This meter with `committed` tokens and dollars added to its totals, for checks: what the process has promised to
+    /// its children counts as spent (see [`crate::Commitments`]). The meter itself is not changed.
+    #[must_use]
+    pub fn with_commitment(&self, committed: &Commitment) -> Self {
+        let mut out = self.clone();
+        out.tokens = out.tokens.saturating_add(committed.tokens);
+        out.cost_usd += committed.cost_usd;
+        out
     }
 
     /// Model turns recorded.

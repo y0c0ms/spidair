@@ -37,6 +37,7 @@ use spidair_agent::{Agent, JobStatus, ToolHook};
 use spidair_ext::effect::Effect;
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Extension, Registry, RunningJob, ToolCall as ExtToolCall};
+use spidair_rpc::system_notice;
 use spidair_todo::TodoStore;
 use spidair_types::{
     AgentEvent, BoxFuture, ContentBlock, Error, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
@@ -642,6 +643,10 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
         }
         Effect::Log { message } => log_line(&format!("[ext {extension}] {message}")),
         Effect::SendMessage { text, trigger_turn } => send(agent, text, trigger_turn),
+        Effect::SystemNotice { text } => agent.tell(system_notice(text)),
+        Effect::WithdrawQueued { texts } => {
+            agent.withdraw(&texts);
+        }
         Effect::SendUserMessage { text, .. } if mode != Mode::Print => agent.start(UserMessage::new(text)),
         Effect::SetStatus { key, text } if mode == Mode::Tui => out.set_status(&key, text.as_deref()),
         Effect::AppendEntry { entry_type, data } => {
@@ -688,12 +693,15 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
     }
 }
 
-/// `send_message`: a message for the next request (`steer`), or a new run when it triggers a turn (`start`).
+/// The message of an [`Effect::SendMessage`]: a turn when `trigger_turn` and the agent is idle, else a steer. A steer is
+/// listed in the queue and read at the next tool boundary. `start` on a busy agent would queue a follow-up, which waits
+/// for the whole turn to end (#24).
 fn send(agent: &Agent, text: String, trigger_turn: bool) {
-    if trigger_turn {
-        agent.start(UserMessage::new(text));
+    let message = UserMessage::new(text);
+    if trigger_turn && agent.is_idle() {
+        agent.start(message);
     } else {
-        agent.steer(UserMessage::new(text));
+        agent.steer(message);
     }
 }
 

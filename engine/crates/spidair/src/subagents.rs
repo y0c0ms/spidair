@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use spidair::config::{Config, Env, PROFILE_VAR};
 use spidair::mcp_tools;
@@ -19,14 +20,16 @@ use spidair_subagents::AgentDef;
 use spidair_subagents::agents;
 use spidair_subagents::discovery;
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, Runner};
-use spidair_subagents::settings::{MCP_BROKER_ENV, Settings, depth_from_env, from_file};
-use spidair_subagents::tool::{ContactSupervisorTool, Remaining, SubagentTool};
+use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
+use spidair_subagents::tool::{ContactSupervisorTool, SubagentTool};
 use spidair_types::{BoxFuture, Tool};
 
 use crate::app::{CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, tools};
 use crate::approve::INHERITED_MODE_ENV;
+use crate::compact_host::{SharedSession, lock};
 use crate::prompt;
 use crate::skills::config_path;
+use crate::wiring::BudgetLink;
 
 /// The `subagents` namespace of the spidair config file (`discovery::locate`: `SPIDAIR_CONFIG`, else the repo's
 /// `config/spidair.config.json` above the binary, else the user file `~/.config/spidair/config.json`, see
@@ -43,7 +46,12 @@ pub(crate) fn subagent_settings(env: &Env, exe: Option<&Path>) -> Settings {
 /// [`subagent_settings`] without the stderr notice: also returns the searched file, when the settings came from it.
 pub(crate) fn subagent_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<PathBuf>) {
     let (settings, searched) = config_settings_found(env, exe);
-    (settings.with_inherited_limit(), searched)
+    (settings.with_inherited_limit(env.get(LIMIT_ENV).as_deref()), searched)
+}
+
+/// The spawn depth of this process: `SPIDAIR_SUBAGENT_DEPTH` in `env`, 0 when unset or bad (see `settings::depth_of`).
+pub(crate) fn spawn_depth(env: &Env) -> u32 {
+    depth_of(env.get(DEPTH_ENV).as_deref())
 }
 
 /// [`subagent_settings_found`] from the config files alone, before the limit a parent passed down (`LIMIT_ENV`).
@@ -185,41 +193,53 @@ pub(crate) fn append_log(agent_dir: &Path, lines: &[String]) {
 /// The MCP and subagent tools of this process: its MCP tools by its environment (see `mcp_tools::setup`), then the
 /// subagent tools at its spawn depth. The bundles it owns are shared with the brokers of its children. Each child of
 /// this process starts in the mode `approver` has when the child is spawned (`None`: the child starts in its own mode).
-/// `remaining` is what this process's run has left: each child is narrowed by it (see `SubagentTool::with_budget`).
+/// `budget` is this process's run's budget: each child is allocated from what it has left (see `SubagentTool::with_budget`).
 pub(crate) async fn tools_for_approver(
     config: &Config,
     env: &Env,
     cwd: &Path,
     approver: Option<Arc<Approver>>,
-    remaining: Remaining,
-) -> Vec<Arc<dyn Tool>> {
+    budget: &BudgetLink,
+) -> (Vec<Arc<dyn Tool>>, Option<Arc<Runner>>) {
     // The headless profile has subagents and MCP forced off: no runner is built and no server starts.
     if prompt::is_headless(config.profile().as_deref()) {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mcp = mcp_tools::setup(env, config.dir().path()).await;
-    let mut tools = subagent_tools(config, env, cwd, mcp.bundles, approver, remaining);
+    let (mut tools, runner) = subagent_tools(config, env, cwd, mcp.bundles, approver, budget);
     tools.extend(mcp.tools);
-    tools
+    (tools, runner)
 }
 
-/// The subagent tools this process offers at spawn depth `depth`. The runner (and its agent definitions) is built only
-/// when `subagent` is. Its runs go under `<agent dir>/subagents/runs`. Each child gets a broker over `bundles`.
+/// Stores the session's stored swarm mode in the runner's Leads flag, as the TUI does at start (`interactive.rs`): a
+/// print or rpc top that opens a Leads session starts its children at the Leads depth. No session or no runner: nothing.
+pub(crate) fn apply_session_swarm_mode(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) {
+    let (Some(runner), Some(session)) = (runner, session) else {
+        return;
+    };
+    runner.swarm_leads().store(lock(session).leads_mode(), Ordering::SeqCst);
+}
+
+/// The subagent tools this process offers at spawn depth `depth`, and the runner they use (`None` when no `subagent` is
+/// offered). The runner (and its agent definitions) is built only when `subagent` is. Its runs go under
+/// `<agent dir>/subagents/runs`. Each child gets a broker over `bundles`.
 fn subagent_tools(
     config: &Config,
     env: &Env,
     cwd: &Path,
     bundles: Vec<McpBundle>,
     approver: Option<Arc<Approver>>,
-    remaining: Remaining,
-) -> Vec<Arc<dyn Tool>> {
+    budget: &BudgetLink,
+) -> (Vec<Arc<dyn Tool>>, Option<Arc<Runner>>) {
     let settings = subagent_settings(env, std::env::current_exe().ok().as_deref());
-    let depth = depth_from_env();
+    let depth = spawn_depth(env);
     spidair_subagents::prune::prune_at_depth(cwd, depth, settings.worktree_retain_days);
     let (subagent, supervisor) = settings.offered(depth);
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut offered_runner = None;
     if subagent {
         let (runner, problems) = subagent_runner(config, env, cwd, settings, depth, child_hook(bundles, approver));
+        runner.track_commitments(&budget.commitments());
         print_problems(&problems);
         let models = config.available().into_iter().cloned().collect();
         // The state of the runs this session started (Node's `swarm_status`). A child (a lead, a worker) does not get
@@ -229,14 +249,15 @@ fn subagent_tools(
                 Arc::clone(runner.registry()),
             )));
         }
+        offered_runner = Some(Arc::clone(&runner));
         tools.push(Arc::new(
-            SubagentTool::with_budget(runner, remaining).with_models(models),
+            SubagentTool::with_budget(runner, budget.remaining()).with_models(models),
         ));
     }
     if supervisor {
         tools.push(Arc::new(ContactSupervisorTool));
     }
-    tools
+    (tools, offered_runner)
 }
 
 /// The runner's child hook: each child gets a broker over `bundles`, allowing the servers its agent lists in `mcp:`.

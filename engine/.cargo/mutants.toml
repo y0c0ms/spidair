@@ -33,16 +33,16 @@ exclude_re = [
     'session_id\.rs:.*replace \| with \^ in uuid_bytes',
     # messages_of_path: the chain starts with the compaction (`c`) and then runs from `c * 1`, repeating it; project()
     # skips every compaction after the first entry, so the repeat changes nothing.
-    'context\.rs:143:30: replace \+ with \* in messages_of_path',
+    'context\.rs:\d+:30: replace \+ with \* in messages_of_path',
     # context_edit_follows_usage: a record is an usable assistant or a context edit or compaction, never both, so the
     # two positions never coincide and `>` and `>=` agree.
-    'session\.rs:902:72: replace > with >= in Session::context_edit_follows_usage',
+    'session\.rs:\d+:72: replace > with >= in Session::context_edit_follows_usage',
     # context_of: the chain repeats the compaction (`c * 1` = `c`); project() skips every compaction after the first
     # entry, so the repeat changes nothing (as messages_of_path).
-    'session\.rs:973:30: replace \+ with \* in Session::context_of',
+    'session\.rs:\d+:30: replace \+ with \* in Session::context_of',
     # Session::load: pending lines exist only before the file is created, and disk_len is 0 until then (flush adds the
     # pending length to it and clears the pending), so `off - disk_len` and `off + disk_len` are the same offset.
-    'session\.rs:815:55: replace - with \+ in Session::load',
+    'session\.rs:\d+:55: replace - with \+ in Session::load',
     # anthropic.rs messages(): the message counter `i += results.len()` (ToolResult arm, line 425) as `-=` or `*=`, and
     # `i += 1` (line 429) as `*=`, do not advance `i`: the loop pushes a message per pass and does not end. Locally a
     # test process of the `-=` or `*=` variant of line 425 grew past 2.5 GB within 7 s (killed by a watchdog), the `*=`
@@ -53,4 +53,27 @@ exclude_re = [
     'anthropic\.rs:425:19: replace \+= with -=',
     'anthropic\.rs:425:19: replace \+= with \*=',
     'anthropic\.rs:429:11: replace \+= with \*=',
+    # pi_context_tokens: the search for a usage starts at the last compaction summary's own index (`i + 1` as `i * 1`);
+    # only assistant messages carry usage, so the summary itself is never the usage and the range gives the same result.
+    'headless\.rs:58:26: replace \+ with \* in pi_context_tokens',
+    # Child::pid -> 1: kill_group and term_group call killpg(pid), so pid 1 signals process group 1. Run under ~/scr/mutate
+    # (2026-12-13, shard 0/5), the namespace's reaper is group 1: its scope ended with the run at this mutant, after 5 GB.
+    'child\.rs:232:9: replace Child::pid -> u32 with 1',
+    # Child::pid -> 0 and -> 1: kill_group and term_group call killpg(pid), so pid 0 signals the caller's process group and pid 1
+    # group 1. Run under ~/scr/mutate, -> 1 ended the run's PID namespace (the reaper is group 1; 2026-12-13, shard 0/5 at 16:52),
+    # and the shard on GitHub (run 49140739764) still did not finish with -> 1 excluded. -> 0 was caught in that namespace run.
+    'child\.rs:\d+:\d+: replace Child::pid -> u32 with [01]',
+    # next_turn_messages -> Some(vec![]): the run asks for another turn forever, the model is called again and the conversation
+    # grows without end (2026-12-13, local shard 1/3 of spidair-agent: 6 GB in about 5 min, the run's memory cap; on the CI
+    # runner the same growth is a lost shard). Its child process keeps the test's output pipe open after nextest's 60 s
+    # limit, so no per-test timeout ends it. Not run, not counted.
+    'turn\.rs:\d+:\d+: replace next_turn_messages -> Option<Vec<Message>> with Some\(vec!\[\]\)',
+    # Env::process: Env::default() is the same value (fixed: None reads the process environment), so `-> Default::default()` is the same lookup.
+    'lib\.rs:68:9: replace Env::process -> Self with Default::default\(\)',
+    # Checkpoints::prune: `len - KEEP_TURNS` as `len / KEEP_TURNS`: prune runs after every finish_turn, so at most KEEP_TURNS + 1
+    # turns are listed when it runs, and both forms drop exactly one.
+    'store\.rs:254:40: replace - with / in Checkpoints::prune',
+    # Session::flush_pending: `on_disk || pending.is_empty()` as `&&`. flush clears pending when it sets on_disk, and a session
+    # that is not on disk always holds its header in pending, so the two forms agree on every reachable state.
+    'session\.rs:\d+:\d+: replace \|\| with && in Session::flush_pending',
 ]

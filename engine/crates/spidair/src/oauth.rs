@@ -15,8 +15,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use spidair_provider::BearerToken;
-use spidair_types::{Error, Result, Secret};
+use spidair_provider::{BearerToken, Renew};
+use spidair_types::{BoxFuture, Error, Result, Secret};
 
 /// Anthropic's public OAuth client id (the one Pi and Claude Code use).
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -32,6 +32,8 @@ const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessio
                       user:file_upload";
 /// A token with less than this left is refreshed (Pi: five minutes).
 const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+/// Longest sleep of the refresher between two checks of the wall clock (see [`spawn_refresher`]).
+const REFRESH_POLL: Duration = Duration::from_mins(1);
 /// The timeout of one token-endpoint request (both providers) and of the Google userinfo call.
 pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pi's lock: stale after this long without a touch by its holder, waited for at most [`LOCK_WAIT`].
@@ -212,7 +214,12 @@ impl Login {
 
     /// Less than five minutes left.
     pub fn expires_soon(&self) -> bool {
-        now_ms() + REFRESH_MARGIN_MS >= self.expires_ms
+        self.expires_soon_at(now_ms())
+    }
+
+    /// Less than five minutes left at the wall-clock time `now` (Unix ms).
+    pub fn expires_soon_at(&self, now: i64) -> bool {
+        now + REFRESH_MARGIN_MS >= self.expires_ms
     }
 }
 
@@ -464,11 +471,54 @@ pub fn stored_login(path: &Path, provider: &str) -> Result<Option<Login>> {
 /// refreshed is taken as it is). The refresh request runs under the lock, so a rotated refresh token is never lost:
 /// the lock is touched before the request, which is what keeps it from looking abandoned while the request runs.
 pub async fn fresh_login(client: &reqwest::Client, token_url: &str, path: &Path, provider: &str) -> Result<Login> {
+    fresh_login_at(client, token_url, path, provider, now_ms()).await
+}
+
+/// [`fresh_login`] at the wall-clock time `now` (Unix ms). The expiry is read from the wall clock, not a monotonic
+/// timer: a machine that slept has an expiry that passed while it slept.
+pub async fn fresh_login_at(
+    client: &reqwest::Client,
+    token_url: &str,
+    path: &Path,
+    provider: &str,
+    now: i64,
+) -> Result<Login> {
     let current = stored_login(path, provider)?
         .ok_or_else(|| Error::Config(format!("no {provider} login stored; run /login")))?;
-    if !current.expires_soon() {
+    if !current.expires_soon_at(now) {
         return Ok(current);
     }
+    refresh_under_lock(client, token_url, path, provider, move |login| {
+        login.expires_soon_at(now)
+    })
+    .await
+}
+
+/// The login of `provider` after the server rejected its access token `rejected` (HTTP 401): refreshed under the lock,
+/// unless the stored access token is no longer `rejected` (another process refreshed it), which is taken as it is.
+pub async fn renew_login(
+    client: &reqwest::Client,
+    token_url: &str,
+    path: &Path,
+    provider: &str,
+    rejected: &str,
+) -> Result<Login> {
+    let rejected = rejected.to_owned();
+    refresh_under_lock(client, token_url, path, provider, move |login| {
+        login.access.0 == rejected
+    })
+    .await
+}
+
+/// Refreshes the stored login of `provider` when `due` says so, under the file lock: the login is read again under the
+/// lock, and the refreshed one is stored.
+async fn refresh_under_lock(
+    client: &reqwest::Client,
+    token_url: &str,
+    path: &Path,
+    provider: &str,
+    due: impl Fn(&Login) -> bool + Send + 'static,
+) -> Result<Login> {
     let path = path.to_owned();
     let provider = provider.to_owned();
     let client = client.clone();
@@ -482,7 +532,7 @@ pub async fn fresh_login(client: &reqwest::Client, token_url: &str, path: &Path,
             .get(&provider)
             .and_then(Login::from_json)
             .ok_or_else(|| Error::Config(format!("no {provider} login stored; run /login")))?;
-        if !login.expires_soon() {
+        if !due(&login) {
             return Ok(login);
         }
         lock.keep_fresh()?;
@@ -497,9 +547,42 @@ pub async fn fresh_login(client: &reqwest::Client, token_url: &str, path: &Path,
     .map_err(|e| Error::Config(format!("refresh task: {e}")))?
 }
 
+/// The host's [`Renew`] for one stored login: a 401 on a request sent with its access token refreshes the login.
+pub struct Renewal {
+    client: reqwest::Client,
+    path: PathBuf,
+    provider: String,
+    token_url: String,
+}
+
+impl Renewal {
+    /// Renews the login of `provider` stored in the auth file at `path`, through `token_url`.
+    pub fn new(client: reqwest::Client, path: PathBuf, provider: String, token_url: String) -> Self {
+        Self {
+            client,
+            path,
+            provider,
+            token_url,
+        }
+    }
+}
+
+impl Renew for Renewal {
+    fn renew<'a>(&'a self, rejected: &'a str) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            renew_login(&self.client, &self.token_url, &self.path, &self.provider, rejected)
+                .await
+                .ok()
+                .map(|login| login.access)
+        })
+    }
+}
+
 /// Keeps `token` valid while the process runs: before the stored login of `provider` expires it is refreshed (or a
 /// login another process refreshed is picked up) and `token` takes the new access token. A failed refresh is retried
 /// after a minute; the requests meanwhile fail with the provider's 401. The task ends with the token's last user.
+/// It checks the wall clock at least every [`REFRESH_POLL`]: a sleep on the monotonic clock does not advance while the
+/// machine sleeps, so an expiry that passed during a suspend would otherwise wait out the whole sleep.
 pub fn spawn_refresher(token: BearerToken, path: PathBuf, provider: String, token_url: String) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -514,28 +597,30 @@ pub fn spawn_refresher(token: BearerToken, path: PathBuf, provider: String, toke
     handle.spawn(async move {
         // Ends when the provider that used the token is gone (this task holds the last handle).
         while token.holders() > 1 {
-            let wait = refresh_tick(&client, &token, &path, &provider, &token_url).await;
-            tokio::time::sleep(wait.min(Duration::from_mins(30))).await;
+            let wait = refresh_tick(&client, &token, &path, &provider, &token_url, now_ms()).await;
+            tokio::time::sleep(wait.min(REFRESH_POLL)).await;
         }
     });
 }
 
 /// One refresher step: makes the stored login fresh, hands its access token to `token`, and says how long to wait.
-/// A failure waits a minute (the requests meanwhile fail with the provider's 401, which names the problem).
+/// A failure waits a minute (the requests meanwhile fail with the provider's 401, which names the problem). `now` is the
+/// wall-clock time (Unix ms) the expiry is checked at.
 async fn refresh_tick(
     client: &reqwest::Client,
     token: &BearerToken,
     path: &Path,
     provider: &str,
     token_url: &str,
+    now: i64,
 ) -> Duration {
-    let Ok(login) = fresh_login(client, token_url, path, provider).await else {
+    let Ok(login) = fresh_login_at(client, token_url, path, provider, now).await else {
         return Duration::from_mins(1);
     };
     if login.access != token.get() {
         token.set(login.access.clone());
     }
-    let left = login.expires_ms - REFRESH_MARGIN_MS - now_ms();
+    let left = login.expires_ms - REFRESH_MARGIN_MS - now;
     Duration::from_millis(u64::try_from(left.max(1000)).unwrap_or(1000))
 }
 
@@ -1119,6 +1204,7 @@ pub(crate) mod tests {
             &path,
             "anthropic",
             "http://127.0.0.1:1/unused",
+            now_ms(),
         )
         .await;
         assert_eq!(token.get().0, "acc");
@@ -1139,10 +1225,139 @@ pub(crate) mod tests {
             &path,
             "anthropic",
             "http://127.0.0.1:1/unused",
+            now_ms(),
         )
         .await;
         assert_eq!(wait, Duration::from_mins(1));
         assert_eq!(token.get().0, "old");
+    }
+
+    /// A stored login of `provider` with `access` that expires at `expires_ms`.
+    fn stored(path: &Path, provider: &str, access: &str, expires_ms: i64) {
+        let login = Login {
+            access: Secret(access.into()),
+            refresh: Secret("r0".into()),
+            expires_ms,
+        };
+        store_login(path, provider, &login).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_hour_before_the_expiry_the_stored_login_is_kept_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let expiry = now_ms() + 3_600_000;
+        stored(&path, "anthropic", "old", expiry);
+        // No response is scripted: a request would fail to connect, and the call would not return this login.
+        let (url, seen) = fake_token_server(vec![]);
+        let login = fresh_login_at(&reqwest::Client::new(), &url, &path, "anthropic", expiry - 3_600_000)
+            .await
+            .unwrap();
+        assert_eq!(login.access.0, "old");
+        assert_eq!(seen.join().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wall_clock_jump_past_the_expiry_refreshes_the_login_at_once() {
+        // The machine slept through the expiry: the clock the check reads is the wall clock, which has moved on.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let expiry = now_ms() + 3_600_000;
+        stored(&path, "anthropic", "old", expiry);
+        let (url, seen) = fake_token_server(vec![(
+            200,
+            r#"{"access_token":"new","refresh_token":"r1","expires_in":3600}"#.into(),
+        )]);
+        let login = fresh_login_at(&reqwest::Client::new(), &url, &path, "anthropic", expiry + 1_000)
+            .await
+            .unwrap();
+        assert_eq!(login.access.0, "new");
+        assert_eq!(seen.join().unwrap().len(), 1, "exactly one refresh request");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresher_step_after_a_suspend_refreshes_and_waits_for_the_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let expiry = now_ms() + 60_000;
+        stored(&path, "anthropic", "old", expiry);
+        let token = BearerToken::new(Secret("old".into()));
+        let (url, seen) = fake_token_server(vec![(
+            200,
+            r#"{"access_token":"new","refresh_token":"r1","expires_in":3600}"#.into(),
+        )]);
+        let wait = refresh_tick(
+            &reqwest::Client::new(),
+            &token,
+            &path,
+            "anthropic",
+            &url,
+            expiry + 1_000,
+        )
+        .await;
+        assert_eq!(token.get().0, "new");
+        assert_eq!(seen.join().unwrap().len(), 1);
+        assert!(
+            wait > Duration::from_mins(30),
+            "the wait follows the new login, not the one-minute retry: {wait:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresher_step_two_hours_early_keeps_the_token_and_waits_until_five_minutes_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let expiry = now_ms() + 7_200_000;
+        stored(&path, "anthropic", "old", expiry);
+        let token = BearerToken::new(Secret("old".into()));
+        let (url, seen) = fake_token_server(vec![]);
+        let wait = refresh_tick(
+            &reqwest::Client::new(),
+            &token,
+            &path,
+            "anthropic",
+            &url,
+            expiry - 7_200_000,
+        )
+        .await;
+        assert_eq!(token.get().0, "old");
+        assert_eq!(seen.join().unwrap(), Vec::<String>::new());
+        assert_eq!(wait, Duration::from_mins(115), "two hours less the five-minute margin");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_token_is_renewed_under_the_lock_unless_another_process_already_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        stored(&path, "anthropic", "old", now_ms() + 3_600_000);
+        let client = reqwest::Client::new();
+        let (url, seen) = fake_token_server(vec![(
+            200,
+            r#"{"access_token":"new","refresh_token":"r1","expires_in":3600}"#.into(),
+        )]);
+        let login = renew_login(&client, &url, &path, "anthropic", "old").await.unwrap();
+        assert_eq!(login.access.0, "new");
+        assert_eq!(seen.join().unwrap().len(), 1);
+        // The stored token is no longer the rejected one: it is taken as it is, with no request.
+        let (url, seen) = fake_token_server(vec![]);
+        let login = renew_login(&client, &url, &path, "anthropic", "old").await.unwrap();
+        assert_eq!(login.access.0, "new");
+        assert_eq!(seen.join().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bearer_token_renewed_on_a_401_stores_the_fresh_login_access_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        stored(&path, "anthropic", "old", now_ms() + 3_600_000);
+        let (url, _seen) = fake_token_server(vec![(
+            200,
+            r#"{"access_token":"new","refresh_token":"r1","expires_in":3600}"#.into(),
+        )]);
+        let renewal = Renewal::new(reqwest::Client::new(), path, "anthropic".into(), url);
+        let token = BearerToken::with_renewer(Secret("old".into()), std::sync::Arc::new(renewal));
+        assert_eq!(token.renew("old").await.map(|s| s.0), Some("new".to_owned()));
+        assert_eq!(token.get().0, "new");
     }
 
     #[test]

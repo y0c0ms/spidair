@@ -186,9 +186,8 @@ impl App {
         crate::external_host::register_external(&mut config, &env).await;
         let wait_limit = print_wait_limit(&env)?;
         let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
-        let budget = BudgetLink::new(&config.settings().budget, &args.budget)?;
-        let tools =
-            subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), budget.remaining()).await;
+        let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
+        let (tools, runner) = subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), &budget).await;
         // The extensions run after the approval gate, checkpoints and command guard, in front of the user hooks (see
         // `wiring`).
         let mut ext = None;
@@ -221,6 +220,7 @@ impl App {
                 edit_baselines: None,
             },
         )?;
+        subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);

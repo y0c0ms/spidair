@@ -22,6 +22,10 @@ const UNIX: u64 = 10_000_000;
 
 fn node(id: &str, agent: &str, status: RunStatus, task: &str, activity: &str) -> RunNode {
     RunNode {
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
         pid: None,
         id: id.to_owned(),
         parent: None,

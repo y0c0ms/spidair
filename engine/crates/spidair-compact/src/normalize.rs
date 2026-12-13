@@ -526,4 +526,24 @@ mod tests {
             "a cancelled run is not an item"
         );
     }
+
+    #[test]
+    fn a_tool_call_and_a_bash_run_count_their_name_arguments_command_and_output() {
+        use spidair_types::{AssistantMessage, BashExecutionMessage, ToolCall};
+        let call = Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new("1", "ab", json!({"x": 1})))],
+            ..Default::default()
+        });
+        assert_eq!(
+            message_tokens(&call),
+            3,
+            "9 bytes: the name and the arguments `{{\"x\":1}}`"
+        );
+        let run = Message::BashExecution(BashExecutionMessage {
+            command: "ls".into(),
+            output: "abcdefgh".into(),
+            ..Default::default()
+        });
+        assert_eq!(message_tokens(&run), 3, "10 bytes: the command and the output");
+    }
 }

@@ -139,6 +139,8 @@ enum Request {
     Write(Write, oneshot::Sender<Result<()>>),
     /// Name the session; the reply is the name as stored (Pi's cleaned form).
     Name(String, oneshot::Sender<Result<String>>),
+    /// Wait until the events queued before it are written; the reply comes after them.
+    Saved(oneshot::Sender<Result<()>>),
 }
 
 /// The way to ask a running [`Saver`] for a change to its session. Cheap to clone.
@@ -166,6 +168,12 @@ impl SaverHandle {
     /// Records a thinking level change (Pi's `appendThinkingLevelChange`).
     pub async fn thinking_level(&self, level: ThinkingLevel) -> Result<()> {
         self.ask(|reply| Request::Write(Write::Thinking(level), reply)).await
+    }
+
+    /// Waits until the events the agent emitted before this call are written to the session. The events come through
+    /// the saver's own subscription, so the request is applied after the ones already queued there.
+    pub async fn saved(&self) -> Result<()> {
+        self.ask(Request::Saved).await
     }
 
     /// Records the session's name (Pi's `appendSessionInfo`) and returns the name as stored: line breaks become
@@ -287,6 +295,9 @@ fn apply(session: Option<&SharedSession>, request: Request) {
                 None => Ok(()),
             };
             let _ = reply.send(done);
+        }
+        Request::Saved(reply) => {
+            let _ = reply.send(Ok(()));
         }
         Request::Name(name, reply) => {
             let stored = match session {

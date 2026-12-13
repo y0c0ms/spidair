@@ -451,6 +451,10 @@ mod tests {
         let row = strip(&mut app);
         assert!(row.contains("run map the panel crate ●"), "running has a dot: {row:?}");
         let queued = RunNode {
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             pid: None,
             status: RunStatus::Queued,
             ..run("run-a", "design")
@@ -479,6 +483,10 @@ mod tests {
             tool_calls: 5,
             tokens: 4_200,
             cache_read: 0,
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             activity: "reading src/panel.rs".into(),
             question: None,
             children: Vec::new(),
@@ -491,6 +499,10 @@ mod tests {
         fs::create_dir_all(&run_dir).expect("run dir");
         crate::app::run_tab::tests::write_session(&run_dir.join("session.jsonl"), lines);
         RunNode {
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             pid: None,
             output: run_dir.join("output.md"),
             ..run(id, agent)

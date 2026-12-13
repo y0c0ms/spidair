@@ -196,7 +196,7 @@ pub(crate) async fn preflight_startup(args: &Args) -> Result<()> {
     config.discover_models().await;
     crate::setup::register_llama_swap(&mut config, &env).await;
     crate::external_host::register_external(&mut config, &env).await;
-    let _built = crate::setup::build(args, &config, &cwd, Vec::new())?;
+    let _built = crate::setup::build(args, &config, &cwd, Vec::new(), &env)?;
     println!("{}", version_line());
     Ok(())
 }
