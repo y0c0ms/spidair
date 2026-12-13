@@ -4,14 +4,17 @@
 //! checked on its own and a missing or bad value falls back to its default. [`Budget`] enforces the depth limit, the
 //! session spawn cap and the number of runs active at the same time.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use serde_json::Value;
 use spidair_budget::Limits;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::model::{Error, Result};
 
@@ -26,6 +29,9 @@ pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
 /// Environment variable with the budget of the current child run: JSON `{"maxTurns", "maxTokens", "maxCost"}`, the
 /// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
 pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
+/// Set in an engine that a restart (`exec`) started over the previous one, to the restart's commit: the runs that the
+/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`). Unset in every other process.
+pub const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
 
 /// Environment variable with the depth limit of the tree the current child belongs to: the limit its parent had when it
 /// spawned the child (the session's swarm mode at that spawn). Unset in the top-level session.
@@ -158,20 +164,20 @@ impl Settings {
         (depth < self.depth_limit(), depth > 0)
     }
 
-    /// The settings of a child process: when its parent set [`LIMIT_ENV`], that limit (the parent's swarm mode at the
-    /// spawn) replaces the limit this process's own config would give.
+    /// The settings of a child process: when its parent set [`LIMIT_ENV`] (`limit` is that variable's value), that limit
+    /// (the parent's swarm mode at the spawn) replaces the limit this process's own config would give.
     #[must_use]
-    pub fn with_inherited_limit(mut self) -> Self {
-        if let Some(limit) = parse_limit(std::env::var(LIMIT_ENV).ok().as_deref()) {
+    pub fn with_inherited_limit(mut self, limit: Option<&str>) -> Self {
+        if let Some(limit) = parse_limit(limit) {
             self.max_depth = limit;
         }
         self
     }
 }
 
-/// The spawn depth of this process from [`DEPTH_ENV`]; 0 when unset or bad.
-pub fn depth_from_env() -> u32 {
-    parse_depth(std::env::var(DEPTH_ENV).ok().as_deref())
+/// The spawn depth from the value of [`DEPTH_ENV`]; 0 when unset or bad.
+pub fn depth_of(value: Option<&str>) -> u32 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
 /// A depth limit from its text: a positive integer; `None` when unset, empty, zero or not a number.
@@ -179,16 +185,38 @@ fn parse_limit(v: Option<&str>) -> Option<u32> {
     v?.trim().parse::<u32>().ok().filter(|n| *n > 0)
 }
 
-/// The limits of this child run from [`BUDGET_ENV`]: no limits when unset.
+/// The limits of this child run from the value of [`BUDGET_ENV`]: no limits when unset.
 ///
 /// # Errors
 /// The JSON is not a valid [`Limits`] (unknown key, zero or bad cost): a child must not run with a limit it cannot read.
-pub fn budget_from_env() -> std::result::Result<Limits, serde_json::Error> {
-    std::env::var(BUDGET_ENV).map_or(Ok(Limits::NONE), |v| serde_json::from_str(&v))
+pub fn budget_of(value: Option<&str>) -> std::result::Result<Limits, serde_json::Error> {
+    value.map_or(Ok(Limits::NONE), serde_json::from_str)
 }
 
-fn parse_depth(v: Option<&str>) -> u32 {
-    v.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+/// A launch's place in the queue for an active-run slot (see [`Budget::request_slot`]). Dropping it leaves the queue.
+pub struct SlotRequest(SlotState);
+
+enum SlotState {
+    Held(OwnedSemaphorePermit),
+    Queued(Pin<Box<dyn Future<Output = std::result::Result<OwnedSemaphorePermit, AcquireError>> + Send>>),
+}
+
+impl SlotRequest {
+    /// Waits until the requested slot is granted; the run holds the permit until it ends.
+    pub async fn wait(self) -> OwnedSemaphorePermit {
+        match self.0 {
+            SlotState::Held(permit) => permit,
+            SlotState::Queued(acquire) => admitted(acquire.await),
+        }
+    }
+}
+
+/// The permit of a semaphore that is never closed.
+fn admitted(permit: std::result::Result<OwnedSemaphorePermit, AcquireError>) -> OwnedSemaphorePermit {
+    let Ok(permit) = permit else {
+        unreachable!("the budget semaphore is never closed")
+    };
+    permit
 }
 
 /// The spawn budget of one session: depth limit, session spawn cap and active-run slots.
@@ -273,10 +301,20 @@ impl Budget {
 
     /// Waits for a free active-run slot; the run holds the permit until it ends.
     pub async fn slot(&self) -> OwnedSemaphorePermit {
-        let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await else {
-            unreachable!("the budget semaphore is never closed")
-        };
-        permit
+        admitted(Arc::clone(&self.slots).acquire_owned().await)
+    }
+
+    /// Joins the queue for a free active-run slot now, in the caller's order, and returns the place in it. A launch
+    /// takes its place here, not in its driver task: tokio starts spawned tasks in no fixed order, so the tasks would
+    /// otherwise queue for the slot in scheduler order, not launch order (issue y0c0ms/spidair-private#25).
+    pub fn request_slot(&self) -> SlotRequest {
+        let mut acquire: Pin<Box<dyn Future<Output = std::result::Result<OwnedSemaphorePermit, AcquireError>> + Send>> =
+            Box::pin(Arc::clone(&self.slots).acquire_owned());
+        // One poll registers the waiter in the semaphore's queue; a free slot is taken at once.
+        match acquire.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(permit) => SlotRequest(SlotState::Held(admitted(permit))),
+            Poll::Pending => SlotRequest(SlotState::Queued(acquire)),
+        }
     }
 
     /// Spawns reserved so far.
@@ -410,14 +448,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_depth_values() {
-        assert_eq!(parse_depth(None), 0);
-        assert_eq!(parse_depth(Some("")), 0);
-        assert_eq!(parse_depth(Some("x")), 0);
-        assert_eq!(parse_depth(Some("-1")), 0);
-        assert_eq!(parse_depth(Some(" 2 ")), 2);
-        // The test process is not a child; the variable is unset or a valid depth.
-        let _ = depth_from_env();
+    fn depth_of_values() {
+        assert_eq!(depth_of(None), 0);
+        assert_eq!(depth_of(Some("")), 0);
+        assert_eq!(depth_of(Some("x")), 0);
+        assert_eq!(depth_of(Some("-1")), 0);
+        assert_eq!(depth_of(Some(" 2 ")), 2);
     }
 
     #[test]
@@ -478,6 +514,40 @@ mod tests {
         assert!(tokio::time::timeout(wait, b.slot()).await.is_err(), "second slot waits");
         drop(first);
         assert!(tokio::time::timeout(wait, b.slot()).await.is_ok());
+    }
+
+    /// Waits for a slot request, then reports the request's name; the permit ends with the task.
+    async fn grant_then_report(
+        request: SlotRequest,
+        name: &'static str,
+        tx: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    ) {
+        let _permit = request.wait().await;
+        let _ = tx.send(name);
+    }
+
+    #[tokio::test]
+    async fn slot_requests_are_granted_in_the_order_they_were_made() {
+        let s = Settings {
+            max_active_runs: 1,
+            ..Settings::default()
+        };
+        let b = Budget::new(&s, 0);
+        let held = b.slot().await;
+        // Requested in this order, and the tasks that wait for them are spawned in the reverse order.
+        let (first, second, third) = (b.request_slot(), b.request_slot(), b.request_slot());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (name, request) in [("third", third), ("second", second), ("first", first)] {
+            tokio::spawn(grant_then_report(request, name, tx.clone()));
+        }
+        drop(tx);
+        drop(held);
+        // Each task holds its permit until it has sent its name, so the next request is granted only then.
+        let mut granted = Vec::new();
+        while let Some(name) = rx.recv().await {
+            granted.push(name);
+        }
+        assert_eq!(granted, ["first", "second", "third"]);
     }
 
     #[tokio::test]

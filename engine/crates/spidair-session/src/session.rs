@@ -753,8 +753,19 @@ impl Session {
     /// Creates the file with the pending lines.
     pub(crate) fn flush(&mut self) -> Result<()> {
         let hold = lock::hold(&self.path)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&self.path)?;
-        file.write_all(&self.pending)?;
+        // The lines go to a temp file first and are linked to the session's name once whole: a kill in between leaves no
+        // file under the name, never an empty one or one with a torn header (which would not open again).
+        let temp = PathBuf::from(format!("{}.tmp", self.path.display()));
+        let _ = fs::remove_file(&temp);
+        {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            file.write_all(&self.pending)?;
+            // Durable before it gets the name: after a power cut the name must never point at data that was not written.
+            file.sync_all()?;
+        }
+        let linked = fs::hard_link(&temp, &self.path);
+        let _ = fs::remove_file(&temp);
+        linked?;
         self.disk_len += self.pending.len() as u64;
         self.pending.clear();
         self.on_disk = true;

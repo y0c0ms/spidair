@@ -32,6 +32,7 @@ use serde::Serialize;
 use serde_json::Value;
 use spidair_agent::{Agent, AgentEvents};
 use spidair_ask::AskRequest;
+use spidair_budget::Limits;
 use spidair_types::{AgentEvent, BoxFuture, Message, Model, Provider, ThinkingLevel};
 use spidair_usage::UsageService;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -101,6 +102,11 @@ pub trait Host: Send + Sync {
         None
     }
 
+    /// Sets the run's limits (the `budget` command). The default refuses: a host that keeps no run budget has none to set.
+    fn set_run_limits(&self, _limits: Limits) -> Result<(), String> {
+        Err("budget is not supported by this host".to_owned())
+    }
+
     /// Called once for each `prompt` the agent accepts, before its run starts: the host may change the text the run
     /// gets (the workspace brief) and queue a message ahead of it (skill text). `history` is the agent's messages so
     /// far. The default leaves the prompt as it is. The wire protocol is not affected.
@@ -109,6 +115,13 @@ pub trait Host: Send + Sync {
             text: text.to_owned(),
             steer: None,
         }
+    }
+
+    /// Waits until the session has written the events the agent emitted so far. The pump writes an `agent_end` line only
+    /// after this returns, so a client that reads the session file on that line finds the run in it. The default keeps
+    /// no session and returns at once.
+    fn session_saved(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     /// Starts a new session in the host's store and returns its identity (Pi's `newSession`). The default keeps no
@@ -230,7 +243,7 @@ where
     // Subscribed before any command runs, so every event of every run reaches the pump.
     let events = agent.subscribe();
     let (stop_tx, stop_rx) = oneshot::channel();
-    let pump = tokio::spawn(pump(events, out_tx.clone(), stop_rx));
+    let pump = tokio::spawn(pump(events, out_tx.clone(), Arc::clone(&host), stop_rx));
     let usage = host.usage();
     let dialogs = Arc::new(Dialogs::new(out_tx.clone()));
     let (asks_stop_tx, asks_stop_rx) = oneshot::channel();
@@ -308,22 +321,36 @@ where
 }
 
 /// Forwards every agent event, in order, as Pi event lines. On `stop` it forwards what is already queued and ends.
-async fn pump(mut events: AgentEvents, out: mpsc::UnboundedSender<Value>, mut stop: oneshot::Receiver<()>) {
+async fn pump(
+    mut events: AgentEvents,
+    out: mpsc::UnboundedSender<Value>,
+    host: Arc<dyn Host>,
+    mut stop: oneshot::Receiver<()>,
+) {
     loop {
         tokio::select! {
             biased;
             _ = &mut stop => {
                 while let Ok(event) = events.try_recv() {
-                    forward(&out, &event);
+                    forward_when_saved(host.as_ref(), &out, &event).await;
                 }
                 break;
             }
             event = events.recv() => match event {
-                Some(event) => forward(&out, &event),
+                Some(event) => forward_when_saved(host.as_ref(), &out, &event).await,
                 None => break,
             },
         }
     }
+}
+
+/// [`forward`], and an `agent_end` first waits until the host's session has the run written (see
+/// [`Host::session_saved`]): the session is written by its own task, which may still be behind the agent.
+async fn forward_when_saved(host: &dyn Host, out: &mpsc::UnboundedSender<Value>, event: &AgentEvent) {
+    if matches!(event, AgentEvent::AgentEnd { .. }) {
+        host.session_saved().await;
+    }
+    forward(out, event);
 }
 
 /// Queues the Pi lines of one event. `agent_settled` is an event of its own (the agent decides it with `agent_end`),
@@ -348,6 +375,7 @@ async fn join<T>(handle: JoinHandle<T>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -357,6 +385,43 @@ mod tests {
         assert!(extension_ui_response(r#"{"type":"get_state"}"#).is_none());
         assert!(extension_ui_response("{not json").is_none());
         assert!(extension_ui_response(r#"{"type":5}"#).is_none());
+    }
+
+    /// A host whose session saves the run when the test notifies it.
+    struct Saving {
+        saved: Notify,
+    }
+
+    impl Host for Saving {
+        fn available_models(&self) -> Vec<Model> {
+            Vec::new()
+        }
+
+        fn provider_for(&self, _model: &Model) -> Result<Arc<dyn Provider>, String> {
+            Err("no provider in this test".to_owned())
+        }
+
+        fn session_saved(&self) -> BoxFuture<'_, ()> {
+            Box::pin(self.saved.notified())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_end_is_written_after_the_session_has_saved_the_run() {
+        let host = Arc::new(Saving { saved: Notify::new() });
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let event = AgentEvent::AgentEnd { messages: Vec::new() };
+        let waiting_host = Arc::clone(&host);
+        let forwarding = tokio::spawn(async move { forward_when_saved(waiting_host.as_ref(), &out_tx, &event).await });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!forwarding.is_finished(), "the agent_end waits for the save");
+        assert!(out_rx.try_recv().is_err(), "no line before the save");
+        host.saved.notify_one();
+        forwarding.await.unwrap();
+        let line = out_rx.try_recv().expect("the agent_end line after the save");
+        assert_eq!(line["type"], "agent_end");
     }
 
     #[test]

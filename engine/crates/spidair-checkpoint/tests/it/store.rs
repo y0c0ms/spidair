@@ -153,6 +153,22 @@ fn a_restore_cut_short_is_run_again_without_a_conflict() {
     assert_eq!(cp.list().len(), 1, "the restored turns are dropped");
 }
 
+/// A power cut can leave a turn's manifest empty (written, not flushed). That turn is lost, but the store must still open
+/// and restore the other turns: an unreadable manifest used to turn the checkpoints off for the whole session.
+#[test]
+fn an_empty_turn_manifest_from_a_power_cut_does_not_stop_the_store() {
+    let fx = Fixture::new();
+    let cp = three_turns(&fx);
+    drop(cp);
+    fs::write(fx.session.path().join("checkpoints/turns/2.json"), b"").expect("empty manifest");
+
+    let mut cp = fx.open();
+    let ids: Vec<u64> = cp.list().iter().map(|t| t.id).collect();
+    assert_eq!(ids, [3, 1], "the readable turns are listed, newest first");
+    cp.restore(3, false).expect("restore 3");
+    assert_eq!(fx.read("b.txt").as_deref(), Some("two"), "turn 3's file is restored");
+}
+
 #[test]
 fn restore_of_a_created_file_deletes_it() {
     let fx = Fixture::new();
@@ -307,4 +323,117 @@ fn the_directories_are_made_by_the_first_turn_not_by_open() {
             .next()
             .is_some()
     );
+}
+
+/// A file the turn saw before it was deleted: its diff shows every line removed, not an error.
+#[test]
+fn diff_of_a_file_deleted_after_the_turn_shows_its_lines_removed() {
+    let fx = Fixture::new();
+    fx.write("a.txt", "old\n");
+    let mut cp = fx.open();
+    cp.begin_turn("remove a").expect("begin");
+    cp.snapshot(Path::new("a.txt")).expect("snapshot");
+    cp.finish_turn().expect("finish");
+    fs::remove_file(fx.root().join("a.txt")).expect("remove");
+    let id = cp.list()[0].id;
+    let diff = cp.diff(id, "a.txt").expect("a deleted file has a diff");
+    assert!(diff.contains("-old"), "{diff}");
+}
+
+/// A path that is now a directory is not an empty file: its diff is an error, not a diff against nothing.
+#[test]
+fn diff_of_a_path_that_is_now_a_directory_is_an_error() {
+    let fx = Fixture::new();
+    fx.write("a.txt", "old\n");
+    let mut cp = fx.open();
+    cp.begin_turn("replace a").expect("begin");
+    cp.snapshot(Path::new("a.txt")).expect("snapshot");
+    cp.finish_turn().expect("finish");
+    fs::remove_file(fx.root().join("a.txt")).expect("remove");
+    fs::create_dir(fx.root().join("a.txt")).expect("mkdir");
+    let id = cp.list()[0].id;
+    assert!(cp.diff(id, "a.txt").is_err(), "a directory has no text to diff");
+}
+
+/// A file the turn created, which the user deleted since: restoring the turn has nothing left to delete and succeeds.
+#[test]
+fn restore_of_a_created_file_the_user_already_deleted_is_not_an_error() {
+    let fx = Fixture::new();
+    let mut cp = fx.open();
+    cp.begin_turn("create").expect("begin");
+    fx.edit(&mut cp, "made.txt", "made");
+    cp.finish_turn().expect("finish");
+    fs::remove_file(fx.root().join("made.txt")).expect("remove");
+    let id = cp.list()[0].id;
+    let report = cp.restore(id, false).expect("restore");
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert_eq!(report.restored, ["made.txt"]);
+}
+
+/// A created file that cannot be deleted (its directory is read-only) is reported as an error, and the turn is kept.
+#[cfg(unix)]
+#[test]
+fn restore_reports_a_created_file_it_cannot_delete_as_an_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::new();
+    let locked = fx.root().join("locked");
+    fs::create_dir(&locked).expect("mkdir");
+    let mut cp = fx.open();
+    cp.begin_turn("create").expect("begin");
+    fx.edit(&mut cp, "locked/made.txt", "made");
+    cp.finish_turn().expect("finish");
+    let id = cp.list()[0].id;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).expect("lock");
+    let report = cp.restore(id, false);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+    let report = report.expect("restore");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(
+        locked.join("made.txt").exists(),
+        "the file it could not delete is still there"
+    );
+}
+
+/// The manifests of the restored turns are removed from disk: a reopened store lists only the turn that was kept.
+#[test]
+fn a_restored_turn_is_gone_after_reopen() {
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    cp.restore(2, false).expect("restore 2");
+    drop(cp);
+    assert_eq!(fx.open().list().len(), 1, "the restored turns' manifests are removed");
+}
+
+/// A turn whose manifest was removed by hand is already gone: restoring it succeeds.
+#[test]
+fn a_restore_whose_turn_manifest_is_already_gone_succeeds() {
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    fs::remove_file(fx.session.path().join("checkpoints/turns/3.json")).expect("remove manifest");
+    let report = cp.restore(2, false).expect("restore 2");
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert_eq!(cp.list().len(), 1);
+}
+
+/// A manifest that cannot be removed for a reason other than "already gone" (a directory is in its place, which fails
+/// on every platform) fails the restore.
+#[test]
+fn a_restore_that_cannot_remove_a_turn_manifest_is_an_error() {
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    let manifest = fx.session.path().join("checkpoints/turns/2.json");
+    fs::remove_file(&manifest).expect("remove the manifest");
+    fs::create_dir(&manifest).expect("a directory where the manifest was");
+    fs::write(manifest.join("held"), "").expect("a file in it");
+    assert!(cp.restore(2, false).is_err());
+}
+
+/// A turns directory that cannot be read fails the open: the store must not start empty over the turns it holds.
+#[test]
+fn a_turns_path_that_is_not_a_directory_fails_the_open() {
+    let fx = Fixture::new();
+    let checkpoints = fx.session.path().join("checkpoints");
+    fs::create_dir_all(&checkpoints).expect("mkdir");
+    fs::write(checkpoints.join("turns"), "not a directory").expect("write");
+    assert!(Checkpoints::open(fx.session.path(), fx.root()).is_err());
 }

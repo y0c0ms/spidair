@@ -1112,4 +1112,38 @@ pub(crate) mod tests {
             "the model still reads it in full"
         );
     }
+
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "the lengths are small counts")]
+    fn bm25_scores_follow_the_okapi_formula_over_the_index_counts() {
+        let mut idx = RecallIndex::default();
+        idx.add(0, user("alpha beta").as_bytes());
+        idx.add(1, user("alpha alpha alpha gamma").as_bytes());
+        let (len1, len2) = (idx.lens[0] as f32, idx.lens[1] as f32);
+        let avg = f32::midpoint(len1, len2);
+        let score = |tf: f32, len: f32, df: f32| {
+            let idf = ((2.0 - df + 0.5) / (df + 0.5) + 1.0).ln();
+            idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avg))
+        };
+        let both = idx.bm25(&["alpha".to_owned()], &|_| true);
+        assert!((both[0] - score(1.0, len1, 2.0)).abs() < 1e-5, "{both:?}");
+        assert!((both[1] - score(3.0, len2, 2.0)).abs() < 1e-5, "{both:?}");
+        let beta = idx.bm25(&["beta".to_owned()], &|_| true);
+        assert!((beta[0] - score(1.0, len1, 1.0)).abs() < 1e-5, "{beta:?}");
+        assert_eq!(beta[1], 0.0, "a document without the word scores nothing");
+        let not_allowed = idx.bm25(&["alpha".to_owned()], &|d| d != 1);
+        assert_eq!(not_allowed[1], 0.0, "a document the filter refuses scores nothing");
+    }
+
+    #[test]
+    fn the_index_covers_the_first_eight_kib_of_an_entry() {
+        let dir = temp_dir("text-cap");
+        let path = dir.join("s.jsonl");
+        let inside = format!("{} middle", "x".repeat(5000));
+        let past = format!("{} tail", "x".repeat(9000));
+        fs::write(&path, jsonl(&[header("s"), user(&inside), user(&past)])).unwrap();
+        let idx = RecallIndex::open(&path).unwrap();
+        assert_eq!(idx.search("middle", 5).len(), 1, "5000 bytes in is inside the cap");
+        assert_eq!(idx.search("tail", 5).len(), 0, "9000 bytes in is past the cap");
+    }
 }

@@ -556,6 +556,8 @@ pub(crate) fn hand_over(
         args: pending.resumed.args.clone(),
         env: restart_env(&pending.meta, Some(approver)),
     };
+    // The new engine execs over this process: the subagent runs' children go first, so none writes the session it resumes.
+    spidair_subagents::runner::kill_children_for_restart();
     ui.send(UiRequest::Handover(handover)).ok();
     true
 }
@@ -1130,6 +1132,10 @@ mod tests {
             tool_calls: 2,
             tokens: 3,
             cache_read: 0,
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             activity: "reading files".into(),
             question: None,
             children: Vec::new(),

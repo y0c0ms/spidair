@@ -351,12 +351,16 @@ impl Checkpoints {
 }
 
 /// Reads the manifests in `dir`, oldest first; an unfinished one is finished by the caller.
+/// The turns of the manifests in `dir`. A manifest that does not parse (a power cut left it empty or torn) is a turn lost:
+/// the others are still listed and restorable, and the lost turn's file is replaced when a turn with its id is written.
 fn load_turns(dir: &Path) -> Result<Vec<Turn>> {
     let mut turns = Vec::new();
     for item in read_dir_or_none(dir)? {
         let path = item?.path();
-        if path.extension().is_some_and(|e| e == "json") {
-            turns.push(serde_json::from_slice::<Turn>(&fs::read(&path)?)?);
+        if path.extension().is_some_and(|e| e == "json")
+            && let Ok(turn) = serde_json::from_slice::<Turn>(&fs::read(&path)?)
+        {
+            turns.push(turn);
         }
     }
     turns.sort_by_key(|t| t.id);

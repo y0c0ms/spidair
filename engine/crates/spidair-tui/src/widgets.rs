@@ -90,11 +90,21 @@ impl Widgets {
     /// Sets the widget `key` to `lines` at `placement`, or removes it (`None`). A replaced widget moves to the end of
     /// its slot, as in Pi.
     pub fn set_widget(&mut self, key: &str, lines: Option<Vec<Line<'static>>>, placement: Placement) {
+        self.put(key, lines, placement, MAX_WIDGET_LINES);
+    }
+
+    /// Like [`Widgets::set_widget`], without the line cap: every line is shown. For the queue, whose lines are the
+    /// messages the agent has not read yet (a cut would hide the last of them).
+    pub fn set_uncapped_widget(&mut self, key: &str, lines: Option<Vec<Line<'static>>>, placement: Placement) {
+        self.put(key, lines, placement, usize::MAX);
+    }
+
+    fn put(&mut self, key: &str, lines: Option<Vec<Line<'static>>>, placement: Placement, cap: usize) {
         self.above.retain(|s| s.key != key);
         self.below.retain(|s| s.key != key);
         let Some(mut lines) = lines else { return };
-        let cut = lines.len() > MAX_WIDGET_LINES;
-        lines.truncate(MAX_WIDGET_LINES);
+        let cut = lines.len() > cap;
+        lines.truncate(cap);
         let slot = Slot {
             key: key.to_owned(),
             lines,
@@ -309,6 +319,18 @@ mod tests {
         w.set_working(None, t0 + ms(200));
         assert_eq!(w.next_deadline(t0 + ms(200)), None);
         assert_eq!(w.height_above(80), 0);
+    }
+
+    #[test]
+    fn an_uncapped_widget_keeps_every_line() {
+        let mut w = Widgets::new(&Theme::default());
+        let lines = (0..12).map(|i| Line::from(format!("queued {i}"))).collect();
+        w.set_uncapped_widget("queue", Some(lines), Placement::AboveEditor);
+        assert_eq!(
+            w.height_above(80),
+            12,
+            "no cut line, and the last queued message is shown"
+        );
     }
 
     #[test]

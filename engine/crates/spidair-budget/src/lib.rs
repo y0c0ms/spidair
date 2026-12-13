@@ -8,6 +8,7 @@
 //! every run). A limit is checked in both; a limit reached at 80% warns once, a limit reached at 100% stops the run.
 
 mod budget;
+mod commitments;
 mod error;
 mod hook;
 mod limits;
@@ -15,6 +16,7 @@ mod meter;
 mod parse;
 
 pub use budget::Budget;
+pub use commitments::{Commitment, Commitments};
 pub use error::BudgetError;
 pub use hook::{BudgetHook, Notifier};
 pub use limits::Limits;

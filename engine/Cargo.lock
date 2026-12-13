@@ -26,6 +26,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1095,7 +1096,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "ext-away"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1106,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "ext-builtin"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ext-away",
  "ext-feedback",
@@ -1118,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "ext-feedback"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1129,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "ext-herdr"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1139,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "ext-loop-guard"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "regex",
  "serde_json",
@@ -1148,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "ext-thinking-guard"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "spidair-ext",
@@ -3307,9 +3308,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3856,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "spidair"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -3919,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-agent"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "spidair-lazy",
@@ -3932,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-anim"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ratatui",
  "unicode-segmentation",
@@ -3942,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-approve"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "shlex 1.3.0",
@@ -3954,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-ask"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3964,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-boot"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -3982,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-brief"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ignore",
  "regex",
@@ -3991,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-browser-view"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -4005,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-budget"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4017,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-checkpoint"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4031,7 +4032,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-compact"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "spidair-types",
@@ -4039,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-config"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4054,7 +4055,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-ext"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4062,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-extmgr"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ext-builtin",
  "jsonschema",
@@ -4075,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-guard"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -4088,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-hooks"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -4101,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-http"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "reqwest",
  "webpki-root-certs",
@@ -4109,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-import"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -4120,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-lazy"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "jsonschema",
  "serde",
@@ -4131,14 +4132,14 @@ dependencies = [
 
 [[package]]
 name = "spidair-loop"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "spidair-mcp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.3.4",
@@ -4158,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-models"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "futures",
  "reqwest",
@@ -4173,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-plan"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "shlex 1.3.0",
@@ -4184,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-proctree"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "nix 0.32.0",
  "tempfile",
@@ -4194,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-provider"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "nix 0.32.0",
  "proptest",
@@ -4211,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-rolebash"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "spidair-agent",
@@ -4221,13 +4222,15 @@ dependencies = [
 
 [[package]]
 name = "spidair-rpc"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "reqwest",
  "serde",
  "serde_json",
  "spidair-agent",
  "spidair-ask",
+ "spidair-budget",
+ "spidair-ext",
  "spidair-provider",
  "spidair-testkit",
  "spidair-types",
@@ -4239,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-search"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "chromiumoxide",
@@ -4263,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-session"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "regex",
  "serde",
@@ -4276,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-sesync"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4287,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-skills"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tempfile",
  "yaml-rust2",
@@ -4295,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-subagents"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -4311,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-testkit"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4320,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-text"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "proptest",
  "ratatui",
@@ -4332,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-theme"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ratatui",
  "serde",
@@ -4342,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-todo"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4352,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-tools"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "globset",
@@ -4372,7 +4375,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-tui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "clipboard-win",
@@ -4399,6 +4402,7 @@ dependencies = [
  "spidair-ask",
  "spidair-boot",
  "spidair-browser-view",
+ "spidair-budget",
  "spidair-loop",
  "spidair-plan",
  "spidair-proctree",
@@ -4427,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-types"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4439,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-update"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "clap",
  "flate2",
@@ -4461,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-usage"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "futures",
  "reqwest",
@@ -4476,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-userexts"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "spidair-extmgr",
  "spidair-types",
@@ -4486,7 +4490,7 @@ dependencies = [
 
 [[package]]
 name = "spidair-verify"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "nix 0.32.0",
  "regex",
@@ -4691,7 +4695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

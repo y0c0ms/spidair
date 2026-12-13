@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use serde_json::Value;
 use spidair_agent::{Agent, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
-use spidair_budget::{BudgetHook, Limits, Meter, Notifier};
+use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
+use spidair_config::Env;
 use spidair_guard::Redactor;
 use spidair_hooks::{HooksConfig, ShellHooks};
 use spidair_plan::{Approval, PLAN_PROMPT_SECTION, PlanApproval, PlanGate, PlanMode, ProposePlan};
 use spidair_provider::BustNotifier;
 use spidair_session::Entry;
-use spidair_subagents::settings::{BUDGET_ENV, budget_from_env};
+use spidair_subagents::settings::{BUDGET_ENV, budget_of};
 use spidair_subagents::tool::Remaining;
 use spidair_types::{BoxFuture, Error, Message, ModelCost, Result, Tool, ToolContext, ToolDef, ToolOutcome};
 use spidair_verify::{
@@ -34,7 +35,7 @@ thread_local! {
 }
 
 /// The limits of the run and of the session: each `flags` value overrides the setting it names, the others keep it.
-/// The child limits of a subagent process (`SPIDAIR_SUBAGENT_BUDGET`) narrow the run limits.
+/// A subagent process's limit from its parent (`SPIDAIR_SUBAGENT_BUDGET`) narrows the run limits (see [`BudgetLink::new`]).
 pub(crate) fn budget_limits(settings: &BudgetSettings, flags: &BudgetFlags) -> Result<(Limits, Limits)> {
     let run = Limits {
         max_turns: flags.max_turns.or(settings.run.max_turns),
@@ -46,8 +47,6 @@ pub(crate) fn budget_limits(settings: &BudgetSettings, flags: &BudgetFlags) -> R
         max_tokens: flags.session_max_tokens.or(settings.session.max_tokens),
         max_cost_usd: flags.session_max_cost.or(settings.session.max_cost_usd),
     };
-    let child = budget_from_env().map_err(|e| Error::Config(format!("{BUDGET_ENV}: {e}")))?;
-    let run = run.min_with(&child);
     run.validate()
         .and(session.validate())
         .map_err(|e| Error::Config(format!("budget: {e}")))?;
@@ -59,8 +58,12 @@ pub(crate) fn budget_limits(settings: &BudgetSettings, flags: &BudgetFlags) -> R
 #[derive(Clone)]
 pub(crate) struct BudgetLink {
     meter: Arc<OnceLock<Arc<BudgetHook>>>,
+    /// The run limits of this process's own settings and flags, before its parent's limit narrows them.
+    own: Limits,
     run: Limits,
     session: Limits,
+    /// What this process's runs have committed to their children; the runner reports it, the budget counts it.
+    commitments: Commitments,
 }
 
 impl BudgetLink {
@@ -71,21 +74,45 @@ impl BudgetLink {
         budget_line(&self.run, &meter.snapshot().run().clone())
     }
 
-    /// A link for a run with the limits `flags` and `settings` give (see [`budget_limits`]).
-    pub(crate) fn new(settings: &BudgetSettings, flags: &BudgetFlags) -> Result<Self> {
-        let (run, session) = budget_limits(settings, flags)?;
+    /// A link for a run with the limits `flags` and `settings` give (see [`budget_limits`]), narrowed by the limit
+    /// the parent gave this process (`SPIDAIR_SUBAGENT_BUDGET` in `env`).
+    pub(crate) fn new(settings: &BudgetSettings, flags: &BudgetFlags, env: &Env) -> Result<Self> {
+        let (own, session) = budget_limits(settings, flags)?;
+        let parent =
+            budget_of(env.get(BUDGET_ENV).as_deref()).map_err(|e| Error::Config(format!("{BUDGET_ENV}: {e}")))?;
+        let run = own.min_with(&parent);
+        run.validate().map_err(|e| Error::Config(format!("budget: {e}")))?;
         Ok(Self {
             meter: Arc::new(OnceLock::new()),
+            own,
             run,
             session,
+            commitments: Commitments::default(),
         })
     }
 
-    /// What the run has left: the subagent tools narrow their children by it.
+    /// Narrows the run to what the parent has left for the prompt it gives now (the `budget` command): this process's own
+    /// limits, at most `left`. Takes effect from the next check.
+    ///
+    /// # Errors
+    /// When `left` is not valid limits, or the agent is not wired yet.
+    pub(crate) fn set_parent_left(&self, left: Limits) -> std::result::Result<(), String> {
+        left.validate().map_err(|e| format!("budget: {e}"))?;
+        let meter = self.meter.get().ok_or("budget: the run is not wired yet")?;
+        meter.set_run(self.own.min_with(&left));
+        Ok(())
+    }
+
+    /// What the run has left once its children's commitments are counted: a child's allocation is taken from it.
     pub(crate) fn remaining(&self) -> Remaining {
         let meter = Arc::clone(&self.meter);
         let run = self.run;
-        Arc::new(move || meter.get().map_or(run, |m| m.snapshot().remaining(&run)))
+        Arc::new(move || meter.get().map_or(run, |m| m.remaining()))
+    }
+
+    /// The commitments handle the subagent runner reports its runs' commitments to (see `Runner::track_commitments`).
+    pub(crate) fn commitments(&self) -> Commitments {
+        self.commitments.clone()
     }
 }
 
@@ -286,12 +313,10 @@ impl Wiring {
         ));
         // The notifier reaches the hooks through a weak reference: the two do not keep each other alive.
         let _ = slot.set(Arc::downgrade(&shell));
-        let budget = Arc::new(BudgetHook::new(
-            parts.link.run,
-            parts.link.session,
-            parts.price,
-            notifier(slot),
-        ));
+        let budget = Arc::new(
+            BudgetHook::new(parts.link.run, parts.link.session, parts.price, notifier(slot))
+                .with_commitments(parts.link.commitments.clone()),
+        );
         // The subagent tools read the meter from here (before any run, they see the run limits unspent).
         let _ = parts.link.meter.set(Arc::clone(&budget));
         let plan = PlanMode::default();
@@ -433,7 +458,12 @@ mod tests {
 
     /// A link with no limits: the tests that do not look at the budget.
     fn no_budget() -> BudgetLink {
-        BudgetLink::new(&BudgetSettings::default(), &BudgetFlags::default()).unwrap()
+        BudgetLink::new(
+            &BudgetSettings::default(),
+            &BudgetFlags::default(),
+            &Env::fixed(std::iter::empty::<(&str, &str)>()),
+        )
+        .unwrap()
     }
 
     /// Verify inputs of a run with no session and no settings: the profile decides.
