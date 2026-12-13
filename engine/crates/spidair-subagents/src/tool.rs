@@ -97,11 +97,23 @@ struct Args {
 
 /// What a call waits for: runs already launched, then chain steps still to launch (each after the previous is done).
 struct Plan {
+    /// A reply's send to its run. It waits for an active-run slot, so it is part of the call's work: the steer and the
+    /// abort reach it. `Err` is the reason the run did not take the reply.
+    send: Option<BoxFuture<'static, std::result::Result<(), String>>>,
     launched: Vec<RunId>,
     rest: Vec<LaunchRequest>,
     chain: bool,
     /// Read again for each chain step: the steps before it may have spent the parent's budget.
     remaining: Option<Remaining>,
+    /// What an abort of the call does to its runs.
+    on_abort: OnAbort,
+}
+
+/// An abort stops the runs a call launched; a reply interrupts the turn it sent, so its child stays resumable.
+#[derive(Clone, Copy)]
+enum OnAbort {
+    Stop,
+    Interrupt,
 }
 
 /// The parent's remainder at this moment; no remainder means no limits from the parent.
@@ -266,13 +278,28 @@ impl SubagentTool {
             return done_err(USAGE);
         }
         let background = args.background;
-        let plan = match self.plan(args, &ctx).await {
+        let mut plan = match self.plan(args, &ctx).await {
             Ok(plan) => plan,
             Err(outcome) => return outcome,
         };
         let runner = Arc::clone(&self.runner);
         if !background {
             return foreground(runner, plan, ctx).await;
+        }
+        // An async reply's receipt comes once its run has taken the reply, as before; a steer that arrives first detaches
+        // the call, and the reply is sent in the job.
+        if let Some(send) = plan.send.as_mut() {
+            let mut preempt = ctx.updates.preempt();
+            let sent = tokio::select! {
+                biased;
+                sent = send => Some(sent),
+                () = preempt.requested() => None,
+            };
+            match sent {
+                Some(Ok(())) => plan.send = None,
+                Some(Err(e)) => return done_err(e),
+                None => {}
+            }
         }
         let agents: Vec<String> = plan.launched.iter().map(|id| agent_of(&runner, id)).collect();
         let receipt = format!(
@@ -375,10 +402,12 @@ impl SubagentTool {
             return Err(done_err(format!("launch failed: {e}")));
         }
         Ok(Plan {
+            send: None,
             launched,
             rest,
             chain,
             remaining: self.remaining.clone(),
+            on_abort: OnAbort::Stop,
         })
     }
 
@@ -412,12 +441,16 @@ impl SubagentTool {
                 return Err(done(ToolOutput::text(format!("{tree}Output: {path}"))));
             }
             Action::Reply => {
-                r.reply(&id, &message).await.map_err(|e| done_err(e.to_string()))?;
+                let runner = Arc::clone(r);
+                let target = id.clone();
+                let send = Box::pin(async move { runner.reply(&target, &message).await.map_err(|e| e.to_string()) });
                 return Ok(Plan {
+                    send: Some(send),
                     launched: vec![id],
                     rest: Vec::new(),
                     chain: false,
                     remaining: None,
+                    on_abort: OnAbort::Interrupt,
                 });
             }
             Action::Steer => (r.steer(&id, &message).await, "Steered"),
@@ -615,11 +648,23 @@ fn progress(runner: &Runner, ids: &Mutex<Vec<RunId>>) -> ToolOutput {
 }
 
 /// Waits for the plan's segments, launching the remaining chain steps; `cancel` stops the call's runs.
-async fn finish(runner: Arc<Runner>, plan: Plan, ids: Arc<Mutex<Vec<RunId>>>, cancel: CancelToken) -> ToolOutput {
+async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>, cancel: CancelToken) -> ToolOutput {
+    if let Some(send) = plan.send.take() {
+        // An abort before the run took the reply drops it: the run is left as it was.
+        let sent = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return ToolOutput::error("Operation aborted"),
+            sent = send => sent,
+        };
+        if let Err(e) = sent {
+            return ToolOutput::error(e);
+        }
+    }
     let steps = plan.launched.len() + plan.rest.len();
+    let on_abort = plan.on_abort;
     let mut segments = Vec::new();
     for id in &plan.launched {
-        segments.push(wait(&runner, id, &cancel).await);
+        segments.push(wait(&runner, id, &cancel, on_abort).await);
     }
     let mut note = String::new();
     let mut unused = plan.rest.len();
@@ -636,7 +681,7 @@ async fn finish(runner: Arc<Runner>, plan: Plan, ids: Arc<Mutex<Vec<RunId>>>, ca
             Ok(id) => {
                 unused -= 1;
                 lock(&ids).push(id.clone());
-                segments.push(wait(&runner, &id, &cancel).await);
+                segments.push(wait(&runner, &id, &cancel, on_abort).await);
             }
             Err(e) => {
                 let step = segments.len() + 1;
@@ -656,12 +701,15 @@ async fn finish(runner: Arc<Runner>, plan: Plan, ids: Arc<Mutex<Vec<RunId>>>, ca
     result(&runner, &segments, &note)
 }
 
-/// The segment of `id`; stops the run when `cancel` fires first.
-async fn wait(runner: &Runner, id: &str, cancel: &CancelToken) -> Segment {
+/// The segment of `id`; when `cancel` fires first, the run is stopped or its turn interrupted (see [`OnAbort`]).
+async fn wait(runner: &Runner, id: &str, cancel: &CancelToken, on_abort: OnAbort) -> Segment {
     let seg = tokio::select! {
         seg = runner.wait(id) => seg,
         () = cancel.cancelled() => {
-            let _ = runner.stop(id).await;
+            let _ = match on_abort {
+                OnAbort::Stop => runner.stop(id).await,
+                OnAbort::Interrupt => runner.interrupt(id).await,
+            };
             runner.wait(id).await
         }
     };
@@ -1666,6 +1714,115 @@ mod tests {
         );
         assert_eq!(r.registry().snapshot().len(), 1);
         assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
+    }
+
+    /// A reply that waits for an active-run slot is detached by the operator's steer like the wait for the child's answer:
+    /// the call returns its job at once, and the reply goes on in the background when a slot frees.
+    #[tokio::test]
+    async fn a_queued_steer_detaches_a_reply_that_waits_for_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = AgentDef {
+            name: "worker".into(),
+            tools: Some(vec!["read".into(), "bash".into()]),
+            model: Some("a/m".into()),
+            ..AgentDef::default()
+        };
+        let settings = Settings {
+            max_active_runs: 1,
+            child_command: fake_program("rpc"),
+            ..Settings::default()
+        };
+        let r = Runner::new(settings, vec![worker], dir.path().join("runs"), 0, None);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "ask"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let waiting = waiting_id(&out);
+        // The only slot is held by another run, which works until it is stopped.
+        let slow = json!({"model": "a/m", "thinking": "off", "task": "slow", "async": true});
+        assert!(matches!(
+            call(&tool, slow, ctx(dir.path())).await,
+            ToolOutcome::Pending(_)
+        ));
+        let mut rx = r.registry().subscribe();
+        let holder = r
+            .registry()
+            .snapshot()
+            .iter()
+            .find(|n| n.id != waiting)
+            .map(|n| n.id.clone())
+            .unwrap();
+        let running = rx.wait_for(|_| {
+            r.registry()
+                .get(&holder)
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+
+        let (steering, flag) = tokio::sync::watch::channel(false);
+        let (updates, _partials) = ToolUpdates::channel();
+        steering.send_replace(true);
+        let c = ToolContext {
+            updates: updates.with_preempt(flag),
+            ..ctx(dir.path())
+        };
+        let short = Duration::from_secs(5);
+        let reply = json!({"action": "reply", "id": waiting, "message": "go"});
+        let outcome = tokio::time::timeout(short, tool.execute("c1".into(), reply, c))
+            .await
+            .expect("the reply returned at once, not when a slot frees")
+            .unwrap();
+        assert!(
+            matches!(outcome, ToolOutcome::Pending(_)),
+            "the steer detaches the reply"
+        );
+        r.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_reply_keeps_its_child_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "ask"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = waiting_id(&out);
+        // The reply's child answers slowly; the parent's Esc aborts the call while the reply waits for it.
+        let c = ctx(dir.path());
+        let cancel = c.cancel.clone();
+        let mut rx = r.registry().subscribe();
+        let reply_id = id.clone();
+        let task =
+            tokio::spawn(
+                async move { done(&tool, json!({"action": "reply", "id": reply_id, "message": "slow"}), c).await },
+            );
+        let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        cancel.cancel();
+        let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+        assert_eq!(
+            r.registry().get(&id).map(|n| n.status),
+            Some(RunStatus::Interrupted),
+            "an aborted reply interrupts the child's turn; it does not stop the child"
+        );
+
+        // The child is still there: a further reply continues its session.
+        let tool = SubagentTool::new(Arc::clone(&r));
+        let out = done(
+            &tool,
+            json!({"action": "reply", "id": id, "message": "again"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(text(&out).contains("done: again"), "{}", text(&out));
     }
 
     #[tokio::test]

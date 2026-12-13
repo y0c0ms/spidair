@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use crate::cache::format_usd;
+
 /// Anthropic keeps a prompt cache for 5 minutes.
 pub const CACHE_TTL_SHORT: Duration = Duration::from_mins(5);
 /// With long retention (`PI_CACHE_RETENTION=long`), 1 hour: the most Anthropic offers.
@@ -26,11 +28,14 @@ pub fn should_ask_before_resend(idle: Duration, ttl: Duration, context_tokens: u
     idle > ttl && context_tokens >= MIN_CONTEXT_TOKENS
 }
 
-/// The question, e.g. `The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens.
-/// Compact first?`
-pub fn expiry_question(idle: Duration, ttl: Duration, context_tokens: u64) -> String {
+/// The question, e.g. `The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens
+/// (about $2.44). Compact first?` The cost is named when the model is priced (`reread_usd`).
+pub fn expiry_question(idle: Duration, ttl: Duration, context_tokens: u64, reread_usd: Option<f64>) -> String {
+    let cost = reread_usd
+        .map(|usd| format!(" (about {})", format_usd(usd)))
+        .unwrap_or_default();
     format!(
-        "The provider cache expired (idle {}, it keeps {}). Sending now re-sends ~{} tokens. Compact first?",
+        "The provider cache expired (idle {}, it keeps {}). Sending now re-sends ~{} tokens{cost}. Compact first?",
         fmt_idle(idle),
         fmt_idle(ttl),
         fmt_tokens(context_tokens)
@@ -103,14 +108,22 @@ mod tests {
     #[test]
     fn the_question_gives_idle_time_ttl_and_tokens() {
         assert_eq!(
-            expiry_question(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, 812_000),
+            expiry_question(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, 812_000, None),
             "The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens. Compact first?"
         );
     }
 
     #[test]
+    fn the_question_names_the_reread_cost_when_the_model_is_priced() {
+        assert_eq!(
+            expiry_question(Duration::from_secs(75 * MIN), CACHE_TTL_LONG, 812_000, Some(2.436)),
+            "The provider cache expired (idle 75 min, it keeps 60 min). Sending now re-sends ~812k tokens (about $2.44). Compact first?"
+        );
+    }
+
+    #[test]
     fn long_idle_times_are_in_hours_and_big_contexts_in_millions() {
-        let text = expiry_question(Duration::from_secs(150 * MIN), CACHE_TTL_LONG, 1_500_000);
+        let text = expiry_question(Duration::from_secs(150 * MIN), CACHE_TTL_LONG, 1_500_000, None);
         assert!(text.contains("idle 2.5 h"), "{text}");
         assert!(text.contains("~1.5M tokens"), "{text}");
     }

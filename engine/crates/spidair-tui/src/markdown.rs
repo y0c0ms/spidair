@@ -28,18 +28,21 @@ const MAX_RULE: usize = 80;
 /// Renders `md` into lines at most `width` columns wide. A mermaid fence is a placeholder when its diagram is at most
 /// `width` columns wide (the transcript passes its own cap, see [`render_marked`]).
 pub fn render(md: &str, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-    render_marked(md, width, width, theme).0
+    render_marked(md, width, width, false, theme).0
 }
 
 /// [`render`] with the diagram cap given: a mermaid fence stays a code block when its diagram is wider than
 /// `diagram_cap` columns. Also returns the rows that are diagram placeholders, with the diagram each one opens.
+/// With `drawing`, a mermaid fence that the text ends inside (it is still streamed) is the drawing placeholder line,
+/// not its source.
 pub(crate) fn render_marked(
     md: &str,
     width: u16,
     diagram_cap: u16,
+    drawing: bool,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
-    render_with(md, width, diagram_cap, theme, false)
+    render_with(md, width, diagram_cap, drawing, theme, false)
 }
 
 /// [`render_marked`] for a user's prompt: a newline in the text is a line break, not a space, so each line the operator
@@ -50,13 +53,14 @@ pub(crate) fn render_prompt(
     diagram_cap: u16,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
-    render_with(md, width, diagram_cap, theme, true)
+    render_with(md, width, diagram_cap, false, theme, true)
 }
 
 fn render_with(
     md: &str,
     width: u16,
     diagram_cap: u16,
+    drawing: bool,
     theme: &Theme,
     line_breaks: bool,
 ) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
@@ -64,6 +68,7 @@ fn render_with(
         theme,
         width: usize::from(width.max(1)),
         diagram_cap,
+        drawing,
         line_breaks,
         out: Vec::new(),
         diagrams: Vec::new(),
@@ -277,6 +282,8 @@ struct Renderer<'t> {
     /// The widest diagram the fit gate accepts, in columns. Set by the caller, not by the column the fence is in, so
     /// the placeholder-or-raw decision does not change with the transcript's width or the viewer.
     diagram_cap: u16,
+    /// A mermaid fence the text ends inside is still streamed: it is the drawing placeholder, not its source.
+    drawing: bool,
     out: Vec<Line<'static>>,
     /// Rows of the diagram placeholders in `out`.
     diagrams: Vec<(usize, DiagramId)>,
@@ -543,6 +550,15 @@ impl Renderer<'_> {
         let Some(code) = self.code.take() else {
             return;
         };
+        if !code.closed && code.lang == "mermaid" && self.drawing {
+            // Still streamed: its source is not shown, and the diagram is drawn once the fence closes.
+            self.line(vec![Span::styled(
+                diagram::DRAWING_PLACEHOLDER,
+                self.theme.fg(Token::Muted),
+            )]);
+            self.blank = true;
+            return;
+        }
         if code.closed
             && code.lang == "mermaid"
             && let Some((id, d)) = viewer::lookup(&code.text)
@@ -775,7 +791,8 @@ pub(crate) struct OpenCode {
 }
 
 /// The open fenced code block that `md` (trimmed) starts with. `None` when `md` does not start with a fence line
-/// that is complete, or when the fence line is one this cannot lay out the way [`render`] does.
+/// that is complete, when the fence line is one this cannot lay out the way [`render`] does, or when the block is a
+/// mermaid fence (while it streams it is the drawing placeholder, see [`render_marked`]).
 pub(crate) fn open_code(md: &str) -> Option<OpenCode> {
     // Unit tests compare the streamed rows with a whole render, so they do not depend on how fast the machine is.
     let budget = if cfg!(test) {
@@ -797,6 +814,9 @@ pub(crate) fn open_code_with(md: &str, budget: Option<Duration>) -> Option<OpenC
         return None;
     }
     let lang = lang_of(info);
+    if lang == "mermaid" {
+        return None;
+    }
     let highlighting = highlight::Live::new(&lang, budget).unwrap_or_else(highlight::Live::plain);
     Some(OpenCode {
         fence: fence.to_owned(),

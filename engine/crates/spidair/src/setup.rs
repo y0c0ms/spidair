@@ -744,7 +744,14 @@ pub(crate) fn build_with(
     let (tools, bundles) = if top { split_dormant(tools) } else { (tools, Vec::new()) };
     let lazy = top.then(|| {
         let gate: Arc<dyn CallGate> = Arc::new(HookGate(Arc::clone(&wiring.tool_hook)));
-        Registry::new(Vec::new(), bundles, Some(gate))
+        let registry = Registry::new(Vec::new(), bundles, Some(gate));
+        // Plan mode declares `propose_plan` while it is on: from the first request when it starts on (--plan, the setting),
+        // and from the next request when it is turned on later. Its bundle counts as loaded while planning.
+        let plan = wiring.plan_mode();
+        if let Some(id) = standard_bundle_of(spidair_plan::PROPOSE_PLAN) {
+            registry.declare_while(id, Arc::new(move || plan.enabled()));
+        }
+        registry
     });
     // A run with a lazy registry declares no `job` tool of its own: `job` is dormant there (see below). `--tools` runs
     // and subagent children (no registry) still get it eagerly, as before.

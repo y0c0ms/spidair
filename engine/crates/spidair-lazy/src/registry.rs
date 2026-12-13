@@ -100,6 +100,8 @@ pub(crate) struct Table {
     pub(crate) order: Vec<String>,
     /// Names that a dormant tool may not take: the core tools, the built-ins, and the dormant tools so far.
     taken: BTreeSet<String>,
+    /// Bundles declared while a predicate holds (see [`Registry::declare_while`]): the bundle's index and the predicate.
+    pub(crate) eager: Vec<(usize, Arc<dyn Fn() -> bool + Send + Sync>)>,
 }
 
 impl Table {
@@ -111,6 +113,11 @@ impl Table {
             taken,
             ..Self::default()
         }
+    }
+
+    /// True while a predicate of [`Registry::declare_while`] holds for bundle `index`.
+    fn eager_on(&self, index: usize) -> bool {
+        self.eager.iter().any(|(bundle, on)| *bundle == index && on())
     }
 
     /// Appends `bundle`. A bundle whose id is taken is dropped, and so is each tool whose name is taken (first wins).
@@ -166,10 +173,12 @@ fn is_offered(table: &Table, name: &str) -> bool {
     table.dormant.get(name).is_some_and(|d| d.unavailable.is_none())
 }
 
-/// True when dormant tool `name` is loaded: it can run here, and its bundle is loaded or `tool_search` found it.
+/// True when dormant tool `name` is loaded: it can run here, and its bundle is loaded, declared while a predicate holds, or
+/// `tool_search` found it.
 fn is_loaded(table: &Table, state: &State, name: &str) -> bool {
     table.dormant.get(name).is_some_and(|d| {
-        d.unavailable.is_none() && (state.loaded_bundles.contains(&d.bundle) || state.searched.contains(name))
+        d.unavailable.is_none()
+            && (state.loaded_bundles.contains(&d.bundle) || state.searched.contains(name) || table.eager_on(d.bundle))
     })
 }
 
@@ -446,6 +455,17 @@ impl Registry {
         self.shared.lock().table.add(bundle);
     }
 
+    /// Declares bundle `bundle_id` while `on` holds: its tools count as loaded at each request on which `on` is true, and
+    /// a dormant tool can be called through `use_tool` while it does. A native model gets them as declared tools from the
+    /// next request on, like a load; once declared a tool stays declared for the session (declarations are append-only).
+    /// An id the table does not hold is ignored.
+    pub fn declare_while(&self, bundle_id: &str, on: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let mut guard = self.shared.lock();
+        if let Some(index) = guard.table.bundles.iter().position(|bundle| bundle.id == bundle_id) {
+            guard.table.eager.push((index, on));
+        }
+    }
+
     /// The tools to declare on the next request.
     ///
     /// Core tools first, then `tool_search` and `enable_tools`, then `use_tool` (dispatcher mode only), then the
@@ -513,7 +533,7 @@ impl Registry {
         let mut defs = Vec::new();
         let mut skipped = Vec::new();
         for index in 0..guard.table.bundles.len() {
-            if guard.state.loaded_bundles.contains(&index) {
+            if guard.state.loaded_bundles.contains(&index) || guard.table.eager_on(index) {
                 continue;
             }
             let entry = &guard.table.bundles[index];

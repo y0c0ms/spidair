@@ -42,6 +42,9 @@ pub fn fits(d: &Diagram, max_cols: u16) -> bool {
     d.width <= max_cols
 }
 
+/// The transcript's line for a mermaid fence that is still streamed: the diagram is drawn when the fence closes.
+pub const DRAWING_PLACEHOLDER: &str = "◆ diagram: drawing…";
+
 /// The one-line stand-in for a diagram that is shown in the panel.
 #[must_use]
 pub fn placeholder(d: &Diagram) -> String {

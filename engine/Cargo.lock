@@ -26,7 +26,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -2201,9 +2200,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lopdf"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ad532ff9262dd4bfd6e085400cbb39959d48cb8d08518b01b68f77bdf6feca"
+checksum = "e32d92ba4102ffe82657c3a174078dac23c6ba3190357ff0dd4e8c10585a3328"
 dependencies = [
  "aes",
  "bitflags 2.13.2",
@@ -2218,7 +2217,6 @@ dependencies = [
  "log",
  "md-5",
  "nom",
- "rand 0.10.4",
  "rangemap",
  "sha2 0.11.3",
  "stringprep",
@@ -2389,18 +2387,6 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases 0.1.1",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.2.2",
  "libc",
 ]
 
@@ -3872,12 +3858,12 @@ dependencies = [
 name = "spidair"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "ext-builtin",
  "flate2",
  "getrandom 0.3.4",
- "nix 0.31.4",
+ "nix 0.32.0",
  "portable-pty",
  "ratatui",
  "regex",
@@ -3980,11 +3966,11 @@ dependencies = [
 name = "spidair-boot"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "crossterm",
  "flate2",
  "insta",
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "ratatui",
  "spidair-anim",
@@ -4007,7 +3993,7 @@ dependencies = [
 name = "spidair-browser-view"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "serde",
  "serde_json",
@@ -4092,7 +4078,7 @@ name = "spidair-guard"
 version = "0.2.4"
 dependencies = [
  "aho-corasick",
- "base64 0.22.1",
+ "base64 0.23.1",
  "regex",
  "serde",
  "serde_json",
@@ -4104,7 +4090,7 @@ dependencies = [
 name = "spidair-hooks"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "spidair-agent",
@@ -4154,7 +4140,7 @@ dependencies = [
 name = "spidair-mcp"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "getrandom 0.3.4",
  "oauth2",
  "reqwest",
@@ -4200,7 +4186,7 @@ dependencies = [
 name = "spidair-proctree"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -4210,7 +4196,7 @@ dependencies = [
 name = "spidair-provider"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "reqwest",
  "serde",
@@ -4255,7 +4241,7 @@ dependencies = [
 name = "spidair-search"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chromiumoxide",
  "dom_query",
  "dom_smoothie",
@@ -4311,7 +4297,7 @@ dependencies = [
 name = "spidair-subagents"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "spidair-budget",
@@ -4368,12 +4354,12 @@ dependencies = [
 name = "spidair-tools"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "globset",
  "grep-regex",
  "grep-searcher",
  "ignore",
- "nix 0.31.4",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "similar",
@@ -4388,7 +4374,7 @@ dependencies = [
 name = "spidair-tui"
 version = "0.2.4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clipboard-win",
  "crossterm",
  "flate2",
@@ -4399,7 +4385,7 @@ dependencies = [
  "insta",
  "mermaid-text",
  "mio",
- "nix 0.31.4",
+ "nix 0.32.0",
  "proptest",
  "pulldown-cmark",
  "rat-text",
@@ -4502,7 +4488,7 @@ dependencies = [
 name = "spidair-verify"
 version = "0.2.4"
 dependencies = [
- "nix 0.31.4",
+ "nix 0.32.0",
  "regex",
  "serde_json",
  "spidair-agent",
@@ -4705,7 +4691,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4794,9 +4780,9 @@ dependencies = [
 
 [[package]]
 name = "tiny-skia"
-version = "0.11.4"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83d13394d44dae3207b52a326c0c85a8bf87f1541f23b0d143811088497b09ab"
+checksum = "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -4808,9 +4794,9 @@ dependencies = [
 
 [[package]]
 name = "tiny-skia-path"
-version = "0.11.4"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93"
+checksum = "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9"
 dependencies = [
  "arrayref",
  "bytemuck",
@@ -5991,7 +5977,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.31.4",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

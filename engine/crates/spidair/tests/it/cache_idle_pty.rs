@@ -86,6 +86,11 @@ fn prompt_after_idle(h: &Harness) -> crate::interactive_pty::Term {
         assert!(screen.contains(answer), "the answer {answer:?} is shown:\n{screen}");
     }
     assert!(screen.contains("idle 2.0 h"), "the idle time:\n{screen}");
+    let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("(about $0.15)"),
+        "the re-read cost of 50k tokens at $3/M:\n{screen}"
+    );
     term
 }
 

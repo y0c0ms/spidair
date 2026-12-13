@@ -66,6 +66,55 @@ pub fn bills_input(model: &Model) -> bool {
     model.cost.input > 0.0 || model.cost.cache_read > 0.0 || model.cost.cache_write > 0.0
 }
 
+/// What re-reading `tokens` costs at the model's input price, in dollars; `None` when that price is not set.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts stay far below 2^52; the cost is an estimate"
+)]
+pub fn reread_cost(model: &Model, tokens: u64) -> Option<f64> {
+    (model.cost.input > 0.0).then(|| tokens as f64 * model.cost.input / 1_000_000.0)
+}
+
+/// The warning of a model switch that makes the next prompt re-read the conversation: the new model has no cache of it,
+/// so the whole context is re-read. `None` for the same model, a free target model, or a context within the tail
+/// tolerance.
+pub fn model_switch_warning(from: &Model, to: &Model, context_tokens: u64) -> Option<String> {
+    let same = from.provider == to.provider && from.id == to.id;
+    if same || !bills_input(to) || context_tokens <= STABILITY_TAIL_TOKENS {
+        return None;
+    }
+    Some(switch_warning(
+        &format!("the switch to {}/{}", to.provider, to.id),
+        to,
+        context_tokens,
+    ))
+}
+
+/// The warning of a thinking change on an Anthropic model: Anthropic reprocesses the messages after a changed thinking
+/// budget (the tools and the system prompt stay cached). The context is the bound of that re-read.
+pub fn thinking_switch_warning(model: &Model, context_tokens: u64) -> Option<String> {
+    if model.api != "anthropic-messages" || !bills_input(model) || context_tokens <= STABILITY_TAIL_TOKENS {
+        return None;
+    }
+    Some(switch_warning("the thinking change", model, context_tokens))
+}
+
+fn switch_warning(change: &str, model: &Model, tokens: u64) -> String {
+    let cost = reread_cost(model, tokens)
+        .map(|usd| format!(" (about {} at ${}/M input)", format_usd(usd), model.cost.input))
+        .unwrap_or_default();
+    format!("Prompt cache will be busted by {change}: about {tokens} tokens will be re-read on the next prompt{cost}.")
+}
+
+/// A dollar amount in a notice: cents, or `<$0.01` below a cent.
+pub(crate) fn format_usd(usd: f64) -> String {
+    if usd < 0.01 {
+        "<$0.01".to_owned()
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// The cache state of one provider: its options, its API (a request of another API has another fingerprint) and
 /// whether its model's input is billed. The request it is compared with lives in [`CacheOptions::stats`], which every
 /// provider of a run shares, so a provider rebuilt for another model still has the previous request.
@@ -757,5 +806,72 @@ mod tests {
         assert!(switched_bust("a", "b", STABILITY_TAIL_TOKENS).is_none());
         let bust = switched_bust("a", "b", STABILITY_TAIL_TOKENS + 1).expect("a switch above the tolerance");
         assert_eq!(bust.reprocessed_tokens, STABILITY_TAIL_TOKENS + 1);
+    }
+
+    fn priced(provider: &str, id: &str, api: &str, input: f64) -> Model {
+        Model {
+            id: id.into(),
+            provider: provider.into(),
+            api: api.into(),
+            cost: spidair_types::ModelCost {
+                input,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+                ..spidair_types::ModelCost::default()
+            },
+            ..Model::default()
+        }
+    }
+
+    #[test]
+    fn a_model_switch_warns_with_the_reread_tokens_and_their_price() {
+        let from = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
+        let to = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
+        assert_eq!(
+            model_switch_warning(&from, &to, 50_100).as_deref(),
+            Some(
+                "Prompt cache will be busted by the switch to anthropic/claude-haiku-4-5: about 50100 tokens will be \
+                 re-read on the next prompt (about $0.05 at $1/M input)."
+            )
+        );
+    }
+
+    #[test]
+    fn a_switch_that_keeps_the_model_is_free_or_small_is_not_warned_about() {
+        let sonnet = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
+        let free = Model {
+            id: "llama".into(),
+            provider: "local".into(),
+            api: "openai-completions".into(),
+            ..Model::default()
+        };
+        let haiku = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
+        assert!(
+            model_switch_warning(&sonnet, &sonnet, 50_100).is_none(),
+            "the same model"
+        );
+        assert!(
+            model_switch_warning(&sonnet, &free, 50_100).is_none(),
+            "a free target model"
+        );
+        assert!(
+            model_switch_warning(&sonnet, &haiku, STABILITY_TAIL_TOKENS).is_none(),
+            "within the tail tolerance"
+        );
+    }
+
+    #[test]
+    fn a_thinking_change_warns_on_anthropic_models_only() {
+        let sonnet = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
+        assert_eq!(
+            thinking_switch_warning(&sonnet, 50_100).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 50100 tokens will be re-read on the next \
+                 prompt (about $0.15 at $3/M input)."
+            )
+        );
+        let other_api = priced("p", "m", "openai-completions", 3.0);
+        assert!(thinking_switch_warning(&other_api, 50_100).is_none());
     }
 }

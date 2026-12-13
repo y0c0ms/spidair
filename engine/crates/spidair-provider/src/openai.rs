@@ -560,11 +560,13 @@ impl Stream {
         let stream_index = call["index"].as_u64();
         let id = call["id"].as_str().filter(|s| !s.is_empty());
         let name = call["function"]["name"].as_str().filter(|s| !s.is_empty());
-        let found = self.blocks.iter().position(|b| match b {
-            Block::Tool(t) => {
-                (stream_index.is_some() && t.stream_index == stream_index)
-                    || (id.is_some() && Some(t.id.as_str()) == id)
-            }
+        // A delta with an id is that call: a server that numbers every call 0 still sends each one its own. A delta
+        // without one continues the latest call with its index (the block of the id-less first delta takes the id).
+        let found = self.blocks.iter().rposition(|b| match b {
+            Block::Tool(t) => match id {
+                Some(id) => t.id == id || (t.id.is_empty() && stream_index.is_some() && t.stream_index == stream_index),
+                None => stream_index.is_some() && t.stream_index == stream_index,
+            },
             _ => false,
         });
         let content_index = found.unwrap_or_else(|| {

@@ -13,6 +13,7 @@ mod support;
 mod browser_setup;
 mod builtin_agents;
 mod cache_idle_pty;
+mod cache_switch_pty;
 mod chaos_pty;
 mod cli;
 mod compaction_e2e;
@@ -48,6 +49,9 @@ mod operator_replay;
 mod panel_host;
 mod paste_file_pty;
 mod plan_hooks_budgets;
+mod plan_mode_e2e;
+#[cfg(unix)]
+mod plan_mode_pty;
 mod profile_e2e;
 mod prompt_selection_pty;
 mod providers_import;
@@ -79,6 +83,7 @@ mod scenario_views_pty;
 #[cfg(unix)]
 mod session_by_id_pty;
 mod side_focus_pty;
+mod steer_queue_pty;
 mod stop_on_exit;
 mod subagent_tools;
 mod swarm_depth;

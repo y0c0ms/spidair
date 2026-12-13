@@ -30,6 +30,28 @@ pub fn newest_mermaid(text: &str) -> Option<String> {
     found
 }
 
+/// Body lines of the mermaid fence that `text` ends inside (lines after its opening fence, a partial last line
+/// included), `None` when `text` does not end inside a mermaid fence. The side panel shows this count while the answer
+/// streams the fence.
+#[must_use]
+pub fn drawing_lines(text: &str) -> Option<usize> {
+    let mut open: Option<(char, usize, bool)> = None;
+    let mut lines = 0;
+    for line in text.lines() {
+        match open {
+            None => {
+                if let Some((marker, len, info)) = opening(line) {
+                    open = Some((marker, len, info == "mermaid"));
+                    lines = 0;
+                }
+            }
+            Some((marker, len, _)) if closes(line, marker, len) => open = None,
+            Some(_) => lines += 1,
+        }
+    }
+    open.filter(|(_, _, mermaid)| *mermaid).map(|_| lines)
+}
+
 /// A fence line that opens a block: up to three spaces, then three or more backticks or tildes, then the info string
 /// (its first word, as `lang_of` in the markdown layout reads it). Returns the marker, its run length and the language.
 fn opening(line: &str) -> Option<(char, usize, String)> {

@@ -376,17 +376,29 @@ async fn a_change_inside_the_tail_tolerance_is_not_reported() {
 }
 
 #[tokio::test]
-async fn max_tokens_sampling_thinking_and_effort_are_not_busts() {
+async fn max_tokens_sampling_and_effort_are_not_busts() {
     let (_, busts) = run(ANTHROPIC, key(), 4, |url| {
         let first = request(ANTHROPIC, url, conversation(&long('x')));
         let mut second = request(ANTHROPIC, url, conversation(&long('x')));
         second.max_tokens = Some(100);
         second.temperature = Some(0.7);
-        second.thinking = ThinkingLevel::High;
         vec![first, second]
     })
     .await;
     assert!(busts.is_empty(), "{busts:?}");
+}
+
+#[tokio::test]
+async fn a_thinking_level_change_is_a_bust_that_names_the_thinking() {
+    let (_, busts) = run(ANTHROPIC, key(), 4, |url| {
+        let first = request(ANTHROPIC, url, conversation(&long('x')));
+        let mut second = request(ANTHROPIC, url, conversation(&long('x')));
+        second.thinking = ThinkingLevel::High;
+        vec![first, second]
+    })
+    .await;
+    assert_eq!(busts.len(), 1, "{busts:?}");
+    assert!(busts[0].reason.starts_with("thinking changed ("), "{busts:?}");
 }
 
 #[tokio::test]

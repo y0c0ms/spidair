@@ -239,6 +239,9 @@ fn shown(stream: &mut StreamReveal, now: Instant) -> &str {
 fn streamed(r: &mut Reveal, base: Style, ctx: &Ctx<'_>, old: Option<Cache>) -> Cache {
     let len = shown(&mut r.stream, ctx.now).len();
     let text = slice_or_empty(r.stream.text(), ..len).trim_start();
+    // A mermaid fence the text ends inside is the drawing placeholder, until the message has ended and everything
+    // received is shown: then the text is laid out whole, and a fence that never closed shows its source.
+    let drawing = !(r.ended.is_some() && r.stream.is_caught_up());
     let mut c = old.unwrap_or_else(|| Cache::whole(ctx.width, Vec::new(), Vec::new()));
     let split = c.scan.len(text);
     if c.head.0 > split {
@@ -255,7 +258,7 @@ fn streamed(r: &mut Reveal, base: Style, ctx: &Ctx<'_>, old: Option<Cache>) -> C
             &mut c.lines,
             &mut c.diagrams,
             slice_or_empty(text, c.head.0..split),
-            (width, ctx.diagram_cap),
+            (width, ctx.diagram_cap, drawing),
             ctx.theme,
             base,
         );
@@ -279,7 +282,7 @@ fn streamed(r: &mut Reveal, base: Style, ctx: &Ctx<'_>, old: Option<Cache>) -> C
             &mut c.lines,
             &mut c.diagrams,
             tail,
-            (width, ctx.diagram_cap),
+            (width, ctx.diagram_cap, drawing),
             ctx.theme,
             base,
         );
@@ -290,12 +293,13 @@ fn streamed(r: &mut Reveal, base: Style, ctx: &Ctx<'_>, old: Option<Cache>) -> C
 
 /// Appends markdown `md` rendered at `width` behind one column of padding, after the block's separator line (or,
 /// after earlier parts, the blank line a whole render puts between two blocks). Diagram placeholders in it are
-/// recorded in `diagrams` with their rows in `lines`. `layout` is the width and the diagram cap.
+/// recorded in `diagrams` with their rows in `lines`. `layout` is the width, the diagram cap and `drawing` (as in
+/// [`markdown::render_marked`]).
 fn push_markdown(
     lines: &mut Vec<Line<'static>>,
     diagrams: &mut Vec<(usize, DiagramId)>,
     md: &str,
-    (width, diagram_cap): (u16, u16),
+    (width, diagram_cap, drawing): (u16, u16, bool),
     theme: &Theme,
     base: Style,
 ) {
@@ -304,7 +308,7 @@ fn push_markdown(
         return;
     }
     lines.push(separator(lines));
-    let (body, marks) = markdown::render_marked(md, width, diagram_cap, theme);
+    let (body, marks) = markdown::render_marked(md, width, diagram_cap, drawing, theme);
     diagrams.extend(marks.into_iter().map(|(row, id)| (lines.len() + row, id)));
     lines.extend(pad(body, base));
 }
@@ -548,7 +552,10 @@ mod tests {
             return Vec::new();
         }
         let mut lines = vec![spacer()];
-        lines.extend(pad(markdown::render_marked(md, 28, DIAGRAM_CAP, theme).0, Style::new()));
+        lines.extend(pad(
+            markdown::render_marked(md, 28, DIAGRAM_CAP, true, theme).0,
+            Style::new(),
+        ));
         lines
     }
 

@@ -24,6 +24,7 @@ use spidair_approve::Approver;
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
+use spidair_provider::{model_switch_warning, thinking_switch_warning};
 use spidair_rpc::Host;
 
 use crate::SideViewsFn;
@@ -583,6 +584,19 @@ impl Controls {
         self.ui.send(UiRequest::Notify { text, level }).ok();
     }
 
+    /// The cache warning of a switch that makes the next prompt re-read the context (`cache-control.warn`: false turns
+    /// it off). `warning` gets the context of the last response, in tokens. It is shown at the switch, not at the next
+    /// prompt.
+    fn warn_cache_switch(&self, warning: impl FnOnce(u64) -> Option<String>) {
+        if !cache_notice::warn_enabled(&Env::process()) {
+            return;
+        }
+        let context = cache_idle::last_response(&self.agent.messages()).map_or(0, |(_, tokens)| tokens);
+        if let Some(text) = warning(context) {
+            self.ui.send(UiRequest::CacheBust { text }).ok();
+        }
+    }
+
     /// Esc while the agent runs (Node's `abortAndSendQueued`): the queued messages leave the queue and the run is
     /// aborted. They go out as the next run once the aborted one has ended. The aborted run does not take them itself
     /// (see `Agent::abort`).
@@ -673,6 +687,7 @@ impl Controls {
     /// session (`model_change`), which is what a resume reads back: without the entry, resuming the session reverts to
     /// the model the session last recorded.
     fn set_model(&self, provider: &str, model_id: &str) {
+        let from = self.agent.config().model;
         match spidair_rpc::switch_model(&self.agent, self.host.as_ref(), provider, model_id) {
             Ok(model) => {
                 let recorded = match &self.session {
@@ -699,6 +714,7 @@ impl Controls {
                         Level::Error,
                     ),
                 }
+                self.warn_cache_switch(|tokens| model_switch_warning(&from, &model, tokens));
             }
             Err(message) => self.notify(message, Level::Error),
         }
@@ -808,6 +824,9 @@ impl Controls {
                 ),
                 Level::Error,
             ),
+        }
+        if applied != before {
+            self.warn_cache_switch(|tokens| thinking_switch_warning(&self.agent.config().model, tokens));
         }
         self.refresh_commands();
     }
@@ -925,7 +944,12 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             controls.agent.cancel_job(&id);
         }
         AppCommand::StopRun(id) => stop_run(controls, &id).await,
-        AppCommand::ReplyRun { id, text } => reply_run(controls, &id, &text).await,
+        // A reply can wait for the run's active-run slot: in a task of its own, so the commands behind it (an Esc, a steer)
+        // are applied meanwhile.
+        AppCommand::ReplyRun { id, text } => {
+            let controls = controls.clone();
+            tokio::spawn(async move { reply_run(&controls, &id, &text).await });
+        }
         AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
         | AppCommand::InboxSeen(_)

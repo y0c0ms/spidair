@@ -1,0 +1,11 @@
+---
+source: crates/spidair-tui/tests/it/mermaid_stream.rs
+expression: ended
+---
+
+ The flow:
+
+   flowchart TD
+     A[Start] --> B[Done]
+
+ ✗ Error: stream cut
