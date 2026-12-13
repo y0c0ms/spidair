@@ -98,6 +98,27 @@ fn ctrl_v_with_an_image_puts_its_file_into_the_prompt_and_the_send_names_it() {
 }
 
 #[test]
+fn an_image_typed_straight_after_its_marker_keeps_its_path_a_word() {
+    let mut app = app(|| Ok(Some(screenshot_image())));
+    let now = Instant::now();
+    assert_eq!(ctrl_v(&mut app, now), None, "the paste is the app's: nothing is sent");
+    type_text(&mut app, "what is this", now);
+    let command = app
+        .handle_terminal(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), now)
+        .expect("Enter sends the prompt");
+    let AppCommand::Prompt(text) = &command else {
+        panic!("a prompt was sent: {command:?}")
+    };
+    let (path, question) = text.split_once(' ').expect("the path and the question are two words");
+    assert_eq!(
+        question, "what is this",
+        "the question is not glued to the path: {text}"
+    );
+    assert!(std::fs::read(path).expect("the image file exists") == PNG);
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
 fn an_empty_paste_reads_the_clipboard_image_too() {
     let mut app = app(|| Ok(Some(screenshot_image())));
     let now = Instant::now();

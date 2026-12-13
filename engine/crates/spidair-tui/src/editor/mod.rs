@@ -506,11 +506,16 @@ impl Editor {
             .saturating_sub(1)
     }
 
-    /// The text submitted: markers expanded, trimmed.
+    /// The text submitted: markers expanded, trimmed. An image's path is a word of its own (the message names the image by
+    /// its word), so the text typed against an image marker is kept apart from the path.
     fn expanded(&self) -> String {
         let mut text = self.text();
         for p in &self.pastes {
-            text = text.replace(&p.marker, &p.text);
+            text = if p.marker.starts_with("[image") {
+                replace_image_marker(&text, &p.marker, &p.text)
+            } else {
+                text.replace(&p.marker, &p.text)
+            };
         }
         text.trim().to_owned()
     }
@@ -687,6 +692,25 @@ fn draw_border(buf: &mut Buffer, row: Rect, frame: &EditorFrame, edge: Edge, the
         buf.set_string(x, row.y, &text, style);
         x += u16::try_from(text::width(&text)).unwrap_or(0);
     }
+}
+
+/// `text` with each `marker` replaced by `path`, and a space put between the path and a neighbour that is not a space.
+fn replace_image_marker(text: &str, marker: &str, path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(marker) {
+        out.push_str(before);
+        if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
+            out.push(' ');
+        }
+        out.push_str(path);
+        rest = after;
+        if rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
