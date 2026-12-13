@@ -102,13 +102,13 @@ ignore = "0.4.25"
 globset = "0.4.18"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
-nix = { version = "0.31", default-features = false }
+nix = { version = "0.32", default-features = false }
 vte = "0.15.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 getrandom = "0.3.4"
 flate2 = "1.1.11"
 # Anti-aliased rasteriser of the boot spider (spidair-tui boot::raster): pure Rust, BSD-3-Clause; no PNG codec
-tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std"] }
 similar = "2.7.0"
 # content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
 regex = "1.12"
@@ -129,7 +129,7 @@ chromiumoxide = { version = "0.9.1", default-features = false }
 futures = { version = "0.3.31", default-features = false, features = ["std"] }
 wiremock = "0.6.5"
 # PDF text (fetch_content): pure Rust, no C, MIT; default features off (no rayon, no chrono)
-lopdf = { version = "0.47.0", default-features = false }
+lopdf = { version = "0.48.0", default-features = false }
 # JSON Schema check of dormant tool arguments (spidair-lazy); reuse_scout: BORROW, MIT
 jsonschema = { version = "0.63.2", default-features = false }
 # Panel image decode (JPEG, PNG only; no GIF/WebP/TIFF codecs): reuse_scout BORROW, MIT OR Apache-2.0

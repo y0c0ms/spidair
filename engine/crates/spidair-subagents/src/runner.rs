@@ -120,6 +120,34 @@ type Started = (mpsc::UnboundedReceiver<ChildEvent>, Option<WorktreeInfo>);
 /// Every runner made in this process (weak: a runner lives as long as its tool). [`stop_live`] stops them all.
 static LIVE: Mutex<Vec<Weak<Runner>>> = Mutex::new(Vec::new());
 
+/// A run's `Queued` status while its reply or revival waits for an active-run slot. Dropped before the slot was taken (the
+/// call was aborted or detached), it puts back the status the run had; a run that is working again is no longer `Queued`,
+/// so nothing is put back then.
+struct SlotWait<'a> {
+    registry: &'a Registry,
+    id: &'a str,
+    paused: RunStatus,
+}
+
+impl<'a> SlotWait<'a> {
+    fn begin(registry: &'a Registry, id: &'a str, paused: RunStatus) -> Result<Self> {
+        registry.set_status(id, RunStatus::Queued)?;
+        Ok(Self { registry, id, paused })
+    }
+}
+
+impl Drop for SlotWait<'_> {
+    fn drop(&mut self) {
+        if self
+            .registry
+            .get(self.id)
+            .is_some_and(|n| n.status == RunStatus::Queued)
+        {
+            let _ = self.registry.set_status(self.id, self.paused);
+        }
+    }
+}
+
 /// Starts subagent runs and drives them through their segments.
 pub struct Runner {
     settings: Settings,
@@ -281,6 +309,9 @@ impl Runner {
     /// (status `Queued`) for an active-run slot. A finished run (done or failed), or an interrupted run with no child (its
     /// owner process ended), is revived with the message (see [`Runner::revive`]).
     ///
+    /// Cancelling the returned future while it waits for the slot leaves the run as it was: nothing of the run changes
+    /// before the slot is held.
+    ///
     /// # Errors
     /// [`Error::UnknownRun`]; [`Error::Child`] when the run has no live child, has ended meanwhile or the child cannot
     /// be reached; when a stopped run is asked to resume, or a finished run cannot be revived.
@@ -297,30 +328,25 @@ impl Runner {
             }
             _ => {}
         }
+        let paused = matches!(status, Some(RunStatus::Waiting | RunStatus::Interrupted));
         let child = {
-            let mut live = run.live();
-            let paused = matches!(
-                run.segment.borrow().as_ref().map(|s| s.status),
-                Some(RunStatus::Waiting | RunStatus::Interrupted)
-            );
-            let child = live.child.clone().filter(|_| paused && !live.ended);
-            if child.is_some() {
-                live.interrupted = false;
-                run.segment.send_replace(None);
-            }
-            child
+            let live = run.live();
+            live.child.clone().filter(|_| paused && !live.ended)
         };
         let Some(child) = child else {
             return self.steer(id, text).await;
         };
-        self.registry.set_status(id, RunStatus::Queued)?;
+        // Held to the end of this function: by then the run is `Running`, so the guard restores nothing.
+        let _queued = SlotWait::begin(&self.registry, id, status.unwrap_or(RunStatus::Waiting))?;
         let slot = self.budget.slot().await;
         {
             let mut live = run.live();
             if live.ended {
                 return Err(Error::Child(format!("run {id} has ended")));
             }
+            live.interrupted = false;
             live.slot = Some(slot);
+            run.segment.send_replace(None);
         }
         self.registry.set_status(id, RunStatus::Running)?;
         child.prompt(text).await
@@ -351,6 +377,10 @@ impl Runner {
                 cwd.display()
             )));
         }
+        // The slot first, as in `reply`: a revival that stops waiting for it leaves the finished run as it was.
+        let finished = run.segment.borrow().as_ref().map_or(RunStatus::Done, |s| s.status);
+        let _queued = SlotWait::begin(&self.registry, id, finished)?;
+        let slot = self.budget.slot().await;
         // Claim the run under its lock: the end segment goes, so a concurrent reply finds no finished run.
         let prev = {
             let mut live = run.live();
@@ -370,7 +400,7 @@ impl Runner {
             self.unclaim(run, id, prev);
             return Err(e);
         }
-        match self.restart(run, id, &cwd, text).await {
+        match self.restart(run, id, &cwd, text, slot).await {
             Ok(Some(rx)) => {
                 let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
                 tokio::spawn(async move { this.pump(&run, &id, rx, node.worktree).await });
@@ -384,16 +414,16 @@ impl Runner {
         }
     }
 
-    /// Starts the child of a revived run in `cwd` and sends it `text`. `None` when the run was stopped meanwhile.
+    /// Starts the child of a revived run in `cwd` with the active-run slot it holds, and sends it `text`. `None` when the
+    /// run was stopped meanwhile.
     async fn restart(
         &self,
         run: &Run,
         id: &str,
         cwd: &Path,
         text: &str,
+        slot: OwnedSemaphorePermit,
     ) -> Result<Option<mpsc::UnboundedReceiver<ChildEvent>>> {
-        self.registry.set_status(id, RunStatus::Queued)?;
-        let slot = self.budget.slot().await;
         {
             let mut live = run.live();
             if live.ended {

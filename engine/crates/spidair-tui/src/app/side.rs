@@ -283,11 +283,11 @@ impl App {
             && self.browser().is_some_and(BrowserView::shown)
     }
 
-    /// Whether the side column has something to show: a run, an opened diagram, a shown browser stream, a changed
-    /// file, the Files, Git or Notes tab (content the operator asked for by selecting it), the panel holding the keys
-    /// (a click on a tab, `alt+1`..`alt+9`) — a column that takes keys must be on screen, or what the operator types
-    /// goes nowhere they can see — or the operator having asked for the column (see [`SidePanel::asked`]: a tab key or a
-    /// click keeps it on screen, its empty state included, until it is collapsed).
+    /// Whether the side column has something to show: a run, an opened diagram or a mermaid fence being drawn, a shown
+    /// browser stream, a changed file, the Files, Git or Notes tab (content the operator asked for by selecting it), the
+    /// panel holding the keys (a click on a tab, `alt+1`..`alt+9`) — a column that takes keys must be on screen, or what
+    /// the operator types goes nowhere they can see — or the operator having asked for the column (see
+    /// [`SidePanel::asked`]: a tab key or a click keeps it on screen, its empty state included, until it is collapsed).
     pub(super) fn side_wanted(&self) -> bool {
         // Collapsed, the column IS the rail: it shows which tabs exist and must not depend on a view having content.
         if self.side.collapsed() {
@@ -296,7 +296,10 @@ impl App {
         let agents = self.side.view::<AgentsView>().is_some_and(|a| !a.is_empty());
         // Only running jobs and runs draw the column: finished rows wait in the tab until it is opened.
         let jobs = self.side.view::<JobsView>().is_some_and(|j| j.running_count() > 0);
-        let diagrams = self.side.view::<DiagramsView>().is_some_and(|d| d.count() > 0);
+        let diagrams = self
+            .side
+            .view::<DiagramsView>()
+            .is_some_and(|d| d.count() > 0 || d.drawing().is_some());
         let browser = self.browser().is_some_and(|b| b.shown() || b.wants_column());
         let files = self.side.view::<FilesView>().is_some_and(|f| f.count() > 0);
         let content_tab = matches!(self.side.current_id(), Some("files" | "git" | "notes"));
@@ -594,6 +597,19 @@ impl App {
         let before = diagrams.shown();
         diagrams.open_newest(text, cap);
         if diagrams.shown() != before {
+            self.open_tab("diagrams");
+        }
+    }
+
+    /// The Diagrams view shows the lines received so far of the mermaid fence the streamed answer is drawing. The tab
+    /// opens when a fence starts, as it does for a finished diagram.
+    pub(super) fn show_drawing(&mut self) {
+        let lines = self.transcript.drawing_lines();
+        let started = self
+            .side
+            .view_mut::<DiagramsView>()
+            .is_some_and(|diagrams| diagrams.set_drawing(lines));
+        if started {
             self.open_tab("diagrams");
         }
     }

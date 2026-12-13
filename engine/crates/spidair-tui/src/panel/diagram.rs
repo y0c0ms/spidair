@@ -15,8 +15,8 @@ mod fence;
 mod render;
 mod store;
 
-pub use fence::newest_mermaid;
-pub use render::{error, failure, fits, placeholder, render};
+pub use fence::{drawing_lines, newest_mermaid};
+pub use render::{DRAWING_PLACEHOLDER, error, failure, fits, placeholder, render};
 pub use store::DiagramStore;
 
 /// Model hint: the layouts that scroll well in the panel.

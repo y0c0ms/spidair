@@ -9,7 +9,21 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-12
+- models: a Claude request with thinking on a small output limit sends a budget of at least 1024 tokens and below `max_tokens` (or no thinking when the limit has no room for it), and never a `max_tokens` above the model's own limit; the API refused these bodies with a 400 (engine/night-thinking-budget)
+- models: a model request that goes silent for five minutes (no response, or no bytes) ends as a stall the run can report and the operator can resend, instead of waiting forever; a stalled connect is retried (engine/night-stream-stall)
+- models: parallel tool calls from an OpenAI-compatible model that numbers every call 0 arrive as separate calls, not one merged call (engine/night-openai-tool-index)
+- deps: PDF text in fetch_content uses lopdf 0.48 (upstream fixes to text extraction from some fonts; Dependabot #10) (engine/dep-lopdf)
+- tests: the compaction numbering test (`#N` parity with pi-vcc) checks a recorded fixture instead of running node on a private checkout path, so it runs on every machine and in CI (engine/compact-numbering-fixture)
+- tests: the external editor's fake-editor tests no longer fail about one run in three with "Text file busy": the scripts run as `sh <script>`, so nothing just written is exec'd (engine/external-editor-etxtbsy)
+- cache: a model switch or a `/thinking` change that makes the next prompt re-read the context warns at the switch, with the re-read tokens and dollars; the idle-cache question names the dollars too (engine/cache-bust-warn)
+- deps: tiny-skia 0.11 -> 0.12 (the boot animation's spider is drawn by it; the pixels are checked against a fixed checksum in the tests) (engine/dep-tiny-skia)
+- plan: `propose_plan` is declared from the first request while plan mode is on (started with --plan or the setting, or turned on later), and the plan's read-only list grows: the session tools, the lookups, and `job` for wait and status only (engine/plan-mode-eager)
+- deps: nix 0.31 -> 0.32 (process groups, signals and the process-tree kill; no user-visible change) (engine/dep-nix)
+- deps: base64 0.22 -> 0.23 (kitty image and browser frame encoding are unchanged; no user-visible change) (engine/dep-base64)
+- plan: in plan mode the model can load the plan bundle (`enable_tools`, `tool_search` pass the gate) and call the tools it loads (`use_tool` is judged by the tool it runs), so `propose_plan` is reachable and its plan opens for approval (engine/plan-mode-propose)
+- tui: a mermaid fence that is still streaming shows as the line `◆ diagram: drawing…` (its source is not shown), and the Diagrams tab shows how many of its lines arrived; a fence the stream cut falls back to its source when the message ends (engine/mermaid-streaming)
 - mcp: MCP support moves to rmcp 3.12.1 (upstream fixes: the SSE retry interval is kept across reconnects, a Router's requests are validated; process-wrap 11 underneath) (engine/dep-rmcp)
+- steering: a message queued while a `subagent reply` waits for an active-run slot reaches the agent at once instead of after the wait; Esc sends the queued messages (it no longer drops them when the reply holds the call); interrupting a reply no longer stops its child, which stays resumable (issue y0c0ms/spidair-private#12) (engine/steer-queue)
 - ci: the nightly gate runs the gemini browser tests with Chrome's sandbox off on GitHub's Linux runners, as the merge gate does: `tools/gate.sh` sets `SPIDAIR_BROWSER_NO_SANDBOX` there (it was only in ci.yml, so nightly failed 9 browser tests on 2026-12-12) (engine/nightly-sandbox)
 - extensions: an optional side-panel tab is no longer in the core binary; the core shows no such tab and ignores its old settings block (engine/cluster-extension)
 - release: no change for a user; the nightly run builds both archives and runs each unpacked binary through the golden path, as a release does, and zizmor and gitleaks are one required job on every pull request, push and release (engine/release-gates)

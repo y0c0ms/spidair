@@ -5,7 +5,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::AWAY_STATUS;
-use spidair_provider::{bills_input, cache_ttl, expiry_question, should_ask_before_resend};
+use spidair_provider::{bills_input, cache_ttl, expiry_question, reread_cost, should_ask_before_resend};
 use spidair_tui::app::UiRequest;
 use spidair_types::{Message, Model};
 use tokio::sync::oneshot;
@@ -72,7 +72,7 @@ pub(crate) fn step(i: &PromptFacts) -> Step {
 
 /// The timestamp (Unix ms) and the context size of the last model response in `messages`: its usage total, or an
 /// estimate of the conversation when that response reported none.
-fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
+pub(super) fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
     messages.iter().rev().find_map(|m| match m {
         Message::Assistant(a) => {
             let tokens = if a.usage.total_tokens > 0 {
@@ -140,7 +140,7 @@ pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
         }
         Step::Ask => {
             lock_state(&controls.state).idle_asked = Some(timestamp);
-            let question = expiry_question(idle, ttl, context_tokens);
+            let question = expiry_question(idle, ttl, context_tokens, reread_cost(&model, context_tokens));
             match ask(controls, question).await {
                 Some(0) => true,
                 Some(1) if controls.compact().await => true,

@@ -314,7 +314,7 @@ fn claude_code_names_in_prompt(text: &str) -> String {
 /// interleaved thinking beta).
 fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
     let model = &req.model;
-    let base = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens));
+    let base = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens));
     body.insert("max_tokens".into(), json!(base));
     let level = clamp_level(model, req.thinking);
     let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true)
@@ -341,9 +341,13 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
         budget = budget.min(max.saturating_sub(MIN_ANSWER_TOKENS));
     }
     let max = clamp_to_context(req, max);
-    budget = budget.min(max.saturating_sub(MIN_ANSWER_TOKENS));
-    if budget == 0 {
-        budget = 1024;
+    budget = budget
+        .min(max.saturating_sub(MIN_ANSWER_TOKENS))
+        .max(MIN_THINKING_BUDGET);
+    if max <= budget {
+        // The API takes `budget_tokens` below `max_tokens`: an output limit this small has no room for thinking, so the
+        // request goes without it (`max_tokens` stays the base limit).
+        return false;
     }
     body.insert("max_tokens".into(), json!(max));
     body.insert(
@@ -352,6 +356,9 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
     );
     true
 }
+
+/// The smallest `budget_tokens` the API takes for budget thinking.
+const MIN_THINKING_BUDGET: u64 = 1024;
 
 /// Pi's `mapThinkingLevelToEffort`.
 fn effort(req: &StreamRequest, level: ThinkingLevel) -> String {
@@ -967,6 +974,52 @@ mod tests {
         assert_eq!(from_claude_code_name("Other", &s.tools), "Other");
     }
 
+    /// The bodies of budget-thinking requests for one model limit and context window, over every level and request
+    /// limit. Each keeps the rule: a budget of at least 1024 and below `max_tokens`, or no thinking when there is no room.
+    fn assert_budget_bounds(model_max: u64, window: u64) {
+        for level in [
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+        ] {
+            for base in [None, Some(500), Some(4000)] {
+                let mut req = StreamRequest::new(model());
+                req.model.max_tokens = model_max;
+                req.model.context_window = window;
+                req.thinking = level;
+                req.max_tokens = base;
+                let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
+                let case = format!("({model_max}/{window}/{level:?}/{base:?})");
+                assert_within_budget_bounds(&v, level, &case);
+            }
+        }
+    }
+
+    /// One request body's thinking against the budget rule (see [`assert_budget_bounds`]).
+    fn assert_within_budget_bounds(v: &Value, level: ThinkingLevel, case: &str) {
+        let max = v["max_tokens"].as_u64().unwrap();
+        let Some(t) = v.get("thinking") else {
+            assert!(
+                max <= 1024 || level == ThinkingLevel::Off,
+                "thinking dropped with room for it: max {max} {case}"
+            );
+            return;
+        };
+        let budget = t["budget_tokens"].as_u64().unwrap();
+        assert!(budget >= 1024, "budget {budget} under the API minimum {case}");
+        assert!(budget < max, "budget {budget} not below max_tokens {max} {case}");
+    }
+
+    #[test]
+    fn budget_thinking_is_within_the_api_bounds_or_absent() {
+        for model_max in [900, 1000, 1024, 1500, 2000, 2049, 4096, 8192, 64_000] {
+            for window in [4096, 8192, 32_768, 200_000] {
+                assert_budget_bounds(model_max, window);
+            }
+        }
+    }
+
     #[test]
     fn thinking_modes() {
         let mut req = StreamRequest::new(model());
@@ -1021,7 +1074,7 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&http.body).unwrap();
-        assert_eq!(v["thinking"]["budget_tokens"], 976);
+        assert_eq!(v["thinking"]["budget_tokens"], 1024);
         assert_eq!(v["max_tokens"], 2000);
         req.model.compat = None;
         let (http, _, _) = build(

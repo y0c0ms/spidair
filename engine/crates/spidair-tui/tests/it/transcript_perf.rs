@@ -172,3 +172,51 @@ fn open_code_block_frame_cost() {
         );
     }
 }
+
+#[test]
+#[ignore = "timing; run in release"]
+fn open_mermaid_block_frame_cost() {
+    let theme = Theme::default();
+    let area = Rect::new(0, 0, 120, 40);
+    let mut buf = Buffer::empty(area);
+    // A mermaid fence that stays open while it streams: its body is not laid out, only the drawing line is.
+    let body = "  A[Step one] --> B[Step two]\n";
+    let delta = |d: String| AgentEvent::MessageUpdate {
+        assistant_message_event: AssistantEvent::TextDelta {
+            content_index: 0,
+            delta: d,
+        },
+    };
+    for chars in [1_000, 10_000, 40_000] {
+        let mut t = Transcript::new();
+        let mut now = Instant::now();
+        t.push(
+            &AgentEvent::MessageUpdate {
+                assistant_message_event: AssistantEvent::TextStart { content_index: 0 },
+            },
+            now,
+        );
+        t.push(
+            &delta(format!(
+                "```mermaid\nflowchart TD\n{}",
+                body.repeat(chars / body.len() + 1)
+            )),
+            now,
+        );
+        now += Duration::from_mins(10);
+        t.tick(now);
+        t.render(area, &mut buf, &theme);
+        let frames = 60;
+        let start = Instant::now();
+        for _ in 0..frames {
+            t.push(&delta("x ".into()), now);
+            now += Duration::from_millis(17);
+            t.tick(now);
+            t.render(area, &mut buf, &theme);
+        }
+        println!(
+            "open mermaid block of {chars} chars: {:?} per frame",
+            start.elapsed() / frames
+        );
+    }
+}

@@ -514,6 +514,7 @@ impl App {
             }
         }
         self.transcript.push(ev, now);
+        self.show_drawing();
         self.dirty = true;
     }
 

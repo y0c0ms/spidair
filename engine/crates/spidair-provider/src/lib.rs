@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use spidair_types::{Error, Model, Provider, Result, Secret};
 
-pub use cache::{BustNotifier, CacheBust, CacheOptions, bills_input};
+pub use cache::{
+    BustNotifier, CacheBust, CacheOptions, bills_input, model_switch_warning, reread_cost, thinking_switch_warning,
+};
 pub use expiry::{
     CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_question, should_ask_before_resend,
 };

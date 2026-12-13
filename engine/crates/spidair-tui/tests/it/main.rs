@@ -35,6 +35,7 @@ mod io_cmds;
 mod keys;
 mod keys_app;
 mod login_panel;
+mod mermaid_stream;
 mod model_favorites;
 mod model_panel;
 mod mouse_select;

@@ -712,3 +712,45 @@ fn tool_search_and_use_tool_are_declared_with_their_descriptions_and_schemas() {
     );
     assert_eq!(use_tool.parameters["required"], json!(["name", "arguments"]));
 }
+
+/// `declare_while`: the bundle's tools count as loaded while the predicate holds. A native model declares them at the next
+/// request, a dispatcher calls them through `use_tool`; once declared they stay declared (declarations are append-only).
+#[tokio::test]
+async fn a_bundle_declared_while_a_predicate_holds_is_declared_at_the_next_request() {
+    let reg = Registry::new(core(), vec![web_bundle()], None);
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&on);
+    reg.declare_while("web", Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire)));
+    let search = |tools: &[Arc<dyn Tool>]| names(tools).contains(&"web_search".to_owned());
+    assert!(!search(&reg.declared_tools(true)), "off: not declared");
+    let (is_error, _) = call(
+        &reg.declared_tools(false),
+        "use_tool",
+        json!({"name": "web_search", "arguments": {"query": "lts"}}),
+    )
+    .await;
+    assert!(is_error, "off: the dispatcher cannot call it either");
+    // Declared from the first request on while it holds, natively and through the dispatcher.
+    on.store(true, std::sync::atomic::Ordering::Release);
+    assert!(search(&reg.declared_tools(true)), "on: declared at the next request");
+    let (is_error, text) = call(
+        &reg.declared_tools(false),
+        "use_tool",
+        json!({"name": "web_search", "arguments": {"query": "lts"}}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    // A prompt that names the bundle announces nothing: it is already loaded.
+    assert_eq!(reg.on_prompt("search the web"), None);
+    // Turned off: still declared (no tool is withdrawn mid-session), and the bundle is no longer loaded.
+    on.store(false, std::sync::atomic::Ordering::Release);
+    assert!(search(&reg.declared_tools(true)), "declared stays declared");
+    assert!(!reg.loaded_bundles().contains(&"web".to_owned()));
+}
+
+#[test]
+fn declare_while_an_unknown_bundle_changes_nothing() {
+    let reg = Registry::new(core(), vec![web_bundle()], None);
+    reg.declare_while("nope", Arc::new(|| true));
+    assert!(!names(&reg.declared_tools(true)).contains(&"web_search".to_owned()));
+}
