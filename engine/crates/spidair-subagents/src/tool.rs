@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::agents;
 use crate::model::{AgentDef, RunId, RunStatus, Segment};
-use crate::runner::{LaunchRequest, Runner};
+use crate::runner::{LaunchRequest, Runner, lists_subagent};
 use crate::tree::render;
 
 /// Minimum time between two progress updates.
@@ -302,9 +302,16 @@ impl SubagentTool {
             }
         }
         let agents: Vec<String> = plan.launched.iter().map(|id| agent_of(&runner, id)).collect();
+        let budget = runner.budget();
+        let withheld = withheld_note(
+            &agents,
+            runner.agents(),
+            budget.may_spawn(budget.depth() + 1),
+            budget.limit(),
+        );
         let receipt = format!(
             "Started {} ({}). The result arrives as a message. Control: subagent action=status|steer|reply|interrupt|stop \
-             id=<id>.",
+             id=<id>.{withheld}",
             plan.launched.join(", "),
             agents.join(", ")
         );
@@ -496,6 +503,28 @@ impl SubagentTool {
         }
         out
     }
+}
+
+/// The sentence the spawn result adds when a started child's level withholds `subagent` (the depth limit, see
+/// `runner::prompt_for_level`): the parent must not wait for workers the child cannot start. Empty when none is withheld.
+fn withheld_note(started: &[String], defs: &[AgentDef], may_spawn: bool, limit: u32) -> String {
+    if may_spawn {
+        return String::new();
+    }
+    let mut names: Vec<&str> = defs
+        .iter()
+        .filter(|def| started.contains(&def.name) && lists_subagent(def))
+        .map(|def| def.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        " The subagent tool is withheld from {} at the depth limit {limit}: they do the work themselves.",
+        names.join(", ")
+    )
 }
 
 /// The tool names an agent is listed with: `subagent` is left out when the agent's level may not spawn.
@@ -1078,6 +1107,31 @@ mod tests {
 
     /// A spawn names its model and its thinking level: a call without either is refused before anything starts, and
     /// the refusal says what to pass. An agent's own `model:` decides nothing for a call. Actions need neither.
+    /// A spawn result says which started children have no `subagent` tool at the limit: a child that lists it, not one
+    /// that does not, and nothing below the limit.
+    #[test]
+    fn a_spawn_result_names_the_children_whose_subagent_tool_is_withheld() {
+        let defs = [
+            AgentDef {
+                name: "worker".into(),
+                tools: Some(vec!["read".into(), "subagent".into()]),
+                ..AgentDef::default()
+            },
+            AgentDef {
+                name: "reader".into(),
+                tools: Some(vec!["read".into()]),
+                ..AgentDef::default()
+            },
+        ];
+        let started = ["worker".to_owned(), "reader".to_owned()];
+        assert_eq!(withheld_note(&started, &defs, true, 3), "");
+        assert_eq!(
+            withheld_note(&started, &defs, false, 2),
+            " The subagent tool is withheld from worker at the depth limit 2: they do the work themselves."
+        );
+        assert_eq!(withheld_note(&["reader".to_owned()], &defs, false, 2), "");
+    }
+
     #[tokio::test]
     async fn a_spawn_without_model_or_thinking_is_refused() {
         let dir = tempfile::tempdir().unwrap();

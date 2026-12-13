@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use spidair::config::{CompactionSettings, headless_threshold};
+use spidair::config::{CompactionSettings, headless_threshold, overflow_retry_allowed};
 use spidair_agent::{CompactOutcome, Compaction, LifecycleHook};
 use spidair_compact::{HeadlessInput, KEEP_TOKENS, Source, headless_summary, pi_context_tokens, pi_cut_index};
 use spidair_session::Entry;
@@ -70,6 +70,10 @@ impl Compaction for HeadlessCompaction {
             return None;
         }
         headless_threshold(&self.settings, model)
+    }
+
+    fn overflow_retry(&self, model: &Model) -> bool {
+        overflow_retry_allowed(&self.settings, model)
     }
 
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {

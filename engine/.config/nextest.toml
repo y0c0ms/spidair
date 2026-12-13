@@ -15,6 +15,12 @@ filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_
 test-group = 'pty'
 retries = 1
 
+# The night 2026-12-13 kill, compaction and two-pane tests drive the real binary in a terminal (pty group, one retry).
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^night_sessions_(kill|compact|two_panes)/)'
+test-group = 'pty'
+retries = 1
+
 [[profile.default.overrides]]
 filter = 'package(spidair-search) & test(/^gemini::tests::/)'
 test-group = 'browser'

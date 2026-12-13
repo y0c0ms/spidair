@@ -23,7 +23,7 @@ use spidair_budget::Limits;
 use crate::agents;
 use crate::child::{Child, command_for};
 use crate::model::{AgentDef, ChildEvent, Error, Result, RunId, RunStatus, Segment, WorktreeInfo, child_model};
-use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RUN_ENV, Settings};
+use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RESTARTED_ENV, RUN_ENV, Settings};
 use crate::tree::Registry;
 use crate::worktree;
 
@@ -108,9 +108,13 @@ fn spent_axis(limits: &Limits) -> Option<&'static str> {
 /// The agent a child is started from: its definition, with one line added to its prompt when its level withholds
 /// `subagent` (the agent lists it, or uses the default set, but the child is at the depth limit). Without the line the
 /// missing tool looks like a mistake, and the child keeps trying to start workers.
+/// Whether an agent's definition lists `subagent`; a definition without a tool list gets the default set, which has it.
+pub(crate) fn lists_subagent(def: &AgentDef) -> bool {
+    def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"))
+}
+
 fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
-    let lists_subagent = def.tools.as_ref().is_none_or(|t| t.iter().any(|n| n == "subagent"));
-    if may_spawn || !lists_subagent {
+    if may_spawn || !lists_subagent(def) {
         return def.clone();
     }
     let mut out = def.clone();
@@ -217,7 +221,11 @@ impl Runner {
             agents.insert(0, agents::delegate());
         }
         let registry = Registry::new(runs_dir);
-        registry.adopt_orphans();
+        if std::env::var_os(RESTARTED_ENV).is_some() {
+            registry.adopt_after_restart();
+        } else {
+            registry.adopt_orphans();
+        }
         let runner = Arc::new(Runner {
             budget: Budget::new(&settings, depth),
             settings,
@@ -562,6 +570,9 @@ impl Runner {
         };
         match child {
             Some(child) if run.segment.borrow().is_none() => Ok((run, child)),
+            _ if self.registry.get(id).is_some_and(|n| n.status == RunStatus::Queued) => Err(Error::Child(format!(
+                "run {id} is queued: it waits for a free active-run slot and has not started, so it takes no steer yet"
+            ))),
             _ => Err(Error::Child(format!("run {id} is not working"))),
         }
     }
@@ -775,6 +786,32 @@ impl Runner {
         let id = id.to_owned();
         run.segment.send_replace(Some(Segment { id, status, text }));
         drop(live);
+    }
+}
+
+/// Kills the children of every runner of this process before the engine `exec`s over itself (a restart). Nothing may keep
+/// writing a session the new engine resumes. The runs end without a status here (they are marked `ended` first, so a
+/// child's exit writes nothing): the new engine reports each one interrupted as it adopts its record (see
+/// [`Registry::adopt_after_restart`]).
+pub fn kill_children_for_restart() {
+    let runners: Vec<Arc<Runner>> = LIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for runner in runners {
+        let runs: Vec<Arc<Run>> = runner.lock().values().cloned().collect();
+        for run in runs {
+            let child = {
+                let mut live = run.live();
+                live.ended = true;
+                live.child.take()
+            };
+            if let Some(child) = child {
+                child.kill_now();
+            }
+        }
     }
 }
 

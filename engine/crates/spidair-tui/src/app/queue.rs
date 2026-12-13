@@ -67,7 +67,8 @@ impl App {
             )));
             Some(lines)
         };
-        self.widgets.set_widget(QUEUE_WIDGET, lines, Placement::AboveEditor);
+        self.widgets
+            .set_uncapped_widget(QUEUE_WIDGET, lines, Placement::AboveEditor);
     }
 
     /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now.

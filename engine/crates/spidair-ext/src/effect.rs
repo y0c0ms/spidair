@@ -11,6 +11,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// The custom type of a [`Effect::SystemNotice`] message: what the host gives the agent and what the extension that sent it
+/// recognises when it is in the conversation.
+pub const SYSTEM_NOTICE_TYPE: &str = "system_notice";
+
 /// One host action requested by an extension.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -36,6 +40,20 @@ pub enum Effect {
         text: String,
         /// Whether sending the message starts an agent turn.
         trigger_turn: bool,
+    },
+    /// Tell the agent `text` as a hidden notice (a custom message the screen does not show). It never starts a turn and
+    /// it is not a queued message: while a run is active it joins the run's next request, and when the agent is idle it
+    /// joins the conversation at once. Alt+Up (`dequeue`) cannot take it back, and it is saved with the session.
+    SystemNotice {
+        /// The notice text the agent reads.
+        text: String,
+    },
+    /// Take back the queued messages (steering, follow-ups, a run's riders) whose text is one of `texts`, so the agent
+    /// never reads them. For a message an extension sent for a state that has ended (away's prompts, once the operator is
+    /// back). A message already delivered is not affected.
+    WithdrawQueued {
+        /// The texts of the user messages to take back.
+        texts: Vec<String>,
     },
     /// Block the action that is being decided, with a human-readable `reason`.
     /// The host refuses the action and shows `reason` to the user.

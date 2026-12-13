@@ -79,17 +79,23 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/mutants"
           set +e
-          # Streamed (not only tailed at the end): a runner that dies mid-shard still shows the last mutant it ran.
-          cargo mutants -p "$CRATE" --shard "$SHARD/$SHARDS" --no-shuffle -j 2 --test-tool nextest \
-            --timeout-multiplier 3 --output "$OUT" 2>&1 | tee "$RUNNER_TEMP/mutants-run.log"
-          status=${PIPESTATUS[0]}
+          # The step writes the log to a file, so a runner that dies mid-shard keeps the per-mutant logs in the artifact.
+          # A test child that keeps an output pipe open (a hang) would hold a `tee` past the step's 45 min timeout, until the
+          # job timeout (subagents 0/5, runs 49112537926 attempts 1 and 2). The step is bounded by `timeout` and prints the
+          # end of the log.
+          timeout --kill-after=60 2400 cargo mutants -p "$CRATE" --shard "$SHARD/$SHARDS" --no-shuffle -j 2 --test-tool nextest \
+            --timeout-multiplier 3 --output "$OUT" > "$RUNNER_TEMP/mutants-run.log" 2>&1
+          status=$?
+          tail -n 300 "$RUNNER_TEMP/mutants-run.log"
           df -h / | tail -1
           case $status in
             0 | 2 | 3) exit 0 ;;
             *) exit "$status" ;;
           esac
-      # complete: cargo mutants finished and its outcomes.json has an outcome for every mutant (the four counts add up to
-      # total_mutants). Anything else is partial, and the lost-shard job retries it (a shard with no complete status).
+      # complete: cargo mutants finished, it tested mutants (a baseline that fails tests 0 mutants and writes outcomes.json
+      # with total_mutants 0, which must not count as complete), and its outcomes.json has an outcome for every mutant (the
+      # four counts add up to total_mutants). Anything else is partial, and the lost-shard job retries it (a shard with no
+      # complete status).
       - name: shard status (complete or partial, written into the artifact)
         if: always()
         env:
@@ -106,7 +112,12 @@ jobs:
               data = json.loads(outcomes.read_text())
               done = sum(data.get(k, 0) for k in ("caught", "missed", "timeout", "unviable"))
               total = data.get("total_mutants")
-              status = "complete" if done == total else f"partial: {done} of {total} mutants have an outcome"
+              if os.environ["STEP"] != "success":
+                  status = f"partial: the mutants step {os.environ['STEP']} ({done} of {total} mutants have an outcome)"
+              elif not total:
+                  status = "partial: no mutants were tested (the unmutated baseline failed)"
+              else:
+                  status = "complete" if done == total else f"partial: {done} of {total} mutants have an outcome"
           (out / "status.txt").write_text(status + "\n")
           print(status)
           EOF

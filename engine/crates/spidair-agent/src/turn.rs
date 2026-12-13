@@ -3,10 +3,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use spidair_provider::is_context_overflow;
 use spidair_types::{
-    AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Error, Message, StopReason,
-    StreamRequest, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput, ToolResultMessage, ToolUpdates, Usage,
-    convert_to_llm, without_nulls,
+    AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Error, Extra,
+    Message, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput, ToolResultMessage,
+    ToolUpdates, Usage, UserContent, convert_to_llm, ids, without_nulls,
 };
 use tokio::task::JoinHandle;
 
@@ -45,6 +46,15 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         }
         let message = stream_response(&agent, &cancel, turn).await;
         added.push(Message::Assistant(message.clone()));
+        if message.stop_reason == StopReason::Error
+            && let Some(notice) = overflow_retry(&agent, &message, &cancel).await
+        {
+            pending = vec![notice];
+            continue;
+        }
+        if message.stop_reason != StopReason::Error {
+            agent.with(|st| st.overflow_retried = false);
+        }
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             return end_failed_turn(&agent, message, &added, &cancel).await;
         }
@@ -74,6 +84,32 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         }
         pending = next_turn_messages(&agent, &added, &cancel, calls.is_empty()).await?;
     }
+}
+
+/// The custom type of the notice that the retried request carries (see [`overflow_retry`]).
+const OVERFLOW_NOTICE_TYPE: &str = "overflow_retry";
+
+/// The compact-and-retry after a request that overflowed the context window (Pi's overflow recovery): the conversation is
+/// compacted and the request is sent once more. Returns the notice that joins the retried conversation. `None` when the
+/// error is no overflow, when an overflow already retried has come again with no answer since, or when nothing was
+/// compacted (the run then ends with `message`'s error).
+async fn overflow_retry(agent: &Agent, message: &AssistantMessage, cancel: &CancelToken) -> Option<Message> {
+    let window = agent.with(|st| st.cfg.model.context_window);
+    if !is_context_overflow(message, window) {
+        return None;
+    }
+    if agent.with(|st| std::mem::replace(&mut st.overflow_retried, true)) {
+        return None;
+    }
+    let replaced = agent.overflow_compact(cancel).await?;
+    Some(Message::Custom(CustomMessage {
+        custom_type: OVERFLOW_NOTICE_TYPE.to_owned(),
+        content: UserContent::Text(format!("context full: compacted {replaced} entries and retried")),
+        display: true,
+        details: None,
+        timestamp: ids::now_ms(),
+        extra: Extra::new(),
+    }))
 }
 
 /// The messages that start the next turn once a response's tool batch is done: `last` is the response without tool calls,
