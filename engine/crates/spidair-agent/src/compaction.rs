@@ -31,6 +31,11 @@ pub trait Compaction: Send + Sync {
     fn tokens(&self, messages: &[Message]) -> u64 {
         context_tokens(messages)
     }
+    /// Whether a request that overflowed the context window is compacted and sent again once, for `model` (Pi's overflow
+    /// recovery). True by default; a host turns it off for the models its settings name.
+    fn overflow_retry(&self, _model: &Model) -> bool {
+        true
+    }
 }
 
 /// Context tokens of a conversation: the usage of its last assistant message (input + output + cache read + cache

@@ -50,11 +50,19 @@ fn run(id: &str, agent: &str, status: RunStatus, children: Vec<RunNode>) -> RunN
         tool_calls: 4,
         tokens: 3_400,
         cache_read: 0,
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
         activity: format!("doing {id}"),
         question: None,
         children: children
             .into_iter()
             .map(|c| RunNode {
+                cost_usd: 0.0,
+                subtree_tokens: 0,
+                subtree_cost_usd: 0.0,
+                allocation: None,
                 pid: None,
                 parent: Some(id.into()),
                 depth: 1,

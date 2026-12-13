@@ -30,7 +30,9 @@ use spidair_models::models_dev::{self, Origin, Remote};
 use spidair_types::{Error, Model, Result, ThinkingLevel};
 
 pub use auth::AuthSource;
-pub use compaction::{CompactionSettings, PI_RESERVE_TOKENS, auto_threshold, headless_threshold, parse_compaction};
+pub use compaction::{
+    CompactionSettings, PI_RESERVE_TOKENS, auto_threshold, headless_threshold, overflow_retry_allowed, parse_compaction,
+};
 pub use external::{EXTERNAL_API, ExternalProviderConfig, external_model, load_external_providers};
 pub use resolve::enabled_ids;
 

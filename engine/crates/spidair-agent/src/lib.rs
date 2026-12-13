@@ -37,7 +37,7 @@ mod turn;
 mod usage_limit;
 mod usage_wait;
 
-pub use agent::Agent;
+pub use agent::{Agent, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
 pub use config::{AgentConfig, ContextHook};
 pub use events::{AgentEvents, TryRecvError};

@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
 use crate::platform;
+use spidair_budget::Limits;
 
 /// A local run: its node without children, plus the subtree its child process reported.
 struct Entry {
@@ -119,6 +120,10 @@ impl Registry {
             tool_calls: 0,
             tokens: 0,
             cache_read: 0,
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             activity: String::new(),
             question: None,
             children: Vec::new(),
@@ -143,6 +148,23 @@ impl Registry {
         self.runs_dir.join(id).join(SESSION_FILE)
     }
 
+    /// Sets the run's allocation: what it may spend, its subtree included (`None`: no allocation). Persisted, so a
+    /// restart keeps it.
+    pub fn set_allocation(&self, id: &str, allocation: Option<Limits>) -> Result<()> {
+        self.update(id, |e| e.node.allocation = allocation)?;
+        self.persist(id)
+    }
+
+    /// Writes the run's record (its node and this process as owner), so its spend and allocation survive a restart.
+    fn persist(&self, id: &str) -> Result<()> {
+        let node = self
+            .lock()
+            .get(id)
+            .map(|e| e.node.clone())
+            .ok_or_else(|| Error::UnknownRun(id.into()))?;
+        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+    }
+
     /// Sets the status; a final status records the end time, any status but `Waiting` clears the open question.
     pub fn set_status(&self, id: &str, status: RunStatus) -> Result<()> {
         self.update(id, |e| {
@@ -156,7 +178,8 @@ impl Registry {
             if status != RunStatus::Waiting {
                 n.question = None;
             }
-        })
+        })?;
+        self.persist(id)
     }
 
     /// Records the git worktree the run works in.
@@ -173,16 +196,32 @@ impl Registry {
     pub fn apply(&self, id: &str, event: &ChildEvent) -> Result<()> {
         self.update(id, |e| match event {
             ChildEvent::Activity(a) => e.node.activity.clone_from(a),
-            ChildEvent::Usage { tokens, cache_read } => {
+            ChildEvent::Usage {
+                tokens,
+                cache_read,
+                cost_usd,
+            } => {
                 e.node.tokens += tokens;
                 e.node.cache_read += cache_read;
+                e.node.cost_usd += cost_usd;
             }
             ChildEvent::TurnEnd => e.node.turns += 1,
             ChildEvent::ToolCall => e.node.tool_calls += 1,
-            ChildEvent::Subtree(nodes) => e.remote.clone_from(nodes),
+            ChildEvent::Subtree(nodes) => {
+                // The child's roots carry their own subtrees, so their spent totals are the subtree's.
+                e.node.subtree_tokens = nodes.iter().map(RunNode::spent_tokens).sum();
+                e.node.subtree_cost_usd = nodes.iter().map(RunNode::spent_cost).sum();
+                e.remote.clone_from(nodes);
+            }
             ChildEvent::Question(q) => e.node.question = Some(q.clone()),
             ChildEvent::Idle { .. } | ChildEvent::Exited { .. } => {}
-        })
+        })?;
+        // Spend is persisted as it changes, so a restart reads it back (the subtree is only known from the child's
+        // snapshots, which a restart does not keep otherwise).
+        if matches!(event, ChildEvent::Usage { .. } | ChildEvent::Subtree(_)) {
+            self.persist(id)?;
+        }
+        Ok(())
     }
 
     /// Appends a section `## <status> <timestamp>` with `text` to the run's output file.
@@ -211,6 +250,17 @@ impl Registry {
     /// last activity, and a reply revives it from its session. A run whose owner is alive belongs to another process and
     /// is left alone; a finished run is not listed. Runs without a record (made before records existed) are left alone.
     pub fn adopt_orphans(&self) {
+        self.adopt(false);
+    }
+
+    /// [`Registry::adopt_orphans`] for an engine a restart started over the previous one (see `RESTARTED_ENV`): the
+    /// runs that process owned are adopted too. An `exec` keeps the pid, so their owner looks alive, and it is this
+    /// process's own predecessor.
+    pub fn adopt_after_restart(&self) {
+        self.adopt(true);
+    }
+
+    fn adopt(&self, restarted: bool) {
         let Ok(entries) = std::fs::read_dir(&self.runs_dir) else {
             return;
         };
@@ -222,7 +272,8 @@ impl Registry {
             else {
                 continue;
             };
-            if record.owner.alive() || entry.file_name().to_str() != Some(record.node.id.as_str()) {
+            let predecessor = restarted && record.owner.pid == std::process::id();
+            if (record.owner.alive() && !predecessor) || entry.file_name().to_str() != Some(record.node.id.as_str()) {
                 continue;
             }
             let output_path = dir.join(OUTPUT_FILE);
@@ -231,10 +282,15 @@ impl Registry {
             if matches!(last, Some(RunStatus::Done | RunStatus::Failed | RunStatus::Stopped)) {
                 continue;
             }
-            let reason = format!(
-                "interrupted: the spidair process that ran it (pid {}) ended before the run did; reply resumes it from its session",
-                record.owner.pid
-            );
+            let reason = if predecessor {
+                "interrupted: the engine restarted while the run was working; reply resumes it from its session"
+                    .to_owned()
+            } else {
+                format!(
+                    "interrupted: the spidair process that ran it (pid {}) ended before the run did; reply resumes it from its session",
+                    record.owner.pid
+                )
+            };
             if last != Some(RunStatus::Interrupted)
                 && let Err(e) = append_section(&output_path, RunStatus::Interrupted, &reason)
             {
@@ -394,6 +450,9 @@ fn render_into(out: &mut String, nodes: &[RunNode], level: usize, now: u64) {
             fmt_elapsed(elapsed),
             indent = level * 2
         );
+        if let Some(budget) = n.budget_line() {
+            let _ = writeln!(out, "{:indent$}  budget {budget}", "", indent = level * 2);
+        }
         render_into(out, &n.children, level + 1, now);
     }
 }
@@ -473,6 +532,26 @@ mod tests {
         assert!(fresh.get(&node.id).is_none(), "this process owns the run");
     }
 
+    #[test]
+    fn a_restarted_engine_adopts_the_runs_its_predecessor_owned() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_after_restart();
+        let adopted = fresh.get(&node.id).expect("adopted after the restart");
+        assert_eq!(adopted.status, RunStatus::Interrupted);
+        assert!(
+            adopted.activity.contains("the engine restarted"),
+            "{}",
+            adopted.activity
+        );
+        assert!(
+            adopted.activity.ends_with("reply resumes it from its session"),
+            "{}",
+            adopted.activity
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn leaves_a_finished_run_alone() {
@@ -514,6 +593,39 @@ mod tests {
         n
     }
 
+    #[test]
+    fn restart_keeps_allocations_and_spend() {
+        let (dir, r) = reg();
+        let id = add(&r, None, "worker").id;
+        let allocation = Limits {
+            max_tokens: Some(500),
+            max_cost_usd: Some(1.0),
+            max_turns: None,
+        };
+        r.set_allocation(&id, Some(allocation)).unwrap();
+        r.apply(
+            &id,
+            &ChildEvent::Usage {
+                tokens: 120,
+                cache_read: 0,
+                cost_usd: 0.05,
+            },
+        )
+        .unwrap();
+        let mut child = remote("run-c", vec![]);
+        child.tokens = 30;
+        child.cost_usd = 0.01;
+        r.apply(&id, &ChildEvent::Subtree(vec![child])).unwrap();
+        drop(r);
+        // The next process adopts the run it owned: its allocation and its spend, subtree included, are read back.
+        let after = Registry::new(dir.path().join("runs"));
+        after.adopt_after_restart();
+        let node = after.get(&id).unwrap();
+        assert_eq!(node.allocation, Some(allocation));
+        assert_eq!(node.spent_tokens(), 150);
+        assert_eq!(node.budget_line().as_deref(), Some("tokens 150/500 · cost $0.06/$1.00"));
+    }
+
     fn remote(id: &str, children: Vec<RunNode>) -> RunNode {
         RunNode {
             pid: None,
@@ -534,6 +646,10 @@ mod tests {
             tool_calls: 7,
             tokens: 12_345,
             cache_read: 0,
+            cost_usd: 0.0,
+            subtree_tokens: 0,
+            subtree_cost_usd: 0.0,
+            allocation: None,
             activity: "bash".into(),
             question: None,
             children,
@@ -586,6 +702,7 @@ mod tests {
             &ChildEvent::Usage {
                 tokens: 100,
                 cache_read: 0,
+                cost_usd: 0.0,
             },
         )
         .unwrap();
@@ -594,6 +711,7 @@ mod tests {
             &ChildEvent::Usage {
                 tokens: 50,
                 cache_read: 0,
+                cost_usd: 0.0,
             },
         )
         .unwrap();

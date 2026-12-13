@@ -26,6 +26,9 @@ pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
 /// Environment variable with the budget of the current child run: JSON `{"maxTurns", "maxTokens", "maxCost"}`, the
 /// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
 pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
+/// Set in an engine that a restart (`exec`) started over the previous one, to the restart's commit: the runs that the
+/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`). Unset in every other process.
+pub const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
 
 /// Environment variable with the depth limit of the tree the current child belongs to: the limit its parent had when it
 /// spawned the child (the session's swarm mode at that spawn). Unset in the top-level session.
@@ -158,20 +161,20 @@ impl Settings {
         (depth < self.depth_limit(), depth > 0)
     }
 
-    /// The settings of a child process: when its parent set [`LIMIT_ENV`], that limit (the parent's swarm mode at the
-    /// spawn) replaces the limit this process's own config would give.
+    /// The settings of a child process: when its parent set [`LIMIT_ENV`] (`limit` is that variable's value), that limit
+    /// (the parent's swarm mode at the spawn) replaces the limit this process's own config would give.
     #[must_use]
-    pub fn with_inherited_limit(mut self) -> Self {
-        if let Some(limit) = parse_limit(std::env::var(LIMIT_ENV).ok().as_deref()) {
+    pub fn with_inherited_limit(mut self, limit: Option<&str>) -> Self {
+        if let Some(limit) = parse_limit(limit) {
             self.max_depth = limit;
         }
         self
     }
 }
 
-/// The spawn depth of this process from [`DEPTH_ENV`]; 0 when unset or bad.
-pub fn depth_from_env() -> u32 {
-    parse_depth(std::env::var(DEPTH_ENV).ok().as_deref())
+/// The spawn depth from the value of [`DEPTH_ENV`]; 0 when unset or bad.
+pub fn depth_of(value: Option<&str>) -> u32 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
 /// A depth limit from its text: a positive integer; `None` when unset, empty, zero or not a number.
@@ -179,16 +182,12 @@ fn parse_limit(v: Option<&str>) -> Option<u32> {
     v?.trim().parse::<u32>().ok().filter(|n| *n > 0)
 }
 
-/// The limits of this child run from [`BUDGET_ENV`]: no limits when unset.
+/// The limits of this child run from the value of [`BUDGET_ENV`]: no limits when unset.
 ///
 /// # Errors
 /// The JSON is not a valid [`Limits`] (unknown key, zero or bad cost): a child must not run with a limit it cannot read.
-pub fn budget_from_env() -> std::result::Result<Limits, serde_json::Error> {
-    std::env::var(BUDGET_ENV).map_or(Ok(Limits::NONE), |v| serde_json::from_str(&v))
-}
-
-fn parse_depth(v: Option<&str>) -> u32 {
-    v.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+pub fn budget_of(value: Option<&str>) -> std::result::Result<Limits, serde_json::Error> {
+    value.map_or(Ok(Limits::NONE), serde_json::from_str)
 }
 
 /// The spawn budget of one session: depth limit, session spawn cap and active-run slots.
@@ -410,14 +409,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_depth_values() {
-        assert_eq!(parse_depth(None), 0);
-        assert_eq!(parse_depth(Some("")), 0);
-        assert_eq!(parse_depth(Some("x")), 0);
-        assert_eq!(parse_depth(Some("-1")), 0);
-        assert_eq!(parse_depth(Some(" 2 ")), 2);
-        // The test process is not a child; the variable is unset or a valid depth.
-        let _ = depth_from_env();
+    fn depth_of_values() {
+        assert_eq!(depth_of(None), 0);
+        assert_eq!(depth_of(Some("")), 0);
+        assert_eq!(depth_of(Some("x")), 0);
+        assert_eq!(depth_of(Some("-1")), 0);
+        assert_eq!(depth_of(Some(" 2 ")), 2);
     }
 
     #[test]

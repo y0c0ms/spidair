@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use spidair_ext::effect::Effect;
+use spidair_ext::effect::{Effect, SYSTEM_NOTICE_TYPE};
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Cx, Extension, RunningJob, ToolCall};
 
@@ -135,6 +135,14 @@ pub struct PortedExt {
     usage_waiting: bool,
     /// The session's background jobs that are running, as the host gave them on the last tick (`set_running_jobs`).
     running_jobs: Vec<RunningJob>,
+    /// The away report while the agent does not have it yet. It is queued as a hidden notice (`Effect::SystemNotice`), so
+    /// the operator's Alt+Up cannot take it back; it is kept across a restart until the notice is in the conversation.
+    report_notice: Option<String>,
+    /// The prompts away sent to the agent (the rules with the operator's note, the reminders). Taken back by
+    /// `Effect::WithdrawQueued` when the operator is back, so one still queued then is never read as "the user is away".
+    sent_prompts: Vec<String>,
+    /// The report a restart carried over, until the new engine's session start sends it once (see `session_start`).
+    restored_report: Option<String>,
 }
 
 fn system_clock() -> f64 {
@@ -168,6 +176,9 @@ impl PortedExt {
             subagents_running: 0.0,
             usage_waiting: false,
             running_jobs: Vec::new(),
+            sent_prompts: Vec::new(),
+            report_notice: None,
+            restored_report: None,
         }
     }
 
@@ -209,6 +220,12 @@ impl PortedExt {
                 }
             }
         })
+    }
+
+    /// Sends away's prompt `text` (see [`PortedExt::sent_prompts`]); with `trigger_turn` it starts a turn when idle.
+    fn send_prompt(&mut self, cx: &mut Cx<'_>, text: String, trigger_turn: bool) {
+        self.sent_prompts.push(text.clone());
+        cx.effects.push(Effect::SendMessage { text, trigger_turn });
     }
 
     /// The `afk` tool's `execute`. HOST-READ: spidair-ext has no tool hook, so the host calls this itself. `note` is
@@ -299,7 +316,16 @@ impl PortedExt {
     /// is off: there is nothing to keep then. The JSON is camelCase and every field is optional on the way back in, so
     /// the two builds of a restart may differ.
     pub fn carried_state(&self) -> Option<Value> {
-        let st = self.st.as_ref().filter(|s| s.active)?;
+        let Some(st) = self.st.as_ref().filter(|s| s.active) else {
+            // Away is off: nothing of the run is kept, but a report the agent has not had yet must still reach it.
+            let report_notice = self.report_notice.clone()?;
+            let state = Snapshot {
+                away_off: true,
+                report_notice: Some(report_notice),
+                ..Snapshot::default()
+            };
+            return serde_json::to_value(state).ok();
+        };
         let state = Snapshot {
             since: st.since,
             events: st
@@ -318,6 +344,8 @@ impl PortedExt {
                 unchanged: st.engine.stall().unchanged(),
             },
             watchdog: self.wd.clone(),
+            away_off: false,
+            report_notice: self.report_notice.clone(),
         };
         serde_json::to_value(state).ok()
     }
@@ -329,6 +357,11 @@ impl PortedExt {
         let Ok(snapshot) = serde_json::from_value::<Snapshot>(state.clone()) else {
             return;
         };
+        self.report_notice.clone_from(&snapshot.report_notice);
+        self.restored_report.clone_from(&snapshot.report_notice);
+        if snapshot.away_off {
+            return;
+        }
         let events = snapshot
             .events
             .iter()
@@ -512,10 +545,7 @@ impl PortedExt {
         }
         // HOST-READ: ctx.isIdle. The TypeScript falls back to `?? true` when it is absent, so the port takes idle. The
         // steer delivery (deliverAs: "steer") for a busy agent is therefore never sent. Effect::SendMessage has no field.
-        cx.effects.push(Effect::SendMessage {
-            text,
-            trigger_turn: true,
-        });
+        self.send_prompt(cx, text, true);
     }
 
     /// `runWatch(ctx)`: one look at the signals, then a reminder if one is due. While the usage limit holds the run,
@@ -562,7 +592,7 @@ impl PortedExt {
         true
     }
 
-    /// `turnOff(ctx)`: the report text, or `None` when away mode was not on.
+    /// `turnOff(ctx)`: the report text, or `None` when away mode was not on. The report is kept until the agent has it.
     fn turn_off(&mut self, cx: &mut Cx<'_>) -> Option<String> {
         if !self.is_active() {
             return None;
@@ -573,7 +603,13 @@ impl PortedExt {
         let text = report(st, &self.todo, now);
         st.active = false;
         self.hook_active = false;
+        self.report_notice = Some(text.clone());
         self.set_status(cx);
+        // After the status: the effects of the turn-off keep their order.
+        let sent = std::mem::take(&mut self.sent_prompts);
+        if !sent.is_empty() {
+            cx.effects.push(Effect::WithdrawQueued { texts: sent });
+        }
         // HOST-READ: `stopWatchdog()` (the timer). See README.md.
         Some(text)
     }
@@ -604,16 +640,28 @@ impl PortedExt {
                 since,
             ));
         }
+        // A report the restart carried over is sent once, at this session start; a later session start sends nothing.
+        if let Some(text) = self.restored_report.take() {
+            cx.effects.push(Effect::SystemNotice { text });
+        }
         self.set_status(cx);
         Value::Null
     }
 
     /// `pi.on("message_end")`: each reply is read for the notice flood.
     fn message_end(&mut self, event: &HostEvent, cx: &mut Cx<'_>) -> Value {
+        let message = event.payload.get("message").cloned().unwrap_or(Value::Null);
+        // The report is in the conversation once its notice is a message: from then on it is not sent again.
+        if self
+            .report_notice
+            .as_deref()
+            .is_some_and(|text| is_report_notice(&message, text))
+        {
+            self.report_notice = None;
+        }
         if !self.is_active() {
             return Value::Null;
         }
-        let message = event.payload.get("message").cloned().unwrap_or(Value::Null);
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("assistant") {
             let at = self.now();
@@ -694,10 +742,7 @@ impl PortedExt {
         let aborted = js_truthy(event.payload.get("aborted").unwrap_or(&Value::Null));
         let Some(st) = self.st.as_mut() else { return Value::Null };
         if let Some(next) = on_settled(st, &self.todo, at, aborted) {
-            cx.effects.push(Effect::SendMessage {
-                text: next,
-                trigger_turn: true,
-            });
+            self.send_prompt(cx, next, true);
         }
         Value::Null
     }
@@ -717,10 +762,7 @@ impl PortedExt {
                 level: "info".to_string(),
                 message: text.clone(),
             });
-            cx.effects.push(Effect::SendMessage {
-                text,
-                trigger_turn: false,
-            });
+            cx.effects.push(Effect::SystemNotice { text });
         }
         Value::Null
     }
@@ -739,10 +781,7 @@ impl PortedExt {
                 message: notice,
             });
             if let Some(text) = text {
-                cx.effects.push(Effect::SendMessage {
-                    text,
-                    trigger_turn: false,
-                });
+                cx.effects.push(Effect::SystemNotice { text });
             }
             return;
         }
@@ -769,11 +808,15 @@ impl PortedExt {
         } else {
             format!("\nThe user said: {a}")
         };
-        cx.effects.push(Effect::SendMessage {
-            text: format!("{AWAY_RULES}{said}"),
-            trigger_turn: open_items,
-        });
+        self.send_prompt(cx, format!("{AWAY_RULES}{said}"), open_items);
     }
+}
+
+/// The event `Effect::SystemNotice` makes of the away report `text`: a custom message of the notice type with that text.
+fn is_report_notice(message: &Value, text: &str) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("custom")
+        && message.get("customType").and_then(Value::as_str) == Some(SYSTEM_NOTICE_TYPE)
+        && message_text(message) == text
 }
 
 impl Default for PortedExt {
@@ -794,6 +837,10 @@ struct Snapshot {
     resting: bool,
     stall: SnapshotStall,
     watchdog: Watchdog,
+    /// Away was off when the state was carried: only `report_notice` is meaningful then.
+    away_off: bool,
+    /// The away report the agent had not had yet (see [`PortedExt::report_notice`]).
+    report_notice: Option<String>,
 }
 
 /// One event of the report, its kind as a name (see [`EventKind::as_str`]).

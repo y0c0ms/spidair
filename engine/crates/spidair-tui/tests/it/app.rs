@@ -644,6 +644,10 @@ fn todo_end(items: &[(&str, TodoStatus)]) -> AgentEvent {
 
 fn run(agent: &str, status: RunStatus) -> RunNode {
     RunNode {
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
         pid: None,
         id: format!("run-{agent}"),
         parent: None,

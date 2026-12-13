@@ -32,6 +32,8 @@ pub const COMMANDS: &[&str] = &[
     "set_session_name",
     "get_commands",
     "usage",
+    "notice",
+    "budget",
 ];
 
 /// A command read from stdin. Every variant has an optional client `id`, echoed in its response.
@@ -192,6 +194,26 @@ pub enum Command {
         /// Client id.
         id: Option<String>,
     },
+    /// Tell the agent `message` without a turn of its own: a hidden notice (a spidair command, not in Pi). A subagent's
+    /// parent sends its allocation warning this way.
+    Notice {
+        /// Client id.
+        id: Option<String>,
+        /// The notice text.
+        message: String,
+    },
+    /// Set the run's limits to these, at most what its own settings give (a spidair command, not in Pi). A subagent's
+    /// parent sends what its allocation has left for the prompt.
+    Budget {
+        /// Client id.
+        id: Option<String>,
+        /// Most model turns.
+        max_turns: Option<u32>,
+        /// Most tokens.
+        max_tokens: Option<u64>,
+        /// Most dollars.
+        max_cost: Option<f64>,
+    },
 }
 
 /// How a prompt is delivered while the agent streams (Pi's `streamingBehavior`).
@@ -241,7 +263,9 @@ impl Command {
             | Self::NewSession { id, .. }
             | Self::SetSessionName { id, .. }
             | Self::GetCommands { id }
-            | Self::Usage { id } => id,
+            | Self::Usage { id }
+            | Self::Notice { id, .. }
+            | Self::Budget { id, .. } => id,
         };
         id.as_deref()
     }
@@ -253,6 +277,8 @@ impl Command {
             Self::Steer { .. } => "steer",
             Self::FollowUp { .. } => "follow_up",
             Self::Abort { .. } => "abort",
+            Self::Notice { .. } => "notice",
+            Self::Budget { .. } => "budget",
             Self::GetState { .. } => "get_state",
             Self::GetMessages { .. } => "get_messages",
             Self::SetModel { .. } => "set_model",
@@ -422,6 +448,8 @@ mod tests {
             (r#"{"type":"set_session_name","name":"n"}"#, "set_session_name"),
             (r#"{"type":"get_commands"}"#, "get_commands"),
             (r#"{"type":"usage"}"#, "usage"),
+            (r#"{"type":"notice","message":"hi"}"#, "notice"),
+            (r#"{"type":"budget","maxTokens":500}"#, "budget"),
         ];
         assert_eq!(cases.len(), COMMANDS.len());
         for (line, name) in cases {

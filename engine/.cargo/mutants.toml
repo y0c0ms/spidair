@@ -53,4 +53,13 @@ exclude_re = [
     'anthropic\.rs:425:19: replace \+= with -=',
     'anthropic\.rs:425:19: replace \+= with \*=',
     'anthropic\.rs:429:11: replace \+= with \*=',
+    # Child::pid -> 0 and -> 1: kill_group and term_group call killpg(pid), so pid 0 signals the caller's process group and pid 1
+    # group 1. Run under ~/scr/mutate, -> 1 ended the run's PID namespace (the reaper is group 1; 2026-12-13, shard 0/5 at 16:52),
+    # and the shard on GitHub (run 49140739764) still did not finish with -> 1 excluded. -> 0 was caught in that namespace run.
+    'child\.rs:\d+:\d+: replace Child::pid -> u32 with [01]',
+    # next_turn_messages -> Some(vec![]): the run asks for another turn forever, the model is called again and the conversation
+    # grows without end (2026-12-13, local shard 1/3 of spidair-agent: 6 GB in about 5 min, the run's memory cap; on the CI
+    # runner the same growth is a lost shard). Its child process keeps the test's output pipe open after nextest's 60 s
+    # limit, so no per-test timeout ends it. Not run, not counted.
+    'turn\.rs:\d+:\d+: replace next_turn_messages -> Option<Vec<Message>> with Some\(vec!\[\]\)',
 ]
