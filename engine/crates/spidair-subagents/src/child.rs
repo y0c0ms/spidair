@@ -204,6 +204,12 @@ impl Child {
         Ok((child, rx))
     }
 
+    /// Kills the child's process group now, without waiting: the engine is about to `exec` over itself (a restart), so
+    /// nothing may keep writing the session the new engine resumes.
+    pub fn kill_now(&self) {
+        platform::kill_group(self.pid, &self.tree.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
     /// Stops the child: abort, close stdin and wait up to [`STOP_GRACE`] for it to exit; then SIGTERM its process
     /// group, and SIGKILL it after another [`TERM_GRACE`].
     pub async fn stop(&self) {

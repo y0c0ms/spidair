@@ -118,9 +118,8 @@
         "message": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
       },
       {
-        "kind": "send_message",
-        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1.",
-        "trigger_turn": false
+        "kind": "system_notice",
+        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
       }
     ]
   },
@@ -294,9 +293,8 @@
         "message": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
       },
       {
-        "kind": "send_message",
-        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1.",
-        "trigger_turn": false
+        "kind": "system_notice",
+        "text": "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself\nReminders sent to keep going: 1."
       }
     ]
   },
@@ -573,9 +571,8 @@
         "message": "Away mode off (away 1 min, since 22:13 UTC).\nNothing was answered for you."
       },
       {
-        "kind": "send_message",
-        "text": "Away mode off (away 1 min, since 22:13 UTC).\nNothing was answered for you.",
-        "trigger_turn": false
+        "kind": "system_notice",
+        "text": "Away mode off (away 1 min, since 22:13 UTC).\nNothing was answered for you."
       }
     ]
   },
@@ -657,9 +654,8 @@
         "message": "Away mode off (away 0 min, since 22:14 UTC).\nAnswered for you:\n- 22:14 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself"
       },
       {
-        "kind": "send_message",
-        "text": "Away mode off (away 0 min, since 22:14 UTC).\nAnswered for you:\n- 22:14 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself",
-        "trigger_turn": false
+        "kind": "system_notice",
+        "text": "Away mode off (away 0 min, since 22:14 UTC).\nAnswered for you:\n- 22:14 the agent wanted to ask {\"question\":\"x\"}: blocked, it decided itself"
       }
     ]
   },
@@ -797,9 +793,8 @@
         "message": "Away mode off (away 0 min, since 22:14 UTC).\nNothing was answered for you.\nReminders sent to keep going: 1."
       },
       {
-        "kind": "send_message",
-        "text": "Away mode off (away 0 min, since 22:14 UTC).\nNothing was answered for you.\nReminders sent to keep going: 1.",
-        "trigger_turn": false
+        "kind": "system_notice",
+        "text": "Away mode off (away 0 min, since 22:14 UTC).\nNothing was answered for you.\nReminders sent to keep going: 1."
       }
     ]
   },

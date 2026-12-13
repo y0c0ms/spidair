@@ -211,6 +211,17 @@ impl Registry {
     /// last activity, and a reply revives it from its session. A run whose owner is alive belongs to another process and
     /// is left alone; a finished run is not listed. Runs without a record (made before records existed) are left alone.
     pub fn adopt_orphans(&self) {
+        self.adopt(false);
+    }
+
+    /// [`Registry::adopt_orphans`] for an engine a restart started over the previous one (see `RESTARTED_ENV`): the
+    /// runs that process owned are adopted too. An `exec` keeps the pid, so their owner looks alive, and it is this
+    /// process's own predecessor.
+    pub fn adopt_after_restart(&self) {
+        self.adopt(true);
+    }
+
+    fn adopt(&self, restarted: bool) {
         let Ok(entries) = std::fs::read_dir(&self.runs_dir) else {
             return;
         };
@@ -222,7 +233,8 @@ impl Registry {
             else {
                 continue;
             };
-            if record.owner.alive() || entry.file_name().to_str() != Some(record.node.id.as_str()) {
+            let predecessor = restarted && record.owner.pid == std::process::id();
+            if (record.owner.alive() && !predecessor) || entry.file_name().to_str() != Some(record.node.id.as_str()) {
                 continue;
             }
             let output_path = dir.join(OUTPUT_FILE);
@@ -231,10 +243,15 @@ impl Registry {
             if matches!(last, Some(RunStatus::Done | RunStatus::Failed | RunStatus::Stopped)) {
                 continue;
             }
-            let reason = format!(
-                "interrupted: the spidair process that ran it (pid {}) ended before the run did; reply resumes it from its session",
-                record.owner.pid
-            );
+            let reason = if predecessor {
+                "interrupted: the engine restarted while the run was working; reply resumes it from its session"
+                    .to_owned()
+            } else {
+                format!(
+                    "interrupted: the spidair process that ran it (pid {}) ended before the run did; reply resumes it from its session",
+                    record.owner.pid
+                )
+            };
             if last != Some(RunStatus::Interrupted)
                 && let Err(e) = append_section(&output_path, RunStatus::Interrupted, &reason)
             {
@@ -471,6 +488,26 @@ mod tests {
         let fresh = Registry::new(dir.path().join("runs"));
         fresh.adopt_orphans();
         assert!(fresh.get(&node.id).is_none(), "this process owns the run");
+    }
+
+    #[test]
+    fn a_restarted_engine_adopts_the_runs_its_predecessor_owned() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_after_restart();
+        let adopted = fresh.get(&node.id).expect("adopted after the restart");
+        assert_eq!(adopted.status, RunStatus::Interrupted);
+        assert!(
+            adopted.activity.contains("the engine restarted"),
+            "{}",
+            adopted.activity
+        );
+        assert!(
+            adopted.activity.ends_with("reply resumes it from its session"),
+            "{}",
+            adopted.activity
+        );
     }
 
     #[cfg(unix)]

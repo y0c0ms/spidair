@@ -9,13 +9,27 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-13
+- away: an `/afk` note typed while the agent works reaches it at the next tool boundary, not when the turn ends, and a queued away prompt is taken back when the operator is back, so it never turns away mode on again; the queue lists every queued message (#24, engine/afk-note-delivery)
+- rpc: `agent_end` is written after the session file holds the run, so a client that reads the file on that line finds it (no NotFound on the first turn; rpc-agent-end-after-save)
+- subagents: a restart of the engine with subagent runs working no longer loses them: each run is reported interrupted, and a reply resumes it from its session (engine/restart-children)
+- tests: the rpc subagent e2e's leftover-process check counts only its own run's child and the processes that carry its root dir, not every zombie of the shared test process (engine/rpc-subagent-flake-scope)
+- swarm: a print, line or rpc top that opens a Leads session starts its children at the Leads depth, as the TUI does (engine/leads-mode-e2e)
+- gate: the full gate's nextest runs print a PASS line per test in the CI log, so merge-lead's proof check accepts a proof test that is Unix-only (engine/gate-pass-lines)
+- rewind: a checkpoint manifest left empty by a power cut no longer turns `/rewind` off for the rest of the session: the other turns stay restorable (engine/night-checkpoint-empty-manifest)
+- deps: MCP client uses rmcp 3.13.0 (rejects null fields in tool-call parameters; Dependabot #2) (engine/dep-rmcp-3.13)
 - resume list: a session whose first prompt was cut inside a character (a crash, a power cut) shows its next prompt as its label instead of "(no messages)" (engine/night-first-user-label)
 - subagents: a child at the depth limit is told in its prompt that the subagent tool is withheld, so it does the work itself instead of looking for the tool (engine/night-child-withheld-note)
+- subagents: a spawn result says which started children have their subagent tool withheld at the depth limit (engine/night-child-spawn-note)
+- session: a kill during a new session's first turn no longer leaves an empty or torn session file that will not open; the first lines appear whole (engine/night-first-turn-file)
+- models: an Anthropic OAuth request that the server rejects with 401 refreshes the login and is sent once more; the login's expiry is checked against the wall clock, so a laptop that slept refreshes at once (engine/night-oauth-401)
 - away: a bridge notice (gh-bridge, agent-bridge typed into the pane) no longer ends away mode; only the operator's own typed message does (engine/night-away-injected)
+- away: the report that ends away mode reaches the agent as a hidden notice (`Effect::SystemNotice`), not a queued steer: Alt+Up cannot take it back, and a restart carries it until it is sent (engine/night-away-report-effect)
 - rewind: a `/rewind` that a crash or a write error cut short can be run again; the files it already put back are no longer reported as changed outside (engine/night-checkpoint-restore-retry)
+- agent: a request that overflows the context window is compacted and sent again once, with the line `context full: compacted N entries and retried`; a second overflow ends the run with its error; `compaction.modelOverrides.<id>.overflowRetry: false` turns it off for a model (engine/night-overflow-retry)
 - subagents: the depth a spawn may reach follows the session's swarm mode: Simple lets a manager start workers (a manager was given no `subagent` tool before, so `spidair-manager` could not start anything), Leads one level more; `/swarm` and `set_swarm_mode` apply to the children started after the switch; the agent list leaves `subagent` out where its level may not spawn (engine/night-child-subagent-tool)
 - session: a session whose last entry lost its newline (a power cut, a write cut short) resumes with that entry, instead of failing to load its context with "entry … not found"; the next message adds the newline (engine/night-torn-last-entry)
 - models: a local OpenAI-compatible model (llama-swap on the LAN or localhost) gets 15 minutes for its response to start, a cold load and a long prefill; the five-minute silence limit within the response is kept; `responseTimeoutSecs` and `idleTimeoutSecs` in a provider's `compat` set both (engine/night-stall-limits)
+- tests: no change for a user; a kill -9, a compaction and two panes on one session are tested at random points of a turn, on the real binary, for the resume path (engine/night-sessions-scenarios)
 
 ## 2026-12-12
 - models: a Claude request with thinking on a small output limit sends a budget of at least 1024 tokens and below `max_tokens` (or no thinking when the limit has no room for it), and never a `max_tokens` above the model's own limit; the API refused these bodies with a 400 (engine/night-thinking-budget)

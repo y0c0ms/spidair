@@ -183,6 +183,15 @@ impl spidair_rpc::Host for RpcHost {
         })
     }
 
+    fn session_saved(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // A saver that has stopped has nothing more to write: the run's lines go on.
+            if let Some(saver) = &self.saver {
+                let _ = saver.saved().await;
+            }
+        })
+    }
+
     fn new_session(&self) -> BoxFuture<'_, std::result::Result<ServeInfo, String>> {
         Box::pin(async move {
             let Some(saver) = &self.saver else {

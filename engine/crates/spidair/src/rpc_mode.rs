@@ -48,7 +48,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     // The approver of this process: its children start in the mode it has when they are spawned (see `subagents`).
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
     let budget = BudgetLink::new(&config.settings().budget, &args.budget)?;
-    let mut tools =
+    let (mut tools, runner) =
         subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), budget.remaining()).await;
     let ask_rx = if depth_from_env() == 0 {
         let (ask_tx, ask_rx) = mpsc::unbounded_channel();
@@ -88,6 +88,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             edit_baselines: None,
         },
     )?;
+    subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };

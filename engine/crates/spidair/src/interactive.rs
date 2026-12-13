@@ -1176,6 +1176,8 @@ mod tests {
             .iter()
             .filter_map(|m| match m {
                 Message::User(u) => Some(u.content.text()),
+                // A hidden notice reaches the model as user text (`convert_to_llm`), so a request shows it too.
+                Message::Custom(c) => Some(c.content.text()),
                 _ => None,
             })
             .collect()
@@ -2742,8 +2744,8 @@ mod tests {
         }
     }
 
-    /// Controls over `agent` with away mode on: the builtin extension, switched on by `/afk` as the operator would.
-    fn away_controls(agent: Agent) -> (Controls, UnboundedReceiver<UiRequest>) {
+    /// The controls with the builtin away extension hosted and away mode off: what a restarted engine starts with.
+    fn away_hosted(agent: Agent) -> (Controls, UnboundedReceiver<UiRequest>) {
         let (mut controls, requests) = controls(agent, Vec::new());
         let others: Vec<String> = ext_builtin::DEFAULT_ON
             .iter()
@@ -2756,6 +2758,12 @@ mod tests {
             session: None,
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
         };
+        (controls, requests)
+    }
+
+    /// Controls over `agent` with away mode on: the builtin extension, switched on by `/afk` as the operator would.
+    fn away_controls(agent: Agent) -> (Controls, UnboundedReceiver<UiRequest>) {
+        let (controls, requests) = away_hosted(agent);
         controls.ext.command(&controls.agent, "afk", "");
         (controls, requests)
     }
@@ -2786,7 +2794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_steer_or_follow_up_ends_away_mode_once_and_the_report_goes_ahead_of_the_steer() {
+    async fn a_steer_or_follow_up_ends_away_mode_once_and_the_report_reaches_the_agent() {
         let gate = Arc::new(Semaphore::new(0));
         let (started, mut requests) = unbounded_channel();
         let provider = Arc::new(Gated {
@@ -2797,17 +2805,18 @@ mod tests {
         let (controls, mut ui) = away_controls(agent.clone());
         let (tx, rx) = unbounded_channel();
         let command_loop = tokio::spawn(apply_commands(controls, rx));
-        tx.send(AppCommand::Prompt("first".into())).unwrap();
+        tx.send(AppCommand::Continuation("first".into())).unwrap();
+        // The run is going: its first request has the prompt (the report is not due yet: the operator is still away).
         assert_eq!(next_request(&mut requests).await[0], "first");
         // Typed while the run is active: a steer, then a follow-up that waits in the queue.
         tx.send(AppCommand::Steer("steer".into())).unwrap();
         tx.send(AppCommand::FollowUp("later".into())).unwrap();
         gate.add_permits(1);
-        // The report comes right before the steer it precedes (the rules of `/afk` are in the request too).
+        // The report is a hidden notice of the next request, queued behind the steer (the rules of `/afk` are there too).
         let texts = next_request(&mut requests).await;
         let n = texts.len();
-        assert!(texts[n - 2].starts_with("Away mode off"), "{texts:?}");
-        assert_eq!(texts[n - 1], "steer", "{texts:?}");
+        assert_eq!(texts[n - 2], "steer", "{texts:?}");
+        assert!(texts[n - 1].starts_with("Away mode off"), "{texts:?}");
         drop(tx);
         command_loop.await.unwrap();
         // The queued follow-up is delivered in a later run: its delivery does not report again.
@@ -2877,6 +2886,105 @@ mod tests {
             texts.iter().any(|t| t.starts_with("Away mode off")),
             "the agent was not told: {texts:?}"
         );
+    }
+
+    /// Alt+Up while the run is active takes the queued steer back into the editor, and the report stays with the agent:
+    /// the report is no queued message, so it is in the next request.
+    #[tokio::test]
+    async fn alt_up_after_away_ends_leaves_the_report_for_the_agent() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (controls, mut ui) = away_controls(agent.clone());
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::Continuation("the run goes on".into())).unwrap();
+        assert_eq!(next_request(&mut requests).await[0], "the run goes on");
+        // The operator comes back while the run is active: the steer waits in the queue, and the report with it.
+        tx.send(AppCommand::Steer("back".into())).unwrap();
+        tx.send(AppCommand::Dequeue).unwrap();
+        gate.add_permits(1);
+        // Nothing is queued any more, so the run ends after its answer: the report waits in the agent, and no request is
+        // sent for it on its own (a hidden notice starts no turn).
+        tokio::time::timeout(std::time::Duration::from_secs(5), agent.wait_idle())
+            .await
+            .expect("the run did not end");
+        tx.send(AppCommand::Prompt("next".into())).unwrap();
+        let texts = next_request(&mut requests).await;
+        gate.add_permits(10);
+        drop(tx);
+        command_loop.await.unwrap();
+        let shown: Vec<UiRequest> = std::iter::from_fn(|| ui.try_recv().ok()).collect();
+        let restored: Vec<String> = shown
+            .iter()
+            .filter_map(|request| match request {
+                UiRequest::Dequeued(texts) => Some(texts.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let away_off = shown
+            .iter()
+            .filter(|request| matches!(request, UiRequest::Notify { text, .. } if text.contains("Away mode off")))
+            .count();
+        assert_eq!(restored, vec!["back".to_string()], "Alt+Up takes the steer back");
+        assert_eq!(away_off, 1, "the report notice is shown once");
+        let report_at = texts.iter().position(|t| t.starts_with("Away mode off"));
+        assert!(report_at.is_some(), "Alt+Up took the report back: {texts:?}");
+    }
+
+    /// The report that was still waiting when the engine restarted reaches the new engine's agent once: at its session
+    /// start, before the operator's next prompt, and not again after it.
+    #[tokio::test]
+    async fn a_report_pending_across_a_restart_reaches_the_new_agent_once() {
+        // The old engine: away is on, a run is active, and the operator's message ends away mode while it runs.
+        let old_gate = Arc::new(Semaphore::new(0));
+        let (old_started, _old_requests) = unbounded_channel();
+        let old_agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: old_gate.clone(),
+                started: old_started,
+            }),
+            Model::default(),
+        ));
+        let (old, _old_ui) = away_controls(old_agent.clone());
+        old_agent.start(UserMessage::new("the run"));
+        old.ext.emit(
+            &old_agent,
+            EventName::Input,
+            json!({"text": "back", "source": "interactive"}),
+        );
+        let carried = old.ext.host.carried_state();
+        old_gate.add_permits(10);
+        old_agent.wait_idle().await;
+
+        // The new engine: the carried state is restored, the session starts, and then the operator prompts.
+        let new_gate = Arc::new(Semaphore::new(10));
+        let (new_started, mut requests) = unbounded_channel();
+        let new_agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: new_gate,
+                started: new_started,
+            }),
+            Model::default(),
+        ));
+        let (new, _new_ui) = away_hosted(new_agent.clone());
+        new.ext.restore_state(&new_agent, &carried);
+        new.ext.emit(&new_agent, EventName::SessionStart, json!({}));
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(new, rx));
+        tx.send(AppCommand::Prompt("next".into())).unwrap();
+        let texts = next_request(&mut requests).await;
+        drop(tx);
+        command_loop.await.unwrap();
+        new_agent.wait_idle().await;
+        let reports = texts.iter().filter(|t| t.starts_with("Away mode off")).count();
+        assert_eq!(reports, 1, "the report is sent once: {texts:?}");
+        assert_eq!(texts.last().map(String::as_str), Some("next"), "{texts:?}");
     }
 
     /// A gh-bridge notice typed into the pane while away mode is on: it reaches the agent as the message it is, and it
