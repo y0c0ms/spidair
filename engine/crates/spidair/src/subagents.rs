@@ -42,6 +42,12 @@ pub(crate) fn subagent_settings(env: &Env, exe: Option<&Path>) -> Settings {
 
 /// [`subagent_settings`] without the stderr notice: also returns the searched file, when the settings came from it.
 pub(crate) fn subagent_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<PathBuf>) {
+    let (settings, searched) = config_settings_found(env, exe);
+    (settings.with_inherited_limit(), searched)
+}
+
+/// [`subagent_settings_found`] from the config files alone, before the limit a parent passed down (`LIMIT_ENV`).
+fn config_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<PathBuf>) {
     let env_config = env.get("SPIDAIR_CONFIG");
     if env_config.is_some() || discovery::locate(None, exe).is_some() {
         return discovery::settings_found(env_config.as_deref(), exe);

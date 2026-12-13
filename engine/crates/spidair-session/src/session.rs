@@ -155,8 +155,9 @@ fn read_header(path: &Path) -> Result<SessionHeader> {
 
 /// The text of the first user message of the session file `file`, read from its start (see `Session::first_user_text`).
 fn first_user_text_of(file: &mut File) -> Result<Option<String>> {
-    for line in BufReader::new(file).lines() {
-        let Ok(Entry::Message(entry)) = serde_json::from_str::<Entry>(&line?) else {
+    // A line that is not UTF-8 (a write cut inside a character) is garbage, as any line that is not JSON: it is skipped.
+    for line in BufReader::new(file).split(b'\n') {
+        let Ok(Entry::Message(entry)) = serde_json::from_slice::<Entry>(&line?) else {
             continue;
         };
         if let Message::User(user) = entry.message {

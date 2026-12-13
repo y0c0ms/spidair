@@ -258,6 +258,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     }
 
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
+    runner.swarm_leads().store(leads, Ordering::SeqCst);
     let scope = scope::initial(&config.settings().enabled_models, &config.available());
     let state = Arc::new(Mutex::new(Shared {
         footer,
@@ -831,14 +832,18 @@ impl Controls {
         self.refresh_commands();
     }
 
-    /// `/swarm`, `/leads`: stored on the session (see `spidair_session::swarm`). The running agent keeps the subagent
-    /// tools it was started with, so the change takes effect at the next session.
+    /// `/swarm`, `/leads`: stored on the session (see `spidair_session::swarm`) and set on the runner, so the children
+    /// started from now on get the depth limit of this mode. The running agent keeps the subagent tool it was started
+    /// with.
     fn set_swarm(&self, mode: SwarmMode) {
         let leads = mode == SwarmMode::Leads;
         lock_state(&self.state).leads = leads;
+        if let Some(runner) = &self.runner {
+            runner.swarm_leads().store(leads, Ordering::SeqCst);
+        }
         let saved = self.session.as_ref().map(|s| lock(s).set_leads_mode(leads));
         let name = mode.name();
-        let next = "Takes effect at the next session: the running agent's subagent tools were fixed at start.";
+        let next = "Subagents started from now on use its depth limit; the running agent's subagent tool stays.";
         match saved {
             Some(Ok(_)) => self.notify(format!("Swarm mode: {name}. {next}"), Level::Info),
             None => self.notify(
@@ -1023,11 +1028,27 @@ fn operator_text(command: &AppCommand) -> Option<&str> {
     }
 }
 
+/// The start of the notices the operator's bridges type into the pane (`gh-bridge`, `agent-bridge`). They arrive as typed
+/// text, but they are not the operator: an `input` event for them has the source `bridge`, so no `interactive` reader
+/// (away mode's "the user is back") takes them for the operator.
+const BRIDGE_NOTICE_PREFIXES: [&str; 2] = ["[gh-bridge]", "[agent-bridge]"];
+
+/// The `source` of an `input` event for `text`: `bridge` for a bridge's notice, else `interactive` (typed by the operator).
+fn input_source(text: &str) -> &'static str {
+    let text = text.trim_start();
+    if BRIDGE_NOTICE_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
+        "bridge"
+    } else {
+        "interactive"
+    }
+}
+
 /// Applies the UI's commands in order until it quits or closes the channel. An operator message goes to the extensions
 /// first, as Pi's `input` event with `source: "interactive"`: the user typed in the editor, which is what away's "the
-/// user is back" handler reads. That holds whether the agent is idle (a prompt) or running (a steer, a follow-up,
-/// queued and delivered later: the same message, so it is dispatched once, here). A prompt then goes to
-/// `before_agent_start`. A queued steer also reaches the running tool calls (see `Agent::preempt_flag`).
+/// user is back" handler reads (a bridge notice has `source: "bridge"`, see [`input_source`]). That holds whether the
+/// agent is idle (a prompt) or running (a steer, a follow-up, queued and delivered later: the same message, so it is
+/// dispatched once, here). A prompt then goes to `before_agent_start`. A queued steer also reaches the running tool calls
+/// (see `Agent::preempt_flag`).
 async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) {
     while let Some(command) = commands.recv().await {
         // A prompt after a long idle period is first put to the operator (see `cache_idle`); a cancelled one is not sent.
@@ -1040,7 +1061,7 @@ async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppC
             controls.ext.emit(
                 &controls.agent,
                 EventName::Input,
-                json!({"text": text, "source": "interactive"}),
+                json!({"text": text, "source": input_source(text)}),
             );
         }
         if let AppCommand::Prompt(text) = &command {
@@ -1739,7 +1760,7 @@ mod tests {
         assert!(sent.iter().any(|r| matches!(
             r,
             UiRequest::Notify { text, .. } if text.starts_with("Swarm mode: Leads (not saved: this session has no file).")
-                && text.contains("Takes effect at the next session")
+                && text.contains("Subagents started from now on use its depth limit")
         )));
         assert!(
             sent.iter()
@@ -1857,6 +1878,27 @@ mod tests {
         assert_eq!(spidair_config::models_json::subagent(&file, "acme", "one"), None);
     }
 
+    /// `set_swarm_mode` and `/swarm` set the runner's Leads flag: a child started from the top session after a switch
+    /// gets the depth limit of the mode it switched to (a worker one level below a lead may spawn only in Leads mode).
+    #[tokio::test]
+    async fn set_swarm_changes_the_depth_limit_of_the_children_started_after_it() {
+        let (mut controls, _ui) = controls(idle_agent(Model::default()), Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::new(
+            spidair_subagents::settings::Settings::default(),
+            Vec::new(),
+            dir.path().join("runs"),
+            1,
+            None,
+        );
+        controls.runner = Some(Arc::clone(&runner));
+        assert!(!runner.budget().may_spawn(2), "Simple: a depth-2 worker starts nothing");
+        apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
+        assert!(runner.budget().may_spawn(2), "after the switch to Leads the limit is 3");
+        apply(&controls, AppCommand::SetSwarm(SwarmMode::Simple)).await;
+        assert!(!runner.budget().may_spawn(2), "and back to Simple it is 2 again");
+    }
+
     #[tokio::test]
     async fn set_swarm_is_stored_on_the_session_and_takes_effect_at_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1893,7 +1935,7 @@ mod tests {
         let sent = drain(&mut requests);
         assert!(sent.iter().any(|r| matches!(
             r,
-            UiRequest::Notify { text, .. } if text.starts_with("Swarm mode: Leads.") && text.contains("next session")
+            UiRequest::Notify { text, .. } if text.starts_with("Swarm mode: Leads.") && text.contains("Subagents started from now on")
         )));
     }
 
@@ -2774,6 +2816,156 @@ mod tests {
             .await
             .expect("the run did not end");
         assert_eq!(away_off_notices(&mut ui), 1);
+    }
+
+    /// After a restart that carried away mode over, an operator's message ends away mode, and the agent is told so: the
+    /// report is in the request that carries the message (the first request of the new engine's run).
+    #[tokio::test]
+    async fn after_a_restart_a_typed_message_ends_away_mode_and_the_agent_is_told() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (old, _old_ui) = away_controls(agent.clone());
+        let carried = old.ext.host.carried_state();
+        let (controls, mut ui) = away_controls(agent.clone());
+        controls.ext.restore_state(&agent, &carried);
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::Prompt("back".into())).unwrap();
+        let texts = next_request(&mut requests).await;
+        gate.add_permits(10);
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(away_off_notices(&mut ui), 1);
+        assert!(
+            texts.iter().any(|t| t.starts_with("Away mode off")),
+            "the agent was not told: {texts:?}"
+        );
+    }
+
+    /// The restart's continuation run is still going when the operator's message arrives: the message is a steer.
+    #[tokio::test]
+    async fn after_a_restart_a_steer_during_the_continuation_ends_away_mode_and_the_agent_is_told() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (old, _old_ui) = away_controls(agent.clone());
+        let carried = old.ext.host.carried_state();
+        let (controls, mut ui) = away_controls(agent.clone());
+        controls.ext.restore_state(&agent, &carried);
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::Continuation("the engine restarted".into()))
+            .unwrap();
+        assert_eq!(next_request(&mut requests).await[0], "the engine restarted");
+        tx.send(AppCommand::Steer("back".into())).unwrap();
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        gate.add_permits(10);
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(away_off_notices(&mut ui), 1);
+        assert!(
+            texts.iter().any(|t| t.starts_with("Away mode off")),
+            "the agent was not told: {texts:?}"
+        );
+    }
+
+    /// A gh-bridge notice typed into the pane while away mode is on: it reaches the agent as the message it is, and it
+    /// ends nothing (no away-off report, away stays on for the next typed message).
+    #[tokio::test]
+    async fn a_gh_bridge_notice_does_not_end_away_mode() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (controls, mut ui) = away_controls(agent.clone());
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::Prompt(
+            "[gh-bridge] 2 new on GitHub y0c0ms/spidair-private".into(),
+        ))
+        .unwrap();
+        let texts = next_request(&mut requests).await;
+        gate.add_permits(10);
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(away_off_notices(&mut ui), 0, "a notice ended away mode");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "[gh-bridge] 2 new on GitHub y0c0ms/spidair-private"),
+            "the agent gets the notice: {texts:?}"
+        );
+    }
+
+    /// An agent-bridge notice typed while the agent runs (a steer): the same rule as a prompt.
+    #[tokio::test]
+    async fn an_agent_bridge_notice_steered_into_a_run_does_not_end_away_mode() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (controls, mut ui) = away_controls(agent.clone());
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::Continuation("the run goes on".into())).unwrap();
+        assert_eq!(next_request(&mut requests).await[0], "the run goes on");
+        tx.send(AppCommand::Steer("[agent-bridge] 1 new from the work PC".into()))
+            .unwrap();
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        gate.add_permits(10);
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(away_off_notices(&mut ui), 0, "a notice ended away mode");
+        assert!(
+            texts.iter().any(|t| t == "[agent-bridge] 1 new from the work PC"),
+            "{texts:?}"
+        );
+    }
+
+    /// A typed message still ends away mode, and a bridge notice that follows it finds away mode off, not on.
+    #[tokio::test]
+    async fn the_operator_still_ends_away_mode_and_a_later_notice_changes_nothing() {
+        let agent = Agent::new(AgentConfig::new(Arc::new(answering_provider()), Model::default()));
+        let (controls, mut ui) = away_controls(agent.clone());
+        let (tx, rx) = unbounded_channel();
+        tx.send(AppCommand::Prompt("back".into())).unwrap();
+        tx.send(AppCommand::Prompt("[gh-bridge] 1 new on GitHub".into()))
+            .unwrap();
+        drop(tx);
+        apply_commands(controls, rx).await;
+        agent.wait_idle().await;
+        assert_eq!(away_off_notices(&mut ui), 1);
+    }
+
+    /// A job result or a subagent result is delivered to the agent by the agent itself, not typed: it raises no `input`
+    /// event, so it ends no away mode.
+    #[tokio::test]
+    async fn a_job_or_child_result_does_not_end_away_mode() {
+        let agent = Agent::new(AgentConfig::new(Arc::new(answering_provider()), Model::default()));
+        let (controls, mut ui) = away_controls(agent.clone());
+        agent.start(UserMessage::new("[job] build finished (job-1)"));
+        agent.wait_idle().await;
+        controls
+            .ext
+            .emit(&agent, EventName::AgentSettled, json!({"aborted": false}));
+        assert_eq!(away_off_notices(&mut ui), 0);
     }
 
     #[tokio::test]

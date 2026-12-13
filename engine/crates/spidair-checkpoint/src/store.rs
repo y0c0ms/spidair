@@ -186,8 +186,9 @@ impl Checkpoints {
             }
         }
         let mut report = RestoreReport::default();
-        for key in targets.keys() {
-            if self.changed_outside(key)? {
+        for (key, target) in &targets {
+            // A file already at its target was put there by a restore that was cut short: it is not a conflict.
+            if self.changed_outside(key)? && !self.at_target(key, target.as_deref())? {
                 report.conflicts.push(key.clone());
             }
         }
@@ -207,6 +208,11 @@ impl Checkpoints {
             self.prune_blobs()?;
         }
         Ok(report)
+    }
+
+    /// Whether `key` holds `target` (a blob hash, or `None` for a missing file) already.
+    fn at_target(&self, key: &str, target: Option<&str>) -> Result<bool> {
+        Ok(blob::hash_file(&self.abs(key))?.as_deref() == target)
     }
 
     /// Whether `key` changed since the last turn that touched it finished (someone else edited it).

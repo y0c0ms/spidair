@@ -8,6 +8,15 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-13
+- resume list: a session whose first prompt was cut inside a character (a crash, a power cut) shows its next prompt as its label instead of "(no messages)" (engine/night-first-user-label)
+- subagents: a child at the depth limit is told in its prompt that the subagent tool is withheld, so it does the work itself instead of looking for the tool (engine/night-child-withheld-note)
+- away: a bridge notice (gh-bridge, agent-bridge typed into the pane) no longer ends away mode; only the operator's own typed message does (engine/night-away-injected)
+- rewind: a `/rewind` that a crash or a write error cut short can be run again; the files it already put back are no longer reported as changed outside (engine/night-checkpoint-restore-retry)
+- subagents: the depth a spawn may reach follows the session's swarm mode: Simple lets a manager start workers (a manager was given no `subagent` tool before, so `spidair-manager` could not start anything), Leads one level more; `/swarm` and `set_swarm_mode` apply to the children started after the switch; the agent list leaves `subagent` out where its level may not spawn (engine/night-child-subagent-tool)
+- session: a session whose last entry lost its newline (a power cut, a write cut short) resumes with that entry, instead of failing to load its context with "entry … not found"; the next message adds the newline (engine/night-torn-last-entry)
+- models: a local OpenAI-compatible model (llama-swap on the LAN or localhost) gets 15 minutes for its response to start, a cold load and a long prefill; the five-minute silence limit within the response is kept; `responseTimeoutSecs` and `idleTimeoutSecs` in a provider's `compat` set both (engine/night-stall-limits)
+
 ## 2026-12-12
 - models: a Claude request with thinking on a small output limit sends a budget of at least 1024 tokens and below `max_tokens` (or no thinking when the limit has no room for it), and never a `max_tokens` above the model's own limit; the API refused these bodies with a 400 (engine/night-thinking-budget)
 - models: a model request that goes silent for five minutes (no response, or no bytes) ends as a stall the run can report and the operator can resend, instead of waiting forever; a stalled connect is retried (engine/night-stream-stall)

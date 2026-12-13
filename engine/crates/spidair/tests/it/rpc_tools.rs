@@ -202,9 +202,10 @@ async fn a_lead_mode_child_is_not_offered_ask_user_question_either() {
 }
 
 #[tokio::test]
-async fn child_at_the_flat_limit_offers_contact_supervisor_and_not_subagent() {
+async fn child_at_the_simple_limit_offers_contact_supervisor_and_not_subagent() {
     let env = Env::new().await;
-    let tools = env.request_tools(&[], &[("SPIDAIR_SUBAGENT_DEPTH", "1")]).await;
+    // Simple mode: depth 1 may spawn (a manager); depth 2 is the limit (a worker).
+    let tools = env.request_tools(&[], &[("SPIDAIR_SUBAGENT_DEPTH", "2")]).await;
     assert!(tools.contains(&"contact_supervisor".to_owned()), "{tools:?}");
     assert!(!tools.contains(&"subagent".to_owned()), "{tools:?}");
 }
@@ -227,7 +228,7 @@ async fn lead_mode_child_may_spawn_at_depth_one() {
 async fn subagent_in_tools_is_accepted_and_offers_nothing_at_the_limit() {
     let env = Env::new().await;
     let tools = env
-        .request_tools(&["--tools", "read,subagent"], &[("SPIDAIR_SUBAGENT_DEPTH", "1")])
+        .request_tools(&["--tools", "read,subagent"], &[("SPIDAIR_SUBAGENT_DEPTH", "2")])
         .await;
     assert_eq!(
         tools,

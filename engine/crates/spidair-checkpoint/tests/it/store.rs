@@ -130,6 +130,29 @@ fn external_edit_is_a_conflict_until_forced() {
     assert_eq!(fx.read("c.txt"), None);
 }
 
+/// A restore writes its files one at a time and ends the turns only when all are written, so a restore cut short leaves
+/// some files at their targets and the turns still there. Running the same restore again must not report those files
+/// as changed outside: they are at their targets already.
+#[test]
+fn a_restore_cut_short_is_run_again_without_a_conflict() {
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    // The state an interrupted `restore(2)` leaves: a.txt written to its target (turn 2's before-state), the rest not.
+    fx.write("a.txt", "one-1");
+
+    let report = cp.restore(2, false).expect("restore 2 again");
+    assert_eq!(
+        report.conflicts,
+        Vec::<String>::new(),
+        "a file at its target is not a conflict"
+    );
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert_eq!(fx.read("a.txt").as_deref(), Some("one-1"));
+    assert_eq!(fx.read("b.txt").as_deref(), Some("two"), "turn 3's file is restored");
+    assert_eq!(fx.read("c.txt"), None, "turn 2's created file is deleted");
+    assert_eq!(cp.list().len(), 1, "the restored turns are dropped");
+}
+
 #[test]
 fn restore_of_a_created_file_deletes_it() {
     let fx = Fixture::new();

@@ -411,6 +411,17 @@ pub(crate) fn compat_str<'a>(model: &'a Model, key: &str) -> Option<&'a str> {
     model.compat.as_ref()?.get(key)?.as_str()
 }
 
+/// A `compat` duration of the model in whole seconds, when set above zero.
+pub(crate) fn compat_secs(model: &Model, key: &str) -> Option<std::time::Duration> {
+    model
+        .compat
+        .as_ref()?
+        .get(key)?
+        .as_u64()
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
