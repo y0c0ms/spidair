@@ -1,5 +1,7 @@
 //! Core tools: read, bash, edit, write, grep, find, ls.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod bash;
 mod edit;
 mod edit_diff;

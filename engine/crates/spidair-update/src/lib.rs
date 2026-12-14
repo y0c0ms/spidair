@@ -21,6 +21,8 @@
 //! the signature (FIPS 204; the `ml-dsa` crate is not independently audited, which is stated here and in
 //! `docs/engine/UPDATE.md`) and SHA-384 for the digest.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod archive;
 mod client;
 mod config;

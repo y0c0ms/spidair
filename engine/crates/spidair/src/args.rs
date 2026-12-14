@@ -128,6 +128,10 @@ pub(crate) struct Args {
     /// the mode (see `profile.rs`). Not a flag.
     #[arg(skip)]
     pub(crate) profile: Option<String>,
+    /// The notice the interactive start shows when the session's recorded folder does not exist, so the run stayed in this
+    /// one. Set by `session_folder::enter`, not a flag.
+    #[arg(skip)]
+    pub(crate) folder_notice: Option<String>,
     /// Turn, token and cost budgets.
     #[command(flatten)]
     pub(crate) budget: BudgetFlags,

@@ -1,6 +1,8 @@
 //! Headless JSONL RPC mode for spidair: commands on stdin, responses and events on stdout, one JSON object per line,
 //! following Pi's RPC protocol (`--mode rpc`) so existing clients (the subagent runner, editors) work unchanged.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod events;
 pub mod notice;
 pub mod protocol;

@@ -183,3 +183,31 @@ fn debug_and_summaries_never_show_a_key() {
     assert!(shown.contains("Secret(***)"));
     assert_eq!(Found::NotInstalled.summary(), "not installed");
 }
+
+/// Windows PowerShell 5.1 writes UTF-16LE with a byte order mark (`Out-File`, `>`): the same two files read the same.
+#[test]
+fn a_utf16_auth_and_models_file_from_powershell_reads_like_utf8() {
+    let t = tempfile::tempdir().unwrap();
+    let d = agent(t.path());
+    let utf16le = |text: &str| -> Vec<u8> {
+        [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    };
+    let auth = format!(r#"{{"openai":{{"type":"api_key","key":"{KEY}"}}}}"#);
+    fs::write(d.join("auth.json"), utf16le(&auth)).unwrap();
+    let models =
+        r#"{"providers":{"local":{"baseUrl":"http://localhost:1/v1","apiKey":"$LOCAL_KEY","models":[{"id":"m"}]}}}"#;
+    fs::write(d.join("models.json"), utf16le(models)).unwrap();
+    let h = pi(&paths(t.path()));
+    let row = |id: &str| {
+        h.rows
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("{id}: {:?}", h.rows))
+    };
+    assert_eq!(row("openai").key, Some(Secret(KEY.into())));
+    let endpoint = row("local").endpoint.as_ref().expect("the local endpoint");
+    assert_eq!(endpoint.base_url, "http://localhost:1/v1");
+}

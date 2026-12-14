@@ -212,6 +212,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             bust: bust.clone(),
             cache_stats: cache_stats.clone(),
             edit_baselines: Some(Arc::new(EditBaselineHook::new(baselines.clone(), cwd.clone()))),
+            notify: Some(notice_notifier(ui_tx.clone())),
         },
     )?;
     let _ = bust_agent.set(agent.clone());
@@ -249,6 +250,14 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
     report_problems(&ui_tx, config.dir().path(), &problems);
+    if let Some(text) = &args.folder_notice {
+        ui_tx
+            .send(UiRequest::Notify {
+                text: text.clone(),
+                level: Level::Info,
+            })
+            .ok();
+    }
     ext.set_session(session.as_ref());
     ext.set_agent_model(&agent);
     ext.emit(&agent, EventName::SessionStart, json!({}));
@@ -395,7 +404,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     .await;
     // The app dropped its command sender on return: the command loop ends once it has taken the last commands.
     if let Err(e) = commands.await {
-        eprintln!("spidair: command loop stopped: {e}");
+        crate::ext_host::log_line(&format!("command loop stopped: {e}"));
     }
     // The operator quit (a successful restart execs inside `App::run`, so it never reaches this line): herdr releases
     // the pane and its pane file is removed (the herdr port acts on `reason: "quit"` only).
@@ -407,10 +416,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     stop_runs_tx.send(()).ok();
     stop_asks_tx.send(()).ok();
     if let Err(e) = relaying.await {
-        eprintln!("spidair: event relay stopped: {e}");
+        crate::ext_host::log_line(&format!("event relay stopped: {e}"));
     }
     if let Err(e) = showing.await {
-        eprintln!("spidair: run panel stopped: {e}");
+        crate::ext_host::log_line(&format!("run panel stopped: {e}"));
     }
     ui?;
     Ok(stop_code.load(Ordering::SeqCst))
@@ -484,6 +493,17 @@ async fn runner_and_tools(
     };
     tools.extend(mcp.tools);
     (runner, tools, problems, bundles)
+}
+
+/// The agent's notices on the screen: an info notice that fades (see `spidair_agent::AgentConfig::notify`).
+fn notice_notifier(ui: UnboundedSender<UiRequest>) -> spidair_agent::Notifier {
+    Arc::new(move |text: &str| {
+        ui.send(UiRequest::Notify {
+            text: text.to_owned(),
+            level: Level::Info,
+        })
+        .ok();
+    })
 }
 
 /// The problems of the agent definitions, in the log and as warnings on the screen: the terminal is the UI's from the
@@ -2114,8 +2134,62 @@ mod tests {
             notices(&drain(&mut ui)),
             [
                 ("Already in this session.".to_owned(), Level::Info),
-                ("No session nope in this directory.".to_owned(), Level::Error),
+                (
+                    "Session not opened: session: no session with id nope".to_owned(),
+                    Level::Error
+                ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_whose_folder_is_gone_opens_here_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-project");
+        let mut old = Session::create(dir.path(), &gone).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(crate::session_folder::gone_notice(&gone), Level::Info)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_in_another_existing_folder_says_how_to_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        let mut old = Session::create(dir.path(), &there).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_ne!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session is not opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                format!(
+                    "The session is in {}; open it with: spidair --session {old_id}",
+                    there.display()
+                ),
+                Level::Info
+            )]
         );
     }
 

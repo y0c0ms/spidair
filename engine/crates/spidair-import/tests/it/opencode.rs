@@ -15,6 +15,8 @@ fn linux(home: &Path) -> Paths {
     Paths::from_env(&|k| (k == "HOME").then(|| home.clone()), false)
 }
 
+/// A Windows profile at `home` (a real drive path only on Windows, where the Windows CI job runs this).
+#[cfg(windows)]
 fn windows(home: &Path) -> Paths {
     let home = home.display().to_string();
     Paths::from_env(
@@ -133,11 +135,11 @@ fn linux_files_become_rows() {
     assert_eq!(h.counts().summary(), "2 keys, 4 endpoints, 1 sign-in");
 }
 
+#[cfg(windows)]
 #[test]
 fn windows_rules_read_appdata_dirs() {
     let t = tempfile::tempdir().unwrap();
-    // The Windows rules join with `\`; on a Linux host that is part of a file name inside the base dir, so build the
-    // paths with the same rules the reader uses.
+    // The reader's own joins build the paths (the same rules it uses), so the files are where it looks.
     let p = windows(t.path());
     let local = p.localappdata.clone().unwrap();
     let roaming = p.appdata.clone().unwrap();

@@ -8,6 +8,8 @@
 //! Herdr commands are `Effect::RunProcess` (the host runs them in push order). The `setTimeout` of the trailing
 //! metadata report is `tick()`: the host calls it about once a second. Pane files are written by `platform.rs`.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod agents;
 mod platform;
 mod reporter;

@@ -16,6 +16,7 @@
 //! refusal is recorded ([`MockAnthropic::cache_violations`]), and dropping the mock with one fails the test.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -85,6 +86,10 @@ struct State {
     sessions: HashMap<String, Earlier>,
     /// The busts the test declared, in order; each is consumed by the next request that has an earlier one in its session.
     declared: VecDeque<String>,
+    /// The engine's log, when the test takes the busts the engine announces in it (see [`MockAnthropic::accept_announced_busts`]).
+    announced_in: Option<PathBuf>,
+    /// The announcements accepted so far.
+    announcements_used: usize,
     /// The invariant violations refused so far, as the 400 message names them.
     violations: Vec<String>,
     /// What the mock reported as reused and as freshly written tokens, per request.
@@ -99,6 +104,28 @@ fn session_key(headers: &[(String, String)]) -> String {
         .find(|(name, _)| name == "x-session-affinity" || name == "x-session-id")
         .map(|(_, value)| value.clone())
         .unwrap_or_default()
+}
+
+/// The text the engine prints for each prompt-cache bust it reports (`spidair-provider`'s cache warning).
+const BUST_WARNING: &str = "Prompt cache will be busted";
+
+/// Whether `log` has a bust announcement after the `used` ones already accepted.
+fn has_unused_announcement(log: &str, used: usize) -> bool {
+    log.matches(BUST_WARNING).count() > used
+}
+
+/// Accepts the next announced bust of the engine's log at `log`, if there is one; false otherwise.
+fn announced_bust(log: Option<&Path>, used: &mut usize) -> bool {
+    let Some(log) = log else {
+        return false;
+    };
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    if has_unused_announcement(&text, *used) {
+        *used += 1;
+        true
+    } else {
+        false
+    }
 }
 
 /// About four characters per token, as the engine estimates.
@@ -142,7 +169,11 @@ impl State {
             Some(earlier) => {
                 let declared = self.declared.pop_front().is_some();
                 match cache_invariant::check_pair(earlier.number, &earlier.body, number, &body) {
-                    Err(why) if !declared => Err(why),
+                    Err(why)
+                        if !declared && !announced_bust(self.announced_in.as_deref(), &mut self.announcements_used) =>
+                    {
+                        Err(why)
+                    }
                     _ => Ok(()),
                 }
             }
@@ -244,6 +275,11 @@ impl MockAnthropic {
         self.lock().requests.clone()
     }
 
+    /// The number of requests served so far (answered or refused).
+    pub fn request_count(&self) -> usize {
+        self.lock().requests.len()
+    }
+
     /// The headers of each request, in order; names are lowercased, values trimmed.
     pub fn headers(&self) -> Vec<Vec<(String, String)>> {
         self.lock().headers.clone()
@@ -271,6 +307,13 @@ impl MockAnthropic {
     /// after the last request of the previous conversation and before the first one of the new conversation.
     pub fn new_session(&self) {
         self.lock().declared.push_back("a new conversation".to_owned());
+    }
+
+    /// Takes each bust the engine announces in its log (`spidair.log`: the "Prompt cache will be busted" warning it prints
+    /// before the busted request) as declared, as [`MockAnthropic::expect_bust`] does. A bust the log does not announce still
+    /// fails: the test checks that the engine reports every bust it causes.
+    pub fn accept_announced_busts(&self, log: PathBuf) {
+        self.lock().announced_in = Some(log);
     }
 
     /// The prompt-cache violations refused so far, in order: each names the request, the message, the block and the first
@@ -553,4 +596,17 @@ fn message_end(stop_reason: &str) -> Vec<String> {
         ),
         event("message_stop", &json!({"type": "message_stop"})),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announced_busts_are_used_one_each() {
+        let log = "spidair: cache bust: Prompt cache will be busted: message 8 of 15 changed\nspidair: request refused (400)\n";
+        assert!(has_unused_announcement(log, 0));
+        assert!(!has_unused_announcement(log, 1));
+        assert!(!has_unused_announcement("spidair: start 0.2.5\n", 0));
+    }
 }

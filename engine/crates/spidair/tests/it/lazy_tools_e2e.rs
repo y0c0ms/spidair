@@ -26,7 +26,7 @@ const MODEL: &str = "claude-haiku-5-5";
 ///
 /// `codex_answer` is not here: it needs an `openai-codex` login in the agent `auth.json`, and these tests' agent dir
 /// has none, so the engine does not offer it at all (see `codex_answer_is_offered_only_with_its_login`).
-const WEB: [&str; 3] = ["web_search", "fetch_content", "get_search_content"];
+const WEB: [&str; 4] = ["web_search", "fetch_content", "get_search_content", "source_check"];
 
 /// The operator's pre-split baseline: the token cost (bytes / 4) of the schemas the same first request carried on
 /// `origin/main`, measured in `crates/spidair/src/setup.rs::schema_size_of_the_eager_set_before_and_after` (the
@@ -284,12 +284,14 @@ async fn a_bare_web_in_the_prompt_loads_the_web_bundle() {
     );
     // The bundle's tools in the order the engine declares them (its definition order, which is what Node's
     // `bundleTools` produces too: it filters the installed list, it does not reorder by the bundle table).
-    // A gemini build installs `gemini_answer` as well, declared after the search tools; `codex_answer` needs the
-    // `openai-codex` login this agent dir does not have, so the web bundle does not carry it (see [`WEB`]).
+    // `source_check` is registered with the search tools, after them. A gemini build installs `gemini_answer` as well,
+    // declared last; `codex_answer` needs the `openai-codex` login this agent dir does not have, so the web bundle does
+    // not carry it (see [`WEB`]).
     let mut expected: Vec<String> = vec![
         "web_search".to_owned(),
         "fetch_content".to_owned(),
         "get_search_content".to_owned(),
+        "source_check".to_owned(),
     ];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer".to_owned());

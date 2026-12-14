@@ -12,4 +12,5 @@ workspace = true
 
 [dependencies]
 reqwest.workspace = true
+spidair-types.workspace = true
 webpki-root-certs.workspace = true

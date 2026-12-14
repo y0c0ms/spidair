@@ -446,3 +446,102 @@ async fn handoff_survives_a_dropped_caller() {
     assert_eq!(settle(&pool, 1).await, (1, 1, 0), "(free tabs, permits, withheld)");
     pool.shutdown().await;
 }
+
+/// Whether `pid` is a live process (a zombie has ended, so it does not count).
+#[cfg(target_os = "linux")]
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state != "Z")
+    })
+}
+
+/// The browser's process tree now: its root and every helper Chrome started (the GPU and zygote processes, the renderers).
+#[cfg(target_os = "linux")]
+async fn running_tree(pool: &GeminiPool) -> Vec<u32> {
+    let root = pool
+        .inner
+        .run
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|r| r.session.pid)
+        .expect("the warmed browser runs");
+    spidair_proctree::tree_pids(root)
+}
+
+/// The processes of `tree` still alive after up to ten seconds for them to end.
+#[cfg(target_os = "linux")]
+async fn leftovers(tree: &[u32]) -> Vec<u32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: Vec<u32> = tree.iter().copied().filter(|pid| alive(*pid)).collect();
+        if left.is_empty() || Instant::now() > deadline {
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_leaves_no_browser_process() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    let tree = running_tree(&pool).await;
+    assert!(tree.len() > 1, "Chrome's helper processes run under the root: {tree:?}");
+    pool.shutdown().await;
+    assert_eq!(
+        leftovers(&tree).await,
+        Vec::<u32>::new(),
+        "processes left after shutdown"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropped_pool_leaves_no_browser_process() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    let tree = running_tree(&pool).await;
+    assert!(tree.len() > 1, "Chrome's helper processes run under the root: {tree:?}");
+    drop(pool);
+    assert_eq!(
+        leftovers(&tree).await,
+        Vec::<u32>::new(),
+        "processes left after the pool was dropped"
+    );
+}
+
+/// The engine exits without dropping its pool (a process exit runs no destructors): the browser stays up until the
+/// exit path ends it by its root, and then none of its processes is left.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[expect(
+    clippy::mem_forget,
+    reason = "the exit runs no destructors: the pool is left undropped, as a process exit leaves it"
+)]
+async fn a_pool_never_dropped_is_ended_at_exit() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    pool.warm().await.unwrap();
+    let tree = running_tree(&pool).await;
+    let root = tree[0];
+    std::mem::forget(pool);
+    assert!(
+        alive(root),
+        "the browser is still running when its pool is never dropped"
+    );
+    browser::stop_root(root);
+    assert_eq!(
+        leftovers(&tree).await,
+        Vec::<u32>::new(),
+        "processes left after the exit"
+    );
+}

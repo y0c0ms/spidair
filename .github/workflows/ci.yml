@@ -519,6 +519,49 @@ jobs:
         working-directory: engine
         run: cargo machete
 
+  fuzz-smoke:
+    name: fuzz smoke (5 targets, 60 s each)
+    # The five cargo-fuzz targets of engine/fuzz (docs/engine/FUZZING.md), in parallel with the test jobs: a crash input fails the
+    # run and is uploaded. The long run is nightly.yml (fuzz-long).
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine/fuzz
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: build the targets
+        working-directory: engine/fuzz
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+      - name: each target for 60 s, from its seeds (the corpus is not kept between runs)
+        working-directory: engine/fuzz
+        run: |
+          set -eu
+          for t in session_jsonl guard_command markdown_wrap sse_stream config_settings; do
+            mkdir -p "corpus/$t"
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60 -print_final_stats=1
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: engine/fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
   knowledge:
     name: knowledge bundle (OKF lint, one Crate concept per crate, STALE warnings)
     runs-on: ubuntu-24.04
@@ -547,7 +590,7 @@ jobs:
   required-checks:
     name: required checks
     if: always()
-    needs: [changes, lint, security, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete, knowledge]
+    needs: [changes, lint, security, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete, fuzz-smoke, knowledge]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

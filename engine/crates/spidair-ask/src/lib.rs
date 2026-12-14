@@ -2,6 +2,8 @@
 //! and the tool that hands questionnaires to a host (the TUI or RPC side) over a channel. Behaviour follows the
 //! operator's Node harness (`@juicesharp/rpiv-ask-user-question`).
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod format;
 mod model;
 mod params;

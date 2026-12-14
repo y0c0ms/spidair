@@ -20,6 +20,8 @@ use crate::cmd_session::Branch;
 use crate::compact_host::lock;
 use crate::footer_data;
 use crate::resume_host;
+use crate::session_folder::{Folder, folder_for, gone_notice};
+use crate::session_lookup;
 
 impl Controls {
     /// A new session file for this directory, started on the agent's model and thinking level.
@@ -140,8 +142,9 @@ impl Controls {
         self.notify(branch.notice, Level::Info);
     }
 
-    /// `/resume`: the session `id` of this directory replaces the conversation, as Pi's `switchSession`. Its model and
-    /// thinking level come back with it.
+    /// `/resume`: the session `id` of any folder under the store replaces the conversation, as Pi's `switchSession`. Its
+    /// model and thinking level come back with it. A session recorded in another folder moves the engine there (see
+    /// [`Controls::switch_to`]).
     pub(super) async fn resume(&self, id: &str) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -149,11 +152,19 @@ impl Controls {
         if lock(shared).id() == id {
             return self.notify("Already in this session.".into(), Level::Info);
         }
-        match self.sessions_dir.as_deref().map(|dir| Session::find(dir, id)) {
-            Some(Ok(Some(path))) => self.switch_to(&path).await,
-            Some(Ok(None)) | None => self.notify(format!("No session {id} in this directory."), Level::Error),
-            Some(Err(e)) => self.notify(format!("Session not opened: {e}"), Level::Error),
+        match self.find_session(id) {
+            Ok(path) => self.switch_to(&path).await,
+            Err(e) => self.notify(format!("Session not opened: {e}"), Level::Error),
         }
+    }
+
+    /// The file of the session `id`: this folder's sessions first, then every folder's (the start's own search).
+    fn find_session(&self, id: &str) -> Result<PathBuf> {
+        let dir = self
+            .sessions_dir
+            .as_deref()
+            .ok_or_else(|| Error::Session("the session directory is unknown".into()))?;
+        session_lookup::find(dir, &self.agent_dir.join("sessions"), id)
     }
 
     /// The session file at `path` replaces the conversation, as `/resume` does (a sesync session imported from the
@@ -172,7 +183,9 @@ impl Controls {
     }
 
     /// Opens the session file at `path` and makes it the current session: its conversation is shown, its model and
-    /// thinking level come back, and the agent follows it.
+    /// thinking level come back, and the agent follows it. A session that records another folder which exists is not
+    /// opened here: one notice names that folder and the `spidair --session` that opens the session there. One whose
+    /// recorded folder is gone opens here, and the one notice says so.
     pub(super) async fn switch_to(&self, path: &Path) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -182,6 +195,20 @@ impl Controls {
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
         self.settle().await;
+        let gone = match folder_for(session.cwd(), &self.cwd) {
+            Folder::Here => None,
+            Folder::Enter(folder) => {
+                return self.notify(
+                    format!(
+                        "The session is in {}; open it with: spidair --session {}",
+                        folder.display(),
+                        session.id()
+                    ),
+                    Level::Info,
+                );
+            }
+            Folder::Gone(folder) => Some(folder),
+        };
         let context = match session.build_context() {
             Ok(context) => context,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
@@ -197,7 +224,10 @@ impl Controls {
         self.show_conversation(&context.messages, Vec::new());
         let branch = lock(shared).path_entries().unwrap_or_default();
         crate::cmd_session::replay(branch, true, &self.ui);
-        self.notify("Resumed session.".into(), Level::Info);
+        match gone {
+            Some(folder) => self.notify(gone_notice(&folder), Level::Info),
+            None => self.notify("Resumed session.".into(), Level::Info),
+        }
     }
 
     /// Model and thinking level of a resumed conversation (Pi restores them with the session). A model that cannot

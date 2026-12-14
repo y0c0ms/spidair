@@ -229,7 +229,7 @@ fn mark_text(m: &mut Value, cc: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::openai::compat;
-    use spidair_types::{Model, ToolResultMessage};
+    use spidair_types::{Model, StopReason, ThinkingContent, ToolCall, ToolResultMessage, UserMessage};
 
     fn text_block(text: &str) -> ContentBlock {
         serde_json::from_value(json!({"type": "text", "text": text})).unwrap()
@@ -353,5 +353,151 @@ mod tests {
             "one item that is not a detail spoils the array"
         );
         assert!(reasoning_details(None).is_none());
+    }
+
+    /// An assistant turn that calls the tool `c1`.
+    fn call_turn() -> AssistantMessage {
+        AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new("c1", "read", json!({})))],
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        }
+    }
+
+    fn thinking(text: &str, signature: &str) -> ContentBlock {
+        ContentBlock::Thinking(ThinkingContent {
+            thinking: text.into(),
+            thinking_signature: Some(signature.into()),
+            ..ThinkingContent::default()
+        })
+    }
+
+    #[test]
+    fn openai_tool_call_ids_are_cut_to_forty_characters_and_other_providers_keep_them() {
+        let turn = AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new("x".repeat(50), "read", json!({})))],
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        };
+        for (provider, want) in [("openai", 40), ("llama-swap", 50)] {
+            let req = StreamRequest {
+                messages: vec![turn.clone().into()],
+                ..StreamRequest::new(Model {
+                    provider: provider.into(),
+                    ..Model::default()
+                })
+            };
+            let out = messages(&req, &compat(&req.model));
+            assert_eq!(
+                out[0]["tool_calls"][0]["id"].as_str().unwrap().len(),
+                want,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bridge_message_follows_tool_results_only_where_the_compat_asks_for_one() {
+        let conversation = |switches: Value| {
+            let req = StreamRequest {
+                messages: vec![
+                    UserMessage::new("a").into(),
+                    call_turn().into(),
+                    result("read", vec![ContentBlock::text("ok")]).into(),
+                    UserMessage::new("b").into(),
+                ],
+                ..StreamRequest::new(Model {
+                    compat: Some(switches),
+                    ..Model::default()
+                })
+            };
+            messages(&req, &compat(&req.model))
+        };
+        let plain = conversation(json!({}));
+        assert_eq!(plain.len(), 4, "{plain:?}");
+        let bridged = conversation(json!({"requiresAssistantAfterToolResult": true}));
+        assert_eq!(bridged.len(), 5, "{bridged:?}");
+        assert_eq!(bridged[3], json!({"role": "assistant", "content": BRIDGE}));
+    }
+
+    #[test]
+    fn a_tool_call_turn_has_empty_content_only_where_the_compat_needs_one() {
+        let turn = call_turn();
+        let null = assistant(&turn, &with_compat(json!({})), true).unwrap();
+        assert_eq!(null["content"], Value::Null);
+        for switches in [
+            json!({"requiresNonNullAssistantContent": true}),
+            json!({"requiresAssistantAfterToolResult": true}),
+        ] {
+            let msg = assistant(&turn, &with_compat(switches.clone()), true).unwrap();
+            assert_eq!(msg["content"], json!(""), "{switches}");
+        }
+    }
+
+    #[test]
+    fn a_thinking_signature_is_sent_as_a_field_only_when_it_names_a_reasoning_field_and_no_details_are_sent() {
+        let turn = AssistantMessage {
+            content: vec![ContentBlock::text("answer"), thinking("step", "private_field")],
+            ..AssistantMessage::default()
+        };
+        let msg = assistant(&turn, &with_compat(json!({})), true).unwrap();
+        assert!(msg.get("private_field").is_none());
+        let details = r#"[{"type":"reasoning.text","text":"x"}]"#;
+        let turn = AssistantMessage {
+            content: vec![
+                ContentBlock::text("answer"),
+                thinking("step", "reasoning_content"),
+                thinking("", details),
+            ],
+            ..AssistantMessage::default()
+        };
+        let msg = assistant(&turn, &with_compat(json!({})), true).unwrap();
+        assert!(msg.get("reasoning_content").is_none(), "the details replace the field");
+        assert_eq!(
+            msg["reasoning_details"],
+            json!([{"type": "reasoning.text", "text": "x"}])
+        );
+    }
+
+    #[test]
+    fn deepseek_turns_carry_an_empty_reasoning_content_for_a_reasoning_model_only() {
+        let turn = AssistantMessage {
+            content: vec![ContentBlock::text("answer")],
+            ..AssistantMessage::default()
+        };
+        let deepseek = compat(&Model {
+            provider: "deepseek".into(),
+            ..Model::default()
+        });
+        assert_eq!(assistant(&turn, &deepseek, true).unwrap()["reasoning_content"], "");
+        assert!(
+            assistant(&turn, &deepseek, false)
+                .unwrap()
+                .get("reasoning_content")
+                .is_none()
+        );
+        let generic = compat(&Model::default());
+        assert!(
+            assistant(&turn, &generic, true)
+                .unwrap()
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_cache_marker_without_a_system_prompt_goes_to_the_last_turn_only() {
+        let cc = json!({"type": "ephemeral"});
+        let mut msgs = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "b"}),
+            json!({"role": "user", "content": "c"}),
+        ];
+        apply_cache_control(&mut msgs, None, &cc);
+        assert_eq!(msgs[0]["content"], "a");
+        assert_eq!(
+            msgs[2]["content"],
+            json!([{"type": "text", "text": "c", "cache_control": cc}])
+        );
     }
 }

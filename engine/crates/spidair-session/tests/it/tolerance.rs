@@ -518,6 +518,34 @@ fn dangling_parent_opens_as_root_and_stays_writable() {
     assert_eq!(texts(&Session::open(&lone).unwrap()), ["only", "next"]);
 }
 
+/// A leaf whose chain breaks at a parent the file does not hold opens on that branch, as Pi does, and says so: a
+/// healthy file's leaf reaches the root.
+#[test]
+fn a_leaf_whose_chain_breaks_is_reported_and_its_branch_resumes() {
+    let path = temp_file("broken-chain");
+    write_session(
+        &path,
+        &[
+            user_entry("u1", None, "one"),
+            user_entry("u2", Some("u1"), "two"),
+            // The entry an import dropped (omp's model_usage, say) is gone: its child still names it.
+            user_entry("u3", Some("dropped"), "three"),
+            user_entry("u4", Some("u3"), "four"),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    assert_eq!(session.leaf_id(), Some("u4"));
+    assert!(!session.leaf_reaches_root());
+    assert_eq!(texts(&session), ["three", "four"], "the branch the leaf is on");
+
+    let healthy = temp_file("healthy-chain");
+    write_session(
+        &healthy,
+        &[user_entry("u1", None, "one"), user_entry("u2", Some("u1"), "two")],
+    );
+    assert!(Session::open(&healthy).unwrap().leaf_reaches_root());
+}
+
 /// A `role: "system"` message in the body is a context message, not a bad line: it comes first in the context and
 /// the session stays writable. Pi keeps it too.
 #[test]

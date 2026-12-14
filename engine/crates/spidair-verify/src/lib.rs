@@ -9,6 +9,8 @@
 //! for the first prompt and the per-request thinking); [`process`] runs the command (no shell, a time limit, the
 //! process group killed at the limit or on abort). The spidair crate's wiring builds the hook for each run.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod detect;
 mod hook;
 mod ladder;

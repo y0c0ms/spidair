@@ -418,6 +418,10 @@ fn record_settings(
 /// Registers the saved llama-swap entry of the spidair config file (`SPIDAIR_CONFIG`, else the usual path) and
 /// refreshes its models from the server's own `GET /v1/models`, keeping the list the setup saved when it does not
 /// answer (see [`Config::refresh_llama_swap`]). A broken file is logged and llama-swap is skipped.
+#[expect(
+    clippy::print_stderr,
+    reason = "startup, before the TUI takes the screen: the line is printed once, on the terminal"
+)]
 pub(crate) async fn register_llama_swap(config: &mut Config, env: &Env) {
     if let Err(e) = config.refresh_llama_swap(&skills::config_path(env)).await {
         eprintln!("spidair: llama-swap skipped: {e}");
@@ -597,7 +601,7 @@ fn open_rewind(session: Option<&SharedSession>, cwd: &Path) -> Option<Rewind> {
     match rewind::open(&path, cwd) {
         Ok(rewind) => Some(rewind),
         Err(e) => {
-            eprintln!("spidair: checkpoints off: {e}");
+            crate::ext_host::log_line(&format!("checkpoints off: {e}"));
             None
         }
     }
@@ -636,6 +640,7 @@ pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn
             bust: None,
             cache_stats: CacheStats::default(),
             edit_baselines: None,
+            notify: None,
         },
     )
 }
@@ -716,6 +721,7 @@ pub(crate) fn build_with(
     let role_gate = RoleBashGate::for_prompt(args.system_prompt.as_deref().or(args.append_system_prompt.as_deref()))
         .map(|gate| Arc::new(gate) as Arc<dyn ToolHook>);
     let wiring = Wiring::new(Parts {
+        screen: links.notify.clone(),
         hooks: settings.hooks.clone(),
         cwd: cwd.to_path_buf(),
         session_id: session_id.clone(),
@@ -836,6 +842,7 @@ pub(crate) fn build_with(
         };
         cfg.compaction = Some(cache_notice::after_compaction(host, cache));
     }
+    cfg.notify = links.notify;
     let agent = Agent::new(cfg);
     if let Some(registry) = &lazy {
         register_job_and_restore(registry, &agent, session.as_ref())?;

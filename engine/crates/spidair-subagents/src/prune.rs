@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
+use spidair_types::log_line;
+
 use crate::model::{Error, Result};
 use crate::platform::pid_alive;
 use crate::worktree::{BASE_KEY, FORK_KEY, GIT_ENV, lock_pid};
@@ -114,7 +116,7 @@ pub fn prune(cwd: &Path, retain_days: u32, now: SystemTime) -> Report {
 /// Prunes at process startup: runs [`prune`] on the time now and prints each error on stderr (stdout is the protocol).
 pub fn prune_at_startup(cwd: &Path, retain_days: u32) {
     for e in &prune(cwd, retain_days, SystemTime::now()).errors {
-        eprintln!("spidair: worktree prune: {e}");
+        log_line(&format!("worktree prune: {e}"));
     }
 }
 

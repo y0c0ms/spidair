@@ -30,7 +30,13 @@ fn names(tools: &[std::sync::Arc<dyn Tool>]) -> Vec<String> {
 
 /// The web tools registered by default; `gemini_answer` joins them only under the `gemini` feature.
 fn expected_names() -> Vec<&'static str> {
-    let mut expected = vec!["web_search", "fetch_content", "get_search_content", "codex_answer"];
+    let mut expected = vec![
+        "web_search",
+        "fetch_content",
+        "get_search_content",
+        "codex_answer",
+        "source_check",
+    ];
     if cfg!(feature = "gemini") {
         expected.push("gemini_answer");
     }

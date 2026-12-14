@@ -24,24 +24,41 @@ struct Item {
     url: String,
     #[serde(default)]
     content: String,
+    /// `2026-12-10T08:30:00` when the engine knows the page's date, else absent or empty.
+    #[serde(default, rename = "publishedDate")]
+    published_date: Option<String>,
+}
+
+/// The calendar day of a `SearXNG` `publishedDate` (`2026-12-10T08:30:00` gives `2026-12-10`); `None` when it does not
+/// start with a day.
+fn calendar_day(published: &str) -> Option<String> {
+    let day = published.get(..10)?;
+    let shape_ok = day.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    shape_ok.then(|| day.to_owned())
 }
 
 /// Searches `query` at `base_url`, giving up after `timeout`, with `headers` on the request (`searxngHeaders` from
-/// `web-search.json`; a keyed `SearXNG` needs an `Authorization`). `Accept: application/json` is sent unless the
-/// configured headers set it. No results is `Ok(vec![])`, unless upstream engines failed: then `Unavailable` names them.
-/// A request nothing answered is `Unreachable`.
+/// `web-search.json`; a keyed `SearXNG` needs an `Authorization`). `time_range` (`day`, `month` or `year`) limits the
+/// pages to that window when it is given. `Accept: application/json` is sent unless the configured headers set it. No
+/// results is `Ok(vec![])`, unless upstream engines failed: then `Unavailable` names them. A request nothing answered
+/// is `Unreachable`.
 pub(crate) async fn search(
     client: &reqwest::Client,
     base_url: &str,
     query: &str,
     timeout: Duration,
     headers: &[SearxngHeader],
+    time_range: Option<&str>,
 ) -> Result<Vec<Hit>, SearchError> {
     let url = format!("{}/search", base_url.trim_end_matches('/'));
-    let mut request = client
-        .get(url)
-        .query(&[("q", query), ("format", "json")])
-        .timeout(timeout);
+    let mut params = vec![("q", query), ("format", "json")];
+    if let Some(range) = time_range {
+        params.push(("time_range", range));
+    }
+    let mut request = client.get(url).query(&params).timeout(timeout);
     if !headers.iter().any(|header| header.name() == ACCEPT) {
         request = request.header(ACCEPT, "application/json");
     }
@@ -84,6 +101,7 @@ pub(crate) async fn search(
             url: item.url,
             snippet: item.content.trim().to_owned(),
             engine: "searxng".to_owned(),
+            published: item.published_date.as_deref().and_then(calendar_day),
         })
         .collect())
 }
@@ -131,8 +149,26 @@ mod tests {
             "rust md",
             timeout,
             headers,
+            None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_publication_date_is_kept_as_its_calendar_day() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "dated", "url": "https://a.example/1", "content": "c", "publishedDate": "2026-12-10T08:30:00"},
+                {"title": "null", "url": "https://a.example/2", "content": "c", "publishedDate": null},
+                {"title": "other form", "url": "https://a.example/3", "content": "c", "publishedDate": "10/12/2026"},
+            ]})))
+            .mount(&server)
+            .await;
+        let hits = run(&server, TIMEOUT).await.unwrap();
+        let days: Vec<Option<&str>> = hits.iter().map(|h| h.published.as_deref()).collect();
+        assert_eq!(days, [Some("2026-12-10"), None, None]);
     }
 
     #[tokio::test]
@@ -156,7 +192,8 @@ mod tests {
                 title: "htmd".into(),
                 url: "https://github.com/letmutex/htmd".into(),
                 snippet: "HTML to md".into(),
-                engine: "searxng".into()
+                engine: "searxng".into(),
+                published: None,
             }]
         );
     }
@@ -235,6 +272,7 @@ mod tests {
             "q",
             cfg.searxng_timeout,
             &cfg.searxng_headers,
+            None,
         )
         .await
         .unwrap_err();
@@ -252,7 +290,8 @@ mod tests {
                 &cfg.searxng_url,
                 "q",
                 cfg.searxng_timeout,
-                &cfg.searxng_headers
+                &cfg.searxng_headers,
+                None,
             )
             .await
             .unwrap(),
@@ -331,6 +370,7 @@ mod tests {
             "q",
             TIMEOUT,
             &[],
+            None,
         )
         .await
         .unwrap_err();

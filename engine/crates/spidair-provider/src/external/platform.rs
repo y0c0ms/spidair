@@ -35,3 +35,35 @@ pub(super) async fn kill_tree(pid: u32, _tree: &ProcessTree) {
 pub(super) async fn kill_tree(_pid: u32, tree: &ProcessTree) {
     tree.kill();
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use nix::unistd::{Pid, getpgid};
+    use spidair_proctree::ProcessTree;
+    use tokio::process::Command;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_child_leads_its_own_group_and_kill_tree_ends_the_group() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        prepare(&mut cmd);
+        let mut child = cmd.spawn().expect("sleep starts");
+        let pid = child.id().expect("a pid");
+        let own = Pid::from_raw(i32::try_from(pid).expect("pid fits"));
+        assert_eq!(
+            getpgid(Some(own)).expect("a group"),
+            own,
+            "the child leads its own process group"
+        );
+        kill_tree(pid, &ProcessTree::assign(Some(pid))).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the group was ended")
+            .expect("the exit status");
+        assert!(!status.success(), "the child was killed, not exited: {status}");
+    }
+}

@@ -166,7 +166,7 @@ coverage() {
   # as 39 crates "below 80%" (merge gates under load, 2026-12-08). --no-fail-fast completes the run; a test failure is
   # reported by name and fails the step.
   local nlog="$TARGET/cov-nextest.log"
-  if ! RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report >"$nlog" 2>&1; then
+  if ! SPIDAIR_COVERAGE_RUN=1 RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
     # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
     local failed='^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'

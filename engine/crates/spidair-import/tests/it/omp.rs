@@ -10,9 +10,10 @@ const OLD_KEY: &str = "FAKE-KEY-OMP-OLD-0001";
 const NEW_KEY: &str = "FAKE-KEY-OMP-NEW-0002";
 const DISABLED_KEY: &str = "FAKE-KEY-OMP-DISABLED-0003";
 const MCP_KEY: &str = "FAKE-KEY-OMP-MCP-0004";
+const LIVE_KEY: &str = "FAKE-KEY-OMP-LIVE-0005";
 const REFRESH: &str = "FAKE-REFRESH-0001";
 const ACCESS: &str = "FAKE-ACCESS-0001";
-const SECRETS: [&str; 6] = [OLD_KEY, NEW_KEY, DISABLED_KEY, MCP_KEY, REFRESH, ACCESS];
+const SECRETS: [&str; 7] = [OLD_KEY, NEW_KEY, DISABLED_KEY, MCP_KEY, LIVE_KEY, REFRESH, ACCESS];
 
 fn paths(home: &Path) -> Paths {
     let home = home.display().to_string();
@@ -98,6 +99,33 @@ fn missing_dir_is_not_installed() {
     agent(t.path());
     assert_eq!(read(HarnessId::Omp, &paths(t.path())).unwrap(), Found::NotInstalled);
     assert_eq!(oauth_grant(&paths(t.path()), "google-antigravity").unwrap(), None);
+}
+
+/// A running omp holds `agent.db` open in WAL mode: its newest rows sit in the `-wal` file until a checkpoint. The reader
+/// sees them while the writer is open. The profile folder has a space and a non-ASCII letter, as a Windows one may; on
+/// the Windows CI job the paths are real drive paths (`native`), so this is the SQLite URI check on Windows too.
+#[test]
+fn reads_the_rows_of_a_live_wal_database_in_a_profile_with_a_non_ascii_name() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("Jo\u{e3}o Silva");
+    let db_file = agent(&home).join("agent.db");
+    let writer = make_db(&db_file);
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer
+        .execute(
+            "INSERT INTO auth_credentials (provider, credential_type, data, updated_at) VALUES (?1, 'api_key', ?2, 500)",
+            rusqlite::params!["anthropic", format!(r#"{{"key":"{LIVE_KEY}"}}"#)],
+        )
+        .unwrap();
+    assert!(
+        db_file.with_file_name("agent.db-wal").is_file(),
+        "the new row is in the WAL"
+    );
+    let native = Paths::from_env(&|k| (k == "HOME").then(|| home.display().to_string()), cfg!(windows));
+    let h = omp(&native);
+    let row = h.rows.iter().find(|r| r.id == "anthropic").expect("the anthropic row");
+    assert_eq!(row.key, Some(Secret(LIVE_KEY.into())));
+    drop(writer);
 }
 
 #[test]

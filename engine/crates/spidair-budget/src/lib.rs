@@ -7,6 +7,8 @@
 //! Two scopes: the **run** (one user prompt, reset by [`Budget::start_run`]) and the **session** (accumulates over
 //! every run). A limit is checked in both; a limit reached at 80% warns once, a limit reached at 100% stops the run.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod budget;
 mod commitments;
 mod error;

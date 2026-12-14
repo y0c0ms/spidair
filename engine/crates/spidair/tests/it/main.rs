@@ -7,7 +7,6 @@
         reason = "many tests are unix-only (fake shell tools, file modes, /proc), so their helpers are unused off unix"
     )
 )]
-
 mod support;
 
 mod afk_note_pty;
@@ -69,6 +68,8 @@ mod pty_e2e;
 mod restart_away_pty;
 mod restart_pty;
 mod resume_copy_replay;
+#[cfg(unix)]
+mod resume_folder_pty;
 mod resume_keeps_cache;
 mod resume_load;
 mod rewind_tui;
@@ -92,6 +93,7 @@ mod scenario_views_pty;
 #[cfg(unix)]
 mod session_by_id_pty;
 mod side_focus_pty;
+mod slow_subscriber_pty;
 mod steer_queue_pty;
 mod stop_on_exit;
 mod subagent_budget_e2e;
@@ -111,3 +113,4 @@ mod usage_pty;
 mod verify_mutants;
 mod web_tools;
 mod welcome_recent;
+mod windows_console;

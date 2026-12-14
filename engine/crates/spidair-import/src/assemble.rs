@@ -137,19 +137,42 @@ pub fn provider_map(doc: &Value) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Reads a text file, dropping a UTF-8 BOM. `Ok(None)` when it does not exist; an unreadable file is an error that
-/// names `label`.
+/// Reads a text file (see [`decode_text`]). `Ok(None)` when it does not exist; an unreadable or undecodable file is an
+/// error that names `label`.
 pub fn read_text(path: &Path, label: &str) -> Result<Option<String>, ImportError> {
     match std::fs::read(path) {
-        Ok(bytes) => {
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            String::from_utf8(bytes.to_vec())
-                .map(Some)
-                .map_err(|_| ImportError::new(label, "not valid UTF-8"))
-        }
+        Ok(bytes) => decode_text(&bytes)
+            .map(Some)
+            .ok_or_else(|| ImportError::new(label, "not valid UTF-8 or UTF-16 text")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ImportError::new(label, format!("cannot be read ({})", e.kind()))),
     }
+}
+
+/// The text of a file's bytes: UTF-8, with a UTF-8 byte order mark dropped; or UTF-16 when it starts with a UTF-16 byte
+/// order mark. Windows PowerShell 5.1 writes UTF-16LE with `Out-File` and `>`, so a file edited that way is common there.
+/// `None` when the bytes are neither.
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+/// UTF-16 code units of `bytes` (two bytes each, in the order `unit` reads) as a string; `None` for an odd length or an
+/// unpaired surrogate.
+fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Option<String> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    char::decode_utf16(pairs.iter().map(|&pair| unit(pair)))
+        .collect::<Result<String, _>>()
+        .ok()
 }
 
 /// Parses JSON text; the error names `label` and never quotes the text.
@@ -181,5 +204,48 @@ pub fn yaml_to_json(y: &Yaml) -> Value {
                 .collect(),
         ),
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_text;
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    }
+
+    fn utf16be(text: &str) -> Vec<u8> {
+        [0xFE, 0xFF]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect()
+    }
+
+    #[test]
+    fn utf16_with_its_byte_order_mark_decodes_in_either_order() {
+        assert_eq!(decode_text(&utf16le("{\"a\":\"é\"}")).as_deref(), Some("{\"a\":\"é\"}"));
+        assert_eq!(decode_text(&utf16be("{\"a\":\"é\"}")).as_deref(), Some("{\"a\":\"é\"}"));
+    }
+
+    #[test]
+    fn utf8_with_or_without_its_byte_order_mark_decodes() {
+        assert_eq!(decode_text(b"{}").as_deref(), Some("{}"));
+        assert_eq!(decode_text(b"\xEF\xBB\xBF{}").as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn bytes_that_are_neither_do_not_decode() {
+        assert_eq!(decode_text(b"\xFF\xFE{"), None, "an odd number of UTF-16 bytes");
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x00, 0xD8]), None, "an unpaired surrogate");
+        assert_eq!(
+            decode_text(b"\xFF\xFEnot"),
+            None,
+            "the UTF-16 mark followed by UTF-8 is not UTF-16"
+        );
+        assert_eq!(decode_text(&[0xC3, 0x28]), None, "invalid UTF-8");
     }
 }
