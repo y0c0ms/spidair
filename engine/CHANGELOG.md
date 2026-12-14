@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-14
+- tests: CI runs the five cargo-fuzz targets on every change (60 s each, required) and for 20 minutes each nightly with the corpus kept; the nightly soak runs the kill -9 resume rounds at 28 per scenario and the chaos storm, on Linux (the pty suites are cfg(unix)); miri checks spidair-text; tests that passed only on a retry are listed in the job summary (engine/robustness-ci)
+
 ## 2026-12-13
 - install: `engine/tools/install.sh --version X` (and the default GitHub install) downloads the release archive and SHA384SUMS through GitHub's redirect; before, the bootstrap saved an empty SHA384SUMS and stopped with "the archive does not match SHA384SUMS" (engine/install-redirect)
 - paste: an image pasted with Ctrl+V and typed against straight away (no space after `[image #1]`) keeps its path a word of its own, so the message sends the image instead of a path glued to the question (engine/release-paste)
