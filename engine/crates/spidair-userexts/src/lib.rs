@@ -2,6 +2,8 @@
 //! copied into a workspace whose binary links them into the engine. Phase 1 is native: no dylib, no unsafe, no
 //! build.rs. The library writes the workspace and knows how to build it; the caller runs the commands.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

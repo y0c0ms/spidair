@@ -58,6 +58,7 @@ pub(crate) fn parse(html: &str) -> Result<Vec<Hit>, SearchError> {
             url,
             snippet: clean(&result.select(".result__snippet").first().text()),
             engine: "duckduckgo".to_owned(),
+            published: None,
         });
     }
     if !hits.is_empty() || doc.select(".no-results").exists() {

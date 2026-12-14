@@ -5,6 +5,8 @@
 //! add [`PLAN_PROMPT_SECTION`] to the system prompt while plan mode is on. Extension and MCP tools are refused while
 //! planning unless listed in [`READ_ONLY_TOOLS`].
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod classify;
 mod gate;
 mod prompt;

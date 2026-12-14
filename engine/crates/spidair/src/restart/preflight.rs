@@ -188,6 +188,10 @@ pub(super) fn tail(text: &str) -> String {
 /// The preflight main: the real startup path without the TUI. Argument parsing already happened in `Args`; this loads
 /// the config and the models, builds the agent and opens (or resumes) the session exactly as an interactive run does,
 /// then prints the version line and returns 0.
+#[expect(
+    clippy::print_stdout,
+    reason = "the `--restart-preflight` check: its version line goes to stdout; it never runs the TUI"
+)]
 pub(crate) async fn preflight_startup(args: &Args) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let env = spidair::config::Env::process();

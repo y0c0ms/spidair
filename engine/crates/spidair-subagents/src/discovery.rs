@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use spidair_types::log_line;
 
 use crate::settings::Settings;
 
@@ -32,7 +33,7 @@ pub fn locate(env_config: Option<&str>, exe: Option<&Path>) -> Option<PathBuf> {
 pub fn settings(env_config: Option<&str>, exe: Option<&Path>) -> Settings {
     let (settings, searched) = settings_found(env_config, exe);
     if let Some(path) = searched {
-        eprintln!("spidair: subagent settings from {}", path.display());
+        log_line(&format!("subagent settings from {}", path.display()));
     }
     settings
 }

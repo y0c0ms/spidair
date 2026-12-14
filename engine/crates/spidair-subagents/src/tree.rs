@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use spidair_types::ThinkingLevel;
 use spidair_types::ids::{now_iso, now_ms};
+use spidair_types::{ThinkingLevel, log_line};
 use tokio::sync::watch;
 
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
@@ -294,7 +294,7 @@ impl Registry {
             if last != Some(RunStatus::Interrupted)
                 && let Err(e) = append_section(&output_path, RunStatus::Interrupted, &reason)
             {
-                eprintln!("spidair: could not record run {} as interrupted: {e}", record.node.id);
+                log_line(&format!("could not record run {} as interrupted: {e}", record.node.id));
             }
             let mut node = record.node;
             node.status = RunStatus::Interrupted;

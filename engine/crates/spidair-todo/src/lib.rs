@@ -5,6 +5,8 @@
 //! travels in the tool result's `details` (`{"state": ..., "action": ...}`), so the session keeps it with no extra
 //! entry: a resume rebuilds the store from the `todo` results on the active path ([`rebuild`], last one wins).
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod list;
 pub mod store;
 pub mod tool;

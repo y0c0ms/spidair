@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
-use spidair_types::{Error, Extra, Message, Model, Result, ThinkingLevel, UserContent};
+use spidair_types::{Error, Extra, Message, Model, Result, ThinkingLevel, UserContent, log_line};
 
 use crate::context::{Context, ModelRef, current_system_message, iso_ms, project};
 use crate::entry::{
@@ -18,7 +18,6 @@ use crate::entry::{
 use crate::inbox::InboxTracker;
 use crate::index::{self, Kind, Line, Record};
 use crate::lock;
-use crate::log_hook::log_line;
 use crate::migrate::migrate_file;
 use crate::session_id::{new_session_id, session_file_name};
 
@@ -320,7 +319,7 @@ impl Session {
             .unwrap_or(usize::MAX)
             .saturating_add(duplicates);
         let by_id = records.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect();
-        Ok(Self {
+        let session = Self {
             path: path.to_path_buf(),
             header,
             leaf: records.len().checked_sub(1),
@@ -337,7 +336,14 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: Some(hold),
             detached: false,
-        })
+        };
+        if let Some(leaf) = session.leaf_id().filter(|_| !session.leaf_reaches_root()) {
+            log_line(&format!(
+                "session {}: the chain of its last entry {leaf} does not reach the root; it resumes on that branch",
+                path.display()
+            ));
+        }
+        Ok(session)
     }
 
     /// Session files in `dir` with a valid header, most recently modified first.
@@ -383,15 +389,24 @@ impl Session {
 
     /// Opens the most recent session in `dir`, or starts a new one for `cwd` when there is none.
     pub fn continue_recent(dir: &Path, cwd: &Path) -> Result<Self> {
-        let recent = if dir.is_dir() {
-            Self::list(dir)?.into_iter().next()
-        } else {
-            None
-        };
-        match recent {
-            Some(info) => Self::open(&info.path),
+        match Self::most_recent(dir)? {
+            Some(path) => Self::open(&path),
             None => Self::create(dir, cwd),
         }
+    }
+
+    /// The most recently modified session file in `dir`; `None` when there is none (or `dir` does not exist).
+    pub fn most_recent(dir: &Path) -> Result<Option<PathBuf>> {
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        Ok(Self::list(dir)?.into_iter().next().map(|info| info.path))
+    }
+
+    /// The folder the session file at `path` records in its header (`cwd`; empty when the header names none), read
+    /// without opening the session.
+    pub fn recorded_cwd(path: &Path) -> Result<String> {
+        Ok(read_header(path)?.cwd)
     }
 
     /// The session file (it may not exist yet, see [`Session::create`]).
@@ -427,6 +442,15 @@ impl Session {
     /// The id of the current leaf (the parent of the next entry).
     pub fn leaf_id(&self) -> Option<&str> {
         self.leaf.map(|i| self.records[i].id.as_str())
+    }
+
+    /// False when the leaf's chain breaks before the root: a parent id the file does not hold (an import that dropped
+    /// the entry, a torn write). Such a branch is shown as it is (Pi does the same); the open logs it. No leaf: true.
+    pub fn leaf_reaches_root(&self) -> bool {
+        match self.path_indices().first() {
+            None => true,
+            Some(&top) => self.records[top].parent.is_none(),
+        }
     }
 
     /// Lines that are not JSON (garbage, a torn write), counted when the file was read. They are never rewritten, and
@@ -1024,6 +1048,19 @@ mod tests {
     use spidair_types::{AssistantMessage, CustomMessage, UserMessage};
 
     use super::*;
+
+    #[test]
+    fn the_recorded_folder_and_the_most_recent_file_come_from_the_header_and_the_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("elsewhere");
+        fs::create_dir_all(&folder).unwrap();
+        let mut session = Session::create(dir.path(), &folder).unwrap();
+        session.append_message(Message::User(UserMessage::new("hi"))).unwrap();
+        let path = session.path().to_path_buf();
+        assert_eq!(Session::recorded_cwd(&path).unwrap(), folder.display().to_string());
+        assert_eq!(Session::most_recent(dir.path()).unwrap(), Some(path));
+        assert_eq!(Session::most_recent(&dir.path().join("missing")).unwrap(), None);
+    }
 
     #[test]
     fn a_custom_message_appended_with_its_timestamp_rebuilds_with_that_timestamp() {

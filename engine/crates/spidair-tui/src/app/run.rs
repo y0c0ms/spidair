@@ -4,6 +4,8 @@
 //! terminal input and the channel, elsewhere with a thread that reads the terminal input (parked while an external
 //! editor runs).
 
+#[cfg(any(not(unix), test))]
+mod burst;
 mod inbox;
 pub(super) mod trace;
 
@@ -236,7 +238,7 @@ impl App {
             // The engine asked to hand the session over to another build: only this thread owns the terminal, so the
             // restore and the exec happen here, between frames. A hand-over that cannot start returns and the app
             // keeps running with the terminal taken back.
-            if self.hand_over(&mut term, out) {
+            if self.hand_over(&mut term, &input, out) {
                 return Ok(());
             }
             if self.should_quit() {
@@ -249,13 +251,19 @@ impl App {
     /// build. A launch that fails takes the terminal back (the term does) and leaves an error notice; the app keeps
     /// running, and the host is told too: away's report records the failure and the agent keeps working on it instead
     /// of stopping.
-    fn hand_over(&mut self, term: &mut Term, out: &UnboundedSender<AppCommand>) -> bool {
+    ///
+    /// The terminal input is parked first: on Windows the new build runs on this console while this process waits for
+    /// it, and a reader left running here would take keys from the new build. Parked, nothing reads the console until
+    /// the hand-over has failed (then it resumes).
+    fn hand_over(&mut self, term: &mut Term, input: &InputGate, out: &UnboundedSender<AppCommand>) -> bool {
         let Some(handover) = self.handover.take() else {
             return false;
         };
+        input.park();
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {
+                input.resume();
                 self.widgets.notify(
                     format!("restart failed: {e}; the engine keeps running"),
                     Level::Error,

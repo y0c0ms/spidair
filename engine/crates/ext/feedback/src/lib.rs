@@ -7,6 +7,8 @@
 //! Host inputs (README.md has the list): the config, the feedback file path, the clock, the session, model and cwd of
 //! each tool call (`ToolContext`), and the two calls the host makes: `feedback_tool` and `command`.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod report;
 mod store;
 #[cfg(test)]

@@ -3,6 +3,8 @@
 //! Extensions are native Rust values that receive host events and return decisions. This crate holds the event
 //! names and payloads, the UI state they can read, and the registry that dispatches to them.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 /// The host API version that a manifest's `api` semver requirement is checked against.
 ///
 /// A breaking change to `Extension`, `HostEvent`, `Effect` or `Cx` is a major bump; an additive change is a minor bump.

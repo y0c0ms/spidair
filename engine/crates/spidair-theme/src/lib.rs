@@ -5,6 +5,8 @@
 //! Optional tokens fall back like Pi's: `scrollbarTrack` to `muted`, `scrollbarThumb` and `searchMatchText` to
 //! `text`, `searchMatchBg` to `selectedBg`, `thinkingMax` to `thinkingXhigh`.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use std::collections::HashMap;
 use std::path::Path;
 

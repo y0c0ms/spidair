@@ -4,6 +4,8 @@
 //! line says so. The TLS configuration is reqwest's own in both cases, so the hybrid X25519MLKEM768 key exchange is the
 //! same. A plain `http://` endpoint needs no roots at all and works in either case.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use std::error::Error as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,9 +28,9 @@ pub fn build_client(configure: impl Fn(ClientBuilder) -> ClientBuilder) -> Resul
                 let reason = platform
                     .source()
                     .map_or_else(|| platform.to_string(), ToString::to_string);
-                eprintln!(
-                    "spidair: no usable system CA certificates ({reason}); HTTPS uses the Mozilla roots bundled in this build"
-                );
+                spidair_types::log_line(&format!(
+                    "no usable system CA certificates ({reason}); HTTPS uses the Mozilla roots bundled in this build"
+                ));
             }
             Ok(client)
         }

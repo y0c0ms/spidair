@@ -1,9 +1,14 @@
 # Nightly checks on the default branch: never blocking (no job here is a required check). What runs: `gate.sh full` on Linux
 # (the same gate as ci.yml's test-linux, on the day's main), the RustSec audit, the security scans (security.yml, the file every
 # pull request runs), and the release's archive build and smoke tests (archive.yml, the file release.yml calls: both archives,
-# each unpacked on its own OS and run by the golden path with the mock model). Nothing here creates a release or writes to the
-# repository: the archive job grants no contents write.
-# Mutation testing (`gate.sh nightly`), Miri, fuzzing and the slow Windows tests run on the maintainer's machines, not here.
+# each unpacked on its own OS and run by the golden path with the mock model). Robustness, longer than a pull request can afford:
+# fuzz-long (each cargo-fuzz target for 20 minutes, the corpus kept between nights), soak-linux (the kill -9 and resume rounds
+# and the seeded chaos run of the pty suites, plus the pty scenario suites), big-session-resume (the 50k-entry resume test alone on a
+# release build, against the strict 10 s first-frame bar), and miri (spidair-text). Flaky tests: a test that
+# passed only on a retry is listed in the run's summary and as a warning; the gate's and soak's nextest logs are the source.
+# perf (tracked, not gated): the release build's boot time and keystroke latency through tools/tui-bench.py, in the job summary.
+# Nothing here creates a release or writes to the repository: the archive job grants no contents write.
+# Mutation testing (`gate.sh nightly`) and the slow Windows tests run on the maintainer's machines, not here.
 name: nightly
 
 on:
@@ -55,6 +60,25 @@ jobs:
       - name: gate.sh full
         working-directory: engine
         run: tools/gate.sh full
+      - name: flaky tests of the gate (passed on a retry)
+        if: always()
+        run: |
+          python3 - engine/target/cov-nextest.log <<'EOF'
+          import re, sys, os
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          try:
+              lines = [ansi.sub("", l) for l in open(sys.argv[1], errors="replace")]
+          except FileNotFoundError:
+              lines = []
+          flaky = sorted({l.strip() for l in lines if re.match(r"\s*TRY \d+ PASS", l)})
+          out = os.environ.get("GITHUB_STEP_SUMMARY")
+          text = "## Flaky tests (gate.sh full)\n\n" + ("".join(f"- `{l}`\n" for l in flaky) if flaky else "none\n")
+          if out:
+              open(out, "a").write(text)
+          for l in flaky:
+              print(f"::warning title=flaky test::{l}")
+          print(f"flaky: {len(flaky)}")
+          EOF
 
   audit:
     name: cargo audit (reported)
@@ -90,3 +114,201 @@ jobs:
       id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
       attestations: write  # stores the build provenance as attestations of this repository
     uses: ./.github/workflows/archive.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+
+  fuzz-long:
+    name: fuzz ${{ matrix.target }} (20 min, corpus kept between nights)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine/fuzz
+      # The corpus grows from night to night: the newest saved corpus of this target is restored, the run's corpus is saved.
+      - uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+        with:
+          path: engine/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+      - name: build the target
+        working-directory: engine/fuzz
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu ${{ matrix.target }}
+      - name: fuzz for 20 minutes (the seeds are read-only inputs)
+        working-directory: engine/fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "corpus/$TARGET"
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "corpus/$TARGET" "seeds/$TARGET" -- -max_total_time=1200 -print_final_stats=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: engine/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+
+  soak-linux:
+    name: soak (kill -9 and resume rounds, chaos, pty scenario suites)
+    # The pty suites are cfg(unix): they do not compile on Windows, so this runs on Linux only. The gate runs each suite with
+    # 2 kill rounds per scenario; here the kill test runs its night share (NIGHT_KILL_ROUNDS=28) and the chaos storm its seeds.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+      - name: the soak suites, nextest profile nightly (longer limits for the kill rounds)
+        working-directory: engine
+        env:
+          NIGHT_KILL_ROUNDS: "28"
+          CHAOS_SEEDS: "6"
+          CHAOS_STEPS: "300"
+        run: |
+          set -o pipefail
+          cargo nextest run --profile nightly -p spidair --features gemini --test it --locked --run-ignored all --no-fail-fast \
+            -E 'binary_id(spidair::it) & (test(/^night_/) | test(/^chaos_pty::/) | test(/^swarm_e2e::/) | test(/^rpc_subagent_e2e::/) | test(/subagent/))' \
+            2>&1 | tee "$RUNNER_TEMP/soak.log"
+      - name: flaky tests of the soak (passed on a retry)
+        if: always()
+        env:
+          SOAK_LOG: ${{ runner.temp }}/soak.log
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          try:
+              lines = [ansi.sub("", l) for l in open(os.environ["SOAK_LOG"], errors="replace")]
+          except FileNotFoundError:
+              lines = []
+          flaky = sorted({l.strip() for l in lines if re.match(r"\s*TRY \d+ PASS", l)})
+          text = "## Flaky tests (soak)\n\n" + ("".join(f"- `{l}`\n" for l in flaky) if flaky else "none\n")
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(text)
+          for l in flaky:
+              print(f"::warning title=flaky test::{l}")
+          print(f"flaky: {len(flaky)}")
+          EOF
+
+  big-session-resume:
+    name: 50k-entry session resume (scenario_big_session_pty alone, release build, strict first-frame bar)
+    # The gate runs this test beside the rest of the workspace under coverage, where its first frame took 10 to 11 s against
+    # the 10 s bar, so the gate keeps only a loose hang and crash bound. Here it runs alone on an uninstrumented release build,
+    # where the first frame took 1.9 s on a runner (2026-12-14). SPIDAIR_FIRST_FRAME_STRICT makes the 10 s bar flat.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+      - name: the 50k resume test alone, release build, strict bar
+        working-directory: engine
+        env:
+          SPIDAIR_FIRST_FRAME_STRICT: "1"
+        run: |
+          cargo nextest run --release --locked -p spidair --features gemini --test it --no-capture \
+            -E 'binary_id(spidair::it) & test(/^scenario_big_session_pty::/)'
+
+  miri:
+    name: miri (spidair-text)
+    # spidair-text: the width, wrap and slice helpers of the TUI (no unsafe code of its own). Run whole under Miri in about
+    # three minutes (run 49202574614). spidair-types is not run here: two of its tests start a child process, and its
+    # run under Miri did not finish inside the job's limit (run 49205915773, cancelled after 110 minutes).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+          components: miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+      - name: cargo miri test -p spidair-text, isolation off (the test helpers may read the host)
+        working-directory: engine
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          PROPTEST_CASES: "8"
+        run: cargo +nightly miri test -p spidair-text --lib --tests --locked
+
+  perf:
+    name: perf (tui-bench, boot and keystroke latency; tracked, not gated)
+    # The numbers of tools/tui-bench.py on the release binary, every night, in the job summary and as an artifact: the boot
+    # (spawn to the first UI frame, animation on and off), the keystroke echo, and the animation table (idle and streaming:
+    # frames per second, the interval between frames, CPU). A runner is not a quiet desk, so the numbers are a trend to
+    # read, not a budget (docs/engine/tui-perf.md has the maintainer's runs on a quiet machine).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+      - name: release binary (gemini on, as the archive)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair --features gemini
+      - name: boot and keystroke echo of the release binary
+        working-directory: engine
+        run: |
+          set -o pipefail
+          python3 tools/tui-bench.py --app target/release/spidair --only boot,echo,anim --samples 100 | tee "$RUNNER_TEMP/tui-bench.md"
+      - name: the numbers in the job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/tui-bench.md" ]; then cat "$RUNNER_TEMP/tui-bench.md" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tui-bench
+          path: ${{ runner.temp }}/tui-bench.md
+          if-no-files-found: ignore
+          retention-days: 90

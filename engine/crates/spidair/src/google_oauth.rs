@@ -381,7 +381,7 @@ pub(crate) fn spawn_refresher(token: BearerToken, path: PathBuf, ep: Endpoints, 
     let client = match spidair_http::client() {
         Ok(client) => client,
         Err(e) => {
-            eprintln!("spidair: Google token refresh is off: {e}");
+            crate::ext_host::log_line(&format!("Google token refresh is off: {e}"));
             return;
         }
     };

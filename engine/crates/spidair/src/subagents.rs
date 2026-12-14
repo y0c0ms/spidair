@@ -38,7 +38,7 @@ use crate::wiring::BudgetLink;
 pub(crate) fn subagent_settings(env: &Env, exe: Option<&Path>) -> Settings {
     let (settings, searched) = subagent_settings_found(env, exe);
     if let Some(path) = searched {
-        eprintln!("spidair: subagent settings from {}", path.display());
+        crate::ext_host::log_line(&format!("subagent settings from {}", path.display()));
     }
     settings
 }
@@ -167,6 +167,10 @@ fn with_profile(child: ChildHook, profile: Option<String>) -> ChildHook {
 }
 
 /// The problems of the agent definitions, one stderr line each (the modes whose stdout is not the terminal's).
+#[expect(
+    clippy::print_stderr,
+    reason = "startup of the print, line and rpc modes, before any screen: their notices go to stderr"
+)]
 pub(crate) fn print_problems(problems: &[String]) {
     for p in on_screen(problems) {
         eprintln!("spidair: {p}");
@@ -293,7 +297,7 @@ async fn child_setup(bundles: &[McpBundle], allow: Allow) -> ChildSetup {
             guard: Some(Box::new(broker)),
         },
         Err(e) => {
-            eprintln!("spidair: subagent runs without MCP servers: {e}");
+            crate::ext_host::log_line(&format!("subagent runs without MCP servers: {e}"));
             ChildSetup::default()
         }
     }

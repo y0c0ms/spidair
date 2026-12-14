@@ -14,13 +14,14 @@
 //! bodies are read when needed. For large files the index is saved next to the session as `<file>.idx`, so the
 //! next open reads only that and the lines appended since.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod branch;
 mod context;
 mod entry;
 mod inbox;
 mod index;
 mod lock;
-mod log_hook;
 mod migrate;
 mod name;
 mod saver;
@@ -40,7 +41,6 @@ pub use inbox::{
     Thread, ThreadLine, unread_counts,
 };
 pub use lock::{Claim, claim, remove_lock_file};
-pub use log_hook::set_log_hook;
 pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
 pub use session::{DETACHED_MESSAGE, NewCompaction, PathReader, Session, SessionInfo, default_session_dir};
 pub use session_id::new_session_id;

@@ -32,6 +32,13 @@ retries = 1
 filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty)::/))'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The Windows console tests (windows_console.rs, Windows only): the engine runs on a console the test allocates and
+# answers after the restart, which takes longer than a unit test. They share the pty group (two at a time) and get the pty periods.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^windows_console::/)'
+test-group = 'pty'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Every other test: a hang fails at 60 s instead of holding the run forever (2026-12-06: mutation testing showed mutants
 # that only "fail" by hanging, and a hang in a gate run has no default limit). Overrides are matched in order, so the
 # slower suites listed above and below keep their longer limits.
@@ -80,3 +87,12 @@ retries = 1
 # paths. Run with `cargo nextest run --profile windows-file-io`; `block` names are not file I/O (the lock matcher).
 [profile.windows-file-io]
 default-filter = '(package(spidair-session) | package(spidair-types) | package(spidair-checkpoint)) & test(/lock|append|rename|replace_file|replaced|verbatim_path|busy_rename/) & !test(/block/)'
+
+# The nightly soak (.github/workflows/nightly.yml, job soak-linux, `--profile nightly`): the kill -9 rounds run their night share
+# (NIGHT_KILL_ROUNDS=28 per scenario) and the chaos storm its seeds, which take minutes, not the 60 s of the default profile. The
+# soak's pty suites share the pty group and are retried once, so a flaky run is listed as flaky and not lost.
+[[profile.nightly.overrides]]
+filter = 'binary_id(spidair::it) & (test(/^night_/) | test(/^chaos_pty::/) | test(/^swarm_e2e::/) | test(/^rpc_subagent_e2e::/) | test(/subagent/))'
+test-group = 'pty'
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 60 }

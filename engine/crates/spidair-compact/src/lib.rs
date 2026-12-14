@@ -3,6 +3,8 @@
 //! [`compact`] turns the dropped session entries plus the previous summary into a new summary without a model
 //! call; [`RecallIndex`] and [`RecallTool`] let the model search and read the full session JSONL by `#N` ref.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod extract;
 mod headless;
 mod index;

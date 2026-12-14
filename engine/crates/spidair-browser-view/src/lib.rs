@@ -7,6 +7,8 @@
 //! input sent with an `id` with a [`ViewEvent::Ack`].
 //! The daemon's port and token come from [`read_daemon_info`], which refuses a file readable by other users.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod client;
 mod daemon;
 mod error;

@@ -784,6 +784,41 @@ mod tests {
     }
 
     #[test]
+    fn a_reread_is_priced_only_when_the_input_price_is_set() {
+        let mut model = Model::default();
+        assert_eq!(reread_cost(&model, 1_000_000), None);
+        model.cost.input = 2.0;
+        assert_eq!(reread_cost(&model, 500_000), Some(1.0));
+    }
+
+    #[test]
+    fn a_thinking_change_warns_only_on_a_billed_anthropic_model_past_the_tail() {
+        let mut model = Model {
+            api: "anthropic-messages".into(),
+            ..Model::default()
+        };
+        assert!(thinking_switch_warning(&model, 50_000).is_none(), "a free model");
+        model.cost.input = 3.0;
+        assert!(
+            thinking_switch_warning(&model, STABILITY_TAIL_TOKENS).is_none(),
+            "within the tail"
+        );
+        assert!(thinking_switch_warning(&model, 50_000).is_some());
+        model.api = "openai-completions".into();
+        assert!(
+            thinking_switch_warning(&model, 50_000).is_none(),
+            "only Anthropic re-reads after a thinking change"
+        );
+    }
+
+    #[test]
+    fn a_cost_below_a_cent_is_shown_as_less_than_a_cent() {
+        assert_eq!(format_usd(0.005), "<$0.01");
+        assert_eq!(format_usd(0.01), "$0.01");
+        assert_eq!(format_usd(1.5), "$1.50");
+    }
+
+    #[test]
     fn bills_input_when_any_input_or_cache_price_is_above_zero() {
         let mut model = Model::default();
         assert!(!bills_input(&model), "a free model");

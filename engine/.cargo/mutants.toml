@@ -76,4 +76,15 @@ exclude_re = [
     # Session::flush_pending: `on_disk || pending.is_empty()` as `&&`. flush clears pending when it sets on_disk, and a session
     # that is not on disk always holds its header in pending, so the two forms agree on every reachable state.
     'session\.rs:\d+:\d+: replace \|\| with && in Session::flush_pending',
+    # Stream::finish: `(needs && !has_finish) || stop_reason == Pending` as `&&`. A new message starts Pending, and the only
+    # other writes of stop_reason are cx.stop (which sets has_finish at once) and the no-finish-reason default (which needs
+    # !needs_finish_reason). So Pending holds exactly when needs && !has_finish, and both forms are that condition.
+    'openai\.rs:704:59: replace \|\| with &&',
+    # Fail::aborted: the `aborted` flag is read only by run's `fail.aborted || cancel.is_cancelled()`, and Fail::aborted is
+    # built only after the run's token completed its cancelled() future, which stays cancelled. So the reason is Aborted
+    # with or without the flag, and the flag never changes a result.
+    'http\.rs:\d+:\d+: delete field aborted from struct Self expression in Fail::aborted',
+    # wait_exit: `if !stopping { tree.release() }` as `if stopping { tree.release() }`. On unix ProcessTree is a unit struct and
+    # release is a no-op, so the two forms do the same thing here; the Windows job-object effect is not built by this run.
+    'conn\.rs:\d+:\d+: delete ! in wait_exit',
 ]

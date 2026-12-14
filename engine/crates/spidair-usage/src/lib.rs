@@ -14,6 +14,8 @@
 //! Credentials are never printed or put into an error text; a credential that appears in an HTTP error body is
 //! replaced by `***`.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod anthropic;
 mod antigravity;
 mod auth;
