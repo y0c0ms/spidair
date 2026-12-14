@@ -228,3 +228,38 @@ pub mod fuzz {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_bearer_auth_has_a_token_to_renew() {
+        assert!(Auth::ApiKey(Secret("key".into())).bearer().is_none());
+        let token = BearerToken::new(Secret("tok".into()));
+        let held = Auth::Bearer(token).bearer().expect("the bearer token");
+        assert_eq!(held.get().0, "tok");
+    }
+
+    #[test]
+    fn a_token_counts_the_handles_that_share_it() {
+        let token = BearerToken::new(Secret("tok".into()));
+        assert_eq!(token.holders(), 1);
+        let shared = token.clone();
+        assert_eq!(token.holders(), 2);
+        drop(shared);
+        assert_eq!(token.holders(), 1);
+    }
+
+    #[test]
+    fn a_token_is_shown_without_its_secret() {
+        let token = BearerToken::new(Secret("tok".into()));
+        assert_eq!(format!("{token:?}"), "BearerToken(..)");
+    }
+
+    #[test]
+    fn the_fuzz_decoder_counts_the_events_it_accepts() {
+        let chunks: [&[u8]; 2] = [b"data: [DONE]\n\n", b"data: [DONE]\n\n"];
+        assert_eq!(fuzz::decode_sse(fuzz::Api::OpenAi, &chunks), Ok(2));
+    }
+}

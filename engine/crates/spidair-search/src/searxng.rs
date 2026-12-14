@@ -24,6 +24,20 @@ struct Item {
     url: String,
     #[serde(default)]
     content: String,
+    /// `2026-12-10T08:30:00` when the engine knows the page's date, else absent or empty.
+    #[serde(default, rename = "publishedDate")]
+    published_date: Option<String>,
+}
+
+/// The calendar day of a `SearXNG` `publishedDate` (`2026-12-10T08:30:00` gives `2026-12-10`); `None` when it does not
+/// start with a day.
+fn calendar_day(published: &str) -> Option<String> {
+    let day = published.get(..10)?;
+    let shape_ok = day.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    shape_ok.then(|| day.to_owned())
 }
 
 /// Searches `query` at `base_url`, giving up after `timeout`, with `headers` on the request (`searxngHeaders` from
@@ -84,6 +98,7 @@ pub(crate) async fn search(
             url: item.url,
             snippet: item.content.trim().to_owned(),
             engine: "searxng".to_owned(),
+            published: item.published_date.as_deref().and_then(calendar_day),
         })
         .collect())
 }
@@ -136,6 +151,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_publication_date_is_kept_as_its_calendar_day() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "dated", "url": "https://a.example/1", "content": "c", "publishedDate": "2026-12-10T08:30:00"},
+                {"title": "null", "url": "https://a.example/2", "content": "c", "publishedDate": null},
+                {"title": "other form", "url": "https://a.example/3", "content": "c", "publishedDate": "10/12/2026"},
+            ]})))
+            .mount(&server)
+            .await;
+        let hits = run(&server, TIMEOUT).await.unwrap();
+        let days: Vec<Option<&str>> = hits.iter().map(|h| h.published.as_deref()).collect();
+        assert_eq!(days, [Some("2026-12-10"), None, None]);
+    }
+
+    #[tokio::test]
     async fn maps_results() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -156,7 +188,8 @@ mod tests {
                 title: "htmd".into(),
                 url: "https://github.com/letmutex/htmd".into(),
                 snippet: "HTML to md".into(),
-                engine: "searxng".into()
+                engine: "searxng".into(),
+                published: None,
             }]
         );
     }

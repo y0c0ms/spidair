@@ -4255,6 +4255,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-http",
+ "spidair-proctree",
  "spidair-provider",
  "spidair-types",
  "strsim",

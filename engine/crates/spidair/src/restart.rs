@@ -555,11 +555,64 @@ pub(crate) fn hand_over(
         program: pending.candidate,
         args: pending.resumed.args.clone(),
         env: restart_env(&pending.meta, Some(approver)),
+        cwd: None,
     };
     // The new engine execs over this process: the subagent runs' children go first, so none writes the session it resumes.
     spidair_subagents::runner::kill_children_for_restart();
     ui.send(UiRequest::Handover(handover)).ok();
     true
+}
+
+/// The hand-over that opens `session` in `folder`, another folder than this engine's: `/resume` of a session the folder it
+/// was started in records. The new engine is this binary, started in `folder` with the session, so its working directory,
+/// tools, footer, project files, extensions and child agents are that folder's. It opens the session with the model and
+/// thinking level the session recorded, and keeps the approval mode this engine has now. Refused while background work
+/// runs, which the hand-over would stop.
+pub(crate) fn folder_handover(
+    handle: &Handle,
+    session: &Path,
+    folder: &Path,
+    approver: &Approver,
+) -> std::result::Result<Handover, String> {
+    let resume = handle
+        .resume
+        .get()
+        .ok_or("resume refused: this run has no session file to hand over")?;
+    let agent = handle
+        .agent
+        .get()
+        .ok_or("resume refused: the engine is not ready for a hand-over")?;
+    let runs = handle
+        .runs
+        .get()
+        .ok_or("resume refused: the engine is not ready for a hand-over")?;
+    let blockers = running(&agent.jobs(), &runs.snapshot());
+    if !blockers.is_empty() {
+        return Err(format!(
+            "resume refused: {} still running; opening a session of {} restarts the engine, and that would stop the \
+             work:\n{}\nWait for them, then /resume again.",
+            count(blockers.len()),
+            folder.display(),
+            blockers.join("\n")
+        ));
+    }
+    let (program, _) = original_exe()?;
+    let mut args = resume.launch.clone();
+    args.push(OsString::from("--session"));
+    args.push(
+        std::path::absolute(session)
+            .map_err(|e| e.to_string())?
+            .into_os_string(),
+    );
+    Ok(Handover {
+        program: program.to_path_buf(),
+        args,
+        env: vec![(
+            OsString::from(crate::approve::INHERITED_MODE_ENV),
+            Some(OsString::from(approver.mode().as_str())),
+        )],
+        cwd: Some(folder.to_path_buf()),
+    })
 }
 
 /// Hands the new engine the extensions' state the old one wrote before the hand-over, and records the restart in the
@@ -1467,6 +1520,36 @@ mod tests {
         };
         assert_eq!(handover.program, std::fs::canonicalize(&candidate).unwrap());
         assert!(handover.args.iter().any(|a| a == "--session"));
+    }
+
+    #[test]
+    fn a_folder_hand_over_opens_the_session_in_its_folder_with_the_approval_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (handle, shared) = attached(dir.path());
+        let session = lock(&shared).path().to_path_buf();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+
+        let handover = folder_handover(&handle, &session, &folder, &approver).unwrap();
+        assert_eq!(handover.cwd.as_deref(), Some(folder.as_path()));
+        assert_eq!(
+            handover.program,
+            std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+            "this binary starts again"
+        );
+        let [.., flag, file] = handover.args.as_slice() else {
+            panic!("the session argument: {:?}", handover.args)
+        };
+        assert_eq!(flag, "--session");
+        assert_eq!(Path::new(file), session.as_path());
+        assert_eq!(
+            handover.env,
+            [(
+                OsString::from(crate::approve::INHERITED_MODE_ENV),
+                Some(OsString::from("write"))
+            )]
+        );
     }
 
     #[cfg(unix)]

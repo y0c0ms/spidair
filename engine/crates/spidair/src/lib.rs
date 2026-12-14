@@ -82,6 +82,7 @@ mod resume_loads;
 mod resume_preview;
 mod rpc_host;
 mod rpc_mode;
+mod session_folder;
 mod session_lookup;
 mod settings_rows;
 mod setup;
@@ -114,13 +115,20 @@ async fn run(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn
     code
 }
 
-async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> spidair_types::Result<u8> {
+async fn run_mode(
+    mut args: Args,
+    extra: Vec<Box<dyn Extension>>,
+    side_views: SideViewsFn,
+) -> spidair_types::Result<u8> {
     // The log sink is set before any extension runs, in every mode: a command an extension runs at session start
     // (herdr's first pane report) logs its failure to spidair.log like the later ones. A missing agent dir is reported
     // by the config load below.
     if let Ok(dir) = config::AgentDir::locate() {
         ext_host::set_spidair_log(dir.path().join("spidair.log"));
     }
+    // A session recorded in another folder is started in that folder, before anything reads the folder. Before the
+    // preflight too, so the preflight answers for the start the engine makes.
+    session_folder::enter(&mut args)?;
     // The write-ahead check a restart candidate runs: argument parsing happened above; the real startup path (config,
     // models, the session open) runs here, then the version line and exit 0. Never the TUI.
     if args.restart_preflight {
@@ -230,8 +238,24 @@ where
     run_with_views(args, extra, user_manifests, no_side_views)
 }
 
-/// The body of [`run_with_args`], with the side views of [`SideViewsFn`].
+/// The body of [`run_with_args`], with the side views of [`SideViewsFn`]. Whatever mode runs, the browsers it started
+/// are ended as it returns (their processes do not outlive the engine).
 fn run_with_views<I, T>(
+    args: I,
+    extra: Vec<Box<dyn Extension>>,
+    user_manifests: Vec<&'static str>,
+    side_views: SideViewsFn,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let code = run_engine(args, extra, user_manifests, side_views);
+    spidair_search::stop_browsers();
+    code
+}
+
+fn run_engine<I, T>(
     args: I,
     extra: Vec<Box<dyn Extension>>,
     user_manifests: Vec<&'static str>,

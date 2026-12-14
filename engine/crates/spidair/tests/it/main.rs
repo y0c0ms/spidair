@@ -69,6 +69,8 @@ mod pty_e2e;
 mod restart_away_pty;
 mod restart_pty;
 mod resume_copy_replay;
+#[cfg(unix)]
+mod resume_folder_pty;
 mod resume_keeps_cache;
 mod resume_load;
 mod rewind_tui;

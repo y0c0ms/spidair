@@ -607,7 +607,17 @@ pub(crate) fn is_retryable_message(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+    use spidair_types::{BoxFuture, Secret};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::stall_tests::Quiet;
     use super::*;
+    use crate::Renew;
 
     #[test]
     fn retry_classification() {
@@ -712,6 +722,210 @@ mod tests {
                 "attempt {attempt}: {wait} s, expected between {} and {base} s",
                 base * 0.75
             );
+        }
+    }
+
+    #[test]
+    fn a_unique_local_ipv6_address_is_local_and_a_global_one_is_not() {
+        assert!(is_local_endpoint("http://[fc00::1]:8080/v1"));
+        assert!(is_local_endpoint("http://[fd12:3456::1]:8080/v1"));
+        assert!(!is_local_endpoint("http://[2001:db8::1]:8080/v1"));
+    }
+
+    #[test]
+    fn an_on_reject_hook_is_shown_by_name_only() {
+        let hook = OnReject(Box::new(|_: u16, _: &str| -> Option<HttpRequest> { None }));
+        assert_eq!(format!("{hook:?}"), "OnReject");
+    }
+
+    #[tokio::test]
+    async fn a_network_failure_names_every_cause_of_the_error() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("address")
+            .port();
+        let err = Client::new()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("nothing listens on the port");
+        let fail = Fail::network(&err);
+        assert!(fail.retryable, "a connection error may be sent again");
+        assert!(fail.message.starts_with("Connection error: "), "{}", fail.message);
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            assert!(
+                fail.message.contains(&cause.to_string()),
+                "{cause} is missing from {}",
+                fail.message
+            );
+            source = cause.source();
+        }
+    }
+
+    /// A local server that answers every request with `response` and counts the requests. Returns its URL and the count.
+    async fn answering(response: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, count)
+    }
+
+    /// Runs `req` to its end with `handler` (short limits); returns every event sent.
+    async fn run_request(req: HttpRequest, handler: impl Handler, cancel: CancelToken) -> Vec<AssistantEvent> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let limits = StreamLimits {
+            head: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        };
+        run(Client::new(), req, handler, Model::default(), cancel, tx, limits).await;
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_server_marks_retryable_or_not_is_retried_or_not_as_it_says() {
+        let (url, _) = answering(
+            "HTTP/1.1 400 Bad Request\r\nx-should-retry: true\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad",
+        )
+        .await;
+        let resp = Client::new().post(url).send().await.expect("response");
+        let (status, body, fail) = http_failure(resp).await;
+        assert_eq!((status, body.as_str()), (400, "bad"));
+        assert!(fail.retryable, "x-should-retry: true makes a 400 retryable");
+        let (url, _) = answering("HTTP/1.1 500 Internal Server Error\r\nx-should-retry: false\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad").await;
+        let resp = Client::new().post(url).send().await.expect("response");
+        let (_, _, fail) = http_failure(resp).await;
+        assert!(!fail.retryable, "x-should-retry: false makes a 500 final");
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_of_exactly_the_maximum_is_waited_for_not_refused() {
+        let (url, _) = answering(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 60\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno",
+        )
+        .await;
+        let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
+        let (tx, _rx) = mpsc::channel(64);
+        let limits = StreamLimits {
+            head: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        };
+        let run_once = run(
+            Client::new(),
+            req,
+            Quiet,
+            Model::default(),
+            CancelToken::new(),
+            tx,
+            limits,
+        );
+        // The server asks for the longest delay the client takes: the request waits it out (the wait outlasts this bound).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), run_once)
+                .await
+                .is_err(),
+            "a request is not ended at once by a delay of exactly the maximum"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_400_is_logged_as_a_refused_request() {
+        crate::refusal::set_refusal_log_hook(crate::refusal::record);
+        let logged = |status: u16| {
+            crate::refusal::RECORDED
+                .lock()
+                .expect("recorded lines")
+                .iter()
+                .any(|l| l.starts_with(&format!("request refused ({status})")))
+        };
+        let (url, _) = answering("HTTP/1.1 500 Internal Server Error\r\nx-should-retry: false\r\ncontent-length: 3\r\nconnection: close\r\n\r\nsad").await;
+        let req = HttpRequest::new(url, [], None, &json!({"messages": []})).expect("request");
+        run_request(req, Quiet, CancelToken::new()).await;
+        assert!(!logged(500), "a 500 is not a refused request");
+        let (url, _) = answering(
+            "HTTP/1.1 400 Bad Request\r\nx-should-retry: false\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad",
+        )
+        .await;
+        let req = HttpRequest::new(url, [], None, &json!({"messages": []})).expect("request");
+        run_request(req, Quiet, CancelToken::new()).await;
+        assert!(logged(400), "a 400 is logged as a refused request");
+    }
+
+    struct Renews {
+        fresh: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl Renew for Renews {
+        fn renew<'a>(&'a self, _rejected: &'a str) -> BoxFuture<'a, Option<Secret>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(Secret(self.fresh.to_owned()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_is_not_a_401_does_not_renew_the_token() {
+        let (url, count) =
+            answering("HTTP/1.1 400 Bad Request\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad").await;
+        let renewer = Arc::new(Renews {
+            fresh: "fresh",
+            calls: AtomicUsize::new(0),
+        });
+        let mut req = HttpRequest::new(url, [], Some(("authorization", "Bearer stale")), &json!({})).expect("request");
+        req.bearer = Some(BearerToken::with_renewer(Secret("stale".to_owned()), renewer.clone()));
+        let events = run_request(req, Quiet, CancelToken::new()).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { .. })),
+            "a 400 ends the request: {:?}",
+            events.last()
+        );
+        assert_eq!(renewer.calls.load(Ordering::SeqCst), 0, "no renewal for a 400");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "the 400 is not sent again");
+    }
+
+    /// Fails the stream after cancelling its token, as a host that stops a run while the body is being read does.
+    struct CancelThenFail(CancelToken);
+
+    impl Handler for CancelThenFail {
+        fn on_event(&mut self, _ev: SseEvent, _cx: &mut Cx) -> Result<(), String> {
+            self.0.cancel();
+            Err("boom".to_owned())
+        }
+
+        fn finish(&mut self, _cx: &mut Cx) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_after_its_run_was_cancelled_ends_as_aborted() {
+        let (url, _) =
+            answering("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: one\n\n")
+                .await;
+        let cancel = CancelToken::new();
+        let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
+        let events = run_request(req, CancelThenFail(cancel.clone()), cancel).await;
+        match events.last() {
+            Some(AssistantEvent::Error { reason, .. }) => {
+                assert_eq!(*reason, StopReason::Aborted, "the run was cancelled, so it is an abort");
+            }
+            other => panic!("expected the failure to end the stream, got {other:?}"),
         }
     }
 }

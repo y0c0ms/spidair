@@ -473,6 +473,8 @@ pub struct Handover {
     /// Variables set or removed (`None`) in its environment; everything else is inherited, the MALLOC_* tuning
     /// included.
     pub env: Vec<(OsString, Option<OsString>)>,
+    /// The folder it starts in; this process's folder when `None`.
+    pub cwd: Option<PathBuf>,
 }
 
 impl Handover {
@@ -480,6 +482,9 @@ impl Handover {
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
         for (key, value) in &self.env {
             match value {
                 Some(value) => command.env(key, value),

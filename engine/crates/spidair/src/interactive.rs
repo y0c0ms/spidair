@@ -249,6 +249,14 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
     report_problems(&ui_tx, config.dir().path(), &problems);
+    if let Some(text) = &args.folder_notice {
+        ui_tx
+            .send(UiRequest::Notify {
+                text: text.clone(),
+                level: Level::Info,
+            })
+            .ok();
+    }
     ext.set_session(session.as_ref());
     ext.set_agent_model(&agent);
     ext.emit(&agent, EventName::SessionStart, json!({}));
@@ -2114,8 +2122,71 @@ mod tests {
             notices(&drain(&mut ui)),
             [
                 ("Already in this session.".to_owned(), Level::Info),
-                ("No session nope in this directory.".to_owned(), Level::Error),
+                (
+                    "Session not opened: session: no session with id nope".to_owned(),
+                    Level::Error
+                ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_whose_folder_is_gone_opens_here_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-project");
+        let mut old = Session::create(dir.path(), &gone).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(crate::session_folder::gone_notice(&gone), Level::Info)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_in_another_existing_folder_hands_the_engine_over_to_that_folder() {
+        crate::restart::remember_exe();
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        let mut old = Session::create(dir.path(), &there).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+        let args = <Args as clap::Parser>::try_parse_from(["spidair"]).unwrap();
+        controls.restart.attach(
+            &args,
+            controls.agent.clone(),
+            Registry::new(dir.path().join("runs")),
+            Arc::clone(controls.session.as_ref().unwrap()),
+        );
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter().any(|r| matches!(
+                r,
+                UiRequest::Handover(h) if h.cwd.as_deref() == Some(there.as_path())
+                    && h.args.iter().any(|a| a == "--session")
+            )),
+            "the engine starts again in {}",
+            there.display()
+        );
+        assert!(notices(&sent).is_empty(), "the hand-over says nothing of its own");
+        assert_ne!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session opens in the new engine, not here"
         );
     }
 

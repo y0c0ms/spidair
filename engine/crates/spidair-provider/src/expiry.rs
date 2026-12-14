@@ -78,6 +78,25 @@ mod tests {
     const MIN: u64 = 60;
 
     #[test]
+    fn a_resend_is_questioned_only_after_the_cache_ttl() {
+        let ttl = Duration::from_secs(3600);
+        assert!(!should_ask_before_resend(ttl, ttl, MIN_CONTEXT_TOKENS));
+        assert!(should_ask_before_resend(
+            ttl + Duration::from_secs(1),
+            ttl,
+            MIN_CONTEXT_TOKENS
+        ));
+    }
+
+    #[test]
+    fn an_idle_time_from_ninety_minutes_is_shown_in_hours() {
+        let question =
+            |idle: u64| expiry_question(Duration::from_secs(idle * 60), Duration::from_secs(3600), 1000, None);
+        assert!(question(90).contains("idle 1.5 h"), "{}", question(90));
+        assert!(question(89).contains("idle 89 min"), "{}", question(89));
+    }
+
+    #[test]
     fn the_ttl_is_one_hour_with_long_retention_and_five_minutes_without() {
         assert_eq!(cache_ttl(true), CACHE_TTL_LONG);
         assert_eq!(cache_ttl(false), CACHE_TTL_SHORT);

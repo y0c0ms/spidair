@@ -214,6 +214,12 @@ impl GeminiPool {
     }
 }
 
+/// Ends every browser this process runs, with all of its processes. The engine calls it as it exits (see
+/// [`browser::stop_all`]); a pool that was shut down has none left.
+pub fn stop_browsers() {
+    browser::stop_all();
+}
+
 /// How an ask joins the cache and the asks already running.
 enum Join {
     Hit(Answer),

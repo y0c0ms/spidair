@@ -630,6 +630,11 @@ fn log_activation(data: &Value) {
     log_line(data.get("text").and_then(Value::as_str).unwrap_or("away on"));
 }
 
+/// The `spidair.log` line of an extension's `ctx.abort()`: the run ends, and this line is the only trace of why it ended.
+fn abort_log_line(extension: &str) -> String {
+    format!("[ext {extension}] aborted the run (ctx.abort)")
+}
+
 /// Applies one queued effect of `extension`.
 fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Notes>, extension: &str, effect: Effect) {
     match effect {
@@ -657,7 +662,10 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
                 out.note(&format!("[ext {extension}] entry not saved: {e}"));
             }
         }
-        Effect::Abort {} => agent.abort(),
+        Effect::Abort {} => {
+            log_line(&abort_log_line(extension));
+            agent.abort();
+        }
         Effect::RunProcess {
             program,
             args,
@@ -901,6 +909,14 @@ mod tests {
         ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
             tokio::sync::mpsc::channel(1).1
         }
+    }
+
+    #[test]
+    fn an_extension_abort_is_logged_with_the_extension_name() {
+        assert_eq!(
+            abort_log_line("loop-guard"),
+            "[ext loop-guard] aborted the run (ctx.abort)"
+        );
     }
 
     fn quiet_agent() -> Agent {
