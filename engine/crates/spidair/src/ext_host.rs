@@ -112,6 +112,10 @@ impl ExtHost {
         Self::with_mode(guard, disabled, extra, Mode::Tui)
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "construction of the extension host, before any screen opens (startup of every mode)"
+    )]
     fn with_mode(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>, mode: Mode) -> Self {
         // herdr reports the pane its process runs in. Only modes with a terminal pane of their own have one: an rpc
         // child (a subagent) inherits its parent's HERDR_* variables and would report and release the parent's pane.
@@ -367,7 +371,7 @@ impl ExtHost {
             }));
             // A quarantine notice of the tick is shown as a note on stderr: no mode's screen is open here.
             for notice in slot.registry.take_notices() {
-                eprintln!("[ext {}] {}", notice.extension, notice.message);
+                log_line(&format!("[ext {}] {}", notice.extension, notice.message));
             }
         }
         lock(&self.pending).extend(fresh);
@@ -612,7 +616,7 @@ static SPIDAIR_LOG: OnceLock<PathBuf> = OnceLock::new();
 /// and a warning shown once in the chat are explained there. The first call wins.
 pub fn set_spidair_log(path: PathBuf) {
     SPIDAIR_LOG.set(path).ok();
-    spidair_session::set_log_hook(log_line);
+    spidair_types::set_log_hook(log_line);
     // A refused request's line carries the start of the request body (the user's text): redacted like every other output.
     let redactor = spidair_guard::Redactor::from_env();
     spidair_provider::set_refusal_log_hook(move |line| log_line(&redactor.redact(line)));
@@ -628,6 +632,11 @@ pub(crate) fn log_line(line: &str) {
 /// Logs one away-mode activation (its `text`, from the entry the extension wrote) to the activation log.
 fn log_activation(data: &Value) {
     log_line(data.get("text").and_then(Value::as_str).unwrap_or("away on"));
+}
+
+/// The `spidair.log` line of an extension's `ctx.abort()`: the run ends, and this line is the only trace of why it ended.
+fn abort_log_line(extension: &str) -> String {
+    format!("[ext {extension}] aborted the run (ctx.abort)")
 }
 
 /// Applies one queued effect of `extension`.
@@ -657,7 +666,10 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
                 out.note(&format!("[ext {extension}] entry not saved: {e}"));
             }
         }
-        Effect::Abort {} => agent.abort(),
+        Effect::Abort {} => {
+            log_line(&abort_log_line(extension));
+            agent.abort();
+        }
         Effect::RunProcess {
             program,
             args,
@@ -901,6 +913,14 @@ mod tests {
         ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
             tokio::sync::mpsc::channel(1).1
         }
+    }
+
+    #[test]
+    fn an_extension_abort_is_logged_with_the_extension_name() {
+        assert_eq!(
+            abort_log_line("loop-guard"),
+            "[ext loop-guard] aborted the run (ctx.abort)"
+        );
     }
 
     fn quiet_agent() -> Agent {

@@ -36,6 +36,8 @@
 //! assert_eq!(engine.label(0.0).as_deref(), Some("1/2"));
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod condition;
 pub mod decide;
 pub mod limit;

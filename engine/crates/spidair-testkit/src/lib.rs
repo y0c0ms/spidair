@@ -4,6 +4,8 @@
 //! prompt-cache invariant of every session ([`cache_invariant`]) and the request-shape rules ([`request_shape`]) on every
 //! body it receives. [`hostile`] is the hostile-text strategy for property tests.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod cache_invariant;
 pub mod hostile;
 pub mod mock_anthropic;

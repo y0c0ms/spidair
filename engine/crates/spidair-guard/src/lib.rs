@@ -8,6 +8,8 @@
 //! - [`Redactor`]: secret redaction of text before it is shown or sent to a model.
 //! - [`SentMessages`]: the conversation as sent to the provider; sent messages are never redacted again.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod command;
 pub mod learned;
 pub mod redact;

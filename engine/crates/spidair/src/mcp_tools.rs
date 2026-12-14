@@ -97,7 +97,7 @@ async fn from_broker(socket: &Path) -> Vec<Arc<dyn Tool>> {
     match broker_tools(socket).await {
         Ok(tools) => tools,
         Err(e) => {
-            eprintln!("spidair: {e}");
+            crate::ext_host::log_line(&e.to_string());
             Vec::new()
         }
     }
@@ -108,7 +108,7 @@ pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBun
     match McpConfig::load(path) {
         Ok(config) => bundles(&config, cache_dir, auth_dir),
         Err(e) => {
-            eprintln!("spidair: {e}");
+            crate::ext_host::log_line(&e.to_string());
             Vec::new()
         }
     }
@@ -127,8 +127,8 @@ pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     for task in tasks {
         match task.await {
             Ok((_, Ok(mut more))) => tools.append(&mut more),
-            Ok((_, Err(e))) => eprintln!("spidair: {e}"),
-            Err(_) => eprintln!("spidair: mcp server load task failed"),
+            Ok((_, Err(e))) => crate::ext_host::log_line(&e.to_string()),
+            Err(_) => crate::ext_host::log_line("mcp server load task failed"),
         }
     }
     tools

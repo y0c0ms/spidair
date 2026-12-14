@@ -4105,6 +4105,7 @@ name = "spidair-http"
 version = "0.2.5"
 dependencies = [
  "reqwest",
+ "spidair-types",
  "webpki-root-certs",
 ]
 
@@ -4255,6 +4256,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spidair-http",
+ "spidair-proctree",
  "spidair-provider",
  "spidair-types",
  "strsim",
@@ -4281,8 +4283,10 @@ dependencies = [
 name = "spidair-sesync"
 version = "0.2.5"
 dependencies = [
+ "base64 0.23.1",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "spidair-session",
  "spidair-types",
  "tempfile",

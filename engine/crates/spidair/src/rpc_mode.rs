@@ -85,6 +85,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             bust: None,
             cache_stats: spidair_provider::CacheStats::default(),
             edit_baselines: None,
+            notify: None,
         },
     )?;
     subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());

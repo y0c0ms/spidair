@@ -93,14 +93,21 @@ async fn definitions_have_schemas() {
     .collect();
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(
-        &names[..4],
-        ["web_search", "fetch_content", "get_search_content", "codex_answer"]
+        &names[..5],
+        [
+            "web_search",
+            "fetch_content",
+            "get_search_content",
+            "codex_answer",
+            "source_check"
+        ]
     );
     // `gemini_answer` is listed only in a build with the `gemini` feature.
     assert_eq!(names.contains(&"gemini_answer"), cfg!(feature = "gemini"), "{names:?}");
-    assert_eq!(names.len(), if cfg!(feature = "gemini") { 5 } else { 4 });
+    assert_eq!(names.len(), if cfg!(feature = "gemini") { 6 } else { 5 });
     assert_eq!(defs[2].parameters["required"], json!(["responseId"]));
-    assert_eq!(defs[0].parameters["required"], json!(["query"]));
+    // query or queries: neither is required by the schema, the handler says which one is missing.
+    assert_eq!(defs[0].parameters["required"], Value::Null);
     assert_eq!(
         defs[0].parameters["properties"]["mode"]["enum"],
         json!(["web", "answer", "repos"])
@@ -309,7 +316,7 @@ async fn bad_arguments_are_errors_for_the_model() {
     let server = MockServer::start().await;
     let web = tool(&server, "web_search");
     for (args, want) in [
-        (json!({}), "missing field `query`"),
+        (json!({}), "give query (one search) or queries"),
         (json!({"query": "  "}), "query is empty"),
         (json!({"query": "x", "mode": "images"}), "unknown variant `images`"),
         (json!({"query": "x", "max_results": "ten"}), "invalid type"),

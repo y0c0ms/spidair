@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, run_aborted,
+    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, log_line,
+    run_aborted,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -218,20 +219,28 @@ impl Agent {
         }
     }
 
+    /// Logs `text` to `spidair.log` and shows it to the user through [`AgentConfig::notify`].
+    fn report(&self, text: &str) {
+        log_line(text);
+        if let Some(notify) = self.with(|st| st.cfg.notify.clone()) {
+            notify(text);
+        }
+    }
+
     /// Waits until every effects subscriber ([`Agent::subscribe_effects`]) has pulled the events emitted so far, at
     /// most [`SETTLE_WAIT`]. A consumer pulls an event only after it has handled it, so an extension's steer queued at
     /// `turn_end` is in the queue when this returns; the run's decision then sees it. Returns at once when the run is
-    /// cancelled. A consumer that does not keep up is reported and no longer holds the run.
+    /// cancelled. A consumer that does not keep up is logged and no longer holds the run.
     pub(crate) async fn settle_events(&self, cancel: &CancelToken) {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}
             waited = tokio::time::timeout(SETTLE_WAIT, self.flush_where(|sub| sub.effects)) => {
                 if waited.is_err() {
-                    eprintln!(
-                        "spidair: the subscribers did not handle the turn's events within {} s; the run goes on",
+                    log_line(&format!(
+                        "the subscribers did not handle the turn's events within {} s; the run goes on",
                         SETTLE_WAIT.as_secs()
-                    );
+                    ));
                 }
             }
         }
@@ -272,11 +281,11 @@ impl Agent {
     pub fn start(&self, message: impl Into<Message>) {
         let message = message.into();
         if let Message::User(user) = &message {
-            // Hooks run without the lock: they may take a while (a refused prompt is reported on stderr).
+            // Hooks run without the lock: they may take a while (a refused prompt is logged).
             let text = user.content.text();
             let hooks = self.with(|st| st.cfg.lifecycle_hooks.clone());
             if let Err(reason) = hooks.iter().try_for_each(|hook| hook.prompt_submit(&text)) {
-                eprintln!("spidair: prompt refused by a hook: {reason}");
+                self.report(&format!("prompt refused by a hook: {reason}"));
                 return;
             }
         }
@@ -535,7 +544,7 @@ impl Agent {
 
     /// Compacts after a request overflowed the context window (the retry of `turn::overflow_retry`). Returns the number of
     /// entries the summary replaced. `None`: no compaction is configured, the model does not retry an overflow, the run
-    /// was cancelled, or the compaction failed (reported on stderr; the conversation is unchanged).
+    /// was cancelled, or the compaction failed (logged to spidair.log; the conversation is unchanged).
     pub(crate) async fn overflow_compact(&self, cancel: &CancelToken) -> Option<usize> {
         let compaction = self.with(|st| {
             let compaction = st.cfg.compaction.clone()?;
@@ -553,7 +562,9 @@ impl Agent {
             }
             Err(Error::Aborted) => None,
             Err(e) => {
-                eprintln!("spidair: context overflow: compaction failed, the run ends with the error: {e}");
+                log_line(&format!(
+                    "context overflow: compaction failed, the run ends with the error: {e}"
+                ));
                 None
             }
         }
@@ -561,7 +572,7 @@ impl Agent {
 
     /// Auto-compaction at the end of a run (called while the run is still active, so [`Agent::wait_idle`] returns
     /// after it): when nothing is queued, the context is over the model's threshold and the run was not cancelled.
-    /// A failure is reported on stderr and leaves the conversation unchanged.
+    /// A failure is logged to `spidair.log` and leaves the conversation unchanged.
     pub(crate) async fn auto_compact(&self, cancel: &CancelToken) {
         if cancel.is_cancelled() {
             return;
@@ -585,7 +596,7 @@ impl Agent {
                 self.with(|st| lazy::on_compaction(&st.cfg));
             }
             Err(Error::Aborted) => {}
-            Err(e) => eprintln!("spidair: auto compaction failed, the conversation is unchanged: {e}"),
+            Err(e) => self.report(&format!("auto compaction failed, the conversation is unchanged: {e}")),
         }
     }
 

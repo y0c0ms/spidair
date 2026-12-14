@@ -79,7 +79,7 @@ pub(crate) fn read_session(path: &Path) -> Result<PreviewBody, String> {
 /// counts its messages.
 pub(crate) fn read_sesync(path: &Path, tool: &str) -> Result<PreviewBody, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let imported = spidair_sesync::convert::convert(tool, &text)?;
+    let imported = spidair_sesync::convert::convert_session(tool, &text, path)?;
     let mut tail = Tail::default();
     for line in imported.body.as_bytes().rsplit(|b| *b == b'\n') {
         tail.line(line);

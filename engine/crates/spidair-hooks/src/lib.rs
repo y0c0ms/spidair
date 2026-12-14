@@ -32,6 +32,8 @@
 //! Hooks run synchronously on the calling thread (the tool hook trait is sync): a slow hook delays the turn by at
 //! most its timeout.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod config;
 mod platform;
 mod process;

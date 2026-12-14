@@ -385,7 +385,7 @@ fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, Stri
 /// file to open. A session already in the store (same id) is not written twice: its file is the answer.
 pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<PathBuf, String> {
     let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let imported = spidair_sesync::convert::convert(tool, &text)?;
+    let imported = spidair_sesync::convert::convert_session(tool, &text, source)?;
     let folder = if imported.cwd.is_empty() {
         cwd.to_path_buf()
     } else {

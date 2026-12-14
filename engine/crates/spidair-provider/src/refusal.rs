@@ -13,6 +13,16 @@ type LogHook = Box<dyn Fn(&str) + Send + Sync>;
 
 static LOG_HOOK: OnceLock<LogHook> = OnceLock::new();
 
+/// The lines the tests' hook has been given (the hook is set once per process, so every test reads through this).
+#[cfg(test)]
+pub(crate) static RECORDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The hook the tests set: records each line in [`RECORDED`].
+#[cfg(test)]
+pub(crate) fn record(line: &str) {
+    RECORDED.lock().expect("recorded lines").push(line.to_owned());
+}
+
 /// Sets where the refusal lines go (the host's `spidair.log`, redacted). The first call wins.
 pub fn set_refusal_log_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
     LOG_HOOK.set(Box::new(hook)).ok();
@@ -85,6 +95,19 @@ mod tests {
             "the body is cut at {BODY_CHARS} characters"
         );
         assert!(String::from_utf8_lossy(&raw).starts_with(text), "{text}");
+    }
+
+    #[test]
+    fn a_refused_request_is_logged_through_the_host_hook() {
+        set_refusal_log_hook(record);
+        log_refused(b"{\"messages\":[]}", 400, "bad request");
+        let recorded = RECORDED.lock().expect("recorded lines");
+        assert!(
+            recorded
+                .iter()
+                .any(|l| l.starts_with("request refused (400): bad request | roles: ")),
+            "{recorded:?}"
+        );
     }
 
     #[test]

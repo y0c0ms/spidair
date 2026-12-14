@@ -9,6 +9,8 @@
 //! Ported from oh-my-pi (MIT, packages/coding-agent/src/tools/checkpoint.ts at v18.20.0). Copyright (c) 2025 Mario
 //! Zechner (oh-my-pi contributors). The behaviour is ported, not the code: the store is content-addressed, not git.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod blob;
 mod error;
 mod hook;

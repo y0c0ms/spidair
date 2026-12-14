@@ -71,6 +71,10 @@ async fn register_with(config: &mut Config, env: &Env, can_ask: bool) {
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "startup, before the TUI takes the screen: the line is printed once, on the terminal"
+)]
 fn report(agent_dir: &Path, text: &str) {
     append_log(agent_dir, &[format!("external provider: {text}")]);
     eprintln!("spidair: external provider: {text}");
@@ -87,6 +91,10 @@ fn spec_of(cfg: &ExternalProviderConfig, agent_dir: &Path) -> ExternalSpec {
 }
 
 /// The saved or asked decision for `cfg`.
+#[expect(
+    clippy::print_stderr,
+    reason = "startup, before the TUI takes the screen: it asks on the terminal whether to run the provider"
+)]
 async fn approved(agent_dir: &Path, cfg: &ExternalProviderConfig, can_ask: bool) -> bool {
     let store = Store::new(agent_dir);
     let key = key(&cfg.name, &cfg.command, &cfg.args);

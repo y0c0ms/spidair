@@ -11,12 +11,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use spidair_agent::AgentEvents;
-use spidair_types::{AgentEvent, BoxFuture, Error, Message, Result, ThinkingLevel};
+use spidair_types::{AgentEvent, BoxFuture, Error, Message, Result, ThinkingLevel, log_line};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Session;
-use crate::log_hook::log_line;
 use crate::session::sanitise_name;
 use crate::session_id::new_session_id;
 
@@ -265,7 +264,6 @@ fn save_one(session: Option<&SharedSession>, event: &AgentEvent) {
     }
     if let Err(e) = save_event(&mut lock(s), event) {
         log_line(&format!("session not saved: {e}"));
-        eprintln!("spidair: {} ({e})", crate::session::DETACHED_MESSAGE);
     }
 }
 

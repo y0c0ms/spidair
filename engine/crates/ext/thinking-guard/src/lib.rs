@@ -4,6 +4,8 @@
 //! file. The HOST-READ list (wall clock, process environment) and the replay status are in README.md.
 //! Not engine runtime: a native Rust port that the replay test compares with the TypeScript run.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod config;
 mod detect;
 mod js;

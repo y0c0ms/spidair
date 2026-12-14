@@ -580,4 +580,58 @@ mod tests {
         assert_eq!(age(100, 250.0), 0);
         assert_eq!(age(1_000, 10.5), 990);
     }
+
+    #[test]
+    #[test]
+    fn detect_reads_sesyncs_own_directories_and_ignores_xdg() {
+        let home = tempfile::tempdir().expect("home");
+        let data = home.path().join(".local").join("share").join("sesync");
+        fs::create_dir_all(&data).expect("data dir");
+        fs::write(data.join("state.json"), "{}").expect("state");
+        let xdg = home.path().join("xdg");
+        fs::create_dir_all(xdg.join("sesync")).expect("xdg dir");
+        fs::write(xdg.join("sesync").join("state.json"), "{}").expect("xdg state");
+        let get = |k: &str| (k == "XDG_DATA_HOME").then(|| xdg.display().to_string());
+        let found = StateDir::detect(&get, Some(home.path()), 0).expect("detected");
+        assert_eq!(
+            found.dir, data,
+            "sesync does not read XDG_DATA_HOME, so neither does this"
+        );
+    }
+
+    #[test]
+    #[test]
+    fn sesync_dir_and_config_dir_override_the_home_folders() {
+        let tree = Tree::new();
+        let config = tempfile::tempdir().expect("config");
+        let get = |k: &str| match k {
+            "SESYNC_DIR" => Some(tree.data.path().display().to_string()),
+            "SESYNC_CONFIG_DIR" => Some(config.path().display().to_string()),
+            _ => None,
+        };
+        tree.write("state.json", &tree.state());
+        let home = tempfile::tempdir().expect("home");
+        let found = StateDir::detect(&get, Some(home.path()), 0).expect("detected");
+        assert_eq!(found.dir, tree.data.path());
+        assert_eq!(found.config, config.path());
+    }
+
+    #[test]
+    #[test]
+    fn a_byte_order_mark_on_sesyncs_files_and_a_session_header_is_ignored() {
+        let tree = Tree::new();
+        tree.write("state.json", &format!("\u{feff}{}", tree.state()));
+        tree.write(
+            "titles.json",
+            &format!(
+                "\u{feff}{{\"version\":1,\"titles\":{{{}:{{\"title\":\"Fix the parser\"}}}}}}",
+                serde_json::to_string(&tree.pi.display().to_string()).expect("json")
+            ),
+        );
+        fs::write(&tree.pi, format!("\u{feff}{PI}")).expect("pi file");
+        let rows = tree.state_dir().rows().expect("rows");
+        let pi = rows.iter().find(|r| r.id == "c-pi").expect("the pi row");
+        assert_eq!(pi.title, "Fix the parser", "titles.json without its BOM is read");
+        assert_eq!(pi.folder, "/home/me/proj", "the header line after a BOM is read");
+    }
 }

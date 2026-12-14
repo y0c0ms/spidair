@@ -6,6 +6,8 @@
 //! Host reads that spidair-ext cannot give yet are marked `HOST-READ:` below and listed in README.md. Where a branch
 //! needs one of them, the port takes the documented fallback and does not invent a value.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod config;
 mod logic;
 mod scan;

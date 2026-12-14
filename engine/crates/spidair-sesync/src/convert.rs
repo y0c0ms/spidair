@@ -10,7 +10,13 @@
 //! Nothing here reads or writes a file: [`convert`] takes the text and gives back the body and the header facts; the
 //! host writes it into the store (see `resume_host` in the `spidair` crate).
 
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use spidair_types::Message;
 use spidair_types::ids::parse_iso_timestamp;
 
@@ -47,8 +53,18 @@ pub const TOOLS: &[&str] = &["spidair", "pi", "omp", "journal", "claude"];
 
 /// Converts the session `text` of `tool` into spidair's format. `tool` is sesync's `fmt`: `spidair`, `pi`, `omp` and
 /// `journal` are Pi-shaped; `claude` is `Claude Code`'s transcript. `OpenCode` keeps its sessions in a database, so its
-/// rows have no file to convert.
+/// rows have no file to convert. Image blobs are not read: see [`convert_session`].
 pub fn convert(tool: &str, text: &str) -> Result<Imported, String> {
+    convert_with(tool, text, None)
+}
+
+/// [`convert`] for the session file `source`: an omp session's image blobs (`blob:sha256:<hash>`) are read from the
+/// blob store of its omp agent folder (see [`omp_blob_dir`]).
+pub fn convert_session(tool: &str, text: &str, source: &Path) -> Result<Imported, String> {
+    convert_with(tool, text, omp_blob_dir(source).as_deref())
+}
+
+fn convert_with(tool: &str, text: &str, blobs: Option<&Path>) -> Result<Imported, String> {
     match tool {
         "claude" => from_claude(text),
         "opencode" => Err(
@@ -56,26 +72,82 @@ pub fn convert(tool: &str, text: &str) -> Result<Imported, String> {
                            pick it from OpenCode with /import instead"
                 .to_owned(),
         ),
-        _ => from_pi(text),
+        _ => from_pi(text, blobs),
     }
 }
 
+/// The blob store of the omp session file `source`: the `blobs` folder beside its `sessions` folder (for
+/// `~/.omp/agent/sessions/<folder>/<file>`, `~/.omp/agent/blobs`).
+pub fn omp_blob_dir(source: &Path) -> Option<PathBuf> {
+    let sessions = source
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("sessions"))?;
+    Some(sessions.parent()?.join("blobs"))
+}
+
 /// A Pi-shaped session (`spidair`, `pi`, `omp`, a sesync journal): the header, then the entries with what spidair
-/// needs filled in.
-fn from_pi(text: &str) -> Result<Imported, String> {
+/// needs filled in. An entry this drops (omp's `model_usage`, `mode_change`, ...) is bypassed: its children hang off
+/// its own parent instead (see [`reparent`]).
+fn from_pi(text: &str, blobs: Option<&Path>) -> Result<Imported, String> {
     let header = pi_header(text).ok_or_else(|| "not a session: no `session` header line".to_owned())?;
     let mut entries: Vec<Value> = Vec::new();
+    let mut dropped: HashMap<String, Option<String>> = HashMap::new();
     for (i, line) in text.lines().enumerate() {
         let Some(value) = parse(line) else {
             continue;
         };
         match value.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "message" => entries.push(message_entry(&value, i + 1)?),
+            "message" => entries.push(message_entry(&value, i + 1, blobs)?),
             kind if PASS_THROUGH.contains(&kind) && value.get("id").is_some() => entries.push(value),
-            _ => {}
+            _ => {
+                if let Some(id) = value.get("id").and_then(Value::as_str) {
+                    let parent = value.get("parentId").and_then(Value::as_str).map(str::to_owned);
+                    dropped.insert(id.to_owned(), parent);
+                }
+            }
         }
     }
+    reparent(&mut entries, &dropped);
     finish(header, entries)
+}
+
+/// Points each kept entry past the entries the import dropped: a parent that was dropped is replaced by that entry's
+/// own parent, and so on up to a kept entry or the root. Without this the children of a dropped entry are orphans: a
+/// resume walks up from the leaf and stops at the missing id. A parent the source does not hold at all is left as it
+/// is.
+fn reparent(entries: &mut [Value], dropped: &HashMap<String, Option<String>>) {
+    let kept: HashSet<String> = entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for entry in entries.iter_mut() {
+        let Some(parent) = entry.get("parentId").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let nearest = nearest_kept(&parent, &kept, dropped);
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("parentId".into(), nearest.map_or(Value::Null, Value::String));
+        }
+    }
+}
+
+/// The nearest entry at or above `parent` that is kept; `None` when the dropped entries above `parent` reach the root
+/// (or loop back on themselves).
+fn nearest_kept(parent: &str, kept: &HashSet<String>, dropped: &HashMap<String, Option<String>>) -> Option<String> {
+    let mut cur = parent.to_owned();
+    let mut seen = HashSet::new();
+    loop {
+        if kept.contains(&cur) {
+            return Some(cur);
+        }
+        let Some(up) = dropped.get(&cur) else {
+            return Some(cur);
+        };
+        if !seen.insert(cur.clone()) {
+            return None;
+        }
+        cur = up.clone()?;
+    }
 }
 
 /// The first `session` line of a Pi-shaped file, as an object.
@@ -203,7 +275,7 @@ fn assistant_or_user(object: &Map<String, Value>, mut message: Map<String, Value
 }
 
 /// A `message` line: its message filled in for spidair and linked to the entry before it.
-fn message_entry(value: &Value, line: usize) -> Result<Value, String> {
+fn message_entry(value: &Value, line: usize, blobs: Option<&Path>) -> Result<Value, String> {
     let mut entry = value.as_object().cloned().unwrap_or_default();
     let missing = || format!("line {line}: a message with no `message` object");
     if entry.get("message").and_then(Value::as_object).is_none() {
@@ -218,9 +290,82 @@ fn message_entry(value: &Value, line: usize) -> Result<Value, String> {
         .get_mut("message")
         .and_then(Value::as_object_mut)
         .ok_or_else(missing)?;
+    inline_blobs(message, blobs);
     fill_message(message, ts);
     validate(message, line)?;
     Ok(Value::Object(entry))
+}
+
+/// The prefix of an omp image block's `data` that names a blob by its SHA-256.
+const BLOB_PREFIX: &str = "blob:sha256:";
+
+/// Replaces each image block of `message` that names an omp blob with the blob's bytes inline: base64, with the media
+/// type its magic bytes give. A blob that is not in the store, does not hash to its name, or is not a PNG, JPEG, GIF or
+/// `WebP` becomes a text note instead, so the request never carries a broken image.
+fn inline_blobs(message: &mut Map<String, Value>, blobs: Option<&Path>) {
+    let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for block in content.iter_mut() {
+        let named = match (
+            block.get("type").and_then(Value::as_str),
+            block.get("data").and_then(Value::as_str),
+        ) {
+            (Some("image"), Some(data)) => data.strip_prefix(BLOB_PREFIX).map(str::to_owned),
+            _ => None,
+        };
+        if let Some(hash) = named {
+            *block = blob_block(&hash, blobs);
+        }
+    }
+}
+
+/// The image block (or text note) for the blob `hash`, read from the store `blobs`.
+fn blob_block(hash: &str, blobs: Option<&Path>) -> Value {
+    let stored = blobs
+        .filter(|_| is_sha256_hex(hash))
+        .and_then(|dir| std::fs::read(dir.join(hash)).ok())
+        .filter(|bytes| sha256_hex(bytes) == hash);
+    let Some(bytes) = stored else {
+        return text_block(&format!("[image not found: {hash}]"));
+    };
+    match media_type(&bytes) {
+        Some(mime) => {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            serde_json::json!({"type": "image", "data": data, "mimeType": mime})
+        }
+        None => text_block(&format!("[image not supported: {hash}]")),
+    }
+}
+
+/// True for 64 lowercase hex digits: a blob name, which never holds a path separator.
+fn is_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    let digest = Sha256::digest(bytes);
+    for byte in &digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The media type a PNG, JPEG, GIF or `WebP` file starts with (its magic bytes).
+fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..].starts_with(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// The `customType` of an omp `developer` message once imported (see [`fill_message`]).
@@ -361,12 +506,18 @@ fn link(entries: &mut [Value]) {
 mod tests {
     use std::path::Path;
 
+    use serde_json::json;
+    use spidair_session::Entry;
+
     use super::*;
 
     /// A sesync journal fixture, made by `sesync-conv from-claude` from `claude-transcript.jsonl`.
     const JOURNAL: &str = include_str!("../tests/fixtures/sesync-journal.jsonl");
     /// The Claude Code transcript the journal was made from.
     const CLAUDE: &str = include_str!("../tests/fixtures/claude-transcript.jsonl");
+    /// An omp session with `model_usage`, `mode_change` and `ttsr_injection` entries between its messages (a real omp
+    /// file drops those kinds on import; see `tests/fixtures/omp-session.jsonl`).
+    const OMP: &str = include_str!("../tests/fixtures/omp-session.jsonl");
 
     /// The text of one message of the context.
     fn text(message: &Message) -> String {
@@ -443,6 +594,110 @@ mod tests {
     }
 
     #[test]
+    fn an_omp_session_with_dropped_entries_keeps_one_chain_to_the_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_messages = OMP.lines().filter(|l| l.contains("\"type\":\"message\"")).count();
+        assert_eq!(source_messages, 4, "the fixture's messages");
+        let imported = convert("omp", OMP).expect("converted");
+        assert_eq!(imported.messages, source_messages);
+        let entries: Vec<Value> = imported
+            .body
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str(l).expect("an object"))
+            .collect();
+        let by_id: HashMap<&str, &Value> = entries.iter().filter_map(|e| Some((e["id"].as_str()?, e))).collect();
+        let mut ancestry = Vec::new();
+        let mut cur = entries.last().expect("an entry");
+        loop {
+            ancestry.push(cur["id"].as_str().expect("an id"));
+            match cur["parentId"].as_str() {
+                Some(parent) => cur = by_id.get(parent).expect("every parent is kept"),
+                None => break,
+            }
+        }
+        assert_eq!(ancestry, ["a2", "u2", "a1", "u1", "mc1"], "the leaf reaches the root");
+        let session = resume(&imported, dir.path());
+        assert_eq!(session.leaf_id(), Some("a2"));
+        let path = session.path_entries().expect("the active path");
+        assert_eq!(path.len(), ancestry.len(), "the resumed path is the whole chain");
+        let messages = path.iter().filter(|e| matches!(e, Entry::Message(_))).count();
+        assert_eq!(messages, source_messages, "every source message is on the resumed path");
+    }
+
+    #[test]
+    fn an_omp_image_blob_comes_over_inline_as_base64_and_a_missing_one_as_a_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = dir.path().join("agent");
+        let source = agent.join("sessions").join("--home-me-proj--").join("s1.jsonl");
+        let blobs = agent.join("blobs");
+        std::fs::create_dir_all(source.parent().expect("a folder")).expect("sessions");
+        std::fs::create_dir_all(&blobs).expect("blobs");
+        assert_eq!(omp_blob_dir(&source), Some(blobs.clone()));
+        let png = b"\x89PNG\r\n\x1a\npixels".to_vec();
+        let png_hash = sha256_hex(&png);
+        std::fs::write(blobs.join(&png_hash), &png).expect("the png blob");
+        let other = b"not an image".to_vec();
+        let other_hash = sha256_hex(&other);
+        std::fs::write(blobs.join(&other_hash), other).expect("the other blob");
+        // A file named like a blob whose bytes hash to something else is not that blob.
+        let zeros = "0".repeat(64);
+        std::fs::write(blobs.join(&zeros), &png).expect("a misnamed blob");
+        let line = |id: &str, parent: Option<&str>, data: &str| {
+            let block = json!({"type": "image", "data": data, "mimeType": "image/png"});
+            json!({"type": "message", "id": id, "parentId": parent, "message": {"role": "user", "content": [block]}})
+                .to_string()
+        };
+        let text = [
+            json!({"type": "session", "id": "s1", "cwd": "/w"}).to_string(),
+            line("u1", None, &format!("blob:sha256:{png_hash}")),
+            line("u2", Some("u1"), &format!("blob:sha256:{zeros}")),
+            line("u3", Some("u2"), &format!("blob:sha256:{other_hash}")),
+            line("u4", Some("u3"), "blob:sha256:../../secret"),
+        ]
+        .join("\n");
+        let imported = convert_session("omp", &text, &source).expect("converted");
+        let blocks: Vec<Value> = imported
+            .body
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str::<Value>(l).expect("an object")["message"]["content"][0].clone())
+            .collect();
+        let inline = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(
+            blocks[0],
+            json!({"type": "image", "data": inline, "mimeType": "image/png"}),
+            "the blob's bytes, base64, with the media type of its magic bytes"
+        );
+        assert_eq!(blocks[1], text_block(&format!("[image not found: {zeros}]")));
+        assert_eq!(blocks[2], text_block(&format!("[image not supported: {other_hash}]")));
+        assert_eq!(blocks[3], text_block("[image not found: ../../secret]"));
+    }
+
+    #[test]
+    fn a_claude_transcript_with_dropped_lines_stays_one_chain() {
+        let text = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s9\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+            "\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"s1\",\"isSidechain\":true,\"timestamp\":\"2026-11-20T10:00:01.000Z\",",
+            "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"side\"}]}}\n",
+            "{\"type\":\"user\",\"uuid\":\"m1\",\"isMeta\":true,\"timestamp\":\"2026-11-20T10:00:02.000Z\",",
+            "\"message\":{\"role\":\"user\",\"content\":\"meta\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-11-20T10:00:03.000Z\",",
+            "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n",
+        );
+        let imported = convert("claude", text).expect("converted");
+        assert_eq!(imported.messages, 2);
+        let parents: Vec<Value> = imported
+            .body
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str::<Value>(l).expect("an object")["parentId"].clone())
+            .collect();
+        assert_eq!(parents, [Value::Null, Value::String("u1".into())]);
+    }
+
+    #[test]
     fn an_omp_title_line_before_the_header_is_dropped() {
         let omp = format!("{{\"type\":\"title\",\"v\":1,\"title\":\"Recover history\"}}\n{JOURNAL}");
         let imported = convert("omp", &omp).expect("converted");
@@ -515,5 +770,15 @@ mod tests {
             convert("pi", text).expect_err("no id"),
             "not a session: the header has no id"
         );
+    }
+
+    #[test]
+    #[test]
+    fn a_byte_order_mark_or_crlf_line_endings_convert_like_plain_lf() {
+        let plain = convert("spidair", JOURNAL).expect("converted");
+        let bom = convert("spidair", &format!("\u{feff}{JOURNAL}")).expect("converted with a byte order mark");
+        let crlf = convert("spidair", &JOURNAL.replace('\n', "\r\n")).expect("converted with CRLF endings");
+        assert_eq!(bom, plain, "a BOM is not JSON; the header must still be found");
+        assert_eq!(crlf, plain, "CRLF lines are trimmed before they are parsed");
     }
 }

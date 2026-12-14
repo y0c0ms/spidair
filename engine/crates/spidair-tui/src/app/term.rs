@@ -221,6 +221,10 @@ fn restore() {
 }
 
 /// The UI's panic hook: the terminal goes back to the normal screen, then the report goes to stderr and the panic log.
+#[expect(
+    clippy::print_stderr,
+    reason = "the panic hook runs after the terminal is restored: the report is the last thing the operator sees"
+)]
 fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     restore();
     let report = panic_report(info);

@@ -80,3 +80,12 @@ retries = 1
 # paths. Run with `cargo nextest run --profile windows-file-io`; `block` names are not file I/O (the lock matcher).
 [profile.windows-file-io]
 default-filter = '(package(spidair-session) | package(spidair-types) | package(spidair-checkpoint)) & test(/lock|append|rename|replace_file|replaced|verbatim_path|busy_rename/) & !test(/block/)'
+
+# The nightly soak (.github/workflows/nightly.yml, job soak-linux, `--profile nightly`): the kill -9 rounds run their night share
+# (NIGHT_KILL_ROUNDS=28 per scenario) and the chaos storm its seeds, which take minutes, not the 60 s of the default profile. The
+# soak's pty suites share the pty group and are retried once, so a flaky run is listed as flaky and not lost.
+[[profile.nightly.overrides]]
+filter = 'binary_id(spidair::it) & (test(/^night_/) | test(/^chaos_pty::/) | test(/^swarm_e2e::/) | test(/^rpc_subagent_e2e::/) | test(/subagent/))'
+test-group = 'pty'
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 60 }

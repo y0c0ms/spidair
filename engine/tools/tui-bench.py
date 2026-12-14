@@ -25,6 +25,7 @@ Python 3 stdlib only. Results go to stdout as markdown tables; see docs/engine/t
 """
 
 import argparse
+import bisect
 import fcntl
 import json
 import os
@@ -58,6 +59,14 @@ BOOT_SIZES = [(100, 30), (60, 20)]
 BOOT_RUNS = 5
 BOOT_LIMIT = 10.0  # seconds from spawn to the first UI frame before a run counts as not reached
 BOOT_GAP_BUDGET = 0.0166
+# The prompt of the streaming cases. Short on purpose: a paste of 25 lines or more opens the paste-file dialog, and the
+# Enter after such a paste picks its first option (attach), so nothing is sent and no reply streams (0 frames, 2026-12-14).
+# The bench's server replies the same way whatever the prompt says.
+STREAM_PROMPT = "Stream a long markdown reply."
+# The streamed reply: a delta every STREAM_DELAY seconds, so a reply of N seconds is N / STREAM_DELAY deltas.
+STREAM_DELAY = 0.01
+REPLY_SEED = 7
+SYLLABLES = ["ka", "lo", "mi", "ter", "su", "ren", "pa", "dio", "vex", "ul", "gar", "tesh", "no", "qui", "bra", "zen"]
 
 
 class Tty:
@@ -198,17 +207,28 @@ def echo_latency(tty, samples):
     return lat, missed, first_byte, cpu / samples, wait / samples
 
 
+def frame_intervals(tty, spans):
+    """Seconds between the arrival of consecutive synchronized frames: the read that completed each frame."""
+    ends = [end for _, end in tty.chunks]
+    arrived = [tty.chunks[bisect.bisect_left(ends, e)][0] for _, e in spans]
+    return [b - a for a, b in zip(arrived, arrived[1:])]
+
+
 def frame_report(tty, start, seconds=None):
-    """Frames, bytes per frame and flicker findings in tty.out[start:]."""
+    """Frames, bytes per frame, the interval between frames, and flicker findings in tty.out[start:]."""
     spans = frames(tty.out, start)
     sizes = [e - b for b, e in spans]
     clears = sum(1 for b, e in spans if any(c in tty.out[b:e] for c in CLEARS))
     inside = sum(sizes)
     outside = len(tty.out) - start - inside
+    gaps = frame_intervals(tty, spans)
     r = {
         "frames": len(spans),
         "bytes_p50": pct(sizes, 50),
         "bytes_max": max(sizes, default=0),
+        "gap_p50": pct(gaps, 50),
+        "gap_p95": pct(gaps, 95),
+        "gap_max": max(gaps, default=float("nan")),
         "clears": clears,
         "unsynced_bytes": outside,
     }
@@ -226,24 +246,34 @@ def cpu_window(tty, seconds):
 
 
 def markdown_reply(chars):
-    """Long markdown (headings, paragraphs, lists, code, inline code) of about `chars` characters, ASCII only."""
-    parts, n = [], 0
+    """Markdown of about `chars` characters, ASCII only, that does not repeat itself. The app's loop guard
+    (engine/crates/ext/loop-guard, a text loop: a 50-character chunk seen ten times, or a sentence four times in forty)
+    aborts a reply that repeats, so every paragraph is drawn fresh from a seeded vocabulary and carries its own numbers.
+    Code blocks and table rows are not watched by the guard; the code here is only for the renderer."""
+    rng = random.Random(REPLY_SEED)
+    words = ["".join(rng.choice(SYLLABLES) for _ in range(rng.randint(1, 3))) for _ in range(400)]
+
+    def sentence():
+        return " ".join(rng.choice(words) for _ in range(rng.randint(8, 16))).capitalize() + "."
+
+    parts, n, k = [], 0, 0
     while n < chars:
-        k = len(parts)
         part = (
-            f"## Section {k}\n\nThe **parser** reads `input-{k}.json`, checks every field and writes the result; "
-            f"errors go to the log with their line number, so a broken file is easy to find.\n\n"
-            f"- first item of {k}\n- second item with `code`\n- third item, a longer one that wraps on narrow "
-            f"terminals\n\n```rust\nfn step_{k}(x: u32) -> u32 {{\n    x * 2 + {k}\n}}\n```\n\n"
+            f"## Section {k}: {sentence()}\n\n"
+            f"{sentence()} {sentence()} {sentence()}\n\n"
+            f"- {sentence()}\n- {sentence()} `{rng.choice(words)}-{k}`\n- {sentence()}\n\n"
+            f"```rust\nfn step_{k}(x: u32) -> u32 {{\n    x * {rng.randint(2, 99)} + {k}\n}}\n```\n\n"
         )
         parts.append(part)
         n += len(part)
+        k += 1
     return "".join(parts)
 
 
 class SseServer:
     """A local Anthropic Messages endpoint: every POST to .../messages streams the same markdown reply in small
-    text deltas, `delay` seconds apart. Other paths get 404."""
+    text deltas, `delay` seconds apart. Other paths get 404. counts() tells how the streams ended: a stream that was
+    `cut` was closed by the app before the reply's last event, which is what a streaming row must not see."""
 
     CHUNK = 32
 
@@ -251,8 +281,14 @@ class SseServer:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
         self.httpd.daemon_threads = True
         self.httpd.reply, self.httpd.delay = reply, delay
+        self.httpd.lock = threading.Lock()
+        self.httpd.counts = {"posts": 0, "finished": 0, "cut": 0}
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def counts(self):
+        with self.httpd.lock:
+            return dict(self.httpd.counts)
 
     def close(self):
         self.httpd.shutdown()
@@ -269,11 +305,16 @@ class _SseHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def count(self, name):
+        with self.server.lock:
+            self.server.counts[name] += 1
+
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if not self.path.split("?")[0].endswith("/messages"):
             self.send_error(404)
             return
+        self.count("posts")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -305,7 +346,9 @@ class _SseHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
         except (BrokenPipeError, ConnectionResetError):
-            pass  # the app quit mid-reply
+            self.count("cut")  # the app closed the stream before the reply ended
+            return
+        self.count("finished")
 
 
 def app_env(agent_dir, url):
@@ -349,11 +392,12 @@ def bench_echo(args):
         ("200-line editor buffer", ["--no-script"], "editor", True),
     ]
     for name, extra, setup, in_app in cases:
-        if args.match not in name or (args.app and not in_app):
+        # A stream needs the app's model: the demo has none, so its streaming row is not run.
+        if args.match not in name or (args.app and not in_app) or (setup == "stream" and not args.app):
             continue
         tty = start(args, extra)
         if setup == "stream":
-            tty.paste(markdown_reply(40_000))
+            tty.paste(STREAM_PROMPT)
             tty.write(b"\r")
             tty.run_for(1.0)
         elif setup == "editor":
@@ -371,8 +415,9 @@ def bench_echo(args):
 
 def bench_anim(args):
     print("\n## Animation, CPU and flicker\n")
-    print("| case | seconds | CPU % (one core) | frames/s | bytes/frame p50 / max | full clears | unsynced bytes |")
-    print("|---|---|---|---|---|---|---|")
+    print("| case | seconds | CPU % (one core) | frames/s | frame interval p50 / p95 / max | bytes/frame p50 / max "
+          "| full clears | unsynced bytes |")
+    print("|---|---|---|---|---|---|---|---|")
     rows = []
     tty = start(args, ["--no-script"])
     rows.append(("idle", args.seconds / 2, *cpu_window(tty, args.seconds / 2)))
@@ -381,20 +426,34 @@ def bench_anim(args):
         tty = start(args, ["--no-script", "--hold"])
         rows.append(("working indicator (--hold)", args.seconds, *cpu_window(tty, args.seconds)))
         tty.close()
-    tty = start(args, ["--no-script"])
-    tty.paste(markdown_reply(40_000))
-    tty.write(b"\r")
-    tty.run_for(0.5)
-    rows.append(("streaming a long markdown reply", args.seconds, *cpu_window(tty, args.seconds)))
-    tty.close()
+    if args.app:  # the stream is the app's reply (see STREAM_PROMPT)
+        tty = start(args, ["--no-script"])
+        tty.paste(STREAM_PROMPT)
+        tty.write(b"\r")
+        tty.run_for(0.5)
+        cpu, streaming = cpu_window(tty, args.seconds)
+        counts = args.server.counts()  # before tty.close(): the bench's own close is not an app cut
+        rows.append(("streaming a long markdown reply", args.seconds, cpu, streaming))
+        tty.close()
     if not args.app:
         tty = start(args, ["--no-script", "--fill", "5000", "--hold"])
         rows.append(("indicator over 5,000 blocks", args.seconds / 2, *cpu_window(tty, args.seconds / 2)))
         tty.close()
     for name, secs, cpu, f in rows:
         print(
-            f"| {name} | {secs:.0f} | {cpu:.2f} | {f['fps']:.1f} | {f['bytes_p50']} / {f['bytes_max']} | "
-            f"{f['clears']} | {f['unsynced_bytes']} |"
+            f"| {name} | {secs:.0f} | {cpu:.2f} | {f['fps']:.1f} | {f['gap_p50'] * 1000:.1f} / {f['gap_p95'] * 1000:.1f} "
+            f"/ {f['gap_max'] * 1000:.1f} | {f['bytes_p50']} / {f['bytes_max']} | {f['clears']} | {f['unsynced_bytes']} |"
+        )
+    if args.app:
+        verdict = (
+            "the app cut the stream short: the frame time above covers a reply that ended early"
+            if counts["cut"]
+            else "the reply streamed through the whole window"
+        )
+        print(
+            f"\n- streaming frame time: p50 {streaming['gap_p50'] * 1000:.1f} ms, p95 {streaming['gap_p95'] * 1000:.1f} ms "
+            f"over {streaming['frames']} frames in {args.seconds:.0f} s; {counts['posts']} request(s), "
+            f"{counts['cut']} cut by the app: {verdict}"
         )
 
 
@@ -626,10 +685,13 @@ def main():
     busy = [subprocess.Popen(["nice", "-n", str(args.busy_nice), "sh", "-c", "while :; do :; done"])
             for _ in range(args.busy)]
     if args.app:
-        # The reply is long enough to keep streaming through a whole measurement window (about 30 s at 10 ms).
-        server = SseServer(markdown_reply(120_000), delay=0.01)
+        # The reply streams through the longest streaming case: the animation window, or the echo samples at about
+        # 0.1 s each, and a margin of 10 s.
+        seconds = max(args.seconds, args.samples * 0.1) + 10
+        server = SseServer(markdown_reply(int(seconds / STREAM_DELAY) * SseServer.CHUNK), delay=STREAM_DELAY)
         agent_dir = tempfile.mkdtemp(prefix="tui-bench-agent-")
         args.app_env = app_env(agent_dir, server.url)
+        args.server = server
     model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
     load = open("/proc/loadavg").read().split()[0]
     print(f"# tui-bench: {os.path.basename(args.app or args.bin)} at {args.cols}x{args.rows}, {os.cpu_count()} CPUs, "
