@@ -70,6 +70,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_install_script_follows_the_release_redirect() {
+        // GitHub answers a release download with a redirect; the bootstrap's curl calls need -L, or they save an empty file.
+        let script = include_str!("../../../tools/install.sh");
+        let downloads: Vec<&str> = script
+            .lines()
+            .filter(|line| line.trim_start().starts_with("curl "))
+            .collect();
+        assert_eq!(downloads.len(), 2, "{downloads:?}");
+        assert!(downloads.iter().all(|line| line.contains("-fsSL")), "{downloads:?}");
+    }
+
+    #[test]
     fn the_commit_of_a_version_line_is_read_from_a_dev_or_a_release_build() {
         assert_eq!(
             commit_of_version_line("spidair 0.2.4 (dev, 4cc5dadc4fa2+dirty, built 2026-12-11)"),

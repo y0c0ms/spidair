@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-13
+- install: `engine/tools/install.sh --version X` (and the default GitHub install) downloads the release archive and SHA384SUMS through GitHub's redirect; before, the bootstrap saved an empty SHA384SUMS and stopped with "the archive does not match SHA384SUMS" (engine/install-redirect)
 - paste: an image pasted with Ctrl+V and typed against straight away (no space after `[image #1]`) keeps its path a word of its own, so the message sends the image instead of a path glued to the question (engine/release-paste)
 - tests: the resume preview's debounce test waits for its answer up to ten seconds instead of a fixed sleep, so a loaded Windows CI partition no longer fails it (engine/release-flake)
 - release: version 0.2.5 (the changes of 2026-12-11 to 2026-12-13 below since v0.2.4: the save path, resume, subagent and cache fixes, and the release gate runs the Windows archive before it is published) (engine/release-0.2.5)

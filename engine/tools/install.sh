@@ -237,8 +237,9 @@ auth=()
 if [ -n "$token" ]; then
   auth=(-H "Authorization: token $token" )
 fi
-curl -fsS --proto '=http,https' "${auth[@]}" -o "$work/$asset" "$BASE_URL$path"
-curl -fsS --proto '=http,https' "${auth[@]}" -o "$work/SHA384SUMS" "$BASE_URL$(dirname "$path")/SHA384SUMS"
+# -L: GitHub answers a release download with a redirect to its asset host (without it the file is empty).
+curl -fsSL --proto '=http,https' "${auth[@]}" -o "$work/$asset" "$BASE_URL$path"
+curl -fsSL --proto '=http,https' "${auth[@]}" -o "$work/SHA384SUMS" "$BASE_URL$(dirname "$path")/SHA384SUMS"
 ( cd "$work" && grep "  $asset\$" SHA384SUMS | sha384sum -c - ) || die "the archive does not match SHA384SUMS"
 place "$work/$asset" "$version"
 prune
