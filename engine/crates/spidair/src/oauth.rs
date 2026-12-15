@@ -590,7 +590,7 @@ pub fn spawn_refresher(token: BearerToken, path: PathBuf, provider: String, toke
     let client = match spidair_http::client() {
         Ok(client) => client,
         Err(e) => {
-            eprintln!("spidair: token refresh is off: {e}");
+            crate::ext_host::log_line(&format!("token refresh is off: {e}"));
             return;
         }
     };

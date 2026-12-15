@@ -331,3 +331,38 @@ impl Provider for ExternalProvider {
         rx
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_provider_is_shown_by_its_name() {
+        let provider = ExternalProvider::new(ExternalSpec::new("named", "no-such-program"));
+        assert_eq!(format!("{provider:?}"), "ExternalProvider(named)");
+    }
+
+    #[tokio::test]
+    async fn a_program_is_restarted_up_to_the_restart_limit_and_not_past_it() {
+        let provider = ExternalProvider::new(ExternalSpec::new("crashy", "no-such-program-for-spidair-tests"));
+        let crashes_at = |n: usize| {
+            let mut crashes = provider.inner.crashes.lock().expect("crashes");
+            crashes.clear();
+            crashes.extend((0..n).map(|_| Instant::now()));
+        };
+        crashes_at(MAX_RESTARTS);
+        let message = provider.live().await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            !message.contains("crashed"),
+            "{MAX_RESTARTS} crashes allow a restart: {message}"
+        );
+        crashes_at(MAX_RESTARTS + 2);
+        let message = provider.live().await.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            message.contains(&format!("crashed {} times in 60 s", MAX_RESTARTS + 2)),
+            "{message}"
+        );
+    }
+}

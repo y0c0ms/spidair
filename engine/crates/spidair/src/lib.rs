@@ -2,6 +2,7 @@
 //!
 //! The whole CLI lives here: [`run_cli_with`] is the entry point of the `spidair` binary and of the binary that
 //! `spidair ext build` generates (`spidair-userexts`), which links the user extensions in through its arguments.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 #![cfg_attr(
     all(test, not(unix)),
     allow(
@@ -36,6 +37,11 @@ mod args;
 mod behind_main;
 mod browser_host;
 mod browser_lookup;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod browser_setup;
 mod browser_tool;
 mod bug_report;
@@ -43,22 +49,55 @@ mod build_identity;
 mod cache_notice;
 mod changelog;
 mod cmd_auto_compact;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod cmd_choices;
 mod cmd_io;
 mod cmd_login;
+#[expect(
+    clippy::print_stderr,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod cmd_providers;
 mod cmd_rewind;
 mod cmd_session;
 mod cmd_todo;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod cmd_update;
 mod cmd_usage;
 mod compact_headless;
 mod compact_host;
 mod edit_baseline;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod ext_build;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod ext_cli;
 mod ext_effects;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod ext_install;
+#[expect(
+    clippy::print_stderr,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod ext_port;
 mod ext_screen;
 mod external_host;
@@ -66,8 +105,18 @@ mod external_trust;
 mod footer_data;
 mod google_oauth;
 mod interactive;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod mcp_auth;
 mod mcp_login;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
 mod mcp_refresh;
 pub mod oauth;
 mod oauth_page;
@@ -80,8 +129,17 @@ mod restart;
 mod resume_host;
 mod resume_loads;
 mod resume_preview;
+#[expect(
+    clippy::print_stderr,
+    reason = "rpc mode: stdout is the protocol and stderr carries its notices; no TUI runs in this mode"
+)]
 mod rpc_host;
+#[expect(
+    clippy::print_stderr,
+    reason = "rpc mode: stdout is the protocol and stderr carries its notices; no TUI runs in this mode"
+)]
 mod rpc_mode;
+mod session_folder;
 mod session_lookup;
 mod settings_rows;
 mod setup;
@@ -114,13 +172,20 @@ async fn run(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn
     code
 }
 
-async fn run_mode(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> spidair_types::Result<u8> {
+async fn run_mode(
+    mut args: Args,
+    extra: Vec<Box<dyn Extension>>,
+    side_views: SideViewsFn,
+) -> spidair_types::Result<u8> {
     // The log sink is set before any extension runs, in every mode: a command an extension runs at session start
     // (herdr's first pane report) logs its failure to spidair.log like the later ones. A missing agent dir is reported
     // by the config load below.
     if let Ok(dir) = config::AgentDir::locate() {
         ext_host::set_spidair_log(dir.path().join("spidair.log"));
     }
+    // A session recorded in another folder is started in that folder, before anything reads the folder. Before the
+    // preflight too, so the preflight answers for the start the engine makes.
+    session_folder::enter(&mut args)?;
     // The write-ahead check a restart candidate runs: argument parsing happened above; the real startup path (config,
     // models, the session open) runs here, then the version line and exit 0. Never the TUI.
     if args.restart_preflight {
@@ -181,6 +246,10 @@ fn no_side_views() -> Vec<Box<dyn spidair_tui::panel::side::SideView>> {
 /// `spidair_ext::API_VERSION`), so no mode dispatches them, and prints one stderr line for each. The extensions are
 /// matched to their manifests by id: a manifest's `id` against the extension's `name()`. An extension with no
 /// manifest is kept, as before. Other refusals `resolve` gives (a duplicate of a built-in id) are dropped the same way.
+#[expect(
+    clippy::print_stderr,
+    reason = "startup, before any mode runs: the incompatible extensions are named once on the terminal"
+)]
 fn skip_incompatible(extra: Vec<Box<dyn Extension>>, manifests: &[&'static str]) -> Vec<Box<dyn Extension>> {
     let host = ext_cli::host_version();
     let user: Vec<Scanned> = manifests
@@ -230,8 +299,28 @@ where
     run_with_views(args, extra, user_manifests, no_side_views)
 }
 
-/// The body of [`run_with_args`], with the side views of [`SideViewsFn`].
+/// The body of [`run_with_args`], with the side views of [`SideViewsFn`]. Whatever mode runs, the browsers it started
+/// are ended as it returns (their processes do not outlive the engine).
 fn run_with_views<I, T>(
+    args: I,
+    extra: Vec<Box<dyn Extension>>,
+    user_manifests: Vec<&'static str>,
+    side_views: SideViewsFn,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let code = run_engine(args, extra, user_manifests, side_views);
+    spidair_search::stop_browsers();
+    code
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "the CLI's exit error, printed after the mode returned and the terminal is restored"
+)]
+fn run_engine<I, T>(
     args: I,
     extra: Vec<Box<dyn Extension>>,
     user_manifests: Vec<&'static str>,

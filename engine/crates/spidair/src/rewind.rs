@@ -43,6 +43,17 @@ impl Rewind {
     pub fn finish_turn(&self) -> spidair_checkpoint::Result<()> {
         lock(&self.store).finish_turn()
     }
+
+    /// Whether the newest turn that `prompt` started changed files (the turn is found by its prompt's preview, as
+    /// [`Rewind::begin_turn`] recorded it).
+    pub fn prompt_changed_files(&self, prompt: &str) -> bool {
+        let prompt = preview(prompt);
+        lock(&self.store)
+            .list()
+            .iter()
+            .find(|turn| turn.prompt == prompt)
+            .is_some_and(|turn| !turn.files.is_empty())
+    }
 }
 
 fn lock(store: &SharedCheckpoints) -> MutexGuard<'_, Checkpoints> {

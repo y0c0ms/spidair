@@ -4,6 +4,8 @@
 //! This crate sits above `spidair-ext` and the ext crates, because those crates depend on `spidair-ext` and
 //! `spidair-ext` cannot depend back on them.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use spidair_ext::registry::Extension;
 
 /// away's one-line prompt snippet for `afk` (`pi.registerTool`'s `promptSnippet`), so the system prompt names the tool

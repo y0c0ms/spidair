@@ -118,6 +118,15 @@ enum Gate {
 #[cfg(not(unix))]
 const POLL: Duration = Duration::from_millis(50);
 
+/// How long the input thread waits for the next event of a burst (see [`read_burst`]). Crossterm's zero-timeout poll
+/// stops at the first key release it ignores, so the poll needs a few milliseconds to see the rest of a paste.
+#[cfg(not(unix))]
+const BURST_GAP: Duration = Duration::from_millis(5);
+/// How long the input thread waits after an Enter for the next event: a terminal can send a pasted block in pieces, and
+/// a piece can end on a newline.
+#[cfg(not(unix))]
+const PASTE_GAP: Duration = Duration::from_millis(20);
+
 /// The input thread's handle: [`InputGate::park`] makes it stop reading the terminal and returns once it has; nothing
 /// reads the terminal until [`InputGate::resume`].
 #[cfg(not(unix))]
@@ -228,16 +237,57 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
                 return;
             }
         }
-        let msg = match event::read() {
-            Ok(ev) => Msg::Term(ev),
+        let burst = match read_burst() {
+            Ok(burst) => burst,
             Err(e) => {
                 out.send(Msg::Input(e));
                 return;
             }
         };
-        if !out.send(msg) {
-            return;
+        for msg in burst_msgs(burst) {
+            if !out.send(msg) {
+                return;
+            }
         }
+    }
+}
+
+/// Reads one burst of terminal events: the event that woke the thread and every event that follows within
+/// [`BURST_GAP`] (within [`PASTE_GAP`] after an Enter). A pasted block arrives in one burst, and a typed key is a burst
+/// of its own, so a key costs a few milliseconds at most.
+#[cfg(not(unix))]
+fn read_burst() -> io::Result<Vec<event::Event>> {
+    let mut burst = vec![event::read()?];
+    loop {
+        let wait = if burst.last().is_some_and(is_enter) {
+            PASTE_GAP
+        } else {
+            BURST_GAP
+        };
+        if !event::poll(wait)? {
+            return Ok(burst);
+        }
+        burst.push(event::read()?);
+    }
+}
+
+#[cfg(not(unix))]
+fn is_enter(ev: &event::Event) -> bool {
+    matches!(ev, event::Event::Key(key) if key.code == event::KeyCode::Enter)
+}
+
+/// The messages of a burst: a paste is one `Event::Paste` with its newlines (see `burst::paste_of`), after the window's
+/// focus and resize events of the burst; anything else goes on as the events it is, in order.
+#[cfg(not(unix))]
+fn burst_msgs(burst: Vec<event::Event>) -> Vec<Msg> {
+    match super::burst::paste_of(&burst) {
+        Some(text) => burst
+            .into_iter()
+            .filter(|ev| !matches!(ev, event::Event::Key(_)))
+            .chain(std::iter::once(event::Event::Paste(text)))
+            .map(Msg::Term)
+            .collect(),
+        None => burst.into_iter().map(Msg::Term).collect(),
     }
 }
 

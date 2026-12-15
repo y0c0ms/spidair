@@ -16,6 +16,8 @@
 //! Ported from oh-my-pi (MIT, packages/coding-agent/src/tools/approval.ts at v18.20.0; the behaviour, not the code).
 //! Copyright (c) 2025 Mario Zechner (oh-my-pi contributors).
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod bash;
 mod decide;
 mod detail;

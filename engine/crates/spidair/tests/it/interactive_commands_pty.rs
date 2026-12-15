@@ -565,3 +565,40 @@ fn auto_compact_saves_the_size_and_writes_the_agent_settings() {
     assert!(settings.get("compaction").is_none(), "{settings}");
     term.quit();
 }
+
+/// `/revert`: the last prompt goes back in the editor and its answer leaves the screen; the model gets no request for
+/// it. A second `/revert` (after the editor is cleared) goes one prompt further back.
+#[test]
+fn revert_puts_the_last_prompt_back_in_the_editor_and_again_one_further() {
+    let h = Harness::new(vec![
+        Reply::Text("Answer to the first prompt.".into()),
+        Reply::Text("Answer to the second prompt.".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("the first prompt");
+    term.wait_for("Answer to the first prompt.");
+    term.type_line("the second prompt");
+    term.wait_for("Answer to the second prompt.");
+    term.type_line("/revert");
+    term.wait_for("Reverted to before your last prompt");
+    let screen = term.screen();
+    assert!(screen.contains("the second prompt"), "{screen}");
+    assert!(!screen.contains("Answer to the second prompt."), "{screen}");
+    assert_eq!(
+        wait_for_requests(&h.mock, 2).len(),
+        2,
+        "reverting sends nothing to the model"
+    );
+
+    // Clear the editor (the prompt is 17 characters), then revert again.
+    for _ in 0.."the second prompt".len() {
+        term.send(b"\x7f");
+    }
+    term.type_line("/revert");
+    term.wait_settled(Duration::from_millis(300));
+    let screen = term.screen();
+    assert!(screen.contains("the first prompt"), "{screen}");
+    assert!(!screen.contains("Answer to the first prompt."), "{screen}");
+    term.quit();
+}

@@ -26,6 +26,8 @@
 //! # }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod agent;
 mod compaction;
 mod config;
@@ -39,7 +41,7 @@ mod usage_wait;
 
 pub use agent::{Agent, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
-pub use config::{AgentConfig, ContextHook};
+pub use config::{AgentConfig, ContextHook, Notifier};
 pub use events::{AgentEvents, TryRecvError};
 pub use hook::{HookChain, LifecycleHook, ToolHook};
 pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, job_tool};

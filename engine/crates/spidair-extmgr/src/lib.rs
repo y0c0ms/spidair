@@ -6,6 +6,8 @@
 //! for each extension whether it is active, validated, disabled or refused. It is a library: the host calls it at
 //! startup. It runs no extension code; the compiled-in set is passed in by the caller.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod config;
 mod diagnose;
 mod discover;

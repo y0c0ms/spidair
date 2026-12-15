@@ -15,6 +15,11 @@ use crate::usage::{StopReason, Usage};
 /// Fields a struct does not model, kept for round-trips.
 pub type Extra = Map<String, Value>;
 
+/// The `extra` key an assistant message carries when sesync brought it over from another tool's session; its value is
+/// that tool (`claude`, `omp`, ...). Such a message's thinking and provider signatures were made for another conversation
+/// (a different system prompt and tool list), so the provider never replays them ([`AssistantMessage::is_imported`]).
+pub const IMPORTED_FROM: &str = "importedFrom";
+
 /// Prefix of the user message a compaction summary becomes (Pi's `COMPACTION_SUMMARY_PREFIX`).
 pub const COMPACTION_SUMMARY_PREFIX: &str =
     "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -169,6 +174,11 @@ impl AssistantMessage {
     /// The text of the response (text blocks joined with newlines).
     pub fn text(&self) -> String {
         blocks_text(&self.content)
+    }
+
+    /// Whether sesync brought the message over from another tool's session (see [`IMPORTED_FROM`]).
+    pub fn is_imported(&self) -> bool {
+        self.extra.contains_key(IMPORTED_FROM)
     }
 }
 

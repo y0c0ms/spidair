@@ -148,7 +148,8 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ResumePreview { .. }
         | AppCommand::ResumeImport { .. }
         | AppCommand::Tree
-        | AppCommand::TreeTo(_) => {
+        | AppCommand::TreeTo(_)
+        | AppCommand::Revert => {
             notify(ui, "the demo has no sessions: nothing changed");
         }
         AppCommand::Compact => notify(ui, "the demo has nothing to compact"),

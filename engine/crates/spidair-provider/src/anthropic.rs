@@ -922,6 +922,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_trailing_system_turn_moves_the_cache_marker_to_the_user_turn_before_it() {
+        let cc = json!({"type": "ephemeral"});
+        let mut plain = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "x"}),
+            json!({"role": "user", "content": "b"}),
+        ];
+        mark_last(&mut plain, &cc);
+        assert!(
+            !plain[1].to_string().contains("cache_control"),
+            "the assistant turn is not marked"
+        );
+        assert!(
+            plain[2].to_string().contains("cache_control"),
+            "the last user turn is marked"
+        );
+        let mut trailing = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "x"}),
+            json!({"role": "user", "content": "b"}),
+            json!({"role": "system", "content": "tool change"}),
+        ];
+        mark_last(&mut trailing, &cc);
+        assert!(
+            trailing[2].to_string().contains("cache_control"),
+            "the user turn before the system turn is marked"
+        );
+        assert!(
+            !trailing[1].to_string().contains("cache_control"),
+            "the assistant turn is not marked"
+        );
+    }
+
     fn body(req: &StreamRequest, auth: &Auth) -> (Value, HttpRequest) {
         let (http, _, _) = build(req, auth, false, &Control::default(), &ToolChanges::default(), false).unwrap();
         (serde_json::from_slice(&http.body).unwrap(), http)

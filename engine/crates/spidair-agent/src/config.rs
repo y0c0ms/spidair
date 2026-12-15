@@ -16,6 +16,10 @@ pub trait ContextHook: Send + Sync {
     fn transform(&self, messages: Vec<Message>, cancel: CancelToken) -> BoxFuture<'_, Result<Vec<Message>>>;
 }
 
+/// Shows a notice the user should see (a dim status line on the TUI) and that the agent cannot return to a caller. The
+/// host sets it; the text is also logged.
+pub type Notifier = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Configuration of an [`crate::Agent`]; every field can be changed later through the agent's setters.
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -61,6 +65,9 @@ pub struct AgentConfig {
     /// that ends within it (a search that fails at once, a two-command browser script) is answered as a normal tool
     /// result, with no job and no later delivery. Zero (the default): every job returns its receipt at once.
     pub job_grace: std::time::Duration,
+    /// Shows the notices the user should see: a prompt a hook refused, an automatic compaction that failed. `None`: they
+    /// are logged only.
+    pub notify: Option<Notifier>,
 }
 
 impl AgentConfig {
@@ -85,6 +92,7 @@ impl AgentConfig {
             lazy_tools: None,
             tool_loads: None,
             job_grace: std::time::Duration::ZERO,
+            notify: None,
         }
     }
 }

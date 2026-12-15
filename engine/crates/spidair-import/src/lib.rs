@@ -4,6 +4,8 @@
 //! redacted) and is handed straight to the writer; [`mask`] is the most any screen may show. A missing file or
 //! directory is never an error: it means the harness is not installed.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod assemble;
 pub mod google;
 pub mod paths;

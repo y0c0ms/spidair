@@ -24,7 +24,9 @@ use crate::gemini_off::GeminiPool;
 use crate::gemini_tool;
 use crate::log;
 use crate::parallel;
+use crate::primary;
 use crate::repos::{Repo, parse_repos, repos_prompt};
+use crate::source_check;
 use crate::store::{self, Kind, Store, Stored};
 use crate::tool_common::{def, error, mode_name, parse_args, ready};
 use crate::{Cidr, Hit, Provider, SearchConfig, SearchError, SearxngHeader, ddg, searxng, ssrf, with_sources};
@@ -32,6 +34,8 @@ use crate::{Cidr, Hit, Provider, SearchConfig, SearchError, SearxngHeader, ddg, 
 /// How long a web result stays cached.
 const CACHE_TTL: Duration = Duration::from_mins(10);
 const DEFAULT_MAX_RESULTS: usize = 8;
+/// The most phrasings one web search may merge (`queries`).
+const MAX_QUERIES: usize = 5;
 /// The backends a search can name in its details and failures, for the log.
 const BACKENDS: [&str; 4] = ["gemini", "searxng", "duckduckgo", "parallel-mcp"];
 /// The port file of the local browser search server, under its `browser-search` dir (Node's `PORT_FILE`).
@@ -67,9 +71,16 @@ pub fn tools(cfg: SearchConfig) -> Vec<Arc<dyn Tool>> {
     );
     let content = content_tool::get_search_content(Arc::clone(&shared.store), shared.log_dir.clone());
     let codex: Arc<dyn Tool> = codex_tool::codex_answer(shared.client.clone(), &agent_dir);
+    let check = source_check::tool(shared.fetch_client.clone(), shared.ssrf_allow.clone());
     #[cfg(feature = "gemini")]
     let answer = gemini_tool::gemini_answer(Arc::clone(&shared.gemini));
-    let base: Vec<Arc<dyn Tool>> = vec![Arc::new(WebSearch(Arc::new(shared))), Arc::new(fetch), content, codex];
+    let base: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(WebSearch(Arc::new(shared))),
+        Arc::new(fetch),
+        content,
+        codex,
+        check,
+    ];
     #[cfg(not(feature = "gemini"))]
     {
         base
@@ -119,14 +130,16 @@ struct Shared {
     log_dir: Option<PathBuf>,
 }
 
-/// Web hits and the engine that found them.
+/// Web hits and the engine that found them (several engines' names joined when a merged search used more than one).
 #[derive(Debug, Clone)]
 struct Found {
-    engine: &'static str,
+    engine: String,
     hits: Vec<Hit>,
     cached: bool,
     /// What to add under the results (Parallel's privacy warning, on the first search it answers).
     notice: Option<&'static str>,
+    /// The phrasings of a merged search that no engine answered, each with its failures.
+    failed: Vec<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,10 +187,36 @@ impl Shared {
         }
     }
 
-    /// Web hits for `query`: cache, then every enabled provider in its order (`web-search.json`
-    /// `searchRouting.providers`); on failure, each provider's reason.
+    /// Web hits for each of `queries` (run together), merged: see [`merge_found`]. One query is searched as it is, from
+    /// pages no older than `recency`. Fails only when no query has hits; then the failures name each query.
+    async fn web_many(&self, queries: &[String], recency: Option<Recency>) -> Result<Found, Vec<String>> {
+        if let [query] = queries {
+            return self.web_within(query, recency).await;
+        }
+        let runs = futures::future::join_all(queries.iter().map(|query| self.web_within(query, recency))).await;
+        let mut found = Vec::new();
+        let mut failed = Vec::new();
+        for (query, run) in queries.iter().zip(runs) {
+            match run {
+                Ok(hits) => found.push(hits),
+                Err(reasons) => failed.push(format!("\"{query}\" ({})", reasons.join("; "))),
+            }
+        }
+        if found.is_empty() {
+            return Err(failed);
+        }
+        Ok(merge_found(&found, failed))
+    }
+
+    /// Web hits for `query`, of any age: [`Shared::web_within`].
     async fn web(&self, query: &str) -> Result<Found, Vec<String>> {
-        let key = (self.chain(), query.to_owned());
+        self.web_within(query, None).await
+    }
+
+    /// Web hits for `query`, from pages no older than `recency`: cache, then every enabled provider in its order
+    /// (`web-search.json` `searchRouting.providers`); on failure, each provider's reason.
+    async fn web_within(&self, query: &str, recency: Option<Recency>) -> Result<Found, Vec<String>> {
+        let key = (self.chain(), format!("{recency:?} {query}"));
         let cached = lock(&self.cache)
             .get(&key)
             .filter(|(at, _)| at.elapsed() < CACHE_TTL)
@@ -191,8 +230,9 @@ impl Shared {
         }
         let mut failures = Vec::new();
         for provider in self.providers.iter().copied() {
-            match self.one(provider, query).await {
-                Ok(hits) if !hits.is_empty() => {
+            match self.one(provider, query, recency).await {
+                Ok(mut hits) if !hits.is_empty() => {
+                    primary::order(query, &mut hits);
                     let notice = self.notice(provider);
                     return Ok(self.remember(key, provider, hits, notice));
                 }
@@ -221,10 +261,10 @@ impl Shared {
     }
 
     /// Hits for `query` from one provider. `Err` is the failure line the search reports.
-    async fn one(&self, provider: Provider, query: &str) -> Result<Vec<Hit>, String> {
+    async fn one(&self, provider: Provider, query: &str, recency: Option<Recency>) -> Result<Vec<Hit>, String> {
         match provider {
-            Provider::Searxng => self.searxng(query).await.map_err(|e| named(provider, &e)),
-            Provider::DuckDuckGo => self.duckduckgo(query).await,
+            Provider::Searxng => self.searxng(query, recency).await.map_err(|e| named(provider, &e)),
+            Provider::DuckDuckGo => self.duckduckgo(query, recency).await,
             Provider::Parallel => {
                 let client = self.client.as_ref()?;
                 parallel::search(client, &self.parallel_url, query)
@@ -236,11 +276,11 @@ impl Shared {
 
     /// `DuckDuckGo` hits, after its pacing and cooldown, which is why a search may not be sent at all; a refusal is
     /// recorded for the next process.
-    async fn duckduckgo(&self, query: &str) -> Result<Vec<Hit>, String> {
+    async fn duckduckgo(&self, query: &str, recency: Option<Recency>) -> Result<Vec<Hit>, String> {
         self.ddg_pace().await?;
         let id = Provider::DuckDuckGo.id();
         let client = self.client.as_ref()?;
-        match ddg::search(client, &self.ddg_url, query).await {
+        match ddg::search(client, &self.ddg_url, query, recency.map(Recency::ddg_code)).await {
             Ok(hits) if !hits.is_empty() => {
                 self.ddg_update(ddg_state::record_success);
                 Ok(hits)
@@ -259,31 +299,36 @@ impl Shared {
     /// back on another port. When still nothing local answers, `searxngFallbackUrl` (the real `SearXNG`, headers
     /// included) is searched, so a search answers while the browser server is down. A timeout is not retried: the
     /// server is there but slow, and the next provider answers sooner.
-    async fn searxng(&self, query: &str) -> Result<Vec<Hit>, SearchError> {
+    async fn searxng(&self, query: &str, recency: Option<Recency>) -> Result<Vec<Hit>, SearchError> {
         if lock(&self.searxng_url).is_empty() {
             return Err(SearchError::Unavailable(SEARXNG_NOT_CONFIGURED.to_owned()));
         }
         let url = self.searxng_endpoint();
-        let mut result = self.searxng_at(&url, query).await;
+        let mut result = self.searxng_at(&url, query, recency).await;
         if matches!(result, Err(SearchError::Unreachable(_))) {
             let fresh = self.searxng_endpoint();
-            result = self.searxng_at(&fresh, query).await;
+            result = self.searxng_at(&fresh, query, recency).await;
             if matches!(result, Err(SearchError::Unreachable(_)))
                 && let Some(fallback) = self.searxng_fallback_url.as_deref()
             {
-                result = self.searxng_at(fallback, query).await;
+                result = self.searxng_at(fallback, query, recency).await;
             }
         }
         result
     }
 
     /// One `SearXNG` request at `url`, with the configured headers.
-    async fn searxng_at(&self, url: &str, query: &str) -> Result<Vec<Hit>, SearchError> {
+    async fn searxng_at(&self, url: &str, query: &str, recency: Option<Recency>) -> Result<Vec<Hit>, SearchError> {
         let client = self
             .client
             .as_ref()
             .map_err(|e| SearchError::Http(format!("http client: {e}")))?;
-        searxng::search(client, url, query, self.searxng_timeout, &self.searxng_headers).await
+        let range = recency.map(Recency::searxng_range);
+        let mut hits = searxng::search(client, url, query, self.searxng_timeout, &self.searxng_headers, range).await?;
+        if recency == Some(Recency::Week) {
+            keep_week(&mut hits, unix_now());
+        }
+        Ok(hits)
     }
 
     /// The `SearXNG` address to use: while it names the local browser search server, the port that server advertises
@@ -335,10 +380,11 @@ impl Shared {
         notice: Option<&'static str>,
     ) -> Found {
         let found = Found {
-            engine: provider.id(),
+            engine: provider.id().to_owned(),
             hits,
             cached: false,
             notice,
+            failed: Vec::new(),
         };
         let mut cache = lock(&self.cache);
         cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
@@ -346,14 +392,16 @@ impl Shared {
         found
     }
 
-    /// The search log line of a finished `web_search`: the query length, the results shown, the backends named.
+    /// The search log line of a finished `web_search`: the query length, the phrasings, the results shown, the backends.
     fn log_search(&self, args: &SearchArgs, outcome: &str, out: &ToolOutput, started: Instant) {
         let details = out.details.as_ref().unwrap_or(&Value::Null);
         let count = |key: &str| details.get(key).and_then(Value::as_array).map_or(0, Vec::len);
         let fields = json!({
-            "query_len": args.query.chars().count(),
+            "query_len": args.label().chars().count(),
+            "queries": args.terms().len(),
             "results": count("hits") + count("repos"),
             "backends": backends(details),
+            "failures": failure_reasons(details),
         });
         log::write(
             self.log_dir.as_deref(),
@@ -368,9 +416,12 @@ impl Shared {
     async fn search(&self, args: &SearchArgs, cancel: &CancelToken, started: Instant) -> ToolOutput {
         let max = args.max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, 30);
         match args.mode {
-            Mode::Web => hits_output(&self.store, &args.query, max, self.web(&args.query).await, started),
-            Mode::Answer => self.answer(&args.query, max, cancel, started).await,
-            Mode::Repos => self.repos(&args.query, max, cancel, started).await,
+            Mode::Web => {
+                let found = self.web_many(&args.terms(), args.recency).await;
+                hits_output(&self.store, &args.label(), max, found, started)
+            }
+            Mode::Answer => self.answer(&args.label(), max, cancel, started).await,
+            Mode::Repos => self.repos(&args.label(), max, cancel, started).await,
         }
     }
 
@@ -418,19 +469,25 @@ impl Shared {
             Err(e) => format!("gemini: {e}"),
         };
         let mut failures = vec![gemini_failure];
-        match self.web(&format!("site:github.com {query}")).await {
+        match self.web_many(&[format!("site:github.com {query}")], None).await {
             Ok(found) => {
                 let repos = github_repos(&found.hits);
                 if !repos.is_empty() {
                     let how = format!(
                         "{} via web search, {:.1} s; {}",
-                        found.engine,
+                        found.engine.as_str(),
                         secs(started),
                         failures[0]
                     );
-                    return repos_output(query, &repos[..repos.len().min(max)], found.engine, &how, found.notice);
+                    return repos_output(
+                        query,
+                        &repos[..repos.len().min(max)],
+                        found.engine.as_str(),
+                        &how,
+                        found.notice,
+                    );
                 }
-                failures.push(format!("{}: no github.com/<owner>/<repo> hits", found.engine));
+                failures.push(format!("{}: no github.com/<owner>/<repo> hits", found.engine.as_str()));
             }
             Err(more) => failures.extend(more),
         }
@@ -480,9 +537,40 @@ fn set_detail(out: &mut ToolOutput, key: &str, value: Value) {
 fn numbered(hits: &[Hit]) -> String {
     let mut text = String::new();
     for (i, hit) in hits.iter().enumerate() {
-        let _ = write!(text, "\n{}. {}\n{}\n{}\n", i + 1, hit.title, hit.url, hit.snippet);
+        let day = hit
+            .published
+            .as_deref()
+            .map_or_else(String::new, |day| format!(" ({day})"));
+        let _ = write!(text, "\n{}. {}{day}\n{}\n{}\n", i + 1, hit.title, hit.url, hit.snippet);
     }
     text
+}
+
+/// The hits of several searches, merged: round by round (the first hit of each search, then the second, and so on),
+/// each URL once. Cached only when every search was. The engines that answered are named together.
+fn merge_found(found: &[Found], failed: Vec<String>) -> Found {
+    let mut engines: Vec<&str> = Vec::new();
+    for f in found {
+        if !engines.contains(&f.engine.as_str()) {
+            engines.push(&f.engine);
+        }
+    }
+    let rounds = found.iter().map(|f| f.hits.len()).max().unwrap_or(0);
+    let mut hits: Vec<Hit> = Vec::new();
+    for round in 0..rounds {
+        for hit in found.iter().filter_map(|f| f.hits.get(round)) {
+            if !hits.iter().any(|kept| kept.url == hit.url) {
+                hits.push(hit.clone());
+            }
+        }
+    }
+    Found {
+        engine: engines.join(", "),
+        hits,
+        cached: found.iter().all(|f| f.cached),
+        notice: found.iter().find_map(|f| f.notice),
+        failed,
+    }
 }
 
 /// Numbered `title / url / snippet` lists, or the reason each engine failed. The whole result is stored for
@@ -513,16 +601,21 @@ fn hits_output(
     });
     let hits = &found.hits[..found.hits.len().min(max)];
     let cached = if found.cached { ", cached" } else { "" };
+    let missed = if found.failed.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nNo results for {}", found.failed.join("; "))
+    };
     let notice = found.notice.map_or_else(String::new, |notice| format!("\n\n{notice}"));
     let text = format!(
-        "Results for \"{query}\" ({}{cached}, {secs:.1} s):\n{}\n\n{}{notice}",
-        found.engine,
+        "Results for \"{query}\" ({}{cached}, {secs:.1} s):\n{}\n\n{}{missed}{notice}",
+        found.engine.as_str(),
         numbered(hits).trim_end(),
         store::note(&id)
     );
     ToolOutput::text(text).with_details(json!({
-        "mode": "web", "query": query, "engine": found.engine, "cached": found.cached, "secs": secs, "hits": hits,
-        "responseId": id,
+        "mode": "web", "query": query, "engine": found.engine.as_str(), "cached": found.cached, "secs": secs, "hits": hits,
+        "responseId": id, "failed": found.failed,
     }))
 }
 
@@ -579,6 +672,64 @@ fn github_repo(hit: &Hit) -> Option<Repo> {
     })
 }
 
+/// How recent a web search's pages must be (`recency`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Recency {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Recency {
+    /// `SearXNG`'s `time_range`. `SearXNG` has no week, so a week is asked as a month and cut back by [`keep_week`].
+    fn searxng_range(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week | Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    /// `DuckDuckGo`'s `df`: its week is a week.
+    fn ddg_code(self) -> &'static str {
+        match self {
+            Self::Day => "d",
+            Self::Week => "w",
+            Self::Month => "m",
+            Self::Year => "y",
+        }
+    }
+}
+
+/// Seconds since the Unix epoch now (0 before it).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The UTC calendar day of `secs` since the Unix epoch, as `YYYY-MM-DD` (civil-from-days, H. Hinnant's algorithm).
+fn utc_day(secs: u64) -> String {
+    let z = i64::try_from(secs / 86_400).unwrap_or(i64::MAX) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Drops the hits of a week search that were published more than seven days before `now`. A hit without a day stays.
+fn keep_week(hits: &mut Vec<Hit>, now: u64) {
+    let cutoff = utc_day(now.saturating_sub(7 * 86_400));
+    hits.retain(|hit| hit.published.as_deref().is_none_or(|day| day >= cutoff.as_str()));
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
@@ -590,10 +741,49 @@ enum Mode {
 
 #[derive(Debug, Deserialize)]
 struct SearchArgs {
-    query: String,
+    query: Option<String>,
+    queries: Option<Vec<String>>,
     #[serde(default)]
     mode: Mode,
     max_results: Option<usize>,
+    /// Web mode only: pages published within this window.
+    recency: Option<Recency>,
+}
+
+impl SearchArgs {
+    /// The phrasings to search: `query`, or `queries`.
+    fn terms(&self) -> Vec<String> {
+        match (&self.query, &self.queries) {
+            (Some(query), _) => vec![query.clone()],
+            (None, Some(queries)) => queries.clone(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// The phrasings as one line, for the receipt, the log and the result header.
+    fn label(&self) -> String {
+        self.terms().join("; ")
+    }
+
+    /// The first problem with the arguments: one of `query` or `queries`, non-empty; `queries` in web mode only.
+    fn check(&self) -> Result<(), String> {
+        match (&self.query, &self.queries) {
+            (Some(_), Some(_)) => Err("give query or queries, not both".to_owned()),
+            (None, None) => Err("give query (one search) or queries (2 to 5 searches)".to_owned()),
+            (Some(query), None) if query.trim().is_empty() => Err("query is empty".to_owned()),
+            (None, Some(_)) if !matches!(self.mode, Mode::Web) => {
+                Err("queries is for web mode; answer and repos take one query".to_owned())
+            }
+            (None, Some(queries)) if !(1..=MAX_QUERIES).contains(&queries.len()) => Err(format!(
+                "queries takes 1 to {MAX_QUERIES} phrasings, not {}",
+                queries.len()
+            )),
+            (None, Some(queries)) if queries.iter().any(|q| q.trim().is_empty()) => {
+                Err("queries has an empty phrasing".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 struct WebSearch(Arc<Shared>);
@@ -604,14 +794,17 @@ impl WebSearch {
             Ok(args) => args,
             Err(out) => return ToolOutcome::Done(out),
         };
-        if args.query.trim().is_empty() {
-            return ToolOutcome::Done(error("web_search", "query is empty"));
+        if let Err(problem) = args.check() {
+            return ToolOutcome::Done(error("web_search", problem));
+        }
+        if args.recency.is_some() && !matches!(args.mode, Mode::Web) {
+            return ToolOutcome::Done(error("web_search", "recency is for web mode"));
         }
         let (mut job, done) = Job::new("");
         job.receipt = format!(
             "web_search {}: searching \"{}\" (mode {}); the result arrives as a message, keep working",
             job.id,
-            args.query,
+            args.label(),
             mode_name(args.mode)
         );
         tokio::spawn(run_job(Arc::clone(&self.0), args, done));
@@ -623,7 +816,7 @@ async fn run_job(shared: Arc<Shared>, args: SearchArgs, done: JobCompleter) {
     let started = Instant::now();
     let (out, outcome) = tokio::select! {
         () = done.cancel.cancelled() => (
-            ToolOutput::error(format!("web_search \"{}\" cancelled", args.query)),
+            ToolOutput::error(format!("web_search \"{}\" cancelled", args.label())),
             "cancelled",
         ),
         out = shared.search(&args, &done.cancel, started) => {
@@ -633,6 +826,19 @@ async fn run_job(shared: Arc<Shared>, args: SearchArgs, done: JobCompleter) {
     };
     shared.log_search(&args, outcome, &out, started);
     done.complete(out);
+}
+
+/// The failure lines of a search's details, without the request URLs: a reqwest error names the URL it failed for, and
+/// the URL carries the query.
+fn failure_reasons(details: &Value) -> Vec<String> {
+    details
+        .get("failures")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|line| line.split(" for url").next().unwrap_or_default().to_owned())
+        .collect()
 }
 
 /// The engines named in a search's details: the one that answered, and those in its failures (`searxng: ...`).
@@ -675,8 +881,9 @@ impl WebSearch {
             " A search that ends within about 1.5 s (most web searches) returns its result directly; a slower one \
              (answer mode, a slow provider) returns a job receipt, and its result arrives later as a message, so keep \
              working meanwhile. Modes: web (titles, URLs, snippets; default), answer (a written answer from Gemini), \
-             repos (GitHub repositories that solve the problem in query). It waits for nothing; gemini_answer, when \
-             offered, is the same answer in the foreground (use it when you need the answer before going on).",
+             repos (GitHub repositories that solve the problem in query). In web mode, queries (2 to 5 phrasings) search \
+             several angles at once and merge the hits. It waits for nothing; gemini_answer, when offered, is the same \
+             answer in the foreground (use it when you need the answer before going on).",
         );
         text
     }
@@ -691,10 +898,20 @@ impl Tool for WebSearch {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "What to search for (for repos: the problem to solve)."},
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_QUERIES,
+                        "description": "Web mode only: several phrasings of one question, one per angle. They are searched together and the hits merged; give query or queries, not both."
+                    },
+                    "recency": {
+                        "type": "string", "enum": ["day", "week", "month", "year"],
+                        "description": "Web mode: only pages published in the last day, week, month or year, where the engine can filter by date. Operators in query (site:, filetype:, quotes, -word) are passed to the engines as written."
+                    },
                     "mode": {"type": "string", "enum": ["web", "answer", "repos"], "description": "Default web."},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Default 8."}
                 },
-                "required": ["query"],
                 "additionalProperties": false
             }),
         )
@@ -714,7 +931,7 @@ impl Tool for WebSearch {
 mod tests {
     use super::*;
     use std::path::Path;
-    use wiremock::matchers::method;
+    use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const RESULTS: &str = include_str!("../tests/fixtures/ddg-results.html");
@@ -765,10 +982,13 @@ mod tests {
         mock(&ddg, "POST", ResponseTemplate::new(200).set_body_string(RESULTS), 1).await;
         let shared = shared(&searxng, &ddg, dir.path());
         let found = shared.web("rust md").await.unwrap();
-        assert_eq!((found.engine, found.hits.len(), found.cached), ("duckduckgo", 3, false));
+        assert_eq!(
+            (found.engine.as_str(), found.hits.len(), found.cached),
+            ("duckduckgo", 3, false)
+        );
         let again = shared.web("rust md").await.unwrap();
         assert_eq!(
-            (again.engine, again.hits, again.cached),
+            (again.engine.as_str(), again.hits, again.cached),
             ("duckduckgo", found.hits, true)
         );
     }
@@ -802,7 +1022,7 @@ mod tests {
         let mut shared = shared(&searxng, &ddg, dir.path());
         shared.providers = vec![Provider::DuckDuckGo];
         let found = shared.web("rust md").await.unwrap();
-        assert_eq!((found.engine, found.hits.len()), ("duckduckgo", 3));
+        assert_eq!((found.engine.as_str(), found.hits.len()), ("duckduckgo", 3));
         // The cache answers the same query again, so the mock's one call still holds.
         assert!(shared.web("rust md").await.unwrap().cached);
         assert_eq!(searxng.received_requests().await.unwrap().len(), 0);
@@ -851,7 +1071,10 @@ mod tests {
         shared.parallel_url = parallel.uri();
 
         let found = shared.web("first").await.unwrap();
-        assert_eq!((found.engine, found.hits[0].title.as_str()), ("parallel-mcp", "P"));
+        assert_eq!(
+            (found.engine.as_str(), found.hits[0].title.as_str()),
+            ("parallel-mcp", "P")
+        );
         assert_eq!(found.notice, Some(parallel::WARNING));
         let out = hits_output(&shared.store, "first", 8, Ok(found), Instant::now());
         assert!(text_of(&out.content[0]).ends_with(parallel::WARNING));
@@ -921,7 +1144,10 @@ mod tests {
         one_hit(&newer, "newer").await;
         advertise(dir.path(), port_of(&newer.uri()).unwrap());
         let found = shared.web("markdown").await.unwrap();
-        assert_eq!((found.engine, found.hits[0].title.as_str()), ("searxng", "newer"));
+        assert_eq!(
+            (found.engine.as_str(), found.hits[0].title.as_str()),
+            ("searxng", "newer")
+        );
     }
 
     /// A `Shared` at `searxng_url` whose `web-search.json` names `fallback` (the real `SearXNG`).
@@ -955,7 +1181,10 @@ mod tests {
         let dead = format!("http://127.0.0.1:{}", dead_port());
         let shared = shared_with_fallback(&dead, &fallback.uri(), &ddg.uri(), dir.path());
         let found = shared.web("markdown").await.unwrap();
-        assert_eq!((found.engine, found.hits[0].title.as_str()), ("searxng", "real"));
+        assert_eq!(
+            (found.engine.as_str(), found.hits[0].title.as_str()),
+            ("searxng", "real")
+        );
         assert_eq!(
             ddg.received_requests().await.unwrap().len(),
             0,
@@ -1137,7 +1366,7 @@ mod tests {
         mock(&searxng, "GET", ResponseTemplate::new(500), 1).await;
         mock(&ddg, "POST", ResponseTemplate::new(200).set_body_string(RESULTS), 1).await;
         let found = shared(&searxng, &ddg, dir.path()).web("rust md").await.unwrap();
-        assert_eq!((found.engine, found.hits.len()), ("duckduckgo", 3));
+        assert_eq!((found.engine.as_str(), found.hits.len()), ("duckduckgo", 3));
     }
 
     #[tokio::test]
@@ -1172,12 +1401,69 @@ mod tests {
         mock(&ddg, "POST", ResponseTemplate::new(200).set_body_string(RESULTS), 1).await;
         let started = Instant::now();
         let found = shared(&searxng, &ddg, dir.path()).web("q").await.unwrap();
-        assert_eq!(found.engine, "duckduckgo");
+        assert_eq!(found.engine.as_str(), "duckduckgo");
         assert!(
             started.elapsed() >= Duration::from_millis(500),
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn utc_days_and_the_week_window() {
+        // 2026-12-14 00:00 UTC, and a week before it.
+        assert_eq!(utc_day(1_797_206_400), "2026-12-14");
+        assert_eq!(utc_day(1_797_206_400 - 86_400), "2026-12-13");
+        assert_eq!(utc_day(0), "1970-01-01");
+        let hit = |published: Option<&str>| Hit {
+            title: "t".into(),
+            url: "https://example.com/x".into(),
+            snippet: String::new(),
+            engine: "searxng".into(),
+            published: published.map(str::to_owned),
+        };
+        let mut hits = vec![
+            hit(Some("2026-12-13")),
+            hit(Some("2026-12-01")),
+            hit(None),
+            hit(Some("2026-12-07")),
+        ];
+        keep_week(&mut hits, 1_797_206_400);
+        let kept: Vec<Option<&str>> = hits.iter().map(|h| h.published.as_deref()).collect();
+        assert_eq!(kept, [Some("2026-12-13"), None, Some("2026-12-07")]);
+    }
+
+    #[tokio::test]
+    async fn recency_reaches_searxng_and_duckduckgo() {
+        use wiremock::matchers::{body_string_contains, query_param};
+        let dir = tempfile::tempdir().unwrap();
+        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
+        // SearXNG answers the year search: its time_range is the year's.
+        Mock::given(method("GET"))
+            .and(query_param("time_range", "year"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "recent", "url": "https://example.com/r", "content": "c", "publishedDate": "2026-12-10"},
+            ]})))
+            .expect(1)
+            .mount(&searxng)
+            .await;
+        let shared = shared(&searxng, &ddg, dir.path());
+        let found = shared.web_within("rust", Some(Recency::Year)).await.unwrap();
+        assert_eq!(found.hits[0].published.as_deref(), Some("2026-12-10"));
+        // SearXNG has nothing for the week: DuckDuckGo gets the week as its `df`.
+        Mock::given(method("GET"))
+            .and(query_param("q", "news"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&searxng)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("df=w"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(RESULTS))
+            .expect(1)
+            .mount(&ddg)
+            .await;
+        let found = shared.web_within("news", Some(Recency::Week)).await.unwrap();
+        assert_eq!(found.engine, "duckduckgo");
     }
 
     #[test]
@@ -1191,6 +1477,133 @@ mod tests {
         assert_eq!(backends(&json!({"query": "q"})), Vec::<&str>::new());
     }
 
+    #[tokio::test]
+    async fn several_phrasings_are_searched_together_and_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
+        let answers = [
+            (
+                "alpha",
+                json!({"results": [
+                    {"title": "a1", "url": "https://a.example/1", "content": "c"},
+                    {"title": "shared", "url": "https://example.com/shared", "content": "c"},
+                ]}),
+            ),
+            (
+                "beta",
+                json!({"results": [
+                    {"title": "b1", "url": "https://b.example/1", "content": "c"},
+                    {"title": "shared again", "url": "https://example.com/shared", "content": "c"},
+                    {"title": "b2", "url": "https://b.example/2", "content": "c"},
+                ]}),
+            ),
+        ];
+        for (phrasing, body) in answers {
+            Mock::given(method("GET"))
+                .and(query_param("q", phrasing))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&searxng)
+                .await;
+        }
+        let shared = shared(&searxng, &ddg, dir.path());
+        let found = shared
+            .web_many(&["alpha".to_owned(), "beta".to_owned()], None)
+            .await
+            .unwrap();
+        // Round by round, each URL once: the first hit of each phrasing, then the second, and so on.
+        let titles: Vec<&str> = found.hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["a1", "b1", "shared", "b2"]);
+        assert_eq!((found.engine.as_str(), found.cached), ("searxng", false));
+        assert!(found.failed.is_empty(), "{:?}", found.failed);
+    }
+
+    #[tokio::test]
+    async fn a_phrasing_nothing_answers_is_named_and_the_others_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(query_param("q", "alpha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "a1", "url": "https://a.example/1", "content": "c"},
+            ]})))
+            .mount(&searxng)
+            .await;
+        mock(
+            &searxng,
+            "GET",
+            ResponseTemplate::new(200).set_body_json(json!({"results": []})),
+            1,
+        )
+        .await;
+        mock(&ddg, "POST", ResponseTemplate::new(503), 1).await;
+        let shared = shared(&searxng, &ddg, dir.path());
+        let found = shared
+            .web_many(&["alpha".to_owned(), "beta".to_owned()], None)
+            .await
+            .unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.failed.len(), 1, "{:?}", found.failed);
+        assert!(
+            found.failed[0].starts_with("\"beta\" (searxng: no results"),
+            "{:?}",
+            found.failed
+        );
+        let out = hits_output(&shared.store, "alpha; beta", 8, Ok(found), Instant::now());
+        assert!(
+            text_of(&out.content[0]).contains("No results for \"beta\""),
+            "{}",
+            text_of(&out.content[0])
+        );
+    }
+
+    #[test]
+    fn queries_need_web_mode_and_one_to_five_phrasings() {
+        let check = |args: Value| serde_json::from_value::<SearchArgs>(args).unwrap().check();
+        assert!(check(json!({"query": "a"})).is_ok());
+        assert!(check(json!({"queries": ["a", "b"]})).is_ok());
+        assert!(check(json!({"queries": ["a", "b"], "mode": "web"})).is_ok());
+        assert!(
+            check(json!({"query": "a", "queries": ["b"]}))
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(check(json!({})).unwrap_err().contains("give query"));
+        assert!(check(json!({"query": "  "})).unwrap_err().contains("empty"));
+        assert!(check(json!({"queries": []})).unwrap_err().contains("1 to 5"));
+        assert!(
+            check(json!({"queries": ["a", "b", "c", "d", "e", "f"]}))
+                .unwrap_err()
+                .contains("1 to 5")
+        );
+        assert!(
+            check(json!({"queries": ["a", " "]}))
+                .unwrap_err()
+                .contains("empty phrasing")
+        );
+        assert!(
+            check(json!({"queries": ["a"], "mode": "answer"}))
+                .unwrap_err()
+                .contains("web mode")
+        );
+    }
+
+    #[test]
+    fn hits_show_their_publication_day() {
+        let hit = |title: &str, published: Option<&str>| Hit {
+            title: title.into(),
+            url: "https://example.com/x".into(),
+            snippet: "s".into(),
+            engine: "searxng".into(),
+            published: published.map(str::to_owned),
+        };
+        let text = numbered(&[hit("Dated", Some("2026-12-10")), hit("Undated", None)]);
+        assert_eq!(
+            text,
+            "\n1. Dated (2026-12-10)\nhttps://example.com/x\ns\n\n2. Undated\nhttps://example.com/x\ns\n"
+        );
+    }
+
     #[test]
     fn github_hits_map_to_repos() {
         let hit = |url: &str, snippet: &str| Hit {
@@ -1198,6 +1611,7 @@ mod tests {
             url: url.into(),
             snippet: snippet.into(),
             engine: "searxng".into(),
+            published: None,
         };
         let repos = github_repos(&[
             hit("https://github.com/o/r", "Parses ANSI. Fast too."),
@@ -1218,6 +1632,18 @@ mod tests {
                 ("o/r", "https://github.com/o/r", "Parses ANSI."),
                 ("a/b", "https://github.com/a/b", "GitHub - o/r: Title"),
             ]
+        );
+    }
+
+    #[test]
+    fn failure_reasons_in_the_log_carry_no_url() {
+        let details = json!({"failures": [
+            "searxng: error sending request for url (http://gateway.example/search?q=secret+query&format=json): connection refused",
+            "duckduckgo: blocked (captcha)"
+        ]});
+        assert_eq!(
+            failure_reasons(&details),
+            ["searxng: error sending request", "duckduckgo: blocked (captcha)"]
         );
     }
 }

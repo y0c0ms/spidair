@@ -212,6 +212,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             bust: bust.clone(),
             cache_stats: cache_stats.clone(),
             edit_baselines: Some(Arc::new(EditBaselineHook::new(baselines.clone(), cwd.clone()))),
+            notify: Some(notice_notifier(ui_tx.clone())),
         },
     )?;
     let _ = bust_agent.set(agent.clone());
@@ -249,6 +250,14 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
     report_problems(&ui_tx, config.dir().path(), &problems);
+    if let Some(text) = &args.folder_notice {
+        ui_tx
+            .send(UiRequest::Notify {
+                text: text.clone(),
+                level: Level::Info,
+            })
+            .ok();
+    }
     ext.set_session(session.as_ref());
     ext.set_agent_model(&agent);
     ext.emit(&agent, EventName::SessionStart, json!({}));
@@ -395,7 +404,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     .await;
     // The app dropped its command sender on return: the command loop ends once it has taken the last commands.
     if let Err(e) = commands.await {
-        eprintln!("spidair: command loop stopped: {e}");
+        crate::ext_host::log_line(&format!("command loop stopped: {e}"));
     }
     // The operator quit (a successful restart execs inside `App::run`, so it never reaches this line): herdr releases
     // the pane and its pane file is removed (the herdr port acts on `reason: "quit"` only).
@@ -407,10 +416,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     stop_runs_tx.send(()).ok();
     stop_asks_tx.send(()).ok();
     if let Err(e) = relaying.await {
-        eprintln!("spidair: event relay stopped: {e}");
+        crate::ext_host::log_line(&format!("event relay stopped: {e}"));
     }
     if let Err(e) = showing.await {
-        eprintln!("spidair: run panel stopped: {e}");
+        crate::ext_host::log_line(&format!("run panel stopped: {e}"));
     }
     ui?;
     Ok(stop_code.load(Ordering::SeqCst))
@@ -484,6 +493,17 @@ async fn runner_and_tools(
     };
     tools.extend(mcp.tools);
     (runner, tools, problems, bundles)
+}
+
+/// The agent's notices on the screen: an info notice that fades (see `spidair_agent::AgentConfig::notify`).
+fn notice_notifier(ui: UnboundedSender<UiRequest>) -> spidair_agent::Notifier {
+    Arc::new(move |text: &str| {
+        ui.send(UiRequest::Notify {
+            text: text.to_owned(),
+            level: Level::Info,
+        })
+        .ok();
+    })
 }
 
 /// The problems of the agent definitions, in the log and as warnings on the screen: the terminal is the UI's from the
@@ -1000,6 +1020,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         }
         AppCommand::Tree => controls.tree_menu(),
         AppCommand::TreeTo(id) => controls.tree_to(&id).await,
+        AppCommand::Revert => controls.revert().await,
         AppCommand::Compact => {
             controls.compact().await;
         }
@@ -2114,8 +2135,62 @@ mod tests {
             notices(&drain(&mut ui)),
             [
                 ("Already in this session.".to_owned(), Level::Info),
-                ("No session nope in this directory.".to_owned(), Level::Error),
+                (
+                    "Session not opened: session: no session with id nope".to_owned(),
+                    Level::Error
+                ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_whose_folder_is_gone_opens_here_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-project");
+        let mut old = Session::create(dir.path(), &gone).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(crate::session_folder::gone_notice(&gone), Level::Info)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_in_another_existing_folder_says_how_to_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        let mut old = Session::create(dir.path(), &there).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_ne!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session is not opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                format!(
+                    "The session is in {}; open it with: spidair --session {old_id}",
+                    there.display()
+                ),
+                Level::Info
+            )]
         );
     }
 
@@ -2252,6 +2327,115 @@ mod tests {
             notices(&drain(&mut ui))
                 .iter()
                 .any(|(t, l)| *l == Level::Error && t.starts_with("Navigation failed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_takes_back_the_last_sent_prompt_and_then_one_more_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let session_id = session.id().to_owned();
+        let mock = MockAnthropic::start(vec![Reply::Text("answer one".into()), Reply::Text("answer two".into())]).await;
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        mock_agent(&mut controls, mock.base_url(), Some(session_id));
+        // The relay as `run` starts it: the sent prompts and their answers are saved to the session.
+        let (app_tx, _shown) = unbounded_channel();
+        let (sync_tx, sync_rx) = unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        controls.relay_sync = sync_tx;
+        let (relay, usage_rx) = test_relay(&controls, app_tx, dir.path());
+        let relaying = tokio::spawn(relay_until_stopped(
+            controls.agent.subscribe(),
+            relay,
+            usage_rx,
+            stop_rx,
+            sync_rx,
+        ));
+        for text in ["one", "two"] {
+            assert!(apply(&controls, AppCommand::Prompt(text.into())).await);
+            controls.agent.wait_idle().await;
+        }
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert_eq!(
+            user_texts(&controls.agent.messages()),
+            ["one"],
+            "before the last prompt"
+        );
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "two"))
+        );
+        assert!(
+            notices(&sent)
+                .iter()
+                .any(|(t, l)| t.starts_with("Reverted to before your last prompt") && *l == Level::Info)
+        );
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert!(controls.agent.messages().is_empty(), "one prompt further back");
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one"))
+        );
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert!(notices(&drain(&mut ui)).contains(&("Nothing to revert.".to_owned(), Level::Info)));
+        assert_eq!(mock.requests().len(), 2, "reverting sends nothing to the model");
+        stop_tx.send(()).unwrap();
+        relaying.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revert_says_that_files_are_not_restored_only_when_the_reverted_turn_changed_some() {
+        const NOT_RESTORED: &str = "Files the agent changed are not restored: /rewind does that.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut session, &["one", "reply", "two", "reply two"]);
+        let rewind = spidair::rewind::open(session.path(), dir.path()).unwrap();
+        rewind.begin_turn("one").unwrap();
+        rewind.finish_turn().unwrap();
+        rewind.begin_turn("two").unwrap();
+        rewind.hook.before("write", &json!({"path": "a.txt"})).unwrap();
+        rewind.finish_turn().unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.rewind = Some(Arc::new(rewind));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+
+        apply(&controls, AppCommand::Revert).await;
+        assert!(notices(&drain(&mut ui)).iter().any(|(t, _)| t.ends_with(NOT_RESTORED)));
+        apply(&controls, AppCommand::Revert).await;
+        assert!(
+            notices(&drain(&mut ui)).iter().all(|(t, _)| !t.contains(NOT_RESTORED)),
+            "the turn of 'one' changed no files"
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_puts_the_prompt_back_without_the_workspace_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut session, &["one\n\n<workspace>\nmain.rs\n</workspace>", "reply"]);
+        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+        apply(&controls, AppCommand::Revert).await;
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one")),
+            "{sent:?}"
         );
     }
 

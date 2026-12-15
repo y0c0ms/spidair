@@ -9,6 +9,8 @@
 //! References: pi-coding-agent `config.js`, `core/{settings-manager,model-runtime,provider-composer,model-resolver,
 //! auth-storage,resolve-config-value}.js`, pi-ai `auth/resolve.js`, `env-api-keys.js`, `providers/anthropic.js`.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod auth;
 mod compaction;
 mod external;
@@ -304,7 +306,6 @@ impl Config {
             Ok(settings) => settings,
             Err(e @ Error::Json(_)) => {
                 let line = format!("spidair: ignoring settings.json, using defaults ({e}); the file is left as it is");
-                eprintln!("{line}");
                 let _ = spidair_types::append_log_line(&dir.file("spidair.log"), &line);
                 Settings::default()
             }

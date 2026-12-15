@@ -2,6 +2,8 @@
 //! arrive as background tool results, the run tree shown in the TUI, optional git worktrees per child and the spawn
 //! budget. Children are separate `spidair` processes speaking Pi's RPC JSON-lines protocol over stdin/stdout.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod agents;
 pub mod builtin;
 pub mod child;

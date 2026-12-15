@@ -532,6 +532,14 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_check_asks_nothing_of_a_program_that_is_closed() {
+        let sh = shared();
+        lock(&sh.tables).closed = true;
+        assert_eq!(sh.idle_check(Duration::ZERO), None);
+        assert!(!*sh.stop.borrow(), "a closed program is not asked to stop");
+    }
+
+    #[test]
     fn a_request_is_refused_while_the_program_is_closed_or_stopping() {
         let sh = shared();
         lock(&sh.tables).closed = true;

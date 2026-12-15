@@ -135,7 +135,8 @@ fn transform_assistant(
     normalize_id: &dyn Fn(&str) -> String,
     ids: &mut HashMap<String, String>,
 ) -> AssistantMessage {
-    let same = a.provider == model.provider && a.api == model.api && a.model == model.id;
+    // An imported message is never the same model: its signatures were made for another conversation (`IMPORTED_FROM`).
+    let same = !a.is_imported() && a.provider == model.provider && a.api == model.api && a.model == model.id;
     let mut a = a.clone();
     a.content.retain(|b| match b {
         ContentBlock::Thinking(t) => {

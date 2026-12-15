@@ -94,6 +94,11 @@ pub const PICKERS: &[PickerCommand] = &[
         access: Access::Reason("chooses a message of this branch to go back to: only on the desktop"),
     },
     PickerCommand {
+        name: "revert",
+        title: "Revert",
+        access: Access::Reason("goes back to before the last prompt and edits it: only on the desktop"),
+    },
+    PickerCommand {
         name: "rewind",
         title: "Rewind",
         access: Access::Reason("puts files back to an earlier turn: only on the desktop"),

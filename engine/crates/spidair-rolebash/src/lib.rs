@@ -4,6 +4,8 @@
 //! The `ToolHook` gate ([`RoleBashGate`]) is here too: it refuses a restricted role's bash calls before the approval
 //! prompt. The wiring of the gate into the agent's chain is in the spidair crate.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod gate;
 pub mod policy;
 

@@ -211,6 +211,9 @@ pub enum AppCommand {
     Tree,
     /// The choice of `/tree`: continue the conversation from just before this user message (by entry id).
     TreeTo(String),
+    /// `/revert`: go back to before the newest user message of this branch and put its text back in the editor. The
+    /// host aborts a running turn first; the files the agent changed are not restored (that is `/rewind`).
+    Revert,
     /// `/compact`: compact the conversation now.
     Compact,
     /// `/rewind`: put the files back as they were before an earlier turn (the host shows the turns and the dialogs).

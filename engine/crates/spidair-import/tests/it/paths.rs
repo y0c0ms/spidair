@@ -48,6 +48,22 @@ fn linux_overrides_win() {
 }
 
 #[test]
+fn windows_home_is_the_profile_unless_home_is_a_windows_path() {
+    // Git Bash sets HOME=/c/Users/me, which a Windows process cannot open: the profile is the home.
+    let msys = env(&[("HOME", "/c/Users/me"), ("USERPROFILE", r"C:\Users\me")], true);
+    assert_eq!(msys.home, Some(p(r"C:\Users\me")));
+    assert_eq!(msys.omp_dirs(), vec![p(r"C:\Users\me\.omp\agent")]);
+    let native = env(&[("HOME", r"D:\home\me"), ("USERPROFILE", r"C:\Users\me")], true);
+    assert_eq!(
+        native.home,
+        Some(p(r"D:\home\me")),
+        "a HOME that is a drive path is used, as sesync uses it"
+    );
+    let unix = env(&[("HOME", "/home/me"), ("USERPROFILE", r"C:\Users\me")], false);
+    assert_eq!(unix.home, Some(p("/home/me")));
+}
+
+#[test]
 fn windows_uses_userprofile_appdata_and_backslashes() {
     let x = env(
         &[

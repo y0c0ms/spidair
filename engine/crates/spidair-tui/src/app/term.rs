@@ -122,7 +122,10 @@ impl Term {
     /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does. Windows
     /// has no `exec`: the candidate runs as a child that inherits this console, this engine waits for it and exits
     /// with its code, so the old engine is a thin parent for the whole new session (its memory stays allocated while
-    /// the child runs). Either way the child inherits the environment, the parent's `MALLOC_*` tuning included.
+    /// the child runs). The parent must wait rather than exit: the shell that started this engine waits for this
+    /// process, and would read the console the new engine uses. So the caller has parked the terminal input first (see
+    /// `App::hand_over`): the parent waits without reading a key. Either way the child inherits the environment, the
+    /// parent's `MALLOC_*` tuning included.
     pub(super) fn hand_over(&mut self, handover: &Handover) -> io::Result<()> {
         let mut command = handover.command();
         restore();
@@ -221,6 +224,10 @@ fn restore() {
 }
 
 /// The UI's panic hook: the terminal goes back to the normal screen, then the report goes to stderr and the panic log.
+#[expect(
+    clippy::print_stderr,
+    reason = "the panic hook runs after the terminal is restored: the report is the last thing the operator sees"
+)]
 fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     restore();
     let report = panic_report(info);
