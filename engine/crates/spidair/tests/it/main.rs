@@ -94,6 +94,7 @@ mod scenario_views_pty;
 mod session_by_id_pty;
 mod side_focus_pty;
 mod slow_subscriber_pty;
+mod startup_notice_pty;
 mod steer_queue_pty;
 mod stop_on_exit;
 mod subagent_budget_e2e;

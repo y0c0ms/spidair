@@ -602,3 +602,28 @@ fn revert_puts_the_last_prompt_back_in_the_editor_and_again_one_further() {
     assert!(!screen.contains("Answer to the first prompt."), "{screen}");
     term.quit();
 }
+
+/// `/revert` during a reply: the queued steer leaves the queue and goes to the editor below the reverted prompt, a
+/// notice counts it, and the run is aborted, so the model gets no request for the queued text.
+#[test]
+fn revert_during_a_reply_moves_the_queued_message_to_the_editor_and_sends_nothing() {
+    let h = Harness::new(vec![Reply::Slow {
+        text: "alpha bravo charlie delta echo foxtrot golf hotel. ".repeat(20),
+        chunk_delay: Duration::from_millis(50),
+    }]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("the first prompt");
+    term.wait_for("alpha");
+    term.type_line("steer me");
+    term.type_line("/revert");
+    term.wait_for("1 queued message moved to the editor");
+    term.wait_settled(Duration::from_millis(300));
+    let screen = term.screen();
+    assert!(screen.contains("the first prompt"), "{screen}");
+    assert!(screen.contains("steer me"), "{screen}");
+    wait_for_requests(&h.mock, 1);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(h.mock.requests().len(), 1, "a queued message must not start a run");
+    term.quit();
+}

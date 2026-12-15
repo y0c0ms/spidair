@@ -28,7 +28,7 @@ use crate::render::Renderer;
 use crate::signals;
 use crate::skills::{self, Skills};
 use crate::subagents;
-use crate::wiring::{BudgetLink, Links, Wiring};
+use crate::wiring::{BudgetLink, Links, Wiring, print_startup_notices, stderr_notifier};
 
 /// The startup pieces; the rpc modules and the subagent tools import them from here.
 pub(crate) use crate::setup::{
@@ -219,7 +219,7 @@ impl App {
                 bust: None,
                 cache_stats: spidair_provider::CacheStats::default(),
                 edit_baselines: None,
-                notify: None,
+                notify: Some(stderr_notifier()),
             },
         )?;
         subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
@@ -235,6 +235,7 @@ impl App {
             agent: agent.clone(),
             ext,
         };
+        print_startup_notices();
         Ok(Self {
             events,
             agent,

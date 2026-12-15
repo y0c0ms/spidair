@@ -91,6 +91,8 @@ pub struct ExtHost {
     todo: Mutex<Option<TodoStore>>,
     /// The session's id and file as the extensions read them (`Extension::set_session`), delivered before each event.
     session: Mutex<Value>,
+    /// Shows the timer's notices on the screen (`set_timer_notices`, the TUI); `None` in print, line and rpc modes.
+    timer_notices: Mutex<Option<spidair_agent::Notifier>>,
 }
 
 impl ExtHost {
@@ -158,6 +160,7 @@ impl ExtHost {
             pending: Mutex::new(Vec::new()),
             notes: Mutex::new(Notes::default()),
             todo: Mutex::new(None),
+            timer_notices: Mutex::new(None),
             session: Mutex::new(json!({"id": null, "file": null})),
         }
     }
@@ -237,6 +240,12 @@ impl ExtHost {
     /// one over. Node's extensions read the same list from `ctx.sessionManager.getBranch()`.
     fn todo_list(&self) -> Option<Value> {
         lock(&self.todo).as_ref().map(|store| to_json(&store.snapshot()))
+    }
+
+    /// Shows the extension timer's notices on the screen from now on, as warnings (the TUI sets it before the timer starts).
+    /// Without it they go to stderr.
+    pub fn set_timer_notices(&self, show: spidair_agent::Notifier) {
+        *lock(&self.timer_notices) = Some(show);
     }
 
     /// Gives the extensions the session's task list: from now on each event carries it. away reads it to decide whether
@@ -356,9 +365,18 @@ impl ExtHost {
         lock(&self.pending).extend(fresh);
     }
 
+    /// Shows a notice of the extension timer (see [`ExtHost::set_timer_notices`]) and logs it.
+    fn timer_notice(&self, text: &str) {
+        log_line(text);
+        match lock(&self.timer_notices).as_ref() {
+            Some(show) => show(text),
+            None => crate::wiring::print_notice(text),
+        }
+    }
+
     /// One tick of the extension timer ([`ExtHost::spawn_tick`]): each extension gets `Extension::tick`, and what it
     /// queued is applied at once, because a reminder that starts a turn has nothing else to apply it while the session
-    /// is idle. A tick's notices and session entries are dropped: the timer belongs to no mode's screen.
+    /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen.
     pub fn tick(&self, agent: &Agent) {
         let jobs = running_jobs(agent);
         let mut fresh = Vec::new();
@@ -369,9 +387,9 @@ impl ExtHost {
                 extension: slot.name.clone(),
                 effect,
             }));
-            // A quarantine notice of the tick is shown as a note on stderr: no mode's screen is open here.
+            // A quarantine notice of the tick is shown on the screen when there is one, else on stderr.
             for notice in slot.registry.take_notices() {
-                log_line(&format!("[ext {}] {}", notice.extension, notice.message));
+                self.timer_notice(&format!("[ext {}] {}", notice.extension, notice.message));
             }
         }
         lock(&self.pending).extend(fresh);
@@ -769,14 +787,17 @@ impl ToolHook for ExtHost {
 }
 
 /// `nativeExtensions.disabled` from `settings.json` in `agent_dir`: the strings of the array; none when the file or the key
-/// is missing. Non-string entries are skipped.
+/// is missing, or the file is not valid JSON (the config load reports that as a startup notice). Non-string entries are
+/// skipped.
 pub fn disabled_from_settings(agent_dir: &Path) -> Result<Vec<String>> {
     let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let settings: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    let Ok(settings) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return Ok(Vec::new());
+    };
     let Some(list) = settings.pointer("/nativeExtensions/disabled") else {
         return Ok(Vec::new());
     };

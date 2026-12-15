@@ -216,7 +216,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             bust: bust.clone(),
             cache_stats: cache_stats.clone(),
             edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
-            notify: Some(notice_notifier(ui_tx.clone())),
+            notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
         },
     )?;
     let _ = bust_agent.set(agent.clone());
@@ -224,6 +224,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     if let Some(session) = &session {
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
+    host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
     let plan = wiring.plan_mode();
     let rewind = rewind.map(Arc::new);
@@ -254,6 +255,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
     report_problems(&ui_tx, config.dir().path(), &problems);
+    show_startup_notices(&ui_tx, spidair_types::take_startup_notices());
     if let Some(text) = &args.folder_notice {
         ui_tx
             .send(UiRequest::Notify {
@@ -503,15 +505,28 @@ async fn runner_and_tools(
     (runner, tools, problems, bundles)
 }
 
-/// The agent's notices on the screen: an info notice that fades (see `spidair_agent::AgentConfig::notify`).
-fn notice_notifier(ui: UnboundedSender<UiRequest>) -> spidair_agent::Notifier {
+/// Notices on the screen at `level`: the agent's notices are info notices that fade (see
+/// `spidair_agent::AgentConfig::notify`), the extension timer's are warnings.
+fn notice_notifier(ui: UnboundedSender<UiRequest>, level: Level) -> spidair_agent::Notifier {
     Arc::new(move |text: &str| {
         ui.send(UiRequest::Notify {
             text: text.to_owned(),
-            level: Level::Info,
+            level,
         })
         .ok();
     })
+}
+
+/// The startup notices (see `spidair_types::startup_notice`) as warnings on the screen. The UI thread reads them once it
+/// has the terminal; the messages wait in its channel until then.
+fn show_startup_notices(ui: &UnboundedSender<UiRequest>, notices: Vec<String>) {
+    for text in notices {
+        ui.send(UiRequest::Notify {
+            text,
+            level: Level::Warning,
+        })
+        .ok();
+    }
 }
 
 /// The problems of the agent definitions, in the log and as warnings on the screen: the terminal is the UI's from the
@@ -668,13 +683,17 @@ impl Controls {
 
     /// Alt+Up (Node's restore of queued messages): the queued texts leave the queue and go to the app's editor.
     fn dequeue(&self) {
+        self.ui.send(UiRequest::Dequeued(self.take_queued())).ok();
+    }
+
+    /// The queued steering and follow-up messages, taken out of the queues: they are not sent by the agent any more.
+    fn take_queued(&self) -> Vec<String> {
         let (steering, follow_up) = self.agent.clear_queues();
-        let texts = steering
+        steering
             .into_iter()
             .chain(follow_up)
             .filter(|text| !text.is_empty())
-            .collect();
-        self.ui.send(UiRequest::Dequeued(texts)).ok();
+            .collect()
     }
 
     /// Where `/fork` and `/clone` send the branch they made: taken on in a task of its own (the choice comes back
@@ -1230,6 +1249,22 @@ mod tests {
     }
 
     /// A session with one open question (recorded the way the `ask` tool's run records it), and the question's id.
+    #[test]
+    fn each_startup_notice_is_a_warning_on_the_screen_in_the_order_given() {
+        let (tx, mut rx) = unbounded_channel();
+        show_startup_notices(&tx, vec!["first".into(), "second".into()]);
+        for expected in ["first", "second"] {
+            match rx.try_recv() {
+                Ok(UiRequest::Notify { text, level }) => {
+                    assert_eq!(text, expected);
+                    assert!(matches!(level, Level::Warning), "a startup notice is a warning");
+                }
+                _ => panic!("the notice {expected:?} is not on the screen's channel"),
+            }
+        }
+        assert!(rx.try_recv().is_err(), "no other message");
+    }
+
     fn session_with_question(name: &str) -> (SharedSession, String) {
         let dir = std::env::temp_dir().join(name);
         std::fs::remove_dir_all(&dir).ok();
@@ -2458,11 +2493,13 @@ mod tests {
         const NOT_RESTORED: &str = "Files the agent changed are not restored: /rewind does that.";
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(dir.path(), dir.path()).unwrap();
-        chat(&mut session, &["one", "reply", "two", "reply two"]);
+        let ids = chat(&mut session, &["one", "reply", "two", "reply two"]);
         let rewind = spidair::rewind::open(session.path(), dir.path()).unwrap();
         rewind.begin_turn("one").unwrap();
+        rewind.tag_turn(&ids[0]).unwrap();
         rewind.finish_turn().unwrap();
         rewind.begin_turn("two").unwrap();
+        rewind.tag_turn(&ids[2]).unwrap();
         rewind.hook.before("write", &json!({"path": "a.txt"})).unwrap();
         rewind.finish_turn().unwrap();
         let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
@@ -2502,6 +2539,152 @@ mod tests {
                 .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one")),
             "{sent:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn revert_during_a_run_aborts_it_and_moves_the_queued_messages_to_the_editor() {
+        const NOT_RESTORED: &str = "Files the agent changed are not restored: /rewind does that.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut session, &["one", "reply"]);
+        let session_id = session.id().to_owned();
+        let rewind = Arc::new(spidair::rewind::open(session.path(), dir.path()).unwrap());
+        // Long enough to stream past the queueing below: a run that ends first takes the queue at its turn boundary.
+        let mock = MockAnthropic::start(vec![Reply::Slow {
+            text: "partial answer ".repeat(200),
+            chunk_delay: std::time::Duration::from_millis(100),
+        }])
+        .await;
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        mock_agent(&mut controls, mock.base_url(), Some(session_id));
+        controls.rewind = Some(rewind.clone());
+        controls.prompts = Arc::new(Mutex::new(Prompts {
+            rewind: Some(rewind.clone()),
+            ..Prompts::default()
+        }));
+        // The relay as `run` starts it: the prompt's user message is saved, and its turn tagged with that entry.
+        let (app_tx, mut shown) = unbounded_channel();
+        let (sync_tx, sync_rx) = unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        controls.relay_sync = sync_tx;
+        let (mut relay, usage_rx) = test_relay(&controls, app_tx, dir.path());
+        relay.rewind = Some(rewind.clone());
+        let relaying = tokio::spawn(relay_until_stopped(
+            controls.agent.subscribe(),
+            relay,
+            usage_rx,
+            stop_rx,
+            sync_rx,
+        ));
+
+        assert!(apply(&controls, AppCommand::Prompt("two".into())).await);
+        // The mock sends 4-character pieces: the first one shows the answer is streaming.
+        tokio::time::timeout(std::time::Duration::from_secs(5), shown_until(&mut shown, "part"))
+            .await
+            .expect("the answer streams");
+        // What the agent's `write` does before it changes a file: the open turn of "two" holds the file.
+        rewind.hook.before("write", &json!({"path": "a.txt"})).unwrap();
+        assert!(apply(&controls, AppCommand::Steer("steer me".into())).await);
+        assert!(apply(&controls, AppCommand::FollowUp("then this".into())).await);
+        assert!(
+            !controls.agent.is_idle(),
+            "the run is still streaming when the revert lands"
+        );
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert_eq!(
+            controls.agent.clear_queues(),
+            (Vec::new(), Vec::new()),
+            "the queued messages left the queues"
+        );
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "two\n\nsteer me\n\nthen this")),
+            "{sent:?}"
+        );
+        let notes = notices(&sent);
+        assert!(
+            notes.contains(&("2 queued messages moved to the editor".to_owned(), Level::Info)),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|(t, _)| t.ends_with(NOT_RESTORED)), "{notes:?}");
+        // Nothing ran after the revert: the one scripted answer is the only request the model got.
+        assert_eq!(mock.requests().len(), 1, "a queued message must not start a run");
+        assert!(controls.agent.is_idle());
+        stop_tx.send(()).unwrap();
+        relaying.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tree_moves_the_queued_messages_to_the_editor_below_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let ids = chat(&mut session, &["one", "reply", "two", "reply two"]);
+        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+        controls.agent.steer(UserMessage::new("queued"));
+
+        apply(&controls, AppCommand::TreeTo(ids[0].clone())).await;
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one\n\nqueued")),
+            "{sent:?}"
+        );
+        assert_eq!(controls.agent.clear_queues(), (Vec::new(), Vec::new()));
+        assert!(notices(&sent).contains(&("1 queued message moved to the editor".to_owned(), Level::Info)));
+    }
+
+    #[tokio::test]
+    async fn tree_puts_the_prompt_back_without_the_workspace_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let ids = chat(&mut session, &["one\n\n<workspace>\nmain.rs\n</workspace>", "reply"]);
+        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        apply(&controls, AppCommand::TreeTo(ids[0].clone())).await;
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one")),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_finds_the_turn_of_the_reverted_prompt_by_its_entry_not_its_text() {
+        const NOT_RESTORED: &str = "Files the agent changed are not restored: /rewind does that.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        // The same prompt text twice: the first one changed a file, the second one did not.
+        let ids = chat(&mut session, &["two", "reply", "two", "reply two"]);
+        let rewind = spidair::rewind::open(session.path(), dir.path()).unwrap();
+        rewind.begin_turn("two").unwrap();
+        rewind.tag_turn(&ids[0]).unwrap();
+        rewind.hook.before("write", &json!({"path": "a.txt"})).unwrap();
+        rewind.finish_turn().unwrap();
+        rewind.begin_turn("two").unwrap();
+        rewind.tag_turn(&ids[2]).unwrap();
+        rewind.finish_turn().unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.rewind = Some(Arc::new(rewind));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+
+        // The newest "two" is the second turn: no files, no note.
+        apply(&controls, AppCommand::Revert).await;
+        assert!(notices(&drain(&mut ui)).iter().all(|(t, _)| !t.contains(NOT_RESTORED)));
+        // The older "two" is the turn that changed a file.
+        apply(&controls, AppCommand::Revert).await;
+        assert!(notices(&drain(&mut ui)).iter().any(|(t, _)| t.ends_with(NOT_RESTORED)));
     }
 
     /// A compaction that keeps nothing and reports 1234 tokens before.

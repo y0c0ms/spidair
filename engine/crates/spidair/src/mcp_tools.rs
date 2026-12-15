@@ -5,8 +5,8 @@
 //! and a server starts when its cache is missing or stale and when one of its tools is called. HTTP servers with a
 //! stored OAuth token read it from `mcp-auth/`. A subagent child never starts a server: its parent binds a broker for
 //! it (see `subagents.rs`) and passes the socket in `SPIDAIR_MCP_BROKER`, and the child's MCP tools are that broker's.
-//! A subagent child without a broker has no MCP tools. Each server or tool that fails is printed to stderr as one line
-//! and the run goes on without it. Messages name servers and tools only; they never hold values.
+//! A subagent child without a broker has no MCP tools. Each server or tool that fails is a startup notice (see
+//! `spidair_types::startup_notice`) and the run goes on without it. Messages name servers and tools only; they never hold values.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,30 +92,30 @@ pub async fn setup(env: &Env, agent_dir: &Path) -> Mcp {
     }
 }
 
-/// The tools the broker at `socket` allows this child. A broker that cannot be reached gives none, with one line.
+/// The tools the broker at `socket` allows this child. A broker that cannot be reached gives none, with a startup notice.
 async fn from_broker(socket: &Path) -> Vec<Arc<dyn Tool>> {
     match broker_tools(socket).await {
         Ok(tools) => tools,
         Err(e) => {
-            crate::ext_host::log_line(&e.to_string());
+            spidair_types::startup_notice(&e.to_string());
             Vec::new()
         }
     }
 }
 
-/// One bundle per server of the `mcp.json` at `path`. A file that cannot be read gives none, with one line.
+/// One bundle per server of the `mcp.json` at `path`. A file that cannot be read gives none, with a startup notice.
 pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBundle> {
     match McpConfig::load(path) {
         Ok(config) => bundles(&config, cache_dir, auth_dir),
         Err(e) => {
-            crate::ext_host::log_line(&e.to_string());
+            spidair_types::startup_notice(&e.to_string());
             Vec::new()
         }
     }
 }
 
 /// The tools of the bundles, loaded with `refresh = false`, so a server starts only when its cache is missing or
-/// stale. The bundles load concurrently; a bundle that fails is one line on stderr.
+/// stale. The bundles load concurrently; a bundle that fails is a startup notice.
 pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     // A stale cache costs one server start per bundle, so they start together.
     let tasks: Vec<_> = list
@@ -127,8 +127,8 @@ pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     for task in tasks {
         match task.await {
             Ok((_, Ok(mut more))) => tools.append(&mut more),
-            Ok((_, Err(e))) => crate::ext_host::log_line(&e.to_string()),
-            Err(_) => crate::ext_host::log_line("mcp server load task failed"),
+            Ok((_, Err(e))) => spidair_types::startup_notice(&e.to_string()),
+            Err(_) => spidair_types::startup_notice("mcp server load task failed"),
         }
     }
     tools

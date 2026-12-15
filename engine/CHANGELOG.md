@@ -9,9 +9,12 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-15
+- release: version 0.2.7 (windows: a multi-line paste is one editor buffer when the console sends its bracketed-paste markers as keys (herdr, ConPTY), and a CRLF is one newline; #33)
 - release: version 0.2.6 (windows: /restart and a pasted block with newlines on the console; `/revert`; `/resume` of a session of another folder moves the engine there; `/import` of a Claude Code session keeps its tool calls and thinking; search: page tables, `recency`, `queries`, `source_check`)
+- windows: a multi-line paste is one editor buffer when the console delivers the paste's bracketed-paste markers as key presses (a ConPTY or herdr paste) or as a plain burst with CRLF line ends: nothing is submitted by the paste, and CRLF is one line break (windows-paste-markers)
 - import: a Claude Code session brought over with sesync keeps its tool calls and results (paired, with spidair's names for the tools it has) and its thinking, which is shown but never sent back to the provider; an omp or Pi session's thinking is not sent back either, and a result with no call is shown as user text instead of breaking the next request (engine/import-tools-thinking, #34)
 - resume: `/resume` (the panel or an id) of a session another existing folder records opens the session in that folder, in the running engine: the tools, the footer, the project's context files, the prompt, the hooks and the approvals follow the folder, the conversation is drawn, and the next prompt is saved into the session's own file; a folder that is gone still opens the session here with one line saying so (engine/resume-switch-folder, #30)
+- tui: `/revert` and `/tree` take the queued messages out of the queue (they do not run after the move) and put them in the editor below the prompt, a notice counts them; `/revert` names the files the reverted turn changed by the prompt's entry, not its text (engine/revert-followups)
 - tui: `/revert` goes back to before your last prompt and puts its text back in the editor, to edit and send again; a running turn is aborted first; a second `/revert` goes one prompt further back; the files the agent changed are not restored (`/rewind` does that), and the notice says so when that turn changed some (engine/revert)
 
 ## 2026-12-14

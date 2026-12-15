@@ -9,12 +9,13 @@ use spidair_agent::AgentEvents;
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
-use spidair_types::AgentEvent;
+use spidair_types::{AgentEvent, Message};
 use spidair_usage::UsageService;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use super::{Controls, FEED_PERIOD, lock_state, loop_host};
+use crate::compact_host::lock;
 use crate::setup::{save_event, session_detached};
 use crate::wiring::BudgetLink;
 
@@ -40,6 +41,28 @@ pub(super) struct Relay {
 }
 
 impl Relay {
+    /// A prompt's checkpoint turn is keyed by the entry of its user message: `/revert` finds the turn by that entry.
+    /// Called once the event is saved, so the session's leaf is the message when it is a user message.
+    fn tag_prompt_turn(&self, event: &AgentEvent) {
+        let AgentEvent::MessageEnd { message } = event else {
+            return;
+        };
+        let (Message::User(_), Some(rewind), Some(session)) =
+            (&**message, &self.rewind, self.controls.session.as_ref())
+        else {
+            return;
+        };
+        if session_detached(session) {
+            return;
+        }
+        let entry = lock(session).leaf_id().map(str::to_owned);
+        if let Some(entry) = entry
+            && let Err(e) = rewind.tag_turn(&entry)
+        {
+            self.controls.notify(format!("checkpoints: {e}"), Level::Error);
+        }
+    }
+
     /// Saves, counts and shows one event, then the extensions see it.
     pub(super) fn relay(&mut self, event: AgentEvent) {
         // The footer follows the run's end first: its context and usage are the session's as the run left them.
@@ -53,6 +76,7 @@ impl Relay {
         {
             controls.session_lost(&e);
         }
+        self.tag_prompt_turn(&event);
         // The Inbox tab shows what a saved message changed (a thread opened, a question or progress recorded).
         super::inbox_host::after_event(controls.session.as_ref(), &controls.ui, &event);
         // The turn ends with the run, whichever way it ended (answer, error, abort, quit).

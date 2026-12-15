@@ -64,7 +64,7 @@ pub(crate) fn write(agent_dir: Option<&Path>, tool: &str, mode: &str, outcome: &
     text.push('\n');
     // The error kind only: an io error message may name the path.
     if let Err(e) = append(dir, &text) {
-        eprintln!("spidair: cannot write the search log ({:?})", e.kind());
+        spidair_types::log_line(&format!("cannot write the search log ({:?})", e.kind()));
     }
 }
 

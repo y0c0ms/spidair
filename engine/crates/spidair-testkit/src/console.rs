@@ -28,6 +28,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 const VK_RETURN: u16 = 0x0D;
 /// The virtual key code of Tab (`VK_TAB`).
 const VK_TAB: u16 = 0x09;
+/// The virtual key code of Escape (`VK_ESCAPE`): the key record a terminal's ESC byte is on Windows.
+const VK_ESCAPE: u16 = 0x1B;
 /// The event type of a key record (`KEY_EVENT`), as the `EventType` field holds it.
 const KEY_EVENT_TYPE: u16 = 1;
 
@@ -168,14 +170,17 @@ fn open_console(name: &str) -> io::Result<HANDLE> {
     Ok(handle)
 }
 
-/// The key down and key up records of one character, as a keyboard sends them. A newline or carriage return is Enter.
-/// A letter or digit has its upper-case code as the virtual key; any other character has none (0), because some codes
-/// are keys of their own (`.` is `VK_DELETE`, `-` is `VK_INSERT`): the program reads the character itself.
+/// The key down and key up records of one character, as a keyboard sends them. A newline or carriage return is Enter,
+/// an escape character is Escape (the first byte of a bracketed-paste marker). A letter or digit has its upper-case code
+/// as the virtual key; any other character has none (0), because some codes are keys of their own (`.` is `VK_DELETE`,
+/// `-` is `VK_INSERT`): the program reads the character itself.
 fn key_records(ch: char) -> [INPUT_RECORD; 2] {
     let (vk, unicode) = if matches!(ch, '\n' | '\r') {
         (VK_RETURN, u16::try_from(u32::from('\r')).unwrap_or(0))
     } else if ch == '\t' {
         (VK_TAB, u16::try_from(u32::from('\t')).unwrap_or(0))
+    } else if ch == '\u{1b}' {
+        (VK_ESCAPE, u16::try_from(u32::from(ch)).unwrap_or(0))
     } else {
         let vk = if ch.is_ascii_alphanumeric() {
             u16::try_from(u32::from(ch.to_ascii_uppercase())).unwrap_or(0)

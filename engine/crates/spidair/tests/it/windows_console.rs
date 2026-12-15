@@ -303,7 +303,11 @@ fn a_pasted_block_with_newlines_is_one_prompt() {
 
     let block = "paste line one\npaste line two\npaste line three";
     engine.console.write_keys(block).unwrap();
-    // The paste is in the prompt; the Enter that submits it comes after, as a separate key.
+    // The paste is in the prompt before the Enter that submits it: the Enter comes after, as a separate key (an Enter in
+    // the same burst would be part of the paste, a trailing newline).
+    wait_until("the paste in the editor", &engine, || {
+        engine.console.screen_text().contains("paste line three")
+    });
     submit(&engine.console);
     wait_until("the paste's answer", &engine, || answered(&agent, "paste answer"));
 
@@ -319,6 +323,68 @@ fn a_pasted_block_with_newlines_is_one_prompt() {
         requests[0].to_string().contains("paste line three"),
         "the model sees the last line of the block"
     );
+}
+
+/// The bracketed-paste markers a terminal puts around a paste (`ESC [ 200 ~` and `ESC [ 201 ~`).
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+/// The gap between two writes of one paste (a terminal sends a paste in pieces): longer than a burst's gap, so each piece
+/// is read as its own burst.
+const PIECE_GAP: Duration = Duration::from_millis(50);
+/// The three lines of the paste tests, and the prompt they must make in the editor.
+const THREE_LINES: &str = "line one\nline two\nline three";
+
+/// Writes a paste (one write per piece, as the console gets it) and checks that it is one editor buffer: nothing is sent
+/// while it is in the editor, and on Enter the one prompt is the three lines, newlines kept.
+fn assert_paste_is_one_editor_buffer(engine: &Engine, pieces: &[String]) {
+    let agent = engine.agent();
+    for piece in pieces {
+        engine.console.write_keys(piece).unwrap();
+        thread::sleep(PIECE_GAP);
+    }
+    wait_until("the paste in the editor", engine, || {
+        engine.console.screen_text().contains("line three")
+    });
+    let sent = user_messages(&agent);
+    assert!(sent.is_empty(), "the paste sent no prompt: {sent:?}");
+    assert!(engine.mock.requests().is_empty(), "no model request before Enter");
+    submit(&engine.console);
+    wait_until("the paste's answer", engine, || answered(&agent, "paste answer"));
+    let users = user_messages(&agent);
+    assert_eq!(users, [THREE_LINES], "the paste is one prompt of three lines");
+}
+
+/// A bracketed paste with CRLF line ends in one write, as `ConPTY` delivers it (the markers arrive as key records): one
+/// editor buffer of three lines, nothing submitted.
+#[test]
+fn a_conpty_bracketed_paste_with_crlf_is_one_editor_buffer() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
+    let paste = format!("{PASTE_START}line one\r\nline two\r\nline three{PASTE_END}");
+    assert_paste_is_one_editor_buffer(&engine, &[paste]);
+}
+
+/// A herdr `send-text` of a bracketed paste with LF line ends: the start marker, the lines and the end marker arrive in
+/// pieces. The pieces are one editor buffer of three lines, nothing submitted.
+#[test]
+fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
+    let pieces = [
+        format!("{PASTE_START}line one\n"),
+        "line two\n".to_owned(),
+        format!("line three{PASTE_END}"),
+    ];
+    assert_paste_is_one_editor_buffer(&engine, &pieces);
+}
+
+/// A paste from a terminal that sends no markers: one write of text with CRLF line ends is one editor buffer of three
+/// lines, nothing submitted.
+#[test]
+fn a_plain_burst_with_crlf_is_one_editor_buffer() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
+    assert_paste_is_one_editor_buffer(&engine, &["line one\r\nline two\r\nline three".to_owned()]);
 }
 
 /// `/revert` on a console: the last prompt is back in the editor, so sending it again starts the branch before its

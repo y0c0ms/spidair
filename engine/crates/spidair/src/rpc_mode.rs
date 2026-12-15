@@ -22,7 +22,7 @@ use crate::rpc_host::{RpcHost, RpcOutput};
 use crate::signals;
 use crate::subagents;
 use crate::usage_host;
-use crate::wiring::{BudgetLink, Links};
+use crate::wiring::{BudgetLink, Links, print_startup_notices, stderr_notifier};
 
 /// Serves RPC commands until stdin ends. Only the protocol goes to stdout; errors go to stderr.
 ///
@@ -85,7 +85,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             bust: None,
             cache_stats: spidair_provider::CacheStats::default(),
             edit_baselines: None,
-            notify: None,
+            notify: Some(stderr_notifier()),
         },
     )?;
     subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
@@ -101,6 +101,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     };
     ext.set_todo_store(todo);
     ext.spawn_tick(&agent);
+    print_startup_notices();
     // Subscribed before serve starts, so every event of every run reaches the saver and the extensions.
     let saver = Saver::start(agent.subscribe(), session.clone());
     // A run's first request goes out once its prompt is written: a child killed during that request is resumable.

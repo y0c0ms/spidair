@@ -115,6 +115,29 @@ async fn pre_tool_use_hook_denies_the_call_and_the_model_reads_the_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_a_hook_refuses_is_written_to_stderr_in_print_mode() {
+    let env = Env::new(deny_route, &json!({})).await;
+    let path = env.root.path().join("refuse.sh");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\necho '{\"decision\":\"block\",\"reason\":\"team policy\"}'\n",
+    )
+    .unwrap();
+    let command = format!("sh {}", path.display());
+    settings(
+        &env,
+        &json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}}),
+    );
+    let fin = env.spidair_with(&["-p", "--no-session", "run a command"], INTERACTIVE);
+    assert!(fin.success, "{}", fin.stderr);
+    assert!(
+        fin.stderr.contains("spidair: prompt refused by a hook: team policy"),
+        "{}",
+        fin.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_that_hangs_is_killed_at_its_timeout_and_the_run_goes_on() {
     let env = Env::new(deny_route, &json!({})).await;
     let started = Instant::now();

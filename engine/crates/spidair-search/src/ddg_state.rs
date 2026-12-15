@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use spidair_types::log_line;
 
 /// First cooldown after a block; doubles with each further block (as Node's `cooldowns.mjs`).
 const COOLDOWN_BASE_MS: u64 = 30 * 60 * 1000;
@@ -112,21 +113,21 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Reads the state; a missing, unreadable or corrupt file is an empty state (corrupt is reported on stderr).
+/// Reads the state; a missing, unreadable or corrupt file is an empty state (corrupt is logged).
 pub(crate) fn load(path: &Path) -> State {
     let Ok(bytes) = std::fs::read(path) else {
         return State::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        eprintln!("spidair: ignoring corrupt {}: {e}", path.display());
+        log_line(&format!("ignoring corrupt {}: {e}", path.display()));
         State::default()
     })
 }
 
-/// Writes the state atomically (a temp file in the same directory, then rename). Failure is reported on stderr only.
+/// Writes the state atomically (a temp file in the same directory, then rename). Failure is logged only.
 pub(crate) fn save(path: &Path, state: &State) {
     if let Err(e) = write_atomic(path, state) {
-        eprintln!("spidair: cannot save DuckDuckGo state to {}: {e}", path.display());
+        log_line(&format!("cannot save DuckDuckGo state to {}: {e}", path.display()));
     }
 }
 

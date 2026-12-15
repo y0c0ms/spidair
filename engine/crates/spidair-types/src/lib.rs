@@ -19,6 +19,7 @@ mod message;
 mod model;
 mod provider;
 mod replace;
+mod startup_notice;
 mod startup_trace;
 mod stream;
 mod tool;
@@ -43,6 +44,7 @@ pub use model::{
 };
 pub use provider::{CancelToken, Provider, StreamRequest, ToolAnchor, ToolLoad, ToolLoads};
 pub use replace::replace_file;
+pub use startup_notice::{startup_notice, take_startup_notices};
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
 pub use stream::{AssistantAccumulator, AssistantEvent};
 pub use tool::{

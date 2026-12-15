@@ -20,8 +20,10 @@
 //! searched when that server refuses the connection. `searchRouting.providers` is the one list both engines route through: the ids
 //! this engine implements are [`Provider::ALL`], and a provider it does not name is never called. [`set_provider_enabled`]
 //! writes that list for the `/settings` panel. A missing `web-search.json` gives the defaults. A malformed file, a wrong
-//! type or an invalid CIDR is an error from [`WebSearchSettings::try_load`]; [`WebSearchSettings::load`] logs it and uses
-//! the defaults. Unknown keys are ignored.
+//! type or an invalid CIDR is an error from [`WebSearchSettings::try_load`]; [`WebSearchSettings::load`] makes it a
+//! startup notice and uses the defaults. Unknown keys are ignored.
+
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod codex;
 mod codex_tool;

@@ -131,8 +131,8 @@ pub(crate) struct Links {
     pub(crate) cache_stats: spidair_provider::CacheStats,
     /// Keeps each file's content before its first edit or write (the Files tab outside a git repo); `None` elsewhere.
     pub(crate) edit_baselines: Option<Arc<dyn ToolHook>>,
-    /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); `None` in print, line and rpc
-    /// modes, which log them only.
+    /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); print, line and rpc modes give
+    /// [`stderr_notifier`].
     pub(crate) notify: Option<spidair_agent::Notifier>,
 }
 
@@ -177,8 +177,21 @@ fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>, screen: Option<spidair_agent:
     clippy::print_stderr,
     reason = "print, line and rpc modes have no screen: their notices go to stderr"
 )]
-fn print_notice(message: &str) {
+pub(crate) fn print_notice(message: &str) {
     eprintln!("spidair: {message}");
+}
+
+/// The agent's notices in print, line and rpc modes: stderr (see [`print_notice`]).
+pub(crate) fn stderr_notifier() -> spidair_agent::Notifier {
+    Arc::new(print_notice)
+}
+
+/// Writes the startup notices (see `spidair_types::startup_notice`) to stderr: print, line and rpc modes have no screen
+/// to show them on. Call once the start is done; a later notice is only logged.
+pub(crate) fn print_startup_notices() {
+    for notice in spidair_types::take_startup_notices() {
+        print_notice(&notice);
+    }
 }
 
 /// The approver of print, line and rpc modes: nobody can answer, so the plan is kept for the mode to show.

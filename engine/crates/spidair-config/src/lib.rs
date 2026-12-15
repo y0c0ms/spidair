@@ -300,13 +300,14 @@ impl Config {
     /// Reads the agent dir's files (missing files are empty).
     pub fn load(dir: AgentDir, env: Env) -> Result<Self> {
         // A settings.json that is not valid JSON (a power cut while it was written) must not stop the engine from starting:
-        // the defaults are used, the file is left as it is, and the reason goes to the terminal and to spidair.log. A file
-        // that cannot be read at all still fails the load.
+        // the defaults are used, the file is left as it is, and the reason is a startup notice (shown on the screen, and
+        // logged). A file that cannot be read at all still fails the load.
         let settings = match Settings::load(&dir.file("settings.json")) {
             Ok(settings) => settings,
             Err(e @ Error::Json(_)) => {
-                let line = format!("spidair: ignoring settings.json, using defaults ({e}); the file is left as it is");
-                let _ = spidair_types::append_log_line(&dir.file("spidair.log"), &line);
+                spidair_types::startup_notice(&format!(
+                    "ignoring settings.json, using defaults ({e}); the file is left as it is"
+                ));
                 Settings::default()
             }
             Err(e) => return Err(e),

@@ -283,11 +283,11 @@ impl WebSearchSettings {
         })
     }
 
-    /// Like [`Self::try_load`], but a broken file is logged (file and error kind, no values) and the defaults are
-    /// used.
+    /// Like [`Self::try_load`], but a broken file is a startup notice (see `spidair_types::startup_notice`) and the
+    /// defaults are used.
     pub fn load(agent_dir: &Path) -> Self {
         Self::try_load(agent_dir).unwrap_or_else(|e| {
-            eprintln!("spidair: ignoring web-search settings, using defaults ({e})");
+            spidair_types::startup_notice(&format!("ignoring web-search settings, using defaults ({e})"));
             Self::default()
         })
     }
@@ -298,7 +298,7 @@ fn want_timeout(v: &Value) -> Duration {
     if let Some(ms) = v.as_u64().filter(|ms| *ms > 0) {
         return Duration::from_millis(ms);
     }
-    eprintln!("spidair: ignoring web-search `searxngTimeoutMs` (not a positive integer), using 30000 ms");
+    spidair_types::startup_notice("ignoring web-search `searxngTimeoutMs` (not a positive integer), using 30000 ms");
     DEFAULT_SEARXNG_TIMEOUT
 }
 
@@ -311,7 +311,7 @@ fn want_headers(v: Option<&Value>) -> Vec<SearxngHeader> {
         return Vec::new();
     };
     let Some(named) = v.as_object() else {
-        eprintln!("spidair: ignoring web-search `searxngHeaders` (not an object)");
+        spidair_types::startup_notice("ignoring web-search `searxngHeaders` (not an object)");
         return Vec::new();
     };
     let mut headers: Vec<SearxngHeader> = Vec::new();
@@ -331,7 +331,9 @@ fn want_headers(v: Option<&Value>) -> Vec<SearxngHeader> {
     }
     if dropped > 0 {
         let entry = if dropped == 1 { "entry" } else { "entries" };
-        eprintln!("spidair: ignoring {dropped} invalid web-search `searxngHeaders` {entry}");
+        spidair_types::startup_notice(&format!(
+            "ignoring {dropped} invalid web-search `searxngHeaders` {entry}"
+        ));
     }
     headers
 }
@@ -344,8 +346,8 @@ fn want_providers(v: Option<&Value>) -> Vec<Provider> {
         return DEFAULT_PROVIDERS.to_vec();
     };
     let Some(named) = v.as_array() else {
-        eprintln!(
-            "spidair: ignoring web-search `searchRouting.providers` (not an array), using searxng then duckduckgo"
+        spidair_types::startup_notice(
+            "ignoring web-search `searchRouting.providers` (not an array), using searxng then duckduckgo",
         );
         return DEFAULT_PROVIDERS.to_vec();
     };
@@ -356,18 +358,18 @@ fn want_providers(v: Option<&Value>) -> Vec<Provider> {
             Some(_) => {}
             None => {
                 if !name.trim().is_empty() {
-                    eprintln!(
-                        "spidair: ignoring web-search provider `{}` (this engine does not search with it)",
+                    spidair_types::startup_notice(&format!(
+                        "ignoring web-search provider `{}` (this engine does not search with it)",
                         name.trim()
-                    );
+                    ));
                 }
             }
         }
     }
     if providers.is_empty() {
-        eprintln!(
-            "spidair: web-search `searchRouting.providers` names no provider this engine implements, using searxng \
-             then duckduckgo"
+        spidair_types::startup_notice(
+            "web-search `searchRouting.providers` names no provider this engine implements, \
+             using searxng then duckduckgo",
         );
         return DEFAULT_PROVIDERS.to_vec();
     }

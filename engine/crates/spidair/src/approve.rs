@@ -133,14 +133,22 @@ pub(crate) fn start_mode(args: &Args, agent_dir: &Path, env: &Env) -> Result<Mod
     }
 }
 
-/// `approval.mode` of the agent dir's `settings.json`; a missing file or key gives none.
+/// `approval.mode` of the agent dir's `settings.json`; a missing file or key gives none. A file that is not valid
+/// JSON gives `ask`, the strictest mode, until it is fixed: a broken file must not leave the run yolo. The startup
+/// notice says so.
 fn settings_mode(agent_dir: &Path) -> Result<Option<String>> {
     let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let settings: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    let Ok(settings) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        spidair_types::startup_notice(&format!(
+            "settings.json could not be read: approvals fall back to {} until it is fixed",
+            Mode::Ask
+        ));
+        return Ok(Some(Mode::Ask.as_str().to_owned()));
+    };
     match settings.get("approval").and_then(|a| a.get("mode")) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => Ok(Some(name.clone())),
@@ -319,6 +327,29 @@ mod tests {
             start_mode(&argv(&[]), dir.path(), &none).unwrap(),
             Mode::Write,
             "a BOM is skipped"
+        );
+    }
+
+    #[test]
+    fn a_broken_settings_file_falls_back_to_ask_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = Env::fixed(Vec::<(&str, &str)>::new());
+        settings_file(dir.path(), r#"{"approval": {"mode": "yolo""#);
+        assert_eq!(
+            start_mode(&argv(&[]), dir.path(), &none).unwrap(),
+            Mode::Ask,
+            "not yolo, and not the default"
+        );
+        let notices = spidair_types::take_startup_notices();
+        assert!(
+            notices
+                .contains(&"settings.json could not be read: approvals fall back to ask until it is fixed".to_owned()),
+            "{notices:?}"
+        );
+        assert_eq!(
+            start_mode(&argv(&["--approve", "yolo"]), dir.path(), &none).unwrap(),
+            Mode::Yolo,
+            "a flag still wins over a broken file"
         );
     }
 

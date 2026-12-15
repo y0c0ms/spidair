@@ -185,7 +185,7 @@ fn settings_and_sessions_dir() {
 }
 
 /// A `settings.json` cut by a power cut is not valid JSON: the engine still starts on the defaults, the file is left
-/// as it is, and the reason is in `spidair.log`.
+/// as it is, and the reason is a startup notice.
 #[test]
 fn config_broken_settings_fall_back_to_defaults() {
     let dir = Dir::new();
@@ -197,8 +197,13 @@ fn config_broken_settings_fall_back_to_defaults() {
         "{\"defaultProvider\": \"anth",
         "the file is left as it is"
     );
-    let log = std::fs::read_to_string(dir.0.join("spidair.log")).expect("the reason is logged");
-    assert!(log.contains("ignoring settings.json, using defaults"), "{log}");
+    let notices = spidair_types::take_startup_notices();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.starts_with("ignoring settings.json, using defaults")),
+        "{notices:?}"
+    );
 }
 
 #[test]
