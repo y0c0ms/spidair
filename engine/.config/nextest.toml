@@ -39,6 +39,13 @@ filter = 'binary_id(spidair::it) & test(/^windows_console::/)'
 test-group = 'pty'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The Windows ConPTY tests (windows_conpty.rs, Windows only): the engine runs in a pseudo console the test starts, with the
+# bytes of a paste written to it. Same limits as the console tests above, and the pty group (two at a time).
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^windows_conpty::/)'
+test-group = 'pty'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Every other test: a hang fails at 60 s instead of holding the run forever (2026-12-06: mutation testing showed mutants
 # that only "fail" by hanging, and a hang in a gate run has no default limit). Overrides are matched in order, so the
 # slower suites listed above and below keep their longer limits.

@@ -248,7 +248,9 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
                 return;
             }
         };
-        for msg in burst_msgs(&burst) {
+        let msgs = burst_msgs(&burst);
+        super::trace::line(|| format!("burst of {} events is {} messages", burst.len(), msgs.len()));
+        for msg in msgs {
             if !out.send(msg) {
                 return;
             }
@@ -262,7 +264,9 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
 /// costs a few milliseconds at most.
 #[cfg(not(unix))]
 fn read_burst() -> io::Result<Vec<event::Event>> {
-    let mut burst = vec![event::read()?];
+    let first = event::read()?;
+    super::trace::line(|| format!("raw {first:?}"));
+    let mut burst = vec![first];
     let mut in_paste = super::burst::paste_open_after(false, &burst);
     loop {
         let wait = if in_paste {
@@ -275,7 +279,9 @@ fn read_burst() -> io::Result<Vec<event::Event>> {
         if !event::poll(wait)? {
             return Ok(burst);
         }
-        burst.push(event::read()?);
+        let next = event::read()?;
+        super::trace::line(|| format!("raw {next:?}"));
+        burst.push(next);
         in_paste = super::burst::paste_open_after(in_paste, &burst);
     }
 }
@@ -309,7 +315,9 @@ fn wait_for_resume(gate: &Receiver<Gate>) -> bool {
 #[cfg(unix)]
 fn read_terminal_events(batch: &mut Vec<Msg>) -> io::Result<()> {
     while event::poll(Duration::ZERO)? {
-        batch.push(Msg::Term(event::read()?));
+        let event = event::read()?;
+        super::trace::line(|| format!("raw {event:?}"));
+        batch.push(Msg::Term(event));
     }
     Ok(())
 }

@@ -61,14 +61,7 @@ impl Engine {
         for sub in ["home", "agent", "cwd"] {
             fs::create_dir_all(root.join(sub)).unwrap();
         }
-        let models = json!({"providers": {"anthropic": {
-            "baseUrl": mock.base_url(),
-            "apiKey": DUMMY_KEY,
-            "modelOverrides": {MODEL: {"subagent": true}}
-        }}});
-        fs::write(root.join("agent").join("models.json"), models.to_string()).unwrap();
-        let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
-        fs::write(root.join("agent").join("settings.json"), settings.to_string()).unwrap();
+        write_mock_config(&root.join("agent"), &mock.base_url());
         let child = spawn(&engine_exe(), root, &root.join("cwd"));
         Self {
             child,
@@ -105,8 +98,20 @@ impl Drop for Engine {
 }
 
 /// The engine binary: nextest runs the test from an archive, so its path is the one nextest names, not the build's.
-fn engine_exe() -> PathBuf {
+pub(super) fn engine_exe() -> PathBuf {
     PathBuf::from(std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()))
+}
+
+/// Writes the agent dir's config: the mock as the one provider, and the model the engine asks for.
+pub(super) fn write_mock_config(agent: &Path, base_url: &str) {
+    let models = json!({"providers": {"anthropic": {
+        "baseUrl": base_url,
+        "apiKey": DUMMY_KEY,
+        "modelOverrides": {MODEL: {"subagent": true}}
+    }}});
+    fs::write(agent.join("models.json"), models.to_string()).unwrap();
+    let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
+    fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
 
 /// Starts `exe` with its standard streams on the test's console (the input and output buffers), not on the pipes the
@@ -130,7 +135,7 @@ fn spawn(exe: &Path, root: &Path, cwd: &Path) -> Child {
 }
 
 /// The (role, text) of every message of every session file under the agent dir, in file order.
-fn messages(agent: &Path) -> Vec<(String, String)> {
+pub(super) fn messages(agent: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     collect_jsonl(&agent.join("sessions"), &mut files);
     files.sort();
@@ -181,7 +186,7 @@ fn session_text(agent: &Path) -> String {
 }
 
 /// The user messages of the session, in order.
-fn user_messages(agent: &Path) -> Vec<String> {
+pub(super) fn user_messages(agent: &Path) -> Vec<String> {
     messages(agent)
         .into_iter()
         .filter(|(role, _)| role == "user")
@@ -190,7 +195,7 @@ fn user_messages(agent: &Path) -> Vec<String> {
 }
 
 /// Whether the session holds an assistant message with `text`.
-fn answered(agent: &Path, text: &str) -> bool {
+pub(super) fn answered(agent: &Path, text: &str) -> bool {
     messages(agent)
         .iter()
         .any(|(role, t)| role == "assistant" && t.contains(text))

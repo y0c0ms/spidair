@@ -114,4 +114,5 @@ mod usage_pty;
 mod verify_mutants;
 mod web_tools;
 mod welcome_recent;
+mod windows_conpty;
 mod windows_console;
