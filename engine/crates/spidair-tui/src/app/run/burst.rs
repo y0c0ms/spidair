@@ -7,7 +7,9 @@
 //!   terminal sends a bracketed paste on unix. A line typed with its Enter in the same burst (a write of `/restart x\r`)
 //!   ends on its Enter and still submits.
 //!
-//! A line end is one newline whatever its bytes: a CRLF arrives as two Enter keys and is one newline.
+//! A line end is one newline whatever its bytes. On a `ConPTY` a CR arrives as an Enter key and an LF as an Enter key with
+//! Control set (measured in the console trace of GitHub's Windows runner, `SPIDAIR_INPUT_TRACE=1`); a CR followed by an
+//! LF is one newline (a CRLF), any other line end is one.
 //! The reader that collects a burst is in [`super::inbox`] (non-unix only); this file is the pure rule, tested
 //! everywhere.
 
@@ -99,13 +101,14 @@ fn window_events(events: &[Event], out: &mut Vec<Event>) {
     out.extend(events.iter().filter(|e| !matches!(e, Event::Key(_))).cloned());
 }
 
-/// The text of the key presses of `events`: a character or a tab as itself, a newline (Enter, CR or LF) as one `\n`.
-/// Newline keys in a row are one newline: a CRLF line end arrives as two Enter keys. The flag is false when a key is not
-/// text (a control or alt chord, Escape, an arrow); that key is not in the text.
+/// The text of the key presses of `events`: a character or a tab as itself, a line end as one `\n`. A CR (an Enter key,
+/// or a `\r` character) is a line end; an LF (a `\n` character, or an Enter key with Control, which is what `ConPTY` sends)
+/// is one too, except directly after a CR, where the pair is one line end. The flag is false when a key is not text (a
+/// control or alt chord, Escape, an arrow); that key is not in the text.
 fn key_text(events: &[Event]) -> (String, bool) {
     let mut text = String::new();
     let mut only_text = true;
-    let mut after_newline = false;
+    let mut after_cr = false;
     for event in events {
         let Some(code) = press_code(event) else {
             continue;
@@ -113,22 +116,33 @@ fn key_text(events: &[Event]) -> (String, bool) {
         let Event::Key(key) = event else {
             continue;
         };
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if key.modifiers.contains(KeyModifiers::ALT) {
             only_text = false;
-        } else if matches!(code, KeyCode::Char('\r' | '\n') | KeyCode::Enter) {
-            if !after_newline {
-                text.push('\n');
-            }
-            after_newline = true;
+            after_cr = false;
             continue;
-        } else {
-            match code {
-                KeyCode::Tab => text.push('\t'),
-                KeyCode::Char(c) => text.push(c),
-                _ => only_text = false,
-            }
         }
-        after_newline = false;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let is_lf = code == KeyCode::Char('\n') || (code == KeyCode::Enter && control);
+        let is_cr = code == KeyCode::Char('\r') || (code == KeyCode::Enter && !control);
+        if is_lf && after_cr {
+            after_cr = false;
+            continue;
+        }
+        if is_lf || is_cr {
+            text.push('\n');
+            after_cr = is_cr;
+            continue;
+        }
+        after_cr = false;
+        if control {
+            only_text = false;
+            continue;
+        }
+        match code {
+            KeyCode::Tab => text.push('\t'),
+            KeyCode::Char(c) => text.push(c),
+            _ => only_text = false,
+        }
     }
     (text, only_text)
 }
@@ -192,22 +206,27 @@ mod tests {
         Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press))
     }
 
-    fn release(code: KeyCode) -> Event {
-        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release))
-    }
-
-    /// Key presses and releases as the console sends them for the characters of `text`: a newline (CR or LF) is Enter,
-    /// an escape character is the Escape key.
+    /// Key presses and releases as a `ConPTY` sends them for the characters of `text`: a CR is an Enter key, an LF is an Enter
+    /// key with Control set, an escape character is the Escape key.
     fn typed(text: &str) -> Vec<Event> {
         let mut events = Vec::new();
         for c in text.chars() {
-            let code = match c {
-                '\r' | '\n' => KeyCode::Enter,
-                '\u{1b}' => KeyCode::Esc,
-                c => KeyCode::Char(c),
+            let event = match c {
+                '\r' => press(KeyCode::Enter),
+                '\n' => Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::CONTROL,
+                    KeyEventKind::Press,
+                )),
+                '\u{1b}' => press(KeyCode::Esc),
+                c => press(KeyCode::Char(c)),
             };
-            events.push(press(code));
-            events.push(release(code));
+            let Event::Key(key) = &event else {
+                unreachable!("typed makes key presses only")
+            };
+            let release = Event::Key(KeyEvent::new_with_kind(key.code, key.modifiers, KeyEventKind::Release));
+            events.push(event);
+            events.push(release);
         }
         events
     }
@@ -235,13 +254,26 @@ mod tests {
         assert_eq!(paste_of(&events).as_deref(), Some("a\nb"));
     }
 
-    /// A CRLF that the console sends as two Enter keys is one newline too, as a CRLF text in a plain burst is.
+    /// A CRLF that `ConPTY` sends as an Enter key and an Enter key with Control is one newline, as a CRLF text in a plain
+    /// burst is.
     #[test]
     fn a_crlf_burst_as_enter_keys_is_one_paste_of_three_lines() {
         assert_eq!(
             events(&typed("line one\r\nline two\r\nline three")),
             vec![Event::Paste("line one\nline two\nline three".into())]
         );
+    }
+
+    /// A blank line of an LF-only paste is a line end of its own: two LFs are two newlines, and the blank line stays.
+    #[test]
+    fn a_blank_line_in_an_lf_paste_is_kept() {
+        assert_eq!(paste_of(&typed("a\n\nb")).as_deref(), Some("a\n\nb"));
+    }
+
+    /// A CRLF blank line keeps its blank line too: CR LF CR LF is two line ends.
+    #[test]
+    fn a_blank_line_in_a_crlf_paste_is_kept() {
+        assert_eq!(paste_of(&typed("a\r\n\r\nb")).as_deref(), Some("a\n\nb"));
     }
 
     /// A lone carriage return is a newline.

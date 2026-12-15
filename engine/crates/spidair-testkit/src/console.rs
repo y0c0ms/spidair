@@ -18,7 +18,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, H
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Console::{
     AllocConsole, CONSOLE_SCREEN_BUFFER_INFO, COORD, FreeConsole, GetConsoleScreenBufferInfo, INPUT_RECORD,
-    INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, ReadConsoleOutputCharacterW, WriteConsoleInputW,
+    INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, LEFT_CTRL_PRESSED, ReadConsoleOutputCharacterW,
+    WriteConsoleInputW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -170,12 +171,17 @@ fn open_console(name: &str) -> io::Result<HANDLE> {
     Ok(handle)
 }
 
-/// The key down and key up records of one character, as a keyboard sends them. A newline or carriage return is Enter,
-/// an escape character is Escape (the first byte of a bracketed-paste marker). A letter or digit has its upper-case code
-/// as the virtual key; any other character has none (0), because some codes are keys of their own (`.` is `VK_DELETE`,
-/// `-` is `VK_INSERT`): the program reads the character itself.
+/// The key down and key up records of one character, as a keyboard sends them and as `ConPTY` delivers a line end (measured:
+/// a CR is an Enter key, an LF is an Enter key with Control set). An escape character is Escape (the first byte of a
+/// bracketed-paste marker). A letter or digit has its upper-case code as the virtual key; any other character has none
+/// (0), because some codes are keys of their own (`.` is `VK_DELETE`, `-` is `VK_INSERT`): the program reads the
+/// character itself.
 fn key_records(ch: char) -> [INPUT_RECORD; 2] {
+    let mut control = 0;
     let (vk, unicode) = if matches!(ch, '\n' | '\r') {
+        if ch == '\n' {
+            control = LEFT_CTRL_PRESSED;
+        }
         (VK_RETURN, u16::try_from(u32::from('\r')).unwrap_or(0))
     } else if ch == '\t' {
         (VK_TAB, u16::try_from(u32::from('\t')).unwrap_or(0))
@@ -189,10 +195,13 @@ fn key_records(ch: char) -> [INPUT_RECORD; 2] {
         };
         (vk, u16::try_from(u32::from(ch)).unwrap_or(0))
     };
-    [key_record(vk, unicode, true), key_record(vk, unicode, false)]
+    [
+        key_record(vk, unicode, control, true),
+        key_record(vk, unicode, control, false),
+    ]
 }
 
-fn key_record(vk: u16, unicode: u16, down: bool) -> INPUT_RECORD {
+fn key_record(vk: u16, unicode: u16, control: u32, down: bool) -> INPUT_RECORD {
     INPUT_RECORD {
         EventType: KEY_EVENT_TYPE,
         Event: INPUT_RECORD_0 {
@@ -202,7 +211,7 @@ fn key_record(vk: u16, unicode: u16, down: bool) -> INPUT_RECORD {
                 wVirtualKeyCode: vk,
                 wVirtualScanCode: 0,
                 uChar: KEY_EVENT_RECORD_0 { UnicodeChar: unicode },
-                dwControlKeyState: 0,
+                dwControlKeyState: control,
             },
         },
     }

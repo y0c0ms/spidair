@@ -9,7 +9,10 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-15
+- release: version 0.2.8 (windows: a multi-line paste in a ConPTY is one editor buffer: the line feed is an Enter with Control, so the paste was submitted line by line; a blank line in an LF paste is kept; #33)
 - release: version 0.2.7 (windows: a multi-line paste is one editor buffer when the console sends its bracketed-paste markers as keys (herdr, ConPTY), and a CRLF is one newline; #33)
+- tui: `SPIDAIR_INPUT_TRACE=1` writes each raw terminal event (kind, key, modifiers, state) and the UI loop's steps to spidair.log; any other value is a file, as before (windows-paste-conpty)
+- windows: a multi-line paste in a ConPTY (the operator's #33: herdr `send-text`, the ConPTY probe) is one editor buffer: a line feed arrives as Enter with Control, so the paste was not recognised and each line was submitted; a CRLF is one line break, and a blank line in an LF paste is kept (windows-paste-conpty, #33)
 - release: version 0.2.6 (windows: /restart and a pasted block with newlines on the console; `/revert`; `/resume` of a session of another folder moves the engine there; `/import` of a Claude Code session keeps its tool calls and thinking; search: page tables, `recency`, `queries`, `source_check`)
 - windows: a multi-line paste is one editor buffer when the console delivers the paste's bracketed-paste markers as key presses (a ConPTY or herdr paste) or as a plain burst with CRLF line ends: nothing is submitted by the paste, and CRLF is one line break (windows-paste-markers)
 - import: a Claude Code session brought over with sesync keeps its tool calls and results (paired, with spidair's names for the tools it has) and its thinking, which is shown but never sent back to the provider; an omp or Pi session's thinking is not sent back either, and a result with no call is shown as user text instead of breaking the next request (engine/import-tools-thinking, #34)
