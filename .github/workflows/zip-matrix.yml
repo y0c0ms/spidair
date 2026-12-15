@@ -1,0 +1,51 @@
+# The v0.2.6 Windows matrix on the real release zip (a ci/zip-matrix branch only; not part of the engine).
+# The zip is the draft release's asset; the test binary is built from the same commit; the console tests and the
+# golden path run with the zip's spidair.exe as the engine (NEXTEST_BIN_EXE_spidair / SPIDAIR_SMOKE_BINARY).
+name: zip matrix
+on:
+  push:
+    branches: [ci/zip-matrix]
+permissions:
+  contents: read
+  actions: read
+env:
+  RELEASE_TAG: v0.2.6
+  TAG_RUN: "49486162552"
+jobs:
+  zip-matrix:
+    name: zip matrix (windows-2025, the release zip)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the release zip and SHA384SUMS (the tag run's release-files artifact, the draft's own files)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/zip"
+          gh run download "$TAG_RUN" -R "$GITHUB_REPOSITORY" -n release-files -D "$RUNNER_TEMP/zip"
+          cd "$RUNNER_TEMP/zip"
+          ls -la
+          grep "spidair-0.2.6-x86_64-pc-windows-gnu.zip" SHA384SUMS | sha384sum -c -
+          python -c "import zipfile; zipfile.ZipFile('spidair-0.2.6-x86_64-pc-windows-gnu.zip').extractall('.')"
+          ./spidair.exe --version | tee version.txt
+          grep -q '^spidair 0.2.6 (' version.txt
+          echo "ENGINE=$RUNNER_TEMP/zip/spidair.exe" >> "$GITHUB_ENV"
+      - name: the test binary (the same commit)
+        working-directory: engine
+        run: cargo test --locked -p spidair --test it --no-run
+      - name: console tests on the zip's engine (restart, fast typing, paste, /revert, /resume of another folder)
+        working-directory: engine
+        env:
+          NEXTEST_BIN_EXE_spidair: ${{ env.ENGINE }}
+        run: cargo test --locked -p spidair --test it windows_console -- --test-threads=1
+      - name: golden path on the zip's engine
+        working-directory: engine
+        env:
+          SPIDAIR_SMOKE_BINARY: ${{ env.ENGINE }}
+        run: cargo test --locked -p spidair --test it golden_path -- --test-threads=1
