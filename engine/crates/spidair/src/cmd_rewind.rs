@@ -82,7 +82,7 @@ pub(crate) fn follow_session(controls: &Controls) {
         return;
     };
     let path = lock_session(shared).path().to_owned();
-    if let Err(e) = follow(rewind, &path, &controls.cwd) {
+    if let Err(e) = follow(rewind, &path, &controls.cwd()) {
         notify(
             &controls.ui,
             format!("checkpoints not moved to the session: {e}"),

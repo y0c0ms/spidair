@@ -18,8 +18,13 @@ pub(crate) fn apply(app: App, config: &Config, cwd: &Path) -> App {
 /// when the sessions dir cannot be resolved, so a save fails and the prompt is sent inline).
 fn settings(config: &Config, cwd: &Path) -> (PasteFileConfig, Option<PathBuf>) {
     let cfg = PasteFileConfig::from_json(&config.settings().paste_file);
-    let attachments = config.sessions_dir(cwd).ok().map(|dir| dir.join("attachments"));
+    let attachments = config.sessions_dir(cwd).ok().map(|dir| attachments_of(&dir));
     (cfg, attachments)
+}
+
+/// The attachments folder of a session directory: where the pasted blocks of its sessions are saved.
+pub(crate) fn attachments_of(sessions_dir: &Path) -> PathBuf {
+    sessions_dir.join("attachments")
 }
 
 #[cfg(test)]

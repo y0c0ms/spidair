@@ -7,12 +7,13 @@
 //!
 //! A failing run prints its seed and size; `CHAOS_SEED=<n>` replays that one seed.
 #![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
 use std::time::Duration;
 
-use spidair_testkit::mock_anthropic::Reply;
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
-use crate::interactive_pty::{ENTER, Harness, Term, WAIT};
+use crate::interactive_pty::{ENTER, Harness, MODEL, Term, WAIT};
 
 /// The sizes every seed runs at: the smallest the layout must survive, a small one, the default and a large one.
 const SIZES: [(u16, u16); 4] = [(20, 6), (40, 12), (80, 24), (213, 48)];
@@ -123,8 +124,17 @@ fn proc_state(pid: u32) -> String {
 }
 
 /// Plays `steps` random actions against `term`. Each action is logged before it is sent (and printed under
-/// `CHAOS_TRACE`), so a send that blocks names its action. Returns the action log.
-fn storm(term: &mut Term, rng: &mut Rng, steps: usize, seed: u64, size: (u16, u16)) -> Vec<String> {
+/// `CHAOS_TRACE`), so a send that blocks names its action. Each log line also names how many requests the mock had
+/// served when the action was logged, so the actions between two requests are the lines between two counts. Returns the
+/// action log.
+fn storm(
+    term: &mut Term,
+    mock: &MockAnthropic,
+    rng: &mut Rng,
+    steps: usize,
+    seed: u64,
+    size: (u16, u16),
+) -> Vec<String> {
     let trace = std::env::var("CHAOS_TRACE").is_ok();
     let mut log = Vec::new();
     for _ in 0..steps {
@@ -159,6 +169,7 @@ fn storm(term: &mut Term, rng: &mut Rng, steps: usize, seed: u64, size: (u16, u1
         if trace {
             eprintln!("CHAOS {label}");
         }
+        let label = format!("{label} [requests served: {}]", mock.request_count());
         if !bytes.is_empty() && !term.send_within_wait(&bytes) {
             // The app quit on its own (Ctrl+D on an empty editor is a quit the storm sends): the pty is closed, so the
             // write fails. Not a failure; the run ends here.
@@ -195,19 +206,90 @@ fn storm(term: &mut Term, rng: &mut Rng, steps: usize, seed: u64, size: (u16, u1
     log
 }
 
+/// The number of messages in a request body.
+fn message_count(body: &serde_json::Value) -> usize {
+    body["messages"].as_array().map_or(0, Vec::len)
+}
+
+/// One line per message of a request body (its role and the start of its text), so a failure shows what the history held.
+fn shape(body: &serde_json::Value) -> String {
+    let Some(messages) = body["messages"].as_array() else {
+        return String::new();
+    };
+    messages
+        .iter()
+        .map(|message| {
+            let text = match &message["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            };
+            let head: String = text.chars().take(40).collect();
+            format!("  {}: {head:?}", message["role"].as_str().unwrap_or("?"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Runs one seed at one size: the splash, a random storm, then the no-panic check. Panics with the seed, the size and
 /// the last actions when the app dies or prints a panic.
 fn chaos_run(seed: u64, size: (u16, u16), steps: usize) {
     let h = Harness::new(vec![Reply::Text("ok".into()), Reply::Text("ok".into())]);
+    // The session id goes in the affinity header (the chaos model asks for it): a new or resumed session is its own
+    // conversation for the mock, so `/new`, `/resume` and the like are not compared with the one before. A bust inside a
+    // conversation (`/tree` goes back to an earlier message, a compaction, a model switch) must be announced in the
+    // engine's log, and the mock takes each announcement as declared.
+    let models_path = h.agent.join("models.json");
+    let mut models: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+    models["providers"]["anthropic"]["modelOverrides"][MODEL]["compat"] =
+        serde_json::json!({"sendSessionAffinityHeaders": true});
+    std::fs::write(&models_path, models.to_string()).unwrap();
+    h.mock.accept_announced_busts(h.agent.join("spidair.log"));
     // The storm presses `e` on a file in the edit pane, which runs `$VISUAL`/`$EDITOR` on the terminal. The operator's
     // editor (nano, in the night shell) would own the keys, so Esc and Ctrl+C never reach the app: `true` returns at once.
     let mut term = h.spawn_sized(&[], &[("VISUAL", "true"), ("EDITOR", "true")], size.0, size.1);
     term.wait_for("claud");
     let mut rng = Rng::new(seed ^ (u64::from(size.0) << 32) ^ u64::from(size.1));
-    let actions = storm(&mut term, &mut rng, steps, seed, size);
+    let actions = storm(&mut term, &h.mock, &mut rng, steps, seed, size);
     let tail: Vec<&String> = actions.iter().rev().take(12).collect();
     let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap_or_default();
     let context = format!("seed {seed} at {size:?}, last actions {tail:?}");
+    // The mock refuses a request that moves the cached prefix of its session. The check comes first, so the failure names
+    // the seed, the size and every action with the requests served before it (the mock's drop would name only the requests).
+    let violations = h.mock.cache_violations();
+    // The requests whose history got shorter than the one before (a fresh or rewritten history), each with the request
+    // before it, and the last lines of the engine's log: the failure names what the engine did between the two requests.
+    let requests = h.mock.requests();
+    let shrinks: Vec<String> = requests
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| message_count(&pair[1]) < message_count(&pair[0]))
+        .map(|(i, pair)| {
+            format!(
+                "request {} ({} messages):\n{}\nrequest {} ({} messages):\n{}",
+                i + 1,
+                message_count(&pair[0]),
+                shape(&pair[0]),
+                i + 2,
+                message_count(&pair[1]),
+                shape(&pair[1])
+            )
+        })
+        .collect();
+    let lines: Vec<&str> = log.lines().collect();
+    let log_tail = lines[lines.len().saturating_sub(40)..].join("\n");
+    assert!(
+        violations.is_empty(),
+        "the prompt cache invariant broke (seed {seed} at {size:?}); see docs/engine/CACHE-INVARIANT.md:\n{}\nactions:\n{}\nshorter requests:\n{}\nspidair.log, last 40 lines:\n{}",
+        violations.join("\n"),
+        actions.join("\n"),
+        shrinks.join("\n"),
+        log_tail
+    );
     assert!(
         !term.raw().contains("panicked"),
         "a panic on the terminal ({context}):\n{}",

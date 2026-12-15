@@ -4,13 +4,17 @@
 //! Messages serialise to the same JSON as Pi (`@earendil-works/pi-ai`, `pi-agent-core`, `pi-coding-agent`), so
 //! Pi sessions read and write back unchanged; unknown roles, block types and fields are kept, not rejected.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod canonical;
 mod content;
 mod error;
 mod event;
 mod exe;
+pub mod home;
 pub mod ids;
 mod log_file;
+mod log_hook;
 mod message;
 mod model;
 mod provider;
@@ -26,10 +30,11 @@ pub use error::{Error, Result};
 pub use event::{AgentEvent, run_aborted};
 pub use exe::self_exe;
 pub use log_file::append_log_line;
+pub use log_hook::{log_line, set_log_hook};
 pub use message::{
     AssistantMessage, BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, BashExecutionMessage, BranchSummaryMessage,
-    COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, CompactionSummaryMessage, CustomMessage, Extra, Message,
-    SystemMessage, ToolResultMessage, UserContent, UserMessage, convert_to_llm,
+    COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, CompactionSummaryMessage, CustomMessage, Extra,
+    IMPORTED_FROM, Message, SystemMessage, ToolResultMessage, UserContent, UserMessage, convert_to_llm,
 };
 pub use model::{
     CostTier, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, InputModality, Model, ModelCost, ModelDefinition,

@@ -189,6 +189,19 @@ impl App {
     /// repository the Files tab lists the files edit and write calls changed (see [`App::with_edit_baselines`]).
     #[must_use]
     pub fn with_session_cwd(mut self, cwd: PathBuf) -> Self {
+        self.set_session_cwd(cwd);
+        self
+    }
+
+    /// The session moved to another folder (see `Controls::enter_folder`): the screen follows it, as [`App::with_session_cwd`]
+    /// sets it, and the pasted blocks are saved to `attachments`.
+    pub(crate) fn set_folder(&mut self, cwd: PathBuf, attachments: Option<PathBuf>) {
+        self.set_session_cwd(cwd);
+        self.attachments = attachments;
+    }
+
+    /// Points the screen's session folder at `cwd` (see [`App::with_session_cwd`]).
+    fn set_session_cwd(&mut self, cwd: PathBuf) {
         let view = match changes::capture(&cwd) {
             Ok(baseline) => FilesView::new(cwd.clone(), baseline),
             Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
@@ -206,7 +219,6 @@ impl App {
         self.edit.set_repo(cwd.clone());
         self.session_cwd = Some(cwd);
         self.sync_git_sources();
-        self
     }
 
     /// The folders the Git tab finds its repository from: the folder of the file open in the main view, the Files tab's

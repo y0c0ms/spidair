@@ -15,6 +15,7 @@ use spidair_types::Message;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::prompt;
+use crate::setup::BasePrompt;
 use crate::skills::{self, Skills};
 use crate::wiring::Wiring;
 
@@ -36,14 +37,29 @@ pub(super) struct Prompts {
     /// plan mode asks for.
     pub(super) wiring: Option<Wiring>,
     pub(super) base_prompt: String,
+    /// The inputs the system prompt and the skills are rebuilt from when the run moves to another folder (None in tests).
+    pub(super) base: Option<BasePrompt>,
 }
 
 impl Prompts {
     /// Gives the prompts the agent's plan wiring: each prompt starts with the system prompt plan mode asks for.
-    pub(super) fn with_plan(mut self, wiring: Wiring, base_prompt: String) -> Self {
+    pub(super) fn with_plan(mut self, wiring: Wiring, base_prompt: String, base: BasePrompt) -> Self {
         self.wiring = Some(wiring);
         self.base_prompt = base_prompt;
+        self.base = Some(base);
         self
+    }
+
+    /// The run moved to `cwd` (see `Controls::enter_folder`): the brief names it, and the skills and the system prompt are
+    /// the folder's.
+    pub(super) fn follow_folder(&mut self, cwd: &Path) {
+        if self.brief_root.is_some() {
+            self.brief_root = Some(cwd.to_path_buf());
+        }
+        if let Some(base) = &self.base {
+            self.skills = base.skills(cwd);
+            self.base_prompt = base.text(cwd);
+        }
     }
 
     /// The text the agent gets for `text`. Matching skill text is queued as steering first, so the run starts with the
@@ -121,5 +137,6 @@ pub(super) fn prompts_for(
         ui: Some(ui),
         wiring: None,
         base_prompt: String::new(),
+        base: None,
     }
 }

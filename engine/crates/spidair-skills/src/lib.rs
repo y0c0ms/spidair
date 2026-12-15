@@ -6,6 +6,8 @@
 //! fits a user prompt by BM25 goes in after it. The layout, the frontmatter and the matching follow that extension
 //! and Pi's skill loader.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod bm25;
 mod frontmatter;
 mod load;

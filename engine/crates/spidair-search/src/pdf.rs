@@ -47,7 +47,9 @@ fn text_of(body: &[u8]) -> Result<String, SearchError> {
     }
     if !any_text {
         return Err(SearchError::Parse(
-            "PDF has no extractable text (it may be scanned images)".to_owned(),
+            "PDF has no extractable text: it is scanned or image-only, and this engine does not OCR it; \
+             find a text version of the document or ask the user to paste the passage"
+                .to_owned(),
         ));
     }
     Ok(out.trim_start().to_owned())
@@ -93,5 +95,6 @@ mod tests {
         let doc = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
         let err = extract_text(doc.to_vec()).await.unwrap_err();
         assert!(err.to_string().contains("no extractable text"), "{err}");
+        assert!(err.to_string().contains("does not OCR it"), "{err}");
     }
 }

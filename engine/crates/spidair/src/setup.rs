@@ -1,7 +1,7 @@
 //! Startup shared by every mode: the session (open, create or resume), the model with its provider and credentials,
 //! the tools, the system prompt and the agent with the earlier messages of a resumed session.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -61,6 +61,8 @@ pub(crate) struct Built {
     pub(crate) rewind: Option<Rewind>,
     pub(crate) wiring: Wiring,
     pub(crate) base_prompt: String,
+    /// What the system prompt is made of besides the folder: a folder switch rebuilds it for the folder it moves to.
+    pub(crate) base: BasePrompt,
     /// The task list the `todo` tool writes, for the extensions (`ExtHost::set_todo_store`).
     pub(crate) todo: TodoStore,
     /// The active path's entries, read once for the resume's context and its transcript (empty for no resume, and for
@@ -418,6 +420,10 @@ fn record_settings(
 /// Registers the saved llama-swap entry of the spidair config file (`SPIDAIR_CONFIG`, else the usual path) and
 /// refreshes its models from the server's own `GET /v1/models`, keeping the list the setup saved when it does not
 /// answer (see [`Config::refresh_llama_swap`]). A broken file is logged and llama-swap is skipped.
+#[expect(
+    clippy::print_stderr,
+    reason = "startup, before the TUI takes the screen: the line is printed once, on the terminal"
+)]
 pub(crate) async fn register_llama_swap(config: &mut Config, env: &Env) {
     if let Err(e) = config.refresh_llama_swap(&skills::config_path(env)).await {
         eprintln!("spidair: llama-swap skipped: {e}");
@@ -597,7 +603,7 @@ fn open_rewind(session: Option<&SharedSession>, cwd: &Path) -> Option<Rewind> {
     match rewind::open(&path, cwd) {
         Ok(rewind) => Some(rewind),
         Err(e) => {
-            eprintln!("spidair: checkpoints off: {e}");
+            crate::ext_host::log_line(&format!("checkpoints off: {e}"));
             None
         }
     }
@@ -636,6 +642,7 @@ pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn
             bust: None,
             cache_stats: CacheStats::default(),
             edit_baselines: None,
+            notify: None,
         },
     )
 }
@@ -708,7 +715,8 @@ pub(crate) fn build_with(
     checkpoints.extend(links.edit_baselines);
     // The interactive screen's dialog answers the gate when the caller gives one; otherwise the line bridge or none.
     let approval = links.approval.or_else(|| approve::bridge(args));
-    let (guard, hook_tools) = wrap(composed_hook(cwd, false, approver, approval, checkpoints))?;
+    let command = composed_hook(cwd, false, approver, approval, checkpoints);
+    let (guard, hook_tools) = wrap(Arc::clone(&command) as Arc<dyn ToolHook>)?;
     extra.extend(hook_tools);
     let settings = config.settings();
     // The restricted role comes from the `<active_agent>` tag in the prompt the runner passed: the same text that
@@ -716,11 +724,13 @@ pub(crate) fn build_with(
     let role_gate = RoleBashGate::for_prompt(args.system_prompt.as_deref().or(args.append_system_prompt.as_deref()))
         .map(|gate| Arc::new(gate) as Arc<dyn ToolHook>);
     let wiring = Wiring::new(Parts {
+        screen: links.notify.clone(),
         hooks: settings.hooks.clone(),
         cwd: cwd.to_path_buf(),
         session_id: session_id.clone(),
         plan_on: args.plan || settings.plan_mode,
         guard,
+        command,
         role_gate,
         plan_approver: links.plan_approver,
         link: links.budget,
@@ -772,12 +782,6 @@ pub(crate) fn build_with(
         names.push(JOB_TOOL_NAME.to_owned());
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let context = if args.child.no_context_files {
-        Vec::new()
-    } else {
-        prompt::load_context_files(cwd, config.dir().path())
-    };
-    let today = &ids::now_iso()[..10];
     // The stats are shared with the compactions below: a compaction forgets the previous request (see `cache_notice`).
     let cache = links.cache_stats.clone();
     let provider = build_provider_with(
@@ -789,16 +793,17 @@ pub(crate) fn build_with(
     cfg.usage_source = Some(Arc::new(usage_host::Windows(
         usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?,
     )));
-    let mut sections = prompt_sections(&names, cwd, &context, today, headless, env);
-    if let Some(swarm) = swarm {
-        sections.set_section("swarm", swarm);
-    }
-    let default = sections.text();
-    let base_prompt = match (&args.system_prompt, &args.append_system_prompt) {
-        (Some(replaced), _) => replaced.clone(),
-        (None, Some(extra)) => format!("{default}\n\n{extra}"),
-        (None, None) => default,
+    let base = BasePrompt {
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        headless,
+        swarm,
+        no_context_files: args.child.no_context_files,
+        agent_dir: config.dir().path().to_path_buf(),
+        env: env.clone(),
+        replaced: args.system_prompt.clone(),
+        appended: args.append_system_prompt.clone(),
     };
+    let base_prompt = base.text(cwd);
     cfg.system_prompt = wiring.system_prompt(&base_prompt);
     cfg.tools = tools;
     cfg.job_tool = job_tool;
@@ -836,6 +841,7 @@ pub(crate) fn build_with(
         };
         cfg.compaction = Some(cache_notice::after_compaction(host, cache));
     }
+    cfg.notify = links.notify;
     let agent = Agent::new(cfg);
     if let Some(registry) = &lazy {
         register_job_and_restore(registry, &agent, session.as_ref())?;
@@ -852,6 +858,7 @@ pub(crate) fn build_with(
         rewind,
         wiring,
         base_prompt,
+        base,
         todo: todo_store,
         branch,
     })
@@ -882,6 +889,54 @@ fn prompt_sections(
         sections.set_section("skills", listing);
     }
     sections
+}
+
+/// What the run's system prompt is made of besides the folder: the tool names, the swarm section, the context files
+/// (read from the folder), and the prompt the arguments replace or extend. A switch to another folder rebuilds the text
+/// for that folder with [`BasePrompt::text`].
+#[derive(Clone)]
+pub(crate) struct BasePrompt {
+    names: Vec<String>,
+    headless: bool,
+    swarm: Option<String>,
+    no_context_files: bool,
+    agent_dir: PathBuf,
+    env: Env,
+    replaced: Option<String>,
+    appended: Option<String>,
+}
+
+impl BasePrompt {
+    /// The skills a run in `cwd` injects (see `Skills::for_profile`).
+    pub(crate) fn skills(&self, cwd: &Path) -> Option<skills::Skills> {
+        skills::Skills::for_profile(
+            &self.env,
+            cwd,
+            skills::current_root(&self.env).as_deref(),
+            self.headless,
+        )
+    }
+
+    /// The system prompt for a run in `cwd`: Pi's default sections for the folder, or the prompt the arguments give.
+    pub(crate) fn text(&self, cwd: &Path) -> String {
+        let context = if self.no_context_files {
+            Vec::new()
+        } else {
+            prompt::load_context_files(cwd, &self.agent_dir)
+        };
+        let today = &ids::now_iso()[..10];
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        let mut sections = prompt_sections(&names, cwd, &context, today, self.headless, &self.env);
+        if let Some(swarm) = &self.swarm {
+            sections.set_section("swarm", swarm.clone());
+        }
+        let default = sections.text();
+        match (&self.replaced, &self.appended) {
+            (Some(replaced), _) => replaced.clone(),
+            (None, Some(extra)) => format!("{default}\n\n{extra}"),
+            (None, None) => default,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1782,5 +1837,58 @@ mod tests {
         let refused = gate.before_call("c1", "web_search", &json!({})).await;
         assert_eq!(refused, Err("refused by the hook".to_owned()));
         assert_eq!(gate.before_call("c2", "fetch_content", &json!({})).await, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod base_prompt_tests {
+    use spidair::config::Env;
+
+    use super::*;
+
+    /// The base prompt of a run in any folder: the folder's `AGENTS.md` is read, and the folder's path is its cwd section.
+    fn base() -> BasePrompt {
+        BasePrompt {
+            names: vec!["read".to_owned()],
+            headless: false,
+            swarm: None,
+            no_context_files: false,
+            agent_dir: std::env::temp_dir().join("spidair-base-prompt-agent"),
+            env: Env::fixed(std::iter::empty::<(&str, &str)>()),
+            replaced: None,
+            appended: None,
+        }
+    }
+
+    /// A folder as the cwd section names it: its path with `/` separators (`prompt::default_prompt`), on every platform.
+    fn cwd_section(folder: &Path) -> String {
+        folder.display().to_string().replace('\\', "/")
+    }
+
+    #[test]
+    fn the_base_prompt_follows_the_folder_it_is_built_for() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("AGENTS.md"), "B-only project rules").unwrap();
+        let base = base();
+        let text_b = base.text(&b);
+        assert!(
+            text_b.contains("B-only project rules"),
+            "the folder's context file is read"
+        );
+        assert!(text_b.contains(&cwd_section(&b)), "the cwd section names the folder");
+        let text_a = base.text(&a);
+        assert!(!text_a.contains("B-only project rules"));
+        assert!(text_a.contains(&cwd_section(&a)));
+    }
+
+    #[test]
+    fn a_prompt_the_arguments_replace_is_the_same_in_every_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = base();
+        base.replaced = Some("fixed".to_owned());
+        assert_eq!(base.text(root.path()), "fixed");
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -64,7 +64,7 @@ impl Event {
 /// a no-op: nothing is spawned.
 pub struct ShellHooks {
     config: HooksConfig,
-    cwd: PathBuf,
+    cwd: RwLock<PathBuf>,
     session_id: String,
     notifier: Notifier,
     /// Set by a `continue: false` at a tool event: the run ends before its next request.
@@ -83,12 +83,21 @@ impl ShellHooks {
     ) -> Self {
         Self {
             config,
-            cwd: cwd.into(),
+            cwd: RwLock::new(cwd.into()),
             session_id: session_id.into(),
             notifier,
             stop: Mutex::new(None),
             inputs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Moves the hooks to `cwd`: the commands run there from the next event on, and their input names it.
+    pub fn set_cwd(&self, cwd: impl Into<PathBuf>) {
+        *self.cwd.write().unwrap_or_else(PoisonError::into_inner) = cwd.into();
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.cwd.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Runs the `SessionStart` hooks. The app layer calls it when the session starts (the same as
@@ -109,7 +118,7 @@ impl ShellHooks {
         let mut input = Map::new();
         input.insert("session_id".to_owned(), json!(self.session_id));
         input.insert("transcript_path".to_owned(), json!(""));
-        input.insert("cwd".to_owned(), json!(self.cwd.display().to_string()));
+        input.insert("cwd".to_owned(), json!(self.cwd().display().to_string()));
         input.insert("hook_event_name".to_owned(), json!(event.name()));
         if let Value::Object(fields) = fields {
             input.extend(fields);
@@ -139,7 +148,7 @@ impl ShellHooks {
             return Reply::default();
         }
         let timeout = Duration::from_secs(hook.timeout.max(1));
-        let done = match process::run(&hook.command, &self.cwd, input, timeout) {
+        let done = match process::run(&hook.command, &self.cwd(), input, timeout) {
             Ok(done) => done,
             Err(e) => {
                 self.report(event, &format!("could not start: {e}"));

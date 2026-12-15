@@ -113,6 +113,29 @@ async fn anthropic_text_and_cache_usage() {
     assert_eq!(seen.body["stream"], true);
 }
 
+/// The bench's reply as the app's loop guard cut it on 2026-12-14: its first 100 deltas, then the three events the bench
+/// sends to close a reply (tests/fixtures/bench-anthropic-stream.sse). The engine's parser and the Anthropic driver deliver
+/// every event of it; a stream that stops at a delta is closed by the app, not by the wire format.
+#[tokio::test]
+async fn a_bench_reply_of_a_hundred_deltas_streams_to_its_end() {
+    let events: Vec<String> = include_str!("../fixtures/bench-anthropic-stream.sse")
+        .split_inclusive("\n\n")
+        .map(str::to_owned)
+        .collect();
+    let mock = Mock::start(vec![Reply::Sse(events)]).await;
+    let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let deltas = events
+        .iter()
+        .filter(|e| matches!(e, AssistantEvent::TextDelta { .. }))
+        .count();
+    assert_eq!(deltas, 100);
+    let (msg, _) = last(&events);
+    assert_eq!(msg.stop_reason, StopReason::Stop, "{:?}", msg.error_message);
+    assert_eq!(msg.text().len(), 100 * 32);
+    assert!(msg.text().starts_with("## Section 0"));
+}
+
 #[tokio::test]
 async fn anthropic_thinking_signature_and_split_tool_json() {
     let mut chunks = vec![

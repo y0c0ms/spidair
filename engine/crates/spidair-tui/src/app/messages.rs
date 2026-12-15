@@ -211,6 +211,9 @@ pub enum AppCommand {
     Tree,
     /// The choice of `/tree`: continue the conversation from just before this user message (by entry id).
     TreeTo(String),
+    /// `/revert`: go back to before the newest user message of this branch and put its text back in the editor. The
+    /// host aborts a running turn first; the files the agent changed are not restored (that is `/rewind`).
+    Revert,
     /// `/compact`: compact the conversation now.
     Compact,
     /// `/rewind`: put the files back as they were before an earlier turn (the host shows the turns and the dialogs).
@@ -437,6 +440,14 @@ pub enum UiRequest {
     /// Replaces the transcript with these events (a new or resumed session, a tree navigation); the events are shown
     /// as a live run would have shown them.
     ReplaceTranscript(Vec<AgentEvent>),
+    /// The run moved to another folder (see `Controls::enter_folder`): the Files, Notes and Git tabs follow `cwd`, and
+    /// the pasted blocks are saved to `attachments`, the new session directory's attachments folder.
+    SetFolder {
+        /// The folder the run moved to.
+        cwd: PathBuf,
+        /// The attachments folder of the session directory of `cwd`.
+        attachments: Option<PathBuf>,
+    },
     /// Appends the events of a session's history to the transcript (see [`App::load_history`](crate::app::App::load_history)): a resume reads its file
     /// in chunks, so the screen fills in and draws while the rest is still being read.
     AppendHistory(Vec<AgentEvent>),

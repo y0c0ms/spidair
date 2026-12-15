@@ -6,6 +6,7 @@
 //! [`spidair_types::AgentEvent`]s and an animation tick. [`source`] feeds the UI without an agent (a scripted demo
 //! run, or a replayed Pi session), for development and tests.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 #![warn(clippy::string_slice)] // a byte slice of text can split a character: see the lint, and fix or justify each site
 
 pub mod app;

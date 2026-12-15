@@ -7,6 +7,8 @@
 //! The crate also owns the Win32 process FFI, so `pid_alive` (Windows only) lives here beside it: it tells a live
 //! process from a stale pid, which is what keeps a crashed run's worktree lock from being honoured forever.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "Win32 Job Object FFI, confined to this module")]
 mod win;
@@ -32,6 +34,161 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
 
 #[cfg(windows)]
 pub use win::pid_alive;
+
+/// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
+/// on Linux, `ps` on other Unix. Call it while `pid` lives: a process whose parent has exited is no longer found through
+/// it. On Windows it is `pid` alone, since [`kill`] reaches the live tree there with `taskkill /T`.
+#[cfg(unix)]
+pub fn tree_pids(pid: u32) -> Vec<u32> {
+    let links = parent_links();
+    let mut tree = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        next += 1;
+        let children: Vec<u32> = links
+            .iter()
+            .filter(|(_, ppid)| *ppid == parent)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in children {
+            if !tree.contains(&child) {
+                tree.push(child);
+            }
+        }
+    }
+    tree
+}
+
+/// `(pid, parent pid)` of every process that can be read.
+#[cfg(target_os = "linux")]
+fn parent_links() -> Vec<(u32, u32)> {
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    procs
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let proc_id: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // `pid (comm) state ppid ...`: the command name may hold spaces and parentheses, so the fields follow the last `)`.
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+            Some((proc_id, parent))
+        })
+        .collect()
+}
+
+/// `(pid, parent pid)` of every process `ps` lists.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parent_links() -> Vec<(u32, u32)> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Ends each of `pids` now (SIGKILL on Unix; `taskkill /T` and the job on Windows, where each one takes its tree).
+/// Errors are ignored: a process that already ended is the goal.
+#[cfg(unix)]
+pub fn kill(pids: &[u32]) {
+    use nix::sys::signal::{Signal, kill as send};
+    use nix::unistd::Pid;
+    for pid in pids {
+        // Pid 0 and negative values would signal a process group, so only positive ids are sent.
+        if let Some(pid) = i32::try_from(*pid).ok().filter(|p| *p > 0) {
+            let _ = send(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+}
+
+/// Windows: only `pid`; [`kill`] ends its tree with `taskkill /T`.
+#[cfg(windows)]
+pub fn tree_pids(pid: u32) -> Vec<u32> {
+    vec![pid]
+}
+
+/// Windows: [`ProcessTree::kill`] for each of `pids`.
+#[cfg(windows)]
+pub fn kill(pids: &[u32]) {
+    for pid in pids {
+        ProcessTree::assign(Some(*pid)).kill();
+    }
+}
+
+/// Other platforms: the tree is not known, so only `pid` itself is listed; nothing is killed here.
+#[cfg(not(any(unix, windows)))]
+pub fn tree_pids(pid: u32) -> Vec<u32> {
+    vec![pid]
+}
+
+/// Other platforms: nothing to kill with.
+#[cfg(not(any(unix, windows)))]
+pub fn kill(_pids: &[u32]) {}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+
+    /// Whether `pid` is a live process (a zombie has ended, so it does not count).
+    #[cfg(target_os = "linux")]
+    fn alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state != "Z")
+        })
+    }
+
+    /// The tree of `pid` once it has `want` processes (the shell and its sleeps start a moment after the spawn), or the
+    /// tree of the last look after ten seconds.
+    #[cfg(target_os = "linux")]
+    fn tree_of_len(pid: u32, want: usize) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let tree = tree_pids(pid);
+            if tree.len() == want || std::time::Instant::now() > deadline {
+                return tree;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Killing the tree ends the shell and both sleeps it started, and no process is left running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_takes_every_descendant_of_the_tree() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & sleep 300 & wait"])
+            .spawn()
+            .expect("sh");
+        let tree = tree_of_len(child.id(), 3);
+        kill(&tree);
+        let _ = child.wait();
+        assert_eq!(tree.len(), 3, "the shell and its two sleeps: {tree:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tree.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let leftover: Vec<u32> = tree.iter().copied().filter(|pid| alive(*pid)).collect();
+        assert!(leftover.is_empty(), "processes left after the kill: {leftover:?}");
+    }
+
+    /// A pid of 0 is never sent a signal (it would be the caller's whole process group).
+    #[cfg(unix)]
+    #[test]
+    fn kill_ignores_pids_that_are_not_processes() {
+        kill(&[0]);
+    }
+}
 
 /// The process tree of one spawned child. Create it right after the spawn with [`ProcessTree::assign`].
 #[cfg(windows)]

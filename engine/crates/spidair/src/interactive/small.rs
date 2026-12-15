@@ -10,7 +10,7 @@ use super::{Controls, capability, favorites, trust};
 
 pub(super) fn apply(controls: &Controls, command: AppCommand) {
     match command {
-        AppCommand::Trust => trust::show(&controls.ui, &controls.agent_dir, &controls.cwd),
+        AppCommand::Trust => trust::show(&controls.ui, &controls.agent_dir, &controls.cwd()),
         AppCommand::SetFavorite {
             provider,
             model_id,
@@ -27,7 +27,7 @@ pub(super) fn apply(controls: &Controls, command: AppCommand) {
         AppCommand::Bug(hint) => crate::bug_report::spawn(
             controls.ui.clone(),
             controls.session.as_ref(),
-            &controls.cwd,
+            &controls.cwd(),
             controls.agent.config().model,
             &hint,
         ),

@@ -45,6 +45,8 @@
 //! # let _ = (declared, notice, Settings::default());
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod alias;
 mod dispatch;
 mod registry;

@@ -161,6 +161,23 @@ impl Harness {
         self.spawn_sized(args, extra, COLS, ROWS)
     }
 
+    /// [`Harness::spawn_with`] for another program than the `spidair` binary: a test binary that runs the app with a
+    /// test-only extension (see `slow_subscriber_pty`).
+    pub(crate) fn spawn_program(&self, program: &str, args: &[&str], extra: &[(&str, &str)]) -> Term {
+        let home = self.root.path().join("home");
+        spawn_program(
+            program,
+            &Dirs {
+                home: &home,
+                agent: &self.agent,
+                cwd: &self.cwd,
+            },
+            args,
+            extra,
+            COLS,
+            ROWS,
+        )
+    }
     /// [`Harness::spawn_with`] in a `cols` by `rows` terminal.
     pub(crate) fn spawn_sized(&self, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
         let home = self.root.path().join("home");
@@ -188,6 +205,18 @@ pub(crate) struct Dirs<'a> {
 /// Starts `spidair` in a pty over `dirs`. `extra` is set in its environment on top of the test defaults; `cols` by `rows`
 /// is the terminal size.
 pub(crate) fn spawn_term(dirs: &Dirs<'_>, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
+    spawn_program(&binary(), dirs, args, extra, cols, rows)
+}
+
+/// [`spawn_term`] for the program `program`.
+pub(crate) fn spawn_program(
+    program: &str,
+    dirs: &Dirs<'_>,
+    args: &[&str],
+    extra: &[(&str, &str)],
+    cols: u16,
+    rows: u16,
+) -> Term {
     let (home, agent, cwd) = (dirs.home, dirs.agent, dirs.cwd);
     let size = PtySize {
         rows,
@@ -196,7 +225,7 @@ pub(crate) fn spawn_term(dirs: &Dirs<'_>, args: &[&str], extra: &[(&str, &str)],
         pixel_height: 0,
     };
     let pair = native_pty_system().openpty(size).unwrap();
-    let mut cmd = CommandBuilder::new(binary());
+    let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(cwd);
     cmd.env("HOME", home);

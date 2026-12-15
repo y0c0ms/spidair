@@ -73,6 +73,7 @@ mod cache_idle;
 mod capability;
 mod favorites;
 mod feed;
+mod folder;
 mod icon_mode;
 mod images;
 mod import_panel;
@@ -88,6 +89,7 @@ mod sessions;
 mod small;
 mod trust;
 
+use self::folder::Location;
 use self::jobs_host::{reply_run, stop_run};
 use self::restart_host::{restart_command, restart_failed};
 use self::sessions::{delete_sesync_session, resume_reads};
@@ -187,6 +189,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let cache_stats = spidair_provider::CacheStats::default();
     // The files the agent edits, kept before their first change for the Files tab outside a git repo.
     let baselines = spidair_tui::EditBaselines::default();
+    let edit_hook = Arc::new(EditBaselineHook::new(baselines.clone(), cwd.clone()));
     let (
         Built {
             agent,
@@ -194,6 +197,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             rewind,
             wiring,
             base_prompt,
+            base,
             todo,
             branch,
         },
@@ -211,7 +215,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             approval: Some(approval_bridge(ui_tx.clone())),
             bust: bust.clone(),
             cache_stats: cache_stats.clone(),
-            edit_baselines: Some(Arc::new(EditBaselineHook::new(baselines.clone(), cwd.clone()))),
+            edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
+            notify: Some(notice_notifier(ui_tx.clone())),
         },
     )?;
     let _ = bust_agent.set(agent.clone());
@@ -249,6 +254,14 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
     report_problems(&ui_tx, config.dir().path(), &problems);
+    if let Some(text) = &args.folder_notice {
+        ui_tx
+            .send(UiRequest::Notify {
+                text: text.clone(),
+                level: Level::Info,
+            })
+            .ok();
+    }
     ext.set_session(session.as_ref());
     ext.set_agent_model(&agent);
     ext.emit(&agent, EventName::SessionStart, json!({}));
@@ -268,7 +281,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     }));
     let usage = usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?;
     let prompts =
-        prompts_for(&config, &env, &cwd, rewind.clone(), ui_tx.clone()).with_plan(wiring.clone(), base_prompt);
+        prompts_for(&config, &env, &cwd, rewind.clone(), ui_tx.clone()).with_plan(wiring.clone(), base_prompt, base);
     let controls = Controls {
         agent: agent.clone(),
         host: Arc::new(
@@ -279,8 +292,12 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         ui: ui_tx.clone(),
         approver: controls_approver,
         session: session.clone(),
-        sessions_dir: config.sessions_dir(&cwd).ok(),
-        cwd: cwd.clone(),
+        location: Arc::new(Mutex::new(Location {
+            cwd: cwd.clone(),
+            sessions_dir: config.sessions_dir(&cwd).ok(),
+        })),
+        config: Arc::clone(&config),
+        edit_hook: Some(Arc::clone(&edit_hook)),
         commands: cmd_tx.downgrade(),
         relay_sync: sync_tx,
         state: Arc::clone(&state),
@@ -395,7 +412,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     .await;
     // The app dropped its command sender on return: the command loop ends once it has taken the last commands.
     if let Err(e) = commands.await {
-        eprintln!("spidair: command loop stopped: {e}");
+        crate::ext_host::log_line(&format!("command loop stopped: {e}"));
     }
     // The operator quit (a successful restart execs inside `App::run`, so it never reaches this line): herdr releases
     // the pane and its pane file is removed (the herdr port acts on `reason: "quit"` only).
@@ -407,10 +424,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     stop_runs_tx.send(()).ok();
     stop_asks_tx.send(()).ok();
     if let Err(e) = relaying.await {
-        eprintln!("spidair: event relay stopped: {e}");
+        crate::ext_host::log_line(&format!("event relay stopped: {e}"));
     }
     if let Err(e) = showing.await {
-        eprintln!("spidair: run panel stopped: {e}");
+        crate::ext_host::log_line(&format!("run panel stopped: {e}"));
     }
     ui?;
     Ok(stop_code.load(Ordering::SeqCst))
@@ -486,6 +503,17 @@ async fn runner_and_tools(
     (runner, tools, problems, bundles)
 }
 
+/// The agent's notices on the screen: an info notice that fades (see `spidair_agent::AgentConfig::notify`).
+fn notice_notifier(ui: UnboundedSender<UiRequest>) -> spidair_agent::Notifier {
+    Arc::new(move |text: &str| {
+        ui.send(UiRequest::Notify {
+            text: text.to_owned(),
+            level: Level::Info,
+        })
+        .ok();
+    })
+}
+
 /// The problems of the agent definitions, in the log and as warnings on the screen: the terminal is the UI's from the
 /// alternate screen on, so nothing goes to stderr here.
 fn report_problems(ui: &UnboundedSender<UiRequest>, agent_dir: &Path, problems: &[String]) {
@@ -525,9 +553,12 @@ pub(crate) struct Controls {
     /// The session's approval grants: `/new` and `/resume` forget them.
     approver: Arc<Approver>,
     pub(crate) session: Option<SharedSession>,
-    /// Where this directory's session files are; `None` when the directory is unknown.
-    sessions_dir: Option<PathBuf>,
-    pub(crate) cwd: PathBuf,
+    /// Where the run works: its folder and the folder's session files (see [`folder::Location`]).
+    location: Arc<Mutex<Location>>,
+    /// The config the folder's session directory is read from when the run moves to another folder.
+    config: Arc<Config>,
+    /// The edit baselines' hook, which follows the run's folder (`None` in tests).
+    edit_hook: Option<Arc<EditBaselineHook>>,
     commands: WeakUnboundedSender<AppCommand>,
     /// Asks the relay to pass on the events queued so far, then acks (see [`Controls::settle`]).
     relay_sync: UnboundedSender<oneshot::Sender<()>>,
@@ -993,13 +1024,14 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         }
         AppCommand::DeleteSesyncSession { path } => delete_sesync_session(controls, path),
         AppCommand::ResumeImport { path, tool } => {
-            match resume_host::import(&controls.agent_dir, &controls.cwd, &path, &tool) {
+            match resume_host::import(&controls.agent_dir, &controls.cwd(), &path, &tool) {
                 Ok(session) => controls.open_session(&session).await,
                 Err(e) => controls.notify(format!("Import failed: {e}"), Level::Error),
             }
         }
         AppCommand::Tree => controls.tree_menu(),
         AppCommand::TreeTo(id) => controls.tree_to(&id).await,
+        AppCommand::Revert => controls.revert().await,
         AppCommand::Compact => {
             controls.compact().await;
         }
@@ -1524,6 +1556,11 @@ mod tests {
         (relay, usage_rx)
     }
 
+    /// The config of a test agent dir `dir` (no settings file, the environment empty).
+    fn test_config(dir: &Path) -> Arc<Config> {
+        Arc::new(Config::load(AgentDir::new(dir), Env::fixed(std::iter::empty::<(&str, &str)>())).unwrap())
+    }
+
     /// Controls over `agent` and a host of `models`, with the UI's requests on the returned receiver.
     pub(crate) fn controls(agent: Agent, models: Vec<Model>) -> (Controls, UnboundedReceiver<UiRequest>) {
         let (ui, requests) = unbounded_channel();
@@ -1543,8 +1580,12 @@ mod tests {
             ui,
             approver: Arc::new(Approver::new("/nowhere", spidair_approve::Mode::Yolo)),
             session: None,
-            sessions_dir: None,
-            cwd: PathBuf::from("/nowhere"),
+            location: Arc::new(Mutex::new(Location {
+                cwd: PathBuf::from("/nowhere"),
+                sessions_dir: None,
+            })),
+            config: test_config(&std::env::temp_dir()),
+            edit_hook: None,
             commands: unbounded_channel().0.downgrade(),
             relay_sync: unbounded_channel().0,
             state,
@@ -1918,8 +1959,12 @@ mod tests {
             ui,
             approver: Arc::new(Approver::new("/nowhere", spidair_approve::Mode::Yolo)),
             session: Some(Arc::clone(&session)),
-            sessions_dir: None,
-            cwd: dir.path().to_path_buf(),
+            location: Arc::new(Mutex::new(Location {
+                cwd: dir.path().to_path_buf(),
+                sessions_dir: None,
+            })),
+            config: test_config(dir.path()),
+            edit_hook: None,
             commands: unbounded_channel().0.downgrade(),
             relay_sync: unbounded_channel().0,
             state: Arc::new(Mutex::new(Shared {
@@ -1990,8 +2035,12 @@ mod tests {
             ui,
             approver: Arc::new(Approver::new("/nowhere", spidair_approve::Mode::Yolo)),
             session: session.map(|s| Arc::new(Mutex::new(s))),
-            sessions_dir: Some(dir.to_path_buf()),
-            cwd: dir.to_path_buf(),
+            location: Arc::new(Mutex::new(Location {
+                cwd: dir.to_path_buf(),
+                sessions_dir: Some(dir.to_path_buf()),
+            })),
+            config: test_config(dir),
+            edit_hook: None,
             agent_dir: dir.to_path_buf(),
             commands: cmd_tx.downgrade(),
             relay_sync: unbounded_channel().0,
@@ -2114,8 +2163,99 @@ mod tests {
             notices(&drain(&mut ui)),
             [
                 ("Already in this session.".to_owned(), Level::Info),
-                ("No session nope in this directory.".to_owned(), Level::Error),
+                (
+                    "Session not opened: session: no session with id nope".to_owned(),
+                    Level::Error
+                ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_whose_folder_is_gone_opens_here_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-project");
+        let mut old = Session::create(dir.path(), &gone).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "opened in this folder"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(crate::session_folder::gone_notice(&gone), Level::Info)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_session_in_another_existing_folder_moves_the_run_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let config = test_config(dir.path());
+        let mut old = Session::create(&config.sessions_dir(&there).unwrap(), &there).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let here_session = Session::create(&config.sessions_dir(&here).unwrap(), &here).unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(here_session));
+        controls.location = Arc::new(Mutex::new(Location {
+            cwd: here.clone(),
+            sessions_dir: config.sessions_dir(&here).ok(),
+        }));
+        controls.config = Arc::clone(&config);
+        let before = std::env::current_dir().unwrap();
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        let there_real = std::fs::canonicalize(&there).unwrap();
+        let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert_eq!(process_cwd, there_real, "the process runs in the session's folder");
+        assert_eq!(controls.cwd(), there, "the screen and the sessions follow the folder");
+        assert_eq!(
+            controls.sessions_dir(),
+            config.sessions_dir(&there).ok(),
+            "new sessions are written to the folder's directory"
+        );
+        assert_eq!(
+            std::fs::canonicalize(controls.agent.config().cwd).unwrap(),
+            there_real,
+            "the agent's tools and bash run in the folder"
+        );
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session in place is the one opened"
+        );
+        assert_eq!(
+            user_texts(&controls.agent.messages()),
+            ["alpha"],
+            "its conversation is the agent's"
+        );
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::SetFolder { cwd, .. } if cwd == &there))
+        );
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::AppendHistory(e) if !e.is_empty())),
+            "the conversation is drawn from the session file"
+        );
+        assert!(sent.iter().any(|r| matches!(
+            r,
+            UiRequest::SetFooterData(d) if d.cwd == there.display().to_string()
+        )));
+        assert_eq!(
+            notices(&sent),
+            [(format!("Resumed session in {}.", there.display()), Level::Info)]
         );
     }
 
@@ -2252,6 +2392,115 @@ mod tests {
             notices(&drain(&mut ui))
                 .iter()
                 .any(|(t, l)| *l == Level::Error && t.starts_with("Navigation failed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_takes_back_the_last_sent_prompt_and_then_one_more_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let session_id = session.id().to_owned();
+        let mock = MockAnthropic::start(vec![Reply::Text("answer one".into()), Reply::Text("answer two".into())]).await;
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        mock_agent(&mut controls, mock.base_url(), Some(session_id));
+        // The relay as `run` starts it: the sent prompts and their answers are saved to the session.
+        let (app_tx, _shown) = unbounded_channel();
+        let (sync_tx, sync_rx) = unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        controls.relay_sync = sync_tx;
+        let (relay, usage_rx) = test_relay(&controls, app_tx, dir.path());
+        let relaying = tokio::spawn(relay_until_stopped(
+            controls.agent.subscribe(),
+            relay,
+            usage_rx,
+            stop_rx,
+            sync_rx,
+        ));
+        for text in ["one", "two"] {
+            assert!(apply(&controls, AppCommand::Prompt(text.into())).await);
+            controls.agent.wait_idle().await;
+        }
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert_eq!(
+            user_texts(&controls.agent.messages()),
+            ["one"],
+            "before the last prompt"
+        );
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "two"))
+        );
+        assert!(
+            notices(&sent)
+                .iter()
+                .any(|(t, l)| t.starts_with("Reverted to before your last prompt") && *l == Level::Info)
+        );
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert!(controls.agent.messages().is_empty(), "one prompt further back");
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one"))
+        );
+
+        assert!(apply(&controls, AppCommand::Revert).await);
+        assert!(notices(&drain(&mut ui)).contains(&("Nothing to revert.".to_owned(), Level::Info)));
+        assert_eq!(mock.requests().len(), 2, "reverting sends nothing to the model");
+        stop_tx.send(()).unwrap();
+        relaying.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revert_says_that_files_are_not_restored_only_when_the_reverted_turn_changed_some() {
+        const NOT_RESTORED: &str = "Files the agent changed are not restored: /rewind does that.";
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut session, &["one", "reply", "two", "reply two"]);
+        let rewind = spidair::rewind::open(session.path(), dir.path()).unwrap();
+        rewind.begin_turn("one").unwrap();
+        rewind.finish_turn().unwrap();
+        rewind.begin_turn("two").unwrap();
+        rewind.hook.before("write", &json!({"path": "a.txt"})).unwrap();
+        rewind.finish_turn().unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.rewind = Some(Arc::new(rewind));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+
+        apply(&controls, AppCommand::Revert).await;
+        assert!(notices(&drain(&mut ui)).iter().any(|(t, _)| t.ends_with(NOT_RESTORED)));
+        apply(&controls, AppCommand::Revert).await;
+        assert!(
+            notices(&drain(&mut ui)).iter().all(|(t, _)| !t.contains(NOT_RESTORED)),
+            "the turn of 'one' changed no files"
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_puts_the_prompt_back_without_the_workspace_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut session, &["one\n\n<workspace>\nmain.rs\n</workspace>", "reply"]);
+        let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        controls.agent.replace_messages(
+            lock(controls.session.as_ref().unwrap())
+                .build_context()
+                .unwrap()
+                .messages,
+        );
+        apply(&controls, AppCommand::Revert).await;
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::PrefillEditor(t) if t == "one")),
+            "{sent:?}"
         );
     }
 

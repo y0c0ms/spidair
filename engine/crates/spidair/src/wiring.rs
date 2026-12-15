@@ -131,6 +131,9 @@ pub(crate) struct Links {
     pub(crate) cache_stats: spidair_provider::CacheStats,
     /// Keeps each file's content before its first edit or write (the Files tab outside a git repo); `None` elsewhere.
     pub(crate) edit_baselines: Option<Arc<dyn ToolHook>>,
+    /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); `None` in print, line and rpc
+    /// modes, which log them only.
+    pub(crate) notify: Option<spidair_agent::Notifier>,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).
@@ -148,11 +151,16 @@ fn budget_line(run: &Limits, spent: &Meter) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The notices of budgets and hooks: printed on stderr, and passed to the Notification hooks. The hooks take the
-/// notifier at construction, so it reaches them through a weak slot filled right after.
-fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>) -> Notifier {
+/// The notices of budgets and hooks: logged, shown on the screen when there is one (`screen`, the TUI), else printed
+/// on stderr; and passed to the Notification hooks. The hooks take the notifier at construction, so it reaches them
+/// through a weak slot filled right after.
+fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>, screen: Option<spidair_agent::Notifier>) -> Notifier {
     Arc::new(move |message: String| {
-        eprintln!("spidair: {message}");
+        crate::ext_host::log_line(&message);
+        match &screen {
+            Some(show) => show(&message),
+            None => print_notice(&message),
+        }
         if SENDING.get() {
             return;
         }
@@ -162,6 +170,15 @@ fn notifier(slot: Arc<OnceLock<Weak<ShellHooks>>>) -> Notifier {
         }
         SENDING.set(false);
     })
+}
+
+/// A notice of print, line and rpc modes, which have no screen: stderr is their channel for it.
+#[expect(
+    clippy::print_stderr,
+    reason = "print, line and rpc modes have no screen: their notices go to stderr"
+)]
+fn print_notice(message: &str) {
+    eprintln!("spidair: {message}");
 }
 
 /// The approver of print, line and rpc modes: nobody can answer, so the plan is kept for the mode to show.
@@ -208,6 +225,8 @@ pub(crate) struct Parts {
     pub(crate) plan_on: bool,
     /// The command guard with the approval gate and the checkpoints (`setup::build_with` composes it).
     pub(crate) guard: Arc<dyn ToolHook>,
+    /// The command guard `guard` wraps (the same hook, before the wrap): the folder the run moves to is set on it.
+    pub(crate) command: Arc<spidair::guard::GuardHook>,
     /// The role-bash gate of a restricted subagent role (`None` for every other agent). It refuses in `gate` like the
     /// plan gate, so it sits right after the plan gate, in front of the approval prompt.
     pub(crate) role_gate: Option<Arc<dyn ToolHook>>,
@@ -220,6 +239,8 @@ pub(crate) struct Parts {
     pub(crate) price: Option<ModelCost>,
     /// What the auto-verify and effort-ladder hook needs from the run (see [`VerifyParts`]).
     pub(crate) verify: VerifyParts,
+    /// Shows the notices on the screen (see `Links::notify`); `None` in print, line and rpc modes.
+    pub(crate) screen: Option<spidair_agent::Notifier>,
 }
 
 /// The run's inputs to the verify hook: the profile and the UI decide the defaults, `settings` are the saved blocks, and
@@ -298,6 +319,10 @@ pub(crate) struct Wiring {
     pub(crate) propose: Arc<dyn Tool>,
     plan: PlanMode,
     shell: Arc<ShellHooks>,
+    /// The command guard of the tool hook (see [`Parts::command`]).
+    command: Arc<spidair::guard::GuardHook>,
+    /// The verify hook, also in the tool hook and the lifecycle hooks.
+    verify: Arc<Verify>,
     headless: Arc<Headless>,
 }
 
@@ -309,13 +334,18 @@ impl Wiring {
             parts.hooks,
             parts.cwd.clone(),
             parts.session_id,
-            notifier(Arc::clone(&slot)),
+            notifier(Arc::clone(&slot), parts.screen.clone()),
         ));
         // The notifier reaches the hooks through a weak reference: the two do not keep each other alive.
         let _ = slot.set(Arc::downgrade(&shell));
         let budget = Arc::new(
-            BudgetHook::new(parts.link.run, parts.link.session, parts.price, notifier(slot))
-                .with_commitments(parts.link.commitments.clone()),
+            BudgetHook::new(
+                parts.link.run,
+                parts.link.session,
+                parts.price,
+                notifier(slot, parts.screen),
+            )
+            .with_commitments(parts.link.commitments.clone()),
         );
         // The subagent tools read the meter from here (before any run, they see the run limits unspent).
         let _ = parts.link.meter.set(Arc::clone(&budget));
@@ -353,6 +383,8 @@ impl Wiring {
         ]);
         let tool_hook = HookChain::new(hooks);
         Self {
+            command: parts.command,
+            verify: Arc::clone(&verify),
             tool_hook: Arc::new(tool_hook),
             lifecycle: vec![
                 Arc::clone(&shell) as Arc<dyn LifecycleHook>,
@@ -364,6 +396,14 @@ impl Wiring {
             shell,
             headless,
         }
+    }
+
+    /// Moves the run's hooks to the workspace `cwd`: the command guard's checks, the hook commands' directory and the
+    /// verify command's. Called when a session of another folder is opened in this run.
+    pub(crate) fn set_cwd(&self, cwd: &Path) {
+        self.command.set_cwd(cwd);
+        self.shell.set_cwd(cwd);
+        self.verify.set_cwd(cwd);
     }
 
     /// The plan mode the agent and the TUI share.
@@ -508,11 +548,13 @@ mod tests {
         let hooks: HooksConfig =
             serde_json::from_value(json!({"Notification": [{"hooks": [{"command": cmd}]}]})).unwrap();
         let wiring = Wiring::new(Parts {
+            screen: None,
             hooks,
             cwd: dir.path().to_path_buf(),
             session_id: "s".into(),
             plan_on: false,
             guard: spidair::guard::guard_hook(dir.path()),
+            command: spidair::guard::guard_hook(dir.path()),
             role_gate: None,
             plan_approver: None,
             link: no_budget(),
@@ -579,11 +621,13 @@ mod tests {
     fn plan_section_follows_plan_mode() {
         let dir = tempfile::tempdir().unwrap();
         let parts = || Parts {
+            screen: None,
             hooks: HooksConfig::default(),
             cwd: dir.path().to_path_buf(),
             session_id: "s".into(),
             plan_on: true,
             guard: spidair::guard::guard_hook(dir.path()),
+            command: spidair::guard::guard_hook(dir.path()),
             role_gate: None,
             plan_approver: None,
             link: no_budget(),

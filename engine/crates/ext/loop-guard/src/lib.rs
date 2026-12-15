@@ -4,6 +4,8 @@
 //! directory: it overwrites these files. The HOST-READ list (wall clock, process environment) is in the comments below.
 //! Not engine runtime: a native Rust port that the replay test compares with the TypeScript run.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod logic;
 pub mod shared_config;
 pub mod shared_repetition;

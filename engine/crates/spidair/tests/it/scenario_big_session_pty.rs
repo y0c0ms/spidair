@@ -20,8 +20,16 @@ use crate::interactive_pty::{Harness, MODEL, Term};
 /// Entries in the fixture (user and assistant messages alternate).
 const ENTRIES: usize = 50_000;
 /// Time to the first frame of the resumed session, as the app reports it (`SPIDAIR_STARTUP_TRACE`, the `first_draw`
-/// step, measured from the app's own start). A debug build on a slow or loaded machine has room; the wall clock is not used.
+/// step, measured from the app's own start). The strict bar: the nightly job (`nightly.yml`, job `big-session-resume`) runs
+/// this test alone on an uninstrumented release build, where a GitHub runner took 1.9 s (2026-12-14, 3 runs). The wall
+/// clock is not used.
 const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(10);
+/// Loose factor on the budget under the gate's coverage run (`gate.sh coverage` sets `SPIDAIR_COVERAGE_RUN`). It is a
+/// hang and crash bound, not a performance bar: the gate runs this test beside the rest of the workspace on the same 4
+/// CPUs, where it took 10.25 s (run 49255329141) and 11.27 s (run 49202743177) against the strict 10 s. Instrumentation
+/// is not the cost (the same debug build under llvm-cov alone took 4.1 s, 3 runs). 2.5 x 10 s = 25 s is about twice the
+/// worst of those.
+const GATE_COVERAGE_BUDGET_FACTOR: f64 = 2.5;
 /// How long the operator's desktop takes to start the app on a tiny session in a debug build (see the scale below).
 const SEED_REFERENCE: Duration = Duration::from_millis(300);
 /// Resident memory of the app after the resume, in kB (a 50k-entry transcript should sit far below this).
@@ -103,9 +111,20 @@ fn a_fifty_thousand_entry_session_resumes_and_pages_both_ways() {
     let seed_took = seed_started.elapsed();
     // The budget is for a machine that starts the seed in SEED_REFERENCE (the operator's desktop: 315 ms); a slower one
     // gets it scaled by how much slower it is, at most 6x (node00win: 593 ms, so about 20 s for a first frame that took
-    // 9 s there). A fixed 10 s made the test fail on every machine but one.
-    let scale = (seed_took.as_secs_f64() / SEED_REFERENCE.as_secs_f64()).clamp(1.0, 6.0);
-    let first_frame_budget = FIRST_FRAME_BUDGET.mul_f64(scale);
+    // 9 s there). A fixed 10 s made the test fail on every machine but one. `SPIDAIR_FIRST_FRAME_STRICT` (set by the
+    // nightly job) turns the scale and the coverage factor off: the flat FIRST_FRAME_BUDGET is the bar.
+    let strict = std::env::var_os("SPIDAIR_FIRST_FRAME_STRICT").is_some();
+    let scale = if strict {
+        1.0
+    } else {
+        (seed_took.as_secs_f64() / SEED_REFERENCE.as_secs_f64()).clamp(1.0, 6.0)
+    };
+    let coverage = if !strict && std::env::var_os("SPIDAIR_COVERAGE_RUN").is_some() {
+        GATE_COVERAGE_BUDGET_FACTOR
+    } else {
+        1.0
+    };
+    let first_frame_budget = FIRST_FRAME_BUDGET.mul_f64(scale * coverage);
     println!("seed startup {seed_took:?}: first-frame budget {first_frame_budget:?} (scale {scale:.2})");
     seed.type_line("seed the session");
     seed.wait_for("seeded answer");

@@ -326,8 +326,9 @@ pub(crate) fn delete_sesync(source: &dyn Source, path: &Path) -> Result<(), Stri
 
 /// sesync's state on this machine, as [`sesync_rows`] reads it; `None` without sesync.
 pub(crate) fn sesync_source(now: u64) -> Option<spidair_sesync::sessions::StateDir> {
-    let home = std::env::home_dir();
-    spidair_sesync::sessions::StateDir::detect(&|key| std::env::var(key).ok(), home.as_deref(), now)
+    let get = |key: &str| std::env::var(key).ok();
+    let home = spidair_types::home::home_from(&get, cfg!(windows));
+    spidair_sesync::sessions::StateDir::detect(&get, home.as_deref(), now)
 }
 
 /// Removes one file; a file that is already gone is not a problem.
@@ -385,7 +386,7 @@ fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, Stri
 /// file to open. A session already in the store (same id) is not written twice: its file is the answer.
 pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<PathBuf, String> {
     let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let imported = spidair_sesync::convert::convert(tool, &text)?;
+    let imported = spidair_sesync::convert::convert_session(tool, &text, source)?;
     let folder = if imported.cwd.is_empty() {
         cwd.to_path_buf()
     } else {

@@ -77,7 +77,7 @@ pub struct Verify {
     enabled: bool,
     command: Option<String>,
     env_command: Option<String>,
-    cwd: PathBuf,
+    cwd: Mutex<PathBuf>,
     home: PathBuf,
     redactor: Redactor,
     log: Option<Arc<dyn SessionLog>>,
@@ -154,7 +154,7 @@ impl Verify {
             enabled,
             command: inputs.settings.command,
             env_command: inputs.env_command,
-            cwd: inputs.cwd,
+            cwd: Mutex::new(inputs.cwd),
             home: inputs.home,
             redactor: inputs.redactor,
             log: inputs.log,
@@ -177,6 +177,15 @@ impl Verify {
     }
 
     /// The command that verifies now: the setting, the environment, then the first prompt (see `pick_runner`).
+    /// Moves the hook to `cwd`: the verify command runs there from the next edit on.
+    pub fn set_cwd(&self, cwd: impl Into<PathBuf>) {
+        *lock(&self.cwd) = cwd.into();
+    }
+
+    fn cwd(&self) -> PathBuf {
+        lock(&self.cwd).clone()
+    }
+
     fn runner(&self) -> Option<Runner> {
         let prompt = lock(&self.prompt).runner.clone();
         pick_runner(self.command.as_deref(), self.env_command.as_deref(), prompt)
@@ -186,7 +195,8 @@ impl Verify {
     /// command applies or the safety check refuses it (then nothing is appended, as in Node).
     async fn verify(&self, cancel: &CancelToken) -> Option<String> {
         let runner = self.runner()?;
-        if blocked(&runner.command, &self.cwd, &self.home).is_some() {
+        let cwd = self.cwd();
+        if blocked(&runner.command, &cwd, &self.home).is_some() {
             return None;
         }
         let raw = self
@@ -194,7 +204,7 @@ impl Verify {
             .run(
                 &runner.program,
                 &runner.args,
-                &self.cwd,
+                &cwd,
                 Duration::from_secs(TIMEOUT_SECS),
                 cancel,
             )

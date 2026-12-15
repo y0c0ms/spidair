@@ -32,6 +32,7 @@ mod reload;
 mod rename;
 mod restart;
 mod resume;
+mod revert;
 mod rewind;
 mod session;
 mod settings;
@@ -84,6 +85,7 @@ pub const TABLE: &[Command] = &[
     new::COMMAND,
     resume::COMMAND,
     tree::COMMAND,
+    revert::COMMAND,
     compact::COMMAND,
     rewind::COMMAND,
     todo::COMMAND,

@@ -15,21 +15,22 @@ use spidair_tui::widgets::Level;
 use spidair_types::{AgentEvent, Error, Message, Result, ThinkingLevel};
 use tokio::sync::oneshot;
 
-use super::{Controls, NO_FILE, lock_state};
+use super::{Controls, NO_FILE, lock_state, loop_host};
 use crate::cmd_session::Branch;
-use crate::compact_host::lock;
+use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
 use crate::resume_host;
+use crate::session_folder::{Folder, folder_for, gone_notice};
+use crate::session_lookup;
 
 impl Controls {
     /// A new session file for this directory, started on the agent's model and thinking level.
     pub(super) fn fresh_session(&self) -> Result<Session> {
         let dir = self
-            .sessions_dir
-            .as_ref()
+            .sessions_dir()
             .ok_or_else(|| Error::Session("the session directory is unknown".into()))?;
         let cfg = self.agent.config();
-        Session::start(dir, &self.cwd, &cfg.model, cfg.thinking)
+        Session::start(&dir, &self.cwd(), &cfg.model, cfg.thinking)
     }
 
     /// Shows `events` as the transcript, and the footer's totals of `messages` (the conversation the agent now has).
@@ -37,7 +38,7 @@ impl Controls {
         self.adopt_session_mode();
         self.ui.send(UiRequest::ReplaceTranscript(events)).ok();
         let cfg = self.agent.config();
-        let data = footer_data::startup(&self.cwd, &cfg.model, cfg.thinking, messages);
+        let data = footer_data::startup(&self.cwd(), &cfg.model, cfg.thinking, messages);
         lock_state(&self.state).footer = data.clone();
         self.ui.send(UiRequest::SetFooterData(Box::new(data))).ok();
         self.refresh_commands();
@@ -140,8 +141,9 @@ impl Controls {
         self.notify(branch.notice, Level::Info);
     }
 
-    /// `/resume`: the session `id` of this directory replaces the conversation, as Pi's `switchSession`. Its model and
-    /// thinking level come back with it.
+    /// `/resume`: the session `id` of any folder under the store replaces the conversation, as Pi's `switchSession`. Its
+    /// model and thinking level come back with it. A session recorded in another folder moves the engine there (see
+    /// [`Controls::switch_to`]).
     pub(super) async fn resume(&self, id: &str) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -149,11 +151,18 @@ impl Controls {
         if lock(shared).id() == id {
             return self.notify("Already in this session.".into(), Level::Info);
         }
-        match self.sessions_dir.as_deref().map(|dir| Session::find(dir, id)) {
-            Some(Ok(Some(path))) => self.switch_to(&path).await,
-            Some(Ok(None)) | None => self.notify(format!("No session {id} in this directory."), Level::Error),
-            Some(Err(e)) => self.notify(format!("Session not opened: {e}"), Level::Error),
+        match self.find_session(id) {
+            Ok(path) => self.switch_to(&path).await,
+            Err(e) => self.notify(format!("Session not opened: {e}"), Level::Error),
         }
+    }
+
+    /// The file of the session `id`: this folder's sessions first, then every folder's (the start's own search).
+    fn find_session(&self, id: &str) -> Result<PathBuf> {
+        let dir = self
+            .sessions_dir()
+            .ok_or_else(|| Error::Session("the session directory is unknown".into()))?;
+        session_lookup::find(&dir, &self.agent_dir.join("sessions"), id)
     }
 
     /// The session file at `path` replaces the conversation, as `/resume` does (a sesync session imported from the
@@ -172,7 +181,9 @@ impl Controls {
     }
 
     /// Opens the session file at `path` and makes it the current session: its conversation is shown, its model and
-    /// thinking level come back, and the agent follows it.
+    /// thinking level come back, and the agent follows it. A session that records another folder which exists moves the
+    /// run into that folder first (see [`Controls::enter_folder`]), so its tools, prompt and footer are the folder's. One
+    /// whose recorded folder is gone opens here, and the one notice says so.
     pub(super) async fn switch_to(&self, path: &Path) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -182,6 +193,14 @@ impl Controls {
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
         self.settle().await;
+        let (gone, moved) = match folder_for(session.cwd(), &self.cwd()) {
+            Folder::Here => (None, None),
+            Folder::Enter(folder) => match self.enter_folder(&folder) {
+                Ok(()) => (None, Some(folder)),
+                Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
+            },
+            Folder::Gone(folder) => (Some(folder), None),
+        };
         let context = match session.build_context() {
             Ok(context) => context,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
@@ -197,7 +216,11 @@ impl Controls {
         self.show_conversation(&context.messages, Vec::new());
         let branch = lock(shared).path_entries().unwrap_or_default();
         crate::cmd_session::replay(branch, true, &self.ui);
-        self.notify("Resumed session.".into(), Level::Info);
+        match (gone, moved) {
+            (Some(folder), _) => self.notify(gone_notice(&folder), Level::Info),
+            (None, Some(folder)) => self.notify(format!("Resumed session in {}.", folder.display()), Level::Info),
+            (None, None) => self.notify("Resumed session.".into(), Level::Info),
+        }
     }
 
     /// Model and thinking level of a resumed conversation (Pi restores them with the session). A model that cannot
@@ -260,6 +283,50 @@ impl Controls {
             return self.notify(NO_FILE.into(), Level::Error);
         };
         self.settle().await;
+        let Some(text) = self.navigate_to(shared, id) else {
+            return;
+        };
+        self.ui.send(UiRequest::PrefillEditor(text)).ok();
+        self.notify("Navigated to selected point.".into(), Level::Info);
+    }
+
+    /// `/revert`: a running turn is aborted first, as Esc aborts it (and a running loop is paused, as Esc pauses it).
+    /// The branch then goes back to before the newest user message, whose text goes back in the editor without its
+    /// workspace brief. The files the agent changed are not restored; the notice says so when that turn changed some.
+    pub(super) async fn revert(&self) {
+        let Some(shared) = &self.session else {
+            return self.notify(NO_FILE.into(), Level::Error);
+        };
+        if !self.agent.is_idle() {
+            loop_host::pause(self);
+        }
+        self.settle().await;
+        let newest = match lock(shared).user_messages() {
+            Ok(users) => users.into_iter().next(),
+            Err(e) => return self.notify(format!("Revert not done: {e}"), Level::Error),
+        };
+        let Some(user) = newest else {
+            return self.notify("Nothing to revert.".into(), Level::Info);
+        };
+        let prompt = prompt_text(&user.text);
+        let changed_files = self
+            .rewind
+            .as_ref()
+            .is_some_and(|rewind| rewind.prompt_changed_files(prompt));
+        if self.navigate_to(shared, &user.id).is_none() {
+            return;
+        }
+        self.ui.send(UiRequest::PrefillEditor(prompt.to_owned())).ok();
+        let mut notice = "Reverted to before your last prompt: its text is in the editor.".to_owned();
+        if changed_files {
+            notice.push_str(" Files the agent changed are not restored: /rewind does that.");
+        }
+        self.notify(notice, Level::Info);
+    }
+
+    /// Moves the branch to before user message `id` and shows the conversation there. Returns the message's text as
+    /// stored (a workspace brief included); `None` when the move failed, and that is said.
+    fn navigate_to(&self, shared: &SharedSession, id: &str) -> Option<String> {
         let navigated = {
             let mut session = lock(shared);
             session
@@ -268,15 +335,27 @@ impl Controls {
         };
         let (text, context) = match navigated {
             Ok(navigated) => navigated,
-            Err(e) => return self.notify(format!("Navigation failed: {e}"), Level::Error),
+            Err(e) => {
+                self.notify(format!("Navigation failed: {e}"), Level::Error);
+                return None;
+            }
         };
         self.session_switched();
         self.agent.replace_messages(context.messages.clone());
         self.conversation_replaced();
         self.show_conversation(&context.messages, replay_messages(context.messages.clone()));
-        self.ui.send(UiRequest::PrefillEditor(text)).ok();
-        self.notify("Navigated to selected point.".into(), Level::Info);
+        Some(text)
     }
+}
+
+/// The text of a user prompt without the workspace brief the engine appended to the session's first prompt (see
+/// `spidair_brief::add_brief`): the editor gets what the user typed. The cut is the transcript's rule (`brief::split`).
+fn prompt_text(stored: &str) -> &str {
+    const BRIEF_OPEN: &str = "\n\n<workspace>\n";
+    if !stored.trim_end().ends_with("</workspace>") {
+        return stored;
+    }
+    stored.rfind(BRIEF_OPEN).map_or(stored, |at| &stored[..at])
 }
 
 /// What the `/resume` panel's read needs: the agent directory, this folder and the clock (sesync's state is read when
@@ -284,7 +363,7 @@ impl Controls {
 pub(super) fn resume_reads(controls: &Controls) -> resume_host::Reads {
     resume_host::Reads {
         agent_dir: controls.agent_dir.clone(),
-        cwd: controls.cwd.clone(),
+        cwd: controls.cwd(),
         sesync: true,
         now: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     }

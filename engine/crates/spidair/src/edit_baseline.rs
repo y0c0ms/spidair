@@ -2,6 +2,7 @@
 //! outside a git repository (see `spidair_tui::EditBaselines`).
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 use spidair_agent::ToolHook;
@@ -11,13 +12,21 @@ use spidair_types::ToolOutput;
 /// Records the target of `edit` and `write` calls before they run. It never blocks a call.
 pub(crate) struct EditBaselineHook {
     store: EditBaselines,
-    cwd: PathBuf,
+    cwd: Mutex<PathBuf>,
 }
 
 impl EditBaselineHook {
     /// A hook recording into `store` the files of the workspace `cwd`.
     pub(crate) fn new(store: EditBaselines, cwd: PathBuf) -> Self {
-        Self { store, cwd }
+        Self {
+            store,
+            cwd: Mutex::new(cwd),
+        }
+    }
+
+    /// Moves the hook to the workspace `cwd`: the files recorded from the next edit on are its files.
+    pub(crate) fn set_cwd(&self, cwd: PathBuf) {
+        *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = cwd;
     }
 }
 
@@ -26,7 +35,8 @@ impl ToolHook for EditBaselineHook {
         if matches!(tool, "edit" | "write")
             && let Some(path) = args.get("path").and_then(Value::as_str)
         {
-            self.store.record(&self.cwd, path);
+            let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            self.store.record(&cwd, path);
         }
         Ok(())
     }

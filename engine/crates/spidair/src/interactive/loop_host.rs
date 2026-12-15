@@ -373,7 +373,7 @@ pub(super) async fn after_run(controls: &Controls, messages: &[Message], todo: O
     }
     let verdict = match &round.condition {
         Some(condition) => {
-            let run = run_condition(&controls.cwd, condition, round.timeout_ms).await;
+            let run = run_condition(&controls.cwd(), condition, round.timeout_ms).await;
             Some(evaluate(condition, &run, round.timeout_ms))
         }
         None => None,
@@ -682,7 +682,10 @@ mod tests {
         /// The condition command runs in `dir`.
         fn in_dir(mut self, dir: &Path) -> Self {
             self.controls = Controls {
-                cwd: dir.to_path_buf(),
+                location: Arc::new(Mutex::new(super::super::folder::Location {
+                    cwd: dir.to_path_buf(),
+                    sessions_dir: None,
+                })),
                 ..self.controls.clone()
             };
             self

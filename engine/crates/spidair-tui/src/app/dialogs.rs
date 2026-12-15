@@ -276,6 +276,7 @@ impl App {
             UiRequest::ModelsRefreshed(refresh) => self.models_refreshed(*refresh),
             UiRequest::SetTodo(state) => self.show_todo(*state), // one arm; the state is computed by the host
             UiRequest::ReplaceTranscript(events) => self.replace_transcript(&events, now),
+            UiRequest::SetFolder { cwd, attachments } => self.set_folder(cwd, attachments),
             UiRequest::AppendHistory(events) => self.load_history(events, now),
             UiRequest::PrefillEditor(text) => {
                 if self.editor.is_empty() {

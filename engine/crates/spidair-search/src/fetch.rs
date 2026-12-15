@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use dom_query::Document;
+use dom_query::{Document, Selection};
 use dom_smoothie::Readability;
 use reqwest::Url;
 use serde::Deserialize;
@@ -186,13 +186,23 @@ fn convert(mime: &str, text: String, url: String) -> Result<Page, SearchError> {
 }
 
 /// The article of an HTML page (the whole body when readability finds none) as markdown.
+///
+/// Two losses of readability on real pages are undone. The page's no-JavaScript notice (`#nojs`, shown when the scripts
+/// did not run) is removed before the article is chosen, so the notice cannot be the article. The tables and lists of
+/// three items or more in the page's main element that the article text lacks are kept after the article: python.org's
+/// release list and the ECB's rate table are plain HTML, and readability left both out.
 fn html_page(html: &str, url: String) -> Page {
-    let article = Readability::new(html, Some(&url), None)
+    let doc = Document::from(html);
+    doc.select("#nojs").remove();
+    let source = doc.html().to_string();
+    let article = Readability::new(source.as_str(), Some(&url), None)
         .and_then(|mut r| r.parse())
         .ok()
         .filter(|a| !a.text_content.trim().is_empty());
-    let (title, content) = article.map_or((String::new(), html.to_owned()), |a| {
-        (a.title.trim().to_owned(), a.content.to_string())
+    let (title, content) = article.map_or((String::new(), source), |a| {
+        let mut content = a.content.to_string();
+        content.push_str(&main_blocks_missing_from(&doc, &a.text_content));
+        (a.title.trim().to_owned(), content)
     });
     let title = if title.is_empty() {
         Document::from(html).select("title").first().text().trim().to_owned()
@@ -211,6 +221,37 @@ fn html_page(html: &str, url: String) -> Page {
         url,
         markdown.trim().to_owned(),
     )
+}
+
+/// The tables, and the lists of three items or more, of the page's main element (`main`, `[role=main]` or `article`) whose
+/// text the article lacks, as HTML in page order. Navigation, headers, footers, asides and forms are not content, and a
+/// block inside another table or list is part of that block.
+fn main_blocks_missing_from(doc: &Document, article_text: &str) -> String {
+    let main = doc.select("main, [role=main], article").first();
+    if main.length() == 0 {
+        return String::new();
+    }
+    let article_words = normal_space(article_text);
+    let mut kept = String::new();
+    for node in main.select("table, ol, ul").nodes() {
+        let block = Selection::from(*node);
+        if block.is("nav *, header *, footer *, aside *, form *, table *, ol *, ul *") {
+            continue;
+        }
+        if block.is("ol, ul") && block.select("li").length() < 3 {
+            continue;
+        }
+        let words = normal_space(&block.text());
+        if !words.is_empty() && !article_words.contains(&words) {
+            kept.push_str(&block.html());
+        }
+    }
+    kept
+}
+
+/// The text with its runs of white space made single spaces, to compare texts whatever their line breaks.
+fn normal_space(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -535,5 +576,37 @@ mod tests {
         .await;
         let page = fetch_local(&url).await.unwrap();
         assert_eq!(page.title, "Only a title", "{}", page.text);
+    }
+
+    #[test]
+    fn the_no_javascript_notice_is_not_the_content() {
+        let html = "<html><head><title>Downloads</title></head><body><div id=\"nojs\"><p>Notice: this page displays a \
+            fallback because interactive scripts did not run.</p></div><main><p>The release list is here.</p></main></body></html>";
+        let page = html_page(html, "https://example.org/downloads".to_owned());
+        assert!(!page.text.contains("did not run"), "{}", page.text);
+        assert!(page.text.contains("The release list is here."), "{}", page.text);
+    }
+
+    #[test]
+    fn a_saved_python_downloads_page_keeps_its_release_list() {
+        let html = include_str!("../tests/fixtures/web/python-downloads-2026-12-14.html");
+        let page = html_page(html, "https://www.python.org/downloads/".to_owned());
+        assert!(!page.text.contains("did not run"), "{}", page.text);
+        // The 3.15 and 3.16 rows of the "Active Python releases" list (the article alone has neither).
+        assert!(page.text.contains("2026-10-09"), "{}", page.text);
+        assert!(page.text.contains("2027-10-06 (planned)"), "{}", page.text);
+    }
+
+    #[test]
+    fn a_saved_ecb_rates_page_keeps_its_rate_table() {
+        let html = include_str!("../tests/fixtures/web/ecb-key-rates-2026-12-14.html");
+        let page = html_page(
+            html,
+            "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"
+                .to_owned(),
+        );
+        // The rate table's header and its newest row (16 Sep. 2026: deposit facility 2.50, main refinancing 2.65).
+        assert!(page.text.contains("Marginal lending facility"), "{}", page.text);
+        assert!(page.text.contains("16 Sep."), "{}", page.text);
     }
 }

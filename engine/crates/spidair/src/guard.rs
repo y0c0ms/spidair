@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 use spidair_agent::ToolHook;
@@ -15,7 +15,7 @@ use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
 
 /// The members of one agent's hook (see the module docs).
 pub struct GuardHook {
-    cx: Context,
+    cx: RwLock<Context>,
     redactor: Redactor,
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
@@ -23,9 +23,15 @@ pub struct GuardHook {
 }
 
 impl GuardHook {
+    /// Moves the guard to the workspace `cwd`: its path checks are against the folder in place from the next call on.
+    pub fn set_cwd(&self, cwd: &Path) {
+        self.cx.write().unwrap_or_else(PoisonError::into_inner).cwd = cwd.to_path_buf();
+    }
+
     /// The command guard's refusal for the call, if it has one.
     fn guard(&self, tool: &str, args: &Value) -> Result<(), String> {
-        match check(tool, args, &self.cx) {
+        let cx = self.cx.read().unwrap_or_else(PoisonError::into_inner);
+        match check(tool, args, &cx) {
             Verdict::Allow => Ok(()),
             Verdict::Block { rule, reason } => Err(format!("Blocked by the command guard ({rule}): {reason}")),
         }
@@ -96,12 +102,12 @@ fn redact_string(redactor: &Redactor, text: &mut String) {
 /// The guard for an agent working in `cwd`, in yolo mode with no bridge and no extra members: the command guard and
 /// redaction only. The home directory is `$HOME` (empty when unset), and the secrets to redact are read from the
 /// environment and the credential files once, here.
-pub fn guard_hook(cwd: &Path) -> Arc<dyn ToolHook> {
+pub fn guard_hook(cwd: &Path) -> Arc<GuardHook> {
     composed_hook(cwd, false, Arc::new(Approver::new(cwd, Mode::Yolo)), None, Vec::new())
 }
 
 /// The guard for a child agent: as [`guard_hook`], and it also blocks a whole-suite test run (`test.unfiltered-suite`).
-pub fn child_guard_hook(cwd: &Path) -> Arc<dyn ToolHook> {
+pub fn child_guard_hook(cwd: &Path) -> Arc<GuardHook> {
     composed_hook(cwd, true, Arc::new(Approver::new(cwd, Mode::Yolo)), None, Vec::new())
 }
 
@@ -113,14 +119,14 @@ pub fn composed_hook(
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
     extra: Vec<Arc<dyn ToolHook>>,
-) -> Arc<dyn ToolHook> {
+) -> Arc<GuardHook> {
     let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
     Arc::new(GuardHook {
-        cx: Context {
+        cx: RwLock::new(Context {
             cwd: cwd.to_path_buf(),
             home,
             child,
-        },
+        }),
         redactor: Redactor::from_env(),
         approver,
         bridge,

@@ -2,7 +2,7 @@
 //! the user's answer through an [`AskBridge`].
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde_json::Value;
 use spidair_types::BoxFuture;
@@ -27,7 +27,7 @@ struct State {
 /// The approval state of one session: the mode (switchable while it runs) and the grants.
 #[derive(Debug)]
 pub struct Approver {
-    cwd: PathBuf,
+    cwd: RwLock<PathBuf>,
     state: Mutex<State>,
 }
 
@@ -35,12 +35,22 @@ impl Approver {
     /// An approver for a session in `cwd` starting in `mode`, with no grants.
     pub fn new(cwd: impl Into<PathBuf>, mode: Mode) -> Self {
         Self {
-            cwd: cwd.into(),
+            cwd: RwLock::new(cwd.into()),
             state: Mutex::new(State {
                 mode,
                 grants: Grants::default(),
             }),
         }
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.cwd.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Moves the session to `cwd`: the keys of its edits and the details of its asks are relative to the folder in place.
+    /// The grants are the caller's to clear (`/new`, `/resume` and a folder switch do).
+    pub fn set_cwd(&self, cwd: impl Into<PathBuf>) {
+        *self.cwd.write().unwrap_or_else(PoisonError::into_inner) = cwd.into();
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -89,7 +99,7 @@ impl Approver {
     /// The decision for the call to `tool` with `args` in the current mode, without asking anyone.
     pub fn decide(&self, tool: &str, args: &Value) -> Decision {
         let risk = classify(tool, args);
-        let key = key(tool, &risk, &self.cwd);
+        let key = key(tool, &risk, &self.cwd());
         let state = self.state();
         decide(state.mode, &risk, &key, &state.grants)
     }
@@ -104,7 +114,7 @@ impl Approver {
             Decision::Ask(req) => req,
         };
         let req = AskRequest {
-            detail: detail(&self.cwd, &req.summary, tool, args),
+            detail: detail(&self.cwd(), &req.summary, tool, args),
             ..req
         };
         let Some(bridge) = bridge else {

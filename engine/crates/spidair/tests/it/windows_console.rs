@@ -1,0 +1,407 @@
+//! The engine on a Windows console, against the Anthropic mock. The test allocates a console and starts the engine on
+//! it (its standard streams are that console's buffers, so the engine is a terminal), writes key records into the
+//! console's input as a keyboard does, and reads the session file the engine saved. Windows only.
+//!
+//! `/restart` runs a second build of the binary on the same console. Once it runs, only the new engine may read the
+//! keys: the old process waits for it (it is the new engine's parent, and the only other process of the restart), so
+//! every key typed after the hand-over is in the new engine's session, once. A pasted block with newlines is one
+//! prompt.
+
+#![cfg(windows)]
+#![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
+
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use spidair_testkit::console::{ConsoleInput, child_pids};
+use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
+
+use crate::support::IsolateState;
+
+/// How long any single step may take on a loaded runner before the test fails.
+const WAIT: Duration = Duration::from_secs(120);
+/// How often the session file is read while waiting.
+const POLL: Duration = Duration::from_millis(100);
+/// The gap between two keys of a fast typist (the console gets one record pair per key).
+const FAST_KEY_GAP: Duration = Duration::from_millis(5);
+/// The pause between the last key of a prompt and its Enter.
+const SUBMIT_DELAY: Duration = Duration::from_millis(500);
+/// The built-in Anthropic model the engine asks for.
+const MODEL: &str = "claude-sonnet-4-5";
+/// Not a secret: the mock does not check it.
+const DUMMY_KEY: &str = "mock-key-not-a-secret";
+/// The process image of the engine, for the child count.
+const ENGINE_IMAGE: &str = "spidair.exe";
+
+/// The console is process-wide: one test at a time in this binary.
+static CONSOLE: Mutex<()> = Mutex::new(());
+
+/// A spidair on a console this test allocated, with an isolated agent dir and the mock as its provider.
+struct Engine {
+    child: Child,
+    console: ConsoleInput,
+    dir: tempfile::TempDir,
+    _runtime: tokio::runtime::Runtime,
+    mock: MockAnthropic,
+}
+
+impl Engine {
+    /// Starts the engine (the binary this test was built with) on a new console, answering from `script`.
+    fn start(script: Vec<Reply>) -> Self {
+        let console = ConsoleInput::allocate().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mock = runtime.block_on(MockAnthropic::start(script));
+        let dir = tempfile::Builder::new().prefix("windows-console").tempdir().unwrap();
+        let root = dir.path();
+        for sub in ["home", "agent", "cwd"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let models = json!({"providers": {"anthropic": {
+            "baseUrl": mock.base_url(),
+            "apiKey": DUMMY_KEY,
+            "modelOverrides": {MODEL: {"subagent": true}}
+        }}});
+        fs::write(root.join("agent").join("models.json"), models.to_string()).unwrap();
+        let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
+        fs::write(root.join("agent").join("settings.json"), settings.to_string()).unwrap();
+        let child = spawn(&engine_exe(), root, &root.join("cwd"));
+        Self {
+            child,
+            console,
+            dir,
+            _runtime: runtime,
+            mock,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn agent(&self) -> PathBuf {
+        self.root().join("agent")
+    }
+}
+
+impl Engine {
+    /// Ends the engine and the process tree under it (a restarted engine is the child of the one started here).
+    fn stop(&self) {
+        Command::new("taskkill")
+            .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+            .output()
+            .ok();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The engine binary: nextest runs the test from an archive, so its path is the one nextest names, not the build's.
+fn engine_exe() -> PathBuf {
+    PathBuf::from(std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()))
+}
+
+/// Starts `exe` with its standard streams on the test's console (the input and output buffers), not on the pipes the
+/// test runner gives this process, so the engine is a terminal. The agent dir, home and working dir are under `root`.
+fn spawn(exe: &Path, root: &Path, cwd: &Path) -> Child {
+    let open = |name: &str| OpenOptions::new().read(true).write(true).open(name).unwrap();
+    Command::new(exe)
+        .isolate_state(root)
+        .current_dir(cwd)
+        .env("SPIDAIR_AGENT_DIR", root.join("agent"))
+        .env("SPIDAIR_BOOT", "0")
+        .env("USERPROFILE", root.join("home"))
+        .env("HOME", root.join("home"))
+        .env("APPDATA", root.join("home"))
+        .env("LOCALAPPDATA", root.join("home"))
+        .stdin(Stdio::from(open("CONIN$")))
+        .stdout(Stdio::from(open("CONOUT$")))
+        .stderr(Stdio::from(open("CONOUT$")))
+        .spawn()
+        .unwrap()
+}
+
+/// The (role, text) of every message of every session file under the agent dir, in file order.
+fn messages(agent: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    collect_jsonl(&agent.join("sessions"), &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if entry.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            let message = &entry["message"];
+            let role = message["role"].as_str().unwrap_or_default().to_owned();
+            let text = match &message["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>(),
+                _ => String::new(),
+            };
+            out.push((role, text));
+        }
+    }
+    out
+}
+
+fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+/// The text of every session file under the agent dir.
+fn session_text(agent: &Path) -> String {
+    let mut files = Vec::new();
+    collect_jsonl(&agent.join("sessions"), &mut files);
+    files.iter().filter_map(|f| fs::read_to_string(f).ok()).collect()
+}
+
+/// The user messages of the session, in order.
+fn user_messages(agent: &Path) -> Vec<String> {
+    messages(agent)
+        .into_iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// Whether the session holds an assistant message with `text`.
+fn answered(agent: &Path, text: &str) -> bool {
+    messages(agent)
+        .iter()
+        .any(|(role, t)| role == "assistant" && t.contains(text))
+}
+
+/// Waits until `ready` holds, or fails the test with `what` after [`WAIT`]. The failure says what the console shows,
+/// what the session holds, how many requests the mock got and what the engine logged: a stalled step is then visible.
+fn wait_until(what: &str, engine: &Engine, mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !ready() {
+        if Instant::now() >= end {
+            let agent = engine.agent();
+            let log = fs::read_to_string(agent.join("spidair.log")).unwrap_or_default();
+            panic!(
+                "timed out waiting for {what}\nscreen: {}\nsession user messages: {:?}\nmock requests: {}\n\
+                 spidair.log:\n{log}",
+                engine.console.screen_text(),
+                user_messages(&agent),
+                engine.mock.requests().len(),
+            );
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Presses Enter the way a person does: after the text is in the prompt, not in the same burst as its last key.
+fn submit(console: &ConsoleInput) {
+    thread::sleep(SUBMIT_DELAY);
+    console.write_keys("\r").unwrap();
+}
+
+/// The console lock, held for a whole test.
+fn console_lock() -> MutexGuard<'static, ()> {
+    CONSOLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `/restart <copy of this build>`: the hand-over runs a second engine on the console. The old process must stop
+/// reading it, so the keys typed after the hand-over reach the new engine's session exactly once, and one engine
+/// process (the new one) is the old process's only child.
+#[test]
+fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![
+        Reply::Text("restart first answer".into()),
+        Reply::Text("restart after answer".into()),
+    ]);
+    let agent = engine.agent();
+
+    engine
+        .console
+        .type_keys("restart first question", FAST_KEY_GAP)
+        .unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "restart first answer"));
+
+    let candidate_dir = engine.root().join("candidate");
+    fs::create_dir_all(&candidate_dir).unwrap();
+    let candidate = candidate_dir.join(ENGINE_IMAGE);
+    fs::copy(engine_exe(), &candidate).unwrap();
+    engine
+        .console
+        .write_keys(&format!("/restart {}", candidate.display()))
+        .unwrap();
+    submit(&engine.console);
+    // The new engine has started once it has written its restart entry. Its preflight child is a process too, so the
+    // child count alone would say the restart began while the old engine still reads the keys.
+    wait_until("the new engine's restart entry", &engine, || {
+        session_text(&agent).contains("engine_restart")
+    });
+    let pids = child_pids(engine.child.id(), ENGINE_IMAGE).unwrap();
+    assert_eq!(
+        pids.len(),
+        1,
+        "the old engine's only engine child is the new engine: {pids:?}"
+    );
+
+    // Typed at once after the hand-over, one key record pair per key: nothing else may take them.
+    let after = "after the restart, every key lands in one session: abcdefghijklmnopqrstuvwxyz 0123456789";
+    engine.console.type_keys(after, FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the new engine's answer", &engine, || {
+        answered(&agent, "restart after answer")
+    });
+
+    let users = user_messages(&agent);
+    assert!(
+        users.iter().any(|text| text.trim() == after),
+        "every key typed after the hand-over is in the session as typed; user messages: {users:?}"
+    );
+    assert_eq!(
+        users.iter().filter(|text| text.contains("after the restart")).count(),
+        1,
+        "the prompt is saved once: {users:?}"
+    );
+    let requests = engine.mock.requests();
+    let last = requests.last().map_or_else(String::new, Value::to_string);
+    assert!(
+        last.contains("restart first answer"),
+        "the new engine resumes the session: {last:.300}"
+    );
+}
+
+/// A block pasted with newlines (one write, as a terminal sends a paste) is one prompt: the first line is not submitted
+/// on its own, and the block goes to the model as one message.
+#[test]
+fn a_pasted_block_with_newlines_is_one_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
+    let agent = engine.agent();
+
+    let block = "paste line one\npaste line two\npaste line three";
+    engine.console.write_keys(block).unwrap();
+    // The paste is in the prompt; the Enter that submits it comes after, as a separate key.
+    submit(&engine.console);
+    wait_until("the paste's answer", &engine, || answered(&agent, "paste answer"));
+
+    let users = user_messages(&agent);
+    assert_eq!(users.len(), 1, "the paste is one prompt: {users:?}");
+    assert!(
+        users[0].starts_with(block),
+        "the block arrives whole, newlines kept: {users:?}"
+    );
+    let requests = engine.mock.requests();
+    assert_eq!(requests.len(), 1, "one model request for the block");
+    assert!(
+        requests[0].to_string().contains("paste line three"),
+        "the model sees the last line of the block"
+    );
+}
+
+/// `/revert` on a console: the last prompt is back in the editor, so sending it again starts the branch before its
+/// answer. The model's request carries the prompt and not the reverted answer.
+#[test]
+fn revert_puts_the_last_prompt_back_and_the_resent_prompt_leaves_its_answer_out() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![
+        Reply::Text("revert first answer".into()),
+        Reply::Text("revert second answer".into()),
+    ]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("revert first question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "revert first answer"));
+
+    engine.console.type_keys("/revert", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    thread::sleep(Duration::from_secs(2));
+    // The editor holds the prompt again: sending it (Enter) is the resend.
+    submit(&engine.console);
+    wait_until("the resent prompt's answer", &engine, || {
+        answered(&agent, "revert second answer")
+    });
+
+    let requests = engine.mock.requests();
+    assert_eq!(requests.len(), 2, "one request for each send");
+    let resent = requests[1].to_string();
+    assert!(
+        resent.contains("revert first question"),
+        "the resent prompt is in the request: {resent:.300}"
+    );
+    assert!(
+        !resent.contains("revert first answer"),
+        "the reverted answer is not in the request: {resent:.300}"
+    );
+}
+
+/// `/resume <id>` of a session another folder records, in a console: the running engine moves into that folder and the
+/// next answer sees the session's earlier turn; the turn is saved in the same session file.
+#[test]
+fn resume_of_a_session_of_another_folder_continues_it_there() {
+    let _console = console_lock();
+    let mut engine = Engine::start(vec![
+        Reply::Text("folder a answer".into()),
+        Reply::Text("folder b answer".into()),
+    ]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("folder a question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "folder a answer"));
+
+    // The first engine stops; a second one starts in another folder on the same agent dir.
+    engine.stop();
+    let folder_b = engine.root().join("work-b");
+    fs::create_dir_all(&folder_b).unwrap();
+    engine.child = spawn(&engine_exe(), engine.root(), &folder_b);
+
+    // The panel opens with this folder's sessions (none here); Tab moves to the machine's, where the session is, and
+    // Enter opens its row.
+    engine.console.type_keys("/resume", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    thread::sleep(Duration::from_secs(2));
+    engine.console.write_keys("\t").unwrap();
+    thread::sleep(Duration::from_secs(1));
+    submit(&engine.console);
+    thread::sleep(Duration::from_secs(3));
+    engine.console.type_keys("folder b question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the answer in the other folder", &engine, || {
+        answered(&agent, "folder b answer")
+    });
+
+    let requests = engine.mock.requests();
+    let last = requests.last().map_or_else(String::new, Value::to_string);
+    assert!(
+        last.contains("folder a answer"),
+        "the answer sees the session's earlier turn: {last:.300}"
+    );
+    let mut files = Vec::new();
+    collect_jsonl(&agent.join("sessions"), &mut files);
+    assert_eq!(files.len(), 1, "the turn is saved in the session's own file: {files:?}");
+    assert!(user_messages(&agent).iter().any(|t| t.contains("folder b question")));
+}
