@@ -1,0 +1,60 @@
+name: zip matrix (the signed release zip)
+# A ci/ branch only: the Windows console and ConPTY tests run against the release zip itself, not a build of the tree.
+on:
+  push:
+    branches: ["ci/zip-matrix-**"]
+permissions:
+  contents: read
+jobs:
+  zip-matrix:
+    name: console and ConPTY tests against the signed release zip
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the release zip and its checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.2.8 -R y0c0ms/spidair -p SHA384SUMS -p SHA384SUMS.mldsa -p spidair-0.2.8-x86_64-pc-windows-gnu.zip -D $env:RUNNER_TEMP\zip
+          Expand-Archive -Path "$env:RUNNER_TEMP\zip\spidair-0.2.8-x86_64-pc-windows-gnu.zip" -DestinationPath "$env:RUNNER_TEMP\zip\unpacked"
+      - name: the zip is the signed release (SHA-384 and attestation)
+        working-directory: ${{ runner.temp }}/zip
+        run: |
+          grep 'spidair-0.2.8-x86_64-pc-windows-gnu.zip' SHA384SUMS > one.sum
+          sha384sum -c one.sum
+          gh attestation verify spidair-0.2.8-x86_64-pc-windows-gnu.zip -R y0c0ms/spidair
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+      - name: the released binary names its version
+        working-directory: ${{ runner.temp }}/zip/unpacked
+        run: |
+          ./spidair.exe --version
+          ./spidair.exe --version | grep -q '^spidair 0.2.8 ('
+      - name: console and ConPTY tests against the zip's binary
+        working-directory: engine
+        env:
+          # engine_exe() takes this path first: the tests start the zip's spidair.exe, not the one cargo builds.
+          NEXTEST_BIN_EXE_spidair: ${{ runner.temp }}/zip/unpacked/spidair.exe
+        run: |
+          cargo test --locked -p spidair --features gemini --test it -- --test-threads=1 windows_conpty windows_console
