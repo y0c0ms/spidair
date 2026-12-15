@@ -282,12 +282,16 @@ impl Controls {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
         };
+        // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
+        let queued = self.take_queued();
         self.settle().await;
-        let Some(text) = self.navigate_to(shared, id) else {
-            return;
-        };
-        self.ui.send(UiRequest::PrefillEditor(text)).ok();
-        self.notify("Navigated to selected point.".into(), Level::Info);
+        match self.navigate_to(shared, id) {
+            Some(text) => {
+                self.prefill_editor(Some(prompt_text(&text)), queued);
+                self.notify("Navigated to selected point.".into(), Level::Info);
+            }
+            None => self.prefill_editor(None, queued),
+        }
     }
 
     /// `/revert`: a running turn is aborted first, as Esc aborts it (and a running loop is paused, as Esc pauses it).
@@ -300,28 +304,56 @@ impl Controls {
         if !self.agent.is_idle() {
             loop_host::pause(self);
         }
+        // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
+        let queued = self.take_queued();
         self.settle().await;
         let newest = match lock(shared).user_messages() {
             Ok(users) => users.into_iter().next(),
-            Err(e) => return self.notify(format!("Revert not done: {e}"), Level::Error),
+            Err(e) => {
+                self.prefill_editor(None, queued);
+                return self.notify(format!("Revert not done: {e}"), Level::Error);
+            }
         };
         let Some(user) = newest else {
+            self.prefill_editor(None, queued);
             return self.notify("Nothing to revert.".into(), Level::Info);
         };
         let prompt = prompt_text(&user.text);
         let changed_files = self
             .rewind
             .as_ref()
-            .is_some_and(|rewind| rewind.prompt_changed_files(prompt));
+            .is_some_and(|rewind| rewind.entry_changed_files(&user.id));
         if self.navigate_to(shared, &user.id).is_none() {
-            return;
+            return self.prefill_editor(None, queued);
         }
-        self.ui.send(UiRequest::PrefillEditor(prompt.to_owned())).ok();
+        self.prefill_editor(Some(prompt), queued);
         let mut notice = "Reverted to before your last prompt: its text is in the editor.".to_owned();
         if changed_files {
             notice.push_str(" Files the agent changed are not restored: /rewind does that.");
         }
         self.notify(notice, Level::Info);
+    }
+
+    /// Puts `head` (the prompt the command restores, if any) and the queued messages in the editor, a blank line between
+    /// them. The queued messages were taken out of the queue, so they are sent only when the operator sends them; a
+    /// notice says how many moved.
+    fn prefill_editor(&self, head: Option<&str>, queued: Vec<String>) {
+        let moved = queued.len();
+        let text = head
+            .into_iter()
+            .map(str::to_owned)
+            .chain(queued)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !text.is_empty() {
+            self.ui.send(UiRequest::PrefillEditor(text)).ok();
+        }
+        match moved {
+            0 => {}
+            1 => self.notify("1 queued message moved to the editor".into(), Level::Info),
+            n => self.notify(format!("{n} queued messages moved to the editor"), Level::Info),
+        }
     }
 
     /// Moves the branch to before user message `id` and shows the conversation there. Returns the message's text as

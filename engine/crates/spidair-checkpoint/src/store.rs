@@ -35,6 +35,10 @@ pub(crate) struct Turn {
     pub started_at: String,
     pub finished: bool,
     pub files: BTreeMap<String, Entry>,
+    /// The session entry of the prompt's user message, once the run saved it (see [`Checkpoints::tag_open_turn`]).
+    /// Absent in manifests written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// A turn as `/rewind` lists it.
@@ -48,6 +52,8 @@ pub struct TurnInfo {
     pub started_at: String,
     /// The files the turn touched, as keys.
     pub files: Vec<String>,
+    /// The session entry of the turn's prompt, when the run recorded it (see [`Checkpoints::tag_open_turn`]).
+    pub entry: Option<String>,
 }
 
 /// What a restore did. Nothing is written when `conflicts` is not empty and the restore was not forced.
@@ -95,9 +101,23 @@ impl Checkpoints {
             started_at: now_iso(),
             finished: false,
             files: BTreeMap::new(),
+            entry: None,
         });
         self.save_last()?;
         Ok(id)
+    }
+
+    /// Records the session entry of the open turn's prompt: its first user message. Later user messages of the same run
+    /// (steers) keep the first. A no-op when no turn is open.
+    pub fn tag_open_turn(&mut self, entry: &str) -> Result<()> {
+        let Some(idx) = self.open_index() else {
+            return Ok(());
+        };
+        if self.turns[idx].entry.is_none() {
+            self.turns[idx].entry = Some(entry.to_owned());
+            self.save_last()?;
+        }
+        Ok(())
     }
 
     /// Keeps the content of `path` before the open turn's first touch of it. Later touches in the same turn change
@@ -145,6 +165,7 @@ impl Checkpoints {
                 prompt: t.prompt.clone(),
                 started_at: t.started_at.clone(),
                 files: t.files.keys().cloned().collect(),
+                entry: t.entry.clone(),
             })
             .collect()
     }

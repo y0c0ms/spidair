@@ -437,3 +437,31 @@ fn a_turns_path_that_is_not_a_directory_fails_the_open() {
     fs::write(checkpoints.join("turns"), "not a directory").expect("write");
     assert!(Checkpoints::open(fx.session.path(), fx.root()).is_err());
 }
+
+#[test]
+fn a_turn_keeps_the_entry_of_its_prompt_across_a_reopen_and_a_steer_does_not_replace_it() {
+    let fx = Fixture::new();
+    let mut cp = fx.open();
+    cp.begin_turn("prompt").expect("begin");
+    cp.tag_open_turn("entry-1").expect("tag");
+    cp.tag_open_turn("entry-2").expect("a steer's entry");
+    fx.edit(&mut cp, "a.txt", "changed");
+    cp.finish_turn().expect("finish");
+    drop(cp);
+
+    let reopened = fx.open();
+    let turns = reopened.list();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].entry.as_deref(), Some("entry-1"));
+    assert_eq!(turns[0].files, ["a.txt"]);
+}
+
+#[test]
+fn tagging_with_no_open_turn_changes_nothing() {
+    let fx = Fixture::new();
+    let mut cp = fx.open();
+    cp.begin_turn("done").expect("begin");
+    cp.finish_turn().expect("finish");
+    cp.tag_open_turn("late").expect("a no-op");
+    assert_eq!(cp.list()[0].entry, None);
+}

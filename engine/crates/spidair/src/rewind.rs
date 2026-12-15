@@ -44,14 +44,18 @@ impl Rewind {
         lock(&self.store).finish_turn()
     }
 
-    /// Whether the newest turn that `prompt` started changed files (the turn is found by its prompt's preview, as
-    /// [`Rewind::begin_turn`] recorded it).
-    pub fn prompt_changed_files(&self, prompt: &str) -> bool {
-        let prompt = preview(prompt);
+    /// Records the session entry of the open turn's prompt (the run's first user message).
+    pub fn tag_turn(&self, entry: &str) -> spidair_checkpoint::Result<()> {
+        lock(&self.store).tag_open_turn(entry)
+    }
+
+    /// Whether the turn that the session entry `entry` started changed files. A turn recorded before entries were
+    /// kept has no entry, so it is never found: the answer is then no.
+    pub fn entry_changed_files(&self, entry: &str) -> bool {
         lock(&self.store)
             .list()
             .iter()
-            .find(|turn| turn.prompt == prompt)
+            .find(|turn| turn.entry.as_deref() == Some(entry))
             .is_some_and(|turn| !turn.files.is_empty())
     }
 }
