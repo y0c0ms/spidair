@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use spidair_types::ids::{now_iso, now_ms};
-use spidair_types::{ThinkingLevel, log_line};
+use spidair_types::{ThinkingLevel, ToolOutput, log_line};
 use tokio::sync::watch;
 
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
@@ -23,6 +23,10 @@ use spidair_budget::Limits;
 struct Entry {
     node: RunNode,
     remote: Vec<RunNode>,
+    /// The session the run was launched from (see [`Registry::set_session`]).
+    parent_session: Option<String>,
+    /// Whether the run's result has reached its session (see [`Registry::expect_delivery`]).
+    delivered: bool,
 }
 
 /// The file of a run's node and owner: `runs_dir/<id>/run.json`. A run whose owner is gone is adopted at startup.
@@ -56,17 +60,26 @@ impl Owner {
     }
 }
 
-/// What `run.json` holds: the run's node and its owner.
+/// What `run.json` holds: the run's node, its owner, the session it was launched from and whether its result was
+/// delivered. A record without `parent_session` predates sessions: no session takes its result.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     owner: Owner,
     node: RunNode,
+    #[serde(default)]
+    parent_session: Option<String>,
+    #[serde(default)]
+    delivered: bool,
 }
 
 /// Registry of the runs started by this process; the source of the run tree.
 pub struct Registry {
     runs_dir: PathBuf,
     runs: Mutex<HashMap<RunId, Entry>>,
+    /// The session the runs this process starts belong to.
+    session: Mutex<Option<String>>,
+    /// The background jobs whose results are the results of runs: job id → those runs.
+    jobs: Mutex<HashMap<String, Vec<RunId>>>,
     changes: watch::Sender<u64>,
 }
 
@@ -76,8 +89,15 @@ impl Registry {
         Arc::new(Registry {
             runs_dir,
             runs: Mutex::new(HashMap::new()),
+            session: Mutex::new(None),
+            jobs: Mutex::new(HashMap::new()),
             changes: watch::channel(0).0,
         })
+    }
+
+    /// Sets the session the runs started from now on belong to; their results are delivered to that session only.
+    pub fn set_session(&self, session: Option<String>) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
     }
 
     /// Registers a new queued run and creates its directory; the task is cut to its first line, at most 200 chars.
@@ -128,11 +148,20 @@ impl Registry {
             question: None,
             children: Vec::new(),
         };
+        let parent_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let entry = Entry {
             node: node.clone(),
             remote: Vec::new(),
+            parent_session: parent_session.clone(),
+            delivered: true,
         };
-        write_record(&dir, Owner::current(), &node)?;
+        let record = Record {
+            owner: Owner::current(),
+            node: node.clone(),
+            parent_session,
+            delivered: true,
+        };
+        write_record(&dir, &record)?;
         self.lock().insert(id, entry);
         self.bump();
         Ok(node)
@@ -157,12 +186,20 @@ impl Registry {
 
     /// Writes the run's record (its node and this process as owner), so its spend and allocation survive a restart.
     fn persist(&self, id: &str) -> Result<()> {
-        let node = self
-            .lock()
+        write_record(&self.runs_dir.join(id), &self.record_of(id)?)
+    }
+
+    /// The run's record as this process holds it, owned by this process.
+    fn record_of(&self, id: &str) -> Result<Record> {
+        self.lock()
             .get(id)
-            .map(|e| e.node.clone())
-            .ok_or_else(|| Error::UnknownRun(id.into()))?;
-        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+            .map(|e| Record {
+                owner: Owner::current(),
+                node: e.node.clone(),
+                parent_session: e.parent_session.clone(),
+                delivered: e.delivered,
+            })
+            .ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
     /// Sets the status; a final status records the end time, any status but `Waiting` clears the open question.
@@ -237,12 +274,87 @@ impl Registry {
     /// Makes this process the owner of run `id` (a reply revives the run here), so a later process does not adopt it as
     /// an orphan while this one runs it.
     pub fn claim(&self, id: &str) -> Result<()> {
-        let node = self
+        write_record(&self.runs_dir.join(id), &self.record_of(id)?)
+    }
+
+    /// Makes runs `ids` the runs of background job `job_id`, which is about to start: the runs are not delivered until the
+    /// job's result reaches the conversation (see [`Registry::mark_delivered`]), so a start before that delivers them (see
+    /// [`Registry::undelivered`]). A failed write is logged: the run is then delivered at most once more.
+    pub fn expect_delivery(&self, ids: &[RunId], job_id: &str) {
+        for id in ids {
+            if let Err(e) = self.update(id, |e| e.delivered = false).and_then(|()| self.persist(id)) {
+                log_line(&format!("could not record run {id} as undelivered: {e}"));
+            }
+        }
+        self.jobs
             .lock()
-            .get(id)
-            .map(|e| e.node.clone())
-            .ok_or_else(|| Error::UnknownRun(id.into()))?;
-        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(job_id.to_owned(), ids.to_vec());
+    }
+
+    /// Records that the result of job `job_id` reached the conversation: its runs are delivered. A job no run was made
+    /// for (a `bash` job, say) is ignored.
+    pub fn mark_delivered(&self, job_id: &str) {
+        let ids = self.jobs.lock().unwrap_or_else(PoisonError::into_inner).remove(job_id);
+        for id in ids.iter().flatten() {
+            if let Err(e) = self.update(id, |e| e.delivered = true).and_then(|()| self.persist(id)) {
+                log_line(&format!("could not record run {id} as delivered: {e}"));
+            }
+        }
+    }
+
+    /// The finished runs of `session` whose result no job delivered: an earlier process of the session launched them and
+    /// ended before the result reached the conversation. Each is loaded as a run of this process, under the job id that is
+    /// its own id, with the result to deliver (a failed run's is an error). A final output is required; a run whose owner
+    /// is another live process is left to it.
+    pub fn undelivered(&self, session: &str) -> Vec<(RunNode, ToolOutput)> {
+        let Ok(entries) = std::fs::read_dir(&self.runs_dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Some(record) = read_record(&dir) else {
+                continue;
+            };
+            let id = record.node.id.clone();
+            let other_live_owner = record.owner.alive() && record.owner.pid != std::process::id();
+            if record.parent_session.as_deref() != Some(session)
+                || record.delivered
+                || other_live_owner
+                || entry.file_name().to_str() != Some(id.as_str())
+                || self.lock().contains_key(&id)
+            {
+                continue;
+            }
+            let output = std::fs::read_to_string(dir.join(OUTPUT_FILE)).unwrap_or_default();
+            let Some(status) = last_section_status(&output).filter(|s| s.is_final()) else {
+                continue;
+            };
+            let text = last_section_text(&output);
+            let result = if status == RunStatus::Failed {
+                ToolOutput::error(text)
+            } else {
+                ToolOutput::text(text)
+            };
+            let node = record.node;
+            self.lock().insert(
+                id.clone(),
+                Entry {
+                    node: node.clone(),
+                    remote: Vec::new(),
+                    parent_session: record.parent_session,
+                    delivered: false,
+                },
+            );
+            self.jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), vec![id]);
+            found.push((node, result));
+        }
+        self.bump();
+        found
     }
 
     /// Adopts the runs whose owner process is gone (a crash, a kill, a power cut). A run with no final output (`done`,
@@ -266,10 +378,7 @@ impl Registry {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
-            let Some(record) = std::fs::read_to_string(dir.join(RECORD_FILE))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Record>(&text).ok())
-            else {
+            let Some(record) = read_record(&dir) else {
                 continue;
             };
             let predecessor = restarted && record.owner.pid == std::process::id();
@@ -306,6 +415,8 @@ impl Registry {
                 Entry {
                     node,
                     remote: Vec::new(),
+                    parent_session: record.parent_session,
+                    delivered: record.delivered,
                 },
             );
         }
@@ -373,15 +484,18 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-/// Writes `node` and its owner to the run's record file in `dir`.
-fn write_record(dir: &Path, owner: Owner, node: &RunNode) -> Result<()> {
-    let record = Record {
-        owner,
-        node: node.clone(),
-    };
-    let text = serde_json::to_string(&record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+/// Writes `record` to the run's record file in `dir`.
+fn write_record(dir: &Path, record: &Record) -> Result<()> {
+    let text = serde_json::to_string(record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
     std::fs::write(dir.join(RECORD_FILE), text)?;
     Ok(())
+}
+
+/// The record of the run in `dir`, `None` when it is missing or unreadable.
+fn read_record(dir: &Path) -> Option<Record> {
+    std::fs::read_to_string(dir.join(RECORD_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Record>(&text).ok())
 }
 
 /// Appends a section `## <status> <timestamp>` with `text` to an output file.
@@ -400,11 +514,23 @@ fn append_section(path: &Path, status: RunStatus, text: &str) -> Result<()> {
 /// The status named by the last section header of an output file. A line of the report that starts with `## ` is a
 /// header only when it names a status and has a timestamp after it.
 fn last_section_status(output: &str) -> Option<RunStatus> {
-    output.lines().rev().find_map(|line| {
-        let mut words = line.strip_prefix("## ")?.split_whitespace();
-        let status = status_from_name(words.next()?)?;
-        words.next().is_some().then_some(status)
-    })
+    output.lines().rev().find_map(section_status)
+}
+
+/// The status a section header line names, `None` for any other line.
+fn section_status(line: &str) -> Option<RunStatus> {
+    let mut words = line.strip_prefix("## ")?.split_whitespace();
+    let status = status_from_name(words.next()?)?;
+    words.next().is_some().then_some(status)
+}
+
+/// The text under the last section header of an output file, trimmed: the run's last report.
+fn last_section_text(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let Some(header) = lines.iter().rposition(|line| section_status(line).is_some()) else {
+        return String::new();
+    };
+    lines[header + 1..].join("\n").trim().to_owned()
 }
 
 fn status_from_name(name: &str) -> Option<RunStatus> {
@@ -576,6 +702,74 @@ mod tests {
         assert_eq!(again.get(&node.id).unwrap().status, RunStatus::Interrupted);
         let output = std::fs::read_to_string(&node.output).unwrap();
         assert_eq!(output.matches("## interrupted ").count(), 1, "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_run_is_delivered_once_to_its_session_at_the_next_start() {
+        let (dir, r) = reg();
+        r.set_session(Some("sess-a".into()));
+        let node = add(&r, None, "worker");
+        r.expect_delivery(std::slice::from_ref(&node.id), "job-1");
+        r.write_output(&node.id, RunStatus::Done, "the report").unwrap();
+        r.set_status(&node.id, RunStatus::Done).unwrap();
+        // The engine ends before the result reaches the conversation.
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        let fresh = Registry::new(runs.clone());
+        fresh.adopt_orphans();
+        assert!(fresh.get(&node.id).is_none(), "a finished run is not adopted");
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-b").len(), 0);
+        let found = fresh.undelivered("sess-a");
+        assert_eq!(found.len(), 1);
+        let (run, result) = &found[0];
+        assert_eq!(run.id, node.id);
+        assert_eq!(spidair_types::blocks_text(&result.content), "the report");
+        assert!(!result.is_error);
+        assert_eq!(fresh.undelivered("sess-a").len(), 0, "loaded once");
+        // Until the job's result reaches the conversation, the next start delivers it again.
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-a").len(), 1);
+        fresh.mark_delivered(&node.id);
+        assert!(
+            Registry::new(runs).undelivered("sess-a").is_empty(),
+            "delivered: not again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_with_no_session_or_an_old_record_is_delivered_to_no_session() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        r.write_output(&node.id, RunStatus::Done, "report").unwrap();
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-a").len(), 0);
+        // A record that predates `parent_session` and `delivered`, of a run that had a session.
+        r.set_session(Some("sess-a".into()));
+        let older = add(&r, None, "worker");
+        r.write_output(&older.id, RunStatus::Done, "old report").unwrap();
+        owned_by(&r, &older.id, dead_pid());
+        let path = runs.join(&older.id).join(RECORD_FILE);
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| k == "owner" || k == "node");
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert_eq!(Registry::new(runs).undelivered("sess-a").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_run_of_another_live_process_is_left_to_it() {
+        let (dir, r) = reg();
+        r.set_session(Some("sess-a".into()));
+        let node = add(&r, None, "worker");
+        r.write_output(&node.id, RunStatus::Done, "report").unwrap();
+        // pid 1 is alive and is not this process.
+        owned_by(&r, &node.id, 1);
+        assert_eq!(Registry::new(dir.path().join("runs")).undelivered("sess-a").len(), 0);
     }
 
     fn reg() -> (tempfile::TempDir, Arc<Registry>) {

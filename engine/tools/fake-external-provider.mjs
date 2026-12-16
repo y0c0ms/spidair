@@ -3,7 +3,8 @@
 // lines. It echoes the last user message, calls tools on request and fakes a sign-in. Node built-ins only.
 //
 // Prompts: "call <tool> <json>" streams a tool call; "fail" ends with an error; "slow" streams 50 deltas, 100 ms
-// apart (until cancelled); "crash" exits with code 3 after one delta; anything else is echoed.
+// apart (until cancelled); "silent" sends nothing after its start until cancelled; "crash" exits with code 3 after one
+// delta; anything else is echoed.
 // Env: FAKE_PROVIDER_NAME (hello name, default "fake"), FAKE_PROVIDER_LOG (file; one "<type> <id|requestId>" line
 // per received message).
 import { appendFileSync } from 'node:fs';
@@ -76,6 +77,10 @@ async function stream(msg) {
   if (word === 'fail') {
     ev({ type: 'text_delta', contentIndex: index, delta: 'partial' });
     return ev({ type: 'error', message: 'fake failure', retryable: false });
+  }
+  if (word === 'silent') {
+    while (!cancelled.has(rid)) await sleep(50);
+    return;
   }
   if (word === 'crash') {
     ev({ type: 'text_delta', contentIndex: index, delta: 'about to crash' });

@@ -53,7 +53,11 @@ impl Sink {
             && let Err(e) = save_event(session, event)
         {
             crate::ext_host::log_line(&format!("session not saved: {e}"));
-            self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
+            if crate::setup::session_detached(session) {
+                self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
+            } else {
+                self.renderer.note(&format!("{e}; this message was not saved."));
+            }
         }
         self.renderer.event(event);
         if let Some(ext) = self.ext.clone() {
@@ -222,7 +226,7 @@ impl App {
                 notify: Some(stderr_notifier()),
             },
         )?;
-        subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
+        subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);

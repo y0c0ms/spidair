@@ -179,7 +179,7 @@ fn select_tools(only: Option<&[String]>, extra: Vec<Arc<dyn Tool>>) -> Result<Ve
 /// subagent child, a lead's worker, `-p` — cannot record a task list, and the Todo tab of the session that spawned it
 /// has nothing to show. The four file, shell and edit tools stay first, so a caller reading this order sees the same
 /// prefix it always did.
-pub(crate) const HEADLESS_TOOLS: [&str; 5] = ["read", "bash", "edit", "write", "todo"];
+pub(crate) const HEADLESS_TOOLS: [&str; 6] = ["read", "bash", "edit", "write", "todo", "usage"];
 
 /// Keeps the headless tools of `tools` (see [`HEADLESS_TOOLS`]) and `propose_plan` when `plan_on`; the rest are dropped
 /// before the agent, the registry and the prompt see them. Interactive runs do not call this.
@@ -745,6 +745,11 @@ pub(crate) fn build_with(
     });
     extra.push(Arc::clone(&wiring.propose));
     spidair_types::startup_mark("wiring");
+    // The usage service answers `usage-wait` and now also backs the `usage` tool: the model reads the same report
+    // `/usage` shows (the view itself stays the user's).
+    let usage_service =
+        usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?;
+    extra.push(Arc::new(crate::usage_tool::UsageTool::new(Arc::clone(&usage_service))));
     let tools = select_tools(args.tools.as_deref(), extra)?;
     // The headless profile offers only its tools and loads no registry (Node: lazy tools are not loaded there).
     let headless = prompt::is_headless(config.profile().as_deref());
@@ -790,9 +795,7 @@ pub(crate) fn build_with(
         cache_options(config.dir().path(), cache.clone(), links.bust.clone()),
     )?;
     let mut cfg = AgentConfig::new(provider, resolved.model.clone());
-    cfg.usage_source = Some(Arc::new(usage_host::Windows(
-        usage_host::service(config.dir().path()).map_err(|e| Error::Config(format!("http client: {e}")))?,
-    )));
+    cfg.usage_source = Some(Arc::new(usage_host::Windows(usage_service)));
     let base = BasePrompt {
         names: names.iter().map(|name| (*name).to_owned()).collect(),
         headless,
@@ -1140,7 +1143,7 @@ mod tests {
     fn headless_offers_exactly_read_bash_edit_write() {
         let (built, _dir) = built_for(Some("headless"), &["--no-session", "-p", "hi"]);
         // `todo` rides along: a headless run keeps its task list, so its parent's Todo tab has something to show.
-        assert_eq!(offered(&built), ["read", "bash", "edit", "write", "todo"]);
+        assert_eq!(offered(&built), ["read", "bash", "edit", "write", "todo", "usage"]);
         let cfg = built.agent.config();
         assert!(cfg.lazy_tools.is_none(), "no lazy registry in headless");
         assert!(!cfg.job_tool, "no job tool in headless");
@@ -1158,7 +1161,7 @@ mod tests {
         let args = ["-p", "hi", session[0].as_str(), session[1].as_str()];
         let (built, _dir) = built_for(Some("headless"), &args);
         // `todo` stays (a headless run records its own task list); `recall` does not (it is an interactive tool).
-        assert_eq!(offered(&built), ["read", "bash", "edit", "write", "todo"]);
+        assert_eq!(offered(&built), ["read", "bash", "edit", "write", "todo", "usage"]);
         assert!(
             built.agent.config().compaction.is_some(),
             "the headless guard runs with a session"
@@ -1179,7 +1182,10 @@ mod tests {
         let (off, _dir) = built_for(Some("headless"), &["--no-session", "-p", "hi"]);
         assert!(!offered(&off).contains(&spidair_plan::PROPOSE_PLAN.to_owned()));
         let (on, _dir) = built_for(Some("headless"), &["--no-session", "-p", "hi", "--plan"]);
-        assert_eq!(offered(&on), ["read", "bash", "edit", "write", "todo", "propose_plan"]);
+        assert_eq!(
+            offered(&on),
+            ["read", "bash", "edit", "write", "todo", "usage", "propose_plan"]
+        );
     }
 
     #[test]

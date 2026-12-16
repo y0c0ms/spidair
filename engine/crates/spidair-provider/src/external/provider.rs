@@ -264,7 +264,16 @@ impl ExternalProvider {
             prog.shared.send(&json!({"type": "cancel", "requestId": rid}));
             return;
         }
-        forward(&prog.shared, &rid, rx, &mut acc, &cancel, &tx).await;
+        forward(
+            &prog.shared,
+            &rid,
+            rx,
+            &mut acc,
+            &cancel,
+            &tx,
+            self.inner.spec.idle_timeout,
+        )
+        .await;
     }
 }
 
@@ -272,7 +281,12 @@ fn aborted(acc: &AssistantAccumulator) -> AssistantEvent {
     terminal(acc, StopReason::Aborted, Some("Request was aborted".into()), false)
 }
 
-/// Passes the events of stream `rid` on until the terminal one; cancellation and a lost program end it too.
+/// Passes the events of stream `rid` on until the terminal one; cancellation, a lost program, and a program that
+/// sends nothing for `idle` end it too (the last one as a retryable stall, after a `cancel` to the program).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stream's inputs; idle is the one the timeout needs"
+)]
 async fn forward(
     shared: &Shared,
     rid: &str,
@@ -280,6 +294,7 @@ async fn forward(
     acc: &mut AssistantAccumulator,
     cancel: &CancelToken,
     tx: &mpsc::Sender<AssistantEvent>,
+    idle: Duration,
 ) {
     let cancel_line = json!({"type": "cancel", "requestId": rid});
     loop {
@@ -289,7 +304,16 @@ async fn forward(
                 let _ = tx.send(aborted(acc)).await;
                 return;
             }
-            raw = rx.recv() => raw,
+            raw = tokio::time::timeout(idle, rx.recv()) => raw,
+        };
+        let Ok(raw) = raw else {
+            shared.send(&cancel_line);
+            let text = format!(
+                "Connection stalled: the program sent nothing for {} s",
+                idle.as_secs_f64()
+            );
+            let _ = tx.send(terminal(acc, StopReason::Error, Some(text), true)).await;
+            return;
         };
         let Some(raw) = raw else {
             let text = error_text(&shared.exited_error(true));

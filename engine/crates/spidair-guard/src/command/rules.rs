@@ -42,6 +42,7 @@ shell.too-deep: The command nests shells too deeply to be checked. Flatten it.
 input.malformed: The call has no command or path string and cannot be checked. Send it as a string.
 test.unfiltered-suite: Running a whole test suite with no file, name or pattern can outlast the time limit. Run only the related tests: a file path or a name filter, for example 'npx vitest run path/to/file.test.ts' or 'cargo test <name>'.
 secret.file: The call reads a file that holds secrets. Ask the user for the non-secret part you need.
+secret.unresolved-upload: The upload names a file only known at run time, so the guard cannot see what leaves. Name the file literally, for example curl -d @notes.md.
 secret.dump-environment: Dumping the environment shows secret values. List names: env | cut -d= -f1
 ";
 

@@ -420,6 +420,7 @@ impl SubagentTool {
             .filter_map(|id| runner.registry().get(id))
             .map(|node| node.session_file())
             .collect();
+        runner.registry().expect_delivery(&plan.launched, &job.id);
         tokio::spawn(async move {
             let out = finish(runner, plan, Arc::default(), completer.cancel.clone()).await;
             completer.complete(out);
@@ -873,6 +874,7 @@ async fn foreground(runner: Arc<Runner>, plan: Plan, ctx: ToolContext) -> ToolOu
                 .filter_map(|id| runner.registry().get(id))
                 .map(|node| node.session_file())
                 .collect();
+            runner.registry().expect_delivery(&runs, &job.id);
             tokio::spawn(async move {
                 completer.complete(work.await);
             });

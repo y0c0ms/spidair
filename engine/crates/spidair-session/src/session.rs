@@ -123,6 +123,20 @@ pub struct Session {
     hold: Option<File>,
     /// A write to the file failed (it was deleted or locked by another program): nothing more is written to it.
     detached: bool,
+    /// The identity of the file this handle indexed (see `same_file`). An append that finds another identity under the name
+    /// means the file was replaced, and the file is indexed again from its start. The handle is held for as long as the
+    /// session is open, so it is also what another program's replace or delete of the file meets.
+    file_id: Option<same_file::Handle>,
+}
+
+/// The identity of the file at `path` (`None` when it cannot be read).
+fn file_id_of(path: &Path) -> Option<same_file::Handle> {
+    same_file::Handle::from_path(path).ok()
+}
+
+/// The identity of the file `file` is open on (`file` itself is not consumed: the handle is made from a duplicate).
+fn file_id_of_open(file: &File) -> std::io::Result<same_file::Handle> {
+    same_file::Handle::from_file(file.try_clone()?)
 }
 
 /// Pi's directory for the sessions of `cwd`: `<agent_dir>/sessions/--<cwd with / \ : as ->--`.
@@ -272,6 +286,7 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: None,
             detached: false,
+            file_id: None,
         })
     }
 
@@ -292,6 +307,8 @@ impl Session {
             drop(claim);
         }
         let hold = lock::hold(path)?;
+        // Taken before the file is read: a replacement after this point is seen at the next append.
+        let file_id = file_id_of(path);
         let loaded = index::load(path);
         let exact = loaded.as_ref().is_some_and(|(_, exact)| *exact);
         let (mut header, mut records, mut garbage, mut unknown, from) = match loaded {
@@ -336,6 +353,7 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: Some(hold),
             detached: false,
+            file_id,
         };
         if let Some(leaf) = session.leaf_id().filter(|_| !session.leaf_reaches_root()) {
             log_line(&format!(
@@ -681,15 +699,18 @@ impl Session {
     fn append_to_file(&mut self, make: impl FnOnce(String, Option<String>, String) -> Entry) -> Result<String> {
         let mut file = open_session_file(&self.path)?;
         file.lock()?;
-        let written = self.catch_up(&mut file).and_then(|()| {
-            let (id, parent_id, timestamp) = self.ids();
-            // The entry may keep an id of its own (a branch copies entries): its id is the one to find in the file.
-            let entry = make(id, parent_id, timestamp);
-            let id = entry.id().to_owned();
-            let mut line = serde_json::to_vec(&entry)?;
-            line.push(b'\n');
-            self.write_to_file(&mut file, &id, &line)
-        });
+        let written = self
+            .rescan_if_replaced(&mut file)
+            .and_then(|()| self.catch_up(&mut file))
+            .and_then(|()| {
+                let (id, parent_id, timestamp) = self.ids();
+                // The entry may keep an id of its own (a branch copies entries): its id is the one to find in the file.
+                let entry = make(id, parent_id, timestamp);
+                let id = entry.id().to_owned();
+                let mut line = serde_json::to_vec(&entry)?;
+                line.push(b'\n');
+                self.write_to_file(&mut file, &id, &line)
+            });
         let unlocked = file.unlock();
         let id = written?;
         unlocked?;
@@ -737,6 +758,30 @@ impl Session {
         Ok(id.to_owned())
     }
 
+    /// Indexes the file again from its start when it is not the file this handle indexed: another program replaced it (a
+    /// rename over the name, a copy made again). The leaf stays on the entry it was on when that entry is in the file, and
+    /// otherwise moves to the file's last entry.
+    fn rescan_if_replaced(&mut self, file: &mut File) -> Result<()> {
+        let now = file_id_of_open(file)?;
+        if self.file_id.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let scan = index::scan_file(file, 0)?;
+        let leaf = self.leaf_id().map(str::to_owned);
+        self.records.clear();
+        self.by_id.clear();
+        self.leaf = None;
+        self.disk_len = 0;
+        self.garbage = 0;
+        self.unknown = 0;
+        self.absorb(scan, None)?;
+        self.leaf = leaf
+            .and_then(|id| self.by_id.get(&id).copied())
+            .or(self.records.len().checked_sub(1));
+        self.file_id = Some(now);
+        Ok(())
+    }
+
     /// Reads what other handles appended to the file since this one last read it. The leaf moves to the new last entry
     /// only when it was at the end: a branch of this handle stays where it is.
     fn catch_up(&mut self, file: &mut File) -> Result<()> {
@@ -777,19 +822,13 @@ impl Session {
     /// Creates the file with the pending lines.
     pub(crate) fn flush(&mut self) -> Result<()> {
         let hold = lock::hold(&self.path)?;
-        // The lines go to a temp file first and are linked to the session's name once whole: a kill in between leaves no
-        // file under the name, never an empty one or one with a torn header (which would not open again).
-        let temp = PathBuf::from(format!("{}.tmp", self.path.display()));
-        let _ = fs::remove_file(&temp);
-        {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-            file.write_all(&self.pending)?;
-            // Durable before it gets the name: after a power cut the name must never point at data that was not written.
-            file.sync_all()?;
-        }
-        let linked = fs::hard_link(&temp, &self.path);
-        let _ = fs::remove_file(&temp);
-        linked?;
+        write_new_file(&self.path, &self.pending).map_err(|e| {
+            Error::Session(format!(
+                "the session file {} could not be created: {e}",
+                self.path.display()
+            ))
+        })?;
+        self.file_id = file_id_of(&self.path);
         self.disk_len += self.pending.len() as u64;
         self.pending.clear();
         self.on_disk = true;
@@ -1027,6 +1066,87 @@ impl Session {
             model,
         })
     }
+}
+
+/// Creates the file `path` holding `bytes`, for a session's first write and an import. The bytes go to a temp file first,
+/// are synced, and are then hard-linked to `path`: a cut before the link leaves no file under the name, never an empty or
+/// torn one. Where the file system refuses hard links (FAT, some network mounts), the file is created under its name and
+/// synced instead, which a cut can leave torn: that is the fallback only. A file already at `path` is an error.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = temp_path(path);
+    let _ = fs::remove_file(&temp);
+    // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
+    // with access denied) is an error, never a file made under the name.
+    if let Err(e) = write_synced(&temp, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    let linked = hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    match linked {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            create_in_place(path, bytes)
+        }
+        other => other,
+    }
+}
+
+/// Replaces the session file `path` with `bytes`. `claim` is the exclusive claim on `path` (see [`crate::claim`]): no
+/// session has the file open while it is replaced. The new bytes go to a temp file, which is synced and then renamed over
+/// `path`. The index of `path` is removed first, so no index describes the old bytes after the rename.
+pub fn replace_session_file(_claim: &lock::Claim, path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = temp_path(path);
+    let _ = fs::remove_file(&temp);
+    let _ = fs::remove_file(index::index_path(path));
+    let replaced = write_synced(&temp, bytes).and_then(|()| spidair_types::replace_file(&temp, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    Ok(replaced?)
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
+/// A new file holding `bytes`, synced before it is closed.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    // Durable before it gets a name: after a power cut a name must never point at data that was not written.
+    file.sync_all()
+}
+
+/// The fallback of [`write_new_file`]: the file is created under `path` and synced. A write that fails midway leaves no
+/// partial file behind.
+fn create_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// `fs::hard_link`, refused when the test seam says so (see `LINKS_REFUSED`).
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    fs::hard_link(from, to)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, [`hard_link`] fails as a file system without hard links does (the seam of the fallback test).
+    static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Opens the session file for an append: read and append, so the handle that holds the lock can also read the file's
@@ -1914,6 +2034,80 @@ mod tests {
             session.pending, pending,
             "the failed line is dropped, the kept one stays"
         );
+    }
+
+    #[test]
+    fn a_failed_first_write_says_the_session_file_could_not_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        // A directory under the name: the link fails as the name is taken, and the session is kept (not detached).
+        fs::create_dir(&path).unwrap();
+        let error = session
+            .append_message(Message::User(UserMessage::new("lost")))
+            .unwrap_err();
+        assert!(error.to_string().contains("could not be created"), "{error}");
+        assert!(
+            !session.is_detached(),
+            "a failed first write is tried again, not detached"
+        );
+    }
+
+    #[test]
+    fn a_first_write_where_links_are_refused_still_creates_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        LINKS_REFUSED.with(|refused| refused.set(true));
+        let written = session.append_message(Message::User(UserMessage::new("first")));
+        LINKS_REFUSED.with(|refused| refused.set(false));
+        written.unwrap();
+        assert!(!session.is_detached());
+        assert_eq!(
+            Session::open(&path).unwrap().len(),
+            1,
+            "the file holds the first message"
+        );
+        assert!(!dir.path().join("session.jsonl.tmp").exists(), "no temp file is left");
+    }
+
+    // Unix only: a replace over the name is refused by Windows while this session holds the file's identity open.
+    #[cfg(unix)]
+    #[test]
+    fn an_append_after_the_file_was_replaced_rescans_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        // Another program writes a session of its own and renames it over this one's name.
+        let other_path = dir.path().join("other.jsonl");
+        let mut other = Session::create_at(&other_path, dir.path()).unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("replaced")))
+            .unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("replaced too")))
+            .unwrap();
+        drop(other);
+        fs::rename(&other_path, &path).unwrap();
+
+        session
+            .append_message(Message::User(UserMessage::new("after")))
+            .unwrap();
+        assert_eq!(session.len(), 3, "the handle indexes the file that is there now");
+        let texts: Vec<String> = session
+            .build_context()
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["replaced", "replaced too", "after"]);
     }
 
     #[test]

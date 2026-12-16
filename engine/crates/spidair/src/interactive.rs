@@ -63,7 +63,7 @@ use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
 use crate::setup::{Built, build_with, cache_options, register_llama_swap};
-use crate::subagents::{append_log, child_hook, on_screen, subagent_runner, subagent_settings_found};
+use crate::subagents::{append_log, child_hook, on_screen, serve_session, subagent_runner, subagent_settings_found};
 use crate::swarm_tool;
 use crate::usage_host;
 use crate::welcome_recent::{self, welcome_info};
@@ -274,6 +274,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
 
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
     runner.swarm_leads().store(leads, Ordering::SeqCst);
+    serve_session(Some(&runner), session.as_ref(), &agent);
     let scope = scope::initial(&config.settings().enabled_models, &config.available());
     let state = Arc::new(Mutex::new(Shared {
         footer,
@@ -955,6 +956,20 @@ impl Controls {
 /// Notice of the session commands when this run keeps no session file (`--no-session`).
 const NO_FILE: &str = "Not available: this run has no session file (--no-session).";
 
+/// `/import`: the sesync session at `path` is brought into the store and opened. What the import could not bring up to date
+/// is said first.
+async fn resume_import(controls: &Controls, path: &Path, tool: &str) {
+    match resume_host::import(&controls.agent_dir, &controls.cwd(), path, tool) {
+        Ok(imported) => {
+            if let Some(notice) = imported.notice {
+                controls.notify(notice, Level::Warning);
+            }
+            controls.open_session(&imported.path).await;
+        }
+        Err(e) => controls.notify(format!("Import failed: {e}"), Level::Error),
+    }
+}
+
 /// Carries out one UI command; false when the user quit.
 #[expect(
     clippy::too_many_lines,
@@ -1042,12 +1057,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             crate::resume_preview::spawn(path, tool, controls.ui.clone());
         }
         AppCommand::DeleteSesyncSession { path } => delete_sesync_session(controls, path),
-        AppCommand::ResumeImport { path, tool } => {
-            match resume_host::import(&controls.agent_dir, &controls.cwd(), &path, &tool) {
-                Ok(session) => controls.open_session(&session).await,
-                Err(e) => controls.notify(format!("Import failed: {e}"), Level::Error),
-            }
-        }
+        AppCommand::ResumeImport { path, tool } => resume_import(controls, &path, &tool).await,
         AppCommand::Tree => controls.tree_menu(),
         AppCommand::TreeTo(id) => controls.tree_to(&id).await,
         AppCommand::Revert => controls.revert().await,
@@ -2228,8 +2238,13 @@ mod tests {
         );
     }
 
+    /// The tests that move the process into another folder hold this, one at a time: the folder is the process's, so a test
+    /// running alongside reads the other test's folder.
+    static FOLDER_MOVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn resume_of_a_session_in_another_existing_folder_moves_the_run_there() {
+        let _moves = FOLDER_MOVES.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path().join("here");
         let there = dir.path().join("there");
@@ -2292,6 +2307,108 @@ mod tests {
             notices(&sent),
             [(format!("Resumed session in {}.", there.display()), Level::Info)]
         );
+    }
+
+    /// A sesync journal of a session that ran in `folder` (`imp-1`): one question and its answer, as sesync writes it.
+    fn journal_of(folder: &Path) -> String {
+        let cwd = serde_json::to_string(&folder.display().to_string()).expect("json");
+        format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"imp-1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":{cwd}}}\n",
+                "{{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+                "\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"from elsewhere\"}}]}}}}\n",
+                "{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2026-11-20T10:00:05.000Z\",",
+                "\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}],\"model\":\"m\"}}}}\n",
+            ),
+            cwd = cwd
+        )
+    }
+
+    /// The session `imp-1` of [`journal_of`], imported into the store of `dir` from `here`, with the controls of `here`.
+    fn imported_session_controls(dir: &Path, here: &Path, there: &Path) -> (Controls, UnboundedReceiver<UiRequest>) {
+        let source = dir.join("journal.jsonl");
+        std::fs::write(&source, journal_of(there)).unwrap();
+        resume_host::import(dir, here, &source, "journal").expect("imported");
+        let config = test_config(dir);
+        let here_session = Session::create(&config.sessions_dir(here).unwrap(), here).unwrap();
+        let (mut controls, ui, _tx, _commands) = session_controls(dir, Some(here_session));
+        controls.location = Arc::new(Mutex::new(Location {
+            cwd: here.to_path_buf(),
+            sessions_dir: config.sessions_dir(here).ok(),
+        }));
+        controls.config = Arc::clone(&config);
+        (controls, ui)
+    }
+
+    /// The next yes-or-no the UI is asked: its title and the channel its answer goes back on.
+    async fn next_confirm(ui: &mut UnboundedReceiver<UiRequest>) -> Option<(String, oneshot::Sender<bool>)> {
+        while let Some(request) = ui.recv().await {
+            if let UiRequest::ConfirmDefaultNo { title, reply, .. } = request {
+                return Some((title, reply));
+            }
+        }
+        None
+    }
+
+    /// Answers the next yes-or-no the UI is asked with `answer`; returns its title.
+    async fn answer_next_confirm(ui: &mut UnboundedReceiver<UiRequest>, answer: bool) -> String {
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), next_confirm(ui)).await;
+        let (title, reply) = asked.expect("the run asks before it moves").expect("the UI is open");
+        reply.send(answer).ok();
+        title
+    }
+
+    /// An imported session that names another folder asks before the run moves there: a no keeps the run here.
+    #[tokio::test]
+    async fn an_imported_session_naming_another_folder_asks_before_the_run_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (controls, mut ui) = imported_session_controls(dir.path(), &here, &there);
+
+        let (applied, title) = tokio::join!(
+            apply(&controls, AppCommand::Resume("imp-1".into())),
+            answer_next_confirm(&mut ui, false)
+        );
+        assert!(applied);
+        assert_eq!(title, "Move into the session's folder?");
+        assert_eq!(controls.cwd(), here, "the run stays in this folder");
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            "imp-1",
+            "the session opens here"
+        );
+        let stay = format!("The run stays in this folder; the session records {}.", there.display());
+        assert!(notices(&drain(&mut ui)).contains(&(stay, Level::Warning)));
+    }
+
+    /// The same session, with a yes: the run moves into the folder the session names.
+    #[tokio::test]
+    async fn an_imported_session_naming_another_folder_moves_the_run_when_the_operator_says_yes() {
+        let _moves = FOLDER_MOVES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (controls, mut ui) = imported_session_controls(dir.path(), &here, &there);
+        let before = std::env::current_dir().unwrap();
+
+        let (applied, _title) = tokio::join!(
+            apply(&controls, AppCommand::Resume("imp-1".into())),
+            answer_next_confirm(&mut ui, true)
+        );
+        let there_real = std::fs::canonicalize(&there).unwrap();
+        let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert!(applied);
+        assert_eq!(process_cwd, there_real, "the process runs in the session's folder");
+        assert_eq!(controls.cwd(), there);
+        // The fixture's model `m` is not in the catalogue, so the restore says so too: the resume notice is what is checked.
+        let resumed = (format!("Resumed session in {}.", there.display()), Level::Info);
+        assert!(notices(&drain(&mut ui)).contains(&resumed));
     }
 
     #[tokio::test]

@@ -42,7 +42,10 @@ pub use inbox::{
 };
 pub use lock::{Claim, claim, remove_lock_file};
 pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
-pub use session::{DETACHED_MESSAGE, NewCompaction, PathReader, Session, SessionInfo, default_session_dir};
+pub use session::{
+    DETACHED_MESSAGE, NewCompaction, PathReader, Session, SessionInfo, default_session_dir, replace_session_file,
+    write_new_file,
+};
 pub use session_id::new_session_id;
 pub use stats::SessionStats;
 pub use tree::UserEntry;

@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use spidair_session::Session;
+use spidair_session::{Entry, Session};
 use spidair_types::Result;
 
 use crate::args::Args;
@@ -45,6 +45,29 @@ pub(crate) fn folder_for(recorded: &str, current: &Path) -> Folder {
     } else {
         Folder::Enter(path)
     }
+}
+
+/// Whether `session` was brought over from another tool: sesync marks the assistant messages it converts (see
+/// `IMPORTED_FROM`). Only the path is read: the messages the session would show.
+pub(crate) fn brought_over(session: &Session) -> bool {
+    session.path_entries().is_ok_and(|entries| {
+        entries.iter().any(|entry| {
+            matches!(entry, Entry::Message(m) if matches!(&m.message, spidair_types::Message::Assistant(a) if a.is_imported()))
+        })
+    })
+}
+
+/// Why the run may not move into `folder` for a session brought over from another tool: the root of the file system and
+/// the home directory. `None` when it may move there.
+pub(crate) fn refused_folder(folder: &Path) -> Option<&'static str> {
+    let target = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    if target.parent().is_none() {
+        return Some("the root of the file system");
+    }
+    let get = |key: &str| std::env::var(key).ok();
+    let home = spidair_types::home::home_from(&get, cfg!(windows))?;
+    let home = fs::canonicalize(&home).unwrap_or(home);
+    (home == target).then_some("the home directory")
 }
 
 /// The line a run says when its session's folder does not exist here.
@@ -158,6 +181,21 @@ mod tests {
                 "{recorded} is not a folder here"
             );
         }
+    }
+
+    #[test]
+    fn the_root_and_the_home_directory_are_refused_for_an_imported_session() {
+        assert_eq!(refused_folder(Path::new("/")), Some("the root of the file system"));
+        let get = |key: &str| std::env::var(key).ok();
+        if let Some(home) = spidair_types::home::home_from(&get, cfg!(windows)) {
+            assert_eq!(refused_folder(&home), Some("the home directory"));
+        }
+        let work = tempfile::tempdir().unwrap();
+        assert_eq!(
+            refused_folder(work.path()),
+            None,
+            "an ordinary folder may be moved into"
+        );
     }
 
     #[test]

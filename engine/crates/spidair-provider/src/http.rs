@@ -22,7 +22,7 @@ pub const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
-/// Longest silence within a model response's body (no bytes for this long) before the request fails as stalled, for every
+/// Longest silence within a model response's body (no event for this long) before the request fails as stalled, for every
 /// provider; a retryable failure, as a dropped connection. `idleTimeoutSecs` in the provider's `compat` sets it.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// Longest wait for a cloud endpoint's response head. `responseTimeoutSecs` in the provider's `compat` sets it.
@@ -31,8 +31,8 @@ const CLOUD_RESPONSE_TIMEOUT: Duration = Duration::from_mins(5);
 /// long prefill come before the first byte.
 const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// The silence one model request may have: the wait for its response head, and the gap allowed between the bytes of
-/// its body (see [`StreamLimits::for_request`]).
+/// The silence one model request may have: the wait for its response head, the wait for the body's first event (the
+/// prefill), and the gap allowed between the body's events (see [`StreamLimits::for_request`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamLimits {
     pub(crate) head: Duration,
@@ -224,10 +224,13 @@ impl Fail {
         Self::new(message, retryable)
     }
 
-    /// No bytes for `idle`: a dropped connection, so the request may be sent again.
+    /// No progress for `idle`: a dropped connection, so the request may be sent again.
     fn stalled(idle: Duration) -> Self {
         Self::new(
-            format!("Connection stalled: no data from the server for {} s", idle.as_secs()),
+            format!(
+                "Connection stalled: no progress from the server for {} s",
+                idle.as_secs_f64()
+            ),
             true,
         )
     }
@@ -351,14 +354,23 @@ async fn stream(
     cx.emit(AssistantEvent::Start);
     flush(cx, tx).await?;
     let mut sse = SseDecoder::default();
+    // The deadline moves only when the handler emits an event: keep-alive comments and pings are bytes, not progress.
+    // Until the body's first event, the allowance is the head's (a long prefill is silent).
+    let mut progress = tokio::time::Instant::now();
+    let mut emitted = false;
     loop {
-        let chunk = match tokio::time::timeout(limits.idle, resp.chunk()).await {
+        let allowance = if emitted { limits.idle } else { limits.head };
+        let chunk = match tokio::time::timeout_at(progress + allowance, resp.chunk()).await {
             Ok(read) => read.map_err(|e| Fail::network(&e))?,
-            Err(_) => return Err(Some(Fail::stalled(limits.idle))),
+            Err(_) => return Err(Some(Fail::stalled(allowance))),
         };
         let Some(chunk) = chunk else { break };
         for ev in sse.push(&chunk) {
             handler.on_event(ev, cx).map_err(Fail::stream)?;
+            if !cx.out.is_empty() {
+                progress = tokio::time::Instant::now();
+                emitted = true;
+            }
             flush(cx, tx).await?;
         }
     }
@@ -1058,6 +1070,31 @@ mod stall_tests {
             "each gap is shorter than the idle limit, so the stream ends normally: {:?}",
             events.last()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_only_keep_alives_past_the_idle_limit_ends_as_a_retryable_stall() {
+        // The keep-alives go on for 50 s; the stall must end the stream within 5 s, while they still arrive.
+        let url = sse_server(
+            vec![": keep-alive\n\n"; 1000],
+            Duration::from_millis(50),
+            Duration::ZERO,
+        )
+        .await;
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_to_end(url, both(Duration::from_millis(400))),
+        )
+        .await
+        .expect("keep-alive comments are no progress, so the stall ends the stream while they still arrive");
+        match events.last() {
+            Some(AssistantEvent::Error { message, retryable, .. }) => {
+                assert!(retryable, "a stall may be sent again");
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.contains("stalled"), "the stall is named: {text}");
+            }
+            other => panic!("keep-alive comments are no progress; expected a stall, got {other:?}"),
+        }
     }
 
     #[tokio::test]

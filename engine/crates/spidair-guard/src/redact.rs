@@ -14,6 +14,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use crate::encodings::value_forms;
+use crate::gitleaks::{self, assigned_value};
+use crate::pem;
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex::{Captures, Regex};
 
@@ -24,6 +27,8 @@ const FILE_MAX: u64 = 1024 * 1024;
 /// How far back a known-value match looks for an open `[REDACTED:` marker.
 const MARKER_WINDOW: usize = 256;
 const MARKER: &str = "[REDACTED:";
+/// Dotenv templates hold placeholders, not credentials.
+const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
 
 /// Credential shapes: (label, regex). The first eight are secret-guard's, the rest come from pi-redact.
 /// A group named `v` marks the part to hide; without it the whole match is hidden.
@@ -61,6 +66,12 @@ const SHAPES: &[(&str, &str)] = &[
     ("Firecrawl API Key", r"\bfc-[a-f0-9]{32}\b"),
     ("DigitalOcean Token", r"\bdop_v1_[a-f0-9]{64}\b"),
     ("Supabase Token", r"\bsbp_[a-f0-9]{40}\b"),
+    // Gitleaks has discord rules only for a keyword next to a hex, numeric or 32-character secret; a bot token (three
+    // dot-separated base64 parts) is not in its set, so it is a shape here.
+    (
+        "Discord Bot Token",
+        r"\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27}",
+    ),
     (
         "Connection String with Password",
         r"(?i)\b[a-z][a-z0-9+.-]*://[^:\s/?#@]*:[^@\s/?#]+@",
@@ -163,27 +174,15 @@ impl Redactor {
     /// string leaves under a secret-named key. Missing, unreadable or oversized files are skipped.
     pub fn from_sources(env: impl IntoIterator<Item = (String, String)>, files: &[PathBuf]) -> Self {
         let mut known: Vec<(String, String)> = env.into_iter().filter(|(k, _)| secret_name(k)).collect();
-        for file in files {
-            file_entries(file, &mut known);
-        }
+        known.extend(file_secrets(files));
         Self::new(known)
     }
 
-    /// [`Redactor::from_sources`] with this process's environment and the files Node spidair reads:
-    /// `~/.omp/agent/.env`, `~/.npmrc`, `./.env`, `~/.config/spidair/agent/{auth,models}.json`.
+    /// [`Redactor::from_sources`] with this process's environment and the credential files of the current directory and
+    /// of `$HOME` (see [`credential_files`]).
     pub fn from_env() -> Self {
-        let mut files = vec![PathBuf::from(".env")];
-        if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            let rel = [
-                ".omp/agent/.env",
-                ".npmrc",
-                ".config/spidair/agent/auth.json",
-                ".config/spidair/agent/models.json",
-            ];
-            files.extend(rel.map(|r| Path::new(&h).join(r)));
-        }
-        let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-        Self::from_sources(env, &files)
+        let cwd = std::env::current_dir().unwrap_or_default();
+        Self::from_sources(env_pairs(), &credential_files(&cwd, &home_dir()))
     }
 
     /// The text with every secret replaced by a `[REDACTED:<label>]` marker. Borrowed when nothing changed.
@@ -249,7 +248,28 @@ fn hits(text: &str) -> Vec<(usize, usize, &'static str)> {
             Err(resume) => pos = resume,
         }
     }
-    found
+    let with_bodies = combine(found, pem::key_body_hits(text));
+    let gitleaks = gitleaks::Gitleaks::get().hits(text);
+    let gitleaks = gitleaks
+        .into_iter()
+        .filter(|&(start, end, _)| !filler(assigned_value(&text[start..end])));
+    combine(with_bodies, gitleaks.collect())
+}
+
+/// `taken` (sorted, non-overlapping) plus each `extra` span that overlaps none of them. Earlier kinds win: the
+/// shapes and field rules keep their labels, then key bodies, then gitleaks rules. Sorted by start.
+fn combine(
+    mut taken: Vec<(usize, usize, &'static str)>,
+    mut extra: Vec<(usize, usize, &'static str)>,
+) -> Vec<(usize, usize, &'static str)> {
+    extra.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+    for hit in extra {
+        if taken.iter().all(|&(s, e, _)| hit.1 <= s || hit.0 >= e) {
+            taken.push(hit);
+        }
+    }
+    taken.sort_by_key(|&(start, _, _)| start);
+    taken
 }
 
 /// A span that is already a marker with this label.
@@ -307,6 +327,14 @@ fn classify(rules: &Rules, text: &str, c: &Captures<'_>) -> Result<(usize, usize
     Ok((start, end, label))
 }
 
+/// A gitleaks match whose value is a shell reference or a run of filler (`$TOKEN`, `xxxxxxxx`, `********`). Narrower than
+/// [`placeholder`]: a value that starts with `%`, `<` or a backtick may be a real secret, and gitleaks' own allowlists
+/// already drop the templates.
+fn filler(value: &str) -> bool {
+    (value.len() > 1 && value.starts_with('$'))
+        || (value.len() >= 3 && (value.bytes().all(|b| b == b'x') || value.bytes().all(|b| b == b'*')))
+}
+
 /// `$NAME`, `${...}` and `$(...)` stand for a value; so does any other shell reference or obvious placeholder:
 /// `` `cmd` ``, `<token>`, `%NAME%`, a run of `x` or `*`, and a marker this pass already wrote. None of them is a
 /// secret, and redacting one would rewrite the command that holds it (`Bearer $(secret get NAME)` would lose `$(`).
@@ -344,34 +372,135 @@ fn finish(text: &str, mut out: String, last: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// The value as written, in base64 (standard and URL-safe), URL-encoded and JSON-escaped.
-fn value_forms(value: &str) -> Vec<String> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    let mut forms = vec![value.to_owned(), STANDARD.encode(value), URL_SAFE_NO_PAD.encode(value)];
-    let mut url = String::new();
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-            url.push(char::from(b));
-        } else {
-            let hex = |n: u8| char::from(b"0123456789ABCDEF"[usize::from(n)]);
-            url.extend(['%', hex(b >> 4), hex(b & 15)]);
-        }
-    }
-    forms.push(url);
-    if let Ok(json) = serde_json::to_string(value) {
-        forms.push(json[1..json.len() - 1].to_owned());
-    }
-    forms.sort();
-    forms.dedup();
-    forms
-}
-
 fn secret_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"]
         .iter()
         .any(|w| up.contains(w))
+}
+
+/// The process's environment as `(name, value)`, the entries that are not valid Unicode left out.
+pub fn env_pairs() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// The secret environment entries (see [`secret_name`]) as `(name, value)`.
+pub fn env_secrets() -> Vec<(String, String)> {
+    env_pairs().into_iter().filter(|(k, _)| secret_name(k)).collect()
+}
+
+/// `$HOME` (or `%USERPROFILE%`); empty when neither is set.
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(PathBuf::new, PathBuf::from)
+}
+
+/// The secret `(name, value)` entries of every file in `files`; see [`file_entries`].
+pub fn file_secrets(files: &[PathBuf]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for file in files {
+        file_entries(file, &mut out);
+    }
+    out
+}
+
+/// The credential files of a session in `cwd` under `home`: `.env*` files in `cwd` and in its parents up to the repo
+/// root (the first directory holding `.git`; only `cwd` when there is none), minus templates (`.env.example`), then the
+/// files the Node spidair reads from `home` (none when `home` is empty). Missing files are skipped when read.
+pub fn credential_files(cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in cwd.ancestors() {
+        dirs.push(dir);
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    if !dirs.last().is_some_and(|d| d.join(".git").exists()) {
+        dirs = vec![cwd];
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".env") && !TEMPLATES.contains(&name.as_ref()) {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    if !home.as_os_str().is_empty() {
+        files.extend(
+            [
+                ".omp/agent/.env",
+                ".npmrc",
+                ".config/spidair/agent/auth.json",
+                ".config/spidair/agent/models.json",
+            ]
+            .map(|r| home.join(r)),
+        );
+    }
+    files
+}
+
+/// The credential file names of a referenced directory, besides its `.env*` files (see [`referenced_credential_files`]).
+const CREDENTIAL_NAMES: [&str; 6] = [
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    "credentials",
+    "credentials.json",
+];
+
+/// The credential files of the directories a tool call names (see `referenced_dirs`): the `.env*` files, minus
+/// templates, and the [`CREDENTIAL_NAMES`] files of each directory and of its parents up to the nearest repo root (a
+/// directory with `.git`) or `home`, both included. A directory with neither above it is read alone. Missing files are
+/// skipped when read.
+pub fn referenced_credential_files(dirs: &[PathBuf], home: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|dir| scope(dir, home))
+        .flat_map(credential_names_in)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// `dir`, then its parents up to and including the nearest repo root or `home`. Without one, only `dir`.
+fn scope<'a>(dir: &'a Path, home: &Path) -> Vec<&'a Path> {
+    let mut up = Vec::new();
+    for ancestor in dir.ancestors() {
+        up.push(ancestor);
+        if ancestor.join(".git").exists() || (!home.as_os_str().is_empty() && ancestor == home) {
+            return up;
+        }
+    }
+    vec![dir]
+}
+
+/// The `.env*` files (minus templates) and the [`CREDENTIAL_NAMES`] files directly in `dir`.
+fn credential_names_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            (name.starts_with(".env") && !TEMPLATES.contains(&name.as_ref()))
+                || CREDENTIAL_NAMES.contains(&name.as_ref())
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// Secret entries of one dotenv-style or JSON file, appended to `out`.
@@ -707,11 +836,8 @@ mod tests {
         assert!(matches!(r.redact("abc"), Cow::Borrowed(_)));
         let forms = value_forms(&quoted);
         assert!(forms.contains(&"cGEic3MvdzByZCt4".to_owned()), "base64");
-        assert_eq!(
-            forms.len(),
-            4,
-            "raw, base64 (std = url-safe here), url-encoded, json-escaped"
-        );
+        assert!(forms.contains(&"pa%22ss%2Fw0rd%2Bx".to_owned()), "url-encoded");
+        assert!(forms.contains(&"pa\\\"ss/w0rd+x".to_owned()), "json-escaped");
         for form in forms {
             assert_eq!(r.redact(&format!("<{form}>")), "<[REDACTED:QUOTED]>", "{form}");
         }
@@ -777,7 +903,7 @@ mod tests {
         let file = dir.path().join("auth.json");
         std::fs::write(
             &file,
-            r#"{"password":"PCUNOK1BDCTPC","api_key":"OPENAI_API_KEY","token":"lower_case_suffix_KEY"}"#,
+            r#"{"password":"PCUNOK1BDCTPC","api_key":"OPENAI_API_KEY","token":"lower_case_suffix_KEY"}"#, // gitleaks:allow (fake test values: a credential file the guard learns from)
         )
         .unwrap();
         let r = Redactor::from_sources([], &[file]);

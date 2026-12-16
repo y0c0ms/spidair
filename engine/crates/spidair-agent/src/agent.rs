@@ -11,7 +11,7 @@ use spidair_types::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::compaction::CompactOutcome;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, JobDelivered};
 use crate::events::{AgentEvents, Envelope};
 use crate::jobs::{JobEntry, JobInfo, JobStatus};
 use crate::lazy;
@@ -649,6 +649,12 @@ impl Agent {
     /// provider sees the session that is now in place, not the one the agent started with.
     pub fn set_session_id(&self, id: Option<String>) {
         self.lock().cfg.session_id = id;
+    }
+
+    /// Sets the hook told each background job whose result reaches the conversation (see [`JobDelivered`]). It runs
+    /// under the agent's lock when a `job` call returns a result, so it must not call the agent.
+    pub fn set_job_delivered(&self, hook: Option<JobDelivered>) {
+        self.lock().cfg.job_delivered = hook;
     }
 
     /// Runs the tools in `cwd` from the next tool batch on: the folder a session of another folder moves the run to.

@@ -412,6 +412,26 @@ mod tests {
     }
 
     #[test]
+    fn a_late_tool_result_is_accepted_only_right_after_its_call() {
+        // Two panes: the other pane's user turn sits between the call and its result, so the call was answered
+        // with a synthetic error result (the request conversion's rule), which the late result replaces in place.
+        let late = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": "from the other pane"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+        ]));
+        assert!(check(&late).unwrap_err().contains("without tool_result"));
+        let in_place = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+            {"role": "user", "content": "from the other pane"},
+        ]));
+        assert!(check(&in_place).is_ok());
+    }
+
+    #[test]
     fn only_the_final_assistant_turn_may_be_empty() {
         let empty_final_assistant = body(json!([
             {"role": "user", "content": "a"},
