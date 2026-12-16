@@ -36,6 +36,12 @@ pub trait Compaction: Send + Sync {
     fn overflow_retry(&self, _model: &Model) -> bool {
         true
     }
+    /// Whether the overflow retry's compaction always finds a cut in the run's conversation (the headless guard's does).
+    /// Then a request whose input leaves no room for an answer is refused as an overflow, so the retry is the one that
+    /// runs (see `StreamRequest::overflow_recovery`); otherwise it is sent as before. False by default.
+    fn recovers_overflow(&self) -> bool {
+        false
+    }
 }
 
 /// Context tokens of a conversation: the usage of its last assistant message (input + output + cache read + cache

@@ -134,6 +134,16 @@ pub struct ThreadLine {
     pub explicit: bool,
 }
 
+/// The subagent run a question or milestone came from: its run id and agent name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRef {
+    /// The run id.
+    pub id: String,
+    /// The agent's name.
+    pub agent: String,
+}
+
 /// A question the agent asked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +152,9 @@ pub struct Question {
     pub id: String,
     /// The question.
     pub text: String,
+    /// The subagent run that asked it: answering replies to the run. `None` for the session's own agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRef>,
     /// The options, in order (empty for a free-text question).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
@@ -178,6 +191,9 @@ pub struct Progress {
     /// The track it belongs to (a free label), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<String>,
+    /// The subagent run that reported it. `None` for the session's own agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRef>,
     /// Unix time in ms.
     pub at: u64,
     /// True once the operator has seen it.
@@ -327,6 +343,57 @@ impl Session {
                 self.put_item(InboxItem::Progress(p))
             }
             _ => Err(Error::Session(format!("inbox item {id} is not progress"))),
+        }
+    }
+
+    /// Records a question that subagent run `run` asked its supervisor (its `contact_supervisor` need or its `ask` tool).
+    /// The operator's answer replies to the run (see [`Session::question_run`]).
+    pub fn record_run_question(
+        &mut self,
+        run: RunRef,
+        text: String,
+        options: Vec<String>,
+        default: Option<String>,
+        recommended: Option<String>,
+    ) -> Result<()> {
+        self.append_inbox(|id| {
+            InboxItem::Question(Question {
+                id,
+                text,
+                run: Some(run),
+                options,
+                default,
+                recommended,
+                answer: None,
+                by_default: false,
+                asked_at: now_ms(),
+                answered_at: None,
+                done: false,
+            })
+        })
+        .map(|_| ())
+    }
+
+    /// Records a milestone that subagent run `run` reported (its `progress_update` or its `progress` tool).
+    pub fn record_run_progress(&mut self, run: RunRef, text: String, track: Option<String>) -> Result<()> {
+        self.append_inbox(|id| {
+            InboxItem::Progress(Progress {
+                id,
+                text,
+                track,
+                run: Some(run),
+                at: now_ms(),
+                seen: false,
+            })
+        })
+        .map(|_| ())
+    }
+
+    /// The subagent run question `id` came from, when it came from one.
+    pub fn question_run(&self, id: &str) -> Result<Option<RunRef>> {
+        match self.inbox_item(id)? {
+            InboxItem::Question(q) => Ok(q.run),
+            _ => Err(Error::Session(format!("inbox item {id} is not a question"))),
         }
     }
 
@@ -572,6 +639,7 @@ impl Session {
             InboxItem::Question(Question {
                 id: question_id,
                 text,
+                run: None,
                 options: str_list(args, "options"),
                 default: str_arg(args, "default"),
                 recommended: str_arg(args, "recommended"),
@@ -598,6 +666,7 @@ impl Session {
                 id,
                 text,
                 track: str_arg(args, "track"),
+                run: None,
                 at: now_ms(),
                 seen: false,
             })
@@ -632,6 +701,7 @@ impl Session {
             self.put_item(InboxItem::Question(Question {
                 id: question_id,
                 text,
+                run: None,
                 options,
                 default: None,
                 recommended: None,

@@ -11,7 +11,7 @@ use ratatui::style::Modifier;
 use super::*;
 use crate::panel::motion;
 use crate::prompt_frame::icons::IconMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 
 /// A view that records the keys and clicks it gets.
 struct Fake {
@@ -23,6 +23,8 @@ struct Fake {
     keys: Vec<KeyCode>,
     mouse: usize,
     eats_mouse: bool,
+    eats_keys: bool,
+    help: &'static [KeyHelp],
 }
 
 impl Fake {
@@ -36,6 +38,8 @@ impl Fake {
             keys: Vec::new(),
             mouse: 0,
             eats_mouse: true,
+            eats_keys: true,
+            help: &[],
         }
     }
 }
@@ -70,7 +74,10 @@ impl SideView for Fake {
     }
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.keys.push(key.code);
-        true
+        self.eats_keys
+    }
+    fn key_help(&self) -> &'static [KeyHelp] {
+        self.help
     }
     fn on_mouse(&mut self, _ev: MouseEvent, _area: Rect, _wheel: Wheel) -> bool {
         self.mouse += 1;
@@ -1196,5 +1203,125 @@ fn the_foot_hint_follows_the_focus() {
     assert!(
         focused.ends_with("…"),
         "the hint is cut with an ellipsis in a 29-column column: {focused:?}"
+    );
+}
+
+/// The keys a fake view lists for its focused pane.
+const FAKE_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "j k",
+        action: "move",
+    },
+    KeyHelp {
+        key: "esc",
+        action: "back",
+    },
+];
+
+/// Row `y` of the 60x10 test screen over the panel's columns.
+fn panel_row(buf: &Buffer, y: u16) -> String {
+    (DIVIDER..DIVIDER + 30).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+#[test]
+fn question_mark_opens_the_tabs_key_list_and_esc_closes_it_before_leaving() {
+    let mut p = five();
+    tweak(&mut p.views[0], |f| {
+        f.eats_keys = false;
+        f.help = FAKE_KEYS;
+    });
+    let _ = rendered(&mut p);
+    p.set_focused(true);
+    assert!(p.handle_key(plain(KeyCode::Char('?'))), "the panel opens its list");
+    let buf = rendered(&mut p);
+    assert!(panel_row(&buf, 2).contains("a keys"), "{:?}", panel_row(&buf, 2));
+    assert!(panel_row(&buf, 4).contains("j k") && panel_row(&buf, 4).contains("move"));
+    assert!(
+        p.handle_key(plain(KeyCode::Char('j'))),
+        "the open list keeps the other keys"
+    );
+    assert_eq!(
+        fake_keys(&p, 0),
+        vec![KeyCode::Char('?')],
+        "the view was offered `?` (and declined it), and nothing while the list is open"
+    );
+    assert!(p.handle_key(plain(KeyCode::Esc)));
+    assert!(p.focused(), "Esc closed the list and kept the focus");
+    assert!(!p.help_open());
+}
+
+#[test]
+fn a_question_mark_the_view_uses_is_the_views() {
+    let mut p = five();
+    p.set_focused(true);
+    assert!(p.handle_key(plain(KeyCode::Char('?'))));
+    assert_eq!(fake_keys(&p, 0), vec![KeyCode::Char('?')]);
+    assert!(!p.help_open(), "a view that eats `?` gets it and no list opens");
+}
+
+#[test]
+fn the_foot_hint_names_the_focused_panes_keys_when_the_view_lists_them() {
+    let mut p = five();
+    tweak(&mut p.views[0], |f| f.help = FAKE_KEYS);
+    let _ = rendered(&mut p);
+    p.set_focused(true);
+    let buf = rendered(&mut p);
+    assert!(
+        panel_row(&buf, 9).contains("j k move · esc back · ? keys"),
+        "{:?}",
+        panel_row(&buf, 9)
+    );
+    let unfocused = {
+        p.set_focused(false);
+        panel_row(&rendered(&mut p), 9)
+    };
+    assert!(unfocused.contains("alt+0 focus"), "{unfocused:?}");
+}
+
+#[test]
+fn focus_colours_the_header_rule_and_the_divider_by_the_keys() {
+    let theme = Theme::default();
+    let mut p = five();
+    let buf = rendered(&mut p);
+    assert_eq!(
+        buf[(DIVIDER + 2, 1)].fg,
+        theme.color(Token::BorderMuted),
+        "the prompt has the keys"
+    );
+    p.set_focused(true);
+    let buf = rendered(&mut p);
+    assert_eq!(
+        buf[(DIVIDER + 2, 1)].fg,
+        theme.color(Token::BorderAccent),
+        "the column has the keys"
+    );
+}
+
+#[test]
+fn click_on_the_overflow_count_selects_the_nearest_hidden_tab() {
+    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), false);
+    let _ = rendered(&mut p);
+    let (index, count) = *p.hits.last().expect("the count is drawn");
+    assert_eq!(index, 4, "the first view the strip hides");
+    let out = p.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), count.x + 1, count.y));
+    assert_eq!(out, MouseOutcome::Consumed);
+    assert_eq!(p.current_id(), Some("e"));
+    let _ = rendered(&mut p);
+    assert!(
+        p.hits.iter().any(|&(i, _)| i == 4),
+        "the chosen tab is on the strip now"
+    );
+}
+
+#[test]
+fn a_key_to_a_hidden_tab_puts_it_on_the_strip() {
+    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), false);
+    let _ = rendered(&mut p);
+    assert!(p.handle_key(alt(KeyCode::Char('9'))));
+    let _ = rendered(&mut p);
+    assert!(
+        p.hits.iter().any(|&(i, _)| i == 8),
+        "alt+9's tab is drawn: {:?}",
+        p.hits
     );
 }

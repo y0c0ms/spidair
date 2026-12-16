@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::model::{AgentDef, ChildEvent, Error, PromptMode, Result, RunNode};
+use crate::model::{AgentDef, ChildEvent, Error, PromptMode, Report, Result, RunNode};
 use crate::platform;
 
 /// Bytes of stderr kept for [`ChildEvent::Exited`].
@@ -482,6 +482,9 @@ impl Reader {
     fn tool_start(&self, tool: &str, args: &Value) {
         self.emit(ChildEvent::ToolCall);
         self.emit(ChildEvent::Activity(format!("{tool} {}", clip(&args.to_string(), 80))));
+        if let Some(report) = report_of(tool, args) {
+            self.emit(ChildEvent::Report(report));
+        }
         let asks = matches!(
             args["reason"].as_str(),
             Some("need_decision" | "interview_request" | "budget_request")
@@ -495,6 +498,57 @@ impl Reader {
             };
             self.emit(ChildEvent::Question(question));
         }
+    }
+}
+
+/// What a child's tool call reports to its owner's inbox, if it reports anything (see [`Report`]). The arguments are the
+/// call's: `contact_supervisor` (`reason`, `message`, `amount`), `ask` (`question`, `options`, `default`, `recommended`)
+/// and `progress` (`text`, `track`).
+fn report_of(tool: &str, args: &Value) -> Option<Report> {
+    let text = |name: &str| {
+        args[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    match tool {
+        "contact_supervisor" => {
+            let message = text("message")?;
+            match args["reason"].as_str()? {
+                "need_decision" | "interview_request" => Some(Report::Question {
+                    text: message,
+                    options: Vec::new(),
+                    default: None,
+                    recommended: None,
+                }),
+                "budget_request" => Some(Report::Question {
+                    text: format!("budget request {}: {message}", args["amount"]),
+                    options: Vec::new(),
+                    default: None,
+                    recommended: None,
+                }),
+                "progress_update" => Some(Report::Progress {
+                    text: message,
+                    track: None,
+                }),
+                _ => None,
+            }
+        }
+        "ask" => Some(Report::Question {
+            text: text("question")?,
+            options: args["options"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+            default: text("default"),
+            recommended: text("recommended"),
+        }),
+        "progress" => Some(Report::Progress {
+            text: text("text")?,
+            track: text("track"),
+        }),
+        _ => None,
     }
 }
 
@@ -743,7 +797,7 @@ pub(crate) mod tests {
             json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "handled"}}),
             json!({"no": "type"}),
         ]);
-        let ChildEvent::Subtree(nodes) = &got[5] else {
+        let ChildEvent::Subtree(nodes) = &got[6] else {
             panic!("{got:?}")
         };
         assert_eq!(nodes[0].id, "run-1");
@@ -761,7 +815,11 @@ pub(crate) mod tests {
             },
             ChildEvent::ToolCall,
             ChildEvent::Activity(r#"contact_supervisor {"message":"fyi","reason":"progress_update"}"#.into()),
-            got[5].clone(),
+            ChildEvent::Report(Report::Progress {
+                text: "fyi".into(),
+                track: None,
+            }),
+            got[6].clone(),
             ChildEvent::Subtree(vec![]),
             ChildEvent::TurnEnd,
             ChildEvent::Activity("steer rejected: x".into()),
@@ -1110,6 +1168,10 @@ pub(crate) mod tests {
 
     /// The fake child's answer to a prompt, chosen by its text.
     #[expect(clippy::exit, reason = "the fake child must exit with a chosen code")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fake child's scenarios are one match, one arm each"
+    )]
     fn fake_prompt(message: &str) {
         match message {
             "reject" => out(&json!({"type": "response", "command": "prompt", "success": false, "error": "no model"})),
@@ -1123,6 +1185,21 @@ pub(crate) mod tests {
             "exit" => {
                 eprint!("{}TAIL", "x".repeat(3000));
                 std::process::exit(3);
+            }
+            // a milestone by the `progress` tool, one by `progress_update`, then a question that ends the turn
+            "report" => {
+                out(&json!({"type": "tool_execution_start", "toolName": "progress",
+                            "args": {"text": "tests pass", "track": "fix"}}));
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "progress_update", "message": "halfway"}}),
+                );
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "need_decision", "message": "which one?"}}),
+                );
+                out(&json!({"type": "turn_end"}));
+                agent_end("reporting", "stop");
             }
             "ask" => {
                 out(&json!({"type": "message_end", "message": assistant("hello\nworld", "toolUse", 100)}));

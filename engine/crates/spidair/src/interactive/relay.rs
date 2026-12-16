@@ -74,7 +74,11 @@ impl Relay {
             && !session_detached(session)
             && let Err(e) = save_event(session, &event)
         {
-            controls.session_lost(&e);
+            if session_detached(session) {
+                controls.session_lost(&e);
+            } else {
+                controls.first_write_failed(&e);
+            }
         }
         self.tag_prompt_turn(&event);
         // The Inbox tab shows what a saved message changed (a thread opened, a question or progress recorded).

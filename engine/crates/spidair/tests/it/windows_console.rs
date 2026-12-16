@@ -97,9 +97,12 @@ impl Drop for Engine {
     }
 }
 
-/// The engine binary: nextest runs the test from an archive, so its path is the one nextest names, not the build's.
+/// The engine binary: `SPIDAIR_SMOKE_BINARY` (the release workflow's unpacked archive), else the one nextest names (nextest
+/// runs the test from an archive, so its path is not the build's).
 pub(super) fn engine_exe() -> PathBuf {
-    PathBuf::from(std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()))
+    std::env::var_os("SPIDAIR_SMOKE_BINARY")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_spidair"))
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_spidair")), PathBuf::from)
 }
 
 /// Writes the agent dir's config: the mock as the one provider, and the model the engine asks for.

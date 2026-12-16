@@ -130,10 +130,11 @@ struct Plan {
     on_abort: OnAbort,
 }
 
-/// An abort stops the runs a call launched; a reply interrupts the turn it sent, so its child stays resumable.
+/// An abort suspends the runs a call launched (they end `interrupted`, resumable by a reply); a reply interrupts the turn
+/// it sent, so its child stays resumable.
 #[derive(Clone, Copy)]
 enum OnAbort {
-    Stop,
+    Suspend,
     Interrupt,
 }
 
@@ -420,6 +421,7 @@ impl SubagentTool {
             .filter_map(|id| runner.registry().get(id))
             .map(|node| node.session_file())
             .collect();
+        runner.registry().expect_delivery(&plan.launched, &job.id);
         tokio::spawn(async move {
             let out = finish(runner, plan, Arc::default(), completer.cancel.clone()).await;
             completer.complete(out);
@@ -519,7 +521,7 @@ impl SubagentTool {
             rest,
             chain,
             remaining: self.remaining.clone(),
-            on_abort: OnAbort::Stop,
+            on_abort: OnAbort::Suspend,
         })
     }
 
@@ -873,6 +875,7 @@ async fn foreground(runner: Arc<Runner>, plan: Plan, ctx: ToolContext) -> ToolOu
                 .filter_map(|id| runner.registry().get(id))
                 .map(|node| node.session_file())
                 .collect();
+            runner.registry().expect_delivery(&runs, &job.id);
             tokio::spawn(async move {
                 completer.complete(work.await);
             });
@@ -944,13 +947,13 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
     result(&runner, &segments, &note)
 }
 
-/// The segment of `id`; when `cancel` fires first, the run is stopped or its turn interrupted (see [`OnAbort`]).
+/// The segment of `id`; when `cancel` fires first, the run is suspended or its turn interrupted (see [`OnAbort`]).
 async fn wait(runner: &Runner, id: &str, cancel: &CancelToken, on_abort: OnAbort) -> Segment {
     let seg = tokio::select! {
         seg = runner.wait(id) => seg,
         () = cancel.cancelled() => {
             let _ = match on_abort {
-                OnAbort::Stop => runner.stop(id).await,
+                OnAbort::Suspend => runner.suspend(id).await,
                 OnAbort::Interrupt => runner.interrupt(id).await,
             };
             runner.wait(id).await
@@ -1818,7 +1821,7 @@ mod tests {
         };
         job.cancel.cancel();
         let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
-        assert!(text(&out).contains("delegate stopped"), "{}", text(&out));
+        assert!(text(&out).contains("delegate interrupted"), "{}", text(&out));
     }
 
     #[tokio::test]
@@ -2100,7 +2103,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_cancel_stops_the_runs() {
+    async fn foreground_cancel_suspends_the_runs() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
         let tool = SubagentTool::new(Arc::clone(&r));
@@ -2119,9 +2122,9 @@ mod tests {
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
         cancel.cancel();
         let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
-        assert!(text(&out).contains("delegate stopped"), "{}", text(&out));
+        assert!(text(&out).contains("delegate interrupted"), "{}", text(&out));
         assert!(
-            text(&out).ends_with("Chain stopped at step 1 of 2: it ended stopped."),
+            text(&out).ends_with("Chain stopped at step 1 of 2: it ended interrupted."),
             "{}",
             text(&out)
         );

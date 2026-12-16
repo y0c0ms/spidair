@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-use crate::common::{Mock, Reply, agent, call, calls, drain};
+use crate::common::{Mock, Reply, agent, call, calls, drain, text};
 use serde_json::json;
-use spidair_agent::{Agent, AgentConfig};
+use spidair_agent::{Agent, AgentConfig, ToolHook};
 use spidair_types::{
-    AgentEvent, BoxFuture, Message, Provider, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
+    AgentEvent, BoxFuture, CancelToken, Message, Provider, Result, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome,
+    ToolOutput, UserMessage,
 };
 use tokio::sync::Notify;
 
@@ -182,4 +183,82 @@ async fn a_notice_during_a_run_joins_its_next_turn_only_when_there_is_one() {
     agent.notice(UserMessage::new("NOTICE-3"));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(mock.count(), 2, "a notice after the run ends starts nothing");
+}
+
+/// A batch hook that never returns: the run cannot stop. The hook's docs say the run's abort does not cut `after_batch`
+/// short, so the turn stays busy after the tool call has been abandoned.
+struct NeverReturns;
+
+impl ToolHook for NeverReturns {
+    fn before(&self, _tool: &str, _args: &serde_json::Value) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+        out
+    }
+
+    fn after_batch<'a>(
+        &'a self,
+        _calls: &'a [ToolCall],
+        _outs: &'a mut [ToolOutput],
+        _cancel: &'a CancelToken,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The agent over a `gated` tool that never finishes on its own and ignores its cancel token, with `hook` if any.
+fn blocked_agent(mock: &Arc<Mock>, hook: Option<Arc<dyn ToolHook>>) -> (Agent, Arc<Notify>) {
+    let entered = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(Arc::clone(mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::new(Notify::new()),
+        entered: Arc::clone(&entered),
+    })];
+    cfg.tool_hook = hook;
+    (Agent::new(cfg), entered)
+}
+
+/// Esc with a blocked tool: the turn ends within a second, the queued steer is sent as the next user message, and the
+/// queue is empty once it has gone out.
+#[tokio::test]
+async fn esc_sends_the_queued_steer_when_the_blocked_tool_is_abandoned() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))]), text("answered")]);
+    let (agent, entered) = blocked_agent(&mock, None);
+    agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.steer(UserMessage::new("try again"));
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        agent.abort_and_send_queued(std::time::Duration::from_secs(1), UserMessage::new),
+    )
+    .await
+    .expect("the turn ends within 1 s of Esc");
+    assert!(sent, "the run ended, so the queued steer goes out");
+    agent.wait_idle().await;
+    let again = |m: &Message| matches!(m, Message::User(u) if u.content.text() == "try again");
+    assert_eq!(mock.request(1).messages.iter().filter(|m| again(m)).count(), 1);
+    let (steering, follow_up) = agent.clear_queues();
+    assert!(
+        steering.is_empty() && follow_up.is_empty(),
+        "queue empty after the send"
+    );
+}
+
+/// Esc with a run that cannot stop: nothing is sent, and the queued steer stays queued for the operator to retry.
+#[tokio::test]
+async fn esc_keeps_the_queued_steer_when_the_run_cannot_stop() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))])]);
+    let (agent, entered) = blocked_agent(&mock, Some(Arc::new(NeverReturns)));
+    agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.steer(UserMessage::new("try again"));
+    let sent = agent
+        .abort_and_send_queued(std::time::Duration::from_millis(300), UserMessage::new)
+        .await;
+    assert!(!sent, "the run did not end, so nothing is sent");
+    let (steering, _) = agent.clear_queues();
+    assert_eq!(steering, ["try again"], "the queued steer is still queued");
 }

@@ -4,6 +4,8 @@
 mod command;
 mod kill;
 mod learned;
+mod redteam;
+mod referenced;
 mod sent;
 mod settings;
 mod spec_b13;

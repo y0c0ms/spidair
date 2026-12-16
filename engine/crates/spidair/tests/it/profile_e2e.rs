@@ -168,8 +168,8 @@ async fn explicit_auto_with_print_and_no_terminal_is_headless() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "write"],
-        "headless tool set (the four file, shell and edit tools plus `todo`: a headless run keeps its task list)"
+        ["bash", "edit", "read", "todo", "usage", "write"],
+        "headless tool set (the four file, shell and edit tools plus `todo` and `usage`: a headless run keeps its task list and can read the quota report)"
     );
     assert!(system_text(&req).contains(LEAN_DOCS), "the one-line docs section");
 }
@@ -181,7 +181,7 @@ async fn flag_auto_with_print_and_no_terminal_is_headless() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "write"],
+        ["bash", "edit", "read", "todo", "usage", "write"],
         "headless tool set"
     );
     assert!(system_text(&req).contains(LEAN_DOCS), "the one-line docs section");
@@ -212,7 +212,7 @@ async fn headless_env_sends_the_lean_run() {
     assert_common_shape(&req);
     assert_eq!(
         tool_names(&req),
-        ["bash", "edit", "read", "todo", "write"],
+        ["bash", "edit", "read", "todo", "usage", "write"],
         "headless tool set"
     );
     let system = system_text(&req);

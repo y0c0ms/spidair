@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use proptest::prelude::*;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use spidair_session::{InboxItem, Progress, Question, Speaker, Thread, ThreadLine};
+use spidair_session::{InboxItem, Progress, Question, RunRef, Speaker, Thread, ThreadLine};
 use spidair_testkit::hostile::hostile_text;
 
 use super::super::{Badge, RenderCtx, SideView, ViewRequest};
@@ -51,6 +51,7 @@ fn question(id: &str, text: &str, options: &[&str], default: Option<&str>, asked
         options: options.iter().map(|o| (*o).to_owned()).collect(),
         default: default.map(str::to_owned),
         recommended: None,
+        run: None,
         answer: None,
         by_default: false,
         asked_at: asked,
@@ -64,6 +65,7 @@ fn progress(id: &str, text: &str, when: u64, seen: bool) -> InboxItem {
         id: id.to_owned(),
         text: text.to_owned(),
         track: None,
+        run: None,
         at: when,
         seen,
     })
@@ -341,12 +343,14 @@ fn the_send_button_asks_for_the_same_as_enter() {
 }
 
 #[test]
-fn the_reply_button_attaches_the_thread_like_enter() {
+fn the_reply_button_attaches_the_thread_like_r() {
     let mut by_key = fixture();
-    assert!(by_key.on_key(key(KeyCode::Enter)));
+    assert!(by_key.on_key(typed('r')));
     let expected = by_key.take_request();
 
     let mut by_click = fixture();
+    // The buttons show on an expanded thread: enter expands the selected one.
+    assert!(by_click.on_key(key(KeyCode::Enter)));
     let at = find_on_screen(&mut by_click, 40, "[reply]");
     assert!(click(&mut by_click, 40, at));
     assert_eq!(by_click.take_request(), expected);
@@ -372,6 +376,8 @@ fn the_write_dismiss_and_done_buttons_do_what_their_keys_do() {
     );
 
     let mut threads = fixture();
+    // The buttons show on an expanded thread.
+    assert!(threads.on_key(key(KeyCode::Enter)));
     let at = find_on_screen(&mut threads, 40, "[done]");
     assert!(click(&mut threads, 40, at));
     assert_eq!(
@@ -412,10 +418,10 @@ fn tab_and_the_digits_switch_the_lists_and_shift_tab_goes_back() {
 }
 
 #[test]
-fn enter_on_a_thread_asks_the_app_to_attach_it_as_a_reply() {
+fn r_on_a_thread_asks_the_app_to_attach_it_as_a_reply() {
     let mut view = fixture();
     // The newest thread is the first; its last line is the operator's, so the question is what the chip shows.
-    assert!(view.on_key(key(KeyCode::Enter)));
+    assert!(view.on_key(typed('r')));
     assert_eq!(
         view.take_request(),
         Some(ViewRequest::ReplyThread {
@@ -441,10 +447,10 @@ fn d_marks_the_thread_done_and_f_lists_the_done_ones() {
 }
 
 #[test]
-fn down_moves_the_selection_and_enter_takes_that_thread() {
+fn down_moves_the_selection_and_r_takes_that_thread() {
     let mut view = fixture();
     assert!(view.on_key(key(KeyCode::Down)));
-    assert!(view.on_key(key(KeyCode::Enter)));
+    assert!(view.on_key(typed('r')));
     assert_eq!(
         view.take_request(),
         Some(ViewRequest::ReplyThread {
@@ -610,6 +616,8 @@ fn tall_thread_view() -> InboxView {
         NOW,
         0,
     );
+    // A thread shows one line until enter expands it: the tall block is the expanded one.
+    assert!(view.on_key(key(KeyCode::Enter)));
     view
 }
 
@@ -724,4 +732,156 @@ fn the_body_is_built_once_until_one_of_its_inputs_changes() {
     builds = view.body_builds;
     view.set_items(Vec::new(), 0, 0);
     expect_rebuild(&mut view, &mut builds, "new items");
+}
+
+/// A view on `items` at the test's now.
+fn view_of(items: Vec<InboxItem>) -> InboxView {
+    let mut view = InboxView::new();
+    view.set_items(items, NOW, 0);
+    view
+}
+
+/// A progress milestone of track `track` (none when `None`), unseen.
+fn tracked(id: &str, text: &str, track: Option<&str>, when: u64) -> Progress {
+    Progress {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        track: track.map(str::to_owned),
+        run: None,
+        at: when,
+        seen: false,
+    }
+}
+
+#[test]
+fn answers_older_than_seven_days_collapse_under_an_older_header() {
+    let recent = thread(
+        "t-recent",
+        vec![
+            line(Speaker::You, at(20, 0), "recent question"),
+            line(Speaker::Me, at(20, 5), "recent answer"),
+        ],
+        false,
+    );
+    let old_at = NOW - 10 * DAY_MS;
+    let old = thread(
+        "t-old",
+        vec![
+            line(Speaker::You, old_at, "old question"),
+            line(Speaker::Me, old_at + MINUTE, "old answer"),
+        ],
+        false,
+    );
+    let mut view = view_of(vec![old, recent]);
+    assert_eq!(view.block_ids(List::Answers), ["t-recent", OLDER]);
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("older · 1 answer"), "{text}");
+    assert!(
+        !text.contains("old answer"),
+        "the older answer stays collapsed:\n{text}"
+    );
+    assert!(view.on_key(key(KeyCode::Down)));
+    assert!(view.on_key(key(KeyCode::Enter)), "enter opens the older group");
+    assert_eq!(view.block_ids(List::Answers), ["t-recent", OLDER, "t-old"]);
+}
+
+#[test]
+fn an_answer_is_one_line_until_enter_expands_it() {
+    let mut view = view_of(vec![thread(
+        "t-a",
+        vec![
+            line(Speaker::You, at(20, 0), "alpha question"),
+            line(Speaker::Me, at(20, 5), "alpha answer"),
+        ],
+        false,
+    )]);
+    let text = screen(&mut view, 60, 16);
+    assert!(
+        text.contains("alpha answer") && !text.contains("alpha question"),
+        "{text}"
+    );
+    assert!(view.on_key(key(KeyCode::Enter)));
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("alpha question"), "{text}");
+}
+
+#[test]
+fn the_unread_filter_and_the_search_narrow_the_answers() {
+    let unread = thread(
+        "t-budget",
+        vec![
+            line(Speaker::You, at(20, 0), "budget question"),
+            line(Speaker::Me, at(20, 5), "budget note"),
+        ],
+        false,
+    );
+    let read = thread(
+        "t-dictation",
+        vec![
+            line(Speaker::Me, at(19, 0), "dictation note"),
+            line(Speaker::You, at(19, 5), "dictation thanks"),
+        ],
+        false,
+    );
+    let mut view = view_of(vec![unread, read]);
+    assert!(view.on_key(typed('u')));
+    assert_eq!(view.block_ids(List::Answers), ["t-budget"], "u shows the unread ones");
+    assert!(view.on_key(typed('u')));
+    assert_eq!(view.block_ids(List::Answers).len(), 2, "u again shows all");
+    assert!(view.on_key(typed('/')));
+    assert!(view.takes_text(), "/ types a search");
+    for c in "dict".chars() {
+        assert!(view.on_key(typed(c)));
+    }
+    assert!(view.on_key(key(KeyCode::Enter)));
+    assert!(!view.takes_text());
+    assert_eq!(view.block_ids(List::Answers), ["t-dictation"]);
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("search \"dict\""), "the foot names the search:\n{text}");
+}
+
+#[test]
+fn esc_drops_a_search_being_typed() {
+    let mut view = view_of(vec![thread("t-a", vec![line(Speaker::Me, at(20, 0), "alpha")], false)]);
+    assert!(view.on_key(typed('/')));
+    assert!(view.on_key(typed('x')));
+    assert!(view.on_key(key(KeyCode::Esc)));
+    assert!(!view.takes_text());
+    assert_eq!(view.block_ids(List::Answers), ["t-a"], "the search was not applied");
+}
+
+#[test]
+fn progress_is_grouped_under_its_track() {
+    let mut view = view_of(vec![
+        InboxItem::Progress(tracked("p-1", "tests pass", Some("fix"), at(20, 3))),
+        InboxItem::Progress(tracked("p-2", "readme done", Some("docs"), at(20, 1))),
+    ]);
+    view.select_list(List::Progress);
+    let text = screen(&mut view, 60, 16);
+    let row = |name: &str| text.lines().position(|l| l.trim() == name);
+    let (fix, docs) = (row("fix"), row("docs"));
+    assert!(fix.is_some() && docs.is_some(), "a heading per track:\n{text}");
+    assert!(fix < docs, "the newest group first:\n{text}");
+}
+
+#[test]
+fn a_subagent_question_and_milestone_count_in_the_badge_and_the_lists() {
+    let run = RunRef {
+        id: "run-1".to_owned(),
+        agent: "worker".to_owned(),
+    };
+    let asked = InboxItem::Question(Question {
+        run: Some(run.clone()),
+        ..question("q-run", "which one?", &["left", "right"], None, at(20, 0))
+    });
+    let milestone = InboxItem::Progress(Progress {
+        run: Some(run),
+        ..tracked("p-run", "halfway", Some("fix"), at(20, 1))
+    });
+    let mut view = view_of(vec![asked, milestone]);
+    assert_eq!(SideView::badge(&view), Badge::Count(2));
+    view.select_list(List::Questions);
+    assert_eq!(view.block_ids(List::Questions), ["q-run"]);
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("which one?") && text.contains("from worker"), "{text}");
 }

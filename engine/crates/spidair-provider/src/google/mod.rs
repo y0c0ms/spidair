@@ -85,6 +85,7 @@ pub(crate) fn stream_gemini(
 }
 
 /// Feeds SSE events to the chunk state machine.
+#[derive(Clone)]
 struct Chunks {
     state: wire::ChunkState,
     unwrap: Unwrap,

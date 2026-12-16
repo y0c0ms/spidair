@@ -88,9 +88,9 @@ impl Tool for AskTool {
     fn definition(&self) -> ToolDef {
         ToolDef {
             name: ASK_TOOL.into(),
-            description: "Put a question to the operator in their inbox and keep working: the run does not wait. Give \
-                          default (one of options) to take if they do not answer by the end of the run. For a decision \
-                          you must have before you continue, use ask_user_question."
+            description: "Ask the operator about something that does not block your next step; the run keeps going. \
+                          default (one of options) is taken if they do not answer by the end of the run. If you need \
+                          the answer to continue, use ask_user_question."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -154,8 +154,8 @@ impl Tool for ProgressTool {
         ToolDef {
             name: PROGRESS_TOOL.into(),
             description:
-                "Record a real milestone for the operator's progress log: a finished step or a passing check. \
-                          Not for routine steps."
+                "Log a milestone the operator would want to see: a finished step or a passing check, on the path to the \
+                          goal. Not for routine steps or reads."
                     .into(),
             parameters: json!({
                 "type": "object",

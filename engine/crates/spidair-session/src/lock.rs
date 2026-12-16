@@ -7,10 +7,16 @@
 //! another). The lock is a sidecar, not the session file itself: appends lock the session file on a handle of their
 //! own, which must not wait for the open session's hold.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use spidair_types::{Error, Result};
+
+/// The session files this process holds open, with the number of holds on each. A refused claim on one of them is this
+/// process's own session, not another spidair's (see [`held_by_another_process`]).
+static HELD_HERE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// The lock file of the session file `path`: `<path>.lock`.
 fn lock_path(path: &Path) -> PathBuf {
@@ -28,11 +34,53 @@ fn open_lock_file(path: &Path) -> Result<File> {
 }
 
 /// The shared hold of an open session file, kept by the session for as long as it is open. A claim on the file by
-/// another spidair is refused meanwhile, and a claim that is taking the file refuses this hold.
-pub(crate) fn hold(path: &Path) -> Result<File> {
+/// another spidair is refused meanwhile, and a claim that is taking the file refuses this hold. Dropping it ends the hold.
+#[derive(Debug)]
+pub(crate) struct Hold {
+    /// Kept open: the shared lock lives as long as the handle.
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut held = HELD_HERE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(holds) = held.get_mut(&self.path) {
+            *holds -= 1;
+            if *holds == 0 {
+                held.remove(&self.path);
+            }
+        }
+    }
+}
+
+/// Whether another process holds the session file `path` open: a claim on it is refused, and this process has no session
+/// open on it (its own holds are not another spidair's).
+pub(crate) fn held_by_another_process(path: &Path) -> Result<bool> {
+    let held_here = HELD_HERE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(path);
+    if held_here {
+        return Ok(false);
+    }
+    Ok(claim(path)?.is_none())
+}
+
+pub(crate) fn hold(path: &Path) -> Result<Hold> {
     let file = open_lock_file(path)?;
     match file.try_lock_shared() {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            *HELD_HERE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(path.to_path_buf())
+                .or_insert(0) += 1;
+            Ok(Hold {
+                _file: file,
+                path: path.to_path_buf(),
+            })
+        }
         Err(TryLockError::WouldBlock) => Err(Error::Session(format!(
             "{} is being deleted or rewritten by another spidair",
             path.display()

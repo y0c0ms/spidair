@@ -219,7 +219,11 @@ async fn choose(ui: &UnboundedSender<UiRequest>, title: impl Into<String>, items
 
 /// Asks yes or no with "No" highlighted first (Enter cancels), `message` below the title. Only a yes is true: Esc and a
 /// closed app are no.
-async fn confirm(ui: &UnboundedSender<UiRequest>, title: impl Into<String>, message: impl Into<String>) -> bool {
+pub(crate) async fn confirm(
+    ui: &UnboundedSender<UiRequest>,
+    title: impl Into<String>,
+    message: impl Into<String>,
+) -> bool {
     let (reply, answer) = oneshot::channel();
     let sent = ui.send(UiRequest::ConfirmDefaultNo {
         title: title.into(),

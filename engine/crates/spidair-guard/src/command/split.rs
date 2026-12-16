@@ -4,6 +4,8 @@
 //! ends a stage. Command substitutions (`$(...)`, backticks, `<(...)`) are cut out as bodies of their own and
 //! replaced by [`DYNAMIC`], so a word built from one reads as dynamic. Heredoc bodies are cut out too. Each stage
 //! is split into words with `shlex`; output redirections are taken out of the words, input targets stay in.
+//! On Windows (bash from Git for Windows) a `\` outside quotes is a path separator, not an escape: the words keep it,
+//! except before white space or a shell character (`\;`, `\ `), which it still escapes.
 
 /// What a command substitution leaves in its stage: a word whose value is only known at run time.
 const DYNAMIC: &str = "$__sub__";
@@ -30,11 +32,20 @@ pub(super) struct Line {
     pub(super) heredocs: Vec<String>,
 }
 
-/// Parses a command line. `None` when the quoting is unbalanced (bash would reject it too).
+/// Parses a command line, on the platform this build runs on. `None` when the quoting is unbalanced (bash would reject
+/// it too).
 pub(super) fn parse(src: &str) -> Option<Line> {
+    parse_for(src, cfg!(windows))
+}
+
+/// [`parse`] for the given platform: `windows` makes a `\` outside quotes a path separator (see the module docs).
+pub(super) fn parse_for(src: &str, windows: bool) -> Option<Line> {
     let (text, heredocs) = strip_heredocs(src);
     let s: Vec<char> = text.chars().collect();
-    let mut sc = Scanner::default();
+    let mut sc = Scanner {
+        windows,
+        ..Scanner::default()
+    };
     sc.line.heredocs = heredocs;
     let mut i = 0;
     while i < s.len() {
@@ -46,6 +57,8 @@ pub(super) fn parse(src: &str) -> Option<Line> {
 
 #[derive(Default)]
 struct Scanner {
+    /// `\` outside quotes is kept, not an escape (Windows).
+    windows: bool,
     quote: Option<char>,
     cur: String,
     stage: Stage,
@@ -59,6 +72,11 @@ impl Scanner {
         let (c, next) = (s[i], s.get(i + 1).copied());
         let (single, process) = (self.quote == Some('\''), self.quote.is_none() && matches!(c, '<' | '>'));
         if !single && c == '\\' {
+            if self.windows && self.quote.is_none() && !escapes_shell_char(next) {
+                // `\\` is one backslash to shlex, so the separator stays in the word.
+                self.cur.push_str("\\\\");
+                return Some(i + 1);
+            }
             self.cur.extend([Some(c), next].into_iter().flatten());
             return Some(i + 2);
         }
@@ -107,6 +125,12 @@ impl Scanner {
         }
         Some(())
     }
+}
+
+/// The character after a `\` outside quotes that the `\` still escapes on Windows: white space and the characters a
+/// shell reads as syntax (`\;` in `find -exec`, `\ ` in a word). Any other `\` is a path separator.
+fn escapes_shell_char(next: Option<char>) -> bool {
+    next.is_none_or(|c| c.is_whitespace() || ";|&<>()'\"$`".contains(c))
 }
 
 /// The body of the substitution starting at `i` and the index after it.
@@ -289,5 +313,39 @@ impl MarkerScan<'_> {
             self.out.push((delim, tabs));
         }
         j
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_for;
+
+    /// The words of the first stage of the first pipeline.
+    fn words(src: &str, windows: bool) -> Vec<String> {
+        parse_for(src, windows).unwrap().pipelines.remove(0).remove(0).words
+    }
+
+    #[test]
+    fn a_backslash_before_a_shell_character_is_still_an_escape_on_windows() {
+        assert_eq!(
+            words(r"find . -exec ls {} \; -exec rm -rf {} \;", true),
+            ["find", ".", "-exec", "ls", "{}", ";", "-exec", "rm", "-rf", "{}", ";"]
+        );
+        assert_eq!(words(r"cat a\ b", true), ["cat", "a b"]);
+    }
+
+    #[test]
+    fn a_backslash_outside_quotes_is_a_separator_on_windows() {
+        assert_eq!(words(r"cat C:\Users\x\.env", true), ["cat", r"C:\Users\x\.env"]);
+    }
+
+    #[test]
+    fn a_backslash_outside_quotes_escapes_on_unix() {
+        assert_eq!(words(r"cat C:\Users\x", false), ["cat", "C:Usersx"]);
+    }
+
+    #[test]
+    fn a_quoted_windows_path_keeps_its_backslashes_on_windows() {
+        assert_eq!(words(r#"cat "C:\Users\x""#, true), ["cat", r"C:\Users\x"]);
     }
 }

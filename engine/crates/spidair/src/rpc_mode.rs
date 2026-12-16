@@ -88,7 +88,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             notify: Some(stderr_notifier()),
         },
     )?;
-    subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
+    subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };
