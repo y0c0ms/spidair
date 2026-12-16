@@ -2,12 +2,13 @@
 //! by `_rewriteFile`.
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use spidair_types::Result;
 use spidair_types::ids::new_entry_id_unique;
+use spidair_types::{Result, replace_file};
 
 use crate::entry::CURRENT_VERSION;
 
@@ -92,8 +93,22 @@ pub(crate) fn migrate_file(path: &Path, version: u64) -> Result<()> {
         }
         out.push(b'\n');
     }
-    fs::write(path, out)?;
-    Ok(())
+    replace_whole(path, &out)
+}
+
+/// Replaces the file at `path` with `out` through a temp file that is synced first: a write that fails or is cut short
+/// leaves the file as it was, never a partial one.
+fn replace_whole(path: &Path, out: &[u8]) -> Result<()> {
+    let temp = PathBuf::from(format!("{}.tmp", path.display()));
+    let written = File::create(&temp).and_then(|mut file| {
+        file.write_all(out)?;
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| replace_file(&temp, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    Ok(replaced?)
 }
 
 #[cfg(test)]
@@ -146,6 +161,32 @@ mod tests {
             .collect();
         assert_eq!(migrated[0]["version"], 3);
         assert_eq!(migrated[1]["id"], "m1", "ids of a v2 file are not reassigned");
+    }
+
+    #[test]
+    fn a_migration_writes_a_whole_file_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let header = json!({"type": "session", "id": "s", "version": 2});
+        let message = json!({"type": "message", "id": "m1", "parentId": null,
+            "message": {"role": "user", "content": "a", "timestamp": 1}});
+        let original = format!("{header}\n{message}\n");
+        fs::write(&path, &original).unwrap();
+        // The temp file a migration writes is a directory here: its write fails before the original is touched.
+        let temp = PathBuf::from(format!("{}.tmp", path.display()));
+        fs::create_dir(&temp).unwrap();
+        assert!(migrate_file(&path, 2).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original, "the original is intact");
+        fs::remove_dir(&temp).unwrap();
+        migrate_file(&path, 2).unwrap();
+        assert!(!temp.exists(), "no temp file is left behind");
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(
+            migrated.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()),
+            "{migrated}"
+        );
+        let first: Value = serde_json::from_str(migrated.lines().next().unwrap()).unwrap();
+        assert_eq!(first["version"], 3, "{migrated}");
     }
 
     #[test]

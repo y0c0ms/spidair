@@ -20,6 +20,11 @@ pub trait ContextHook: Send + Sync {
 /// host sets it; the text is also logged.
 pub type Notifier = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Told the id of a background job whose result has reached the conversation: its `job_result` message was added to it,
+/// or a `job` call returned it. Called outside the agent's lock by the turn loop; a `job` call calls it under the lock, so
+/// it must not call the agent (see [`crate::Agent::set_job_delivered`]).
+pub type JobDelivered = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Configuration of an [`crate::Agent`]; every field can be changed later through the agent's setters.
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -68,6 +73,8 @@ pub struct AgentConfig {
     /// Shows the notices the user should see: a prompt a hook refused, an automatic compaction that failed. `None`: they
     /// are logged only.
     pub notify: Option<Notifier>,
+    /// Told each background job whose result reached the conversation (see [`JobDelivered`]); `None`: nobody is told.
+    pub job_delivered: Option<JobDelivered>,
 }
 
 impl AgentConfig {
@@ -93,6 +100,7 @@ impl AgentConfig {
             tool_loads: None,
             job_grace: std::time::Duration::ZERO,
             notify: None,
+            job_delivered: None,
         }
     }
 }

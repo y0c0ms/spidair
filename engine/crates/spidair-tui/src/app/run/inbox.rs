@@ -13,6 +13,8 @@ use std::time::Duration;
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 #[cfg(not(unix))]
 use std::thread;
+#[cfg(not(unix))]
+use std::time::Instant;
 
 use crossterm::event;
 
@@ -119,7 +121,8 @@ enum Gate {
 const POLL: Duration = Duration::from_millis(50);
 
 /// How long the input thread waits for the next event of a burst (see [`read_burst`]). Crossterm's zero-timeout poll
-/// stops at the first key release it ignores, so the poll needs a few milliseconds to see the rest of a paste.
+/// stops at the first record it drops (a modifier key on its own is one: it is no event), so the poll waits a few
+/// milliseconds to see the rest of a paste.
 #[cfg(not(unix))]
 const BURST_GAP: Duration = Duration::from_millis(5);
 /// How long the input thread waits after an Enter for the next event: a terminal can send a pasted block in pieces, and
@@ -260,21 +263,26 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
 
 /// Reads one burst of terminal events: the event that woke the thread and every event that follows within
 /// [`BURST_GAP`] (within [`PASTE_GAP`] after an Enter). Inside a bracketed paste the burst waits for the end marker, up to
-/// [`PASTE_STALL`] between events. A pasted block arrives in one burst, and a typed key is a burst of its own, so a key
-/// costs a few milliseconds at most.
+/// [`PASTE_STALL`] between events, and ends when the paste has been open for [`PASTE_MAX_OPEN`] or is [`PASTE_MAX_EVENTS`]
+/// long (see `burst::open_paste_is_full`). A pasted block arrives in one burst, and a typed key is a burst of its own, so a
+/// key costs a few milliseconds at most.
 #[cfg(not(unix))]
 fn read_burst() -> io::Result<Vec<event::Event>> {
     let first = event::read()?;
     super::trace::line(|| format!("raw {first:?}"));
     let mut burst = vec![first];
-    let mut in_paste = super::burst::paste_open_after(false, &burst);
+    let mut paste_since = super::burst::paste_open_after(false, &burst).then(Instant::now);
     loop {
-        let wait = if in_paste {
-            PASTE_STALL
-        } else if burst.last().is_some_and(is_enter) {
-            PASTE_GAP
-        } else {
-            BURST_GAP
+        let wait = match paste_since {
+            Some(since) => {
+                let open_for = since.elapsed();
+                if super::burst::open_paste_is_full(open_for, burst.len()) {
+                    return Ok(burst);
+                }
+                PASTE_STALL.min(super::burst::PASTE_MAX_OPEN.saturating_sub(open_for))
+            }
+            None if burst.last().is_some_and(is_enter) => PASTE_GAP,
+            None => BURST_GAP,
         };
         if !event::poll(wait)? {
             return Ok(burst);
@@ -282,7 +290,8 @@ fn read_burst() -> io::Result<Vec<event::Event>> {
         let next = event::read()?;
         super::trace::line(|| format!("raw {next:?}"));
         burst.push(next);
-        in_paste = super::burst::paste_open_after(in_paste, &burst);
+        let open = super::burst::paste_open_after(paste_since.is_some(), &burst);
+        paste_since = open.then(|| paste_since.unwrap_or_else(Instant::now));
     }
 }
 

@@ -41,10 +41,10 @@ mod usage_wait;
 
 pub use agent::{Agent, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
-pub use config::{AgentConfig, ContextHook, Notifier};
+pub use config::{AgentConfig, ContextHook, JobDelivered, Notifier};
 pub use events::{AgentEvents, TryRecvError};
 pub use hook::{HookChain, LifecycleHook, ToolHook};
-pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, job_tool};
+pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, deliver_recovered, job_tool};
 pub use lazy::{LAZY_TOOLS_TYPE, declares_mid_conversation};
 pub use usage_limit::{ResumeSource, UsageWindow};
 pub use usage_wait::{PendingResume, UsageSource};

@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::interactive_pty::{ENTER, Harness, MODEL, Term};
+use spidair_testkit::mock_anthropic::Reply;
 
 /// The second model of the `/model` switch: priced like the first.
 const ALT: &str = "claude-haiku-4-5";
@@ -125,4 +126,106 @@ fn cache_control_warn_false_shows_no_switch_warning() {
     switch_to_alt_model(&mut term);
     term.wait_settled(std::time::Duration::from_millis(400));
     assert!(!term.screen().contains("busted"), "no warning:\n{}", term.screen());
+}
+
+/// The issue's session (#35): an answer that used 431279 tokens, a model change, then a compaction whose kept messages
+/// are the prompt and that answer. The next prompt follows the compaction: the stale usage is no size for a warning.
+fn compacted_session(h: &Harness) -> PathBuf {
+    let header = json!({"type": "session", "version": 3, "id": "compacted", "timestamp": "1970-01-01T00:00:00.000Z",
+        "cwd": h.cwd.to_str().unwrap()});
+    let user = json!({"type": "message", "id": "u0", "parentId": null, "timestamp": "1970-01-01T00:00:01.000Z",
+        "message": {"role": "user", "content": "an earlier question", "timestamp": 1_000}});
+    let answer = json!({"type": "message", "id": "a0", "parentId": "u0", "timestamp": "1970-01-01T00:00:02.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "an earlier answer"}],
+            "api": "anthropic-messages", "provider": "anthropic", "model": MODEL, "stopReason": "stop", "timestamp": 2_000,
+            "usage": {"input": 431_179, "output": 100, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 431_279,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}});
+    let switch = json!({"type": "model_change", "id": "m1", "parentId": "a0", "timestamp": "1970-01-01T00:00:03.000Z",
+        "provider": "anthropic", "modelId": MODEL});
+    let compaction = json!({"type": "compaction", "id": "c1", "parentId": "m1", "timestamp": "1970-01-01T00:20:00.000Z",
+        "summary": "the summary", "firstKeptEntryId": "u0", "tokensBefore": 431_279});
+    let mut text = [header, user, answer, switch, compaction]
+        .map(|v: Value| v.to_string())
+        .join("\n");
+    text.push('\n');
+    let path = h.agent.join("compacted.jsonl");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn a_switch_after_a_compaction_warns_nothing_and_the_next_prompt_asks_nothing() {
+    let h = Harness::new(vec![]);
+    price_models(&h, false);
+    let session = compacted_session(&h);
+    let mut term = spawn_on(&h, &session, &[]);
+    switch_to_alt_model(&mut term);
+    term.type_line("hi");
+    term.wait_settled(std::time::Duration::from_millis(400));
+    let text = flat(&term);
+    assert!(!text.contains("busted"), "no cache warning after a compaction: {text}");
+    assert!(
+        !text.contains("Compact first"),
+        "no idle question after a compaction: {text}"
+    );
+}
+
+/// Eight exchanges of 8,000 characters, the last one answered just now with a usage of 50,100 tokens: a compaction keeps
+/// the last exchange and summarises the rest.
+fn exchanges_session(h: &Harness) -> PathBuf {
+    let now = now_ms();
+    let header = json!({"type": "session", "version": 3, "id": "exchanges", "timestamp": "2026-11-26T00:00:00.000Z",
+        "cwd": h.cwd.to_str().unwrap()});
+    let mut lines = vec![header.to_string()];
+    let mut parent: Value = Value::Null;
+    for i in 0..8 {
+        let (user_id, answer_id) = (format!("u{i}"), format!("a{i}"));
+        let usage = if i == 7 { 50_100 } else { 1_000 };
+        let user = json!({"type": "message", "id": user_id, "parentId": parent, "timestamp": "2026-11-26T00:00:01.000Z",
+            "message": {"role": "user", "content": format!("an earlier question {i} {}", "q".repeat(8000)), "timestamp": now - 1000}});
+        let answer = json!({"type": "message", "id": answer_id, "parentId": user_id, "timestamp": "2026-11-26T00:00:02.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": format!("an earlier answer {i} {}", "a".repeat(8000))}],
+                "api": "anthropic-messages", "provider": "anthropic", "model": MODEL, "stopReason": "stop", "timestamp": now,
+                "usage": {"input": usage - 100, "output": 100, "cacheRead": 0, "cacheWrite": 0, "totalTokens": usage,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}});
+        lines.push(user.to_string());
+        lines.push(answer.to_string());
+        parent = Value::String(format!("a{i}"));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    let path = h.agent.join("exchanges.jsonl");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn a_switch_right_after_an_in_process_compaction_warns_nothing() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models(&h, false);
+    let session = exchanges_session(&h);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/compact");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(&session)
+        .unwrap()
+        .contains("\"type\":\"compaction\"")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no compaction entry:\n{}",
+            term.screen()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    switch_to_alt_model(&mut term);
+    term.type_line("hi");
+    term.wait_settled(std::time::Duration::from_millis(400));
+    let text = flat(&term);
+    assert!(!text.contains("busted"), "no cache warning after a compaction: {text}");
+    assert!(
+        !text.contains("Compact first"),
+        "no idle question after a compaction: {text}"
+    );
 }

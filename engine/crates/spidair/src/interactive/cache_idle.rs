@@ -71,20 +71,27 @@ pub(crate) fn step(i: &PromptFacts) -> Step {
 }
 
 /// The timestamp (Unix ms) and the context size of the last model response in `messages`: its usage total, or an
-/// estimate of the conversation when that response reported none.
+/// estimate of the conversation when that response reported none. After a compaction only a response after it counts:
+/// the kept messages' usage is from before the compaction, and the compacted context has no warm cache, so there is
+/// nothing to lose (`None`, the size unknown until the next answer).
 pub(super) fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
-    messages.iter().rev().find_map(|m| match m {
-        Message::Assistant(a) => {
-            let tokens = if a.usage.total_tokens > 0 {
-                a.usage.total_tokens
-            } else {
-                let text = serde_json::to_string(messages).unwrap_or_default();
-                u64::try_from(spidair_compact::estimate_tokens(&text)).unwrap_or(u64::MAX)
-            };
-            Some((a.timestamp, tokens))
-        }
+    let compacted_at = messages.iter().rev().find_map(|m| match m {
+        Message::CompactionSummary(s) => Some(s.timestamp),
         _ => None,
-    })
+    });
+    let Some(Message::Assistant(a)) = messages.iter().rev().find(|m| matches!(m, Message::Assistant(_))) else {
+        return None;
+    };
+    if compacted_at.is_some_and(|t| a.timestamp <= t) {
+        return None;
+    }
+    let tokens = if a.usage.total_tokens > 0 {
+        a.usage.total_tokens
+    } else {
+        let text = serde_json::to_string(messages).unwrap_or_default();
+        u64::try_from(spidair_compact::estimate_tokens(&text)).unwrap_or(u64::MAX)
+    };
+    Some((a.timestamp, tokens))
 }
 
 fn now_ms() -> u64 {
@@ -276,5 +283,65 @@ mod tests {
         };
         assert_eq!(last_response(&[Message::Assistant(assistant)]), Some((42, 50_000)));
         assert_eq!(last_response(&[]), None);
+    }
+
+    /// A session compacted at `compacted_ms` whose kept assistant answered with `kept_tokens` before the compaction:
+    /// the messages `build_context` gives after a compaction, as a resume or the agent after `compact` holds them.
+    fn compacted(compacted_ms: u64, kept_tokens: u64) -> Vec<Message> {
+        use spidair_types::{AssistantMessage, CompactionSummaryMessage, Usage};
+        vec![
+            Message::CompactionSummary(CompactionSummaryMessage {
+                summary: "the summary".into(),
+                tokens_before: kept_tokens,
+                timestamp: compacted_ms,
+                ..CompactionSummaryMessage::default()
+            }),
+            Message::Assistant(AssistantMessage {
+                timestamp: compacted_ms - 1_000,
+                usage: Usage {
+                    total_tokens: kept_tokens,
+                    ..Usage::default()
+                },
+                ..AssistantMessage::default()
+            }),
+        ]
+    }
+
+    #[test]
+    fn after_a_compaction_the_kept_usage_is_no_response_and_no_switch_warning_follows() {
+        // The issue's session: 431279 tokens of usage, a model switch and a compaction, then the prompt "hi".
+        let messages = compacted(10_000_000, 431_279);
+        assert_eq!(last_response(&messages), None, "no size from before the compaction");
+        let from = Model {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-5-5".into(),
+            ..Model::default()
+        };
+        let to = Model {
+            provider: "anthropic".into(),
+            id: "claude-opus-5-5".into(),
+            cost: spidair_types::ModelCost {
+                input: 5.0,
+                ..Default::default()
+            },
+            ..Model::default()
+        };
+        let context = last_response(&messages).map_or(0, |(_, tokens)| tokens);
+        assert_eq!(spidair_provider::model_switch_warning(&from, &to, context), None);
+    }
+
+    #[test]
+    fn a_response_after_the_compaction_is_the_size_again() {
+        use spidair_types::{AssistantMessage, Usage};
+        let mut messages = compacted(10_000_000, 431_279);
+        messages.push(Message::Assistant(AssistantMessage {
+            timestamp: 10_000_500,
+            usage: Usage {
+                total_tokens: 56_137,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        }));
+        assert_eq!(last_response(&messages), Some((10_000_500, 56_137)));
     }
 }

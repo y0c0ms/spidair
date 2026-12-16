@@ -22,6 +22,7 @@ use spidair_types::{AgentEvent, Message, StopReason};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
+use super::messages::RESTART_DRAFT_ENV;
 use super::plan::PlanRequest;
 use super::term::Term;
 use super::{App, AppCommand, UiRequest};
@@ -185,6 +186,13 @@ impl App {
         self.detect_terminal();
         let input = inbox::start_input(tx)?;
         forward_plans(self.attach_plan(), tx.clone());
+        // A restart carries the prompt's draft (see `Handover::with_draft`): this build starts with it in the prompt.
+        if let Some(draft) = std::env::var_os(RESTART_DRAFT_ENV)
+            .and_then(|draft| draft.into_string().ok())
+            .filter(|draft| !draft.is_empty())
+        {
+            self.handle_ui(UiRequest::PrefillEditor(draft), Instant::now());
+        }
         let mut pacer = Pacer::default();
         let mut first_drawn = false;
         if std::mem::take(&mut edit) {
@@ -238,7 +246,7 @@ impl App {
             // The engine asked to hand the session over to another build: only this thread owns the terminal, so the
             // restore and the exec happen here, between frames. A hand-over that cannot start returns and the app
             // keeps running with the terminal taken back.
-            if self.hand_over(&mut term, &input, out) {
+            if self.hand_over(&mut term, &input, inbox, out, &mut reply, &mut edit) {
                 return Ok(());
             }
             if self.should_quit() {
@@ -254,12 +262,28 @@ impl App {
     ///
     /// The terminal input is parked first: on Windows the new build runs on this console while this process waits for
     /// it, and a reader left running here would take keys from the new build. Parked, nothing reads the console until
-    /// the hand-over has failed (then it resumes).
-    fn hand_over(&mut self, term: &mut Term, input: &InputGate, out: &UnboundedSender<AppCommand>) -> bool {
+    /// the hand-over has failed (then it resumes). The keys the reader took before the park are still queued: they were
+    /// typed before the restart, so they are applied to the prompt first, and the draft the new build starts with holds
+    /// them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the drain applies the queued keys with the loop's reply and external-editor state, as the loop does"
+    )]
+    fn hand_over(
+        &mut self,
+        term: &mut Term,
+        input: &InputGate,
+        inbox: &mut Inbox,
+        out: &UnboundedSender<AppCommand>,
+        reply: &mut Option<String>,
+        edit: &mut bool,
+    ) -> bool {
         let Some(handover) = self.handover.take() else {
             return false;
         };
         input.park();
+        self.apply_queued(inbox.queued(), out, reply, edit);
+        let handover = handover.with_draft(&self.editor.text());
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {

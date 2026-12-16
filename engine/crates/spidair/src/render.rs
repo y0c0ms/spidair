@@ -95,12 +95,18 @@ impl<O: Write, E: Write> Renderer<O, E> {
         if let AgentEvent::AgentStart = event {
             self.failure = None;
         }
+        // A response that ends the run cleanly after an error (an overflow compacted and retried) clears the failure.
         if let AgentEvent::MessageEnd { message } = event
             && let Message::Assistant(m) = message.as_ref()
-            && matches!(m.stop_reason, StopReason::Error | StopReason::Aborted)
         {
-            let why = m.error_message.clone();
-            self.failure = Some(why.unwrap_or_else(|| format!("Request {}", m.stop_reason.as_str())));
+            self.failure = match m.stop_reason {
+                StopReason::Error | StopReason::Aborted => Some(
+                    m.error_message
+                        .clone()
+                        .unwrap_or_else(|| format!("Request {}", m.stop_reason.as_str())),
+                ),
+                _ => None,
+            };
         }
         if self.json {
             // `agent_settled` is an rpc line: print mode's stream ends at `agent_end`, as it always did.

@@ -11,7 +11,7 @@ mod chord;
 use std::io;
 use std::path::Path;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub use chord::Chord;
 
@@ -609,6 +609,21 @@ pub const PANEL: &[PanelRow] = &[
     },
 ];
 
+/// The key as the character it types. Windows reports `AltGr` (the Right Alt that layouts such as pt-PT and de-DE type
+/// `@ { } [ ] \ €` with) as Control and Alt together, on the character itself. A letter with both is a chord (Ctrl+Alt+E
+/// is a binding); any other character with both is text, so both flags are dropped. The app applies it to every key before
+/// the keymap, and the burst rule applies it before it judges a paste.
+pub fn strip_altgr(key: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Char(c) if key.modifiers.contains(both) && !c.is_ascii_alphabetic() => KeyEvent {
+            modifiers: key.modifiers.difference(both),
+            ..key
+        },
+        _ => key,
+    }
+}
+
 /// The panel action a key event is in `context`; `None` when the key is not a panel key there.
 pub fn panel_action(event: KeyEvent, context: PanelContext) -> Option<PanelAction> {
     let chord = Chord::of(event);
@@ -747,6 +762,24 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
+
+    #[test]
+    fn altgr_characters_are_text_and_ctrl_alt_letters_stay_chords() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        // pt-PT and de-DE characters typed with AltGr: the flags go, the character stays.
+        for c in ['@', '{', '}', '[', ']', '\\', '€', '|', '~'] {
+            let key = strip_altgr(KeyEvent::new(KeyCode::Char(c), both));
+            assert_eq!((key.code, key.modifiers), (KeyCode::Char(c), KeyModifiers::NONE), "{c}");
+        }
+        // A letter with Ctrl and Alt is a chord, as Ctrl+Alt+E is.
+        let chord = KeyEvent::new(KeyCode::Char('e'), both);
+        assert_eq!(strip_altgr(chord).modifiers, both);
+        // Shift and the other keys are untouched.
+        let shifted = KeyEvent::new(KeyCode::Char('@'), both | KeyModifiers::SHIFT);
+        assert_eq!(strip_altgr(shifted).modifiers, KeyModifiers::SHIFT);
+        let ctrl = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
+        assert_eq!(strip_altgr(ctrl).modifiers, KeyModifiers::CONTROL);
+    }
 
     #[test]
     fn every_default_key_id_parses() {

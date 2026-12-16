@@ -37,3 +37,10 @@ condition = "AND"
 paths = ['''(^|/)extensions/workspace-brief/brief\.test\.ts$''']
 regexTarget = "line"
 regexes = ['''AKIA''']
+
+# The guard's vendored gitleaks data (engine/crates/spidair-guard): gitleaks' own false-positive samples, which the guard's
+# tests feed to the redactor to prove they stay untouched, and the vendored rule file itself (its rule regexes and the
+# example values in its comments). Both are data copied from gitleaks v8.30.1, not credentials.
+[[allowlists]]
+description = "spidair-guard: vendored gitleaks false-positive samples and rule file (test data copied from gitleaks, not credentials)"
+paths = ['''(^|/)crates/spidair-guard/src/gitleaks-false-positives\.txt$''', '''(^|/)crates/spidair-guard/src/gitleaks\.toml$''']

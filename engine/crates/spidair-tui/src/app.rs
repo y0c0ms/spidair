@@ -618,7 +618,7 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
                 self.first_frame.input_seen();
-                self.handle_key(key, now)
+                self.handle_key(crate::keys::strip_altgr(key), now)
             }
             Event::Paste(text) => {
                 self.dirty = true;

@@ -7,8 +7,13 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use crate::redact::{MIN_VALUE_LENGTH, Redactor, secret_spans};
+use crate::redact::{MIN_VALUE_LENGTH, Redactor, credential_files, env_secrets, file_secrets, secret_spans};
+
+/// The modification time and length of a file when its values were last learned.
+type Stamp = (SystemTime, u64);
 
 /// The known secret values of one session, with a [`Redactor`] that is rebuilt only when a new value arrives.
 ///
@@ -21,6 +26,8 @@ pub struct LearnedSecrets {
     /// Value to name, one entry per value. Sorted, so a rebuild is deterministic.
     known: BTreeMap<String, String>,
     redactor: Redactor,
+    /// The file's stamp when its values were last learned: a file whose stamp is unchanged is not read again.
+    read: BTreeMap<PathBuf, Stamp>,
 }
 
 impl LearnedSecrets {
@@ -30,6 +37,7 @@ impl LearnedSecrets {
         let mut set = Self {
             known: BTreeMap::new(),
             redactor: Redactor::new([]),
+            read: BTreeMap::new(),
         };
         let mut added = false;
         for (name, value) in known {
@@ -64,14 +72,48 @@ impl LearnedSecrets {
         new
     }
 
+    /// The secrets of this process's environment and the credential files of `cwd` and `home` (see
+    /// [`credential_files`]). The set is then kept current with [`LearnedSecrets::learn_files`].
+    pub fn from_env_in(cwd: &Path, home: &Path) -> Self {
+        let mut set = Self::new(env_secrets());
+        set.learn_files(&credential_files(cwd, home));
+        set
+    }
+
+    /// Learns the secret values of these credential files (see [`crate::redact::file_secrets`]), so a `.env` written
+    /// or changed during the session applies from the next text on. A file whose modification time and length are as
+    /// they were at its last read is not read again. Returns how many values were new.
+    pub fn learn_files(&mut self, files: &[PathBuf]) -> usize {
+        let mut new = 0;
+        for file in files {
+            let stamp = file_stamp(file);
+            if stamp.is_some() && self.read.get(file) == stamp.as_ref() {
+                continue;
+            }
+            new += file_secrets(std::slice::from_ref(file))
+                .into_iter()
+                .filter(|(name, value)| self.add(name, value))
+                .count();
+            match stamp {
+                Some(stamp) => self.read.insert(file.clone(), stamp),
+                None => self.read.remove(file),
+            };
+        }
+        if new > 0 {
+            self.rebuild();
+        }
+        new
+    }
+
     /// The text with every known and credential-shaped secret replaced by a marker. See [`Redactor::redact`].
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         self.redactor.redact(text)
     }
 
-    /// Drops every value, the static ones too. Called on session end.
+    /// Drops every value, the static ones too, and the file stamps. Called on session end.
     pub fn clear(&mut self) {
         self.known.clear();
+        self.read.clear();
         self.rebuild();
     }
 
@@ -87,4 +129,10 @@ impl LearnedSecrets {
     fn rebuild(&mut self) {
         self.redactor = Redactor::new(self.known.iter().map(|(v, n)| (n.clone(), v.clone())));
     }
+}
+
+/// The modification time and length of `file`, when it is a regular file whose time can be read.
+fn file_stamp(file: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(file).ok().filter(std::fs::Metadata::is_file)?;
+    Some((meta.modified().ok()?, meta.len()))
 }

@@ -37,6 +37,14 @@ const THREE_LINES: &str = "line one\nline two\nline three";
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
+/// The gap between the pieces of a herdr `send-text` paste (a line sent, then the next one): longer than a burst's gap, so
+/// each piece is read apart.
+const HERDR_PIECE_GAP: Duration = Duration::from_millis(50);
+/// The gap the split test writes its two halves with: a split inside a line, or between two lines, as a slow pipe gives.
+const SPLIT_GAP: Duration = Duration::from_millis(30);
+/// How long the split test waits after its paste before it checks that nothing was sent (a submit would show by then).
+const SPLIT_SETTLE: Duration = Duration::from_millis(500);
+
 /// The spidair engine in a pseudo console of its own, with the mock as its provider. `screen` is the terminal parser's
 /// view of what the engine drew; `dir` is its agent dir (the session and `spidair.log`).
 struct Conpty {
@@ -198,13 +206,18 @@ fn wait_until(what: &str, engine: &Conpty, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// Writes a paste as the terminal sends it, then checks that it is one editor buffer: nothing is sent while it is in the
-/// editor, and on Enter the one prompt is the three lines, newlines kept.
-fn assert_paste_is_one_editor_buffer(paste: &[u8]) {
+/// Writes a paste in `pieces` (one write each, `gap` apart, as a terminal or herdr sends it), then checks that it is one
+/// editor buffer: nothing is sent while it is in the editor, and on Enter the one prompt is the three lines, newlines kept.
+fn assert_pieces_are_one_editor_buffer(pieces: &[&[u8]], gap: Duration) {
     let mut engine = Conpty::start(vec![Reply::Text("paste answer".into())]);
     let agent = engine.agent();
     wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
-    engine.write(paste);
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            thread::sleep(gap);
+        }
+        engine.write(piece);
+    }
     wait_until("the paste in the editor or sent", &engine, || {
         engine.screen().contains("line three") || !user_messages(&agent).is_empty()
     });
@@ -226,6 +239,11 @@ fn assert_paste_is_one_editor_buffer(paste: &[u8]) {
     );
 }
 
+/// Writes a paste in one write and checks it is one editor buffer (see [`assert_pieces_are_one_editor_buffer`]).
+fn assert_paste_is_one_editor_buffer(paste: &[u8]) {
+    assert_pieces_are_one_editor_buffer(&[paste], Duration::ZERO);
+}
+
 /// A bracketed paste with CRLF line ends, written in one write: the probe the operator ran through `ConPTY`.
 #[test]
 fn conpty_bracketed_paste_with_crlf_is_one_editor_buffer() {
@@ -245,4 +263,91 @@ fn conpty_herdr_send_text_with_lf_is_one_editor_buffer() {
 #[test]
 fn conpty_plain_burst_with_crlf_is_one_editor_buffer() {
     assert_paste_is_one_editor_buffer(b"line one\r\nline two\r\nline three");
+}
+
+/// A herdr `send-text` of a paste with LF line ends, in three pieces 50 ms apart: `line one\n`, `line two\n`, `line three`.
+/// The line feeds are newlines, so the pieces are one editor buffer and nothing is sent. Before the line-feed fix the first
+/// piece's line end submitted `line one`.
+#[test]
+fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
+    assert_pieces_are_one_editor_buffer(
+        &[
+            b"line one\n".as_slice(),
+            b"line two\n".as_slice(),
+            b"line three".as_slice(),
+        ],
+        HERDR_PIECE_GAP,
+    );
+}
+
+/// The three-line paste split at every offset, the two halves written 30 ms apart: each split is one editor buffer, nothing
+/// is sent while it is in the editor, and on Enter the prompt is the three lines. One engine serves every split (one turn
+/// each), so the test stays inside its pty time limit.
+#[test]
+fn a_three_line_paste_split_at_every_offset_is_one_editor_buffer() {
+    let payload = THREE_LINES.as_bytes();
+    let splits: Vec<usize> = (1..payload.len()).collect();
+    let script = (0..splits.len())
+        .map(|k| Reply::Text(format!("split answer {k}")))
+        .collect();
+    let mut engine = Conpty::start(script);
+    let agent = engine.agent();
+    wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
+    for (k, &at) in splits.iter().enumerate() {
+        engine.write(&payload[..at]);
+        thread::sleep(SPLIT_GAP);
+        engine.write(&payload[at..]);
+        thread::sleep(SPLIT_SETTLE);
+        let sent = user_messages(&agent);
+        assert_eq!(
+            sent.len(),
+            k,
+            "the split at byte {at} sent no prompt before Enter: {sent:?}\n{}",
+            engine.report()
+        );
+        engine.write(b"\r");
+        wait_until("the split's answer", &engine, || {
+            answered(&agent, &format!("split answer {k}"))
+        });
+    }
+    let users = user_messages(&agent);
+    assert!(
+        users.len() == splits.len() && users.iter().all(|user| user == THREE_LINES),
+        "every split is the three lines: {users:?}\n{}",
+        engine.report()
+    );
+}
+
+/// A 64 KB paste in one write, with a line end in it: the prompt holds all of it, nothing is sent before Enter, and the
+/// Enter sends it whole. The unix twin is `bracketed_paste_of_64k_arrives_in_full_without_more_keys` (`tty_input_pty.rs`).
+#[test]
+fn a_64_kb_paste_is_one_editor_buffer() {
+    let payload = format!("{}\nline two", "x".repeat(64 * 1024 - 9));
+    assert_eq!(payload.len(), 64 * 1024);
+    let mut engine = Conpty::start(vec![Reply::Text("big paste answer".into())]);
+    let agent = engine.agent();
+    wait_until("the engine's footer", &engine, || engine.screen().contains("claud"));
+    engine.write(payload.as_bytes());
+    // A paste over 20 000 characters is drawn as its marker, not its text: the marker is the editor's one buffer.
+    let marker = format!("{} chars]", payload.len());
+    wait_until("the paste's marker in the editor", &engine, || {
+        engine.screen().contains(&marker)
+    });
+    thread::sleep(SETTLE);
+    let sent = user_messages(&agent);
+    assert!(
+        sent.is_empty() && engine.mock.requests().is_empty(),
+        "the 64 KB paste sent no prompt before Enter: {sent:?}\n{}",
+        engine.report()
+    );
+    engine.write(b"\r");
+    wait_until("the paste's answer", &engine, || answered(&agent, "big paste answer"));
+    let users = user_messages(&agent);
+    assert!(
+        users.len() == 1 && users[0] == payload,
+        "the paste is one prompt of {} bytes; the prompt sent has {} bytes\n{}",
+        payload.len(),
+        users.first().map_or(0, String::len),
+        engine.report()
+    );
 }

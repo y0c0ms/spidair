@@ -21,6 +21,8 @@ use ratatui::layout::Rect;
 
 use super::{App, Handover};
 use scroll::ScrollBackend;
+#[cfg(not(unix))]
+use spidair_proctree::ProcessTree;
 
 mod scroll;
 
@@ -124,8 +126,9 @@ impl Term {
     /// with its code, so the old engine is a thin parent for the whole new session (its memory stays allocated while
     /// the child runs). The parent must wait rather than exit: the shell that started this engine waits for this
     /// process, and would read the console the new engine uses. So the caller has parked the terminal input first (see
-    /// `App::hand_over`): the parent waits without reading a key. Either way the child inherits the environment, the
-    /// parent's `MALLOC_*` tuning included.
+    /// `App::hand_over`): the parent waits without reading a key. On Windows the child is in a kill-on-close job, so a
+    /// parent that is killed takes the child with it. Either way the child inherits the environment, the parent's
+    /// `MALLOC_*` tuning included.
     pub(super) fn hand_over(&mut self, handover: &Handover) -> io::Result<()> {
         let mut command = handover.command();
         restore();
@@ -138,7 +141,19 @@ impl Term {
         }
         #[cfg(not(unix))]
         {
-            match command.status() {
+            // The candidate runs in a kill-on-close job: a process that is killed while it runs takes the candidate with it,
+            // so no engine outlives the one that handed over. The job is released once the candidate ended on its own.
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    self.resume()?;
+                    return Err(e);
+                }
+            };
+            let mut tree = ProcessTree::assign(Some(child.id()));
+            let status = child.wait();
+            tree.release();
+            match status {
                 Ok(status) => std::process::exit(status.code().unwrap_or(1)),
                 Err(e) => {
                     self.resume()?;

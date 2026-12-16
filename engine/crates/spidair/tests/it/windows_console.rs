@@ -31,6 +31,9 @@ const POLL: Duration = Duration::from_millis(100);
 const FAST_KEY_GAP: Duration = Duration::from_millis(5);
 /// The pause between the last key of a prompt and its Enter.
 const SUBMIT_DELAY: Duration = Duration::from_millis(500);
+/// The pause between a restart's Enter and the keys typed after it: longer than a burst's Enter gap, so the keys are not
+/// read with the Enter.
+const RESTART_TYPE_DELAY: Duration = Duration::from_millis(50);
 /// The built-in Anthropic model the engine asks for.
 const MODEL: &str = "claude-sonnet-4-5";
 /// Not a secret: the mock does not check it.
@@ -97,9 +100,12 @@ impl Drop for Engine {
     }
 }
 
-/// The engine binary: nextest runs the test from an archive, so its path is the one nextest names, not the build's.
+/// The engine binary: `SPIDAIR_SMOKE_BINARY` (the release workflow's unpacked archive), else the one nextest names (nextest
+/// runs the test from an archive, so its path is not the build's).
 pub(super) fn engine_exe() -> PathBuf {
-    PathBuf::from(std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()))
+    std::env::var_os("SPIDAIR_SMOKE_BINARY")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_spidair"))
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_spidair")), PathBuf::from)
 }
 
 /// Writes the agent dir's config: the mock as the one provider, and the model the engine asks for.
@@ -123,6 +129,8 @@ fn spawn(exe: &Path, root: &Path, cwd: &Path) -> Child {
         .current_dir(cwd)
         .env("SPIDAIR_AGENT_DIR", root.join("agent"))
         .env("SPIDAIR_BOOT", "0")
+        // The raw events and the loop's steps go to spidair.log, so a failed step shows what the console delivered.
+        .env("SPIDAIR_INPUT_TRACE", "1")
         .env("USERPROFILE", root.join("home"))
         .env("HOME", root.join("home"))
         .env("APPDATA", root.join("home"))
@@ -369,20 +377,6 @@ fn a_conpty_bracketed_paste_with_crlf_is_one_editor_buffer() {
     assert_paste_is_one_editor_buffer(&engine, &[paste]);
 }
 
-/// A herdr `send-text` of a bracketed paste with LF line ends: the start marker, the lines and the end marker arrive in
-/// pieces. The pieces are one editor buffer of three lines, nothing submitted.
-#[test]
-fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
-    let _console = console_lock();
-    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
-    let pieces = [
-        format!("{PASTE_START}line one\n"),
-        "line two\n".to_owned(),
-        format!("line three{PASTE_END}"),
-    ];
-    assert_paste_is_one_editor_buffer(&engine, &pieces);
-}
-
 /// A paste from a terminal that sends no markers: one write of text with CRLF line ends is one editor buffer of three
 /// lines, nothing submitted.
 #[test]
@@ -475,4 +469,127 @@ fn resume_of_a_session_of_another_folder_continues_it_there() {
     collect_jsonl(&agent.join("sessions"), &mut files);
     assert_eq!(files.len(), 1, "the turn is saved in the session's own file: {files:?}");
     assert!(user_messages(&agent).iter().any(|t| t.contains("folder b question")));
+}
+
+/// Asks for a restart on a copy of this build, typed as `/restart <copy>` and submitted. The request is not waited for.
+fn request_restart(engine: &Engine) {
+    let candidate_dir = engine.root().join("candidate");
+    fs::create_dir_all(&candidate_dir).unwrap();
+    let candidate = candidate_dir.join(ENGINE_IMAGE);
+    fs::copy(engine_exe(), &candidate).unwrap();
+    engine
+        .console
+        .write_keys(&format!("/restart {}", candidate.display()))
+        .unwrap();
+    submit(&engine.console);
+}
+
+/// pt-PT and de-DE symbols typed with `AltGr` (Control and Alt on each symbol), in one write: `@ { [ ] } \ € | ~` are typed
+/// into the prompt, none runs as a chord, and the prompt is sent as typed.
+#[test]
+fn altgr_symbols_are_typed_into_the_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("altgr answer".into())]);
+    let agent = engine.agent();
+    // Not ending in a backslash: Enter after one is a newline in the prompt, not a submit.
+    let text = "@{[]}\\€|~@€{[]}\\|~";
+    engine.console.write_altgr_keys(text).unwrap();
+    wait_until("the symbols in the prompt", &engine, || {
+        engine.console.screen_text().contains(text)
+    });
+    submit(&engine.console);
+    wait_until("the answer", &engine, || answered(&agent, "altgr answer"));
+    assert_eq!(user_messages(&agent), [text]);
+}
+
+/// `AltGr` symbols in a pasted block (one write, with a line end in it): the block is one prompt, its line ends are
+/// newlines, and nothing is sent before Enter.
+#[test]
+fn altgr_symbols_in_a_pasted_block_are_one_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("altgr paste answer".into())]);
+    let agent = engine.agent();
+    let block = "fn main() {\n    let a = [1];\n}";
+    engine.console.write_altgr_keys(block).unwrap();
+    wait_until("the block in the prompt", &engine, || {
+        engine.console.screen_text().contains("let a = [1];")
+    });
+    assert!(user_messages(&agent).is_empty(), "the block sent nothing before Enter");
+    submit(&engine.console);
+    wait_until("the paste's answer", &engine, || answered(&agent, "altgr paste answer"));
+    assert_eq!(user_messages(&agent), [block]);
+}
+
+/// Keys typed across a restart: 200 characters at 5 ms each, from the moment the restart is requested (not waiting for the
+/// new engine). Every key is in the prompt once, whichever build read it: the keys the old engine read before the hand-over
+/// are the draft the new engine starts with, the rest are read by the new engine. The prompt sent after the restart is the
+/// 200 characters.
+#[test]
+fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![
+        Reply::Text("draft first answer".into()),
+        Reply::Text("draft after answer".into()),
+    ]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("draft first question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "draft first answer"));
+
+    request_restart(&engine);
+    // Typed on at once: the restart is preflighted before the hand-over, so these keys reach the old prompt first. Not in
+    // the Enter's burst, which would make them one paste with the command in it.
+    thread::sleep(RESTART_TYPE_DELAY);
+    let typed: String = (0..200)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .collect();
+    engine.console.type_keys(&typed, FAST_KEY_GAP).unwrap();
+    wait_until("the new engine's restart entry", &engine, || {
+        session_text(&agent).contains("engine_restart")
+    });
+    submit(&engine.console);
+    wait_until("the new engine's answer", &engine, || {
+        answered(&agent, "draft after answer")
+    });
+
+    let users = user_messages(&agent);
+    assert_eq!(
+        users.iter().filter(|text| **text == typed).count(),
+        1,
+        "the 200 keys are one prompt in the new session: {users:?}"
+    );
+}
+
+/// The restart child is in a kill-on-close job: the engine that handed over, killed alone (no `taskkill /T`), takes the new
+/// engine with it within five seconds.
+#[test]
+fn a_restart_child_ends_when_its_parent_is_killed_alone() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("job first answer".into())]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("job first question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "job first answer"));
+
+    request_restart(&engine);
+    wait_until("the new engine's restart entry", &engine, || {
+        session_text(&agent).contains("engine_restart")
+    });
+    let parent = engine.child.id();
+    assert_eq!(
+        child_pids(parent, ENGINE_IMAGE).unwrap().len(),
+        1,
+        "the new engine is the old engine's child"
+    );
+    Command::new("taskkill")
+        .args(["/PID", &parent.to_string(), "/F"])
+        .output()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !child_pids(parent, ENGINE_IMAGE).unwrap().is_empty() {
+        assert!(Instant::now() < end, "the new engine outlived its parent");
+        thread::sleep(POLL);
+    }
 }

@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, log_line,
-    run_aborted,
+    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, UserMessage,
+    log_line, run_aborted,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::compaction::CompactOutcome;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, JobDelivered};
 use crate::events::{AgentEvents, Envelope};
 use crate::jobs::{JobEntry, JobInfo, JobStatus};
 use crate::lazy;
@@ -28,6 +28,9 @@ pub(crate) struct State {
     steering: VecDeque<Message>,
     /// True while the steering queue holds a message: what a waiting tool call hears (see [`Agent::preempt_flag`]).
     steering_waiting: watch::Sender<bool>,
+    /// True while any operator message is queued (a steer, a follow-up or a prompt sent during the run): what a tool
+    /// that waits for the operator hears (see [`Agent::input_flag`]).
+    input_waiting: watch::Sender<bool>,
     follow_up: VecDeque<Message>,
     /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).
     riders: Vec<Message>,
@@ -45,6 +48,9 @@ pub(crate) struct State {
     /// An overflow was compacted and retried, and no response has come since: the next overflow ends the run (see
     /// `turn::overflow_retry`).
     pub(crate) overflow_retried: bool,
+    /// Index in `messages` from which the usage of the assistant messages is from the current context: the messages before
+    /// it are the ones the last compaction kept (see `StreamRequest::anchor_from`). 0 when nothing was compacted.
+    pub(crate) usage_from: usize,
     /// Awaited before a run's first model request (see [`Agent::set_request_barrier`]).
     pub(crate) request_barrier: Option<RequestBarrier>,
 }
@@ -83,6 +89,8 @@ impl State {
     /// messages have text here. Also sets the steering-waiting flag of the running tool calls.
     pub(crate) fn emit_queues(&mut self) {
         self.steering_waiting.send_replace(!self.steering.is_empty());
+        self.input_waiting
+            .send_replace(!self.steering.is_empty() || !self.follow_up.is_empty());
         let texts = |queue: &VecDeque<Message>| -> Vec<String> {
             queue
                 .iter()
@@ -140,6 +148,7 @@ impl Agent {
             steering: VecDeque::new(),
             riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
+            input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
             deliveries: Vec::new(),
             run: None,
@@ -149,6 +158,7 @@ impl Agent {
             usage: WaitState::default(),
             stop_after_turn: false,
             overflow_retried: false,
+            usage_from: 0,
             request_barrier: None,
         };
         Self {
@@ -265,6 +275,12 @@ impl Agent {
     /// steer is queued while a run is active; the queue is drained at the next batch boundary.
     pub(crate) fn preempt_flag(&self) -> watch::Receiver<bool> {
         self.lock().steering_waiting.subscribe()
+    }
+
+    /// The input flag of the running tool calls: set while any operator message is queued, a steer or a follow-up or a
+    /// prompt sent during the run. A tool that waits for the operator (an MCP sign-in) hands control back on it.
+    pub(crate) fn input_flag(&self) -> watch::Receiver<bool> {
+        self.lock().input_waiting.subscribe()
     }
 
     /// Starts a run with `message` and returns when the agent is idle again (see [`Agent::start`]).
@@ -442,6 +458,43 @@ impl Agent {
         !*self.inner.busy.borrow()
     }
 
+    /// Esc: aborts the run and, once it has ended, sends the queued messages (steering, then follow-ups) as the message of
+    /// a new run. Returns false when the run did not end within `within`: nothing is sent and the queued messages stay
+    /// queued. `build` makes the message from the joined texts.
+    pub async fn abort_and_send_queued(&self, within: Duration, build: impl FnOnce(String) -> UserMessage) -> bool {
+        self.abort();
+        if tokio::time::timeout(within, self.wait_idle()).await.is_err() {
+            return false;
+        }
+        self.send_queued(build)
+    }
+
+    /// Sends the queued user messages as one message of a new run, when no run is active. The queues are emptied in the
+    /// same step that starts the run, so a message is never dropped. False when a run is active or the agent is shut down.
+    fn send_queued(&self, build: impl FnOnce(String) -> UserMessage) -> bool {
+        let mut st = self.lock();
+        if st.run.is_some() || st.shut_down {
+            return false;
+        }
+        let steering = std::mem::take(&mut st.steering);
+        let follow_up = std::mem::take(&mut st.follow_up);
+        let texts: Vec<String> = steering
+            .into_iter()
+            .chain(follow_up)
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect();
+        if texts.is_empty() {
+            return true;
+        }
+        st.emit_queues();
+        let message: Message = build(texts.join("\n\n")).into();
+        self.start_run(&mut st, vec![message]);
+        true
+    }
+
     /// Drops the queued steering and follow-up messages and returns their texts, in queue order (Pi's `clearQueue`).
     /// Only user messages have text here; the queues hold nothing else.
     pub fn clear_queues(&self) -> (Vec<String>, Vec<String>) {
@@ -501,7 +554,17 @@ impl Agent {
 
     /// Replaces the conversation (session switch, compaction); jobs and queues are kept.
     pub fn replace_messages(&self, messages: Vec<Message>) {
-        self.lock().messages = messages;
+        let mut st = self.lock();
+        st.messages = messages;
+        st.usage_from = 0;
+    }
+
+    /// Replaces the messages with a compaction's. Its messages (the summary and the kept ones) carry usage from before the
+    /// compaction; the usage of the messages after them is the current context's.
+    fn replace_compacted(&self, messages: Vec<Message>) {
+        let kept = messages.len();
+        self.replace_messages(messages);
+        self.lock().usage_from = kept;
     }
 
     /// Compacts the conversation now. Fails when no compaction is configured or the agent is busy. While it runs the
@@ -527,7 +590,7 @@ impl Agent {
             Err(e) => Err(e),
         };
         if let Ok(outcome) = &result {
-            self.replace_messages(outcome.messages.clone());
+            self.replace_compacted(outcome.messages.clone());
             self.with(|st| lazy::on_compaction(&st.cfg));
         }
         self.with(|st| {
@@ -555,7 +618,7 @@ impl Agent {
         match compaction.compact(&messages, cancel.clone()).await {
             Ok(outcome) => {
                 let after = outcome.messages.len();
-                self.replace_messages(outcome.messages);
+                self.replace_compacted(outcome.messages);
                 self.with(|st| lazy::on_compaction(&st.cfg));
                 // The summary takes the place of one entry: the entries it replaced are the ones that are gone.
                 Some((before + 1).saturating_sub(after))
@@ -592,7 +655,7 @@ impl Agent {
         };
         match compaction.compact(&messages, cancel.clone()).await {
             Ok(outcome) => {
-                self.replace_messages(outcome.messages);
+                self.replace_compacted(outcome.messages);
                 self.with(|st| lazy::on_compaction(&st.cfg));
             }
             Err(Error::Aborted) => {}
@@ -651,6 +714,12 @@ impl Agent {
         self.lock().cfg.session_id = id;
     }
 
+    /// Sets the hook told each background job whose result reaches the conversation (see [`JobDelivered`]). It runs
+    /// under the agent's lock when a `job` call returns a result, so it must not call the agent.
+    pub fn set_job_delivered(&self, hook: Option<JobDelivered>) {
+        self.lock().cfg.job_delivered = hook;
+    }
+
     /// Runs the tools in `cwd` from the next tool batch on: the folder a session of another folder moves the run to.
     pub fn set_cwd(&self, cwd: impl Into<std::path::PathBuf>) {
         self.lock().cfg.cwd = cwd.into();
@@ -686,6 +755,7 @@ impl Agent {
             st.steering.clear();
             st.riders.clear();
             st.steering_waiting.send_replace(false);
+            st.input_waiting.send_replace(false);
             st.follow_up.clear();
             usage_wait::drop_pending(&mut st);
             if let Some(run) = &st.run {

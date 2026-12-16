@@ -20,7 +20,9 @@ impl Editor {
             KeyCode::Char(c) if ctrl => return self.ctrl_key(c, last),
             KeyCode::Char(c) if alt => return self.alt_key(c, last),
             KeyCode::Char(c) => self.type_char(c, last),
-            KeyCode::Enter if m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => self.insert_newline(),
+            KeyCode::Enter if m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                self.insert_newline();
+            }
             KeyCode::Enter => self.enter(),
             KeyCode::Backspace if alt || ctrl => self.kill(self.word_before(self.cursor), self.cursor, last),
             KeyCode::Backspace => self.backspace(),

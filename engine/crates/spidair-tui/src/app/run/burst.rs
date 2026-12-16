@@ -1,11 +1,13 @@
 //! What one burst of terminal input means. Windows delivers a pasted block as key presses, one per character, with each
 //! newline as an Enter; an Enter submits the prompt, so a paste with a newline in it would send its first line. Two
 //! shapes are a paste:
-//! - the bracketed-paste markers (`ESC [ 200 ~` ... `ESC [ 201 ~`) arrive as key presses too (the console sends the
-//!   escape as the Escape key): everything between them is one paste, newlines kept, nothing submitted;
-//! - a terminal that sends no markers: a burst of text keys with a newline before its last key is one paste, as the
-//!   terminal sends a bracketed paste on unix. A line typed with its Enter in the same burst (a write of `/restart x\r`)
-//!   ends on its Enter and still submits.
+//! - the bracketed-paste markers (the Escape key, then `[200~` ... the Escape key, then `[201~`) arrive as key presses too:
+//!   everything between them is one paste, newlines kept, nothing submitted. The Escape key makes a marker: its characters
+//!   typed on their own are text;
+//! - a terminal that sends no markers: a burst of text keys with a line end in it is one paste, its line ends kept and a
+//!   trailing one too (it is not submitted, as on unix). An Enter by itself is a typed key and submits.
+//!
+//! Inside a paste the keys that are not text (an Escape, a control or Alt chord, an arrow) are dropped: they are not run.
 //!
 //! A line end is one newline whatever its bytes. On a `ConPTY` a CR arrives as an Enter key and an LF as an Enter key with
 //! Control set (measured in the console trace of GitHub's Windows runner, `SPIDAIR_INPUT_TRACE=1`); a CR followed by an
@@ -14,13 +16,29 @@
 //! everywhere.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
-/// The bracketed-paste markers as the characters a terminal sends. The escape before them is not in the marker: the
-/// Escape key may not come through (see [`marker_span`]).
+use crate::keys::strip_altgr;
+
+/// The bracketed-paste markers as the characters a terminal sends. The Escape key before them is part of the marker (see
+/// [`marker_span`]); the characters alone are text.
 const PASTE_START: &str = "[200~";
 const PASTE_END: &str = "[201~";
+
+/// How long a bracketed paste may stay open, from its start marker, before its burst ends with the text it has. A paste
+/// whose end marker does not come in time is cut here, so the reader does not wait on it forever.
+pub(super) const PASTE_MAX_OPEN: Duration = Duration::from_secs(10);
+/// The most events the burst of an open paste holds before it ends: a key press and its release per character, so about
+/// 1 MB of text.
+pub(super) const PASTE_MAX_EVENTS: usize = 1 << 21;
+
+/// Whether the burst of an open paste ends now: it has been open for [`PASTE_MAX_OPEN`], or holds [`PASTE_MAX_EVENTS`]
+/// events. The text it has is then one paste; the rest of the paste is read as a burst of its own.
+pub(super) fn open_paste_is_full(open_for: Duration, events: usize) -> bool {
+    open_for >= PASTE_MAX_OPEN || events >= PASTE_MAX_EVENTS
+}
 
 /// The events of a burst as the app takes them. A bracketed paste (the text between its markers) is one `Event::Paste`
 /// with its newlines kept and nothing submitted; a plain burst that is a paste by its keys (see [`paste_of`]) is one
@@ -60,10 +78,10 @@ pub(super) fn paste_open_after(open: bool, burst: &[Event]) -> bool {
     }
 }
 
-/// The paste text of a burst of plain keys, or `None` when the burst is not a paste. A paste is only keys (text, Enter,
-/// Tab; Shift allowed) and has a newline before its last key (trailing newlines are kept in the text, not submitted).
-/// Focus and resize events are the window's, not typing: they may come with a paste and do not end it. Any other event
-/// (a mouse event), a control or alt chord, or any other key keeps the burst as events.
+/// The paste text of a burst of plain keys, or `None` when the burst is not a paste. A paste is keys with a line end in it
+/// and some text besides the line ends (see [`key_text`]); its trailing newline is kept in the text, not submitted. Focus and
+/// resize events are the window's, not typing: they may come with a paste and do not end it. Any other event (a mouse
+/// event) keeps the burst as events.
 fn paste_of(burst: &[Event]) -> Option<String> {
     if burst.iter().any(|e| {
         !matches!(
@@ -73,8 +91,8 @@ fn paste_of(burst: &[Event]) -> Option<String> {
     }) {
         return None;
     }
-    let (text, only_text) = key_text(burst);
-    (only_text && text.trim_end_matches('\n').contains('\n')).then_some(text)
+    let text = key_text(burst);
+    (text.contains('\n') && text.chars().any(|c| c != '\n')).then_some(text)
 }
 
 /// Events that are not a paste: a burst of plain keys that is one (see [`paste_of`]) becomes its window events and one
@@ -93,7 +111,7 @@ fn plain(events: &[Event], out: &mut Vec<Event>) {
 /// (Escape, arrows, chords) are dropped: they are not in a paste, and nothing in it is submitted.
 fn paste(content: &[Event], out: &mut Vec<Event>) {
     window_events(content, out);
-    out.push(Event::Paste(key_text(content).0));
+    out.push(Event::Paste(key_text(content)));
 }
 
 /// The events of a burst that are not keys (the window's focus and resize events, a mouse event), in order.
@@ -103,11 +121,10 @@ fn window_events(events: &[Event], out: &mut Vec<Event>) {
 
 /// The text of the key presses of `events`: a character or a tab as itself, a line end as one `\n`. A CR (an Enter key,
 /// or a `\r` character) is a line end; an LF (a `\n` character, or an Enter key with Control, which is what `ConPTY` sends)
-/// is one too, except directly after a CR, where the pair is one line end. The flag is false when a key is not text (a
-/// control or alt chord, Escape, an arrow); that key is not in the text.
-fn key_text(events: &[Event]) -> (String, bool) {
+/// is one too, except directly after a CR, where the pair is one line end. A key that is not text is not in the text: a
+/// control or Alt chord (Ctrl+C, Alt+B), an Escape, an arrow, a control character. `AltGr` is text (see [`strip_altgr`]).
+fn key_text(events: &[Event]) -> String {
     let mut text = String::new();
-    let mut only_text = true;
     let mut after_cr = false;
     for event in events {
         let Some(code) = press_code(event) else {
@@ -116,12 +133,12 @@ fn key_text(events: &[Event]) -> (String, bool) {
         let Event::Key(key) = event else {
             continue;
         };
+        let key = strip_altgr(*key);
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.modifiers.contains(KeyModifiers::ALT) {
-            only_text = false;
             after_cr = false;
             continue;
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let is_lf = code == KeyCode::Char('\n') || (code == KeyCode::Enter && control);
         let is_cr = code == KeyCode::Char('\r') || (code == KeyCode::Enter && !control);
         if is_lf && after_cr {
@@ -135,16 +152,15 @@ fn key_text(events: &[Event]) -> (String, bool) {
         }
         after_cr = false;
         if control {
-            only_text = false;
             continue;
         }
         match code {
             KeyCode::Tab => text.push('\t'),
-            KeyCode::Char(c) => text.push(c),
-            _ => only_text = false,
+            KeyCode::Char(c) if !c.is_control() => text.push(c),
+            _ => {}
         }
     }
-    (text, only_text)
+    text
 }
 
 /// The key code of a key press (a release, and any other event, has none).
@@ -168,9 +184,9 @@ fn first_marker(events: &[Event]) -> Option<(Range<usize>, bool)> {
     }
 }
 
-/// The index range of the first occurrence of `marker` in `events`: its characters as key presses, with an Escape key
-/// before them when the terminal sent one. The releases between its keys, and the release of its last key, are in the
-/// range.
+/// The index range of the first occurrence of `marker` in `events`: the Escape key, then its characters as key presses.
+/// The releases between its keys, and the release of its last key, are in the range. Without the Escape key the characters
+/// are text, so a paste of the literal `[200~` is kept.
 fn marker_span(events: &[Event], marker: &str) -> Option<Range<usize>> {
     let presses: Vec<(usize, KeyCode)> = events
         .iter()
@@ -179,8 +195,10 @@ fn marker_span(events: &[Event], marker: &str) -> Option<Range<usize>> {
         .collect();
     let chars: Vec<KeyCode> = marker.chars().map(KeyCode::Char).collect();
     (0..presses.len()).find_map(|p| {
-        let first = if presses[p].1 == KeyCode::Esc { p + 1 } else { p };
-        let keys = presses.get(first..first + chars.len())?;
+        if presses[p].1 != KeyCode::Esc {
+            return None;
+        }
+        let keys = presses.get(p + 1..p + 1 + chars.len())?;
         if !keys.iter().map(|(_, code)| code).eq(chars.iter()) {
             return None;
         }
@@ -190,10 +208,10 @@ fn marker_span(events: &[Event], marker: &str) -> Option<Range<usize>> {
     })
 }
 
-/// Whether the last key presses of `events` are the characters of `marker`.
+/// Whether the last key presses of `events` are the Escape key and the characters of `marker`.
 fn ends_with_marker(events: &[Event], marker: &str) -> bool {
     let mut last = events.iter().rev().filter_map(press_code);
-    marker.chars().rev().all(|c| last.next() == Some(KeyCode::Char(c)))
+    marker.chars().rev().all(|c| last.next() == Some(KeyCode::Char(c))) && last.next() == Some(KeyCode::Esc)
 }
 
 #[cfg(test)]
@@ -229,6 +247,20 @@ mod tests {
             events.push(release);
         }
         events
+    }
+
+    /// The key presses and releases of `text` typed with `AltGr`: each symbol carries Control and Alt, as Windows reports it
+    /// (letters are typed without `AltGr`; an LF and a CR are Enter keys, as in `typed`).
+    fn typed_with_altgr(text: &str) -> Vec<Event> {
+        typed(text)
+            .into_iter()
+            .map(|event| match event {
+                Event::Key(key) if matches!(key.code, KeyCode::Char(c) if !c.is_ascii_alphabetic()) => Event::Key(
+                    KeyEvent::new_with_kind(key.code, KeyModifiers::CONTROL | KeyModifiers::ALT, key.kind),
+                ),
+                event => event,
+            })
+            .collect()
     }
 
     /// A pasted block of several lines is one paste, its newlines kept: the first line is not submitted.
@@ -285,10 +317,21 @@ mod tests {
         assert_eq!(paste_of(&events).as_deref(), Some("a\nb"));
     }
 
-    /// A line typed with its Enter in the same burst submits as a typed line does: the Enter is its last key.
+    /// A line typed with its Enter in the same burst is a paste that stays unsent: a trailing newline is text, not a submit,
+    /// as on unix (a machine-speed burst cannot tell a typed Enter from a pasted newline).
     #[test]
-    fn a_line_typed_with_its_enter_in_one_burst_is_not_a_paste() {
-        assert_eq!(paste_of(&typed("/restart C:\\spidair.exe\n")), None);
+    fn a_line_typed_with_its_enter_in_one_burst_is_a_paste_that_stays_unsent() {
+        assert_eq!(
+            paste_of(&typed("/restart C:\\spidair.exe\n")).as_deref(),
+            Some("/restart C:\\spidair.exe\n")
+        );
+    }
+
+    /// A single line whose newline is its last key is one paste with that newline kept (the F2 shape: one line copied with
+    /// its trailing newline).
+    #[test]
+    fn a_single_line_with_a_trailing_newline_is_one_paste() {
+        assert_eq!(paste_of(&typed("line one\n")).as_deref(), Some("line one\n"));
     }
 
     /// Text typed in one burst with no newline stays keys: nothing is submitted by it, so it is not a paste.
@@ -306,17 +349,7 @@ mod tests {
 
     /// A control chord, an arrow or a mouse event in the burst keeps the burst as events, so the app sees the key.
     #[test]
-    fn a_chord_or_a_mouse_event_is_not_a_paste() {
-        let mut events = typed("a\nb");
-        events.push(Event::Key(KeyEvent::new_with_kind(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-            KeyEventKind::Press,
-        )));
-        assert_eq!(paste_of(&events), None);
-        let mut arrow = typed("a\nb");
-        arrow.push(press(KeyCode::Left));
-        assert_eq!(paste_of(&arrow), None);
+    fn a_mouse_event_is_not_a_paste() {
         let mut mouse = typed("a\nb");
         mouse.push(Event::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Moved,
@@ -325,6 +358,53 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(paste_of(&mouse), None);
+    }
+
+    /// A control chord or an arrow inside a paste is not run: it is dropped, and the text around it is the paste.
+    #[test]
+    fn a_control_chord_or_an_arrow_in_a_paste_is_dropped() {
+        let mut chord = typed("a\nb");
+        chord.push(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        )));
+        assert_eq!(events(&chord), vec![Event::Paste("a\nb".into())]);
+        let mut arrow = typed("a\nb");
+        arrow.push(press(KeyCode::Left));
+        assert_eq!(events(&arrow), vec![Event::Paste("a\nb".into())]);
+    }
+
+    /// A pasted ESC or Ctrl+C (a raw log, a herdr `send-text`) gives one paste and no Escape or Ctrl+C event: nothing the
+    /// paste holds runs as a key.
+    #[test]
+    fn an_escape_or_ctrl_c_in_a_paste_gives_no_key_event() {
+        let mut burst = typed("a\x1b\nb");
+        burst.insert(
+            burst.len() - 2,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+            )),
+        );
+        assert_eq!(events(&burst), vec![Event::Paste("a\nb".into())]);
+    }
+
+    /// `AltGr` types `@ { } [ ] \ €` as Control and Alt with the character: a paste of such code is one paste, and its
+    /// characters are text, not chords.
+    #[test]
+    fn an_altgr_paste_with_braces_is_one_paste() {
+        assert_eq!(
+            events(&typed_with_altgr("a{\nb}\n[c]")),
+            vec![Event::Paste("a{\nb}\n[c]".into())]
+        );
+    }
+
+    /// `AltGr` characters typed on their own (no line end in the burst) are keys, and each one is typed: none is a chord.
+    #[test]
+    fn altgr_characters_on_their_own_are_keys() {
+        assert_eq!(paste_of(&typed_with_altgr("@{[]}\\€")), None);
     }
 
     /// The console queues a focus or resize event before the keys of a paste when the window changes (the start of the
@@ -362,10 +442,13 @@ mod tests {
         );
     }
 
-    /// A terminal whose Escape key record does not come through still marks its paste: the markers are their characters.
+    /// The bracketed-paste characters typed without their Escape key are text: a paste of the literal `[200~` keeps them.
     #[test]
-    fn markers_without_an_escape_key_still_mark_the_paste() {
-        assert_eq!(events(&typed("[200~a\nb[201~")), vec![Event::Paste("a\nb".into())]);
+    fn literal_paste_markers_without_an_escape_key_are_text() {
+        assert_eq!(
+            events(&typed("[200~a\nb[201~")),
+            vec![Event::Paste("[200~a\nb[201~".into())]
+        );
     }
 
     /// Keys outside the markers are keys as they were typed; the paste between them is one paste.
@@ -374,6 +457,14 @@ mod tests {
         let burst = typed("ab\x1b[200~x\ny\x1b[201~cd");
         let expected = [typed("ab"), vec![Event::Paste("x\ny".into())], typed("cd")].concat();
         assert_eq!(events(&burst), expected);
+    }
+
+    /// An open paste ends with its time or its event count, whichever comes first; a shorter one stays open.
+    #[test]
+    fn an_open_paste_ends_at_its_time_or_event_cap() {
+        assert!(!open_paste_is_full(Duration::from_secs(9), 10));
+        assert!(open_paste_is_full(PASTE_MAX_OPEN, 10));
+        assert!(open_paste_is_full(Duration::from_secs(1), PASTE_MAX_EVENTS));
     }
 
     /// A paste whose end marker has not come (the burst ended in it) is the rest of the burst, one paste.

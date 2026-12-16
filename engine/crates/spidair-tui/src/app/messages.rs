@@ -474,6 +474,10 @@ pub enum UiRequest {
     Handover(Handover),
 }
 
+/// The environment variable that carries the prompt's draft across a hand-over: the new build starts with its prompt holding
+/// that text (see [`Handover::with_draft`]).
+pub(super) const RESTART_DRAFT_ENV: &str = "SPIDAIR_RESTART_DRAFT";
+
 /// The engine's hand-over to another build of itself: what to run, and the environment it starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handover {
@@ -487,6 +491,15 @@ pub struct Handover {
 }
 
 impl Handover {
+    /// The hand-over with the prompt's `draft` in its environment. An empty draft removes the variable, so the new build
+    /// does not start with an older draft. The variable is an environment entry, so a draft the system cannot start a
+    /// process with fails the hand-over (the engine keeps running with its draft).
+    #[must_use]
+    pub fn with_draft(mut self, draft: &str) -> Self {
+        let value = (!draft.is_empty()).then(|| OsString::from(draft));
+        self.env.push((OsString::from(RESTART_DRAFT_ENV), value));
+        self
+    }
     /// The command that starts the candidate.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);

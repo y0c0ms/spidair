@@ -308,3 +308,21 @@ fn a_second_ctrl_c_after_the_window_is_a_first_one() {
         None
     );
 }
+
+/// `AltGr` types the pt-PT and de-DE symbols `@ { } [ ] \ €` as Control and Alt with the character: they are typed into the
+/// prompt. Ctrl+Enter is a newline in it, as Ctrl+J is on unix, and does not submit.
+#[test]
+fn altgr_symbols_are_typed_and_ctrl_enter_is_a_newline() {
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    for c in "@{[]}\\€".chars() {
+        assert_eq!(press(&mut app, KeyCode::Char(c), CTRL | ALT, now), None, "typing {c}");
+    }
+    assert_eq!(app.editor.text(), "@{[]}\\€");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter, CTRL, now),
+        None,
+        "Ctrl+Enter does not submit"
+    );
+    assert_eq!(app.editor.text(), "@{[]}\\€\n");
+}

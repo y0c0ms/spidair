@@ -375,6 +375,7 @@ fn tool_result(r: &ToolResultMessage, model: &Model, out: &mut Vec<Value>) {
 }
 
 /// The block being streamed.
+#[derive(Clone)]
 enum Open {
     Text { index: usize, signature: Option<String> },
     Thinking { index: usize, signature: Option<String> },
@@ -384,7 +385,7 @@ enum Open {
 ///
 /// Feed each chunk (already unwrapped by the transport) to [`ChunkState::chunk`], then call [`ChunkState::finish`]
 /// when the stream ends. Both return `Err(message)` to end the stream with an `Error` event.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ChunkState {
     open: Option<Open>,
     blocks: usize,
