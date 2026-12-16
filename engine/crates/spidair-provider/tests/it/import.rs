@@ -35,11 +35,17 @@ fn imported() -> Vec<Message> {
         .collect()
 }
 
-/// The request of the prompt after the import: the conversation, a new user turn, and the tools it uses.
-fn next_request(model: Model) -> StreamRequest {
+/// The conversation of the prompt after the import: the converted messages, then a new user turn.
+fn next_messages() -> Vec<Message> {
+    let mut messages = imported();
+    messages.push(UserMessage::new("continue").into());
+    messages
+}
+
+/// A request of `messages`, with the tools the transcript uses.
+fn request_of(model: Model, messages: Vec<Message>) -> StreamRequest {
     let mut req = StreamRequest::new(model);
-    req.messages = imported();
-    req.messages.push(UserMessage::new("continue").into());
+    req.messages = messages;
     req.tools = ["read", "bash", "edit", "web_search"]
         .into_iter()
         .map(|name| ToolDef {
@@ -52,12 +58,12 @@ fn next_request(model: Model) -> StreamRequest {
     req
 }
 
-/// The body the provider sends for the next request, as the scripted server recorded it.
-async fn sent_body(mut model: Model) -> Value {
+/// The body the provider sends for a request of `messages`, as the scripted server recorded it.
+async fn sent_body(mut model: Model, messages: Vec<Message>) -> Value {
     let mock = Mock::start(vec![Reply::Status(400, vec![], "{}".into())]).await;
     model.base_url = mock.url.clone();
     let provider = provider_for(&model, Auth::ApiKey(Secret("test-key".into()))).expect("a provider");
-    collect(provider.as_ref(), next_request(model)).await;
+    collect(provider.as_ref(), request_of(model, messages)).await;
     mock.seen().first().expect("one request").body.clone()
 }
 
@@ -190,7 +196,7 @@ async fn an_anthropic_request_after_a_claude_import_pairs_every_call_and_sends_n
     // The transcript's own provider, API and model id: only the import marker keeps its thinking out.
     m.provider = "anthropic".into();
     m.id = "claude-sonnet-5-5".into();
-    let body = sent_body(m).await;
+    let body = sent_body(m, next_messages()).await;
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(
         assert_anthropic_pairs(messages),
@@ -202,7 +208,7 @@ async fn an_anthropic_request_after_a_claude_import_pairs_every_call_and_sends_n
 
 #[tokio::test]
 async fn an_openai_request_after_a_claude_import_pairs_every_call_and_sends_no_reasoning() {
-    let body = sent_body(model("openai-completions", "")).await;
+    let body = sent_body(model("openai-completions", ""), next_messages()).await;
     let messages = body["messages"].as_array().expect("messages");
     assert_eq!(
         assert_openai_pairs(messages),
@@ -214,7 +220,7 @@ async fn an_openai_request_after_a_claude_import_pairs_every_call_and_sends_no_r
 
 #[tokio::test]
 async fn a_gemini_request_after_a_claude_import_pairs_every_call_and_sends_no_thought_parts() {
-    let body = sent_body(model("google-generative-ai", "")).await;
+    let body = sent_body(model("google-generative-ai", ""), next_messages()).await;
     let contents = body["contents"].as_array().expect("contents");
     assert_eq!(
         assert_gemini_pairs(contents),
@@ -270,4 +276,84 @@ async fn a_native_same_model_message_still_replays_its_signed_thinking() {
         body.to_string().contains("native-sig"),
         "the signed thinking is replayed: {body}"
     );
+}
+
+/// Conversations where a tool result has no call before it, or a call's result comes after a message that closed the call
+/// (the transform pairs it with its placeholder), or the call's batch has a result with no call in it: each must still
+/// send a request every provider accepts.
+fn orphan_result_conversations() -> Vec<Vec<Message>> {
+    let call = |ids: &[&str]| -> Message {
+        AssistantMessage {
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::ToolCall(ToolCall::new(*id, "read", json!({"path": "a"}))))
+                .collect(),
+            api: "other-api".into(),
+            provider: "other".into(),
+            model: "other".into(),
+            stop_reason: StopReason::ToolUse,
+            ..AssistantMessage::default()
+        }
+        .into()
+    };
+    let answer = |id: &str| -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::text(RESULT_TEXT)],
+            ..ToolResultMessage::default()
+        })
+    };
+    vec![
+        vec![answer("toolu_orphan"), UserMessage::new("next").into()],
+        vec![
+            call(&["toolu_orphan"]),
+            UserMessage::new("between").into(),
+            answer("toolu_orphan"),
+            UserMessage::new("next").into(),
+        ],
+        vec![
+            call(&["toolu_a", "toolu_b"]),
+            answer("toolu_a"),
+            answer("toolu_orphan"),
+            answer("toolu_b"),
+            UserMessage::new("next").into(),
+        ],
+    ]
+}
+
+#[tokio::test]
+async fn the_orphan_results_keep_every_request_valid_on_anthropic() {
+    for messages in orphan_result_conversations() {
+        let body = sent_body(model("anthropic-messages", ""), messages).await;
+        assert_anthropic_pairs(body["messages"].as_array().expect("messages"));
+        assert!(
+            body.to_string().contains(RESULT_TEXT),
+            "the orphan's text is sent: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_orphan_results_keep_every_request_valid_on_openai() {
+    for messages in orphan_result_conversations() {
+        let body = sent_body(model("openai-completions", ""), messages).await;
+        assert_openai_pairs(body["messages"].as_array().expect("messages"));
+        assert!(
+            body.to_string().contains(RESULT_TEXT),
+            "the orphan's text is sent: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_orphan_results_keep_every_request_valid_on_gemini() {
+    for messages in orphan_result_conversations() {
+        let body = sent_body(model("google-generative-ai", ""), messages).await;
+        assert_gemini_pairs(body["contents"].as_array().expect("contents"));
+        assert!(
+            body.to_string().contains(RESULT_TEXT),
+            "the orphan's text is sent: {body}"
+        );
+    }
 }

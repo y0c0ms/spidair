@@ -1,9 +1,9 @@
 ---
 source: crates/spidair-tui/src/panel/side/agents.rs
-assertion_line: 393
+assertion_line: 416
 expression: "joined(&screen(&mut p, 60, 14))"
 ---
-║  1·◉ Agents  2/3 running                             ◉2 » 
+║  1·◉ Agents  2/3 running                    ◉ Agents 2  » 
 ║ ──────────────────────────────────────────────────────────
 ║   └─▾ ⠋ ◆ lead · task of run-a                 1m00s      
 ║     └── ⠋ ▸ task of run-b                      1m00s      

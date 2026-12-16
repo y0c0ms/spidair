@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use spidair_session::{Progress, Question, Speaker, Thread, ThreadLine, unread_counts};
 use time::{Date, OffsetDateTime, UtcOffset};
 
-use super::{Action, Hit, InboxView, List, is_open};
+use super::{Action, Hit, InboxView, List, OLDER, is_open};
 use crate::panel::side::RenderCtx;
 use crate::panel::side::foot;
 use crate::text;
@@ -27,6 +27,8 @@ const EMPTY_QUESTIONS: &str = "No questions. When the agent asks you something, 
 const EMPTY_PROGRESS: &str = "No progress today. Milestones the agent reports appear here.";
 /// The body's line while the list is empty but its done ones are hidden.
 const ALL_DONE: &str = "nothing open · f shows the done ones";
+/// The body's line while the answers filter matches nothing.
+const NO_MATCH: &str = "No answers match the filter. u shows all, / changes the search.";
 
 /// The local calendar day of unix time `at_ms` at `offset_secs` east of UTC.
 pub(super) fn day_of(at_ms: u64, offset_secs: i32) -> Date {
@@ -162,8 +164,25 @@ fn strip(view: &InboxView, width: usize, theme: &Theme) -> (Line<'static>, Line<
 /// The foot rows: an optional count row above the keys of the list on show.
 fn foot_rows(view: &InboxView, today: Date) -> Vec<String> {
     let mut rows: Vec<String> = count_row(view, today).into_iter().collect();
+    rows.extend(filter_row(view));
     rows.extend(keys(view));
     rows
+}
+
+/// The filters of the answers list in force: unread only, the search. `u` and `/` change them.
+fn filter_row(view: &InboxView) -> Option<String> {
+    if view.list != List::Answers || !view.filtering() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if view.unread_only {
+        parts.push("unread only".to_owned());
+    }
+    let query = view.query.trim();
+    if !query.is_empty() {
+        parts.push(format!("search \"{}\"", clean(query)));
+    }
+    Some(format!("· {} — u or / to change", parts.join(" · ")))
 }
 
 /// The count row of the list on show: the done ones hidden (`f` shows them), or the yesterday line of the progress log.
@@ -200,11 +219,17 @@ fn count_row(view: &InboxView, today: Date) -> Option<String> {
 
 /// The key legend of the list on show, one or two rows (the last row is the foot's last line).
 fn keys(view: &InboxView) -> Vec<String> {
+    if let Some(search) = &view.search_draft {
+        return vec![format!("search: {}▏ · enter apply · esc cancel", clean(search))];
+    }
     if view.draft.is_some() {
         return vec!["enter send · esc cancel".to_owned()];
     }
     match view.list {
-        List::Answers => vec!["enter reply · d done thread · f done".to_owned()],
+        List::Answers => vec![
+            "enter expand · r reply · d done".to_owned(),
+            "u unread · / search · f done".to_owned(),
+        ],
         List::Questions => vec!["← → pick · enter send".to_owned(), "e write · d dismiss".to_owned()],
         List::Progress => vec!["f all days · ↑↓ scroll".to_owned()],
     }
@@ -281,6 +306,7 @@ pub(super) fn draw(view: &mut InboxView, area: Rect, buf: &mut Buffer, cx: &Rend
             List::Progress => 0,
         };
         let empty = match (view.list, hidden > 0 && !view.show_done) {
+            _ if view.list == List::Answers && view.filtering() => NO_MATCH,
             (_, true) => ALL_DONE,
             (List::Answers, false) => EMPTY_ANSWERS,
             (List::Questions, false) => EMPTY_QUESTIONS,
@@ -334,35 +360,30 @@ fn body_lines(view: &InboxView, width: usize, today: Date, theme: &Theme) -> (Ve
     let mut hits = Vec::new();
     match view.list {
         List::Answers => {
-            for thread in view.threads() {
+            let (recent, older) = view.thread_groups();
+            let (rows, row_blocks, row_hits) = answer_rows(view, &recent, selected.as_deref(), 0, width, theme);
+            lines.extend(rows);
+            blocks.extend(row_blocks);
+            hits.extend(row_hits);
+            if !older.is_empty() {
                 let start = lines.len();
-                let on = selected.as_deref() == Some(thread.id.as_str());
-                let mut block = thread_lines(thread, width, view.offset_secs, theme);
-                if on {
-                    let mut placed = Vec::new();
-                    let buttons = vec![
-                        Button {
-                            label: "[reply]".to_owned(),
-                            style: theme.fg(Token::Accent),
-                            action: Action::Reply,
-                        },
-                        Button {
-                            label: "[done]".to_owned(),
-                            style: theme.fg(Token::Text),
-                            action: Action::Done,
-                        },
-                    ];
-                    push_buttons(&mut block, &mut placed, buttons, width);
-                    hits.extend(placed.into_iter().map(|p| Hit {
-                        line: start + p.row,
-                        cols: p.cols,
-                        id: thread.id.clone(),
-                        action: p.action,
-                    }));
+                let arrow = if view.older_open { "▾" } else { "▸" };
+                let noun = if older.len() == 1 { "answer" } else { "answers" };
+                let header = Line::styled(format!("{arrow} older · {} {noun}", older.len()), theme.fg(Token::Dim));
+                let on = selected.as_deref() == Some(OLDER);
+                lines.extend(if on {
+                    selection_fill(vec![header], width, theme)
+                } else {
+                    vec![header]
+                });
+                blocks.push((OLDER.to_owned(), start..lines.len()));
+                if view.older_open {
+                    let (rows, row_blocks, row_hits) =
+                        answer_rows(view, &older, selected.as_deref(), lines.len(), width, theme);
+                    lines.extend(rows);
+                    blocks.extend(row_blocks);
+                    hits.extend(row_hits);
                 }
-                lines.extend(if on { selection_fill(block, width, theme) } else { block });
-                blocks.push((thread.id.clone(), start..lines.len()));
-                lines.push(Line::styled("─".repeat(width), theme.fg(Token::Muted)));
             }
         }
         List::Questions => {
@@ -394,6 +415,86 @@ fn body_lines(view: &InboxView, width: usize, today: Date, theme: &Theme) -> (Ve
         }
     }
     (lines, blocks, hits)
+}
+
+/// The answers of a group as body rows: their lines, their blocks and their buttons. `top` is the body line the group
+/// starts on.
+fn answer_rows(
+    view: &InboxView,
+    threads: &[&Thread],
+    selected: Option<&str>,
+    top: usize,
+    width: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Blocks, Vec<Hit>) {
+    let mut lines = Vec::new();
+    let mut blocks = Vec::new();
+    let mut hits = Vec::new();
+    for thread in threads {
+        let start = top + lines.len();
+        let (block, placed) = answer_block(view, thread, selected, start, width, theme);
+        blocks.push((thread.id.clone(), start..start + block.len()));
+        lines.extend(block);
+        hits.extend(placed);
+    }
+    (lines, blocks, hits)
+}
+
+/// One answer of the answers list, with the lines it takes and its buttons among them. Collapsed it is one line (its last
+/// line: who, the time, the text), which `enter` expands to the thread's lines; an expanded and selected thread shows
+/// `[reply]` and `[done]`.
+fn answer_block(
+    view: &InboxView,
+    thread: &Thread,
+    selected: Option<&str>,
+    start: usize,
+    width: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<Hit>) {
+    let on = selected == Some(thread.id.as_str());
+    if !view.expanded.contains(&thread.id) {
+        let unread = !thread.done && thread.items.last().is_some_and(|l| l.from == Speaker::Me);
+        let summary = thread.items.last().map_or_else(Line::default, |last| {
+            thread_line(last, unread, width, view.offset_secs, thread.done, theme)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        });
+        return (
+            if on {
+                selection_fill(vec![summary], width, theme)
+            } else {
+                vec![summary]
+            },
+            Vec::new(),
+        );
+    }
+    let mut block = thread_lines(thread, width, view.offset_secs, theme);
+    let mut hits = Vec::new();
+    if on {
+        let mut placed = Vec::new();
+        let buttons = vec![
+            Button {
+                label: "[reply]".to_owned(),
+                style: theme.fg(Token::Accent),
+                action: Action::Reply,
+            },
+            Button {
+                label: "[done]".to_owned(),
+                style: theme.fg(Token::Text),
+                action: Action::Done,
+            },
+        ];
+        push_buttons(&mut block, &mut placed, buttons, width);
+        hits.extend(placed.into_iter().map(|p| Hit {
+            line: start + p.row,
+            cols: p.cols,
+            id: thread.id.clone(),
+            action: p.action,
+        }));
+    }
+    block.push(Line::styled("─".repeat(width), theme.fg(Token::Muted)));
+    (if on { selection_fill(block, width, theme) } else { block }, hits)
 }
 
 /// A thread (A3): its lines, you and me, each with its time; the unread mark leads the first.
@@ -523,7 +624,7 @@ fn question_lines(
     } else if q.done {
         out.push(Line::styled("  dismissed", theme.fg(Token::Dim)));
     } else {
-        let mut meta = format!("  {}", clock(q.asked_at, offset));
+        let mut meta = format!("  {}{}", clock(q.asked_at, offset), run_note(q));
         if let Some(default) = q.default.as_deref() {
             meta = format!("{meta} · default if no answer: {}", clean(default));
         }
@@ -533,6 +634,13 @@ fn question_lines(
         out.into_iter().map(|l| text::truncate(&l, width, "…")).collect(),
         placed,
     )
+}
+
+/// The asker of a question that a subagent run asked, as the meta line shows it (` · from <agent>`); none otherwise.
+fn run_note(q: &Question) -> String {
+    q.run
+        .as_ref()
+        .map_or_else(String::new, |run| format!(" · from {}", clean(&run.agent)))
 }
 
 /// The draft line under a question: the text being written, with its caret.
@@ -595,14 +703,57 @@ fn push_buttons(out: &mut Vec<Line<'static>>, placed: &mut Vec<Placed>, buttons:
     out.push(Line::from(spans));
 }
 
-/// The progress log (P1): today's milestones (all days with `f`), each with its time; seen ones dim; a day heading
-/// for each day when every day shows.
+/// The progress log (P1): today's milestones (all days with `f`), grouped under a heading per track (a milestone with no
+/// track is grouped under its run's agent, or `session` when the session's own agent reported it). The heading shows
+/// only when there is more than one group or a track or run is named.
 fn progress_lines(view: &InboxView, width: usize, today: Date, theme: &Theme) -> Vec<Line<'static>> {
-    let items: Vec<&Progress> = view.shown_progress();
+    let mut groups: Vec<(String, Vec<&Progress>)> = Vec::new();
+    for p in view.shown_progress() {
+        let name = progress_group(p);
+        match groups.iter_mut().find(|(group, _)| *group == name) {
+            Some((_, items)) => items.push(p),
+            None => groups.push((name, vec![p])),
+        }
+    }
+    let named = groups.len() > 1
+        || groups
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .any(|p| p.track.is_some() || p.run.is_some());
+    let mut out = Vec::new();
+    for (name, items) in groups {
+        if named {
+            if !out.is_empty() {
+                out.push(Line::raw(""));
+            }
+            out.push(Line::styled(clean(&name), theme.fg(Token::Text)));
+        }
+        out.extend(progress_entries(view, &items, width, today, theme));
+    }
+    out
+}
+
+/// The group a milestone is listed under: its track, else its run's agent, else `session`.
+fn progress_group(p: &Progress) -> String {
+    match (p.track.as_deref().map(str::trim).filter(|t| !t.is_empty()), &p.run) {
+        (Some(track), _) => track.to_owned(),
+        (None, Some(run)) => run.agent.clone(),
+        (None, None) => "session".to_owned(),
+    }
+}
+
+/// One group's milestones, newest first: each with its time, and a day heading for each day when every day shows.
+fn progress_entries(
+    view: &InboxView,
+    items: &[&Progress],
+    width: usize,
+    today: Date,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut day: Option<Date> = None;
     let mut headed = false;
-    for p in items {
+    for p in items.iter().copied() {
         let this_day = day_of(p.at, view.offset_secs);
         if view.all_days && day != Some(this_day) {
             day = Some(this_day);

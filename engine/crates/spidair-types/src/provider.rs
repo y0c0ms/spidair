@@ -27,6 +27,13 @@ pub struct StreamRequest {
     pub thinking: ThinkingLevel,
     /// Output token limit (default: the model's).
     pub max_tokens: Option<u64>,
+    /// Whether a context overflow of this request is compacted and retried by the caller. Then a provider refuses a request
+    /// whose input leaves no room for the answer as an overflow, instead of sending it with a limit of a few tokens; a run
+    /// without the recovery sends it as before.
+    pub overflow_recovery: bool,
+    /// Index in `messages` from which an assistant's usage is from this conversation. The messages before it are the ones a
+    /// compaction kept: their usage counts the context from before the compaction, so it is no anchor for the estimate.
+    pub anchor_from: usize,
     /// Sampling temperature.
     pub temperature: Option<f64>,
     /// Session id, for prompt caching and session affinity.

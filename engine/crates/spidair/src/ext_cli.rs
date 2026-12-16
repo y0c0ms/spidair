@@ -304,19 +304,45 @@ fn check(scanned: &Scanned, settings: &Map<String, Value>) -> Result<(), String>
 }
 
 /// Prints every finding as `error|warning: <extension>: <message>`. Exit 1 when there is an error; `ok` when none.
+///
+/// The last line is the `browser (gemini_answer)` row (see [`browser_row`]); a missing browser is a warning, not a failure.
 fn doctor(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
     let (_, config) = setup.config()?;
     let findings = diagnose(&setup.builtin, &setup.user, &config, &host_version());
+    let failed = findings.iter().any(|f| f.level == Level::Error);
     if findings.is_empty() {
         println!("ok");
-        return Ok(ExitCode::SUCCESS);
     }
     for finding in &findings {
         println!("{}", finding_line(finding));
     }
-    let failed = findings.iter().any(|f| f.level == Level::Error);
+    println!("{}", browser_row()?);
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// The `browser (gemini_answer)` row: the browser the Gemini pool would drive (`SPIDAIR_BROWSER` or the config's
+/// `browser`, else the lookup), or a warning that says how to set one.
+#[cfg(feature = "gemini")]
+fn browser_row() -> Result<String, String> {
+    let agent = AgentDir::locate().map_err(|e| e.to_string())?;
+    let cfg = crate::tools::search_config(agent.path(), |key| env::var(key).ok());
+    Ok(
+        match spidair_search::gemini::GeminiPool::browser_path(cfg.browser.as_deref()) {
+            Some(path) => format!("ok: browser (gemini_answer): {}", path.display()),
+            None => "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER".to_owned(),
+        },
+    )
+}
+
+/// Without the `gemini` feature `gemini_answer` is not built, so there is no browser to look for.
+#[cfg(not(feature = "gemini"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the gemini build's browser_row can fail; both builds share one signature"
+)]
+fn browser_row() -> Result<String, String> {
+    Ok("ok: browser (gemini_answer): not built (the gemini feature is off)".to_owned())
 }
 
 fn finding_line(finding: &Finding) -> String {

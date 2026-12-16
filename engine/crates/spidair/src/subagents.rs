@@ -11,15 +11,17 @@ use std::sync::atomic::Ordering;
 use spidair::config::{Config, Env, PROFILE_VAR};
 use spidair::mcp_tools;
 use spidair::tools::web_tools;
-use spidair_agent::JOB_TOOL_NAME;
+use spidair_agent::{Agent, JOB_TOOL_NAME};
 use spidair_approve::Approver;
 use spidair_mcp::Allow;
 use spidair_mcp::broker::{self, BrokerHandle};
 use spidair_mcp::bundle::McpBundle;
+use spidair_session::RunRef;
 use spidair_subagents::AgentDef;
 use spidair_subagents::agents;
 use spidair_subagents::discovery;
-use spidair_subagents::runner::{self, ChildHook, ChildSetup, Runner};
+use spidair_subagents::model::Report;
+use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
 use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
 use spidair_subagents::tool::{ContactSupervisorTool, SubagentTool};
 use spidair_types::{BoxFuture, Tool};
@@ -138,8 +140,9 @@ pub(crate) fn subagent_runner(
     let names = engine_tool_names(config, env);
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
     let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
-    // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too.
-    agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME]);
+    // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too; `usage` (the
+    // provider quota report) rides along so a child can plan around quota resets as the parent does.
+    agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME, crate::usage_tool::TOOL_NAME]);
     // A child with `bash` needs `job` to wait for a command that moved to the background.
     agents::with_job_for_bash(&mut defs);
     let runs = runner::runs_dir(agent_dir);
@@ -222,6 +225,67 @@ pub(crate) fn apply_session_swarm_mode(runner: Option<&Arc<Runner>>, session: Op
         return;
     };
     runner.swarm_leads().store(lock(session).leads_mode(), Ordering::SeqCst);
+}
+
+/// Makes the runs this process starts belong to `session`: their results are delivered to that session's conversation and
+/// to no other (see `Registry::set_session`), and what they report (questions, milestones) goes to its inbox (see
+/// `inbox_sink`). No session: the runs belong to none, and report nowhere.
+pub(crate) fn set_runs_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) {
+    let Some(runner) = runner else {
+        return;
+    };
+    let id = session.map(|s| lock(s).id().to_owned());
+    runner.set_session(id.as_deref());
+    runner.set_inbox(session.map(inbox_sink));
+}
+
+/// The sink that records what a run reports in `session`'s inbox: a question (answering it replies to the run) or a
+/// milestone, each with its run and agent. A failed write detaches the session, which the host reports once.
+fn inbox_sink(session: &SharedSession) -> InboxSink {
+    let session = Arc::clone(session);
+    Arc::new(move |run: &str, agent: &str, report: &Report| {
+        let run = RunRef {
+            id: run.to_owned(),
+            agent: agent.to_owned(),
+        };
+        let recorded = match report {
+            Report::Question {
+                text,
+                options,
+                default,
+                recommended,
+            } => lock(&session).record_run_question(
+                run,
+                text.clone(),
+                options.clone(),
+                default.clone(),
+                recommended.clone(),
+            ),
+            Report::Progress { text, track } => lock(&session).record_run_progress(run, text.clone(), track.clone()),
+        };
+        let _ = recorded;
+    })
+}
+
+/// Serves `session` from its start: its Leads flag is the runner's (see `apply_session_swarm_mode`), the runs it launches
+/// are its own (see `set_runs_session`), the agent is told each job whose result reaches its conversation, and the results
+/// of the session's runs that finished before they were delivered (an earlier engine process ended first) are delivered to
+/// the agent now, as their `job_result` messages.
+pub(crate) fn serve_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>, agent: &Agent) {
+    let Some(runner) = runner else {
+        return;
+    };
+    apply_session_swarm_mode(Some(runner), session);
+    set_runs_session(Some(runner), session);
+    let registry = Arc::clone(runner.registry());
+    agent.set_job_delivered(Some(Arc::new(move |job_id: &str| registry.mark_delivered(job_id))));
+    let Some(session) = session else {
+        return;
+    };
+    let id = lock(session).id().to_owned();
+    for (node, result) in runner.registry().undelivered(&id) {
+        spidair_agent::deliver_recovered(agent, &node.id, SUBAGENT_TOOL, &result);
+    }
 }
 
 /// The subagent tools this process offers at spawn depth `depth`, and the runner they use (`None` when no `subagent` is
@@ -423,6 +487,48 @@ mod tests {
     }
 
     /// A worker's file names the web tools and `todo`; the engine has them, so the runner keeps them for the child's
+    /// A subagent's question and milestones land in the parent session's inbox: the question is open (the badge
+    /// counts it), it replies to the run, and the milestone is unread in progress.
+    #[test]
+    fn a_run_question_and_progress_reach_the_parent_inbox_and_badge() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        let shared: SharedSession = Arc::new(std::sync::Mutex::new(session));
+        let sink = inbox_sink(&shared);
+        let run = |id: &str| RunRef {
+            id: id.to_owned(),
+            agent: "worker".to_owned(),
+        };
+        sink(
+            "run-aaaa1111",
+            "worker",
+            &Report::Progress {
+                text: "tests pass".into(),
+                track: Some("fix".into()),
+            },
+        );
+        sink(
+            "run-aaaa1111",
+            "worker",
+            &Report::Question {
+                text: "which one?".into(),
+                options: vec!["left".into(), "right".into()],
+                default: None,
+                recommended: None,
+            },
+        );
+        let session = lock(&shared);
+        let counts = session.inbox_counts().unwrap();
+        assert_eq!((counts.questions, counts.progress, counts.total()), (1, 1, 2));
+        let items = session.inbox_items(None).unwrap();
+        let question = items.iter().find_map(|i| match i {
+            spidair_session::InboxItem::Question(q) => Some(q.id.clone()),
+            _ => None,
+        });
+        let question = question.expect("the question is recorded");
+        assert_eq!(session.question_run(&question).unwrap(), Some(run("run-aaaa1111")));
+    }
+
     /// `--tools` instead of dropping them with a warning. `toolActivation: off` takes the web tools away again.
     #[test]
     fn the_runner_keeps_the_web_tools_and_todo_an_agent_file_names() {

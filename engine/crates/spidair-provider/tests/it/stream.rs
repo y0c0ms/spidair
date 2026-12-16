@@ -384,13 +384,11 @@ async fn malformed_and_truncated_streams_fail() {
         ),
         event("message_stop", &json!({"type": "message_stop"})),
     ];
-    let empty: Vec<String> = vec![": nothing\n\n".into()];
     let cases = [
         (bad, "Could not parse Anthropic SSE event content_block_start"),
         (truncated, "Anthropic stream ended before message_stop"),
         (unknown, "Unhandled stop reason: weird"),
         (refusal, "The model refused to complete the request"),
-        (empty, "Anthropic stream ended without a stop reason"),
     ];
     for (chunks, want) in cases {
         let mock = Mock::start(vec![Reply::Sse(chunks)]).await;
@@ -403,6 +401,22 @@ async fn malformed_and_truncated_streams_fail() {
             msg.error_message
         );
     }
+    // No event at all is "ended without" a stop reason, a retryable failure with no content: it is sent again up to the
+    // attempt budget (one request and three retries), then fails.
+    let empty = ": nothing\n\n";
+    let mock = Mock::start((0..4).map(|_| Reply::Sse(vec![empty.into()])).collect()).await;
+    let events = collect(provider(&mock.url).as_ref(), request(ANTHROPIC, &mock.url)).await;
+    let (msg, _) = last(&events);
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    assert!(
+        msg.error_message
+            .as_deref()
+            .unwrap()
+            .starts_with("Anthropic stream ended without a stop reason"),
+        "{:?}",
+        msg.error_message
+    );
+    assert_eq!(mock.seen().len(), 4);
 }
 
 #[tokio::test]

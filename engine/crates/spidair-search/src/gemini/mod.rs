@@ -11,7 +11,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,12 @@ impl GeminiPool {
     /// A pool for `cfg`; starts nothing yet.
     pub fn new(cfg: &SearchConfig) -> Self {
         Self::with_opts(Opts::from_cfg(cfg))
+    }
+
+    /// The browser the pool would drive for `configured` (`SPIDAIR_BROWSER` or the config's `browser`), or `None`. Starts
+    /// nothing and logs nothing; `ext doctor` reports it.
+    pub fn browser_path(configured: Option<&Path>) -> Option<PathBuf> {
+        platform::lookup(configured)
     }
 
     /// True when the browser this pool would drive is not installed: the check `gemini_answer` makes before the tool

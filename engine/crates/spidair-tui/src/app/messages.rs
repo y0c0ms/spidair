@@ -408,6 +408,9 @@ pub enum UiRequest {
         /// What the delete did.
         result: Result<(), String>,
     },
+    /// The session in place changed (`/new`, `/resume`, `/fork`, `/clone`, `/tree`): the Jobs tab's shell, which ran in
+    /// the session's folder, ends.
+    SessionSwitched,
     /// The answer to the `/resume` panel's rename: `Ok` names the session, `Err` says why it kept its name.
     ResumeRenamed {
         /// The transcript the rename was asked about (the row it renames).

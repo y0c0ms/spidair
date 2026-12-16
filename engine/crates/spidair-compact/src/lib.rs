@@ -50,19 +50,42 @@ pub fn compact(input: &CompactInput<'_>) -> String {
 }
 
 /// Index of the first entry to keep: the kept tail holds at least [`TAIL_TOKENS`] (estimated) and starts at a
-/// user message. 0 when there is nothing to drop.
+/// user message, or at an assistant message when no user message qualifies (a run with one prompt and a long tool
+/// loop). A cut keeps each tool result with its call, since a result follows the call that asked for it. 0 when there
+/// is nothing to drop.
 pub fn cut_index(entries: &[Source<'_>]) -> usize {
     let mut tail = 0;
     for (i, e) in entries.iter().enumerate().rev() {
         tail += normalize::message_tokens(e.message);
         if tail >= TAIL_TOKENS {
-            return entries[..=i]
-                .iter()
-                .rposition(|e| matches!(e.message, spidair_types::Message::User(_)))
-                .unwrap_or(0);
+            return cut_at_or_before(entries, i);
         }
     }
     0
+}
+
+/// The newest user message, else the newest assistant message, at or before `at`, that drops something. The context
+/// starts with the summaries of earlier compactions; a cut at or before the first message after them drops only those
+/// summaries (0 when no later cut exists).
+fn cut_at_or_before(entries: &[Source<'_>], at: usize) -> usize {
+    let summaries = entries
+        .iter()
+        .take_while(|e| matches!(e.message, spidair_types::Message::CompactionSummary(_)))
+        .count();
+    if at <= summaries {
+        return 0;
+    }
+    // A cut at `c` drops `entries[..c]`: the first droppable cut is `summaries + 1`.
+    let window = &entries[summaries + 1..=at];
+    let newest = |is_cut: fn(&spidair_types::Message) -> bool| {
+        window
+            .iter()
+            .rposition(|e| is_cut(e.message))
+            .map(|r| summaries + 1 + r)
+    };
+    newest(|m| matches!(m, spidair_types::Message::User(_)))
+        .or_else(|| newest(|m| matches!(m, spidair_types::Message::Assistant(_))))
+        .unwrap_or(0)
 }
 
 /// Rough token count (chars / 4, like pi-vcc's token-estimate).
@@ -179,7 +202,47 @@ mod tests {
         assert_eq!(cut_index(&src), 2);
         assert_eq!(cut_index(&src[..2]), 0);
         assert_eq!(cut_index(&src[5..]), 0);
+        // No user message: the tail reaches its budget at the second assistant, which is the cut.
         let no_user = [said(&big), said(&big), said(&big)];
-        assert_eq!(cut_index(&sources(&no_user, 0)), 0);
+        assert_eq!(cut_index(&sources(&no_user, 0)), 1);
+    }
+
+    #[test]
+    fn cut_index_without_a_user_message_cuts_at_an_assistant() {
+        // One prompt, then a tool loop: the tail reaches its 22k at the second result, so the cut is the assistant
+        // call before that result (its result is kept with it), not the prompt.
+        let big = "x".repeat(48_000);
+        let msgs = [
+            user("go"),
+            call("1", "read", json!({"path": "a"})),
+            result("1", &big, None),
+            call("2", "read", json!({"path": "b"})),
+            result("2", &big, None),
+            call("3", "read", json!({"path": "c"})),
+            result("3", &big, None),
+        ];
+        assert_eq!(cut_index(&sources(&msgs, 0)), 3);
+        // A tail that never reaches the budget (less than TAIL_TOKENS in all) has nothing to cut.
+        assert_eq!(cut_index(&sources(&msgs[..3], 0)), 0);
+    }
+
+    #[test]
+    fn cut_index_never_drops_only_an_earlier_summary() {
+        // After a compaction the context starts with its summary, then the prompt that was kept. Cutting at the prompt
+        // drops only the summary, so the cut must move past it.
+        let big = "x".repeat(48_000);
+        let summary = Message::CompactionSummary(spidair_types::CompactionSummaryMessage {
+            summary: "earlier".into(),
+            ..Default::default()
+        });
+        let msgs = [
+            summary,
+            user("go"),
+            call("1", "read", json!({"path": "a"})),
+            result("1", &big, None),
+            call("2", "read", json!({"path": "b"})),
+            result("2", &big, None),
+        ];
+        assert_eq!(cut_index(&sources(&msgs, 0)), 2);
     }
 }

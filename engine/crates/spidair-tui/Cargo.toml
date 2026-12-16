@@ -47,6 +47,9 @@ image.workspace = true
 spidair-browser-view.workspace = true
 spidair-boot.workspace = true
 spidair-theme.workspace = true
+# The Jobs tab's shell (panel/side/panel_terminal.rs): the PTY child (ConPTY on Windows) and the screen its output is parsed into.
+portable-pty.workspace = true
+vt100.workspace = true
 # The Notes tab's age sections: the note's last write and "now" as local calendar days (today / this week / older).
 # Already a workspace dependency (spidair-agent's usage-limit clock); no new package is added.
 time.workspace = true
@@ -60,6 +63,8 @@ grep-searcher.workspace = true
 [target.'cfg(unix)'.dependencies]
 mio.workspace = true
 signal-hook.workspace = true
+# The Jobs tab's shell is ended by its process group (`killpg`, panel/side/panel_terminal.rs).
+nix = { workspace = true, features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]
 # The Windows clipboard's image (clipboard_image/windows.rs). clipboard-win makes the Win32 clipboard calls, so this crate

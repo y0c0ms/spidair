@@ -260,6 +260,8 @@ impl App {
             return false;
         };
         input.park();
+        // The Jobs tab's shell is a child of this process: it ends before the new build takes the console.
+        self.stop_shell();
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {

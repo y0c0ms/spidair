@@ -126,6 +126,7 @@ mod prompt;
 mod rail_prefs;
 mod render;
 mod restart;
+mod resume_hint;
 mod resume_host;
 mod resume_loads;
 mod resume_preview;
@@ -148,6 +149,7 @@ mod skills;
 mod subagents;
 mod swarm_tool;
 mod usage_host;
+mod usage_tool;
 mod wiring;
 
 use std::ffi::OsString;

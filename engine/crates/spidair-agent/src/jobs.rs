@@ -169,10 +169,44 @@ pub(crate) async fn await_grace(mut job: Job, grace: Duration) -> std::result::R
 /// Takes back the delivery of job `id` that is queued and not yet sent: the `job` tool is returning that result, and
 /// the queued copy reached the model a second time after it (a job that ended before `job wait` was called).
 fn drop_pending_delivery(st: &mut State, id: &str) {
-    st.deliveries.retain(|m| {
-        !matches!(m, Message::Custom(c) if c.custom_type == JOB_RESULT_TYPE
-            && c.details.as_ref().and_then(|d| d.get("jobId")).and_then(Value::as_str) == Some(id))
-    });
+    st.deliveries.retain(|m| job_result_id(m) != Some(id));
+}
+
+/// The job id of a `job_result` message, `None` for any other message.
+pub(crate) fn job_result_id(message: &Message) -> Option<&str> {
+    match message {
+        Message::Custom(c) if c.custom_type == JOB_RESULT_TYPE => c.details.as_ref()?.get("jobId")?.as_str(),
+        _ => None,
+    }
+}
+
+/// Notes that a `job` call returns job `id`'s state. When the job has `ended`, its result has reached the model: the
+/// queued delivery of it is dropped and the job's hook is told (see [`crate::config::JobDelivered`]).
+fn returned_result(st: &mut State, id: &str, ended: bool) {
+    drop_pending_delivery(st, id);
+    if ended && let Some(hook) = st.cfg.job_delivered.clone() {
+        hook(id);
+    }
+}
+
+/// Delivers the result of a job that an earlier engine process finished and never delivered (`job_id` is the id it
+/// delivers under, `tool_name` the tool that ran it). The message is the one [`finish`] delivers: the agent starts a run
+/// with it when idle, else it waits for the active run's next batch boundary.
+pub fn deliver_recovered(agent: &Agent, job_id: &str, tool_name: &str, out: &ToolOutput) {
+    let info = JobInfo {
+        id: job_id.to_owned(),
+        tool_call_id: String::new(),
+        tool_name: tool_name.to_owned(),
+        summary: String::new(),
+        status: if out.is_error {
+            JobStatus::Failed
+        } else {
+            JobStatus::Done
+        },
+        logs: Vec::new(),
+    };
+    let message = delivery(&info, out);
+    agent.with(|st| agent.start_or_deliver(st, message));
 }
 
 /// Records the end of job `id` (no-op when it already ended): `job_finished`, then delivery unless a waiter took
@@ -319,11 +353,14 @@ fn report(id: &str, status: JobStatus, result: Option<&ToolOutput>) -> ToolOutpu
 
 fn status(agent: &Agent, id: &str) -> ToolOutput {
     let mut st = agent.lock();
-    let out = match st.jobs.iter().find(|j| j.info.id == id) {
-        Some(j) => report(id, j.info.status, j.result.borrow().as_ref()),
+    let (out, ended) = match st.jobs.iter().find(|j| j.info.id == id) {
+        Some(j) => (
+            report(id, j.info.status, j.result.borrow().as_ref()),
+            j.info.status != JobStatus::Running,
+        ),
         None => return unknown(id),
     };
-    drop_pending_delivery(&mut st, id);
+    returned_result(&mut st, id, ended);
     out
 }
 
@@ -334,11 +371,12 @@ fn cancel(agent: &Agent, id: &str) -> ToolOutput {
     };
     if job.info.status != JobStatus::Running {
         let out = report(id, job.info.status, job.result.borrow().as_ref());
-        drop_pending_delivery(&mut st, id);
+        returned_result(&mut st, id, true);
         return out;
     }
     job.claimed = true;
     finish(agent, &mut st, id, ToolOutput::error("job cancelled"), true);
+    returned_result(&mut st, id, true);
     report(id, JobStatus::Cancelled, None)
 }
 
@@ -352,7 +390,7 @@ async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, 
         };
         if job.info.status != JobStatus::Running {
             let out = report(id, job.info.status, job.result.borrow().as_ref());
-            drop_pending_delivery(&mut st, id);
+            returned_result(&mut st, id, true);
             return out;
         }
         job.waiters += 1;
@@ -382,6 +420,6 @@ async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, 
     } else {
         report(id, job.info.status, job.result.borrow().as_ref())
     };
-    drop_pending_delivery(&mut st, id);
+    returned_result(&mut st, id, !running);
     out
 }

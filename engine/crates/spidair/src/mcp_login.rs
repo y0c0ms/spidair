@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use crate::mcp_auth::Interrupt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spidair_lazy::{Bundle, Registry};
@@ -26,7 +27,12 @@ pub(crate) const TOOL_NAME: &str = "mcp__spidair__login";
 
 const DESCRIPTION: &str = "Sign the user in to an MCP server that needs an OAuth login (an MCP tool failed with \
     `login required`, or the user asks to connect a server such as Atlassian). The user confirms, the sign-in page opens \
-    in their browser, and once they finish (up to 5 minutes) the server's tools are added to this session.";
+    in their browser, and once they finish (up to 2 minutes) the server's tools are added to this session. Esc or a \
+    message from the user ends the wait.";
+
+/// The running call's label while the operator finishes the sign-in in the browser (it replaces the generic "piped
+/// output" text of a call with no output).
+const WAITING_TEXT: &str = "waiting for the browser sign-in · esc to cancel";
 
 #[derive(Deserialize)]
 struct Args {
@@ -67,7 +73,7 @@ impl McpLoginTool {
             .collect()
     }
 
-    async fn run(&self, server: &str) -> std::result::Result<String, String> {
+    async fn run(&self, server: &str, ctx: &ToolContext) -> std::result::Result<String, String> {
         let Some(bundle) = self.bundles.iter().find(|b| b.name() == server) else {
             return Err(format!(
                 "no MCP server named {server} in mcp.json; the ones that can sign in: {}",
@@ -82,15 +88,26 @@ impl McpLoginTool {
         }
         let ui = self.ui.clone();
         let name = server.to_owned();
-        let signed = crate::mcp_auth::sign_in(&self.agent_dir, server, move |url| {
-            crate::oauth::open_browser(url);
-            let text = format!("Sign in to {name} in your browser. If it did not open: {url}");
-            ui.send(UiRequest::Notify {
-                text,
-                level: Level::Info,
-            })
-            .ok();
-        })
+        // The running call's label while the operator finishes in the browser.
+        ctx.updates.send(ToolOutput::text(WAITING_TEXT));
+        let interrupt = Interrupt {
+            cancel: ctx.cancel.clone(),
+            input: ctx.updates.input_pending(),
+        };
+        let signed = crate::mcp_auth::sign_in(
+            &self.agent_dir,
+            server,
+            move |url| {
+                crate::oauth::open_browser(url);
+                let text = format!("Sign in to {name} in your browser. If it did not open: {url}");
+                ui.send(UiRequest::Notify {
+                    text,
+                    level: Level::Info,
+                })
+                .ok();
+            },
+            interrupt,
+        )
         .await?;
         self.ui
             .send(UiRequest::Notify {
@@ -148,11 +165,11 @@ impl Tool for McpLoginTool {
         }
     }
 
-    fn execute(&self, _call_id: String, args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+    fn execute(&self, _call_id: String, args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
         Box::pin(async move {
             let out = match serde_json::from_value::<Args>(args) {
                 Err(e) => ToolOutput::error(format!("bad arguments: {e}")),
-                Ok(a) => match self.run(&a.server).await {
+                Ok(a) => match Box::pin(self.run(&a.server, &ctx)).await {
                     Ok(text) => ToolOutput::text(text).with_details(json!({"server": a.server})),
                     Err(text) => ToolOutput::error(text),
                 },
@@ -186,6 +203,15 @@ mod tests {
         (tool, rx, dir)
     }
 
+    /// The context of a call in the tests: no cancel, no queued message, updates nobody reads.
+    fn ctx() -> ToolContext {
+        ToolContext {
+            cwd: PathBuf::from("."),
+            cancel: spidair_types::CancelToken::new(),
+            updates: spidair_types::ToolUpdates::default(),
+        }
+    }
+
     fn servers() -> Value {
         json!({
             "atlassian": {"url": "http://127.0.0.1:9/mcp"},
@@ -196,7 +222,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_server_names_the_ones_that_can_sign_in() {
         let (tool, _ui, _dir) = tool(&servers());
-        let err = tool.run("jira").await.expect_err("unknown");
+        let err = tool.run("jira", &ctx()).await.expect_err("unknown");
         assert_eq!(
             err,
             "no MCP server named jira in mcp.json; the ones that can sign in: atlassian"
@@ -206,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn a_stdio_server_has_no_sign_in() {
         let (tool, _ui, _dir) = tool(&servers());
-        let err = tool.run("fs").await.expect_err("stdio");
+        let err = tool.run("fs", &ctx()).await.expect_err("stdio");
         assert!(err.contains("local (stdio)"), "{err}");
     }
 
@@ -223,7 +249,7 @@ mod tests {
     async fn the_user_is_asked_first_and_a_no_signs_in_to_nothing() {
         let (tool, ui, dir) = tool(&servers());
         let answer = tokio::spawn(answer_confirm(ui, false));
-        let err = tool.run("atlassian").await.expect_err("declined");
+        let err = tool.run("atlassian", &ctx()).await.expect_err("declined");
         let title = answer.await.expect("ui task");
         assert_eq!(title, "Sign in to MCP server atlassian?");
         assert!(err.contains("declined"), "{err}");
@@ -234,7 +260,7 @@ mod tests {
     async fn a_closed_ui_counts_as_no() {
         let (tool, ui, _dir) = tool(&servers());
         drop(ui);
-        let err = tool.run("atlassian").await.expect_err("no UI");
+        let err = tool.run("atlassian", &ctx()).await.expect_err("no UI");
         assert!(err.contains("declined"), "{err}");
     }
 }

@@ -251,6 +251,30 @@ impl RunNode {
     }
 }
 
+/// What a child reports to its owner's inbox: a question (`contact_supervisor` needing a decision or a budget, or its
+/// `ask` tool) or a milestone (`progress_update`, or its `progress` tool).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Report {
+    /// A question; answering it replies to the run.
+    Question {
+        /// The question.
+        text: String,
+        /// The options, in order (empty for a free-text question).
+        options: Vec<String>,
+        /// The option taken when the run ends unanswered (`ask` only).
+        default: Option<String>,
+        /// The option the agent recommends (`ask` only).
+        recommended: Option<String>,
+    },
+    /// A milestone.
+    Progress {
+        /// The milestone.
+        text: String,
+        /// The track it belongs to, if any.
+        track: Option<String>,
+    },
+}
+
 /// Something a child process reported.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChildEvent {
@@ -273,6 +297,8 @@ pub enum ChildEvent {
     Subtree(Vec<RunNode>),
     /// The child asked its supervisor.
     Question(String),
+    /// What the child reports to its owner's inbox (see [`Report`]).
+    Report(Report),
     /// The child is idle after its last message.
     Idle {
         /// Final assistant text.

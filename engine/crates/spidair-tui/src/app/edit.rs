@@ -359,6 +359,7 @@ impl App {
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
             ViewRequest::SeenInbox { ids } => self.send_command(AppCommand::InboxSeen(ids)),
             ViewRequest::ReplyThread { id, label } => self.attach_reply(id, &label),
+            ViewRequest::GivePromptKeys => self.give_prompt_keys(),
         }
     }
 

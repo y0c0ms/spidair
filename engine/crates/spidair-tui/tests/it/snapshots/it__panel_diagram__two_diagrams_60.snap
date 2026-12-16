@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-║  ◇ Diagrams  1/2                                     ◇  »
+║  ◇ Diagrams  1/2                          ◇ Diagrams    »
 ║ ──────────────────────────────────────────────────────────
 ║     ╭─Engine─────────────────────╮
 ║     │                            │

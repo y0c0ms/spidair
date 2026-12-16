@@ -49,6 +49,7 @@ pub mod jobs;
 mod jobs_usage;
 mod mouse;
 pub mod notes;
+mod panel_terminal;
 mod slide;
 pub mod todo;
 
@@ -62,6 +63,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Widget};
+use unicode_width::UnicodeWidthStr;
 
 pub use icons::ViewIcon;
 
@@ -93,6 +95,34 @@ const HINT: &str = "alt+0 focus · alt+1-9 tabs · alt+\\ hide";
 const HINT_FOCUSED: &str = "esc back to prompt · alt+1-9 tabs · alt+\\ hide";
 /// The hint while a takeover has the keys: `Esc` gives back the chat, not the prompt alone.
 const HINT_TAKEN_OVER: &str = "esc back to chat · alt+1-9 tabs · alt+\\ hide";
+/// One key a view answers in its focused pane, and what it does there. A view lists its own keys (see
+/// [`SideView::key_help`]); the `?` overlay and the foot hint show them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyHelp {
+    /// The key as the foot prints it (`↑↓ j k`, `enter`, `esc`).
+    pub key: &'static str,
+    /// What the key does in the focused pane (`move`, `open`).
+    pub action: &'static str,
+}
+/// The `?` overlay of a view that lists no keys: the panel's own, which every tab answers.
+const PANEL_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "esc",
+        action: "back one level, then to the prompt",
+    },
+    KeyHelp {
+        key: "alt+1-9",
+        action: "switch tab",
+    },
+    KeyHelp {
+        key: "alt+\\",
+        action: "hide the panel",
+    },
+    KeyHelp {
+        key: "?",
+        action: "this list",
+    },
+];
 /// Shortest column that keeps the header rule, the foot rule and the hint row, with one body row left.
 const CHROME_MIN_HEIGHT: u16 = 5;
 
@@ -188,6 +218,8 @@ pub enum ViewRequest {
         /// The run's task label.
         label: String,
     },
+    /// Give the keys back to the prompt (the Jobs tab's shell, on `ctrl+\`): the panel is unfocused.
+    GivePromptKeys,
     /// Ask the operator to confirm cancelling background job `id` (the Jobs tab's `x`); a yes sends the cancel.
     StopJob {
         /// The job's id.
@@ -302,6 +334,11 @@ pub trait SideView: Any {
     fn on_paste(&mut self, _text: &str) -> bool {
         false
     }
+    /// The keys the focused pane answers, as the `?` overlay lists them and the foot hint names them (`move`, `open`,
+    /// `esc back`): the list follows the view's own pane. Empty by default: the overlay then lists the panel's keys.
+    fn key_help(&self) -> &'static [KeyHelp] {
+        &[]
+    }
     /// Whether the view has a box open ([`ViewOverlay`]) and must keep every key: the panel then hands it `Esc` and
     /// `alt+0` too, and only does its own thing with a key the view did not use. `false` by default.
     fn modal(&self) -> bool {
@@ -315,6 +352,14 @@ pub trait SideView: Any {
     /// Whether a text field of the view has the keys (a filter row, a name being typed, a picker's query): a `/` is then
     /// typed text. `false` by default.
     fn takes_text(&self) -> bool {
+        false
+    }
+    /// Called when the panel loses the keys (a click outside it, a collapse): a view with a focus of its own gives it
+    /// up here. Does nothing by default.
+    fn lost_focus(&mut self) {}
+    /// Whether a press at `ev` over the body (`area` is the body) starts a drag the view takes: its moves and the
+    /// release then come to [`SideView::on_mouse`] too. `false` by default.
+    fn grabs_press(&self, _ev: MouseEvent, _area: Rect) -> bool {
         false
     }
     /// Whether a `/` while the view's list has the keys opens its filter (the Git, Files and Notes tabs). `false` by
@@ -356,6 +401,10 @@ pub enum MouseOutcome {
 }
 
 /// The side panel. See the [module docs](self).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the panel's flags are independent: focus, low motion, a drag and the `?` list"
+)]
 pub struct SidePanel {
     views: Vec<Box<dyn SideView>>,
     current: usize,
@@ -388,6 +437,8 @@ pub struct SidePanel {
     /// A tab id asked for before its view was registered (see [`SidePanel::select_when_registered`]). Any selection
     /// clears it, so the operator's pick wins over a view that registers later.
     wanted: Option<String>,
+    /// The `?` overlay is open: the focused panel shows the current tab's keys over its body until `Esc` or `?`.
+    help: bool,
 }
 
 /// The shape of the column, and whether the operator asked for it.
@@ -505,6 +556,7 @@ impl SidePanel {
             dragging: false,
             last_step: 0,
             wanted: None,
+            help: false,
         }
     }
 
@@ -696,6 +748,7 @@ impl SidePanel {
         if self.shows_rail() {
             self.focused = false;
             self.dragging = false;
+            self.lose_focus();
         } else if was && let Some(v) = self.views.get(self.current) {
             self.unseen.remove(v.id());
         }
@@ -736,7 +789,30 @@ impl SidePanel {
         self.focused = focused;
         if focused {
             self.ask();
+        } else {
+            self.lose_focus();
         }
+    }
+
+    /// The current view is told the panel lost the keys (see [`SideView::lost_focus`]).
+    fn lose_focus(&mut self) {
+        if let Some(view) = self.views.get_mut(self.current) {
+            view.lost_focus();
+        }
+    }
+
+    /// Whether a press at `ev` over the body starts a drag the current view takes (see [`SideView::grabs_press`]).
+    #[must_use]
+    pub fn grabs_press(&self, ev: MouseEvent) -> bool {
+        let Some(layout) = self.layout else {
+            return false;
+        };
+        !self.shows_rail()
+            && layout.body.contains(Position::new(ev.column, ev.row))
+            && self
+                .views
+                .get(self.current)
+                .is_some_and(|view| view.grabs_press(ev, layout.body))
     }
 
     /// Whether the operator asked for the column (a tab key, `alt+0`, `alt+\` or a click in it) and has not collapsed it
@@ -821,6 +897,9 @@ impl SidePanel {
     /// While the current view is [`SideView::modal`] the panel is focused and the view gets every key first, `Esc` and
     /// `alt+0` included: its box keeps the keys until it closes.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if !self.focused {
+            self.help = false;
+        }
         let modal = self.modal();
         if modal && self.view_key(key) {
             return true;
@@ -834,13 +913,26 @@ impl SidePanel {
             return used;
         }
         if self.focused {
+            // The `?` overlay has the keys until it closes: `Esc` or `?` closes it, the rest is kept from the view.
+            if self.help {
+                self.help = !matches!(key.code, KeyCode::Esc | KeyCode::Char('?'));
+                return true;
+            }
             // Esc is the panel's unless the view is using it for an inner focus (the browser's URL line): the first Esc
             // leaves the field, the next hands the keys back to the prompt; a takeover's Esc gives back the chat.
             if key.code == KeyCode::Esc && !self.view_takes_esc() {
                 self.leave_by_esc();
                 return true;
             }
-            return self.view_key(key);
+            if self.view_key(key) {
+                return true;
+            }
+            // A `?` the view does not use opens the tab's key list (a view's text field took it above).
+            if key.code == KeyCode::Char('?') && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                self.help = true;
+                return true;
+            }
+            return false;
         }
         false
     }
@@ -852,6 +944,80 @@ impl SidePanel {
         } else {
             self.focused = false;
         }
+    }
+
+    /// Whether the `?` overlay is drawn: it belongs to the focused panel.
+    fn help_open(&self) -> bool {
+        self.focused && self.help
+    }
+
+    /// The foot hint: who has the keys, and while the column has them, the focused pane's keys.
+    fn chrome_hint(&self, takeover: bool) -> String {
+        match (self.focused, takeover) {
+            (true, true) => HINT_TAKEN_OVER.to_owned(),
+            (true, false) => self.focused_hint(),
+            (false, _) => HINT.to_owned(),
+        }
+    }
+
+    /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
+    /// [`SideView::key_help`]), else the panel's own.
+    fn focused_hint(&self) -> String {
+        let keys = self.views.get(self.current).map_or(&[][..], |v| v.key_help());
+        if keys.is_empty() {
+            return HINT_FOCUSED.to_owned();
+        }
+        let rows: Vec<String> = keys.iter().map(|k| format!("{} {}", k.key, k.action)).collect();
+        // A view that keeps every key (a shell has the keys) gets the `?` itself, so the list is not offered.
+        let help = if self.views.get(self.current).is_some_and(|v| v.modal()) {
+            ""
+        } else {
+            " · ? keys"
+        };
+        format!("{}{help}", rows.join(" · "))
+    }
+
+    /// The `?` overlay over `body`: the current tab's keys (its own list, else the panel's), with the key column
+    /// aligned, and how to close it on the last row.
+    fn draw_help(&self, body: Rect, buf: &mut Buffer, theme: &Theme) {
+        let Some(view) = self.views.get(self.current) else {
+            return;
+        };
+        let keys = match view.key_help() {
+            [] => PANEL_KEYS,
+            own => own,
+        };
+        Clear.render(body, buf);
+        let title = format!("{} keys", view.title());
+        buf.set_stringn(
+            body.x,
+            body.y,
+            &title,
+            usize::from(body.width),
+            theme.fg(Token::Accent).add_modifier(ratatui::style::Modifier::BOLD),
+        );
+        let key_cols = keys.iter().map(|k| k.key.width()).max().unwrap_or(0) + 2;
+        for (i, k) in keys.iter().enumerate() {
+            let Ok(row) = u16::try_from(i + 2) else {
+                break;
+            };
+            let y = body.y.saturating_add(row);
+            if y >= body.bottom() {
+                break;
+            }
+            buf.set_stringn(body.x, y, k.key, usize::from(body.width), theme.fg(Token::Text));
+            let action_x = body.x.saturating_add(u16::try_from(key_cols).unwrap_or(u16::MAX));
+            if action_x < body.right() {
+                buf.set_stringn(
+                    action_x,
+                    y,
+                    k.action,
+                    usize::from(body.right() - action_x),
+                    theme.fg(Token::Dim),
+                );
+            }
+        }
+        foot_row(body, body.bottom() - 1, buf, theme, "esc or ? closes", Token::Dim);
     }
 
     /// Hands a key to the current view.
@@ -933,14 +1099,10 @@ impl SidePanel {
         };
         let mut button = Rect::default();
         if chrome {
-            let hint = match (self.focused, takeover) {
-                (true, true) => HINT_TAKEN_OVER,
-                (true, false) => HINT_FOCUSED,
-                (false, _) => HINT,
-            };
-            draw_chrome(inner, buf, theme, hint);
+            draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused);
         }
 
+        let names: Vec<String> = self.views.iter().map(|v| v.title().to_owned()).collect();
         let hits = match self.views.get(self.current) {
             Some(v) => {
                 let meta = v.meta();
@@ -951,6 +1113,7 @@ impl SidePanel {
                     slots: &slots,
                     selected: self.current,
                     keys: self.focused,
+                    names: &names,
                 };
                 let drawn = header::draw(header_row, buf, &hdr, look);
                 button = drawn.button;
@@ -980,6 +1143,9 @@ impl SidePanel {
         match self.slide {
             Some(s) if s.from < self.views.len() => self.render_slide(s, body, buf, &cx),
             _ => self.views[self.current].render(body, buf, &cx),
+        }
+        if self.help_open() {
+            self.draw_help(body, buf, theme);
         }
     }
 
@@ -1211,8 +1377,13 @@ pub fn foot(area: Rect, buf: &mut Buffer, theme: &Theme, rows: &[&str]) {
 /// The rule under the header, the rule above the foot and the key hint `hint`, in the column `inner` (divider
 /// excluded). The hint follows the focus: a column that has the keys says how to give them back, one that has not says
 /// how to take them.
-fn draw_chrome(inner: Rect, buf: &mut Buffer, theme: &Theme, hint: &str) {
-    let rule = theme.fg(Token::BorderMuted);
+fn draw_chrome(inner: Rect, buf: &mut Buffer, theme: &Theme, hint: &str, focused: bool) {
+    let rule_token = if focused {
+        Token::BorderAccent
+    } else {
+        Token::BorderMuted
+    };
+    let rule = theme.fg(rule_token);
     let line = "─".repeat(usize::from(inner.width));
     buf.set_stringn(inner.x, inner.y + 1, &line, usize::from(inner.width), rule);
     buf.set_stringn(inner.x, inner.bottom() - 2, &line, usize::from(inner.width), rule);

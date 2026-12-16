@@ -6,6 +6,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+fn spidair_bin() -> String {
+    std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned())
+}
+
 struct Sandbox {
     _root: tempfile::TempDir,
     agent: std::path::PathBuf,
@@ -30,16 +34,26 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        ok(Command::new(
-            &*std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()),
-        )
-        .args(args)
-        .env("SPIDAIR_AGENT_DIR", &self.agent)
-        .env("SPIDAIR_EXTENSIONS_DIR", &self.extensions)
-        .env("HOME", &self.home)
-        .isolate_state(&self.home)
-        .env_remove("SPIDAIR_CODING_AGENT_DIR")
-        .output())
+        self.run_env(args, &[], &[])
+    }
+
+    /// Runs with `set` added to the environment and `unset` removed from it.
+    fn run_env(&self, args: &[&str], set: &[(&str, &str)], unset: &[&str]) -> Output {
+        let mut cmd = Command::new(spidair_bin());
+        cmd.args(args)
+            .env("SPIDAIR_AGENT_DIR", &self.agent)
+            .env("SPIDAIR_EXTENSIONS_DIR", &self.extensions)
+            .env("HOME", &self.home)
+            .isolate_state(&self.home)
+            .env_remove("SPIDAIR_CODING_AGENT_DIR")
+            .env_remove("SPIDAIR_BROWSER");
+        for (key, value) in set {
+            cmd.env(key, value);
+        }
+        for key in unset {
+            cmd.env_remove(key);
+        }
+        ok(cmd.output())
     }
 
     fn settings(&self) -> serde_json::Value {
@@ -175,7 +189,60 @@ fn doctor_is_ok_in_a_clean_dir() {
     let sb = Sandbox::new();
     let out = sb.run(&["ext", "doctor"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).trim(), "ok");
+    let text = stdout(&out);
+    assert_eq!(text.lines().next(), Some("ok"), "{text}");
+    assert!(
+        text.lines()
+            .last()
+            .is_some_and(|l| l.starts_with("ok: browser (gemini_answer): ")
+                || l == "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER"
+                || l == "ok: browser (gemini_answer): not built (the gemini feature is off)"),
+        "{text}"
+    );
+}
+
+/// The browser row names the browser `SPIDAIR_BROWSER` gives, and the doctor exits 0 with it.
+#[test]
+fn doctor_browser_row_names_the_configured_browser() {
+    let sb = Sandbox::new();
+    let out = sb.run_env(&["ext", "doctor"], &[("SPIDAIR_BROWSER", "/opt/chrome-test")], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let want = if cfg!(feature = "gemini") {
+        "ok: browser (gemini_answer): /opt/chrome-test"
+    } else {
+        "ok: browser (gemini_answer): not built (the gemini feature is off)"
+    };
+    assert_eq!(stdout(&out).lines().last(), Some(want), "{}", stdout(&out));
+}
+
+/// With no browser configured and none on PATH or in the puppeteer cache, the row warns and says to set
+/// `SPIDAIR_BROWSER`; the doctor still exits 0. The child gets only the variables set here (no inherited
+/// `ProgramFiles`, which on Windows would sit beside the test's own spelling of it), and every root the lookup reads
+/// points at an empty directory, so a browser installed on the machine (Chrome in Program Files on a Windows runner)
+/// is not found.
+#[test]
+fn doctor_browser_row_warns_when_no_browser_is_found() {
+    let sb = Sandbox::new();
+    let empty = sb.home.join("empty");
+    ok(fs::create_dir_all(&empty));
+    let mut cmd = Command::new(spidair_bin());
+    cmd.args(["ext", "doctor"])
+        .env_clear()
+        .env("SPIDAIR_AGENT_DIR", &sb.agent)
+        .env("SPIDAIR_EXTENSIONS_DIR", &sb.extensions)
+        .env("HOME", &sb.home)
+        .env("LOCALAPPDATA", &empty)
+        .env("ProgramFiles", &empty)
+        .env("ProgramFiles(x86)", &empty)
+        .isolate_state(&sb.home);
+    let out = ok(cmd.output());
+    assert!(out.status.success(), "{}", stderr(&out));
+    let want = if cfg!(feature = "gemini") {
+        "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER"
+    } else {
+        "ok: browser (gemini_answer): not built (the gemini feature is off)"
+    };
+    assert_eq!(stdout(&out).lines().last(), Some(want), "{}", stdout(&out));
 }
 
 #[test]

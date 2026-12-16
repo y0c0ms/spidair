@@ -47,6 +47,8 @@ pub(super) enum DividerDrag {
     /// The divider was pressed: the width follows the pointer until the button goes up. Holds the width at the press,
     /// so a release that changed nothing saves nothing.
     Dragging(u16),
+    /// A press on a view's own divider (the Jobs tab's shell split): its moves and release go to the view.
+    Body,
 }
 
 /// What the side column did with a mouse event.
@@ -200,8 +202,18 @@ impl App {
         self.attachments = attachments;
     }
 
+    /// Ends the Jobs tab's shell and its process group (see [`JobsView::stop_shell`]): on `/restart` and a session switch.
+    pub(super) fn stop_shell(&mut self) {
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.stop_shell();
+        }
+    }
+
     /// Points the screen's session folder at `cwd` (see [`App::with_session_cwd`]).
     fn set_session_cwd(&mut self, cwd: PathBuf) {
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_shell_cwd(cwd.clone());
+        }
         let view = match changes::capture(&cwd) {
             Ok(baseline) => FilesView::new(cwd.clone(), baseline),
             Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
@@ -882,6 +894,9 @@ impl App {
             self.drain_view_request(now);
             return outcome;
         }
+        if let Some(outcome) = self.view_drag_mouse(m, on_column) {
+            return outcome;
+        }
         match m.kind {
             // The divider starts a width drag; the drag's moves and its release follow below.
             MouseEventKind::Down(MouseButton::Left) if on_divider => {
@@ -935,6 +950,26 @@ impl App {
             }
             _ => SideMouse::Ignored,
         }
+    }
+
+    /// A press a view takes as a drag (the Jobs tab's shell divider) starts it: its moves and its release go to the view
+    /// wherever the pointer is, as the width drag's do. `None` for every other event.
+    fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool) -> Option<SideMouse> {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
+                self.side.handle_mouse(m);
+                self.side_drag = DividerDrag::Body;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
+                self.side.handle_mouse(m);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
+                self.side.handle_mouse(m);
+                self.side_drag = DividerDrag::Idle;
+            }
+            _ => return None,
+        }
+        Some(SideMouse::Used)
     }
 
     /// A click in the column's body (a press and a release on one cell, not a drag): the view gets the click, and the

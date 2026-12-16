@@ -22,7 +22,7 @@ pub const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 /// Longest error body kept in the error message.
 const MAX_ERROR_BODY: usize = 4000;
-/// Longest silence within a model response's body (no bytes for this long) before the request fails as stalled, for every
+/// Longest silence within a model response's body (no event for this long) before the request fails as stalled, for every
 /// provider; a retryable failure, as a dropped connection. `idleTimeoutSecs` in the provider's `compat` sets it.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// Longest wait for a cloud endpoint's response head. `responseTimeoutSecs` in the provider's `compat` sets it.
@@ -31,12 +31,14 @@ const CLOUD_RESPONSE_TIMEOUT: Duration = Duration::from_mins(5);
 /// long prefill come before the first byte.
 const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// The silence one model request may have: the wait for its response head, and the gap allowed between the bytes of
-/// its body (see [`StreamLimits::for_request`]).
+/// The silence one model request may have: the wait for its response head, the wait for the body's first event (the
+/// prefill), and the gap allowed between the body's events (see [`StreamLimits::for_request`]). `local` marks a local
+/// endpoint, whose head timeout is final (no retry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamLimits {
     pub(crate) head: Duration,
     pub(crate) idle: Duration,
+    pub(crate) local: bool,
 }
 
 impl StreamLimits {
@@ -53,6 +55,7 @@ impl StreamLimits {
         Self {
             head: compat_secs(model, "responseTimeoutSecs").unwrap_or(head_default),
             idle: compat_secs(model, "idleTimeoutSecs").unwrap_or(STREAM_IDLE_TIMEOUT),
+            local,
         }
     }
 }
@@ -183,6 +186,17 @@ impl Cx {
         &self.model
     }
 
+    /// Whether the message has a content block, which only a handler's block events add (Start and usage alone do not).
+    fn has_content(&self) -> bool {
+        !self.acc.message().content.is_empty()
+    }
+
+    /// Starts the message again, for a request sent once more: the queued events of the failed attempt are dropped.
+    fn reset(&mut self) {
+        self.acc = AssistantAccumulator::new(&self.model);
+        self.out.clear();
+    }
+
     /// Prices `usage` with the model's cost and emits it.
     pub(crate) fn usage(&mut self, mut usage: Usage) {
         calculate_cost(&self.model, &mut usage);
@@ -224,10 +238,13 @@ impl Fail {
         Self::new(message, retryable)
     }
 
-    /// No bytes for `idle`: a dropped connection, so the request may be sent again.
+    /// No progress for `idle`: a dropped connection, so the request may be sent again.
     fn stalled(idle: Duration) -> Self {
         Self::new(
-            format!("Connection stalled: no data from the server for {} s", idle.as_secs()),
+            format!(
+                "Connection stalled: no progress from the server for {} s",
+                idle.as_secs_f64()
+            ),
             true,
         )
     }
@@ -254,7 +271,7 @@ impl Fail {
 }
 
 /// Starts `built` on the tokio runtime; a request that could not be built ends at once with an `Error` event.
-pub(crate) fn start<H: Handler + 'static>(
+pub(crate) fn start<H: Handler + Clone + 'static>(
     client: &Client,
     built: spidair_types::Result<(HttpRequest, H)>,
     model: Model,
@@ -286,10 +303,10 @@ pub(crate) fn start<H: Handler + 'static>(
     clippy::too_many_arguments,
     reason = "the request driver's inputs; limits is the one tests vary"
 )]
-pub(crate) async fn run(
+pub(crate) async fn run<H: Handler + Clone>(
     client: Client,
     mut req: HttpRequest,
-    mut handler: impl Handler,
+    handler: H,
     model: Model,
     cancel: CancelToken,
     tx: mpsc::Sender<AssistantEvent>,
@@ -299,7 +316,7 @@ pub(crate) async fn run(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Some(Fail::aborted())),
-        r = stream(&client, &mut req, &mut handler, &mut cx, &tx, limits) => r,
+        r = stream(&client, &mut req, handler, &mut cx, &tx, limits) => r,
     };
     // The ticket of the request that was finally sent (a replaced one has already withdrawn its own).
     if let Some(ticket) = req.cache.take() {
@@ -338,27 +355,59 @@ pub(crate) async fn run(
     let _ = tx.send(last).await;
 }
 
-/// `Err(None)`: the receiver is gone, nobody to report to.
-async fn stream(
+/// Sends `req` and reads its body into `cx`. A failure before any content reached the consumer is sent again from the
+/// start, with a fresh message and handler, so the consumer sees one stream. The Start and usage events of the failed
+/// attempt may already have reached it; a repeated Start is ignored and a usage event replaces the last.
+async fn stream<H: Handler + Clone>(
     client: &Client,
     req: &mut HttpRequest,
-    handler: &mut impl Handler,
+    handler: H,
     cx: &mut Cx,
     tx: &mpsc::Sender<AssistantEvent>,
     limits: StreamLimits,
 ) -> Result<(), Option<Fail>> {
-    let mut resp = send(client, req, limits.head).await?;
-    cx.emit(AssistantEvent::Start);
-    flush(cx, tx).await?;
-    let mut sse = SseDecoder::default();
+    let mut attempt = 0;
     loop {
-        let chunk = match tokio::time::timeout(limits.idle, resp.chunk()).await {
+        let mut resp = send(client, req, limits, &mut attempt).await?;
+        cx.emit(AssistantEvent::Start);
+        flush(cx, tx).await?;
+        match read_body(&mut resp, handler.clone(), cx, tx, limits).await {
+            Err(Some(fail)) if !cx.has_content() => {
+                wait_to_retry(fail, attempt).await.map_err(Some)?;
+                attempt += 1;
+                cx.reset();
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Decodes the body of `resp` through `handler` into `cx` and sends its events on; `Err(None)`: the receiver is gone.
+async fn read_body<H: Handler>(
+    resp: &mut Response,
+    mut handler: H,
+    cx: &mut Cx,
+    tx: &mpsc::Sender<AssistantEvent>,
+    limits: StreamLimits,
+) -> Result<(), Option<Fail>> {
+    let mut sse = SseDecoder::default();
+    // The deadline moves only when the handler emits an event: keep-alive comments and pings are bytes, not progress.
+    // Until the body's first event, the allowance is the head's (a long prefill is silent).
+    let mut progress = tokio::time::Instant::now();
+    let mut emitted = false;
+    loop {
+        let allowance = if emitted { limits.idle } else { limits.head };
+        let chunk = match tokio::time::timeout_at(progress + allowance, resp.chunk()).await {
             Ok(read) => read.map_err(|e| Fail::network(&e))?,
-            Err(_) => return Err(Some(Fail::stalled(limits.idle))),
+            Err(_) => return Err(Some(Fail::stalled(allowance))),
         };
         let Some(chunk) = chunk else { break };
         for ev in sse.push(&chunk) {
             handler.on_event(ev, cx).map_err(Fail::stream)?;
+            if !cx.out.is_empty() {
+                progress = tokio::time::Instant::now();
+                emitted = true;
+            }
             flush(cx, tx).await?;
         }
     }
@@ -376,16 +425,21 @@ async fn flush(cx: &mut Cx, tx: &mpsc::Sender<AssistantEvent>) -> Result<(), Opt
     Ok(())
 }
 
-/// Sends `req`, retrying retryable failures up to [`MAX_RETRIES`] times with backoff (or the server's
-/// `retry-after`). A failed response first goes to the request's [`OnReject`] hook, which may replace `req`; that is
-/// not a retry. A 401 on a bearer request renews its token once and sends it again. `head` is the longest wait for the
-/// response head of each attempt.
-async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<Response, Fail> {
-    let mut attempt = 0;
+/// Sends `req`, retrying retryable failures while `attempt` is below [`MAX_RETRIES`], with backoff (or the server's
+/// `retry-after`). `attempt` counts the retries of the whole request, the body's included (see [`stream`]). A failed
+/// response first goes to the request's [`OnReject`] hook, which may replace `req`; that is not a retry. A 401 on a bearer
+/// request renews its token once and sends it again. `limits.head` is the longest wait for the response head of each
+/// attempt.
+async fn send(
+    client: &Client,
+    req: &mut HttpRequest,
+    limits: StreamLimits,
+    attempt: &mut u32,
+) -> Result<Response, Fail> {
     let mut renewed = false;
     loop {
         let sent = tokio::time::timeout(
-            head,
+            limits.head,
             client
                 .post(&req.url)
                 .headers(req.headers.clone())
@@ -394,7 +448,11 @@ async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<
         )
         .await;
         let fail = match sent {
-            Err(_) => Fail::stalled(head),
+            // A local endpoint's head wait is already long (a cold model load); another wait would not change its answer.
+            Err(_) => Fail {
+                retryable: !limits.local,
+                ..Fail::stalled(limits.head)
+            },
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
             Ok(Ok(resp)) => {
                 let (status, body, fail) = http_failure(resp).await;
@@ -411,25 +469,32 @@ async fn send(client: &Client, req: &mut HttpRequest, head: Duration) -> Result<
             }
             Ok(Err(e)) => Fail::network(&e),
         };
-        if attempt >= MAX_RETRIES || !fail.retryable {
-            return Err(fail);
-        }
-        let delay = match fail.retry_after {
-            Some(d) if d > MAX_RETRY_DELAY => {
-                let message = format!(
-                    "Server requested {}s retry delay (max: {}s). {}",
-                    d.as_secs_f64().ceil(),
-                    MAX_RETRY_DELAY.as_secs(),
-                    fail.message
-                );
-                return Err(Fail::new(message, true));
-            }
-            Some(d) => d,
-            None => backoff(attempt),
-        };
-        tokio::time::sleep(delay).await;
-        attempt += 1;
+        wait_to_retry(fail, *attempt).await?;
+        *attempt += 1;
     }
+}
+
+/// Waits before the retry that follows the failed attempt number `attempt`. Returns `fail` when it is final, or when the
+/// retries are spent; a server's `retry-after` longer than [`MAX_RETRY_DELAY`] is refused at once.
+async fn wait_to_retry(fail: Fail, attempt: u32) -> Result<(), Fail> {
+    if attempt >= MAX_RETRIES || !fail.retryable {
+        return Err(fail);
+    }
+    let delay = match fail.retry_after {
+        Some(d) if d > MAX_RETRY_DELAY => {
+            let message = format!(
+                "Server requested {}s retry delay (max: {}s). {}",
+                d.as_secs_f64().ceil(),
+                MAX_RETRY_DELAY.as_secs(),
+                fail.message
+            );
+            return Err(Fail::new(message, true));
+        }
+        Some(d) => d,
+        None => backoff(attempt),
+    };
+    tokio::time::sleep(delay).await;
+    Ok(())
 }
 
 /// Renews the bearer token of `req` after a 401, once per request (`renewed` records it): true when `req` now carries a
@@ -782,11 +847,12 @@ mod tests {
     }
 
     /// Runs `req` to its end with `handler` (short limits); returns every event sent.
-    async fn run_request(req: HttpRequest, handler: impl Handler, cancel: CancelToken) -> Vec<AssistantEvent> {
+    async fn run_request(req: HttpRequest, handler: impl Handler + Clone, cancel: CancelToken) -> Vec<AssistantEvent> {
         let (tx, mut rx) = mpsc::channel(64);
         let limits = StreamLimits {
             head: Duration::from_secs(5),
             idle: Duration::from_secs(5),
+            local: false,
         };
         run(Client::new(), req, handler, Model::default(), cancel, tx, limits).await;
         let mut events = Vec::new();
@@ -823,6 +889,7 @@ mod tests {
         let limits = StreamLimits {
             head: Duration::from_secs(5),
             idle: Duration::from_secs(5),
+            local: false,
         };
         let run_once = run(
             Client::new(),
@@ -900,6 +967,7 @@ mod tests {
     }
 
     /// Fails the stream after cancelling its token, as a host that stops a run while the body is being read does.
+    #[derive(Clone)]
     struct CancelThenFail(CancelToken);
 
     impl Handler for CancelThenFail {
@@ -944,7 +1012,7 @@ mod stall_tests {
     use crate::sse::SseEvent;
 
     /// Accepts every event and the end of the body.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub(super) struct Quiet;
 
     impl Handler for Quiet {
@@ -1061,6 +1129,31 @@ mod stall_tests {
     }
 
     #[tokio::test]
+    async fn a_stream_of_only_keep_alives_past_the_idle_limit_ends_as_a_retryable_stall() {
+        // The keep-alives go on for 50 s; the stall must end the stream within 5 s, while they still arrive.
+        let url = sse_server(
+            vec![": keep-alive\n\n"; 1000],
+            Duration::from_millis(50),
+            Duration::ZERO,
+        )
+        .await;
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_to_end(url, both(Duration::from_millis(400))),
+        )
+        .await
+        .expect("keep-alive comments are no progress, so the stall ends the stream while they still arrive");
+        match events.last() {
+            Some(AssistantEvent::Error { message, retryable, .. }) => {
+                assert!(retryable, "a stall may be sent again");
+                let text = message.error_message.as_deref().unwrap_or_default();
+                assert!(text.contains("stalled"), "the stall is named: {text}");
+            }
+            other => panic!("keep-alive comments are no progress; expected a stall, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_request_with_no_response_is_retried_then_ends_as_a_stall() {
         let url = silent_server().await;
         let events = run_to_end(url, both(Duration::from_millis(100))).await;
@@ -1084,7 +1177,11 @@ mod stall_tests {
     }
 
     fn both(idle: Duration) -> StreamLimits {
-        StreamLimits { head: idle, idle }
+        StreamLimits {
+            head: idle,
+            idle,
+            local: false,
+        }
     }
 
     #[test]
@@ -1101,6 +1198,7 @@ mod stall_tests {
                 StreamLimits {
                     head: Duration::from_mins(15),
                     idle: Duration::from_mins(5),
+                    local: true,
                 },
                 "{url}"
             );
@@ -1128,6 +1226,7 @@ mod stall_tests {
             StreamLimits {
                 head: Duration::from_mins(10),
                 idle: Duration::from_secs(42),
+                local: true,
             }
         );
         let bad = model(
@@ -1147,6 +1246,7 @@ mod stall_tests {
         let limits = StreamLimits {
             head: Duration::from_millis(100),
             idle: Duration::from_mins(10),
+            local: false,
         };
         // The head limit ends the wait at once; a wait on the body limit would run past this bound.
         let events = tokio::time::timeout(Duration::from_secs(5), run_to_end(url, limits))
@@ -1245,6 +1345,7 @@ mod renewal_tests {
         let limits = StreamLimits {
             head: Duration::from_secs(5),
             idle: Duration::from_secs(5),
+            local: false,
         };
         run(
             reqwest::Client::new(),
@@ -1334,5 +1435,152 @@ mod renewal_tests {
             events.last()
         );
         assert_eq!(*seen.lock().expect("log"), ["Bearer stale"]);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use serde_json::json;
+    use spidair_types::{AssistantEvent, CancelToken, Model};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+
+    use super::{HttpRequest, StreamLimits, run};
+    use crate::anthropic::Stream as AnthropicStream;
+
+    const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+    const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n";
+    const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    const TEXT_START: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+    const HALF_TEXT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n";
+    const WHOLE_ANSWER: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Four.\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    /// A local server whose n-th connection gets `responses[n]` (the last one repeats), and counts the connections. An
+    /// empty response is never answered: the socket is held open.
+    async fn answering_in_turn(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&count);
+        let responses = Arc::new(responses);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let n = served.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(answer_once(sock, responses[n.min(responses.len() - 1)].clone()));
+            }
+        });
+        (url, count)
+    }
+
+    /// Reads one request from `sock` and answers it with `response`, or never answers when it is empty.
+    async fn answer_once(mut sock: TcpStream, response: String) {
+        let mut buf = [0u8; 8192];
+        let _ = sock.read(&mut buf).await;
+        if response.is_empty() {
+            tokio::time::sleep(Duration::from_mins(10)).await;
+        } else {
+            let _ = sock.write_all(response.as_bytes()).await;
+        }
+    }
+
+    /// Runs one Anthropic request to `url` with `limits`; returns every event sent.
+    async fn run_anthropic(url: String, limits: StreamLimits) -> Vec<AssistantEvent> {
+        let req = HttpRequest::new(url, [], None, &json!({})).expect("request");
+        let (tx, mut rx) = mpsc::channel(64);
+        run(
+            reqwest::Client::new(),
+            req,
+            AnthropicStream::new(false, Vec::new()),
+            Model::default(),
+            CancelToken::new(),
+            tx,
+            limits,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    }
+
+    fn limits(head: Duration, local: bool) -> StreamLimits {
+        StreamLimits {
+            head,
+            idle: Duration::from_secs(5),
+            local,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overloaded_error_before_any_content_is_sent_again_and_the_second_answer_is_the_stream() {
+        let first = format!("{SSE_HEAD}{MESSAGE_START}{OVERLOADED}");
+        let second = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{WHOLE_ANSWER}");
+        let (url, count) = answering_in_turn(vec![first, second]).await;
+        let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
+        match events.last() {
+            Some(AssistantEvent::Done { message, .. }) => {
+                assert_eq!(message.text(), "Four.", "the second answer is the whole stream");
+            }
+            other => panic!("expected Done after the retry, got {other:?}"),
+        }
+        assert!(
+            !events.iter().any(|ev| matches!(ev, AssistantEvent::Error { .. })),
+            "the failed attempt ends in no Error event: {events:?}"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "the overloaded request is sent exactly twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_failed_after_text_reached_the_consumer_is_not_sent_again() {
+        let first = format!("{SSE_HEAD}{MESSAGE_START}{TEXT_START}{HALF_TEXT}{OVERLOADED}");
+        let (url, count) = answering_in_turn(vec![first]).await;
+        let events = run_anthropic(url, limits(Duration::from_secs(5), false)).await;
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AssistantEvent::TextDelta { delta, .. } if delta == "half")),
+            "the text reached the consumer: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Error { .. })),
+            "the stream ends with its error: {events:?}"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "a request with content is not sent again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_endpoint_head_timeout_is_not_retried() {
+        let (url, count) = answering_in_turn(vec![String::new()]).await;
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_anthropic(url, limits(Duration::from_millis(200), true)),
+        )
+        .await
+        .expect("the head limit ends the silent request");
+        match events.last() {
+            Some(AssistantEvent::Error { retryable, message, .. }) => {
+                assert!(!retryable, "a local head timeout is final");
+                assert!(
+                    message.error_message.as_deref().unwrap_or_default().contains("stalled"),
+                    "{message:?}"
+                );
+            }
+            other => panic!("expected the timeout to end the stream, got {other:?}"),
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1, "a local head timeout is sent once");
     }
 }

@@ -68,8 +68,13 @@ fn has_entry(path: &Path, kind: &str) -> bool {
 
 /// Starts the app on `file`, sends `prompt`, waits for `answer`, and checks the request that carried the prompt.
 fn turn_after_start(h: &Harness, file: &Path, prompt: &str, answer: &str) -> Term {
+    turn_after_start_shown(h, file, "grown reply", prompt, answer)
+}
+
+/// [`turn_after_start`] for a session whose screen first shows `shown` (a text near the end of the transcript).
+fn turn_after_start_shown(h: &Harness, file: &Path, shown: &str, prompt: &str, answer: &str) -> Term {
     let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
-    term.wait_for("grown reply");
+    term.wait_for(shown);
     term.type_line(prompt);
     term.wait_for(answer);
     let body = request_with(h, prompt);
@@ -296,14 +301,16 @@ fn compacting_twice_then_restarting_sends_a_valid_request() {
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 1);
     h.mock.expect_bust("a compaction");
-    term.type_line("between");
+    // A long prompt (about 24k tokens): the second compaction has content beyond the kept tail to drop.
+    term.type_line(&format!("between {}", "lorem ipsum ".repeat(8000)));
     term.wait_for("between answer");
     term.type_line("/compact");
     wait_for_compactions(&file, &term, 2);
     term.quit();
 
     h.mock.expect_bust("a second compaction");
-    let _ = turn_after_start(&h, &file, "after restart", "after restart answer");
+    // The long prompt is the last thing on screen after the restart, so the restarted screen is anchored on it.
+    let _ = turn_after_start_shown(&h, &file, "between answer", "after restart", "after restart answer");
 }
 
 /// Waits until the session file holds `count` compaction entries.

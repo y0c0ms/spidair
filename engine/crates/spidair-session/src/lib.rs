@@ -37,12 +37,15 @@ pub use entry::{
     InboxEntry, MessageEntry, ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };
 pub use inbox::{
-    ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, Speaker,
-    Thread, ThreadLine, unread_counts,
+    ANSWER_TOOL, ASK_TOOL, ASK_USER_TOOL, InboxCounts, InboxItem, ItemKind, PROGRESS_TOOL, Progress, Question, RunRef,
+    Speaker, Thread, ThreadLine, unread_counts,
 };
 pub use lock::{Claim, claim, remove_lock_file};
 pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
-pub use session::{DETACHED_MESSAGE, NewCompaction, PathReader, Session, SessionInfo, default_session_dir};
+pub use session::{
+    DETACHED_MESSAGE, NewCompaction, OPEN_ELSEWHERE_MESSAGE, PathReader, Session, SessionInfo, default_session_dir,
+    entries_loaded_on_this_thread,
+};
 pub use session_id::new_session_id;
 pub use stats::SessionStats;
 pub use tree::UserEntry;

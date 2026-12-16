@@ -406,11 +406,13 @@ fn headless_compaction_guard_keeps_a_long_print_run_under_the_threshold() {
     );
 }
 
-/// The control: the same script without the guard (interactive profile, no threshold compaction) makes the same
+/// The control: the same script without the guard (interactive profile, no threshold compaction, and no overflow retry:
+/// the interactive profile compacts an overflow by default, which this control switches off for the model) makes the same
 /// requests and no compaction entry, and its context grows past `80_000` tokens. This is what the guard prevents.
 #[test]
 fn headless_compaction_control_without_the_guard_grows_past_80k() {
-    let fixture = Fixture::new(&json!({}));
+    let fixture =
+        Fixture::new(&json!({"compaction": {"modelOverrides": {format!("anth/{MODEL}"): {"overflowRetry": false}}}}));
     let run = fixture.run(None);
     assert!(run.success, "spidair failed: {}", run.stderr);
     assert!(run.stdout.trim_end().ends_with(FINAL), "stdout: {}", run.stdout);

@@ -16,6 +16,10 @@
 //!
 //! A running row with a process shows its tree's use on its title line, at the right: `cpu 340% · 2.1G · gpu 12%` (see
 //! [`super::jobs_usage`]); it is drawn dim while the tree idles. Linux only.
+//!
+//! The tab's top is a shell in the session's folder (see [`shell`]); the rows are the part under it. `↑` from the first
+//! row selects the shell and `enter` focuses it, a click focuses it too. A focused shell takes every key until `ctrl+\`
+//! gives them back to the prompt, and `alt+shift+↑`/`↓` or a drag of its divider move the split.
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -31,10 +35,13 @@ use spidair_subagents::swarm_status::format_age;
 use spidair_subagents::{RunNode, RunStatus};
 
 use super::jobs_usage::{UsageWatch, is_idle, usage_label};
-use super::{Badge, RenderCtx, SideView, ViewIcon, ViewRequest};
+use super::panel_terminal::PanelTerminal;
+use super::{Badge, KeyHelp, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::wheel::Wheel;
 use crate::text;
 use crate::theme::{Theme, Token};
+
+mod shell;
 
 /// How long a running row may go without a new output line or activity before it is marked stale.
 pub const STALE_AFTER: Duration = Duration::from_mins(10);
@@ -209,6 +216,16 @@ pub struct JobsView {
     request: Option<ViewRequest>,
     /// A row failed and the tab has not been shown since: its icon shows the red dot (see [`SideView::alert`]).
     failed_unseen: bool,
+    /// The shell pane at the top of the tab (see [`shell`]).
+    shell: PanelTerminal,
+    /// Where the keys go: the rows, the shell as the selection (above the first row), or the shell itself.
+    shell_focus: shell::ShellFocus,
+    /// The shell pane the last render drew (`None` when a body too short for it hid it).
+    shell_shown: Option<Rect>,
+    /// The shell pane's share of the body in percent, kept for the session.
+    split_pct: u16,
+    /// Whether a press on the divider is being dragged.
+    grip: shell::Grip,
 }
 
 impl JobsView {
@@ -230,6 +247,11 @@ impl JobsView {
             refreshed: now,
             request: None,
             failed_unseen: false,
+            shell: Self::default_shell(),
+            shell_focus: shell::ShellFocus::Rows,
+            shell_shown: None,
+            split_pct: shell::SPLIT_DEFAULT_PCT,
+            grip: shell::Grip::Idle,
         }
     }
 
@@ -511,6 +533,32 @@ impl JobsView {
         true
     }
 
+    /// `↑`: the row above the selected one; from the first row (or with no rows) the shell, when it is shown.
+    fn move_up(&mut self) -> bool {
+        if self.shell_focus == shell::ShellFocus::Selected {
+            return false;
+        }
+        let at_top = {
+            let visible = self.visible();
+            self.selected_index(&visible) == 0
+        };
+        if at_top && self.shell_shown.is_some() {
+            self.shell_focus = shell::ShellFocus::Selected;
+            return true;
+        }
+        self.move_by(-1)
+    }
+
+    /// `↓`: from the shell, the first row; else the row below the selected one.
+    fn move_down(&mut self) -> bool {
+        if self.shell_focus == shell::ShellFocus::Selected {
+            self.shell_focus = shell::ShellFocus::Rows;
+            self.move_by(0);
+            return true;
+        }
+        self.move_by(1)
+    }
+
     fn toggle_finished(&mut self) -> bool {
         self.show_finished = !self.show_finished;
         true
@@ -707,6 +755,8 @@ impl SideView for JobsView {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        let (shell_area, area) = shell::split(area, self.split_pct);
+        self.draw_shell(shell_area, buf, cx.theme);
         // The last row is the tab's key legend (or the filter line while it takes keys); the rows get the rest.
         let legend = area.height >= LEGEND_MIN_HEIGHT;
         let body = Rect {
@@ -755,16 +805,26 @@ impl SideView for JobsView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
+        if self.shell_focus == shell::ShellFocus::Focused {
+            return self.shell_key(key);
+        }
+        if self.split_key(key) {
+            return true;
+        }
         if self.filtering {
             return self.filter_key(key);
         }
         // `j`/`k` are plain letters: a Ctrl or Alt chord is not the tab's.
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Up => self.move_by(-1),
-            KeyCode::Down => self.move_by(1),
-            KeyCode::Char('k') if plain => self.move_by(-1),
-            KeyCode::Char('j') if plain => self.move_by(1),
+            KeyCode::Up => self.move_up(),
+            KeyCode::Down => self.move_down(),
+            KeyCode::Char('k') if plain => self.move_up(),
+            KeyCode::Char('j') if plain => self.move_down(),
+            KeyCode::Enter if self.shell_focus == shell::ShellFocus::Selected => {
+                self.focus_shell();
+                true
+            }
             KeyCode::Enter => self.request_for("enter"),
             KeyCode::Char('x') if plain => self.request_for("x"),
             KeyCode::Char('r') if plain => self.request_for("r"),
@@ -786,6 +846,10 @@ impl SideView for JobsView {
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, area: Rect, wheel: Wheel) -> bool {
+        if let Some(used) = self.shell_mouse(ev, area, wheel) {
+            return used;
+        }
+        let (_, area) = shell::split(area, self.split_pct);
         match ev.kind {
             MouseEventKind::ScrollUp => {
                 self.offset = self.offset.saturating_sub(usize::from(wheel.rows));
@@ -796,14 +860,26 @@ impl SideView for JobsView {
                 self.offset = (self.offset + usize::from(wheel.rows)).min(max);
                 true
             }
-            MouseEventKind::Down(MouseButton::Left) => match self.row_at(area, ev.row) {
-                Some(id) => {
-                    self.selected = Some(id);
-                    true
+            MouseEventKind::Down(MouseButton::Left) => {
+                // A click on a row gives the keys to the list, not to the shell.
+                self.shell_focus = shell::ShellFocus::Rows;
+                match self.row_at(area, ev.row) {
+                    Some(id) => {
+                        self.selected = Some(id);
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            },
+            }
             _ => false,
+        }
+    }
+
+    fn key_help(&self) -> &'static [KeyHelp] {
+        match self.shell_focus {
+            shell::ShellFocus::Focused => shell::FOCUSED_KEYS,
+            shell::ShellFocus::Selected => shell::SELECTED_KEYS,
+            shell::ShellFocus::Rows => ROWS_KEYS,
         }
     }
 
@@ -813,6 +889,30 @@ impl SideView for JobsView {
 
     fn takes_text(&self) -> bool {
         self.filtering
+    }
+
+    fn modal(&self) -> bool {
+        self.shell_focus == shell::ShellFocus::Focused
+    }
+
+    fn on_paste(&mut self, text: &str) -> bool {
+        self.shell_paste(text)
+    }
+
+    fn lost_focus(&mut self) {
+        self.lose_shell_focus();
+    }
+
+    fn grabs_press(&self, ev: MouseEvent, area: Rect) -> bool {
+        shell::divider_row(area, self.split_pct) == Some(ev.row)
+    }
+
+    fn tick_shown(&mut self, _now: Instant, shown: bool) -> bool {
+        self.tick_shell(shown)
+    }
+
+    fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
+        self.shell_deadline(now, shown)
     }
 
     fn takes_esc(&self) -> bool {
@@ -831,6 +931,34 @@ impl SideView for JobsView {
         self
     }
 }
+
+/// The keys of the job and run rows (see [`SideView::key_help`]).
+const ROWS_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "↑↓ j k",
+        action: "move",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "open",
+    },
+    KeyHelp {
+        key: "x",
+        action: "stop",
+    },
+    KeyHelp {
+        key: "r",
+        action: "reply",
+    },
+    KeyHelp {
+        key: "/",
+        action: "filter",
+    },
+    KeyHelp {
+        key: "f",
+        action: "finished",
+    },
+];
 
 /// The row of a run the tab has not listed yet.
 fn run_row(node: &RunNode, now: Instant) -> Row {

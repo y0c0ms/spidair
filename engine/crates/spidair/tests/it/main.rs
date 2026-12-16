@@ -10,6 +10,7 @@
 mod support;
 
 mod afk_note_pty;
+mod archive_workflow;
 mod browser_setup;
 mod builtin_agents;
 mod cache_idle_pty;
@@ -19,6 +20,7 @@ mod cli;
 mod compaction_e2e;
 mod config_discovery;
 mod edit_pane_pty;
+mod exit_resume_hint_pty;
 mod ext_cli;
 mod ext_effects;
 #[cfg(unix)]
@@ -93,6 +95,7 @@ mod scenario_views_pty;
 #[cfg(unix)]
 mod session_by_id_pty;
 mod side_focus_pty;
+mod side_tabs_pty;
 mod slow_subscriber_pty;
 mod startup_notice_pty;
 mod steer_queue_pty;

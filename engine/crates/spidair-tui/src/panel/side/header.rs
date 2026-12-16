@@ -30,6 +30,10 @@ use crate::theme::{Theme, Token};
 /// Columns the left part keeps before the strip gives up slots.
 pub(super) const MIN_LEFT: u16 = 8;
 
+/// Columns the left part (the current view's name and meta) keeps before the strip takes names: the names are extra, the
+/// name and meta of the view on show come first.
+const LABEL_LEFT: u16 = 24;
+
 /// One view as the strip shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Slot {
@@ -58,6 +62,9 @@ pub(super) struct Header<'a> {
     /// The column has the keys: the left part prefixes the current tab's `alt+N` number (`1·◉ Agents`), so the strip's
     /// unnumbered icons and the foot hint's `alt+1-9` meet somewhere.
     pub(super) keys: bool,
+    /// Every view's name, in order, for the labelled strip (see [`plan`]). Empty when the names are not given: the strip
+    /// is then icons only.
+    pub(super) names: &'a [String],
 }
 
 /// The animation clock: `ms` since the panel was made, and whether animations are off.
@@ -100,10 +107,108 @@ pub(super) fn slots_that_fit(count: usize, width: u16, mode: IconMode) -> usize 
 /// What [`draw`] drew: where to click.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Hits {
-    /// The rectangle of each drawn slot, by slot index.
+    /// The rectangle of each drawn cell, with the view a click on it selects: a tab, or a `+N` count (which selects the
+    /// nearest view it hides).
     pub(super) slots: Vec<(usize, Rect)>,
     /// The collapse button (empty when the area is empty).
     pub(super) button: Rect,
+}
+
+/// One cell of the strip, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    /// The view the cell shows, or for a count the nearest view it hides: what a click selects.
+    index: usize,
+    /// Columns the cell takes.
+    width: u16,
+    /// `Some(n)` for a count of `n` views the strip hides (a dim `+n`, not a tab); `None` for a tab.
+    hidden: Option<usize>,
+    /// The tab shows its name after the icon.
+    named: bool,
+}
+
+/// Columns of a labelled tab: `pad · glyph · space · name · space · badge · pad`.
+fn label_width(name: &str, mode: IconMode) -> u16 {
+    let name = u16::try_from(name.width()).unwrap_or(u16::MAX);
+    name.saturating_add(icons::cell_width(mode) + 5)
+}
+
+/// The cells of the strip at `width`, left to right. The names come with the icons when every view's name fits beside
+/// the left part ([`Header::names`]). Otherwise the strip shows the icons, and the views it cannot hold are counts: the
+/// tabs run from the first view unless the current one would be cut off (see [`window`]).
+fn plan(header: &Header<'_>, width: u16, mode: IconMode) -> Vec<Cell> {
+    let len = header.slots.len();
+    if len > 0 && header.names.len() == len {
+        let cells: Vec<Cell> = header
+            .names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| Cell {
+                index,
+                width: label_width(name, mode),
+                hidden: None,
+                named: true,
+            })
+            .collect();
+        let total: u32 = cells.iter().map(|c| u32::from(c.width)).sum();
+        if total + u32::from(LABEL_LEFT) <= u32::from(strip_room(width, mode)) {
+            return cells;
+        }
+    }
+    let fit = slots_that_fit(len, width, mode);
+    if fit == 0 {
+        return Vec::new();
+    }
+    let sw = slot_width(mode);
+    let (start, end) = window(len, header.selected, fit);
+    let icon_cell = |index| Cell {
+        index,
+        width: sw,
+        hidden: None,
+        named: false,
+    };
+    let mut cells = Vec::with_capacity(fit);
+    if start > 0 {
+        cells.push(Cell {
+            index: start - 1,
+            width: sw,
+            hidden: Some(start),
+            named: false,
+        });
+    }
+    cells.extend((start..end).map(icon_cell));
+    if end < len {
+        cells.push(Cell {
+            index: end,
+            width: sw,
+            hidden: Some(len - end),
+            named: false,
+        });
+    }
+    cells
+}
+
+/// The tabs `start..end` the icon strip shows in `fit` cells (at least one). The strip starts at the first
+/// view while the current one fits beside the trailing count; past that it ends at the current view, so the view a key
+/// or a click made current is on the strip.
+fn window(len: usize, selected: usize, fit: usize) -> (usize, usize) {
+    if len <= fit {
+        return (0, len);
+    }
+    if fit < 2 {
+        return (0, 0);
+    }
+    if selected < fit - 1 {
+        return (0, fit - 1);
+    }
+    let end = selected + 1;
+    let tabs = if end < len { fit - 2 } else { fit - 1 };
+    (end - tabs, end)
+}
+
+/// Columns the strip may take at `width`: what is left beside the left part and the collapse button.
+fn strip_room(width: u16, mode: IconMode) -> u16 {
+    width.saturating_sub(2 + MIN_LEFT + button_cols(mode))
 }
 
 /// Draws the header into the one-row `area` and returns the hit rectangles.
@@ -111,13 +216,8 @@ pub(super) fn draw(area: Rect, buf: &mut Buffer, header: &Header<'_>, look: Look
     if area.width == 0 || area.height == 0 {
         return Hits::default();
     }
-    let sw = slot_width(look.mode);
-    let fit = slots_that_fit(header.slots.len(), area.width, look.mode);
-    // Slots that do not fit are not silently dropped: the last one drawn becomes a dim `+N` (`+N` names the views the
-    // strip cannot show), so the strip always says how many tabs there are.
-    let more = fit < header.slots.len();
-    let drawn = if more { fit.saturating_sub(1) } else { fit };
-    let strip_w = u16::try_from(fit).unwrap_or(0) * sw;
+    let cells = plan(header, area.width, look.mode);
+    let strip_w: u16 = cells.iter().map(|c| c.width).sum();
     let btn_w = button_cols(look.mode).min(area.width);
     let button = Rect::new(area.right() - btn_w, area.y, btn_w, 1);
     let glyph = icons::collapse_glyph(look.mode);
@@ -129,24 +229,7 @@ pub(super) fn draw(area: Rect, buf: &mut Buffer, header: &Header<'_>, look: Look
         look.theme.fg(Token::Dim),
     );
     let strip_x = button.x.saturating_sub(strip_w);
-    let slots = strip(buf, area.y, strip_x, header, drawn, look);
-    // `fit == 0` is a header too narrow for even one slot: there is no cell to count in, and the button keeps its own.
-    if more && fit > 0 {
-        let x = strip_x + u16::try_from(drawn).unwrap_or(0) * sw;
-        let hidden = header.slots.len().saturating_sub(drawn);
-        let label = if hidden < 10 {
-            format!("+{hidden}")
-        } else {
-            "+".to_owned()
-        };
-        buf.set_stringn(
-            x + 1,
-            area.y,
-            &label,
-            usize::from(sw.saturating_sub(1)),
-            look.theme.fg(Token::Dim),
-        );
-    }
+    let slots = strip(buf, area.y, strip_x, header, &cells, look);
     left(area, strip_x, header, look, buf);
     Hits { slots, button }
 }
@@ -185,7 +268,8 @@ fn left(area: Rect, strip_x: u16, header: &Header<'_>, look: Look<'_>, buf: &mut
     x += cw + 1;
     let room = avail - icon_cols - number;
     let name = fit(header.title, room);
-    buf.set_stringn(x, area.y, &name, room, text.add_modifier(Modifier::BOLD));
+    let title = if header.keys { theme.fg(Token::Accent) } else { text };
+    buf.set_stringn(x, area.y, &name, room, title.add_modifier(Modifier::BOLD));
     let used = name.width();
     x += u16::try_from(used).unwrap_or(0);
     let room = room.saturating_sub(used);
@@ -198,39 +282,79 @@ fn left(area: Rect, strip_x: u16, header: &Header<'_>, look: Look<'_>, buf: &mut
     }
 }
 
-/// The strip: one slot per view (the first `fit`), the selected one on a chip. Returns the hit rectangles.
+/// The strip's cells from `strip_x` on: a tab draws its icon (the selected one on a chip, in the text colour; the others
+/// dim) and its name when the cell is labelled; a count draws `+N`. Returns each cell's rectangle with the view a click
+/// on it selects.
 fn strip(
     buf: &mut Buffer,
     y: u16,
     strip_x: u16,
     header: &Header<'_>,
-    fit: usize,
+    cells: &[Cell],
     look: Look<'_>,
 ) -> Vec<(usize, Rect)> {
-    let (mode, theme) = (look.mode, look.theme);
-    let sw = slot_width(mode);
-    let cw = icons::cell_width(mode);
-    let mut hits = Vec::with_capacity(fit);
-    for (i, slot) in header.slots.iter().take(fit).enumerate() {
-        let x = strip_x + u16::try_from(i).unwrap_or(0) * sw;
-        let rect = Rect::new(x, y, sw, 1);
-        let selected = i == header.selected;
-        if selected {
-            buf.set_style(rect, theme.bg(Token::SelectedBg));
+    let mut x = strip_x;
+    let mut hits = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let rect = Rect::new(x, y, cell.width, 1);
+        match cell.hidden {
+            Some(count) => count_cell(buf, rect, count, look.theme),
+            None => tab(buf, rect, header, *cell, look),
         }
-        let fg = if selected {
-            theme.fg(Token::Text)
-        } else {
-            theme.fg(Token::Dim)
-        };
-        buf.set_stringn(x + 1, y, icons::glyph(slot.icon, mode), usize::from(cw), fg);
-        if slot.loading {
-            shimmer_underline(buf, x, y, sw, look.clock, theme);
-        }
-        badge(buf, Rect::new(x + sw - 1, y, 1, 1), slot.badge, look);
-        hits.push((i, rect));
+        hits.push((cell.index, rect));
+        x += cell.width;
     }
     hits
+}
+
+/// One tab's cell: the selected one on the chip, the icon at the pad, the name after it when labelled, the badge at the
+/// cell's right and the loading underline under the whole cell.
+fn tab(buf: &mut Buffer, rect: Rect, header: &Header<'_>, cell: Cell, look: Look<'_>) {
+    let (mode, theme) = (look.mode, look.theme);
+    let cw = icons::cell_width(mode);
+    let slot = header.slots[cell.index];
+    let selected = cell.index == header.selected;
+    if selected {
+        buf.set_style(rect, theme.bg(Token::SelectedBg));
+    }
+    let fg = if selected {
+        theme.fg(Token::Text)
+    } else {
+        theme.fg(Token::Dim)
+    };
+    buf.set_stringn(rect.x + 1, rect.y, icons::glyph(slot.icon, mode), usize::from(cw), fg);
+    let badge_x = if cell.named {
+        buf.set_stringn(
+            rect.x + cw + 2,
+            rect.y,
+            &header.names[cell.index],
+            usize::from(rect.width),
+            fg,
+        );
+        rect.right() - 2
+    } else {
+        rect.right() - 1
+    };
+    if slot.loading {
+        shimmer_underline(buf, rect.x, rect.y, rect.width, look.clock, theme);
+    }
+    badge(buf, Rect::new(badge_x, rect.y, 1, 1), slot.badge, look);
+}
+
+/// A count of the views the strip hides: a dim `+N` (`+` from ten up), after the pad.
+fn count_cell(buf: &mut Buffer, rect: Rect, count: usize, theme: &Theme) {
+    let label = if count < 10 {
+        format!("+{count}")
+    } else {
+        "+".to_owned()
+    };
+    buf.set_stringn(
+        rect.x + 1,
+        rect.y,
+        &label,
+        usize::from(rect.width.saturating_sub(1)),
+        theme.fg(Token::Dim),
+    );
 }
 
 /// The underline of a loading slot: `width` cells, the bright part sweeps across them (low motion: all accent).
@@ -360,6 +484,7 @@ mod tests {
             slots: list,
             selected,
             keys: false,
+            names: &[],
         };
         let theme = Theme::default();
         let look = Look {
@@ -450,8 +575,8 @@ mod tests {
         let (_, hits) = draw_at(36, IconMode::Nerd, true, 0, &many, 0);
         assert_eq!(
             hits.slots.len(),
-            6,
-            "(36 - 2 - 8 - 3) / 3 slots of room: six icons and the `+4` for the rest"
+            7,
+            "(36 - 2 - 8 - 3) / 3 slots of room: six icons and the `+4` count for the rest"
         );
         assert_eq!(hits.button, Rect::new(33, 0, 3, 1), "the button stays while slots drop");
         assert_eq!(fit("abcdef", 4), "abc…");
@@ -460,7 +585,7 @@ mod tests {
     }
 
     /// Slots that do not fit are not dropped in silence: the last cell of the strip counts them (`+4` for ten views in
-    /// six slots), same width, and it is not a click target.
+    /// six tabs), same width, and a click on it selects the nearest view it hides.
     #[test]
     fn slots_that_do_not_fit_show_as_a_dim_count() {
         let theme = Theme::default();
@@ -469,14 +594,13 @@ mod tests {
         let cells: Vec<String> = (0..36).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
         let at = u16::try_from(cells.iter().position(|c| c == "+").expect("the count is drawn")).unwrap_or(0);
         assert_eq!(buf[(at, 0)].symbol(), "+");
-        assert_eq!(buf[(at + 1, 0)].symbol(), "4", "ten views in six slots hide four");
+        assert_eq!(buf[(at + 1, 0)].symbol(), "4", "ten views in seven cells hide four");
         assert_eq!(buf[(at, 0)].fg, theme.color(Token::Dim), "dim, not a badge");
-        assert_eq!(hits.slots.len(), 6, "the count is not a slot");
+        let count = hits.slots.last().copied().expect("the count is the last cell");
+        assert_eq!(count.0, 6, "a click selects the first view the strip hides");
         assert!(
-            hits.slots
-                .iter()
-                .all(|&(i, r)| i < 6 && !r.contains(ratatui::layout::Position::new(at, 0))),
-            "no hit on the count"
+            count.1.contains(ratatui::layout::Position::new(at, 0)),
+            "the count is the hit"
         );
         // Everything fits at 60 columns: no count.
         let (buf, hits) = draw_at(60, IconMode::Nerd, true, 0, &slots(), 0);
@@ -499,6 +623,7 @@ mod tests {
                 slots: &list,
                 selected: 1,
                 keys,
+                names: &[],
             };
             let look = Look {
                 mode: IconMode::Nerd,
@@ -638,6 +763,7 @@ mod tests {
                     slots: &list,
                     selected: 2,
                     keys: false,
+                    names: &[],
                 };
                 let look = Look {
                     mode: IconMode::Ascii,
@@ -682,6 +808,69 @@ mod tests {
         }
         let (_, hits) = draw_at(12, IconMode::Nerd, true, 0, &slots(), 0);
         assert!(hits.slots.is_empty(), "slots give way before the button");
+    }
+
+    /// The current view is always on the strip: past the first window the strip ends at it, with a count before it.
+    #[test]
+    fn the_strip_follows_the_current_view() {
+        let many: Vec<Slot> = slots().into_iter().chain(slots()).collect();
+        let (_, hits) = draw_at(36, IconMode::Nerd, true, 0, &many, 9);
+        let shown: Vec<usize> = hits.slots.iter().map(|&(i, _)| i).collect();
+        assert_eq!(
+            shown,
+            vec![3, 4, 5, 6, 7, 8, 9],
+            "the count of four, then the views up to the current one"
+        );
+        let (_, hits) = draw_at(36, IconMode::Nerd, true, 0, &many, 5);
+        let shown: Vec<usize> = hits.slots.iter().map(|&(i, _)| i).collect();
+        assert_eq!(
+            shown,
+            vec![0, 1, 2, 3, 4, 5, 6],
+            "a current view inside the first window keeps the start, with the count after"
+        );
+    }
+
+    /// With every name fitting beside the left part, the tabs show their names with the icons; otherwise the icons only.
+    #[test]
+    fn names_come_with_the_icons_when_every_name_fits() {
+        let names: Vec<String> = ["Agents", "Diagrams", "Browser", "Files", "Todo"]
+            .map(str::to_owned)
+            .to_vec();
+        let theme = Theme::default();
+        let list = slots();
+        let look = |mode| Look {
+            mode,
+            clock: Clock {
+                ms: 0,
+                low_motion: true,
+            },
+            theme: &theme,
+        };
+        let header = Header {
+            title: "Agents",
+            meta: "",
+            icon: ViewIcon::Agents,
+            slots: &list,
+            selected: 0,
+            keys: false,
+            names: &names,
+        };
+        let area = Rect::new(0, 0, 120, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = draw(area, &mut buf, &header, look(IconMode::Nerd));
+        let line = row(&buf, 0);
+        assert!(line.contains("Diagrams") && line.contains("Todo"), "{line:?}");
+        let widths: Vec<u16> = hits.slots.iter().map(|(_, r)| r.width).collect();
+        assert_eq!(widths, vec![12, 14, 13, 11, 10], "name width plus glyph, pad and badge");
+        assert_eq!(
+            hits.slots[1].1.x,
+            hits.slots[0].1.right(),
+            "the cells follow each other"
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 1));
+        let hits = draw(Rect::new(0, 0, 60, 1), &mut buf, &header, look(IconMode::Nerd));
+        assert!(!row(&buf, 0).contains("Diagrams"), "{:?}", row(&buf, 0));
+        assert_eq!(hits.slots[0].1.width, slot_width(IconMode::Nerd));
     }
 
     #[test]

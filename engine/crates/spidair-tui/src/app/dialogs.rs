@@ -288,6 +288,7 @@ impl App {
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),
             UiRequest::SetResume(data) => self.set_resume(*data),
             UiRequest::ResumeDeleted { path, result } => self.resume_deleted(&path, result),
+            UiRequest::SessionSwitched => self.stop_shell(),
             UiRequest::ResumeRenamed { path, name, result } => self.resume_renamed(&path, &name, result),
             UiRequest::SetResumePreview { path, result } => self.resume_preview(&path, result),
             UiRequest::Browser { request, reply } => _ = reply.send(self.browser_request(request)),
