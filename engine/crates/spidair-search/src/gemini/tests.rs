@@ -13,7 +13,7 @@ const FIXTURE: &str = include_str!("../../tests/fixtures/gemini/app.html");
 /// A sanitized copy of a live answer that cites pages with citation chips (see the file's header).
 const GROUNDED: &str = include_str!("../../tests/fixtures/gemini/answer-grounded.html");
 
-fn opts(profile: &std::path::Path, base_url: &str) -> Opts {
+fn opts(profile: &Path, base_url: &str) -> Opts {
     Opts {
         browser: None,
         profile: profile.to_path_buf(),
@@ -305,10 +305,8 @@ async fn dead_browser_is_relaunched_and_idle_browser_closed() {
     let cancel = CancelToken::new();
     pool.ask("before kill", &cancel).await.unwrap();
     let pid = pool.bench_stats().0.unwrap();
-    std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .unwrap();
+    spidair_proctree::kill(&[pid]);
+    wait_until_gone(pid).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         pool.ask("after kill", &cancel).await.unwrap().text,
@@ -445,6 +443,48 @@ async fn handoff_survives_a_dropped_caller() {
     drop(guard);
     assert_eq!(settle(&pool, 1).await, (1, 1, 0), "(free tabs, permits, withheld)");
     pool.shutdown().await;
+}
+
+/// Waits (bounded) until the browser root `pid` has ended after [`spidair_proctree::kill`].
+async fn wait_until_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(pid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether the process `pid` is still running (a zombie has ended).
+#[cfg(target_os = "linux")]
+fn running(pid: u32) -> bool {
+    alive(pid)
+}
+
+/// Whether the process `pid` is still running (a zombie has ended): `ps` lists its state, `Z` for a zombie.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn running(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c != 'Z')
+        })
+}
+
+/// Whether the process `pid` is still running: `tasklist` names it in its row when it is.
+#[cfg(windows)]
+fn running(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .any(|t| t == pid.to_string())
+        })
 }
 
 /// Whether `pid` is a live process (a zombie has ended, so it does not count).

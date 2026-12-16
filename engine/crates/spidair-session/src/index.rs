@@ -19,7 +19,7 @@ use crate::entry::SessionHeader;
 
 /// Session files smaller than this get no index file: scanning them is as fast as reading one.
 pub(crate) const INDEX_MIN_BYTES: u64 = 1 << 20;
-const INDEX_VERSION: u32 = 7;
+const INDEX_VERSION: u32 = 8;
 
 /// What an entry contributes to the context settings and compaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,9 @@ pub(crate) struct Record {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "is_other")]
     pub kind: Kind,
+    /// A message entry with a message: the entries `#N` refs count (`spidair_compact::counted_entry`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counted: bool,
 }
 
 fn is_other(k: &Kind) -> bool {
@@ -149,6 +152,7 @@ pub(crate) fn parse_line(bytes: &[u8], off: u64) -> Option<Line> {
     let Some(id) = stem.id else {
         return Some(Line::Unknown);
     };
+    let mut counted = false;
     let kind = match stem.kind.as_str() {
         "context_edit" => Kind::ContextEdit,
         "inbox" => Kind::Inbox,
@@ -156,6 +160,7 @@ pub(crate) fn parse_line(bytes: &[u8], off: u64) -> Option<Line> {
             let Ok(head) = serde_json::from_slice::<Head>(bytes) else {
                 return Some(Line::Unknown);
             };
+            counted = stem.kind == "message" && head.message.is_some();
             known_kind(&stem.kind, head)
         }
         // A custom entry is never unknown (see `Line::Unknown`): when its fields do not read, it has no name to find.
@@ -171,6 +176,7 @@ pub(crate) fn parse_line(bytes: &[u8], off: u64) -> Option<Line> {
         id,
         parent: stem.parent_id,
         kind,
+        counted,
     }))
 }
 
@@ -601,6 +607,7 @@ mod tests {
             id: "i1".into(),
             parent: None,
             kind: Kind::Other,
+            counted: false,
         };
         let json = serde_json::to_value(&plain).unwrap();
         assert!(json.get("kind").is_none(), "{json}");
@@ -638,6 +645,7 @@ mod tests {
             id: id.into(),
             parent: None,
             kind: Kind::Other,
+            counted: false,
         };
         let covered = 100;
         let kept = line(0, "a");

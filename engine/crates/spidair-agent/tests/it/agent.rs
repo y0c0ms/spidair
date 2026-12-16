@@ -8,7 +8,9 @@ use common::{
     Mock, Reply, agent, call, calls, drain, kind, last_assistant, result_of, result_text, roles, text, until,
 };
 use serde_json::json;
-use spidair_agent::{Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, job_tool};
+use spidair_agent::{
+    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered, job_tool,
+};
 use spidair_types::{
     AgentEvent, BoxFuture, CancelToken, Error, Job, Message, Result, StopReason, StreamRequest, ThinkingLevel, Tool,
     ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
@@ -334,6 +336,24 @@ async fn job_result_starts_a_new_run_when_idle() {
         roles(&agent.messages()),
         ["user", "assistant", "toolResult", "assistant", "custom", "assistant"]
     );
+}
+
+#[tokio::test]
+async fn a_recovered_job_result_is_sent_once_and_its_job_is_told() {
+    // A result an earlier process never delivered starts a run. The job hears of it when the message enters the
+    // conversation, and the first request carries the result once.
+    let mock = Mock::new(vec![text("noted")]);
+    let agent = agent(&mock);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    agent.set_job_delivered(Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned()))));
+    deliver_recovered(&agent, "run-old", "subagent", &ToolOutput::text("the report"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 1);
+    let sent: String = mock.request(0).messages.iter().map(said).collect();
+    assert_eq!(sent.matches("the report").count(), 1, "{sent}");
+    assert_eq!(*told.lock().unwrap(), ["run-old"]);
+    assert_eq!(roles(&agent.messages()), ["custom", "assistant"]);
 }
 
 #[tokio::test]
@@ -944,4 +964,110 @@ async fn the_job_tool_is_declared_with_its_description_and_parameters() {
         job.description
     );
     assert_eq!(job.parameters["required"], json!(["action", "id"]));
+}
+
+/// `stuck`: a tool that waits on a socket that accepts and never answers, and ignores its cancel token, as a login's
+/// HTTP call did.
+struct Stuck(std::net::SocketAddr);
+
+impl Tool for Stuck {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "stuck".into(),
+            description: "Waits on a socket that never answers.".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let addr = self.0;
+        Box::pin(async move {
+            let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+                return Ok(ToolOutcome::Done(ToolOutput::error("connect failed")));
+            };
+            let mut buf = [0u8; 16];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            Ok(ToolOutcome::Done(ToolOutput::text("answered")))
+        })
+    }
+}
+
+/// Esc (the run's abort) ends a turn whose tool ignores its cancel token: the call ends "Operation aborted" within a second,
+/// and no request follows.
+#[tokio::test]
+async fn esc_ends_a_tool_that_ignores_its_cancel_token() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let mock = Mock::new(vec![calls(vec![call("c1", "stuck", json!({}))]), text("ok")]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Stuck(addr))];
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(&mut rx, |e| kind(e) == "tool_execution_start").await;
+    agent.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(1), agent.wait_idle())
+        .await
+        .expect("the turn ends within 1 s of Esc");
+    let r = result_of(&agent, "c1");
+    assert!(r.is_error);
+    assert_eq!(result_text(&r), "Operation aborted");
+    assert_eq!(mock.count(), 1, "no request after the abort");
+}
+
+/// `input`: a foreground tool that waits for any queued operator message (see `ToolUpdates::input_pending`).
+struct ListenInput(Arc<Notify>);
+
+impl Tool for ListenInput {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "input".into(),
+            description: "Waits for any operator message.".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let started = self.0.clone();
+        Box::pin(async move {
+            let mut pending = ctx.updates.input_pending();
+            started.notify_one();
+            pending.requested().await;
+            Ok(ToolOutcome::Done(ToolOutput::text("input queued")))
+        })
+    }
+}
+
+/// A new prompt sent during a run (queued as a follow-up) ends a tool's input wait; the message is then delivered.
+#[tokio::test]
+async fn a_queued_prompt_ends_an_input_wait() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "input", json!({}))]),
+        text("ok"),
+        text("second"),
+    ]);
+    let started = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(ListenInput(started.clone()))];
+    let agent = Agent::new(cfg);
+    let run = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.prompt(user("go")).await })
+    };
+    started.notified().await;
+    agent.start(user("try again"));
+    run.await.expect("run");
+    assert_eq!(result_text(&result_of(&agent, "c1")), "input queued");
+    let again = |m: &Message| matches!(m, Message::User(u) if u.content.text() == "try again");
+    // The follow-up joins the run when the model stops (after its reply to the tool result).
+    assert_eq!(mock.request(2).messages.iter().filter(|m| again(m)).count(), 1);
+    assert_eq!(mock.count(), 3);
 }

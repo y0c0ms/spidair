@@ -63,7 +63,7 @@ use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
 use crate::setup::{Built, build_with, cache_options, register_llama_swap};
-use crate::subagents::{append_log, child_hook, on_screen, subagent_runner, subagent_settings_found};
+use crate::subagents::{append_log, child_hook, on_screen, serve_session, subagent_runner, subagent_settings_found};
 use crate::swarm_tool;
 use crate::usage_host;
 use crate::welcome_recent::{self, welcome_info};
@@ -199,7 +199,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             base_prompt,
             base,
             todo,
-            branch,
         },
         host,
     ) = build_hosted(
@@ -248,7 +247,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     };
     // The earlier conversation of a resumed session is shown before anything else: its branch is read and sent in
     // chunks while the UI thread draws, so the first frame does not wait for the whole file.
-    cmd_session::replay(branch, !messages.is_empty(), &ui_tx);
+    if let Some(shared) = &session
+        && !messages.is_empty()
+    {
+        cmd_session::replay_session(shared, &ui_tx);
+    }
     // A restart hands this session the state of the engine that started it (away mode with its events, the approval
     // mode): give it back before the session start, so the first frame and the continuation run are what the operator
     // left. An ordinary start of the session restores nothing.
@@ -274,6 +277,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
 
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
     runner.swarm_leads().store(leads, Ordering::SeqCst);
+    serve_session(Some(&runner), session.as_ref(), &agent);
     let scope = scope::initial(&config.settings().enabled_models, &config.available());
     let state = Arc::new(Mutex::new(Shared {
         footer,
@@ -560,6 +564,9 @@ fn lock_state(state: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// The host side of the slash commands: the agent, the catalogue and providers (the rpc host's), the UI, the session
 /// (and the directory its files are in), and the state shared with the relay. `commands` is weak: a strong sender
 /// here would keep the command loop from ending when the app quits.
+/// How long an Esc waits for the aborted run to end before its queued messages are left queued.
+const ABANDON_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Clone)]
 pub(crate) struct Controls {
     agent: Agent,
@@ -649,22 +656,26 @@ impl Controls {
     /// aborted. They go out as the next run once the aborted one has ended. The aborted run does not take them itself
     /// (see `Agent::abort`).
     fn abort_and_send_queued(&self) {
-        let (steering, follow_up) = self.agent.clear_queues();
-        self.agent.abort();
-        let queued: Vec<String> = steering
-            .into_iter()
-            .chain(follow_up)
-            .filter(|text| !text.is_empty())
-            .collect();
-        if queued.is_empty() {
-            return;
-        }
-        let text = queued.join("\n\n");
-        let images = images::image_blocks(&text, self.takes_images());
-        let agent = self.agent.clone();
+        let controls = self.clone();
         tokio::spawn(async move {
-            agent.wait_idle().await;
-            agent.start(images::message(text, images));
+            let takes_images = controls.takes_images();
+            let sent = controls
+                .agent
+                .abort_and_send_queued(ABANDON_WAIT, |text| {
+                    let images = images::image_blocks(&text, takes_images);
+                    images::message(text, images)
+                })
+                .await;
+            if !sent {
+                controls
+                    .ui
+                    .send(UiRequest::Notify {
+                        text: "esc did not stop the running tool; the queued messages stay queued. Esc again to retry."
+                            .into(),
+                        level: Level::Warning,
+                    })
+                    .ok();
+            }
         });
     }
 
@@ -2295,6 +2306,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resume_whose_context_cannot_be_built_leaves_the_run_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let config = test_config(dir.path());
+        let mut old = Session::create(&config.sessions_dir(&there).unwrap(), &there).unwrap();
+        // The index is written only for a file of a mebibyte or more: the answer is that large.
+        chat(&mut old, &["alpha", &"answer ".repeat(1 << 18)]);
+        let old_id = old.id().to_owned();
+        let old_path = old.path().to_path_buf();
+        drop(old);
+        // The open writes the index; its last record's length is then cut, so the context cannot be read.
+        drop(Session::open(&old_path).unwrap());
+        let idx = PathBuf::from(format!("{}.idx", old_path.display()));
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&idx).unwrap()).unwrap();
+        let last = index["records"].as_array_mut().unwrap().last_mut().unwrap();
+        last["len"] = Value::from(last["len"].as_u64().unwrap() / 2);
+        std::fs::write(&idx, serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let here_session = Session::create(&config.sessions_dir(&here).unwrap(), &here).unwrap();
+        let here_id = here_session.id().to_owned();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(here_session));
+        controls.location = Arc::new(Mutex::new(Location {
+            cwd: here.clone(),
+            sessions_dir: config.sessions_dir(&here).ok(),
+        }));
+        controls.config = Arc::clone(&config);
+        let before = std::env::current_dir().unwrap();
+        let sessions_before = controls.sessions_dir();
+
+        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+        let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert_eq!(
+            process_cwd,
+            std::fs::canonicalize(&before).unwrap(),
+            "the process does not move, to the session's folder or anywhere"
+        );
+        assert_eq!(controls.cwd(), here, "the screen and the sessions stay in the folder");
+        assert_eq!(controls.sessions_dir(), sessions_before);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            here_id,
+            "the session in place is the one it was"
+        );
+        let sent = notices(&drain(&mut ui));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].0.starts_with("Session not opened: "), "{sent:?}");
+        assert_eq!(sent[0].1, Level::Error);
+    }
+
+    /// The entry line `line` with its parent set to an id the file does not hold, when it is the entry `id`.
+    fn with_parent_gone(line: &str, id: &str) -> String {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if entry["id"] == id {
+            entry["parentId"] = Value::from("gone");
+        }
+        entry.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_resume_on_a_broken_chain_says_how_much_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        let ids = chat(&mut old, &["alpha", "answer", "beta", "reply"]);
+        let old_path = old.path().to_path_buf();
+        let old_id = old.id().to_owned();
+        drop(old);
+        // The second entry's parent becomes an id the file does not hold: the path from the last entry stops at it.
+        let text = std::fs::read_to_string(&old_path).unwrap();
+        let broken: Vec<String> = text.lines().map(|line| with_parent_gone(line, &ids[1])).collect();
+        std::fs::write(&old_path, format!("{}\n", broken.join("\n"))).unwrap();
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}.idx", old_path.display())));
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(lock(controls.session.as_ref().unwrap()).id(), old_id);
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                "Resumed session. Its chain does not reach its first entry: its path leaves out 1 of 4 entries."
+                    .to_owned(),
+                Level::Warning
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_spidair_on_an_open_session_is_told_it_is_open_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let old_path = old.path().to_path_buf();
+        drop(old);
+        // The first spidair keeps the session open while this one resumes it: both may write, and nothing is refused.
+        // Its hold is a shared lock on the session's lock file, taken from a handle of another process's own.
+        let first = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(format!("{}.lock", old_path.display()))
+            .unwrap();
+        first.try_lock_shared().unwrap();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session is opened anyway"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                format!("Resumed session. {}", spidair_session::OPEN_ELSEWHERE_MESSAGE),
+                Level::Warning
+            )]
+        );
+        drop(first);
+    }
+
+    #[tokio::test]
     async fn resume_without_a_session_file_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
@@ -3041,6 +3178,7 @@ mod tests {
                     dir.path().into(),
                     model.map(str::to_owned),
                     None,
+                    false,
                 )
                 .unwrap();
             // Distinct start times keep the runs' order (the footer's) deterministic.

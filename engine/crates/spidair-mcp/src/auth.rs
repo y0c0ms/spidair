@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use oauth2::TokenResponse;
 use reqwest::Url;
@@ -19,6 +20,29 @@ use rmcp::transport::auth::{
 use crate::McpError;
 use crate::platform;
 use crate::tool::valid_tool_name;
+
+/// How long one HTTP call of a login (discovery, client registration, token exchange) may take before it fails. A call
+/// that never answers must not hold the login.
+pub const LOGIN_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs one HTTP step of a login under [`LOGIN_HTTP_TIMEOUT`] and logs its name, outcome and time. The log never holds
+/// the step's values (tokens, codes, the redirect).
+async fn login_step<T>(
+    server: &str,
+    name: &str,
+    call: impl Future<Output = Result<T, McpError>>,
+) -> Result<T, McpError> {
+    let began = Instant::now();
+    let result = tokio::time::timeout(LOGIN_HTTP_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| Err(McpError::Auth(format!("{name} did not answer within 15 s"))));
+    let outcome = if result.is_ok() { "ok" } else { "failed" };
+    spidair_types::log_line(&format!(
+        "mcp login {server}: {name} {outcome} in {}ms",
+        began.elapsed().as_millis()
+    ));
+    result
+}
 
 /// The directory under the agent dir that holds one token file per HTTP server.
 pub const AUTH_DIR: &str = "mcp-auth";
@@ -210,22 +234,36 @@ fn auth_error(e: &AuthError) -> McpError {
 pub struct Login {
     session: AuthorizationSession,
     store: TokenStore,
+    /// The server URL without its query, for the step log.
+    server: String,
 }
 
 impl Login {
     /// Starts a login for the MCP server at `server_url`. `redirect_uri` is the local address the browser returns to.
     pub async fn start(server_url: &str, store: TokenStore, redirect_uri: &str) -> Result<Self, McpError> {
-        let mut manager = AuthorizationManager::new(without_query(server_url))
-            .await
-            .map_err(|e| auth_error(&e))?;
+        let server = without_query(server_url);
+        let mut manager = login_step(server, "manager", async {
+            AuthorizationManager::new(server).await.map_err(|e| auth_error(&e))
+        })
+        .await?;
         manager.set_credential_store(store.clone());
-        let resolution = manager.resolve_metadata().await.map_err(|e| auth_error(&e))?;
+        let resolution = login_step(server, "discovery", async {
+            manager.resolve_metadata().await.map_err(|e| auth_error(&e))
+        })
+        .await?;
         manager.set_metadata(resolution.metadata);
         let request = AuthorizationRequest::new(redirect_uri).with_client_name("spidair");
-        let session = AuthorizationSession::new(manager, request)
-            .await
-            .map_err(|(_, e)| auth_error(&e))?;
-        Ok(Self { session, store })
+        let session = login_step(server, "registration", async {
+            AuthorizationSession::new(manager, request)
+                .await
+                .map_err(|(_, e)| auth_error(&e))
+        })
+        .await?;
+        Ok(Self {
+            session,
+            store,
+            server: server.to_owned(),
+        })
     }
 
     /// The URL the operator opens in a browser.
@@ -238,10 +276,14 @@ impl Login {
     pub async fn finish(self, query: &str) -> Result<Option<u64>, McpError> {
         let callback = parse_callback(query)?;
         verify_state(self.authorization_url(), &callback.state)?;
-        self.session
-            .handle_callback_with_issuer(&callback.code, &callback.state, callback.issuer.as_deref())
-            .await
-            .map_err(|e| auth_error(&e))?;
+        let server = self.server.clone();
+        login_step(&server, "token exchange", async {
+            self.session
+                .handle_callback_with_issuer(&callback.code, &callback.state, callback.issuer.as_deref())
+                .await
+                .map_err(|e| auth_error(&e))
+        })
+        .await?;
         self.store.expires_at()
     }
 }

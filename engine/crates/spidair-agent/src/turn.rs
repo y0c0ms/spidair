@@ -1,7 +1,7 @@
 //! One run of the agent loop (Pi's `runLoop`): turns, streaming, tool batches.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use spidair_provider::is_context_overflow;
 use spidair_types::{
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::hook::ToolHook;
-use crate::jobs::{self, JobTool};
+use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
 use crate::usage_wait;
 
@@ -24,6 +24,26 @@ pub(crate) async fn run(agent: Agent, initial: Vec<Message>, cancel: CancelToken
     usage_wait::after_run(&agent, limit);
 }
 
+/// Starts a turn: its `pending` messages join the conversation (and `added`), then the job hook hears of each job result
+/// among them, outside the lock.
+fn enter_turn(agent: &Agent, pending: &mut Vec<Message>, added: &mut Vec<Message>) {
+    let (delivered, job_delivered) = agent.with(|st| {
+        st.emit(&AgentEvent::TurnStart);
+        let mut delivered = Vec::new();
+        for message in pending.drain(..) {
+            delivered.extend(job_result_id(&message).map(str::to_owned));
+            st.add_message(message.clone());
+            added.push(message);
+        }
+        (delivered, st.cfg.job_delivered.clone())
+    });
+    if let Some(hook) = job_delivered {
+        for id in &delivered {
+            hook(id);
+        }
+    }
+}
+
 /// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
 async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
     agent.with(|st| st.emit(&AgentEvent::AgentStart));
@@ -32,13 +52,7 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
     let mut turn = 0;
     loop {
         turn += 1;
-        agent.with(|st| {
-            st.emit(&AgentEvent::TurnStart);
-            for message in pending.drain(..) {
-                st.add_message(message.clone());
-                added.push(message);
-            }
-        });
+        enter_turn(&agent, &mut pending, &mut added);
         // The hook hears of the turn here, in order with its calls; the TurnStart event above reaches subscribers
         // asynchronously and is not a reliable boundary for a hook's per-turn state.
         if let Some(hook) = agent.with(|st| st.cfg.tool_hook.clone()) {
@@ -211,6 +225,11 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             tools,
             thinking: cfg.thinking,
             max_tokens: cfg.max_tokens,
+            overflow_recovery: !st.overflow_retried
+                && cfg
+                    .compaction
+                    .as_ref()
+                    .is_some_and(|c| c.recovers_overflow() && c.overflow_retry(&cfg.model)),
             session_id: cfg.session_id.clone(),
             tool_loads: cfg.tool_loads.clone(),
             ..StreamRequest::new(cfg.model.clone())
@@ -397,11 +416,7 @@ async fn execute_batch(
     for (call, slot) in calls.iter().zip(slots) {
         let (out, duration_ms) = match slot {
             Slot::Ready(out) => (out, None),
-            Slot::Running(task) => task.await.unwrap_or_else(|e| {
-                let out = ToolOutput::error(format!("tool {} failed: {e}", call.name));
-                emit_end(agent, call, &out, None);
-                (out, None)
-            }),
+            Slot::Running(task) => await_call(agent, call, task, cancel).await,
         };
         outs.push(out);
         durations.push(duration_ms);
@@ -419,6 +434,39 @@ async fn execute_batch(
         results.push(message);
     }
     results
+}
+
+/// How long a tool has, once the run is aborted, to return on its own (its partial result is kept) before its task is
+/// dropped: a tool that ignores its cancel token (a request to a server that never answers) must not hold the turn.
+const ABORT_GRACE: Duration = Duration::from_millis(500);
+
+/// Waits for the task of a running call. When the run is aborted first, the call gets [`ABORT_GRACE`] to return, then its
+/// task is aborted and the call ends as "Operation aborted".
+async fn await_call(
+    agent: &Agent,
+    call: &ToolCall,
+    mut task: JoinHandle<(ToolOutput, Option<u64>)>,
+    cancel: &CancelToken,
+) -> (ToolOutput, Option<u64>) {
+    let joined = |result: Result<(ToolOutput, Option<u64>), tokio::task::JoinError>| {
+        result.unwrap_or_else(|e| {
+            let out = ToolOutput::error(format!("tool {} failed: {e}", call.name));
+            emit_end(agent, call, &out, None);
+            (out, None)
+        })
+    };
+    tokio::select! {
+        biased;
+        result = &mut task => return joined(result),
+        () = cancel.cancelled() => {}
+    }
+    if let Ok(result) = tokio::time::timeout(ABORT_GRACE, &mut task).await {
+        return joined(result);
+    }
+    task.abort();
+    let out = ToolOutput::error("Operation aborted");
+    emit_end(agent, call, &out, None);
+    (out, None)
 }
 
 /// Why `call` must not run, before any hook: the response was cut off, the run is aborted, the arguments are invalid,
@@ -475,7 +523,9 @@ async fn run_call(
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
     let (updates, mut rx) = ToolUpdates::channel();
-    ctx.updates = updates.with_preempt(agent.preempt_flag());
+    ctx.updates = updates
+        .with_preempt(agent.preempt_flag())
+        .with_input(agent.input_flag());
     let hook = agent.with(|st| st.cfg.tool_hook.clone());
     let forward = |partial: ToolOutput| {
         let partial = match &hook {

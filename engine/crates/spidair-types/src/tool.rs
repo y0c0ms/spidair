@@ -114,6 +114,7 @@ impl ToolOutput {
 pub struct ToolUpdates {
     tx: Option<mpsc::UnboundedSender<ToolOutput>>,
     steering: Option<watch::Receiver<bool>>,
+    input: Option<watch::Receiver<bool>>,
 }
 
 impl ToolUpdates {
@@ -124,6 +125,7 @@ impl ToolUpdates {
             Self {
                 tx: Some(tx),
                 steering: None,
+                input: None,
             },
             rx,
         )
@@ -136,9 +138,23 @@ impl ToolUpdates {
         self
     }
 
+    /// These updates, with the input-waiting flag `rx` (set while any operator message is queued: a steer, a follow-up
+    /// or a new prompt during a run).
+    #[must_use]
+    pub fn with_input(mut self, rx: watch::Receiver<bool>) -> Self {
+        self.input = Some(rx);
+        self
+    }
+
     /// The preemption of this call: resolves while the operator's steer waits (see [`Preempt`]).
     pub fn preempt(&self) -> Preempt {
         Preempt(self.steering.clone())
+    }
+
+    /// Resolves while any operator message waits in the queues (see [`Preempt`]); never when the agent does not report
+    /// them.
+    pub fn input_pending(&self) -> Preempt {
+        Preempt(self.input.clone())
     }
 
     /// Sends a partial result; false when nobody listens.
@@ -431,6 +447,21 @@ mod tests {
         tokio::time::timeout(short, preempt.requested()).await.unwrap();
         assert!(
             tokio::time::timeout(short, ToolUpdates::default().preempt().requested())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_resolves_the_input_pending() {
+        let (queued, rx) = watch::channel(false);
+        let mut pending = ToolUpdates::default().with_input(rx).input_pending();
+        let short = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, pending.requested()).await.is_err());
+        queued.send_replace(true);
+        tokio::time::timeout(short, pending.requested()).await.unwrap();
+        assert!(
+            tokio::time::timeout(short, ToolUpdates::default().input_pending().requested())
                 .await
                 .is_err()
         );

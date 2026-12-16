@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use spidair::config::{Config, Env, PROFILE_VAR};
 use spidair::mcp_tools;
 use spidair::tools::web_tools;
-use spidair_agent::JOB_TOOL_NAME;
+use spidair_agent::{Agent, JOB_TOOL_NAME};
 use spidair_approve::Approver;
 use spidair_mcp::Allow;
 use spidair_mcp::broker::{self, BrokerHandle};
@@ -138,8 +138,9 @@ pub(crate) fn subagent_runner(
     let names = engine_tool_names(config, env);
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
     let (mut defs, problems) = agents::discover_for(home.as_deref(), cwd, agent_dir, &available);
-    // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too.
-    agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME]);
+    // `todo` is declared on every request of a run (setup's ALWAYS_TOOLS), so a child gets it too; `usage` (the
+    // provider quota report) rides along so a child can plan around quota resets as the parent does.
+    agents::with_always(&mut defs, &[spidair_todo::TOOL_NAME, crate::usage_tool::TOOL_NAME]);
     // A child with `bash` needs `job` to wait for a command that moved to the background.
     agents::with_job_for_bash(&mut defs);
     let runs = runner::runs_dir(agent_dir);
@@ -222,6 +223,37 @@ pub(crate) fn apply_session_swarm_mode(runner: Option<&Arc<Runner>>, session: Op
         return;
     };
     runner.swarm_leads().store(lock(session).leads_mode(), Ordering::SeqCst);
+}
+
+/// Makes the runs this process starts belong to `session`: their results are delivered to that session's conversation and
+/// to no other (see `Registry::set_session`). No session: the runs belong to none.
+pub(crate) fn set_runs_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) {
+    let Some(runner) = runner else {
+        return;
+    };
+    let id = session.map(|s| lock(s).id().to_owned());
+    runner.set_session(id.as_deref());
+}
+
+/// Serves `session` from its start: its Leads flag is the runner's (see `apply_session_swarm_mode`), the runs it launches
+/// are its own (see `set_runs_session`), the agent is told each job whose result reaches its conversation, and the results
+/// of the session's runs that finished before they were delivered (an earlier engine process ended first) are delivered to
+/// the agent now, as their `job_result` messages.
+pub(crate) fn serve_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>, agent: &Agent) {
+    let Some(runner) = runner else {
+        return;
+    };
+    apply_session_swarm_mode(Some(runner), session);
+    set_runs_session(Some(runner), session);
+    let registry = Arc::clone(runner.registry());
+    agent.set_job_delivered(Some(Arc::new(move |job_id: &str| registry.mark_delivered(job_id))));
+    let Some(session) = session else {
+        return;
+    };
+    let id = lock(session).id().to_owned();
+    for (node, result) in runner.registry().undelivered(&id) {
+        spidair_agent::deliver_recovered(agent, &node.id, SUBAGENT_TOOL, &result);
+    }
 }
 
 /// The subagent tools this process offers at spawn depth `depth`, and the runner they use (`None` when no `subagent` is

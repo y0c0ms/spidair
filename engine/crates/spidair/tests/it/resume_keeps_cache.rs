@@ -297,9 +297,9 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         without_cache_control(&saved["system"]),
         "the system prompt"
     );
-    // The menu is the one deliberate difference: origin/main's print run had no `ask_user` line (the bundle was absent in
-    // print mode), this build lists it in every mode, so the menu is the same in rpc, print and interactive. Its other
-    // lines and schema are as saved, and every other tool is as saved.
+    // The menu's deliberate differences: origin/main's print run had no `ask_user` line (the bundle was absent in
+    // print mode), this build lists it in every mode; and this build adds the `usage` bundle (the quota report tool).
+    // Its other lines and schema are as saved, and every other tool is as saved.
     let menu = |tools: &Value| -> Value {
         tools
             .as_array()
@@ -314,7 +314,7 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         .as_str()
         .unwrap()
         .lines()
-        .filter(|line| !line.starts_with("- ask_user ("))
+        .filter(|line| !line.starts_with("- ask_user (") && *line != "- usage")
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
@@ -322,10 +322,10 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         old_menu["description"].as_str().unwrap(),
         "the menu's other lines"
     );
-    // The bundle enum lists `ask_user` too, for the same reason.
+    // The bundle enum lists `ask_user` and `usage` too, for the same reason.
     let mut schema = without_cache_control(&new_menu["input_schema"]);
     if let Some(ids) = schema["properties"]["bundle"]["enum"].as_array_mut() {
-        ids.retain(|id| id != "ask_user");
+        ids.retain(|id| id != "ask_user" && id != "usage");
     }
     assert_eq!(
         schema,

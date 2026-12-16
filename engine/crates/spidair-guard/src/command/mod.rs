@@ -10,6 +10,7 @@
 mod fs;
 mod git;
 mod kill;
+mod refs;
 mod rules;
 mod secret;
 mod split;
@@ -19,6 +20,8 @@ use serde_json::Value;
 use split::Stage;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
+
+pub use refs::referenced_dirs;
 
 /// Nesting limit for shells inside shells and substitutions; deeper commands are blocked.
 const MAX_DEPTH: usize = 6;
@@ -63,22 +66,32 @@ pub enum Verdict {
 /// assert!(matches!(v, Verdict::Block { rule: "git.reset-hard", .. }));
 /// ```
 pub fn check(tool: &str, input: &Value, cx: &Context) -> Verdict {
+    check_noting(tool, input, cx).0
+}
+
+/// [`check`], and the secret files its rules evaluated: a file the secret rules found to be a secret path, whether or not
+/// the call is then blocked. The known-value layer learns them (see `spidair_guard::learned`).
+pub fn check_noting(tool: &str, input: &Value, cx: &Context) -> (Verdict, Vec<PathBuf>) {
+    let seen = secret::Seen::default();
     let field = |k: &str| input.get(k).map(Value::as_str);
     let res = match (tool, field("command"), field("path")) {
         ("bash", Some(Some(cmd)), _) => Shell {
             cx,
             moved: false,
             typed: cmd,
+            seen: &seen,
         }
         .command(cmd, 0, false),
-        ("read" | "grep" | "edit", _, Some(Some(p))) => secret::tool_path(p, cx),
+        ("read" | "grep" | "edit", _, Some(Some(p))) => secret::tool_path(p, cx, &seen),
         ("bash", ..) | ("read" | "edit", _, None) | ("read" | "grep" | "edit", _, Some(None)) => {
             Err("input.malformed".into())
         }
         _ => Ok(()),
     };
-    res.err()
-        .map_or(Verdict::Allow, |blocked| rules::block(blocked.rule, blocked.detail))
+    let verdict = res
+        .err()
+        .map_or(Verdict::Allow, |blocked| rules::block(blocked.rule, blocked.detail));
+    (verdict, seen.into_inner())
 }
 
 /// A rule that blocks: its id, and a detail that names what the call would hit (see [`rules::block`]).
@@ -213,6 +226,8 @@ struct Shell<'a> {
     moved: bool,
     /// The whole bash command as the model wrote it: the command line that runs, which a kill pattern must not match.
     typed: &'a str,
+    /// The secret files the rules evaluated (see [`check_noting`]).
+    seen: &'a secret::Seen,
 }
 
 /// What every stage of one command line shares: the simple assignments it makes (see [`secret::assignments`]), and
@@ -220,6 +235,7 @@ struct Shell<'a> {
 struct Line<'a> {
     vars: &'a secret::Vars,
     literal: bool,
+    seen: &'a secret::Seen,
 }
 
 impl Shell<'_> {
@@ -228,7 +244,11 @@ impl Shell<'_> {
         when(depth > MAX_DEPTH, "shell.too-deep")?;
         let parsed = split::parse(src).ok_or("shell.unparsed")?;
         let vars = secret::assignments(&parsed);
-        let line = Line { vars: &vars, literal };
+        let line = Line {
+            vars: &vars,
+            literal,
+            seen: self.seen,
+        };
         for pipe in &parsed.pipelines {
             let cmds: Vec<Option<Cmd<'_>>> = pipe.iter().map(|s| Cmd::of(&s.words)).collect();
             for (i, stage) in pipe.iter().enumerate() {
@@ -272,7 +292,11 @@ impl Shell<'_> {
             return self.command(script, depth + 1, false);
         }
         if is_interpreter(cmd.head) {
-            return cmd.args.iter().try_for_each(|code| self.interpreter(code, depth));
+            for code in cmd.args {
+                secret::built_path(code, &self.cx.cwd, &self.cx.home, self.seen)?;
+                self.interpreter(code, depth)?;
+            }
+            return Ok(());
         }
         match cmd.head {
             "cd" => self.moved = true,

@@ -12,21 +12,30 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use spidair_types::ids::{now_iso, now_ms};
-use spidair_types::{ThinkingLevel, log_line};
+use spidair_types::{ThinkingLevel, ToolOutput, log_line};
 use tokio::sync::watch;
 
 use crate::model::{ChildEvent, Error, Result, RunId, RunNode, RunStatus, SESSION_FILE, WorktreeInfo, new_run_id};
 use crate::platform;
 use spidair_budget::Limits;
+use spidair_types::replace_file;
 
 /// A local run: its node without children, plus the subtree its child process reported.
 struct Entry {
     node: RunNode,
     remote: Vec<RunNode>,
+    /// The session the run was launched from (see [`Registry::set_session`]).
+    parent_session: Option<String>,
+    /// Whether the run's result has reached its session (see [`Registry::expect_delivery`]).
+    delivered: bool,
+    /// Whether the run was launched in a worktree (see [`Registry::add`]).
+    worktree_requested: bool,
 }
 
 /// The file of a run's node and owner: `runs_dir/<id>/run.json`. A run whose owner is gone is adopted at startup.
 const RECORD_FILE: &str = "run.json";
+/// The full task of a run: `runs_dir/<id>/task.md`, written when the run is registered (see [`Registry::add`]).
+const TASK_FILE: &str = "task.md";
 /// The output file of a run: `runs_dir/<id>/output.md`.
 const OUTPUT_FILE: &str = "output.md";
 
@@ -56,17 +65,52 @@ impl Owner {
     }
 }
 
-/// What `run.json` holds: the run's node and its owner.
+/// What `run.json` holds: the run's node, its owner, the session it was launched from, whether its result was
+/// delivered and whether it was launched in a worktree. A record without `parent_session` predates sessions: no session
+/// takes its result.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     owner: Owner,
     node: RunNode,
+    #[serde(default)]
+    parent_session: Option<String>,
+    #[serde(default)]
+    delivered: bool,
+    #[serde(default)]
+    worktree_requested: bool,
+}
+
+/// Which orphans a registry adopts (see [`Registry::adopt_orphans`]): the runs of `session`, which are the runs whose
+/// `parent_session` is that session; and, when `top_level`, the runs with no `parent_session` (a record from before
+/// sessions, or a run of no session). A child process adopts only its own session's runs, so it never takes another
+/// session's runs into its tree or its budget.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    /// The session the process serves; `None` when it serves none.
+    pub session: Option<&'a str>,
+    /// Whether the process is the top level (it has no parent run).
+    pub top_level: bool,
+}
+
+impl Scope<'_> {
+    fn takes(self, record: &Record) -> bool {
+        match record.parent_session.as_deref() {
+            Some(parent) => self.session == Some(parent),
+            None => self.top_level,
+        }
+    }
 }
 
 /// Registry of the runs started by this process; the source of the run tree.
 pub struct Registry {
     runs_dir: PathBuf,
     runs: Mutex<HashMap<RunId, Entry>>,
+    /// The session the runs this process starts belong to.
+    session: Mutex<Option<String>>,
+    /// The background jobs whose results are the results of runs: job id → those runs.
+    jobs: Mutex<HashMap<String, Vec<RunId>>>,
+    /// Held while a record is read for writing and written, so records land on disk in the order they were read.
+    record_writes: Mutex<()>,
     changes: watch::Sender<u64>,
 }
 
@@ -76,14 +120,23 @@ impl Registry {
         Arc::new(Registry {
             runs_dir,
             runs: Mutex::new(HashMap::new()),
+            session: Mutex::new(None),
+            jobs: Mutex::new(HashMap::new()),
+            record_writes: Mutex::new(()),
             changes: watch::channel(0).0,
         })
     }
 
-    /// Registers a new queued run and creates its directory; the task is cut to its first line, at most 200 chars.
-    /// `parent` is informational (the run of this process in its parent's registry); it does not nest the run.
+    /// Sets the session the runs started from now on belong to; their results are delivered to that session only.
+    pub fn set_session(&self, session: Option<String>) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+    }
+
+    /// Registers a new queued run and creates its directory. The full task is written to `task.md` in it (a run that
+    /// never started is revived from that file, see [`Registry::task_of`]); the node keeps the task's first line, at most
+    /// 200 chars. `parent` is informational (the run of this process in its parent's registry); it does not nest the run.
     /// `model` is the run's own model override (`provider/id`), `None` when it runs on its parent's model; `thinking`
-    /// is the level the child runs with.
+    /// is the level the child runs with; `worktree` says whether the run works in a worktree of its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "a registry entry is its fields; one call per run"
@@ -97,10 +150,12 @@ impl Registry {
         cwd: PathBuf,
         model: Option<String>,
         thinking: Option<ThinkingLevel>,
+        worktree: bool,
     ) -> Result<RunNode> {
         let id = new_run_id();
         let dir = self.runs_dir.join(&id);
         std::fs::create_dir_all(&dir)?;
+        write_atomic(&dir.join(TASK_FILE), task.as_bytes())?;
         let node = RunNode {
             pid: None,
             id: id.clone(),
@@ -128,12 +183,25 @@ impl Registry {
             question: None,
             children: Vec::new(),
         };
+        let parent_session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let entry = Entry {
             node: node.clone(),
             remote: Vec::new(),
+            parent_session: parent_session.clone(),
+            delivered: true,
+            worktree_requested: worktree,
         };
-        write_record(&dir, Owner::current(), &node)?;
+        let order = self.record_writes_lock();
+        let record = Record {
+            owner: Owner::current(),
+            node: node.clone(),
+            parent_session,
+            delivered: true,
+            worktree_requested: worktree,
+        };
+        write_record(&dir, &record)?;
         self.lock().insert(id, entry);
+        drop(order);
         self.bump();
         Ok(node)
     }
@@ -148,6 +216,16 @@ impl Registry {
         self.runs_dir.join(id).join(SESSION_FILE)
     }
 
+    /// The full task of a run as it was launched, from its `task.md`; `None` when the file is missing or unreadable.
+    pub fn task_of(&self, id: &str) -> Option<String> {
+        std::fs::read_to_string(self.runs_dir.join(id).join(TASK_FILE)).ok()
+    }
+
+    /// Whether run `id` was launched in a worktree of its own (its worktree is made when it starts, see `Runner`).
+    pub fn worktree_requested(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|e| e.worktree_requested)
+    }
+
     /// Sets the run's allocation: what it may spend, its subtree included (`None`: no allocation). Persisted, so a
     /// restart keeps it.
     pub fn set_allocation(&self, id: &str, allocation: Option<Limits>) -> Result<()> {
@@ -157,12 +235,34 @@ impl Registry {
 
     /// Writes the run's record (its node and this process as owner), so its spend and allocation survive a restart.
     fn persist(&self, id: &str) -> Result<()> {
-        let node = self
-            .lock()
+        self.write_record_of(id)
+    }
+
+    /// Reads the run's record as this process holds it and writes it; the read and the write are one step under the
+    /// record lock, so a later write never lands before an earlier one with an older snapshot.
+    fn write_record_of(&self, id: &str) -> Result<()> {
+        let order = self.record_writes_lock();
+        let result = write_record(&self.runs_dir.join(id), &self.record_of(id)?);
+        drop(order);
+        result
+    }
+
+    fn record_writes_lock(&self) -> MutexGuard<'_, ()> {
+        self.record_writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The run's record as this process holds it, owned by this process.
+    fn record_of(&self, id: &str) -> Result<Record> {
+        self.lock()
             .get(id)
-            .map(|e| e.node.clone())
-            .ok_or_else(|| Error::UnknownRun(id.into()))?;
-        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+            .map(|e| Record {
+                owner: Owner::current(),
+                node: e.node.clone(),
+                parent_session: e.parent_session.clone(),
+                delivered: e.delivered,
+                worktree_requested: e.worktree_requested,
+            })
+            .ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
     /// Sets the status; a final status records the end time, any status but `Waiting` clears the open question.
@@ -237,43 +337,107 @@ impl Registry {
     /// Makes this process the owner of run `id` (a reply revives the run here), so a later process does not adopt it as
     /// an orphan while this one runs it.
     pub fn claim(&self, id: &str) -> Result<()> {
-        let node = self
-            .lock()
-            .get(id)
-            .map(|e| e.node.clone())
-            .ok_or_else(|| Error::UnknownRun(id.into()))?;
-        write_record(&self.runs_dir.join(id), Owner::current(), &node)
+        self.write_record_of(id)
     }
 
-    /// Adopts the runs whose owner process is gone (a crash, a kill, a power cut). A run with no final output (`done`,
-    /// `failed` or `stopped`) becomes `interrupted`: its output file gets a section with the reason, which is also its
-    /// last activity, and a reply revives it from its session. A run whose owner is alive belongs to another process and
-    /// is left alone; a finished run is not listed. Runs without a record (made before records existed) are left alone.
-    pub fn adopt_orphans(&self) {
-        self.adopt(false);
+    /// Makes runs `ids` the runs of background job `job_id`, which is about to start: the runs are not delivered until the
+    /// job's result reaches the conversation (see [`Registry::mark_delivered`]), so a start before that delivers them (see
+    /// [`Registry::undelivered`]). A failed write is logged: the run is then delivered at most once more.
+    pub fn expect_delivery(&self, ids: &[RunId], job_id: &str) {
+        for id in ids {
+            if let Err(e) = self.update(id, |e| e.delivered = false).and_then(|()| self.persist(id)) {
+                log_line(&format!("could not record run {id} as undelivered: {e}"));
+            }
+        }
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(job_id.to_owned(), ids.to_vec());
+    }
+
+    /// Records that the result of job `job_id` reached the conversation: its runs are delivered. A job no run was made
+    /// for (a `bash` job, say) is ignored.
+    pub fn mark_delivered(&self, job_id: &str) {
+        let ids = self.jobs.lock().unwrap_or_else(PoisonError::into_inner).remove(job_id);
+        for id in ids.iter().flatten() {
+            if let Err(e) = self.update(id, |e| e.delivered = true).and_then(|()| self.persist(id)) {
+                log_line(&format!("could not record run {id} as delivered: {e}"));
+            }
+        }
+    }
+
+    /// The finished runs of `session` whose result no job delivered: an earlier process of the session launched them and
+    /// ended before the result reached the conversation. Each is loaded as a run of this process, under the job id that is
+    /// its own id, with the result to deliver (a failed run's is an error). A final output is required; a run whose owner
+    /// is another live process is left to it.
+    pub fn undelivered(&self, session: &str) -> Vec<(RunNode, ToolOutput)> {
+        let mut found = Vec::new();
+        for (dir, record) in load_records(&self.runs_dir) {
+            let id = record.node.id.clone();
+            let other_live_owner = record.owner.alive() && record.owner.pid != std::process::id();
+            if record.parent_session.as_deref() != Some(session)
+                || record.delivered
+                || other_live_owner
+                || dir.file_name().and_then(|n| n.to_str()) != Some(id.as_str())
+                || self.lock().contains_key(&id)
+            {
+                continue;
+            }
+            let output = std::fs::read_to_string(dir.join(OUTPUT_FILE)).unwrap_or_default();
+            let Some(status) = last_section_status(&output).filter(|s| s.is_final()) else {
+                continue;
+            };
+            let text = last_section_text(&output);
+            let result = if status == RunStatus::Failed {
+                ToolOutput::error(text)
+            } else {
+                ToolOutput::text(text)
+            };
+            let node = record.node;
+            self.lock().insert(
+                id.clone(),
+                Entry {
+                    node: node.clone(),
+                    remote: Vec::new(),
+                    parent_session: record.parent_session,
+                    delivered: false,
+                    worktree_requested: record.worktree_requested,
+                },
+            );
+            self.jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), vec![id]);
+            found.push((node, result));
+        }
+        self.bump();
+        found
+    }
+
+    /// Adopts the runs of `scope` whose owner process is gone (a crash, a kill, a power cut). A run with no final output
+    /// (`done`, `failed` or `stopped`) becomes `interrupted`: its output file gets a section with the reason, which is also
+    /// its last activity, and a reply revives it from its session. A run whose owner is alive belongs to another process and
+    /// is left alone; a finished run is not listed. Runs without a record (made before records existed) are left alone, and
+    /// so are the runs of other sessions (see [`Scope`]). A run already in the registry is not adopted again.
+    pub fn adopt_orphans(&self, scope: Scope<'_>) {
+        self.adopt(scope, false);
     }
 
     /// [`Registry::adopt_orphans`] for an engine a restart started over the previous one (see `RESTARTED_ENV`): the
     /// runs that process owned are adopted too. An `exec` keeps the pid, so their owner looks alive, and it is this
     /// process's own predecessor.
-    pub fn adopt_after_restart(&self) {
-        self.adopt(true);
+    pub fn adopt_after_restart(&self, scope: Scope<'_>) {
+        self.adopt(scope, true);
     }
 
-    fn adopt(&self, restarted: bool) {
-        let Ok(entries) = std::fs::read_dir(&self.runs_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            let Some(record) = std::fs::read_to_string(dir.join(RECORD_FILE))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Record>(&text).ok())
-            else {
-                continue;
-            };
+    fn adopt(&self, scope: Scope<'_>, restarted: bool) {
+        for (dir, record) in load_records(&self.runs_dir) {
             let predecessor = restarted && record.owner.pid == std::process::id();
-            if (record.owner.alive() && !predecessor) || entry.file_name().to_str() != Some(record.node.id.as_str()) {
+            if (record.owner.alive() && !predecessor)
+                || !scope.takes(&record)
+                || dir.file_name().and_then(|n| n.to_str()) != Some(record.node.id.as_str())
+                || self.lock().contains_key(&record.node.id)
+            {
                 continue;
             }
             let output_path = dir.join(OUTPUT_FILE);
@@ -306,6 +470,9 @@ impl Registry {
                 Entry {
                     node,
                     remote: Vec::new(),
+                    parent_session: record.parent_session,
+                    delivered: record.delivered,
+                    worktree_requested: record.worktree_requested,
                 },
             );
         }
@@ -373,15 +540,65 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-/// Writes `node` and its owner to the run's record file in `dir`.
-fn write_record(dir: &Path, owner: Owner, node: &RunNode) -> Result<()> {
-    let record = Record {
-        owner,
-        node: node.clone(),
+/// Writes `record` to the run's record file in `dir`.
+fn write_record(dir: &Path, record: &Record) -> Result<()> {
+    let text = serde_json::to_string(record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    write_atomic(&dir.join(RECORD_FILE), text.as_bytes())
+}
+
+/// Writes `bytes` to `path` through a temp file renamed over it (see [`replace_file`]): a crash or a power cut leaves
+/// the old file or the new one, never a part of either.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::write(&tmp, bytes).and_then(|()| replace_file(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// The records of the runs under `runs_dir`, each with its run directory. A record that exists but cannot be read is
+/// flagged in the log and its run is left out (see [`read_record`]).
+fn load_records(runs_dir: &Path) -> Vec<(PathBuf, Record)> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return Vec::new();
     };
-    let text = serde_json::to_string(&record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    std::fs::write(dir.join(RECORD_FILE), text)?;
-    Ok(())
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter_map(|dir| match read_record(&dir) {
+            Ok(Some(record)) => Some((dir, record)),
+            Ok(None) => None,
+            Err(flag) => {
+                log_line(&flag);
+                None
+            }
+        })
+        .collect()
+}
+
+/// The record of the run in `dir`: `Ok(None)` when there is none, `Err` with the flag to log when the file exists but does
+/// not parse (a torn write from before records were written atomically, or a damaged disk). Such a run is not listed.
+fn read_record(dir: &Path) -> std::result::Result<Option<Record>, String> {
+    let path = dir.join(RECORD_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "run record {} cannot be read, its run is not listed: {e}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str::<Record>(&text).map(Some).map_err(|e| {
+        format!(
+            "run record {} is unreadable, its run is not listed: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Appends a section `## <status> <timestamp>` with `text` to an output file.
@@ -400,11 +617,23 @@ fn append_section(path: &Path, status: RunStatus, text: &str) -> Result<()> {
 /// The status named by the last section header of an output file. A line of the report that starts with `## ` is a
 /// header only when it names a status and has a timestamp after it.
 fn last_section_status(output: &str) -> Option<RunStatus> {
-    output.lines().rev().find_map(|line| {
-        let mut words = line.strip_prefix("## ")?.split_whitespace();
-        let status = status_from_name(words.next()?)?;
-        words.next().is_some().then_some(status)
-    })
+    output.lines().rev().find_map(section_status)
+}
+
+/// The status a section header line names, `None` for any other line.
+fn section_status(line: &str) -> Option<RunStatus> {
+    let mut words = line.strip_prefix("## ")?.split_whitespace();
+    let status = status_from_name(words.next()?)?;
+    words.next().is_some().then_some(status)
+}
+
+/// The text under the last section header of an output file, trimmed: the run's last report.
+fn last_section_text(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let Some(header) = lines.iter().rposition(|line| section_status(line).is_some()) else {
+        return String::new();
+    };
+    lines[header + 1..].join("\n").trim().to_owned()
 }
 
 fn status_from_name(name: &str) -> Option<RunStatus> {
@@ -499,6 +728,12 @@ mod tests {
         std::fs::write(&path, record.to_string()).unwrap();
     }
 
+    /// The scope of a top-level process that serves no session.
+    const TOP: Scope<'static> = Scope {
+        session: None,
+        top_level: true,
+    };
+
     #[cfg(unix)]
     #[test]
     fn adopts_a_run_whose_owner_is_gone() {
@@ -506,7 +741,7 @@ mod tests {
         let node = add(&r, None, "worker");
         owned_by(&r, &node.id, dead_pid());
         let fresh = Registry::new(dir.path().join("runs"));
-        fresh.adopt_orphans();
+        fresh.adopt_orphans(TOP);
         let adopted = fresh.get(&node.id).unwrap();
         assert_eq!(
             (adopted.status, adopted.agent.as_str()),
@@ -528,7 +763,7 @@ mod tests {
         let (dir, r) = reg();
         let node = add(&r, None, "worker");
         let fresh = Registry::new(dir.path().join("runs"));
-        fresh.adopt_orphans();
+        fresh.adopt_orphans(TOP);
         assert!(fresh.get(&node.id).is_none(), "this process owns the run");
     }
 
@@ -537,7 +772,7 @@ mod tests {
         let (dir, r) = reg();
         let node = add(&r, None, "worker");
         let fresh = Registry::new(dir.path().join("runs"));
-        fresh.adopt_after_restart();
+        fresh.adopt_after_restart(TOP);
         let adopted = fresh.get(&node.id).expect("adopted after the restart");
         assert_eq!(adopted.status, RunStatus::Interrupted);
         assert!(
@@ -560,7 +795,7 @@ mod tests {
         r.write_output(&node.id, RunStatus::Done, "report").unwrap();
         owned_by(&r, &node.id, dead_pid());
         let fresh = Registry::new(dir.path().join("runs"));
-        fresh.adopt_orphans();
+        fresh.adopt_orphans(TOP);
         assert!(fresh.get(&node.id).is_none());
     }
 
@@ -570,12 +805,80 @@ mod tests {
         let (dir, r) = reg();
         let node = add(&r, None, "worker");
         owned_by(&r, &node.id, dead_pid());
-        Registry::new(dir.path().join("runs")).adopt_orphans();
+        Registry::new(dir.path().join("runs")).adopt_orphans(TOP);
         let again = Registry::new(dir.path().join("runs"));
-        again.adopt_orphans();
+        again.adopt_orphans(TOP);
         assert_eq!(again.get(&node.id).unwrap().status, RunStatus::Interrupted);
         let output = std::fs::read_to_string(&node.output).unwrap();
         assert_eq!(output.matches("## interrupted ").count(), 1, "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_run_is_delivered_once_to_its_session_at_the_next_start() {
+        let (dir, r) = reg();
+        r.set_session(Some("sess-a".into()));
+        let node = add(&r, None, "worker");
+        r.expect_delivery(std::slice::from_ref(&node.id), "job-1");
+        r.write_output(&node.id, RunStatus::Done, "the report").unwrap();
+        r.set_status(&node.id, RunStatus::Done).unwrap();
+        // The engine ends before the result reaches the conversation.
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        let fresh = Registry::new(runs.clone());
+        fresh.adopt_orphans(TOP);
+        assert!(fresh.get(&node.id).is_none(), "a finished run is not adopted");
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-b").len(), 0);
+        let found = fresh.undelivered("sess-a");
+        assert_eq!(found.len(), 1);
+        let (run, result) = &found[0];
+        assert_eq!(run.id, node.id);
+        assert_eq!(spidair_types::blocks_text(&result.content), "the report");
+        assert!(!result.is_error);
+        assert_eq!(fresh.undelivered("sess-a").len(), 0, "loaded once");
+        // Until the job's result reaches the conversation, the next start delivers it again.
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-a").len(), 1);
+        fresh.mark_delivered(&node.id);
+        assert!(
+            Registry::new(runs).undelivered("sess-a").is_empty(),
+            "delivered: not again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_with_no_session_or_an_old_record_is_delivered_to_no_session() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        r.write_output(&node.id, RunStatus::Done, "report").unwrap();
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        assert_eq!(Registry::new(runs.clone()).undelivered("sess-a").len(), 0);
+        // A record that predates `parent_session` and `delivered`, of a run that had a session.
+        r.set_session(Some("sess-a".into()));
+        let older = add(&r, None, "worker");
+        r.write_output(&older.id, RunStatus::Done, "old report").unwrap();
+        owned_by(&r, &older.id, dead_pid());
+        let path = runs.join(&older.id).join(RECORD_FILE);
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| k == "owner" || k == "node");
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert_eq!(Registry::new(runs).undelivered("sess-a").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_run_of_another_live_process_is_left_to_it() {
+        let (dir, r) = reg();
+        r.set_session(Some("sess-a".into()));
+        let node = add(&r, None, "worker");
+        r.write_output(&node.id, RunStatus::Done, "report").unwrap();
+        // pid 1 is alive and is not this process.
+        owned_by(&r, &node.id, 1);
+        assert_eq!(Registry::new(dir.path().join("runs")).undelivered("sess-a").len(), 0);
     }
 
     fn reg() -> (tempfile::TempDir, Arc<Registry>) {
@@ -586,11 +889,92 @@ mod tests {
 
     fn add(r: &Registry, parent: Option<&str>, agent: &str) -> RunNode {
         let n = r
-            .add(parent.map(Into::into), agent, "task", 0, "/w".into(), None, None)
+            .add(parent.map(Into::into), agent, "task", 0, "/w".into(), None, None, false)
             .unwrap();
         // distinct start times keep the ordering deterministic
         std::thread::sleep(std::time::Duration::from_millis(2));
         n
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_sessions_sharing_a_dir_adopt_only_their_own_runs() {
+        let (dir, r) = reg();
+        r.set_session(Some("sess-a".into()));
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        let top_of_b = Registry::new(runs.clone());
+        top_of_b.adopt_orphans(Scope {
+            session: Some("sess-b"),
+            top_level: true,
+        });
+        assert!(top_of_b.get(&node.id).is_none(), "another session's run is not listed");
+        let own = Registry::new(runs);
+        own.adopt_orphans(Scope {
+            session: Some("sess-a"),
+            top_level: false,
+        });
+        assert_eq!(own.get(&node.id).unwrap().status, RunStatus::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_adopts_no_run_of_no_session() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let runs = dir.path().join("runs");
+        let child = Registry::new(runs.clone());
+        child.adopt_orphans(Scope {
+            session: Some("sess-b"),
+            top_level: false,
+        });
+        assert!(child.get(&node.id).is_none(), "a child takes no run of another session");
+        let child_of_none = Registry::new(runs.clone());
+        child_of_none.adopt_orphans(Scope {
+            session: None,
+            top_level: false,
+        });
+        assert!(
+            child_of_none.get(&node.id).is_none(),
+            "a child takes no run of no session"
+        );
+        let top = Registry::new(runs);
+        top.adopt_orphans(TOP);
+        assert_eq!(
+            top.get(&node.id).unwrap().status,
+            RunStatus::Interrupted,
+            "the top level takes it"
+        );
+    }
+
+    #[test]
+    fn a_truncated_run_record_is_flagged_and_its_run_is_not_listed_silently() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let run_dir = dir.path().join("runs").join(&node.id);
+        let text = std::fs::read_to_string(run_dir.join(RECORD_FILE)).unwrap();
+        std::fs::write(run_dir.join(RECORD_FILE), &text[..text.len() / 2]).unwrap();
+        let flag = read_record(&run_dir).unwrap_err();
+        assert!(flag.contains("is unreadable") && flag.contains(&node.id), "{flag}");
+        let fresh = Registry::new(dir.path().join("runs"));
+        fresh.adopt_orphans(TOP);
+        assert!(fresh.get(&node.id).is_none());
+    }
+
+    #[test]
+    fn records_and_tasks_are_replaced_through_a_temp_file() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        r.set_status(&node.id, RunStatus::Running).unwrap();
+        let run_dir = dir.path().join("runs").join(&node.id);
+        let mut names: Vec<String> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [RECORD_FILE, TASK_FILE], "no temp file is left behind");
     }
 
     #[test]
@@ -619,7 +1003,7 @@ mod tests {
         drop(r);
         // The next process adopts the run it owned: its allocation and its spend, subtree included, are read back.
         let after = Registry::new(dir.path().join("runs"));
-        after.adopt_after_restart();
+        after.adopt_after_restart(TOP);
         let node = after.get(&id).unwrap();
         assert_eq!(node.allocation, Some(allocation));
         assert_eq!(node.spent_tokens(), 150);
@@ -674,7 +1058,7 @@ mod tests {
         let (dir, r) = reg();
         let task = format!("{}\nsecond line", "x".repeat(300));
         let n = r
-            .add(None, "lead", &task, 2, "/w".into(), Some("a/m1".into()), None)
+            .add(None, "lead", &task, 2, "/w".into(), Some("a/m1".into()), None, false)
             .unwrap();
         assert!(n.id.starts_with("run-"));
         assert_eq!(n.task, "x".repeat(200));
@@ -686,7 +1070,7 @@ mod tests {
         assert_eq!(r.events_path(&n.id), run_dir.join("events.jsonl"));
         assert!(n.started_ms > 0 && n.ended_ms.is_none());
         assert_eq!(r.get(&n.id).unwrap(), n);
-        let short = r.add(None, "a", "", 0, "/w".into(), None, None).unwrap();
+        let short = r.add(None, "a", "", 0, "/w".into(), None, None, false).unwrap();
         assert_eq!(short.task, "");
         assert_eq!(short.model, None, "a run without its own model inherits its parent's");
     }

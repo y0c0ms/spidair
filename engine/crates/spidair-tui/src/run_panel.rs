@@ -86,7 +86,7 @@ mod tests {
         assert!(next_runs(&mut requests).await.is_empty(), "no runs at start");
 
         let id = registry
-            .add(None, "delegate", "look", 1, PathBuf::from("/w"), None, None)
+            .add(None, "delegate", "look", 1, PathBuf::from("/w"), None, None, false)
             .unwrap()
             .id;
         let runs = next_runs(&mut requests).await;
@@ -116,7 +116,7 @@ mod tests {
         let showing = tokio::spawn(show_until_stopped(Arc::clone(&registry), ui, stopped));
 
         let id = registry
-            .add(None, "delegate", "look", 1, PathBuf::from("/w"), None, None)
+            .add(None, "delegate", "look", 1, PathBuf::from("/w"), None, None, false)
             .unwrap()
             .id;
         let first = next_runs(&mut requests).await;

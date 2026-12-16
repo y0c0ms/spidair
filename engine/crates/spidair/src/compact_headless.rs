@@ -76,16 +76,22 @@ impl Compaction for HeadlessCompaction {
         overflow_retry_allowed(&self.settings, model)
     }
 
+    fn recovers_overflow(&self) -> bool {
+        true
+    }
+
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(Error::Aborted);
             }
-            // Sync section: no await while the session lock is held.
-            let outcome = {
-                let mut session = lock(&self.session);
-                compact_with(&mut session, messages, Policy::Headless)?
-            };
+            // The compaction reads and writes the session file: it runs on a blocking thread, which alone holds the lock.
+            let session = Arc::clone(&self.session);
+            let messages = messages.to_vec();
+            let outcome =
+                tokio::task::spawn_blocking(move || compact_with(&mut lock(&session), &messages, Policy::Headless))
+                    .await
+                    .map_err(|e| Error::Session(format!("compaction: {e}")))??;
             let mut churn = churn_lock(&self.churn);
             churn.compacted_once = true;
             churn.turns_since = 0;

@@ -10,6 +10,7 @@
 mod support;
 
 mod afk_note_pty;
+mod archive_workflow;
 mod browser_setup;
 mod builtin_agents;
 mod cache_idle_pty;

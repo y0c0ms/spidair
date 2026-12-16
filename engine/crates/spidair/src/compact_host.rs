@@ -2,7 +2,7 @@
 //! context the session builds afterwards (see `spidair_agent::Compaction`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed};
@@ -55,9 +55,12 @@ impl Compaction for HostCompaction {
             if cancel.is_cancelled() {
                 return Err(Error::Aborted);
             }
-            // Sync section: no await while the session lock is held.
-            let mut session = lock(&self.session);
-            compact_session(&mut session, messages)
+            let session = Arc::clone(&self.session);
+            let messages = messages.to_vec();
+            // The compaction reads and writes the session file: it runs on a blocking thread, which alone holds the lock.
+            tokio::task::spawn_blocking(move || compact_session(&mut lock(&session), &messages))
+                .await
+                .map_err(|e| Error::Session(format!("compaction: {e}")))?
         })
     }
 }
@@ -89,14 +92,21 @@ impl Policy {
     }
 
     /// The summary of the `dropped` entries (oldest first); `first_kept` is the id of the first kept entry.
-    fn summary(self, path: &[Entry], first_kept: &str, dropped: &[Source<'_>], previous: Option<&str>) -> String {
-        match self {
+    fn summary(
+        self,
+        session: &Session,
+        first_kept: &str,
+        dropped: &[Source<'_>],
+        previous: Option<&str>,
+    ) -> Result<String> {
+        Ok(match self {
             Policy::Vcc => spidair_compact::compact(&CompactInput {
                 dropped,
                 previous_summary: previous,
             }),
-            Policy::Headless => compact_headless::summary(path, first_kept, dropped, previous),
-        }
+            // The guard's notes and todo list read the whole path before the cut.
+            Policy::Headless => compact_headless::summary(&session.path_entries()?, first_kept, dropped, previous),
+        })
     }
 }
 
@@ -107,21 +117,25 @@ pub(crate) fn compact_session(session: &mut Session, messages: &[Message]) -> Re
 }
 
 /// Compacts `messages` (the agent's context) into one persisted compaction entry of `session` under `policy`.
+///
+/// The work is the context's: the path is read from its start (the last compaction's first kept entry), the refs come
+/// from the index, and the previous summary is the last compaction's. Only the headless summary reads the whole path.
 pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: Policy) -> Result<CompactOutcome> {
-    let context = session.build_context()?;
+    let from = session.context_start();
+    let branch = session.path_from(from)?;
+    let context = session.context_of(&branch, from)?;
     if context.messages != messages {
         return Err(Error::Session(
             "compaction: the session context differs from the agent messages".into(),
         ));
     }
-    let path = session.path_entries()?;
-    let ids = context_entry_ids(&path)?;
+    let ids = context_entry_ids(&branch)?;
     if ids.len() != messages.len() {
         return Err(Error::Session(
             "compaction: cannot map the context to session entries".into(),
         ));
     }
-    let refs = refs_by_id(session.path())?;
+    let refs = branch_refs(&branch, session.path_refs_from(from));
     let sources = sources(messages, &ids, &refs)?;
     let cut = policy.cut(messages, &sources);
     if cut == 0 {
@@ -133,9 +147,13 @@ pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: 
         .copied()
         .filter(|s| !matches!(s.message, Message::CompactionSummary(_)))
         .collect();
-    let previous_summary = last_summary(&path);
+    if dropped.is_empty() {
+        // A cut that drops only earlier summaries would write an entry that leaves the context unchanged.
+        return Err(Error::Session("Nothing to compact (the cut drops no message)".into()));
+    }
+    let previous_summary = last_summary(&branch);
     let first_kept_entry_id = ids[cut].clone();
-    let summary = policy.summary(&path, &first_kept_entry_id, &dropped, previous_summary.as_deref());
+    let summary = policy.summary(session, &first_kept_entry_id, &dropped, previous_summary.as_deref())?;
     let tokens_before = policy.tokens(messages);
     session.append_compaction(NewCompaction {
         summary: summary.clone(),
@@ -152,9 +170,9 @@ pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: 
     })
 }
 
-/// The summary of the last compaction entry on the path, if any.
-fn last_summary(path: &[Entry]) -> Option<String> {
-    path.iter().rev().find_map(|e| match e {
+/// The summary of the last compaction entry of `branch` (the context's entries, which hold the last compaction), if any.
+fn last_summary(branch: &[Entry]) -> Option<String> {
+    branch.iter().rev().find_map(|e| match e {
         Entry::Compaction(c) => Some(c.summary.clone()),
         _ => None,
     })
@@ -165,22 +183,27 @@ fn last_summary(path: &[Entry]) -> Option<String> {
 /// compaction, as `build_context` selects them. Listing the kept range before the compaction paired every kept message
 /// with an entry `1 + system` places later, so a second compaction recorded the entry after the user message it cut
 /// at (a `toolResult` whose call was dropped, which Anthropic refuses on every later request).
-fn context_entry_ids(path: &[Entry]) -> Result<Vec<String>> {
-    let last = path.iter().rposition(|e| matches!(e, Entry::Compaction(_)));
+///
+/// `branch` is the path from the context's start (see `Session::context_start`): when the kept range is on the path it
+/// starts the branch, so the search for it stays inside the branch.
+fn context_entry_ids(branch: &[Entry]) -> Result<Vec<String>> {
+    let last = branch.iter().rposition(|e| matches!(e, Entry::Compaction(_)));
     let mut ids = Vec::new();
     let Some(c) = last else {
-        ids.extend(path.iter().flat_map(|e| contributes(e, false)));
+        ids.extend(branch.iter().flat_map(|e| contributes(e, false)));
         return Ok(ids);
     };
-    let Entry::Compaction(compaction) = &path[c] else {
+    let Entry::Compaction(compaction) = &branch[c] else {
         return Err(Error::Session("compaction: entry kind changed".into()));
     };
-    let kept_start = path[..c].iter().position(|e| e.id() == compaction.first_kept_entry_id);
-    ids.extend(contributes(&path[c], false));
+    let kept_start = branch[..c]
+        .iter()
+        .position(|e| e.id() == compaction.first_kept_entry_id);
+    ids.extend(contributes(&branch[c], false));
     if let Some(start) = kept_start {
-        ids.extend(path[start..c].iter().flat_map(|e| contributes(e, true)));
+        ids.extend(branch[start..c].iter().flat_map(|e| contributes(e, true)));
     }
-    ids.extend(path[c + 1..].iter().flat_map(|e| contributes(e, false)));
+    ids.extend(branch[c + 1..].iter().flat_map(|e| contributes(e, false)));
     Ok(ids)
 }
 
@@ -200,29 +223,15 @@ fn contributes(entry: &Entry, kept: bool) -> Vec<String> {
     }
 }
 
-/// `#N` ref of each entry id in the session file, `None` for an entry outside the ref space; the last occurrence of
-/// an id wins.
-///
-/// The refs are Node pi-vcc's (`spidair_compact::counted_entry`): the position among the session's message entries,
-/// counted over the whole file so that abandoned branches and earlier compaction windows keep their numbers. A
-/// summary written here cites the same entry a pi-vcc summary of the same file would.
-fn refs_by_id(path: &Path) -> Result<HashMap<String, Option<u64>>> {
-    let text = std::fs::read_to_string(path)?;
-    let mut refs = HashMap::new();
-    let mut next = 0;
-    for line in text.lines().skip(1) {
-        let value: serde_json::Value = serde_json::from_str(line)?;
-        let Some(id) = value.get("id").and_then(serde_json::Value::as_str) else {
-            next += u64::from(spidair_compact::counted_entry(&value));
-            continue;
-        };
-        let n = spidair_compact::counted_entry(&value).then(|| {
-            next += 1;
-            next - 1
-        });
-        refs.insert(id.to_owned(), n);
-    }
-    Ok(refs)
+/// The `#N` ref of each entry id of `branch` (see `Session::path_refs_from`, which gives them in the same order). A summary
+/// written here cites the same entry a pi-vcc summary of the same file would: the refs are Node pi-vcc's
+/// (`spidair_compact::counted_entry`), the position among the session's message entries counted over the whole file.
+fn branch_refs(branch: &[Entry], refs: Vec<Option<u64>>) -> HashMap<String, Option<u64>> {
+    branch
+        .iter()
+        .zip(refs)
+        .map(|(entry, n)| (entry.id().to_owned(), n))
+        .collect()
 }
 
 /// The compaction sources of `messages`: each message with its entry's `#N` ref.
@@ -245,13 +254,14 @@ fn sources<'a>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use clap::Parser;
     use spidair::config::{AgentDir, CompactionSettings, Config, Env};
     use spidair_agent::Compaction;
-    use spidair_session::{Entry, Session};
+    use spidair_session::{Entry, Session, entries_loaded_on_this_thread};
     use spidair_types::{
         AssistantMessage, CancelToken, ContentBlock, Message, Model, ToolCall, ToolResultMessage, UserMessage,
     };
@@ -285,20 +295,35 @@ pub(crate) mod tests {
     pub(crate) fn big_session(dir: &Path) -> Session {
         let mut session = Session::create(dir, Path::new("/work")).expect("create");
         for i in 0..6 {
-            let message = if i % 2 == 0 {
-                Message::User(UserMessage::new(format!("{i} {}", "u".repeat(BIG))))
-            } else {
-                Message::Assistant(AssistantMessage {
-                    content: vec![ContentBlock::text(format!("{i} {}", "a".repeat(BIG)))],
-                    api: "anthropic-messages".into(),
-                    provider: "anth".into(),
-                    model: "claude-test".into(),
-                    ..AssistantMessage::default()
-                })
-            };
-            session.append_message(message).expect("append");
+            session.append_message(numbered(i)).expect("append");
         }
         session
+    }
+
+    /// Message `i` of [`big_session`]: alternating user and assistant text, `i` then `BIG` characters.
+    fn numbered(i: usize) -> Message {
+        if i.is_multiple_of(2) {
+            Message::User(UserMessage::new(format!("{i} {}", "u".repeat(BIG))))
+        } else {
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text(format!("{i} {}", "a".repeat(BIG)))],
+                api: "anthropic-messages".into(),
+                provider: "anth".into(),
+                model: "claude-test".into(),
+                ..AssistantMessage::default()
+            })
+        }
+    }
+
+    /// An assistant message with `content` from the test model.
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "anthropic-messages".into(),
+            provider: "anth".into(),
+            model: "claude-test".into(),
+            ..AssistantMessage::default()
+        })
     }
 
     pub(crate) fn compaction_count(path: &Path) -> usize {
@@ -359,15 +384,6 @@ pub(crate) mod tests {
     /// Appends `turns` tool turns numbered from `from`: a user message, an assistant tool call, its result and a short
     /// answer. The user message and the result are about 3k tokens each, so the 22k kept tail spans several turns.
     fn tool_turns(session: &mut Session, from: usize, turns: usize) {
-        let assistant = |content: Vec<ContentBlock>| {
-            Message::Assistant(AssistantMessage {
-                content,
-                api: "anthropic-messages".into(),
-                provider: "anth".into(),
-                model: "claude-test".into(),
-                ..AssistantMessage::default()
-            })
-        };
         for i in from..from + turns {
             let id = format!("call-{i}");
             let messages = [
@@ -391,6 +407,56 @@ pub(crate) mod tests {
         }
     }
 
+    /// One prompt, then `calls` tool calls with results of about 3k tokens each, then an answer: a run with a single
+    /// user message.
+    fn tool_loop(session: &mut Session, calls: usize) {
+        session
+            .append_message(Message::User(UserMessage::new(format!("go {}", "u".repeat(12_000)))))
+            .expect("append");
+        for i in 0..calls {
+            let id = format!("call-{i}");
+            session
+                .append_message(assistant(vec![ContentBlock::ToolCall(ToolCall::new(
+                    &id,
+                    "read",
+                    serde_json::json!({"path": "a"}),
+                ))]))
+                .expect("append");
+            session
+                .append_message(Message::ToolResult(ToolResultMessage {
+                    tool_call_id: id,
+                    tool_name: "read".into(),
+                    content: vec![ContentBlock::text(format!("{i} {}", "r".repeat(12_000)))],
+                    ..ToolResultMessage::default()
+                }))
+                .expect("append");
+        }
+        session
+            .append_message(assistant(vec![ContentBlock::text("done")]))
+            .expect("append");
+    }
+
+    /// Every tool result in `context` answers a call in `context` (Anthropic refuses an orphan result on every request).
+    fn assert_every_result_has_its_call(context: &[Message], round: usize) {
+        let calls: Vec<&str> = context
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(a.tool_calls().map(|c| c.id.as_str()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for m in context {
+            if let Message::ToolResult(r) = m {
+                assert!(
+                    calls.contains(&r.tool_call_id.as_str()),
+                    "round {round}: the result of {} lost its call",
+                    r.tool_call_id
+                );
+            }
+        }
+    }
+
     /// Compacts `session` and checks the result: the first kept entry is a user message (the one the cut chose), and
     /// every tool result in the new context answers a call that is still in it.
     fn compact_and_check(session: &mut Session, round: usize) {
@@ -408,23 +474,7 @@ pub(crate) mod tests {
             "round {round}: the first kept entry is the user message the cut chose, got {entry:?}"
         );
         let context = session.build_context().expect("context").messages;
-        let calls: Vec<&str> = context
-            .iter()
-            .filter_map(|m| match m {
-                Message::Assistant(a) => Some(a.tool_calls().map(|c| c.id.as_str()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        for m in &context {
-            if let Message::ToolResult(r) = m {
-                assert!(
-                    calls.contains(&r.tool_call_id.as_str()),
-                    "round {round}: the result of {} lost its call",
-                    r.tool_call_id
-                );
-            }
-        }
+        assert_every_result_has_its_call(&context, round);
     }
 
     #[test]
@@ -445,7 +495,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_summary_cites_the_refs_recall_opens() {
-        // `#N` counts message entries only, as Node's pi-vcc numbers them (`refs_by_id`): the model change before the
+        // `#N` counts message entries only, as Node's pi-vcc numbers them (`Session::path_refs_from`): the model change before the
         // conversation takes no number, so the first message is `#0`, not line 1. A summary citing line numbers would
         // send a recall (Node's or this engine's) to the wrong entry.
         let dir = tempfile::tempdir().expect("temp dir");
@@ -514,6 +564,128 @@ pub(crate) mod tests {
         let before = std::fs::read(&path).expect("read");
         let err = compact_session(&mut session, &messages).expect_err("nothing to drop");
         assert_eq!(err.to_string(), "session: Nothing to compact (session too small)");
+        assert_eq!(std::fs::read(&path).expect("read"), before, "no line written");
+    }
+
+    #[test]
+    fn compaction_reads_a_session_with_garbage_lines() {
+        // A crash or a second writer can leave blank, torn or non-UTF-8 lines in the file; the session skips them on
+        // open. The refs of the entries must still be the positions Recall opens, and compaction must not fail.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let session = big_session(dir.path());
+        let path = session.path().to_owned();
+        drop(session);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open for append");
+        file.write_all(b"not json\n\n{\"type\":\"message\",\"id\":\"tor\xff\xfe\n{\"type\":\"message\",\"id\":\"cut")
+            .expect("garbage");
+        drop(file);
+        let mut session = Session::open(&path).expect("reopen");
+        for i in 6..8 {
+            session.append_message(numbered(i)).expect("append");
+        }
+
+        let refs = session.path_refs_from(0);
+        let index = spidair_compact::RecallIndex::open(&path).expect("index");
+        assert_eq!(index.ref_count(), 8);
+        for (n, (entry, cited)) in session.path_entries().expect("path").iter().zip(refs).enumerate() {
+            assert_eq!(cited, Some(n as u64), "the ref of {}", entry.id());
+            let rendered = index.entry(n as u64).expect("entry").expect("content");
+            let marker = if n.is_multiple_of(2) { "u" } else { "a" };
+            assert!(
+                rendered.contains(&format!("{n} {}", marker.repeat(20))),
+                "#{n} is entry {n}"
+            );
+        }
+
+        let messages = session.build_context().expect("context").messages;
+        compact_session(&mut session, &messages).expect("compaction past the garbage lines");
+        assert_eq!(compaction_count(&path), 1);
+    }
+
+    /// A session with a compaction and one turn after it, plus `abandoned` messages of 20k characters on a branch off the
+    /// path: the same path and context for any `abandoned`, a bigger file.
+    fn compacted_with_abandoned_branch(dir: &Path, abandoned: usize) -> Session {
+        let mut session = Session::create(dir, Path::new("/work")).expect("create");
+        tool_turns(&mut session, 0, 12);
+        let messages = session.build_context().expect("context").messages;
+        compact_session(&mut session, &messages).expect("first compaction");
+        tool_turns(&mut session, 12, 1);
+        let leaf = session.leaf_id().expect("leaf").to_owned();
+        let root = session.path_entries().expect("path")[0].id().to_owned();
+        session.branch(&root).expect("branch");
+        for _ in 0..abandoned {
+            session
+                .append_message(Message::User(UserMessage::new("x".repeat(20_000))))
+                .expect("append");
+        }
+        session.branch(&leaf).expect("back on the path");
+        session
+    }
+
+    #[test]
+    fn compaction_reads_the_context_window_not_the_file() {
+        // The same path and context in a small file and in one with 300 abandoned messages (about 6 MB): the compaction
+        // parses the same entries, fewer than the path holds (the entries before the context are not read), and writes
+        // the same summary (the abandoned messages are after the context, so the context's refs do not move).
+        let small_dir = tempfile::tempdir().expect("temp dir");
+        let large_dir = tempfile::tempdir().expect("temp dir");
+        let mut small = compacted_with_abandoned_branch(small_dir.path(), 0);
+        let mut large = compacted_with_abandoned_branch(large_dir.path(), 300);
+        let small_size = std::fs::metadata(small.path()).expect("metadata").len();
+        let large_size = std::fs::metadata(large.path()).expect("metadata").len();
+        assert!(large_size >= 5 * small_size, "{small_size} and {large_size} bytes");
+        let (small_summary, small_read, small_window) = compact_measured(&mut small);
+        let (large_summary, large_read, _) = compact_measured(&mut large);
+        assert_eq!(large_summary, small_summary);
+        assert_eq!(large_read, small_read, "the same entries are read from either file");
+        // The context is read three times (the branch, the append's context, the outcome's context): no pass over the
+        // path before the context.
+        assert!(
+            small_read <= 3 * small_window,
+            "the compaction read {small_read} entries for a context window of {small_window}"
+        );
+    }
+
+    /// Compacts the context of `session` once more; returns the summary, the entries the compaction parsed and the
+    /// context window (the path entries from the context's start).
+    fn compact_measured(session: &mut Session) -> (String, u64, u64) {
+        tool_turns(session, 13, 1);
+        let messages = session.build_context().expect("context").messages;
+        let window = session.path_entries().expect("path").len() - session.context_start();
+        let before = entries_loaded_on_this_thread();
+        let outcome = compact_session(session, &messages).expect("compaction");
+        (outcome.summary, entries_loaded_on_this_thread() - before, window as u64)
+    }
+
+    #[test]
+    fn one_prompt_tool_loop_compacts_and_keeps_each_call_with_its_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
+        tool_loop(&mut session, 40);
+        let messages = session.build_context().expect("context").messages;
+        let outcome = compact_session(&mut session, &messages).expect("a one-prompt run compacts");
+        assert!(outcome.messages.len() < messages.len(), "the context shrinks");
+        assert_every_result_has_its_call(&outcome.messages, 1);
+        assert_eq!(compaction_count(session.path()), 1);
+    }
+
+    #[test]
+    fn compacting_again_with_no_new_prompt_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
+        tool_loop(&mut session, 40);
+        let messages = session.build_context().expect("context").messages;
+        compact_session(&mut session, &messages).expect("first compaction");
+        let path = session.path().to_owned();
+        let before = std::fs::read(&path).expect("read");
+        let messages = session.build_context().expect("context").messages;
+        assert!(
+            compact_session(&mut session, &messages).is_err(),
+            "the second cut drops nothing new"
+        );
         assert_eq!(std::fs::read(&path).expect("read"), before, "no line written");
     }
 

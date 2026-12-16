@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, log_line,
-    run_aborted,
+    AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Provider, Result, ThinkingLevel, Tool, UserMessage,
+    log_line, run_aborted,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::compaction::CompactOutcome;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, JobDelivered};
 use crate::events::{AgentEvents, Envelope};
 use crate::jobs::{JobEntry, JobInfo, JobStatus};
 use crate::lazy;
@@ -28,6 +28,9 @@ pub(crate) struct State {
     steering: VecDeque<Message>,
     /// True while the steering queue holds a message: what a waiting tool call hears (see [`Agent::preempt_flag`]).
     steering_waiting: watch::Sender<bool>,
+    /// True while any operator message is queued (a steer, a follow-up or a prompt sent during the run): what a tool
+    /// that waits for the operator hears (see [`Agent::input_flag`]).
+    input_waiting: watch::Sender<bool>,
     follow_up: VecDeque<Message>,
     /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).
     riders: Vec<Message>,
@@ -83,6 +86,8 @@ impl State {
     /// messages have text here. Also sets the steering-waiting flag of the running tool calls.
     pub(crate) fn emit_queues(&mut self) {
         self.steering_waiting.send_replace(!self.steering.is_empty());
+        self.input_waiting
+            .send_replace(!self.steering.is_empty() || !self.follow_up.is_empty());
         let texts = |queue: &VecDeque<Message>| -> Vec<String> {
             queue
                 .iter()
@@ -140,6 +145,7 @@ impl Agent {
             steering: VecDeque::new(),
             riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
+            input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
             deliveries: Vec::new(),
             run: None,
@@ -265,6 +271,12 @@ impl Agent {
     /// steer is queued while a run is active; the queue is drained at the next batch boundary.
     pub(crate) fn preempt_flag(&self) -> watch::Receiver<bool> {
         self.lock().steering_waiting.subscribe()
+    }
+
+    /// The input flag of the running tool calls: set while any operator message is queued, a steer or a follow-up or a
+    /// prompt sent during the run. A tool that waits for the operator (an MCP sign-in) hands control back on it.
+    pub(crate) fn input_flag(&self) -> watch::Receiver<bool> {
+        self.lock().input_waiting.subscribe()
     }
 
     /// Starts a run with `message` and returns when the agent is idle again (see [`Agent::start`]).
@@ -440,6 +452,43 @@ impl Agent {
     /// `true`.
     pub fn is_idle(&self) -> bool {
         !*self.inner.busy.borrow()
+    }
+
+    /// Esc: aborts the run and, once it has ended, sends the queued messages (steering, then follow-ups) as the message of
+    /// a new run. Returns false when the run did not end within `within`: nothing is sent and the queued messages stay
+    /// queued. `build` makes the message from the joined texts.
+    pub async fn abort_and_send_queued(&self, within: Duration, build: impl FnOnce(String) -> UserMessage) -> bool {
+        self.abort();
+        if tokio::time::timeout(within, self.wait_idle()).await.is_err() {
+            return false;
+        }
+        self.send_queued(build)
+    }
+
+    /// Sends the queued user messages as one message of a new run, when no run is active. The queues are emptied in the
+    /// same step that starts the run, so a message is never dropped. False when a run is active or the agent is shut down.
+    fn send_queued(&self, build: impl FnOnce(String) -> UserMessage) -> bool {
+        let mut st = self.lock();
+        if st.run.is_some() || st.shut_down {
+            return false;
+        }
+        let steering = std::mem::take(&mut st.steering);
+        let follow_up = std::mem::take(&mut st.follow_up);
+        let texts: Vec<String> = steering
+            .into_iter()
+            .chain(follow_up)
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect();
+        if texts.is_empty() {
+            return true;
+        }
+        st.emit_queues();
+        let message: Message = build(texts.join("\n\n")).into();
+        self.start_run(&mut st, vec![message]);
+        true
     }
 
     /// Drops the queued steering and follow-up messages and returns their texts, in queue order (Pi's `clearQueue`).
@@ -651,6 +700,12 @@ impl Agent {
         self.lock().cfg.session_id = id;
     }
 
+    /// Sets the hook told each background job whose result reaches the conversation (see [`JobDelivered`]). It runs
+    /// under the agent's lock when a `job` call returns a result, so it must not call the agent.
+    pub fn set_job_delivered(&self, hook: Option<JobDelivered>) {
+        self.lock().cfg.job_delivered = hook;
+    }
+
     /// Runs the tools in `cwd` from the next tool batch on: the folder a session of another folder moves the run to.
     pub fn set_cwd(&self, cwd: impl Into<std::path::PathBuf>) {
         self.lock().cfg.cwd = cwd.into();
@@ -686,6 +741,7 @@ impl Agent {
             st.steering.clear();
             st.riders.clear();
             st.steering_waiting.send_replace(false);
+            st.input_waiting.send_replace(false);
             st.follow_up.clear();
             usage_wait::drop_pending(&mut st);
             if let Some(run) = &st.run {

@@ -311,15 +311,18 @@ async fn a_session_crosses_the_threshold_compacts_recalls_and_resumes_in_pi() {
     // The question: the model calls recall, then answers. (3) and (4) are checked on the requests.
     rpc.prompt("p4", QUESTION);
 
-    // (2b) a manual compaction over RPC persists a second entry (it summarises the previous summary too).
+    // (2b) a manual compaction over RPC has nothing beyond the kept tail to drop: it is refused and writes no entry.
     rpc.send(&json!({"id": "c1", "type": "compact"}));
     let compact = rpc.response("c1");
-    assert_eq!(compact["success"], true, "manual compact: {compact}");
-    assert!(compact["data"]["summary"].as_str().unwrap().contains(FACT));
+    assert_eq!(compact["success"], false, "manual compact: {compact}");
+    assert!(
+        compact["error"].as_str().unwrap().contains("Nothing to compact"),
+        "manual compact: {compact}"
+    );
     rpc.finish();
 
     let all = compactions(&path);
-    assert_eq!(all.len(), 2, "one automatic and one manual compaction entry");
+    assert_eq!(all.len(), 1, "only the automatic compaction entry");
     let kinds: Vec<String> = entry_kinds(&path).into_iter().map(|(k, _)| k).collect();
     eprintln!("session entry types: {}", kinds.join(" "));
 
