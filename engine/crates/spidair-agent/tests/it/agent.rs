@@ -8,7 +8,9 @@ use common::{
     Mock, Reply, agent, call, calls, drain, kind, last_assistant, result_of, result_text, roles, text, until,
 };
 use serde_json::json;
-use spidair_agent::{Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, job_tool};
+use spidair_agent::{
+    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered, job_tool,
+};
 use spidair_types::{
     AgentEvent, BoxFuture, CancelToken, Error, Job, Message, Result, StopReason, StreamRequest, ThinkingLevel, Tool,
     ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
@@ -334,6 +336,24 @@ async fn job_result_starts_a_new_run_when_idle() {
         roles(&agent.messages()),
         ["user", "assistant", "toolResult", "assistant", "custom", "assistant"]
     );
+}
+
+#[tokio::test]
+async fn a_recovered_job_result_is_sent_once_and_its_job_is_told() {
+    // A result an earlier process never delivered starts a run. The job hears of it when the message enters the
+    // conversation, and the first request carries the result once.
+    let mock = Mock::new(vec![text("noted")]);
+    let agent = agent(&mock);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    agent.set_job_delivered(Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned()))));
+    deliver_recovered(&agent, "run-old", "subagent", &ToolOutput::text("the report"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 1);
+    let sent: String = mock.request(0).messages.iter().map(said).collect();
+    assert_eq!(sent.matches("the report").count(), 1, "{sent}");
+    assert_eq!(*told.lock().unwrap(), ["run-old"]);
+    assert_eq!(roles(&agent.messages()), ["custom", "assistant"]);
 }
 
 #[tokio::test]

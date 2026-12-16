@@ -222,7 +222,7 @@ impl App {
                 notify: Some(stderr_notifier()),
             },
         )?;
-        subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
+        subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);

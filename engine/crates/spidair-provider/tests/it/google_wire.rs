@@ -291,13 +291,41 @@ async fn a_function_response_does_not_join_a_user_text_message() {
     .await;
     let m = gemini(&mock.url, "gemini-3-flash-preview");
     let mut req = request(&m);
+    // Two panes: the other pane's user text closed the call, and this pane's result comes after it.
+    req.messages
+        .push(calls_turn(&m, vec![ToolCall::new("c9", "read", json!({}))]).into());
+    req.messages.push(UserMessage::new("from the other pane").into());
+    req.messages
+        .push(result("c9", "read", vec![ContentBlock::text("late")]).into());
+    collect(provider(&m).as_ref(), req).await;
+    let contents = mock.seen()[0].body["contents"].clone();
+    assert_eq!(contents.as_array().unwrap().len(), 4, "{contents}");
+    assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "c9");
+    assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 1, "{contents}");
+    assert_eq!(
+        contents[3],
+        json!({"role": "user", "parts": [{"text": "from the other pane"}]})
+    );
+}
+
+#[tokio::test]
+async fn a_result_without_its_call_is_sent_as_user_text_not_as_a_function_response() {
+    let mock = Mock::start(vec![Reply::Sse(vec![
+        chunk(&json!([{"text": "x"}])),
+        finish("STOP", &usage()),
+    ])])
+    .await;
+    let m = gemini(&mock.url, "gemini-3-flash-preview");
+    let mut req = request(&m);
     req.messages
         .push(result("c9", "read", vec![ContentBlock::text("late")]).into());
     collect(provider(&m).as_ref(), req).await;
     let contents = mock.seen()[0].body["contents"].clone();
     assert_eq!(contents.as_array().unwrap().len(), 2, "{contents}");
     assert_eq!(contents[0], json!({"role": "user", "parts": [{"text": "hi"}]}));
-    assert_eq!(contents[1]["parts"][0]["functionResponse"]["id"], "c9");
+    assert_eq!(contents[1]["role"], "user");
+    assert!(!contents.to_string().contains("functionResponse"), "{contents}");
+    assert!(contents[1].to_string().contains("late"), "{contents}");
 }
 
 #[tokio::test]

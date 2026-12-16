@@ -459,6 +459,36 @@ async fn idle_program_is_stopped_and_started_again_on_demand() {
     p.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_program_silent_after_accepting_a_stream_ends_it_as_a_retryable_stall() {
+    need_node!();
+    let dir = Scratch::new();
+    let mut spec = fake("fake", &dir);
+    spec.idle_timeout = Duration::from_millis(500);
+    let p = ExternalProvider::new(spec);
+    let events = run(&p, prompt("fake", "silent")).await;
+    assert_eq!(terminals(&events), 1, "{events:?}");
+    match events.last() {
+        Some(AssistantEvent::Error {
+            reason,
+            message,
+            retryable,
+        }) => {
+            assert_eq!(*reason, StopReason::Error);
+            assert!(retryable, "a stall may be sent again");
+            let text = message.error_message.clone().unwrap_or_default();
+            assert!(text.contains("stalled"), "{text}");
+        }
+        other => panic!("expected the stall to end the stream, got {other:?}"),
+    }
+    let log = dir.file("received.log");
+    wait_until("the cancel line", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l.starts_with("cancel s")))
+    })
+    .await;
+    p.shutdown().await;
+}
+
 /// A login UI that answers from a script and records what it was asked.
 struct Script {
     answers: Mutex<VecDeque<Option<String>>>,

@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::hook::ToolHook;
-use crate::jobs::{self, JobTool};
+use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
 use crate::usage_wait;
 
@@ -24,6 +24,26 @@ pub(crate) async fn run(agent: Agent, initial: Vec<Message>, cancel: CancelToken
     usage_wait::after_run(&agent, limit);
 }
 
+/// Starts a turn: its `pending` messages join the conversation (and `added`), then the job hook hears of each job result
+/// among them, outside the lock.
+fn enter_turn(agent: &Agent, pending: &mut Vec<Message>, added: &mut Vec<Message>) {
+    let (delivered, job_delivered) = agent.with(|st| {
+        st.emit(&AgentEvent::TurnStart);
+        let mut delivered = Vec::new();
+        for message in pending.drain(..) {
+            delivered.extend(job_result_id(&message).map(str::to_owned));
+            st.add_message(message.clone());
+            added.push(message);
+        }
+        (delivered, st.cfg.job_delivered.clone())
+    });
+    if let Some(hook) = job_delivered {
+        for id in &delivered {
+            hook(id);
+        }
+    }
+}
+
 /// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
 async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
     agent.with(|st| st.emit(&AgentEvent::AgentStart));
@@ -32,13 +52,7 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
     let mut turn = 0;
     loop {
         turn += 1;
-        agent.with(|st| {
-            st.emit(&AgentEvent::TurnStart);
-            for message in pending.drain(..) {
-                st.add_message(message.clone());
-                added.push(message);
-            }
-        });
+        enter_turn(&agent, &mut pending, &mut added);
         // The hook hears of the turn here, in order with its calls; the TurnStart event above reaches subscribers
         // asynchronously and is not a reliable boundary for a hook's per-turn state.
         if let Some(hook) = agent.with(|st| st.cfg.tool_hook.clone()) {
@@ -211,6 +225,11 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             tools,
             thinking: cfg.thinking,
             max_tokens: cfg.max_tokens,
+            overflow_recovery: !st.overflow_retried
+                && cfg
+                    .compaction
+                    .as_ref()
+                    .is_some_and(|c| c.recovers_overflow() && c.overflow_retry(&cfg.model)),
             session_id: cfg.session_id.clone(),
             tool_loads: cfg.tool_loads.clone(),
             ..StreamRequest::new(cfg.model.clone())

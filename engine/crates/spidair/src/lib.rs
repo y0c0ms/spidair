@@ -148,6 +148,7 @@ mod skills;
 mod subagents;
 mod swarm_tool;
 mod usage_host;
+mod usage_tool;
 mod wiring;
 
 use std::ffi::OsString;

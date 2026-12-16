@@ -60,6 +60,15 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'binary_id(spidair::it) & test(/^chaos_pty::chaos_storm_all_sizes$/)'
 slow-timeout = { period = "60s", terminate-after = 30 }
 
+# The big-session tests on the Windows runner: night_sessions_truncate (a session cut at every byte) and resume_load (a big
+# session's first frame, its history, its todo list). They take 23-35 s on the Windows runner against the 60 s limit of the
+# default below, and in CI partition 1 (of `count:N/3`, so their neighbours in a partition move with the test count) they
+# went past 60 s. This is a timeout change, not a speed-up: the limit is 180 s (3 periods). It applies on every platform
+# (nextest's platform key is not checked on Linux, so it is not used); a hang still fails at 180 s.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & (test(/^night_sessions_truncate::/) | test(/^resume_load::/))'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1 }
 

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::Auth;
 use crate::cache::Control;
 use crate::convert::{
-    MIN_ANSWER_TOKENS, clamp_level, clamp_to_context, compat_bool, compat_str, mapped_level, parse_arguments, safe_id,
+    MIN_ANSWER_TOKENS, clamp_level, compat_bool, compat_str, mapped_level, output_limit, parse_arguments, safe_id,
     short_hash, thinking_budget,
 };
 use crate::http::{Cx, Handler, HttpRequest};
@@ -226,7 +226,7 @@ fn build(
     if c.store {
         body.insert("store".into(), json!(false));
     }
-    let max = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens));
+    let max = output_limit(req, req.max_tokens.unwrap_or(model.max_tokens))?;
     body.insert(c.max_tokens_field.clone(), json!(max));
     if let Some(t) = req.temperature {
         body.insert("temperature".into(), json!(t));

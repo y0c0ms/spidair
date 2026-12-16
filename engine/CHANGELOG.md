@@ -8,6 +8,25 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-16
+- guard: a command on Windows that names a path with backslashes (`C:\Users\x\.env`) is read as that path, so its secret files and directories are checked and learned as on Unix (guard-windows-paths)
+- security: four of gitleaks' vendored sample lines that GitHub push protection reads as tokens are replaced by a note, so branch exports can reach the public CI again (gitleaks-samples-public)
+- security: the CI secret scan allows the guard's vendored gitleaks false-positive samples and rule file (test data), so the published tree scans clean again (gitleaks-fixture-allow)
+- secrets: the values of a `.env` or credential file in a directory the agent works in or names (a `cd`, a path in a command, a `read` path) are hidden from tool results, in every form the guard knows (raw, base64, hex, reversed, spaced), also when the agent reads them through a run-time file name, and a secret file a blocked call names is learned too (guard-learn-referenced)
+- session: a tool result with no call before it (an imported session, or two panes that wrote one file) is sent to the model as text, not as a tool result, so Anthropic, OpenAI and Gemini no longer refuse the next request with a 400 (engine/session-durability)
+- session: a user or assistant message is on disk before the next step shows it, and a new session's name is synced to its folder, so a power cut keeps them; the sync costs about 3 ms per user prompt and per model reply (engine/session-durability)
+- resume: `/resume` reads the session before it moves the run into the session's folder, so a session that cannot be read leaves the run where it was (engine/session-durability)
+- session: an old session file (format v1 or v2) is upgraded through a synced temp file, so a kill during the upgrade leaves the file whole (engine/session-durability)
+- resume: a session whose chain does not reach its first entry says how many entries are left out of the conversation (engine/session-durability)
+- session: opening a session that another spidair process has open says so once and suggests `/clone`; both still write to it (engine/session-durability)
+- secrets: a value a `.env` gains mid-session, and its base64, hex, reversed and spaced forms, is hidden from the next tool result the model gets; provider token formats (gitleaks rules, a Discord bot token) and a PEM key with altered armor are hidden; `curl`/`wget`/`nc`/`scp`/`rsync` uploads of a file named at run time are blocked (guard-leak-hardening)
+- resume: a tool result that arrives after another pane's message is paired with its call (the call's error placeholder is replaced in place), and a result with no call at all is sent as user text (not dropped); the provider no longer sends a request the API refuses with 400 for such a session (provider-tool-order)
+- compaction: a session file with a blank, torn or non-UTF-8 line still compacts (the lines are skipped as the session skips them); a run with one prompt and a long tool loop can be compacted (the cut lands on an assistant message, keeping each call with its result); a compaction that would drop nothing is refused instead of written (engine/compaction-durable)
+- subagents: a background run that finished before its result reached the conversation, when the engine stopped or crashed, is delivered to its session at the next start, once, as its job result; before, the result was lost and the run was listed nowhere (runtime-delivery)
+- provider: a headless run whose input leaves the context window no room for a 4096-token answer is not sent with a shrinking limit: the guard compacts the conversation and retries it once, as for any context overflow (engine/provider-overflow)
+- tools: `usage` tool shows the model the same provider quota report as `/usage` (windows, percentages, reset times) and tells it to relay that to the user, so it can plan scheduled work around resets (usage-tool)
+- provider: a model or external program that goes silent ends the request as a stall after the idle limit (five minutes by default): an external program that accepts a request and says nothing is stopped with a retryable error instead of hanging until Esc, and a model stream of only keep-alive comments or pings is no longer kept open forever (provider-idle)
+
 ## 2026-12-15
 - release: version 0.2.8 (windows: a multi-line paste in a ConPTY is one editor buffer: the line feed is an Enter with Control, so the paste was submitted line by line; a blank line in an LF paste is kept; #33)
 - release: version 0.2.7 (windows: a multi-line paste is one editor buffer when the console sends its bracketed-paste markers as keys (herdr, ConPTY), and a CRLF is one newline; #33)

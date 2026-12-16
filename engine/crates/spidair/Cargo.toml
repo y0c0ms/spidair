@@ -78,6 +78,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+base64.workspace = true
 ratatui.workspace = true
 wiremock.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process"] }

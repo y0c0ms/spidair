@@ -119,6 +119,10 @@ impl Compaction for ForgetAfterCompaction {
         self.inner.overflow_retry(model)
     }
 
+    fn recovers_overflow(&self) -> bool {
+        self.inner.recovers_overflow()
+    }
+
     // Both must be forwarded: the trait defaults would drop the headless guard's per-response check and its count.
     fn checks_each_response(&self) -> bool {
         self.inner.checks_each_response()

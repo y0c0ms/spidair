@@ -76,6 +76,10 @@ impl Compaction for HeadlessCompaction {
         overflow_retry_allowed(&self.settings, model)
     }
 
+    fn recovers_overflow(&self) -> bool {
+        true
+    }
+
     fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
         Box::pin(async move {
             if cancel.is_cancelled() {
