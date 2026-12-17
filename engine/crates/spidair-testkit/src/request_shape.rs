@@ -44,7 +44,7 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
         Value::Array(blocks) => blocks.is_empty(),
         _ => true,
     };
-    if empty && !(last && role == "assistant") && !is_directive_only(turn) {
+    if empty && !(last && role == "assistant") {
         return Err(format!(
             "messages.{i}.content: all messages must have non-empty content except for the optional final assistant message"
         ));
@@ -64,13 +64,13 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
 }
 
 /// A mid-conversation text system turn (a tool change) is valid only between a user turn (or an assistant turn that ends
-/// in a server tool result) and an assistant turn, or at the very end of the array. The API's own texts: "role 'system'
-/// must follow a 'user' message or an 'assistant' message ending in a server tool result" and "role 'system' must precede
-/// an 'assistant' message or end the array". The engine never produces a server tool result, so the second form is accepted
-/// only when the body carries one. The directive-only form (`content: []` with `output_config`) is accepted at any position.
+/// in a server tool result) and an assistant turn, or at the very end of the array. The first rule is the API's live 400
+/// text ("role 'system' must follow a 'user' message or an 'assistant' message ending in a server tool result"). The second
+/// (precede an assistant turn or end the array) is the engine's reading, not seen in a live 400: unverified. The engine never
+/// produces a server tool result, so the second form is accepted only when the body carries one.
 fn check_system_turns(turns: &[Value]) -> Result<(), String> {
     for (i, turn) in turns.iter().enumerate() {
-        if turn["role"] != "system" || is_directive_only(turn) {
+        if turn["role"] != "system" {
             continue;
         }
         let follows = i > 0
@@ -84,16 +84,11 @@ fn check_system_turns(turns: &[Value]) -> Result<(), String> {
         let precedes = turns.get(i + 1).is_none_or(|next| next["role"] == "assistant");
         if !precedes {
             return Err(format!(
-                "messages.{i}: role 'system' must precede an 'assistant' message or end the array; the directive-only form (content: [] with output_config) is accepted at any position"
+                "messages.{i}: role 'system' must precede an 'assistant' message or end the array"
             ));
         }
     }
     Ok(())
-}
-
-/// The directive-only form of a system turn: no content, and an `output_config`. The API takes it at any position.
-fn is_directive_only(turn: &Value) -> bool {
-    turn["content"].as_array().is_some_and(Vec::is_empty) && turn.get("output_config").is_some()
 }
 
 /// True when the last block of an assistant turn is a server tool result (`web_search_tool_result` and its kin).
@@ -245,7 +240,6 @@ mod tests {
             error.contains("must precede an 'assistant' message or end the array"),
             "{error}"
         );
-        assert!(error.contains("directive-only form"), "{error}");
         let after_tool_results = body(json!([
             {"role": "user", "content": "a"},
             {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
@@ -271,34 +265,6 @@ mod tests {
             {"role": "system", "content": [{"type": "tool_addition"}]},
         ]));
         assert!(check(&run_at_end).is_ok());
-    }
-
-    #[test]
-    fn the_directive_only_form_is_accepted_at_any_position() {
-        // The API's text: "the directive-only form (content: [] with output_config) is accepted at any position".
-        let directive = json!({"role": "system", "content": [], "output_config": {"effort": "high"}});
-        let between_users = body(json!([
-            {"role": "user", "content": "a"},
-            directive,
-            {"role": "user", "content": "c"},
-            {"role": "assistant", "content": "d"},
-        ]));
-        assert!(check(&between_users).is_ok());
-        let after_assistant = body(json!([
-            {"role": "user", "content": "a"},
-            {"role": "assistant", "content": "b"},
-            directive,
-            {"role": "user", "content": "c"},
-        ]));
-        assert!(check(&after_assistant).is_ok());
-        // Without output_config, empty content is not the directive form: the position rules apply.
-        let empty_without_directive = body(json!([
-            {"role": "user", "content": "a"},
-            {"role": "system", "content": []},
-            {"role": "user", "content": "c"},
-            {"role": "assistant", "content": "d"},
-        ]));
-        assert!(check(&empty_without_directive).unwrap_err().contains("messages.1"));
     }
 
     #[test]
@@ -409,6 +375,26 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": "ok"}]},
         ]));
         assert!(check(&orphan).unwrap_err().contains("does not contain tool_use"));
+    }
+
+    #[test]
+    fn a_late_tool_result_is_accepted_only_right_after_its_call() {
+        // Two panes: the other pane's user turn sits between the call and its result, so the call was answered
+        // with a synthetic error result (the request conversion's rule), which the late result replaces in place.
+        let late = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": "from the other pane"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+        ]));
+        assert!(check(&late).unwrap_err().contains("without tool_result"));
+        let in_place = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+            {"role": "user", "content": "from the other pane"},
+        ]));
+        assert!(check(&in_place).is_ok());
     }
 
     #[test]

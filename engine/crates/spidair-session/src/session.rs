@@ -21,10 +21,24 @@ use crate::lock;
 use crate::migrate::migrate_file;
 use crate::session_id::{new_session_id, session_file_name};
 
+/// What a host says when the session it opened is held by another spidair process (another pane). Both write to it, so
+/// their turns can interleave; nothing is refused. `/clone` makes a copy of the session that is one handle's own.
+pub const OPEN_ELSEWHERE_MESSAGE: &str = "This session is open in another pane or spidair: both write to it, so their turns can interleave. /clone makes a copy of it that is yours alone.";
+
 /// What a host says once when a session stops being saved (see [`Session::is_detached`]). The detail of the failure is
 /// logged with it.
 pub const DETACHED_MESSAGE: &str =
     "the session file was deleted or locked by another program; this session is no longer being saved";
+
+/// The entries [`Session::load`] has parsed on the calling thread so far. A test reads the difference over one
+/// operation: the entries that operation reads from the file.
+pub fn entries_loaded_on_this_thread() -> u64 {
+    ENTRIES_LOADED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static ENTRIES_LOADED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// A compaction to append (see [`Session::append_compaction`]).
 #[derive(Debug, Clone, Default)]
@@ -99,6 +113,10 @@ pub struct SessionInfo {
 
 /// An open session: the header and a light index of the entries; entry bodies stay in the file until read.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the handle's file state: each flag is read on its own"
+)]
 pub struct Session {
     path: PathBuf,
     header: SessionHeader,
@@ -120,9 +138,25 @@ pub struct Session {
     /// What the inbox capture remembers between the events of a run (see `inbox`).
     pub(crate) inbox: InboxTracker,
     /// The shared hold on the file while the session is open (see `lock`). `None` until the file exists.
-    hold: Option<File>,
+    hold: Option<lock::Hold>,
     /// A write to the file failed (it was deleted or locked by another program): nothing more is written to it.
     detached: bool,
+    /// Another process held the file when this one opened it (see `is_open_elsewhere`).
+    open_elsewhere: bool,
+    /// The identity of the file this handle indexed (see `same_file`). An append that finds another identity under the name
+    /// means the file was replaced, and the file is indexed again from its start. The handle is held for as long as the
+    /// session is open, so it is also what another program's replace or delete of the file meets.
+    file_id: Option<same_file::Handle>,
+}
+
+/// The identity of the file at `path` (`None` when it cannot be read).
+fn file_id_of(path: &Path) -> Option<same_file::Handle> {
+    same_file::Handle::from_path(path).ok()
+}
+
+/// The identity of the file `file` is open on (`file` itself is not consumed: the handle is made from a duplicate).
+fn file_id_of_open(file: &File) -> std::io::Result<same_file::Handle> {
+    same_file::Handle::from_file(file.try_clone()?)
 }
 
 /// Pi's directory for the sessions of `cwd`: `<agent_dir>/sessions/--<cwd with / \ : as ->--`.
@@ -272,6 +306,8 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: None,
             detached: false,
+            open_elsewhere: false,
+            file_id: None,
         })
     }
 
@@ -291,7 +327,11 @@ impl Session {
             let _ = fs::remove_file(index::index_path(path));
             drop(claim);
         }
+        // Checked before this handle takes its own hold: another process holding the file is a claim refused by it.
+        let open_elsewhere = lock::held_by_another_process(path)?;
         let hold = lock::hold(path)?;
+        // Taken before the file is read: a replacement after this point is seen at the next append.
+        let file_id = file_id_of(path);
         let loaded = index::load(path);
         let exact = loaded.as_ref().is_some_and(|(_, exact)| *exact);
         let (mut header, mut records, mut garbage, mut unknown, from) = match loaded {
@@ -336,6 +376,8 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: Some(hold),
             detached: false,
+            open_elsewhere,
+            file_id,
         };
         if let Some(leaf) = session.leaf_id().filter(|_| !session.leaf_reaches_root()) {
             log_line(&format!(
@@ -451,6 +493,11 @@ impl Session {
             None => true,
             Some(&top) => self.records[top].parent.is_none(),
         }
+    }
+
+    /// Entries of the file that are not on the leaf's path: the ones a broken chain leaves out of the conversation.
+    pub fn entries_off_path(&self) -> usize {
+        self.records.len().saturating_sub(self.path_indices().len())
     }
 
     /// Lines that are not JSON (garbage, a torn write), counted when the file was read. They are never rewritten, and
@@ -681,15 +728,23 @@ impl Session {
     fn append_to_file(&mut self, make: impl FnOnce(String, Option<String>, String) -> Entry) -> Result<String> {
         let mut file = open_session_file(&self.path)?;
         file.lock()?;
-        let written = self.catch_up(&mut file).and_then(|()| {
-            let (id, parent_id, timestamp) = self.ids();
-            // The entry may keep an id of its own (a branch copies entries): its id is the one to find in the file.
-            let entry = make(id, parent_id, timestamp);
-            let id = entry.id().to_owned();
-            let mut line = serde_json::to_vec(&entry)?;
-            line.push(b'\n');
-            self.write_to_file(&mut file, &id, &line)
-        });
+        let written = self
+            .rescan_if_replaced(&mut file)
+            .and_then(|()| self.catch_up(&mut file))
+            .and_then(|()| {
+                let (id, parent_id, timestamp) = self.ids();
+                // The entry may keep an id of its own (a branch copies entries): its id is the one to find in the file.
+                let entry = make(id, parent_id, timestamp);
+                let id = entry.id().to_owned();
+                let conversation = is_conversation(&entry);
+                let mut line = serde_json::to_vec(&entry)?;
+                line.push(b'\n');
+                let written = self.write_to_file(&mut file, &id, &line)?;
+                if conversation {
+                    sync_appended(&file)?;
+                }
+                Ok(written)
+            });
         let unlocked = file.unlock();
         let id = written?;
         unlocked?;
@@ -702,6 +757,12 @@ impl Session {
         self.detached
     }
 
+    /// True when another spidair process held the file when this one opened it. Both write to it; a host says so once
+    /// (see [`OPEN_ELSEWHERE_MESSAGE`]). Handles of this process on the same file do not count.
+    pub fn is_open_elsewhere(&self) -> bool {
+        self.open_elsewhere
+    }
+
     /// Keeps `entry` pending (its file is created with the first user or assistant message) and makes it the leaf.
     fn write_pending(&mut self, entry: &Entry) -> Result<String> {
         let mut line = serde_json::to_vec(entry)?;
@@ -710,9 +771,7 @@ impl Session {
         let off = self.disk_len + self.pending.len() as u64;
         let record = indexed(&line, off)?;
         self.pending.extend_from_slice(&line);
-        let conversation =
-            matches!(entry, Entry::Message(m) if matches!(m.message, Message::User(_) | Message::Assistant(_)));
-        let flushed = if conversation { self.flush() } else { Ok(()) };
+        let flushed = if is_conversation(entry) { self.flush() } else { Ok(()) };
         if let Err(e) = flushed {
             self.pending.truncate(self.pending.len() - line.len());
             return Err(e);
@@ -735,6 +794,30 @@ impl Session {
         let tail = index::scan_file(file, before)?;
         self.leaf = self.absorb(tail, Some(id))?;
         Ok(id.to_owned())
+    }
+
+    /// Indexes the file again from its start when it is not the file this handle indexed: another program replaced it (a
+    /// rename over the name, a copy made again). The leaf stays on the entry it was on when that entry is in the file, and
+    /// otherwise moves to the file's last entry.
+    fn rescan_if_replaced(&mut self, file: &mut File) -> Result<()> {
+        let now = file_id_of_open(file)?;
+        if self.file_id.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let scan = index::scan_file(file, 0)?;
+        let leaf = self.leaf_id().map(str::to_owned);
+        self.records.clear();
+        self.by_id.clear();
+        self.leaf = None;
+        self.disk_len = 0;
+        self.garbage = 0;
+        self.unknown = 0;
+        self.absorb(scan, None)?;
+        self.leaf = leaf
+            .and_then(|id| self.by_id.get(&id).copied())
+            .or(self.records.len().checked_sub(1));
+        self.file_id = Some(now);
+        Ok(())
     }
 
     /// Reads what other handles appended to the file since this one last read it. The leaf moves to the new last entry
@@ -777,19 +860,13 @@ impl Session {
     /// Creates the file with the pending lines.
     pub(crate) fn flush(&mut self) -> Result<()> {
         let hold = lock::hold(&self.path)?;
-        // The lines go to a temp file first and are linked to the session's name once whole: a kill in between leaves no
-        // file under the name, never an empty one or one with a torn header (which would not open again).
-        let temp = PathBuf::from(format!("{}.tmp", self.path.display()));
-        let _ = fs::remove_file(&temp);
-        {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-            file.write_all(&self.pending)?;
-            // Durable before it gets the name: after a power cut the name must never point at data that was not written.
-            file.sync_all()?;
-        }
-        let linked = fs::hard_link(&temp, &self.path);
-        let _ = fs::remove_file(&temp);
-        linked?;
+        write_new_file(&self.path, &self.pending).map_err(|e| {
+            Error::Session(format!(
+                "the session file {} could not be created: {e}",
+                self.path.display()
+            ))
+        })?;
+        self.file_id = file_id_of(&self.path);
         self.disk_len += self.pending.len() as u64;
         self.pending.clear();
         self.on_disk = true;
@@ -858,6 +935,7 @@ impl Session {
                     };
                     index::read_shared(f, |file| index::read_at(file, r.off, r.len))?
                 };
+                ENTRIES_LOADED.with(|n| n.set(n.get() + 1));
                 Ok(serde_json::from_slice(&bytes)?)
             })
             .collect()
@@ -966,6 +1044,22 @@ impl Session {
         self.load(&path[from.min(path.len())..])
     }
 
+    /// The `#N` ref of each entry of the active path from path position `from` on, in path order: the entry's place
+    /// among the file's counted message entries (see [`Record::counted`]), counted over the whole file, so abandoned
+    /// branches keep their numbers. `None` for an entry that is not counted. Index only: nothing is parsed or read.
+    pub fn path_refs_from(&self, from: usize) -> Vec<Option<u64>> {
+        let mut refs = Vec::with_capacity(self.records.len());
+        let mut next = 0;
+        for record in &self.records {
+            refs.push(record.counted.then(|| {
+                next += 1;
+                next - 1
+            }));
+        }
+        let path = self.path_indices();
+        path[from.min(path.len())..].iter().map(|&i| refs[i]).collect()
+    }
+
     /// What the agent resumes with (Pi's `buildSessionContext`): the messages of the active path from the last
     /// compaction on (its summary, then the kept entries), plus the model and thinking level of the path.
     pub fn build_context(&self) -> Result<Context> {
@@ -1029,6 +1123,94 @@ impl Session {
     }
 }
 
+/// Creates the file `path` holding `bytes`, for a session's first write and an import. The bytes go to a temp file first,
+/// are synced, and are then hard-linked to `path`: a cut before the link leaves no file under the name, never an empty or
+/// torn one. Where the file system refuses hard links (FAT, some network mounts), the file is created under its name and
+/// synced instead, which a cut can leave torn: that is the fallback only. A file already at `path` is an error.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = temp_path(path);
+    let _ = fs::remove_file(&temp);
+    // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
+    // with access denied) is an error, never a file made under the name.
+    if let Err(e) = write_synced(&temp, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    let linked = hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    let created = match linked {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            create_in_place(path, bytes)
+        }
+        other => other,
+    };
+    created?;
+    // The name is not known to be durable until its directory is synced: if that fails, the name is taken back.
+    if let Err(e) = sync_parent_dir(path) {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Replaces the session file `path` with `bytes`. `claim` is the exclusive claim on `path` (see [`crate::claim`]): no
+/// session has the file open while it is replaced. The new bytes go to a temp file, which is synced and then renamed over
+/// `path`. The index of `path` is removed first, so no index describes the old bytes after the rename.
+pub fn replace_session_file(_claim: &lock::Claim, path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = temp_path(path);
+    let _ = fs::remove_file(&temp);
+    let _ = fs::remove_file(index::index_path(path));
+    let replaced = write_synced(&temp, bytes).and_then(|()| spidair_types::replace_file(&temp, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    Ok(replaced?)
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
+/// A new file holding `bytes`, synced before it is closed.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    // Durable before it gets a name: after a power cut a name must never point at data that was not written.
+    file.sync_all()
+}
+
+/// The fallback of [`write_new_file`]: the file is created under `path` and synced. A write that fails midway leaves no
+/// partial file behind.
+fn create_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// `fs::hard_link`, refused when the test seam says so (see `LINKS_REFUSED`).
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    fs::hard_link(from, to)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, [`hard_link`] fails as a file system without hard links does (the seam of the fallback test).
+    static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opens the session file for an append: read and append, so the handle that holds the lock can also read the file's
 /// tail (see `append_to_file`). The one open of the append path.
 fn open_session_file(path: &Path) -> std::io::Result<File> {
@@ -1037,15 +1219,57 @@ fn open_session_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).append(true).open(path)
 }
 
+/// Whether an entry is a user or assistant message: the messages an append syncs before it returns (see `sync_appended`).
+fn is_conversation(entry: &Entry) -> bool {
+    matches!(entry, Entry::Message(m) if matches!(m.message, Message::User(_) | Message::Assistant(_)))
+}
+
+/// Syncs the data of an append. A user or assistant message is synced before its append returns, so a power cut keeps
+/// it; the entries after it (tool results, notes) are written by then and ride on the next sync.
+fn sync_appended(file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|n| n.set(n.get() + 1));
+    file.sync_data()
+}
+
+/// Syncs the directory of the session file, so the name the first write linked into it survives a power cut (unix; a
+/// Windows link is durable with the file's own sync).
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the unix build returns the directory sync's error; Windows has none"
+    )
+)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        #[cfg(test)]
+        DIR_SYNCS.with(|n| n.set(n.get() + 1));
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     /// Opens of session files by the append path on this thread (see `open_session_file`).
     static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Data syncs of appends on this thread (see `sync_appended`).
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Directory syncs on this thread (see `sync_parent_dir`).
+    static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
-    use spidair_types::{AssistantMessage, CustomMessage, UserMessage};
+    use spidair_types::{AssistantMessage, ContentBlock, CustomMessage, ToolResultMessage, UserMessage};
 
     use super::*;
 
@@ -1716,6 +1940,47 @@ mod tests {
     }
 
     #[test]
+    fn a_session_held_by_another_spidair_process_is_open_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        drop(session);
+        // Another process holds the file: its shared hold on the lock file, taken on a handle of its own.
+        let other = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(format!("{}.lock", path.display()))
+            .unwrap();
+        other.try_lock_shared().unwrap();
+        assert!(Session::open(&path).unwrap().is_open_elsewhere());
+        drop(other);
+        assert!(
+            !Session::open(&path).unwrap().is_open_elsewhere(),
+            "the other process is gone"
+        );
+    }
+
+    #[test]
+    fn a_second_handle_of_this_process_is_not_open_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        let first = Session::open(&path).unwrap();
+        let second = Session::open(&path).unwrap();
+        assert!(
+            !second.is_open_elsewhere(),
+            "this process holds it, not another spidair"
+        );
+        drop((first, second));
+    }
+
+    #[test]
     fn a_session_file_another_spidair_has_open_is_not_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.jsonl");
@@ -1827,6 +2092,69 @@ mod tests {
         assert_eq!(Session::open(&path).unwrap().len(), 3);
     }
 
+    #[test]
+    fn an_appended_user_or_assistant_message_is_synced_before_the_append_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synced.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        let before = SYNCS.with(std::cell::Cell::get);
+        session
+            .append_message(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("answer")],
+                ..AssistantMessage::default()
+            }))
+            .unwrap();
+        assert_eq!(
+            SYNCS.with(std::cell::Cell::get) - before,
+            1,
+            "an assistant message is synced"
+        );
+        session
+            .append_message(Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c1".into(),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::text("ok")],
+                ..ToolResultMessage::default()
+            }))
+            .unwrap();
+        assert_eq!(
+            SYNCS.with(std::cell::Cell::get) - before,
+            1,
+            "a tool result is not synced: the next message's sync covers it"
+        );
+        session.append_message(Message::User(UserMessage::new("next"))).unwrap();
+        assert_eq!(SYNCS.with(std::cell::Cell::get) - before, 2, "a user message is synced");
+        assert_eq!(Session::open(&path).unwrap().len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_write_syncs_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        let before = DIR_SYNCS.with(std::cell::Cell::get);
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        assert_eq!(
+            DIR_SYNCS.with(std::cell::Cell::get) - before,
+            1,
+            "the name is synced once, with the first write"
+        );
+        session
+            .append_message(Message::User(UserMessage::new("second")))
+            .unwrap();
+        assert_eq!(
+            DIR_SYNCS.with(std::cell::Cell::get) - before,
+            1,
+            "a later append leaves the name alone"
+        );
+    }
+
     /// A thread takes the exclusive lock of the session file at `path` as an append does, reports once it holds it, and
     /// keeps it for 300 ms. Returns the thread to join.
     fn hold_exclusive_lock_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
@@ -1892,7 +2220,7 @@ mod tests {
         );
         session
             .append_message(Message::Assistant(AssistantMessage {
-                content: vec![spidair_types::ContentBlock::text(answer)],
+                content: vec![ContentBlock::text(answer)],
                 ..AssistantMessage::default()
             }))
             .unwrap();
@@ -1914,6 +2242,80 @@ mod tests {
             session.pending, pending,
             "the failed line is dropped, the kept one stays"
         );
+    }
+
+    #[test]
+    fn a_failed_first_write_says_the_session_file_could_not_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        // A directory under the name: the link fails as the name is taken, and the session is kept (not detached).
+        fs::create_dir(&path).unwrap();
+        let error = session
+            .append_message(Message::User(UserMessage::new("lost")))
+            .unwrap_err();
+        assert!(error.to_string().contains("could not be created"), "{error}");
+        assert!(
+            !session.is_detached(),
+            "a failed first write is tried again, not detached"
+        );
+    }
+
+    #[test]
+    fn a_first_write_where_links_are_refused_still_creates_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        LINKS_REFUSED.with(|refused| refused.set(true));
+        let written = session.append_message(Message::User(UserMessage::new("first")));
+        LINKS_REFUSED.with(|refused| refused.set(false));
+        written.unwrap();
+        assert!(!session.is_detached());
+        assert_eq!(
+            Session::open(&path).unwrap().len(),
+            1,
+            "the file holds the first message"
+        );
+        assert!(!dir.path().join("session.jsonl.tmp").exists(), "no temp file is left");
+    }
+
+    // Unix only: a replace over the name is refused by Windows while this session holds the file's identity open.
+    #[cfg(unix)]
+    #[test]
+    fn an_append_after_the_file_was_replaced_rescans_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        // Another program writes a session of its own and renames it over this one's name.
+        let other_path = dir.path().join("other.jsonl");
+        let mut other = Session::create_at(&other_path, dir.path()).unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("replaced")))
+            .unwrap();
+        other
+            .append_message(Message::User(UserMessage::new("replaced too")))
+            .unwrap();
+        drop(other);
+        fs::rename(&other_path, &path).unwrap();
+
+        session
+            .append_message(Message::User(UserMessage::new("after")))
+            .unwrap();
+        assert_eq!(session.len(), 3, "the handle indexes the file that is there now");
+        let texts: Vec<String> = session
+            .build_context()
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["replaced", "replaced too", "after"]);
     }
 
     #[test]
@@ -1994,6 +2396,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(session.context_start(), 3, "no kept entry: the compaction itself");
+    }
+
+    #[test]
+    fn path_refs_from_numbers_the_file_s_message_entries_with_abandoned_branches() {
+        // `#N` counts the message entries of the whole file: an abandoned branch takes its numbers, a model change none.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        let model = session.append_model_change("anth", "claude-test").unwrap();
+        session.append_message(Message::User(UserMessage::new("a"))).unwrap();
+        let second = session.append_message(Message::User(UserMessage::new("b"))).unwrap();
+        session.branch(&model).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("abandoned")))
+            .unwrap();
+        session.branch(&second).unwrap();
+        session.append_message(Message::User(UserMessage::new("c"))).unwrap();
+        assert_eq!(session.path_refs_from(0), vec![None, Some(0), Some(1), Some(3)]);
+        assert_eq!(session.path_refs_from(1), vec![Some(0), Some(1), Some(3)]);
+        assert_eq!(session.path_refs_from(4), Vec::<Option<u64>>::new());
     }
 
     #[test]

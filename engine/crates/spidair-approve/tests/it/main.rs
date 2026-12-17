@@ -3,3 +3,4 @@
 
 mod check;
 mod classify;
+mod config;

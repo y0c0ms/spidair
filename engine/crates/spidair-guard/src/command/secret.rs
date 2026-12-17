@@ -5,12 +5,26 @@
 //! is one of them: an argument, or the target of a `<` redirection. Text a command only prints or sends is not a path
 //! (the arguments of `echo`/`printf`, a `-m` commit message, a heredoc body), so prose that mentions "credentials"
 //! passes. Environment dumps (secret-guard) are blocked unless their output is redirected or filtered down to names.
+//!
+//! Egress: the commands that send a file's bytes (`curl` with `-d @`, `--data*`, `-F name=@`, `-T`, `--json @`; `wget`
+//! `--post-file`/`--body-file`; `nc`/`ncat`/`socat` with a `<` input; `scp`/`rsync` to a `host:` target) must name a
+//! literal file. A file named at run time is blocked (`secret.unresolved-upload`). Interpreter one-liners that join
+//! string literals into a path and open it are checked as that path (`'/p/' + '.env'`).
+//!
+//! What this static guard cannot do: follow a value through a variable it does not set on the same line, a file a
+//! script writes, a pipe into a sender (`cat "$f" | nc host`), `curl -d @-` from stdin, a sender other than the ones
+//! listed, or a secret read by a command it does not know. Those reach the output or the network. The known-value
+//! redactor (`spidair_guard::Redactor`, `LearnedSecrets`) is the backstop for what a command shows the model; egress
+//! is covered only for the listed upload commands.
 
 use super::split;
 use super::split::Stage;
 use super::{Check, Cmd, Context, expand_home, is_assign, long, normalize, short, when};
+use regex::Regex;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Commands that only look at a file's name or metadata.
 const METADATA: [&str; 9] = ["ls", "test", "[", "[[", "stat", "du", "touch", "realpath", "file"];
@@ -29,9 +43,12 @@ const KEY_EXTENSIONS: [&str; 7] = [".pem", ".p12", ".pfx", ".key", ".keystore", 
 const BASENAMES: &str = ".env .npmrc .pypirc .netrc .git-credentials credentials credentials.json";
 const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
 
-/// True for a path that holds secrets. A word like `--env-file=.env` counts through its value. Any `*.env` file
-/// counts (`cloudflare.env`), not only a file called `.env`.
-fn is_secret_path(word: &str, cwd: &Path, home: &Path) -> bool {
+/// The files the secret rules evaluated and found to be secret (see [`super::check_noting`]).
+pub(super) type Seen = RefCell<Vec<PathBuf>>;
+
+/// The secret file a path names, if it is one: the absolute path, normalized. A word like `--env-file=.env` counts
+/// through its value. Any `*.env` file counts (`cloudflare.env`), not only a file called `.env`.
+fn secret_file(word: &str, cwd: &Path, home: &Path) -> Option<PathBuf> {
     let one = |raw: &str| {
         let abs = normalize(&cwd.join(expand_home(raw, home)));
         let name = abs.file_name().unwrap_or_default();
@@ -43,14 +60,23 @@ fn is_secret_path(word: &str, cwd: &Path, home: &Path) -> bool {
         let env = dotenv && !TEMPLATES.contains(&name.as_str());
         let proc = abs.starts_with("/proc") && name == "environ";
         let listed = BASENAMES.split(' ').any(|b| b == name) || HOME_SECRETS.split_whitespace().any(home_hit);
-        !raw.is_empty() && (listed || key || env || proc)
+        (!raw.is_empty() && (listed || key || env || proc)).then_some(abs)
     };
-    one(word) || word.split_once('=').is_some_and(|(_, v)| one(v))
+    one(word).or_else(|| word.split_once('=').and_then(|(_, v)| one(v)))
+}
+
+/// [`secret_file`] as a check: true for a secret path, which is noted in `seen` even when the call is then blocked, so the
+/// known-value layer learns the file before a later read of it.
+fn secret_hit(word: &str, cwd: &Path, home: &Path, seen: &Seen) -> bool {
+    secret_file(word, cwd, home).is_some_and(|file| {
+        seen.borrow_mut().push(file);
+        true
+    })
 }
 
 /// The `read`, `grep` and `edit` tools on a secret path.
-pub(super) fn tool_path(path: &str, cx: &Context) -> Check {
-    when(is_secret_path(path, &cx.cwd, &cx.home), "secret.file")
+pub(super) fn tool_path(path: &str, cx: &Context, seen: &Seen) -> Check {
+    when(secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
 }
 
 /// Simple `NAME=value` assignments of one command line, so `F=~/x/cloudflare.env; cat $F` is caught.
@@ -143,11 +169,14 @@ pub(super) fn stage(
     line: &super::Line<'_>,
 ) -> Check {
     let vars = line.vars;
+    if let Some(cmd) = cmd {
+        sends(st, cmd, vars, base.0, base.1, line.seen)?;
+    }
     let searcher = cmd.filter(|c| SEARCHERS.contains(&c.head));
     let pattern = searcher.and_then(|c| c.args.iter().find(|a| !a.starts_with('-')));
     let reads = file_words(st, cmd, pattern.map(String::as_str), vars)
         .iter()
-        .any(|w| is_secret_path(w, base.0, base.1));
+        .any(|w| secret_hit(w, base.0, base.1, line.seen));
     when(reads, "secret.file")?;
     // A literal in code is a value, not a command: `print('set')` and `print({'env': 1})` print a string and a dict.
     // The environment a one-liner dumps is its own (`os.environ` printed whole, see [`is_dump`]).
@@ -247,4 +276,130 @@ fn names_only(n: &Cmd<'_>) -> bool {
         "grep" => !pattern.is_empty() && (short(a, 'v') || long(a, "--invert-match")) == secret,
         h => COUNTERS.contains(&h),
     }
+}
+
+/// Commands that send a file's bytes over the network. Their file must be a literal path, so the path rules see what
+/// leaves: a file named at run time (`@"$f"`, a substitution, a glob) is blocked as `secret.unresolved-upload`, whatever
+/// it holds. `curl -d @README.md` and `curl --data-binary @"$HOME/notes.md"` (the home directory is known) pass.
+fn sends(st: &Stage, cmd: &Cmd<'_>, vars: &Vars, cwd: &Path, home: &Path, seen: &Seen) -> Check {
+    let files: Vec<String> = match cmd.head {
+        "curl" => curl_upload_files(cmd.args),
+        "wget" => long_values(cmd.args, &["--post-file", "--body-file"]),
+        // The input of a netcat is a `<` redirection or stdin; a redirected file is a path the guard reads.
+        "nc" | "ncat" | "socat" => st.inputs.clone(),
+        // `host:path` is a remote target; then every operand is a file that may be sent.
+        "scp" | "rsync" if cmd.args.iter().any(|a| is_remote(a)) => {
+            cmd.args.iter().filter(|a| !a.starts_with('-')).cloned().collect()
+        }
+        _ => return Ok(()),
+    };
+    for file in &files {
+        let resolved = expand_home(&expand(file, vars), home);
+        when(dynamic(&resolved), "secret.unresolved-upload")?;
+        when(secret_hit(&resolved, cwd, home, seen), "secret.file")?;
+    }
+    Ok(())
+}
+
+/// Short `curl` options that take a value other than the upload ones (`-d`, `-F`, `-T`), so their value is not read.
+const CURL_VALUE_SHORT: &str = "ABbCcEeHKmoPQrtuUwXxYyz";
+
+/// The file names `curl` sends with `-d`/`--data*`/`--json` (`@file`), `-F name=@file` and `-T`/`--upload-file`.
+fn curl_upload_files(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if let Some((name, inline)) = curl_option(arg) {
+            let value = inline.map(str::to_owned).or_else(|| it.next().map(str::to_owned));
+            out.extend(value.and_then(|v| upload_from(name, &v)));
+        }
+    }
+    out
+}
+
+/// The upload option an argument is, as (name, attached value): `--data-binary=@x`, `-d@x`, or `-sd` alone (no value).
+fn curl_option(arg: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, inline) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
+        let upload = name.starts_with("data") || matches!(name, "json" | "form" | "upload-file");
+        return upload.then_some((name, inline));
+    }
+    let body = arg.strip_prefix('-').filter(|b| !b.is_empty())?;
+    let (at, flag) = body
+        .char_indices()
+        .find(|&(_, c)| "dFT".contains(c) || CURL_VALUE_SHORT.contains(c))?;
+    let name = match flag {
+        'd' => "data",
+        'F' => "form",
+        'T' => "upload-file",
+        _ => return None,
+    };
+    let attached = &body[at + flag.len_utf8()..];
+    Some((name, (!attached.is_empty()).then_some(attached)))
+}
+
+/// The file an upload option sends, from its value: `@file` for data, `name=@file` for a form field, the name itself
+/// for `--upload-file`. `--data-urlencode name@file` names the file after the `@`.
+fn upload_from(name: &str, value: &str) -> Option<String> {
+    if name == "upload-file" {
+        Some(value.to_owned())
+    } else if name == "form" {
+        let (_, file) = value.split_once("=@")?;
+        Some(file.split(';').next().unwrap_or(file).to_owned())
+    } else if name == "data-urlencode" {
+        value.split_once('@').map(|(_, file)| file.to_owned())
+    } else {
+        value.strip_prefix('@').map(str::to_owned)
+    }
+}
+
+/// The values of `names` options (`--opt VALUE` or `--opt=VALUE`).
+fn long_values(args: &[String], names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        for name in names {
+            if arg == *name {
+                out.extend(it.next().map(str::to_owned));
+            } else if let Some(value) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                out.push(value.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// `host:path` (or `user@host:path`): a colon before any slash, after a word that is not a path.
+fn is_remote(arg: &str) -> bool {
+    arg.split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// A word the shell changes at run time: a variable, a substitution, a glob or a brace list.
+fn dynamic(word: &str) -> bool {
+    word.contains(['$', '`', '*', '?', '[', '{'])
+}
+
+/// Two or more string literals joined with `+` (`'/p/' + '.e' + "nv"`), as Python, JavaScript and Perl write them.
+static CONCATENATION: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "a constant pattern, covered by the tests")]
+    Regex::new(r#"(?:'[^'\n]*'|"[^"\n]*")(?:\s*\+\s*(?:'[^'\n]*'|"[^"\n]*"))+"#)
+        .expect("concatenation pattern compiles")
+});
+
+/// Interpreter code that builds a secret path by joining string literals and then opens or reads it: the joined path
+/// is checked as a path (`open('/p/' + '.e' + 'nv')` is `/p/.env`). Code with no literal join is not analysed here.
+pub(super) fn built_path(code: &str, cwd: &Path, home: &Path, seen: &Seen) -> Check {
+    if !["open", "read"].iter().any(|w| code.contains(w)) {
+        return Ok(());
+    }
+    let hit = CONCATENATION.find_iter(code).any(|m| {
+        let joined: String = m
+            .as_str()
+            .split('+')
+            .map(|part| part.trim().trim_matches(['\'', '"']))
+            .collect();
+        secret_hit(&joined, cwd, home, seen)
+    });
+    when(hit, "secret.file")
 }

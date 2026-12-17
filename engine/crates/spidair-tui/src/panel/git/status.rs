@@ -371,15 +371,33 @@ fn totals(out: &str) -> (usize, u32, u32) {
 /// On a non-zero exit the error is git's own message (stderr, else stdout); on a timeout the child is killed and
 /// waited for, and no other process is touched.
 pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    run_git(dir, args, None, timeout).map(|output| output.stdout)
+}
+
+/// What a git call that exited 0 printed: its stdout, and its stderr as warnings (a CRLF notice from `git add` is one).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Output {
+    /// git's stdout.
+    pub(crate) stdout: String,
+    /// git's stderr, trimmed; empty when git printed nothing there.
+    pub(crate) warnings: String,
+}
+
+/// [`git`] that keeps the warnings of a successful call: a non-zero exit is still the error, a zero exit never is.
+///
+/// # Errors
+///
+/// The same as [`git`].
+pub(crate) fn git_output(dir: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
     run_git(dir, args, None, timeout)
 }
 
 /// [`git`] with `input` on its stdin: what `git apply` reads a patch from.
 pub(crate) fn git_input(dir: &Path, args: &[&str], input: &str, timeout: Duration) -> Result<String, String> {
-    run_git(dir, args, Some(input), timeout)
+    run_git(dir, args, Some(input), timeout).map(|output| output.stdout)
 }
 
-fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<String, String> {
+fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<Output, String> {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -433,10 +451,13 @@ fn drain<R: Read + Send + 'static>(stream: Option<R>, tx: mpsc::Sender<Vec<u8>>)
     });
 }
 
-/// The result of a finished child: its stdout, or git's message as the error.
-fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<String, String> {
+/// The result of a finished child: its stdout and warnings when it exited 0, else git's message as the error.
+fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<Output, String> {
     if ok {
-        return Ok(String::from_utf8_lossy(stdout).into_owned());
+        return Ok(Output {
+            stdout: String::from_utf8_lossy(stdout).into_owned(),
+            warnings: String::from_utf8_lossy(stderr).trim().to_owned(),
+        });
     }
     let error = String::from_utf8_lossy(stderr);
     let message = error.trim();

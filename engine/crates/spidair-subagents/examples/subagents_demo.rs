@@ -125,7 +125,14 @@ async fn run(o: Opts) -> Res<()> {
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     println!("agents: {}", names.join(" "));
     let settings = Settings::from_json(&json!({ "childCommand": o.child_command }));
-    let tool = SubagentTool::new(Runner::new(settings, defs, runs_dir()?, 0, None));
+    let tool = SubagentTool::new(Runner::new(
+        settings,
+        defs,
+        runs_dir()?,
+        std::env::current_dir()?,
+        0,
+        None,
+    ));
     let (updates, mut rx) = ToolUpdates::channel();
     let ctx = ToolContext {
         cwd: std::env::current_dir()?,
@@ -211,7 +218,7 @@ async fn hold(o: &Opts) -> Res<()> {
         return report(before, o.count);
     }
     let settings = Settings::from_json(&json!({ "childCommand": o.child_command, "maxActiveRuns": 0 }));
-    let runner = Runner::new(settings, vec![], runs_dir()?, 0, None);
+    let runner = Runner::new(settings, vec![], runs_dir()?, std::env::current_dir()?, 0, None);
     let req = LaunchRequest {
         agent: None,
         task: "ask".into(),

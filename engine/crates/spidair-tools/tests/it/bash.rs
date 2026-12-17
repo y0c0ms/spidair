@@ -483,3 +483,65 @@ async fn a_background_job_result_carries_the_exit_code() {
     assert!(out.is_error);
     assert_eq!(out.details.as_ref().and_then(|d| d.get("exitCode")), Some(&json!(3)));
 }
+
+/// A command whose own text holds `marker` runs `pgrep -f` and `kill` on it: the tool's shell is not one of the
+/// processes it matches, so the command finishes and prints its later output.
+#[tokio::test]
+async fn pgrep_of_the_command_text_does_not_match_the_tool_shell() {
+    let marker = format!("selfmatch-marker-{}", std::process::id());
+    let cmd = format!("for p in $(pgrep -f {marker}); do kill $p; done; echo done");
+    let out = run(&cmd).await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(text(&out), "done\n");
+}
+
+/// `kill $(pgrep -f marker)` ends the process started with the marker and nothing else: the command's own shell,
+/// whose text holds the marker too, keeps running.
+#[tokio::test]
+async fn kill_of_pgrep_ends_only_the_marked_process() {
+    let marker = format!("killonly-marker-{}", std::process::id());
+    let mut victim = std::process::Command::new("sh")
+        .args(["-c", &format!("sleep 30; : {marker}")])
+        // No inherited stdio: the orphaned `sleep` keeps running after its shell is killed, and an inherited handle
+        // would make the test runner report a leak.
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = run(&format!("kill $(pgrep -f {marker}); echo killed")).await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(text(&out), "killed\n");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = victim.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the marked process still runs"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!status.success());
+}
+
+/// The command's text reaches the shell as a script file: the file is private while the command runs and gone once
+/// it has ended, after a normal end and after a timeout.
+#[tokio::test]
+async fn the_command_script_is_private_and_removed_after_the_run() {
+    let out = run("echo \"$0\"; stat -c %a \"$0\"").await;
+    let shown = text(&out);
+    let [path, mode] = shown.lines().collect::<Vec<_>>()[..] else {
+        panic!("{shown}")
+    };
+    assert!(Path::new(path).starts_with(std::env::temp_dir()), "{path}");
+    assert_eq!(mode, "600");
+    assert!(!Path::new(path).exists(), "{path} is left behind");
+
+    let out = settled(json!({"command": "echo \"$0\"; sleep 30", "timeout": 0.5})).await;
+    let t = text(&out);
+    let path = first_line(&t);
+    assert!(out.is_error);
+    assert!(!Path::new(path).exists(), "{path} is left behind");
+}

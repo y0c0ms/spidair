@@ -18,10 +18,10 @@ use spidair_types::{
 use tokio::sync::mpsc;
 
 use crate::Auth;
-use crate::cache::Control;
+use crate::cache::{Control, long_retention_for};
 use crate::convert::{
-    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, parse_arguments, safe_id,
-    system_text, thinking_budget, transform_marked,
+    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, output_limit,
+    parse_arguments, safe_id, system_text, thinking_budget, transform_marked,
 };
 use crate::http::{Cx, Handler, HttpRequest, OnReject};
 use crate::native_tools::ToolChanges;
@@ -160,7 +160,7 @@ fn build(
     let (secret, bearer) = auth.parts();
     let secret = secret.as_str();
     let oauth = bearer || secret.contains("sk-ant-oat");
-    let long = long_cache && compat_bool(model, "supportsLongCacheRetention").unwrap_or(true);
+    let long = long_retention_for(model, long_cache);
     let opts = Opts {
         oauth,
         cache: Some(if long {
@@ -202,7 +202,7 @@ fn build(
     if let Some(defs) = converted.tools {
         body.insert("tools".into(), defs);
     }
-    let budget_thinking = thinking(req, &mut body);
+    let budget_thinking = thinking(req, &mut body)?;
     let mut betas = Vec::new();
     if oauth {
         betas.extend(["claude-code-20250219", "oauth-2025-04-20"]);
@@ -315,11 +315,11 @@ fn claude_code_names_in_prompt(text: &str) -> String {
     out
 }
 
-/// Sets `max_tokens`, `thinking`, `output_config` and `temperature`; true for budget thinking (which needs the
+/// Sets `max_tokens`, `thinking`, `output_config` and `temperature`; `Ok(true)` for budget thinking (which needs the
 /// interleaved thinking beta).
-fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
+fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> spidair_types::Result<bool> {
     let model = &req.model;
-    let base = clamp_to_context(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens));
+    let base = output_limit(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens))?;
     body.insert("max_tokens".into(), json!(base));
     let level = clamp_level(model, req.thinking);
     let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true)
@@ -333,12 +333,12 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
         if let Some(t) = req.temperature.filter(|_| temperature_ok) {
             body.insert("temperature".into(), json!(t));
         }
-        return false;
+        return Ok(false);
     }
     if adaptive {
         body.insert("thinking".into(), json!({"type": "adaptive", "display": "summarized"}));
         body.insert("output_config".into(), json!({"effort": effort(req, level)}));
-        return false;
+        return Ok(false);
     }
     let mut budget = thinking_budget(level);
     let max = (base + budget).min(model.max_tokens);
@@ -352,14 +352,14 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> bool {
     if max <= budget {
         // The API takes `budget_tokens` below `max_tokens`: an output limit this small has no room for thinking, so the
         // request goes without it (`max_tokens` stays the base limit).
-        return false;
+        return Ok(false);
     }
     body.insert("max_tokens".into(), json!(max));
     body.insert(
         "thinking".into(),
         json!({"type": "enabled", "budget_tokens": budget, "display": "summarized"}),
     );
-    true
+    Ok(true)
 }
 
 /// The smallest `budget_tokens` the API takes for budget thinking.
@@ -647,6 +647,7 @@ fn mark_turn(turn: &mut Value, cc: &Value) {
 }
 
 /// An open content block, by Anthropic's block index.
+#[derive(Clone)]
 struct Open {
     index: u64,
     content: usize,
@@ -655,7 +656,7 @@ struct Open {
     buf: String,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Kind {
     Text,
     Thinking { redacted: bool },
@@ -663,6 +664,7 @@ enum Kind {
 }
 
 /// Turns Anthropic SSE events into assistant events.
+#[derive(Clone)]
 pub(crate) struct Stream {
     oauth: bool,
     tools: Vec<String>,
@@ -1023,15 +1025,31 @@ mod tests {
             ThinkingLevel::High,
         ] {
             for base in [None, Some(500), Some(4000)] {
-                let mut req = StreamRequest::new(model());
-                req.model.max_tokens = model_max;
-                req.model.context_window = window;
-                req.thinking = level;
-                req.max_tokens = base;
-                let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
-                let case = format!("({model_max}/{window}/{level:?}/{base:?})");
-                assert_within_budget_bounds(&v, level, &case);
+                assert_budget_case(model_max, window, level, base);
             }
+        }
+    }
+
+    fn assert_budget_case(model_max: u64, window: u64, level: ThinkingLevel, base: Option<u64>) {
+        let mut req = StreamRequest::new(model());
+        req.model.max_tokens = model_max;
+        req.model.context_window = window;
+        req.thinking = level;
+        req.max_tokens = base;
+        req.overflow_recovery = true;
+        let case = format!("({model_max}/{window}/{level:?}/{base:?})");
+        // a window with no room for the answer's floor is refused as a context overflow: no body to check
+        if let Some(body) = budget_body(&req) {
+            assert_within_budget_bounds(&body, level, &case);
+        }
+    }
+
+    /// The body of `req`, or `None` when the window leaves no room for the answer's floor (a context overflow).
+    fn budget_body(req: &StreamRequest) -> Option<Value> {
+        match build(req, &key(), false, &Control::default(), &ToolChanges::default(), false) {
+            Ok((http, _, _)) => Some(serde_json::from_slice(&http.body).unwrap()),
+            Err(spidair_types::Error::Config(message)) if message.contains("context window exceeded") => None,
+            Err(other) => panic!("unexpected error {other:?}"),
         }
     }
 

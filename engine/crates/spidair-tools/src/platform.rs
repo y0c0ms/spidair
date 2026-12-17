@@ -2,9 +2,10 @@
 //! and private output files.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use spidair_proctree::ProcessTree;
 use tokio::process::Command;
@@ -21,11 +22,41 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `shell -c command` in `cwd`, stdin closed, stdout and stderr piped, in its own process group.
-pub(crate) fn shell_command(shell: &Path, command: &str, cwd: &Path) -> Command {
+/// A command's text in a script file, removed when dropped. The shell runs the file rather than `-c command`, so the
+/// text is not in the shell's argv: `pgrep -f` and `pkill -f` in the command would otherwise match the tool's own shell.
+pub(crate) struct Script {
+    path: PathBuf,
+}
+
+impl Script {
+    /// Writes `command` to a new private file in the temp folder, byte for byte.
+    pub(crate) fn write(command: &str) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("spidair-cmd-{}-{n}.sh", std::process::id()));
+        // Created before the guard exists: a failed create must not remove a file that was there already.
+        let mut file = create_private(&path)?;
+        let script = Self { path };
+        let written = file.write_all(command.as_bytes());
+        drop(file);
+        written.map(|()| script)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `shell script` in `cwd`, stdin closed, stdout and stderr piped, in its own process group.
+pub(crate) fn shell_command(shell: &Path, script: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(shell);
-    cmd.arg("-c")
-        .arg(command)
+    cmd.arg(script)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

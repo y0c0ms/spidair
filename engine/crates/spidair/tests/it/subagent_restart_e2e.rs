@@ -49,7 +49,7 @@ fn engine_at(root: &Path) -> Arc<Runner> {
         child_command,
         ..Settings::default()
     };
-    Runner::new(settings, vec![], root.join("runs"), 0, None)
+    Runner::new(settings, vec![], root.join("runs"), root.join("cwd"), 0, None)
 }
 
 fn request(root: &Path) -> LaunchRequest {

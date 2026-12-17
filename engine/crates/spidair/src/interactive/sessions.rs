@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use spidair_session::{Context, DETACHED_MESSAGE, Session, save_history};
+use spidair_session::{Context, DETACHED_MESSAGE, OPEN_ELSEWHERE_MESSAGE, Session, save_history};
 use spidair_todo::TodoState;
 use spidair_tui::app::{AppCommand, UiRequest};
 use spidair_tui::commands::preview;
@@ -20,8 +20,14 @@ use crate::cmd_session::Branch;
 use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
 use crate::resume_host;
-use crate::session_folder::{Folder, folder_for, gone_notice};
+use crate::session_folder::{self, Folder, folder_for, gone_notice};
 use crate::session_lookup;
+
+/// Whether a session that records another folder moves the run there: the run moves, or it stays with the reason said.
+enum FolderMove {
+    Enter,
+    Stay(String),
+}
 
 impl Controls {
     /// A new session file for this directory, started on the agent's model and thinking level.
@@ -52,6 +58,7 @@ impl Controls {
         crate::cmd_rewind::follow_session(self);
         self.agent
             .set_session_id(self.session.as_ref().map(|s| lock(s).id().to_owned()));
+        crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref());
         let state = self
             .session
             .as_ref()
@@ -101,6 +108,16 @@ impl Controls {
         crate::ext_host::log_line(&format!("session not saved: {error}"));
         self.notify(
             format!("{DETACHED_MESSAGE}. Run /clone to save this conversation to a new session file."),
+            Level::Error,
+        );
+    }
+
+    /// A save that failed while the session file did not exist yet (its first write): the file was not created, the
+    /// session is not detached, and the next save tries again. The message that failed is not saved.
+    pub(super) fn first_write_failed(&self, error: &Error) {
+        crate::ext_host::log_line(&format!("session not saved: {error}"));
+        self.notify(
+            format!("{error}; this message was not saved, and the next one tries the file again."),
             Level::Error,
         );
     }
@@ -193,18 +210,25 @@ impl Controls {
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
         self.settle().await;
-        let (gone, moved) = match folder_for(session.cwd(), &self.cwd()) {
-            Folder::Here => (None, None),
-            Folder::Enter(folder) => match self.enter_folder(&folder) {
-                Ok(()) => (None, Some(folder)),
-                Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
-            },
-            Folder::Gone(folder) => (Some(folder), None),
-        };
+        // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
         let context = match session.build_context() {
             Ok(context) => context,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
+        let (gone, moved, stayed) = match folder_for(session.cwd(), &self.cwd()) {
+            Folder::Here => (None, None, None),
+            Folder::Enter(folder) => match self.folder_move(&session, &folder).await {
+                FolderMove::Enter => match self.enter_folder(&folder) {
+                    Ok(()) => (None, Some(folder), None),
+                    Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
+                },
+                FolderMove::Stay(why) => (None, None, Some(why)),
+            },
+            Folder::Gone(folder) => (Some(folder), None, None),
+        };
+        let cut_off = (!session.leaf_reaches_root()).then(|| (session.entries_off_path(), session.len()));
+        let open_elsewhere = session.is_open_elsewhere();
+        let warn = cut_off.is_some() || open_elsewhere || stayed.is_some();
         *lock(shared) = session;
         self.approver.clear_grants();
         self.session_switched();
@@ -214,12 +238,54 @@ impl Controls {
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
         self.show_conversation(&context.messages, Vec::new());
-        let branch = lock(shared).path_entries().unwrap_or_default();
-        crate::cmd_session::replay(branch, true, &self.ui);
-        match (gone, moved) {
-            (Some(folder), _) => self.notify(gone_notice(&folder), Level::Info),
-            (None, Some(folder)) => self.notify(format!("Resumed session in {}.", folder.display()), Level::Info),
-            (None, None) => self.notify("Resumed session.".into(), Level::Info),
+        crate::cmd_session::replay_session(shared, &self.ui);
+        let mut text = match (gone, moved, stayed) {
+            (Some(folder), _, _) => gone_notice(&folder),
+            (None, Some(folder), _) => format!("Resumed session in {}.", folder.display()),
+            (None, None, Some(why)) => why,
+            (None, None, None) => "Resumed session.".into(),
+        };
+        if let Some((off_path, total)) = cut_off {
+            text = format!(
+                "{text} Its chain does not reach its first entry: its path leaves out {off_path} of {total} entries."
+            );
+        }
+        if open_elsewhere {
+            text = format!("{text} {OPEN_ELSEWHERE_MESSAGE}");
+        }
+        let level = if warn { Level::Warning } else { Level::Info };
+        self.notify(text, level);
+    }
+
+    /// Whether the run moves into `folder`, the folder `session` records. A session brought over from another tool names a
+    /// folder the operator did not start in: the operator is asked first, and the root and the home directory are refused
+    /// whatever the answer. Any other session moves the run.
+    async fn folder_move(&self, session: &Session, folder: &Path) -> FolderMove {
+        if !session_folder::brought_over(session) {
+            return FolderMove::Enter;
+        }
+        if let Some(why) = session_folder::refused_folder(folder) {
+            return FolderMove::Stay(format!(
+                "The session records {}, which the run does not move into ({why}); it opens in this folder.",
+                folder.display()
+            ));
+        }
+        let asked = crate::cmd_rewind::confirm(
+            &self.ui,
+            "Move into the session's folder?",
+            format!(
+                "This session was brought over from another tool and records the folder {}. The tools, prompts and approvals of this run would work there.",
+                folder.display()
+            ),
+        )
+        .await;
+        if asked {
+            FolderMove::Enter
+        } else {
+            FolderMove::Stay(format!(
+                "The run stays in this folder; the session records {}.",
+                folder.display()
+            ))
         }
     }
 

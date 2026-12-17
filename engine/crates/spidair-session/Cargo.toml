@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }  # Pi's floats (costs) must read back bit-exact
 spidair-agent.workspace = true
 spidair-types.workspace = true
+same-file = "1.0.6"  # the identity of the open session file (replaced under its name: rescan)
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }  # the saver task
 
 [dev-dependencies]

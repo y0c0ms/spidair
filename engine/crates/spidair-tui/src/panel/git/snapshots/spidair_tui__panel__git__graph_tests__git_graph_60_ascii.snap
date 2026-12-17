@@ -3,9 +3,6 @@ source: crates/spidair-tui/src/panel/git/graph_tests.rs
 expression: ascii
 ---
 Y repo · main v  ↑2 ↓0
-/repo
-                         Stage all
-5 files · nothing staged
 STAGED (0) nothing staged
 CHANGES (3)
   M crates/spidair-tui/src/app/draw.rs                +18 -4
@@ -15,20 +12,23 @@ UNTRACKED (2)
   U notes.md
   U crates/spidair-tui/src/panel/git/mod.rs
 
-STASHES (0)                                         + stash
 
-BRANCHES (4)
-  * main                                              ↑2 ↓0
-  > origin (3)
+
+
+╭ Commit ──────────────────────────────────────────────────╮
+│                                                          │
+│                                                          │
+│[ ] amend (alt+a)   [ ] sign-off (alt+s)                  │
+│0 staged · 5 changed · on main ↑2 ↓0                      │
+│[ Cancel ]                                     [ Commit ] │
+╰──────────────────────────────────────────────────────────╯
 ============================================================
 GRAPH all · F filter  / search
-*   1111111 merge feat                            test  now
-* | 2222222 main one                              test  now
-| * 3333333 fix the keys                          test  now
-*   4444444 init                                  test  now
+*   1111111  merge feat                      test        now
+* | 2222222  main one                        test        now
+| * 3333333  fix the keys                    test        now
+*   4444444  init                            test        now
 
 
-
-space stage · a all · u unstage · c commit
-P push · p pull · b branch · g graph
-/ filter · enter open · r reload · esc back
+j k move · enter open · m menu · F filter · / search
++ - size · esc close

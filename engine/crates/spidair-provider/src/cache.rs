@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use spidair_types::Model;
 
+use crate::convert::compat_bool;
 use crate::prefix::{Fingerprint, STABILITY_TAIL_TOKENS, find_bust, fingerprint};
 use crate::stats::{CacheStats, CacheTicket, PreviousRequest};
 
@@ -66,44 +67,96 @@ pub fn bills_input(model: &Model) -> bool {
     model.cost.input > 0.0 || model.cost.cache_read > 0.0 || model.cost.cache_write > 0.0
 }
 
-/// What re-reading `tokens` costs at the model's input price, in dollars; `None` when that price is not set.
+/// What re-sending `tokens` costs after the cache expired, in dollars: nothing is cached any more, so the whole context
+/// is written to the cache again, at the write rate for the request's ttl. `None` when that price is not set.
+pub fn rewrite_cost(model: &Model, tokens: u64, long_retention: bool) -> Option<f64> {
+    write_usd(model, tokens, long_retention_for(model, long_retention))
+}
+
+/// Whether a request of `model` asks for the 1 h cache: the host's retention (`long_retention`), unless the model does
+/// not take long retention (`supportsLongCacheRetention`). Anthropic's `ttl: 1h` breakpoints follow this.
+pub(crate) fn long_retention_for(model: &Model, long_retention: bool) -> bool {
+    long_retention && compat_bool(model, "supportsLongCacheRetention").unwrap_or(true)
+}
+
+/// The price of writing a token to the cache, in dollars per million: Anthropic's 1 h write is 2x the input price, its
+/// 5 min write is the model's cache-write price. Other APIs have their own write price (the chat-completions APIs charge no write).
+fn write_price(model: &Model, long: bool) -> f64 {
+    if long && model.api == "anthropic-messages" {
+        2.0 * model.cost.input
+    } else {
+        model.cost.cache_write
+    }
+}
+
+/// The dollars of writing `tokens` to the cache at the write price for the ttl; `None` when that price is not set.
 #[expect(
     clippy::cast_precision_loss,
     reason = "token counts stay far below 2^52; the cost is an estimate"
 )]
-pub fn reread_cost(model: &Model, tokens: u64) -> Option<f64> {
-    (model.cost.input > 0.0).then(|| tokens as f64 * model.cost.input / 1_000_000.0)
+fn write_usd(model: &Model, tokens: u64, long: bool) -> Option<f64> {
+    let price = write_price(model, long);
+    (price > 0.0).then(|| tokens as f64 * price / 1_000_000.0)
 }
 
-/// The warning of a model switch that makes the next prompt re-read the conversation: the new model has no cache of it,
-/// so the whole context is re-read. `None` for the same model, a free target model, or a context within the tail
-/// tolerance.
-pub fn model_switch_warning(from: &Model, to: &Model, context_tokens: u64) -> Option<String> {
+/// The price note of writing `tokens` to the cache for the request's ttl, e.g. ` (about $2.68 at $8/M cache write, 1h)`;
+/// empty when the write is not priced.
+fn write_note(model: &Model, tokens: u64, long: bool) -> String {
+    let Some(usd) = write_usd(model, tokens, long) else {
+        return String::new();
+    };
+    let ttl = match (model.api.as_str(), long) {
+        ("anthropic-messages", true) => ", 1h",
+        ("anthropic-messages", false) => ", 5m",
+        _ => "",
+    };
+    format!(
+        " (about {} at ${}/M cache write{ttl})",
+        format_usd(usd),
+        write_price(model, long)
+    )
+}
+
+/// The warning of a model switch that makes the next prompt write the conversation to the new model's cache: the new model
+/// has no cache of it, so the whole context is written again. `None` for the same model, a free target model, or a context
+/// within the tail tolerance. Priced at the new model's cache-write rate for the ttl its requests use.
+pub fn model_switch_warning(from: &Model, to: &Model, context_tokens: u64, long_retention: bool) -> Option<String> {
     let same = from.provider == to.provider && from.id == to.id;
     if same || !bills_input(to) || context_tokens <= STABILITY_TAIL_TOKENS {
         return None;
     }
-    Some(switch_warning(
-        &format!("the switch to {}/{}", to.provider, to.id),
-        to,
-        context_tokens,
+    let long = long_retention_for(to, long_retention);
+    Some(format!(
+        "Prompt cache will be busted by the switch to {}/{}: about {context_tokens} tokens will be re-written to the cache on the next prompt{}.",
+        to.provider,
+        to.id,
+        write_note(to, context_tokens, long)
     ))
 }
 
-/// The warning of a thinking change on an Anthropic model: Anthropic reprocesses the messages after a changed thinking
-/// budget (the tools and the system prompt stay cached). The context is the bound of that re-read.
-pub fn thinking_switch_warning(model: &Model, context_tokens: u64) -> Option<String> {
-    if model.api != "anthropic-messages" || !bills_input(model) || context_tokens <= STABILITY_TAIL_TOKENS {
+/// The warning of a change of the thinking setting or of the effort on an Anthropic model (the effort is `output_config`,
+/// which the cache reads too: 2026-12-16 21:55, medium to high re-wrote the whole prompt). Anthropic writes the messages
+/// again; the system prompt and the tools stay cached (`kept_tokens`, see [`CacheStats::kept_tokens`]). The context is
+/// the bound of that rewrite, priced as a cache write. No change of the cache can be avoided on the public API for an
+/// effort change (see the change record `2026-12-16-effort-directive`).
+pub fn thinking_switch_warning(
+    model: &Model,
+    context_tokens: u64,
+    kept_tokens: u64,
+    long_retention: bool,
+) -> Option<String> {
+    if model.api != "anthropic-messages" || !bills_input(model) {
         return None;
     }
-    Some(switch_warning("the thinking change", model, context_tokens))
-}
-
-fn switch_warning(change: &str, model: &Model, tokens: u64) -> String {
-    let cost = reread_cost(model, tokens)
-        .map(|usd| format!(" (about {} at ${}/M input)", format_usd(usd), model.cost.input))
-        .unwrap_or_default();
-    format!("Prompt cache will be busted by {change}: about {tokens} tokens will be re-read on the next prompt{cost}.")
+    let rewritten = context_tokens.saturating_sub(kept_tokens);
+    if rewritten <= STABILITY_TAIL_TOKENS {
+        return None;
+    }
+    let long = long_retention_for(model, long_retention);
+    Some(format!(
+        "Prompt cache will be busted by the thinking change: about {rewritten} tokens will be re-written to the cache on the next prompt{}.",
+        write_note(model, rewritten, long)
+    ))
 }
 
 /// A dollar amount in a notice: cents, or `<$0.01` below a cent.
@@ -784,11 +837,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reread_is_priced_only_when_the_input_price_is_set() {
-        let mut model = Model::default();
-        assert_eq!(reread_cost(&model, 1_000_000), None);
-        model.cost.input = 2.0;
-        assert_eq!(reread_cost(&model, 500_000), Some(1.0));
+    fn an_expired_resend_is_priced_at_the_write_rate_for_its_ttl() {
+        // 812,000 tokens of Opus 5.5 (input $4, cache write $5 at 5 min, $8 at 1 h) re-sent after the cache expired.
+        let model = opus_5_5();
+        assert_eq!(rewrite_cost(&model, 812_000, true), Some(6.496));
+        assert_eq!(rewrite_cost(&model, 812_000, false), Some(4.06));
+        assert_eq!(rewrite_cost(&Model::default(), 812_000, true), None, "a free model");
     }
 
     #[test]
@@ -797,17 +851,20 @@ mod tests {
             api: "anthropic-messages".into(),
             ..Model::default()
         };
-        assert!(thinking_switch_warning(&model, 50_000).is_none(), "a free model");
+        assert!(
+            thinking_switch_warning(&model, 50_000, 0, true).is_none(),
+            "a free model"
+        );
         model.cost.input = 3.0;
         assert!(
-            thinking_switch_warning(&model, STABILITY_TAIL_TOKENS).is_none(),
+            thinking_switch_warning(&model, STABILITY_TAIL_TOKENS, 0, true).is_none(),
             "within the tail"
         );
-        assert!(thinking_switch_warning(&model, 50_000).is_some());
+        assert!(thinking_switch_warning(&model, 50_000, 0, true).is_some());
         model.api = "openai-completions".into();
         assert!(
-            thinking_switch_warning(&model, 50_000).is_none(),
-            "only Anthropic re-reads after a thinking change"
+            thinking_switch_warning(&model, 50_000, 0, true).is_none(),
+            "only Anthropic re-writes after a thinking change"
         );
     }
 
@@ -860,15 +917,94 @@ mod tests {
     }
 
     #[test]
-    fn a_model_switch_warns_with_the_reread_tokens_and_their_price() {
+    fn a_model_switch_warns_with_the_rewritten_tokens_and_their_write_price() {
         let from = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
         let to = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
         assert_eq!(
-            model_switch_warning(&from, &to, 50_100).as_deref(),
+            model_switch_warning(&from, &to, 50_100, false).as_deref(),
             Some(
                 "Prompt cache will be busted by the switch to anthropic/claude-haiku-4-5: about 50100 tokens will be \
-                 re-read on the next prompt (about $0.05 at $1/M input)."
+                 re-written to the cache on the next prompt (about $0.19 at $3.75/M cache write, 5m)."
             )
+        );
+    }
+
+    #[test]
+    fn a_switch_to_opus_is_priced_at_the_one_hour_and_the_five_minute_write_rate() {
+        let from = priced("anthropic", "claude-haiku-5-5", "anthropic-messages", 1.0);
+        let to = opus_5_5();
+        assert_eq!(
+            model_switch_warning(&from, &to, 100_000, true).as_deref(),
+            Some(
+                "Prompt cache will be busted by the switch to anthropic/claude-opus-5-5: about 100000 tokens will be \
+                 re-written to the cache on the next prompt (about $0.80 at $8/M cache write, 1h)."
+            )
+        );
+        assert_eq!(
+            model_switch_warning(&from, &to, 100_000, false).as_deref(),
+            Some(
+                "Prompt cache will be busted by the switch to anthropic/claude-opus-5-5: about 100000 tokens will be \
+                 re-written to the cache on the next prompt (about $0.50 at $5/M cache write, 5m)."
+            )
+        );
+    }
+
+    /// Opus 5.5: input $4, cache write $5 (5 min) and $8 (1 h).
+    fn opus_5_5() -> Model {
+        let mut model = priced("anthropic", "claude-opus-5-5", "anthropic-messages", 4.0);
+        model.cost.cache_write = 5.0;
+        model
+    }
+
+    #[test]
+    fn a_thinking_change_prices_the_whole_prefix_at_the_write_rate_for_its_ttl() {
+        // A 339,585-token prefix with nothing cached in this process (no request sent yet): 1 h writes cost 2x the $4
+        // input price ($8/M), 5 min writes the $5/M cache-write price.
+        let model = opus_5_5();
+        assert_eq!(
+            thinking_switch_warning(&model, 339_585, 0, true).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 339585 tokens will be re-written to the cache on \
+                 the next prompt (about $2.72 at $8/M cache write, 1h)."
+            )
+        );
+        assert_eq!(
+            thinking_switch_warning(&model, 339_585, 0, false).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 339585 tokens will be re-written to the cache on \
+                 the next prompt (about $1.70 at $5/M cache write, 5m)."
+            )
+        );
+    }
+
+    #[test]
+    fn a_thinking_change_keeps_the_cached_system_and_tools_out_of_the_price() {
+        // The same prefix with 4,474 tokens of system prompt and tools kept cached: 335,111 tokens are written again.
+        let model = opus_5_5();
+        assert_eq!(
+            thinking_switch_warning(&model, 339_585, 4_474, true).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 335111 tokens will be re-written to the cache on \
+                 the next prompt (about $2.68 at $8/M cache write, 1h)."
+            )
+        );
+        assert_eq!(
+            thinking_switch_warning(&model, 339_585, 4_474, false).as_deref(),
+            Some(
+                "Prompt cache will be busted by the thinking change: about 335111 tokens will be re-written to the cache on \
+                 the next prompt (about $1.68 at $5/M cache write, 5m)."
+            )
+        );
+    }
+
+    #[test]
+    fn a_retention_the_model_does_not_take_is_priced_as_five_minutes() {
+        let mut model = opus_5_5();
+        model.compat = Some(json!({"supportsLongCacheRetention": false}));
+        assert!(
+            thinking_switch_warning(&model, 339_585, 4_474, true)
+                .expect("a warning")
+                .ends_with("(about $1.68 at $5/M cache write, 5m)."),
         );
     }
 
@@ -883,15 +1019,15 @@ mod tests {
         };
         let haiku = priced("anthropic", "claude-haiku-4-5", "anthropic-messages", 1.0);
         assert!(
-            model_switch_warning(&sonnet, &sonnet, 50_100).is_none(),
+            model_switch_warning(&sonnet, &sonnet, 50_100, false).is_none(),
             "the same model"
         );
         assert!(
-            model_switch_warning(&sonnet, &free, 50_100).is_none(),
+            model_switch_warning(&sonnet, &free, 50_100, false).is_none(),
             "a free target model"
         );
         assert!(
-            model_switch_warning(&sonnet, &haiku, STABILITY_TAIL_TOKENS).is_none(),
+            model_switch_warning(&sonnet, &haiku, STABILITY_TAIL_TOKENS, false).is_none(),
             "within the tail tolerance"
         );
     }
@@ -900,13 +1036,13 @@ mod tests {
     fn a_thinking_change_warns_on_anthropic_models_only() {
         let sonnet = priced("anthropic", "claude-sonnet-4-5", "anthropic-messages", 3.0);
         assert_eq!(
-            thinking_switch_warning(&sonnet, 50_100).as_deref(),
+            thinking_switch_warning(&sonnet, 50_100, 0, false).as_deref(),
             Some(
-                "Prompt cache will be busted by the thinking change: about 50100 tokens will be re-read on the next \
-                 prompt (about $0.15 at $3/M input)."
+                "Prompt cache will be busted by the thinking change: about 50100 tokens will be re-written to the cache on the \
+                 next prompt (about $0.19 at $3.75/M cache write, 5m)."
             )
         );
         let other_api = priced("p", "m", "openai-completions", 3.0);
-        assert!(thinking_switch_warning(&other_api, 50_100).is_none());
+        assert!(thinking_switch_warning(&other_api, 50_100, 0, false).is_none());
     }
 }

@@ -8,6 +8,7 @@ use spidair_types::AgentEvent;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::Controls;
+use super::jobs_host::reply_run;
 use crate::compact_host::{SharedSession, lock};
 
 /// Sends the UI the session's inbox items.
@@ -38,17 +39,27 @@ pub(super) fn start(controls: &Controls) {
 /// and the UI gets the next snapshot.
 pub(super) fn command(controls: &Controls, command: AppCommand) {
     match command {
-        AppCommand::AnswerQuestion { id, answer } => {
-            if let Some(text) = answer_question(controls, &id, &answer) {
-                // The same routing as a typed message: a steer while a run is in progress, so the agent reads it during
-                // the run; a run starts when idle.
-                if controls.agent.is_idle() {
-                    controls.agent.start(controls.prompt_message(&text, true));
-                } else {
-                    controls.agent.steer(controls.prompt_message(&text, false));
+        AppCommand::AnswerQuestion { id, answer } => match question_run(controls, &id) {
+            // A question a subagent run asked: the run gets the answer as its reply, in a task of its own (a reply can
+            // wait for the run's slot), as the Jobs tab's reply does.
+            Some(run) => {
+                if answer_question(controls, &id, &answer).is_some() {
+                    let controls = controls.clone();
+                    tokio::spawn(async move { reply_run(&controls, &run, &answer).await });
                 }
             }
-        }
+            None => {
+                if let Some(text) = answer_question(controls, &id, &answer) {
+                    // The same routing as a typed message: a steer while a run is in progress, so the agent reads it during
+                    // the run; a run starts when idle.
+                    if controls.agent.is_idle() {
+                        controls.agent.start(controls.prompt_message(&text, true));
+                    } else {
+                        controls.agent.steer(controls.prompt_message(&text, false));
+                    }
+                }
+            }
+        },
         AppCommand::InboxDone(id) => mark_done(controls, &id),
         AppCommand::InboxSeen(ids) => mark_seen(controls, &ids),
         AppCommand::ReplyThread { thread, text } => {
@@ -58,6 +69,12 @@ pub(super) fn command(controls: &Controls, command: AppCommand) {
         _ => return,
     }
     send_snapshot(controls.session.as_ref(), &controls.ui);
+}
+
+/// The id of the subagent run question `id` came from, when it came from one.
+fn question_run(controls: &Controls, id: &str) -> Option<String> {
+    let session = controls.session.as_ref()?;
+    lock(session).question_run(id).ok().flatten().map(|run| run.id)
 }
 
 /// The answer to question `id`: the session records it and returns the message the agent gets. `None` when nothing was

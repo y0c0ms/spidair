@@ -10,6 +10,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
+use super::MIN_LIST;
 use super::branch_ops::Action;
 use super::graph::{self, Filter, Node, Ref};
 use super::graph_image;
@@ -26,8 +27,6 @@ use crate::theme::{Theme, Token};
 
 /// The smallest block the pane takes (its rule, its header and three commit rows).
 const MIN_ROWS: u16 = 5;
-/// The rows the rest of the tab keeps when the pane is sized: the header block, the list and the foot.
-const RESERVED: u16 = 9;
 /// Columns one lane takes in the graph column.
 const LANE_WIDTH: usize = 2;
 /// The most lanes the graph column draws; a wider history is cut at this many.
@@ -76,9 +75,10 @@ impl GitView {
             .collect()
     }
 
-    /// The height of the graph block (its rule included) in a middle of `total` rows: 0 when there is no room for it.
+    /// The height of the graph block (its rule included) in `total` rows below the top block: 0 unless `g` opened the
+    /// pane, and 0 when there is no room for it beside the changes list.
     pub(super) fn graph_height(&self, total: u16) -> u16 {
-        if total < MIN_ROWS + RESERVED {
+        if !self.graph_focus || total < MIN_ROWS + MIN_LIST {
             return 0;
         }
         let wanted = if self.graph_rows == 0 {
@@ -86,7 +86,7 @@ impl GitView {
         } else {
             self.graph_rows
         };
-        wanted.clamp(MIN_ROWS, total - RESERVED)
+        wanted.clamp(MIN_ROWS, total - MIN_LIST)
     }
 
     /// `g`: the graph pane takes the keys.
@@ -488,7 +488,8 @@ enum Lanes {
     Image(usize),
 }
 
-/// One commit row: its lanes, the hash, the ref badges, the subject, and the author and age at the right edge.
+/// One commit row: its lanes, then the columns of [`columns`]: the hash, the ref badges, the subject, the author and the
+/// age. Each cell is cut with `…` to its column, so no two cells touch.
 fn draw_node(node: &Node, lanes: Lanes, glyphs: &Glyphs, rect: Rect, selected: bool, canvas: &mut Canvas<'_>) {
     let theme = canvas.theme;
     let base = if selected {
@@ -518,37 +519,130 @@ fn draw_node(node: &Node, lanes: Lanes, glyphs: &Glyphs, rect: Rect, selected: b
         canvas.buf.set_stringn(x, rect.y, glyph, 1, base.patch(theme.fg(token)));
         x = x.saturating_add(u16::try_from(LANE_WIDTH).unwrap_or(2));
     }
-    let right = format!(
-        "{}  {}",
-        node.commit.author,
-        status::age_label(node.commit.when, status::now_secs())
-    );
-    let right_width = right.width();
-    let right_x = rect.right().saturating_sub(u16::try_from(right_width + 1).unwrap_or(0));
-    let left = |text: &str, style: Style, canvas: &mut Canvas<'_>, x: &mut u16| {
-        let room = usize::from(right_x.saturating_sub(*x));
-        if room == 0 {
-            return;
-        }
-        canvas.buf.set_stringn(*x, rect.y, text, room, style);
-        *x = x.saturating_add(u16::try_from(text.width()).unwrap_or(0));
-    };
-    left(&node.commit.short, base.patch(theme.fg(Token::Muted)), canvas, &mut x);
-    left(" ", base, canvas, &mut x);
-    for reference in &node.commit.refs {
-        let (text, token) = match reference {
+    let end = rect.right();
+    let total = usize::from(end.saturating_sub(x));
+    let badges: Vec<(String, Token)> = node
+        .commit
+        .refs
+        .iter()
+        .map(|reference| match reference {
             Ref::Head => (" HEAD ".to_owned(), Token::Accent),
             Ref::Local(name) => (format!(" {name} "), Token::MdLink),
             Ref::Remote(name) => (format!(" {name} "), Token::Dim),
             Ref::Tag(name) => (format!(" {name} "), Token::Success),
-        };
-        left(&text, base.patch(theme.fg(token)), canvas, &mut x);
-        left(" ", base, canvas, &mut x);
+        })
+        .collect();
+    let refs_wanted: usize = badges.iter().map(|(text, _)| text.width() + GAP).sum();
+    let cols = columns(total, refs_wanted);
+    let age = status::age_label(node.commit.when, status::now_secs());
+    let hash = cut(&node.commit.short, cols.hash);
+    let subject = cut(&node.commit.subject, cols.subject);
+    let author = cut(&node.commit.author, cols.author);
+    let age = cut(&age, cols.age);
+    let mut at = usize::from(x);
+    draw_cell(canvas.buf, at, rect.y, end, &hash, base.patch(theme.fg(Token::Muted)));
+    at += cols.hash + GAP;
+    draw_badges(canvas.buf, at, rect.y, end, cols.refs, &badges, base, theme);
+    at += cols.refs + GAP;
+    draw_cell(canvas.buf, at, rect.y, end, &subject, base.patch(theme.fg(Token::Text)));
+    at += cols.subject + GAP;
+    draw_cell(canvas.buf, at, rect.y, end, &author, base.patch(theme.fg(Token::Dim)));
+    at += cols.author + GAP;
+    // The age sits at the right of its column.
+    let age_at = at + cols.age.saturating_sub(age.width());
+    draw_cell(canvas.buf, age_at, rect.y, end, &age, base.patch(theme.fg(Token::Dim)));
+}
+
+/// The widths of a commit row's columns after its lanes: the hash, the refs, the subject, the author and the age. Each
+/// column is followed by one gap, so no two cells ever touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Columns {
+    /// The short hash.
+    pub(super) hash: usize,
+    /// The ref badges.
+    pub(super) refs: usize,
+    /// The subject.
+    pub(super) subject: usize,
+    /// The author.
+    pub(super) author: usize,
+    /// The age.
+    pub(super) age: usize,
+}
+
+/// The columns of a row `total` cells wide after its lanes, with `refs_wanted` cells of ref badges. The hash and the age
+/// keep their width; the author takes a quarter of what the flexible columns leave, at most [`AUTHOR_MAX`]; the refs take
+/// up to two fifths of what is left and at most what they want; the subject takes the rest.
+pub(super) fn columns(total: usize, refs_wanted: usize) -> Columns {
+    let fixed = HASH_WIDTH + AGE_WIDTH + 4 * GAP;
+    let rest = total.saturating_sub(fixed);
+    let author = AUTHOR_MAX.min(rest / 4);
+    let rest = rest - author;
+    let refs = refs_wanted.min(rest * 2 / 5);
+    Columns {
+        hash: HASH_WIDTH,
+        refs,
+        subject: rest - refs,
+        author,
+        age: AGE_WIDTH,
     }
-    left(&node.commit.subject, base.patch(theme.fg(Token::Text)), canvas, &mut x);
-    canvas
-        .buf
-        .set_stringn(right_x, rect.y, &right, right_width, base.patch(theme.fg(Token::Dim)));
+}
+
+/// The width of the short hash column.
+const HASH_WIDTH: usize = 7;
+/// The width of the age column (`now`, `12m`, `3h`, `2d`, `5w`).
+const AGE_WIDTH: usize = 4;
+/// The most cells the author column takes.
+const AUTHOR_MAX: usize = 16;
+/// The cells between two columns.
+const GAP: usize = 1;
+
+/// `text` cut with `…` to at most `width` cells.
+fn cut(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    format!("{}…", crate::text::prefix_within(text, width - 1))
+}
+
+/// Draws `text` at column `at` of row `y`, clipped at `end`.
+fn draw_cell(buf: &mut Buffer, at: usize, y: u16, end: u16, text: &str, style: Style) {
+    let x = u16::try_from(at).unwrap_or(u16::MAX);
+    if x >= end {
+        return;
+    }
+    buf.set_stringn(x, y, text, usize::from(end - x), style);
+}
+
+/// The ref badges of a row, one after another within `width` cells: a badge that does not fit is replaced by `…`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a cell's position, its clip and its style are one draw call"
+)]
+fn draw_badges(
+    buf: &mut Buffer,
+    at: usize,
+    y: u16,
+    end: u16,
+    width: usize,
+    badges: &[(String, Token)],
+    base: Style,
+    theme: &Theme,
+) {
+    let mut used = 0;
+    for (text, token) in badges {
+        let badge = text.width();
+        if used + badge > width {
+            if used < width {
+                draw_cell(buf, at + used, y, end, "…", base.patch(theme.fg(Token::Dim)));
+            }
+            break;
+        }
+        draw_cell(buf, at + used, y, end, text, base.patch(theme.fg(*token)));
+        used += badge + GAP;
+    }
 }
 
 /// The marks of the graph in one icon set: the commit's dot, the line that runs past it, and the rule.

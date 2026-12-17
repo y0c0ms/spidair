@@ -21,7 +21,7 @@
 mod render;
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -32,6 +32,12 @@ use spidair_session::{InboxItem, Progress, Question, Thread, unread_counts};
 
 use super::{Badge, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::wheel::Wheel;
+
+/// The id of the older group's header in the answers list (no thread has this id).
+pub(super) const OLDER: &str = "older";
+/// Answers whose last line is older than this many days are grouped under [`OLDER`], collapsed.
+const OLDER_AFTER_DAYS: u64 = 7;
+const DAY_MS: u64 = 86_400_000;
 
 /// The three lists, in the strip's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +109,10 @@ struct Hit {
 }
 
 /// The Inbox tab. See the [module docs](self).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one view state that a key toggles"
+)]
 pub struct InboxView {
     items: Vec<InboxItem>,
     list: List,
@@ -112,6 +122,15 @@ pub struct InboxView {
     show_done: bool,
     /// Whether the progress log lists every day, not only today (`f` on the progress list).
     all_days: bool,
+    /// The answers whose lines are shown (`enter` on a thread); the others show one line.
+    expanded: HashSet<String>,
+    /// Whether the older answers are listed under their group's header (`enter` on it).
+    older_open: bool,
+    /// Whether the answers list shows the unread threads only (`u`).
+    unread_only: bool,
+    /// The search text being typed (`/`), and the query the answers are filtered by (applied with `enter`).
+    search_draft: Option<String>,
+    query: String,
     /// The option each question's buttons point at, by question id (the default's when unset).
     picks: HashMap<String, usize>,
     draft: Option<Draft>,
@@ -149,6 +168,11 @@ impl InboxView {
             selected: [None, None, None],
             show_done: false,
             all_days: false,
+            expanded: HashSet::new(),
+            older_open: false,
+            unread_only: false,
+            search_draft: None,
+            query: String::new(),
             picks: HashMap::new(),
             draft: None,
             scroll: 0,
@@ -214,18 +238,44 @@ impl InboxView {
         (!ids.is_empty()).then_some(ViewRequest::SeenInbox { ids })
     }
 
-    /// The threads the answers list shows: open ones, and the done ones with `f`. The newest first.
+    /// The threads the answers list shows: open ones, and the done ones with `f`, under the unread filter and the search.
+    /// The newest first.
     fn threads(&self) -> Vec<&Thread> {
         let mut out: Vec<&Thread> = self
             .items
             .iter()
             .filter_map(|i| match i {
-                InboxItem::Thread(t) if self.show_done || !t.done => Some(t),
+                InboxItem::Thread(t) if (self.show_done || !t.done) && self.shows_thread(t) => Some(t),
                 _ => None,
             })
             .collect();
         out.sort_by_key(|t| std::cmp::Reverse(t.items.last().map_or(0, |l| l.at)));
         out
+    }
+
+    /// Whether the answers list is filtered: unread only, or a search on.
+    pub(super) fn filtering(&self) -> bool {
+        self.unread_only || !self.query.trim().is_empty()
+    }
+
+    /// Whether the answers list shows thread `t` under the unread filter and the search (a thread matches when one of its
+    /// lines contains the query, ignoring case).
+    fn shows_thread(&self, t: &Thread) -> bool {
+        let unread = !t.done && t.items.last().is_some_and(|l| l.from == spidair_session::Speaker::Me);
+        if self.unread_only && !unread {
+            return false;
+        }
+        let query = self.query.trim().to_lowercase();
+        query.is_empty() || t.items.iter().any(|l| l.text.to_lowercase().contains(&query))
+    }
+
+    /// The answers the list shows as its recent ones and its older ones (the last line is older than
+    /// [`OLDER_AFTER_DAYS`]), each newest first.
+    pub(super) fn thread_groups(&self) -> (Vec<&Thread>, Vec<&Thread>) {
+        let cutoff = self.now_ms.saturating_sub(OLDER_AFTER_DAYS * DAY_MS);
+        self.threads()
+            .into_iter()
+            .partition(|t| t.items.last().map_or(0, |l| l.at) >= cutoff)
     }
 
     /// The questions the questions list shows: unanswered ones first, then (with `f`) the answered and dismissed ones.
@@ -268,7 +318,15 @@ impl InboxView {
     /// The ids of the selectable blocks of `list`, in order (progress has none: its rows are only read).
     fn block_ids(&self, list: List) -> Vec<String> {
         match list {
-            List::Answers => self.threads().iter().map(|t| t.id.clone()).collect(),
+            List::Answers => {
+                let (recent, older) = self.thread_groups();
+                let mut ids: Vec<String> = recent.iter().map(|t| t.id.clone()).collect();
+                if !older.is_empty() {
+                    ids.push(OLDER.to_owned());
+                    ids.extend(older.iter().filter(|_| self.older_open).map(|t| t.id.clone()));
+                }
+                ids
+            }
             List::Questions => self.questions().iter().map(|q| q.id.clone()).collect(),
             List::Progress => Vec::new(),
         }
@@ -341,7 +399,74 @@ impl InboxView {
         true
     }
 
-    /// `enter` on the answers list: the thread goes to the prompt as a reply, its question as the chip's label.
+    /// `enter` on the answers list: a thread shows its lines, or hides them again; the older group's header opens or
+    /// closes the group.
+    fn expand_selected(&mut self) -> bool {
+        let Some(id) = self.selected_id(List::Answers) else {
+            return false;
+        };
+        if id == OLDER {
+            self.older_open = !self.older_open;
+        } else if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// The answers list's `r` (reply), `u` (the unread filter) and `/` (search).
+    fn answers_key(&mut self, key: char) -> bool {
+        match key {
+            'r' => self.reply(),
+            'u' => self.toggle_unread(),
+            _ => self.start_search(),
+        }
+    }
+
+    /// `u`: the answers list shows the unread threads only, or all of them again.
+    fn toggle_unread(&mut self) -> bool {
+        self.unread_only = !self.unread_only;
+        self.revision += 1;
+        true
+    }
+
+    /// `/`: the search text is typed, starting from the current query.
+    fn start_search(&mut self) -> bool {
+        self.search_draft = Some(self.query.clone());
+        self.revision += 1;
+        true
+    }
+
+    /// The search's key handling: typed text edits it, `enter` applies it (blank shows every thread), `esc` drops it.
+    fn search_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mut draft) = self.search_draft.take() else {
+            return false;
+        };
+        let keep = match key.code {
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                draft.push(c);
+                true
+            }
+            KeyCode::Backspace => {
+                draft.pop();
+                true
+            }
+            KeyCode::Enter => {
+                draft.trim().clone_into(&mut self.query);
+                false
+            }
+            KeyCode::Esc => false,
+            _ => {
+                self.search_draft = Some(draft);
+                return false;
+            }
+        };
+        self.search_draft = keep.then_some(draft);
+        self.revision += 1;
+        true
+    }
+
+    /// `r` on the answers list: the thread goes to the prompt as a reply, its question as the chip's label.
     fn reply(&mut self) -> bool {
         let Some(id) = self.selected_id(List::Answers) else {
             return false;
@@ -415,7 +540,7 @@ impl InboxView {
     /// `d`: the selected thread or question is done (it leaves the lists until `f`).
     fn done_selected(&mut self) -> bool {
         let id = match self.list {
-            List::Answers | List::Questions => self.selected_id(self.list),
+            List::Answers | List::Questions => self.selected_id(self.list).filter(|id| id != OLDER),
             List::Progress => None,
         };
         let Some(id) = id else {
@@ -538,6 +663,9 @@ impl SideView for InboxView {
         if self.draft.is_some() && self.draft_key(key) {
             return true;
         }
+        if self.search_draft.is_some() && self.search_key(key) {
+            return true;
+        }
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let used = match key.code {
             KeyCode::Tab if plain => {
@@ -558,10 +686,11 @@ impl SideView for InboxView {
             KeyCode::Left if self.list == List::Questions => self.pick_step(-1),
             KeyCode::Right if self.list == List::Questions => self.pick_step(1),
             KeyCode::Enter => match self.list {
-                List::Answers => self.reply(),
+                List::Answers => self.expand_selected(),
                 List::Questions => self.answer_selected(),
                 List::Progress => false,
             },
+            KeyCode::Char(c @ ('r' | 'u' | '/')) if plain && self.list == List::Answers => self.answers_key(c),
             KeyCode::Char('e') if plain && self.list == List::Questions => self.write_answer(),
             KeyCode::Char('d') if plain => self.done_selected(),
             KeyCode::Char('f') if plain => self.toggle_more(),
@@ -607,11 +736,11 @@ impl SideView for InboxView {
     }
 
     fn takes_text(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.search_draft.is_some()
     }
 
     fn takes_esc(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.search_draft.is_some()
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -193,7 +193,7 @@ pub(crate) fn session() -> (Harness, Term) {
 
 /// [`session`] on a terminal of `cols` columns: the Browser tab is the strip's last icon, and the strip only shows it
 /// when the columns fit all nine.
-fn session_at(cols: Option<u16>) -> (Harness, Term) {
+pub(crate) fn session_at(cols: Option<u16>) -> (Harness, Term) {
     let h = Harness::new(vec![Reply::Text("ready".to_owned())]);
     std::fs::write(h.cwd.join("notes.txt"), "first line\nsecond line\n").unwrap();
     git(&h.cwd, &["add", "notes.txt"]);

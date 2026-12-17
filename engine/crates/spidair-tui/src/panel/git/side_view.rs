@@ -8,8 +8,154 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 use super::{DOUBLE_CLICK, GitView, Row};
-use crate::panel::side::{RenderCtx, SideView, ViewIcon, ViewOverlay, ViewRequest};
+use crate::panel::side::{KeyHelp, RenderCtx, SideView, ViewIcon, ViewOverlay, ViewRequest};
 use crate::panel::wheel::Wheel;
+
+/// The keys the changes list answers (the default pane). `esc` comes first, as the panel's hint puts the way back first; it
+/// is not taken here: the panel gives it back to the prompt.
+const CHANGES_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "esc",
+        action: "back to prompt",
+    },
+    KeyHelp {
+        key: "space",
+        action: "stage",
+    },
+    KeyHelp {
+        key: "a",
+        action: "stage all",
+    },
+    KeyHelp {
+        key: "u",
+        action: "unstage",
+    },
+    KeyHelp {
+        key: "x",
+        action: "discard",
+    },
+    KeyHelp {
+        key: "c",
+        action: "commit",
+    },
+    KeyHelp {
+        key: "P",
+        action: "push",
+    },
+    KeyHelp {
+        key: "p",
+        action: "pull",
+    },
+    KeyHelp {
+        key: "f",
+        action: "fetch",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "open",
+    },
+    KeyHelp {
+        key: "/",
+        action: "filter",
+    },
+    KeyHelp {
+        key: "b",
+        action: "branches",
+    },
+    KeyHelp {
+        key: "g",
+        action: "graph",
+    },
+];
+/// The keys the commit message box answers while it has the focus.
+const MESSAGE_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "esc",
+        action: "leave",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "commit",
+    },
+    KeyHelp {
+        key: "ctrl+enter",
+        action: "commit & push",
+    },
+    KeyHelp {
+        key: "alt+enter",
+        action: "new line",
+    },
+    KeyHelp {
+        key: "alt+a",
+        action: "amend",
+    },
+    KeyHelp {
+        key: "alt+s",
+        action: "sign-off",
+    },
+];
+/// The keys the graph pane answers while `g` has it open.
+const GRAPH_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "j k",
+        action: "move",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "open",
+    },
+    KeyHelp {
+        key: "m",
+        action: "menu",
+    },
+    KeyHelp {
+        key: "F",
+        action: "filter",
+    },
+    KeyHelp {
+        key: "/",
+        action: "search",
+    },
+    KeyHelp {
+        key: "+ -",
+        action: "size",
+    },
+];
+/// The keys the branch overlay answers while `b` has it open.
+const BRANCH_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "esc",
+        action: "close",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "compare",
+    },
+    KeyHelp {
+        key: "S",
+        action: "switch",
+    },
+    KeyHelp {
+        key: "m",
+        action: "menu",
+    },
+    KeyHelp {
+        key: "l",
+        action: "remotes",
+    },
+    KeyHelp {
+        key: "space",
+        action: "stash",
+    },
+    KeyHelp {
+        key: "r",
+        action: "reload",
+    },
+    KeyHelp {
+        key: "esc",
+        action: "close",
+    },
+];
 
 impl SideView for GitView {
     fn id(&self) -> &'static str {
@@ -62,6 +208,9 @@ impl SideView for GitView {
         if self.picker.is_some() {
             return self.picker_key(key);
         }
+        if self.message_focus {
+            return self.message_key(key);
+        }
         if let Some(result) = self.graph_key(key) {
             return result;
         }
@@ -109,8 +258,10 @@ impl SideView for GitView {
                 if self.chip.contains(at) {
                     return self.open_picker();
                 }
-                if self.button.contains(at) {
-                    return self.press_button();
+                // A click on the commit box gives it the keys; a click on the rows below gives them back.
+                self.message_focus = self.message_area.contains(at);
+                if self.message_focus {
+                    return true;
                 }
                 let Some((_, row)) = self.hits.iter().find(|(y, _)| *y == ev.row).copied() else {
                     return false;
@@ -164,6 +315,18 @@ impl SideView for GitView {
         self.request.take()
     }
 
+    fn key_help(&self) -> &'static [KeyHelp] {
+        if self.message_focus {
+            MESSAGE_KEYS
+        } else if self.graph_focus {
+            GRAPH_KEYS
+        } else if self.branches_focus {
+            BRANCH_KEYS
+        } else {
+            CHANGES_KEYS
+        }
+    }
+
     fn on_paste(&mut self, text: &str) -> bool {
         if let Some(boxed) = &mut self.boxed {
             return boxed.on_paste(text);
@@ -180,11 +343,11 @@ impl SideView for GitView {
     }
 
     fn takes_esc(&self) -> bool {
-        self.typing || self.graph_typing
+        self.typing || self.graph_typing || self.message_focus
     }
 
     fn takes_text(&self) -> bool {
-        self.typing || self.graph_typing || self.picker.is_some()
+        self.typing || self.graph_typing || self.message_focus || self.picker.is_some()
     }
 
     fn slash_filters(&self) -> bool {

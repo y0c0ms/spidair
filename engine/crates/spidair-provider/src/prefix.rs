@@ -18,8 +18,9 @@ use crate::cache::CacheBust;
 pub(crate) const STABILITY_TAIL_TOKENS: u64 = 1024;
 
 /// Request keys that are not part of the cached prefix: output limits and sampling (Pi trims `max_tokens` as the
-/// context fills and the prefix is still read from cache), streaming, effort (a level change does not rewrite the
-/// cache), and an abort signal (not a setting). `thinking` is not a setting either: it is its own component, see
+/// context fills and the prefix is still read from cache), streaming, effort (a change of it does rewrite the cache, but
+/// this fingerprint does not report it: the thinking warning does, see `cache::thinking_switch_warning`), and an abort
+/// signal (not a setting). `thinking` is not a setting either: it is its own component, see
 /// [`Kind::Thinking`].
 const NOT_IN_PREFIX: [&str; 17] = [
     "max_tokens",
@@ -73,6 +74,15 @@ impl Fingerprint {
     /// The estimated tokens of the whole request (Node's `estimateOf`).
     pub(crate) fn estimate(&self) -> u64 {
         self.components.iter().map(Component::tokens).sum()
+    }
+
+    /// The estimated tokens of the tools and the system prompt: the part a change of the thinking setting keeps cached.
+    pub(crate) fn tools_and_system_tokens(&self) -> u64 {
+        self.components
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Tools | Kind::System))
+            .map(Component::tokens)
+            .sum()
     }
 }
 

@@ -11,8 +11,9 @@
 //! answers are added and the last `model` is kept. That is the cheapest read that gives the panel what it shows; the
 //! files of a machine with thousands of sessions are read on the request's own thread, never on the UI's.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -383,8 +384,9 @@ fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, Stri
 }
 
 /// Copies the sesync session at `source` (written by `tool`) into spidair's store, in spidair's format, and answers the
-/// file to open. A session already in the store (same id) is not written twice: its file is the answer.
-pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<PathBuf, String> {
+/// file to open. A session already in the store (same id) is not written twice: its copy is brought up to the source's
+/// conversion when no entry spidair wrote is in it (see [`refresh_copy`]); the notice says when it was not.
+pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<ImportedSession, String> {
     let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let imported = spidair_sesync::convert::convert_session(tool, &text, source)?;
     let folder = if imported.cwd.is_empty() {
@@ -394,19 +396,86 @@ pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) ->
     };
     let dir = default_session_dir(agent_dir, &folder);
     if let Ok(Some(existing)) = Session::find(&dir, &imported.id) {
-        return Ok(existing);
+        return refresh_copy(&existing, &imported.body, source);
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{}_{}.jsonl", stamp(&imported.timestamp), imported.id));
     // A new file only: an existing one is never overwritten (it may be a session another spidair has open).
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(imported.body.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path)
+    spidair_session::write_new_file(&path, imported.body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(ImportedSession { path, notice: None })
+}
+
+/// The file an import answers, and what the operator should know about it when the import did not write it as the source
+/// has it now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ImportedSession {
+    /// The session's file in the store.
+    pub path: PathBuf,
+    /// Why the copy was left as it is (the source has changed since it was made); `None` when it is the source's conversion.
+    pub notice: Option<String>,
+}
+
+/// Brings the copy `copy` of an imported session up to `fresh`, the source's conversion, when the copy holds no entry
+/// spidair wrote: every entry of the copy is one the conversion has too (a copy made before a conversion fix is one the
+/// conversion replaces). A copy with an entry of its own (a message, a rename) is kept, and so is one another spidair has
+/// open; the notice names the reason. The copy is read again under the claim, so a session that had it open has written
+/// its last entry first.
+fn refresh_copy(copy: &Path, fresh: &str, source: &Path) -> Result<ImportedSession, String> {
+    let kept = |why: &str| ImportedSession {
+        path: copy.to_path_buf(),
+        notice: Some(format!(
+            "The copy of this session at {} was not brought up to date from {}: {why}. It opens as it is.",
+            copy.display(),
+            source.display()
+        )),
+    };
+    let read = |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    if read(copy)? == fresh {
+        return Ok(ImportedSession {
+            path: copy.to_path_buf(),
+            notice: None,
+        });
+    }
+    let claim = match spidair_session::claim(copy) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return Ok(kept("it is open in a running spidair")),
+        Err(e) => return Err(format!("{}: {e}", copy.display())),
+    };
+    let current = read(copy)?;
+    if current == fresh {
+        return Ok(ImportedSession {
+            path: copy.to_path_buf(),
+            notice: None,
+        });
+    }
+    if !holds_only_entries_of(&current, fresh) {
+        return Ok(kept("it has entries spidair wrote after the import"));
+    }
+    spidair_session::replace_session_file(&claim, copy, fresh.as_bytes())
+        .map_err(|e| format!("{}: {e}", copy.display()))?;
+    Ok(ImportedSession {
+        path: copy.to_path_buf(),
+        notice: None,
+    })
+}
+
+/// Whether every entry line of `copy` has an id that `fresh` has too. A line that is not JSON is a torn write, which an
+/// import leaves and spidair never does: it does not count as an entry of spidair's.
+fn holds_only_entries_of(copy: &str, fresh: &str) -> bool {
+    let fresh_ids: HashSet<String> = entry_ids(fresh).into_iter().flatten().collect();
+    entry_ids(copy)
+        .into_iter()
+        .all(|id| id.is_some_and(|id| fresh_ids.contains(&id)))
+}
+
+/// The id of each entry line of a session file's `text` (`None` for an entry without one); the header and the lines that
+/// are not JSON are left out.
+fn entry_ids(text: &str) -> Vec<Option<String>> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("type").and_then(Value::as_str) != Some("session"))
+        .map(|value| value.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 /// Pi's file-name form of an ISO timestamp: `2026-11-20T10-00-00-000Z` for `2026-11-20T10:00:00.000Z`.
@@ -673,7 +742,9 @@ mod tests {
         let cwd = serde_json::to_string(&agent.path().join("work").display().to_string()).expect("json");
         fs::write(&source, JOURNAL.replace("\"CWD\"", &cwd)).expect("journal");
 
-        let picked = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal").expect("imported");
+        let picked = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal")
+            .expect("imported")
+            .path;
         assert_ne!(picked, current);
         assert!(current.exists(), "an import does not touch the open session's file");
         open.append_message(Message::User(UserMessage::new("still here")))
@@ -724,6 +795,128 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// A source that grew after its import: one more user message after the answer.
+    const GROWN: &str = concat!(
+        "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"a1\",\"timestamp\":\"2026-11-20T10:01:00.000Z\",",
+        "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"and then\"}]}}\n"
+    );
+
+    /// The journal `body` written as the source of an import into `folder`.
+    fn write_journal(agent: &Path, folder: &Path, body: &str) -> PathBuf {
+        let cwd = serde_json::to_string(&folder.display().to_string()).expect("json");
+        let source = agent.join("journal.jsonl");
+        fs::write(&source, body.replace("\"CWD\"", &cwd)).expect("journal");
+        source
+    }
+
+    #[test]
+    fn an_import_cut_short_leaves_no_file_under_the_session_name() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let folder = agent.path().join("work");
+        let source = write_journal(agent.path(), &folder, JOURNAL);
+        let dir = default_session_dir(agent.path(), &folder);
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let target = dir.join("2026-11-20T10-00-00-000Z_c-1.jsonl");
+        // The import's temp file cannot be made, so the write stops before the link: what a cut before the link leaves.
+        let temp = PathBuf::from(format!("{}.tmp", target.display()));
+        fs::create_dir(&temp).expect("a directory in the way of the temp file");
+        let error = import(agent.path(), agent.path(), &source, "journal").expect_err("cut short");
+        assert!(!target.exists(), "no file under the session's name: {error}");
+        fs::remove_dir(&temp).expect("the way is clear");
+        let imported = import(agent.path(), agent.path(), &source, "journal").expect("imported");
+        assert_eq!(imported.path, target);
+        assert_eq!(Session::open(&target).expect("opens").len(), 2);
+    }
+
+    #[test]
+    fn a_second_import_of_a_source_that_grew_brings_the_new_entries() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let folder = agent.path().join("work");
+        let source = write_journal(agent.path(), &folder, JOURNAL);
+        let first = import(agent.path(), agent.path(), &source, "journal")
+            .expect("imported")
+            .path;
+        assert_eq!(Session::open(&first).expect("opens").len(), 2);
+
+        write_journal(agent.path(), &folder, &format!("{JOURNAL}{GROWN}"));
+        let second = import(agent.path(), agent.path(), &source, "journal").expect("imported again");
+        assert_eq!(second.path, first);
+        assert_eq!(second.notice, None);
+        assert_eq!(
+            Session::open(&first).expect("opens").len(),
+            3,
+            "the source's new entry is in the copy"
+        );
+    }
+
+    #[test]
+    fn a_second_import_replaces_a_copy_made_before_a_conversion_fix() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let folder = agent.path().join("work");
+        let source = write_journal(agent.path(), &folder, JOURNAL);
+        let first = import(agent.path(), agent.path(), &source, "journal")
+            .expect("imported")
+            .path;
+        let converted = fs::read_to_string(&first).expect("read");
+        // A copy made by an older conversion: the same entries, one of them with other text.
+        fs::write(&first, converted.replace("fix the parser", "an older reading")).expect("stale");
+        let second = import(agent.path(), agent.path(), &source, "journal").expect("imported again");
+        assert_eq!(second.notice, None);
+        assert_eq!(
+            fs::read_to_string(&first).expect("read"),
+            converted,
+            "the copy is the conversion again"
+        );
+    }
+
+    #[test]
+    fn a_second_import_keeps_a_copy_spidair_wrote_to_and_says_so() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let folder = agent.path().join("work");
+        let source = write_journal(agent.path(), &folder, JOURNAL);
+        let first = import(agent.path(), agent.path(), &source, "journal")
+            .expect("imported")
+            .path;
+        let mut copy = Session::open(&first).expect("opens");
+        copy.append_message(Message::User(UserMessage::new("mine")))
+            .expect("appended");
+        drop(copy);
+
+        write_journal(agent.path(), &folder, &format!("{JOURNAL}{GROWN}"));
+        let second = import(agent.path(), agent.path(), &source, "journal").expect("imported again");
+        assert_eq!(second.path, first);
+        let notice = second.notice.expect("the copy was not brought up to date");
+        assert!(notice.contains("spidair wrote"), "{notice}");
+        assert_eq!(
+            Session::open(&first).expect("opens").len(),
+            3,
+            "the entry spidair wrote is kept"
+        );
+    }
+
+    #[test]
+    fn a_second_import_of_a_copy_open_in_another_spidair_says_so_and_leaves_it() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let folder = agent.path().join("work");
+        let source = write_journal(agent.path(), &folder, JOURNAL);
+        let first = import(agent.path(), agent.path(), &source, "journal")
+            .expect("imported")
+            .path;
+        let before = fs::read_to_string(&first).expect("read");
+        let open = Session::open(&first).expect("opens");
+
+        write_journal(agent.path(), &folder, &format!("{JOURNAL}{GROWN}"));
+        let second = import(agent.path(), agent.path(), &source, "journal").expect("imported again");
+        let notice = second.notice.expect("said");
+        assert!(notice.contains("open in a running spidair"), "{notice}");
+        assert_eq!(
+            fs::read_to_string(&first).expect("read"),
+            before,
+            "the copy is as it was"
+        );
+        drop(open);
+    }
+
     /// A sesync journal: the header and two messages, as `sesync-conv` writes it.
     const JOURNAL: &str = concat!(
         "{\"type\":\"session\",\"version\":3,\"id\":\"c-1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":\"CWD\"}\n",
@@ -743,7 +936,9 @@ mod tests {
         let journal = JOURNAL.replace("\"CWD\"", &cwd);
         fs::write(&source, journal).expect("journal");
 
-        let path = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal").expect("imported");
+        let path = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal")
+            .expect("imported")
+            .path;
         assert!(path.starts_with(agent.path().join("sessions")), "{}", path.display());
         assert!(
             path.file_name()
@@ -754,7 +949,9 @@ mod tests {
         assert_eq!(context.messages.len(), 2);
         assert_eq!(session.id(), "c-1");
         // A second import of the same session is the same file, not a second copy.
-        let again = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal").expect("again");
+        let again = import(agent.path(), &agent.path().join("elsewhere"), &source, "journal")
+            .expect("again")
+            .path;
         assert_eq!(again, path);
         assert_eq!(session_files(agent.path()).len(), 1);
     }

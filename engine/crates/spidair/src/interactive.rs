@@ -20,7 +20,7 @@ use spidair::ext_host::ExtHost;
 use spidair::mcp_tools;
 use spidair::rewind::Rewind;
 use spidair_agent::{Agent, ToolHook};
-use spidair_approve::Approver;
+use spidair_approve::{Approver, AskBridge};
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
@@ -28,6 +28,7 @@ use spidair_provider::{model_switch_warning, thinking_switch_warning};
 use spidair_rpc::Host;
 
 use crate::SideViewsFn;
+use crate::resume_hint;
 use crate::resume_host;
 use crate::signals;
 use spidair_subagents::runner::Runner;
@@ -62,8 +63,8 @@ use crate::footer_data;
 use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
-use crate::setup::{Built, build_with, cache_options, register_llama_swap};
-use crate::subagents::{append_log, child_hook, on_screen, subagent_runner, subagent_settings_found};
+use crate::setup::{Built, build_with, cache_options, long_cache_retention, register_llama_swap};
+use crate::subagents::{append_log, child_hook, on_screen, serve_session, subagent_runner, subagent_settings_found};
 use crate::swarm_tool;
 use crate::usage_host;
 use crate::welcome_recent::{self, welcome_info};
@@ -149,8 +150,12 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The catalogue the `subagent` tool checks a child's model against, shared with the host: the start's own fetch (or
     // Ctrl+R) replaces it under the tool, so the pty path judges by the list the panel shows.
     let catalogue = spidair_subagents::tool::catalogue(config.available().into_iter().cloned().collect());
+    // The approval questions go to the app's dialog (the same UI channel the extensions use, made here). The subagent tool
+    // asks on it too, so the channel and the bridge exist before the tools are built.
+    let (ui_tx, ui_rx) = unbounded_channel();
+    let approval = approval_bridge(ui_tx.clone());
     let (runner, mut tools, problems, mcp_bundles) =
-        runner_and_tools(&config, &env, &cwd, &approver, &budget, &catalogue).await;
+        runner_and_tools(&config, &env, &cwd, &approver, &budget, &catalogue, &approval).await;
     // The restart tool and the state the hand-over shares: the handle is filled once the agent, the run registry and
     // the session exist, and the tool rides the lazy `restart_engine` bundle (only this TUI registers it).
     let restart = Arc::new(crate::restart::Handle::default());
@@ -162,8 +167,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The swarm tool: its switches go to the command loop below, which sets the mode as `/swarm` does.
     let (swarm_tx, swarm_rx) = unbounded_channel();
     tools.push(Arc::new(spidair_subagents::swarm::SetSwarmModeTool::new(swarm_tx)));
-    // The approval questions go to the app's dialog (the same UI channel the extensions use, made here).
-    let (ui_tx, ui_rx) = unbounded_channel();
     // One browser for the top level: `browser_view` and the browser MCP tool share it, and the first MCP call starts it.
     let browser = crate::browser_tool::shared_host(env.home().ok());
     tools.push(crate::browser_tool::tool(ui_tx.clone(), browser.clone()));
@@ -199,7 +202,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             base_prompt,
             base,
             todo,
-            branch,
         },
         host,
     ) = build_hosted(
@@ -212,7 +214,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         Links {
             plan_approver: Some(plan_ui),
             budget: budget.clone(),
-            approval: Some(approval_bridge(ui_tx.clone())),
+            approval: Some(Arc::clone(&approval)),
             bust: bust.clone(),
             cache_stats: cache_stats.clone(),
             edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
@@ -248,7 +250,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     };
     // The earlier conversation of a resumed session is shown before anything else: its branch is read and sent in
     // chunks while the UI thread draws, so the first frame does not wait for the whole file.
-    cmd_session::replay(branch, !messages.is_empty(), &ui_tx);
+    if let Some(shared) = &session
+        && !messages.is_empty()
+    {
+        cmd_session::replay_session(shared, &ui_tx);
+    }
     // A restart hands this session the state of the engine that started it (away mode with its events, the approval
     // mode): give it back before the session start, so the first frame and the continuation run are what the operator
     // left. An ordinary start of the session restores nothing.
@@ -274,6 +280,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
 
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
     runner.swarm_leads().store(leads, Ordering::SeqCst);
+    serve_session(Some(&runner), session.as_ref(), &agent);
     let scope = scope::initial(&config.settings().enabled_models, &config.available());
     let state = Arc::new(Mutex::new(Shared {
         footer,
@@ -312,6 +319,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         restart,
         todo,
         runner: Some(Arc::clone(&runner)),
+        cache_stats: cache_stats.clone(),
     };
     controls.refresh_commands();
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
@@ -413,9 +421,13 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     )
     .await;
     // The app dropped its command sender on return: the command loop ends once it has taken the last commands.
-    if let Err(e) = commands.await {
-        crate::ext_host::log_line(&format!("command loop stopped: {e}"));
-    }
+    let exit_session = match commands.await {
+        Ok(session) => session,
+        Err(e) => {
+            crate::ext_host::log_line(&format!("command loop stopped: {e}"));
+            None
+        }
+    };
     // The operator quit (a successful restart execs inside `App::run`, so it never reaches this line): herdr releases
     // the pane and its pane file is removed (the herdr port acts on `reason: "quit"` only).
     ext.emit(&agent, EventName::SessionShutdown, json!({"reason": "quit"}));
@@ -432,6 +444,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         crate::ext_host::log_line(&format!("run panel stopped: {e}"));
     }
     ui?;
+    // `App::run` returned, so the terminal is back on the normal screen. A `/restart` never gets here: its hand-over
+    // execs the new engine (or, on Windows, exits with its status) inside `App::run`.
+    resume_hint::print_on_exit(exit_session.as_ref());
     Ok(stop_code.load(Ordering::SeqCst))
 }
 
@@ -454,6 +469,10 @@ fn ui_app(keys_file: &Path, plan: PlanMode, link: PlanLink, icons: IconMode, con
 /// The agent's runner and the tools it offers at the top level: `subagent` when the depth allows it, and the MCP tools.
 /// This process is the top-level session (children run in rpc mode), so it has no supervisor to contact. The problems
 /// of the agent definitions come back for [`report_problems`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the subagent tools' parts: the config and the process's folder and budget, the approver and its question, the catalogue"
+)]
 async fn runner_and_tools(
     config: &Config,
     env: &Env,
@@ -461,6 +480,7 @@ async fn runner_and_tools(
     approver: &Arc<Approver>,
     budget: &BudgetLink,
     catalogue: &spidair_subagents::tool::Catalogue,
+    approval: &Arc<dyn AskBridge>,
 ) -> (
     Arc<Runner>,
     Vec<Arc<dyn Tool>>,
@@ -487,9 +507,10 @@ async fn runner_and_tools(
     let (runner, problems) = subagent_runner(config, env, cwd, settings, depth, child);
     runner.track_commitments(&budget.commitments());
     let mut tools: Vec<Arc<dyn Tool>> = if subagent {
-        let mut offered: Vec<Arc<dyn Tool>> = vec![Arc::new(
-            SubagentTool::with_budget(Arc::clone(&runner), budget.remaining()).with_catalogue(catalogue),
-        )];
+        let tool = SubagentTool::with_budget(Arc::clone(&runner), budget.remaining())
+            .with_catalogue(catalogue)
+            .with_model_approval(crate::subagents::model_approval(approver, Some(Arc::clone(approval))));
+        let mut offered: Vec<Arc<dyn Tool>> = vec![Arc::new(tool)];
         // The state of the runs of this session (Node's `swarm_status`), as `subagent_tools` offers it in the other
         // modes. The top level only: Node's subagents-tree skips children.
         if depth == 0 {
@@ -560,6 +581,9 @@ fn lock_state(state: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// The host side of the slash commands: the agent, the catalogue and providers (the rpc host's), the UI, the session
 /// (and the directory its files are in), and the state shared with the relay. `commands` is weak: a strong sender
 /// here would keep the command loop from ending when the app quits.
+/// How long an Esc waits for the aborted run to end before its queued messages are left queued.
+const ABANDON_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Clone)]
 pub(crate) struct Controls {
     agent: Agent,
@@ -597,6 +621,8 @@ pub(crate) struct Controls {
     todo: TodoStore,
     /// The subagent runner the Jobs tab stops and replies to; `None` where no runs are started (tests).
     runner: Option<Arc<Runner>>,
+    /// The run's prompt-cache stats: the tools and system prompt a thinking change keeps cached (see `set_thinking`).
+    cache_stats: spidair_provider::CacheStats,
 }
 
 impl Controls {
@@ -649,22 +675,26 @@ impl Controls {
     /// aborted. They go out as the next run once the aborted one has ended. The aborted run does not take them itself
     /// (see `Agent::abort`).
     fn abort_and_send_queued(&self) {
-        let (steering, follow_up) = self.agent.clear_queues();
-        self.agent.abort();
-        let queued: Vec<String> = steering
-            .into_iter()
-            .chain(follow_up)
-            .filter(|text| !text.is_empty())
-            .collect();
-        if queued.is_empty() {
-            return;
-        }
-        let text = queued.join("\n\n");
-        let images = images::image_blocks(&text, self.takes_images());
-        let agent = self.agent.clone();
+        let controls = self.clone();
         tokio::spawn(async move {
-            agent.wait_idle().await;
-            agent.start(images::message(text, images));
+            let takes_images = controls.takes_images();
+            let sent = controls
+                .agent
+                .abort_and_send_queued(ABANDON_WAIT, |text| {
+                    let images = images::image_blocks(&text, takes_images);
+                    images::message(text, images)
+                })
+                .await;
+            if !sent {
+                controls
+                    .ui
+                    .send(UiRequest::Notify {
+                        text: "esc did not stop the running tool; the queued messages stay queued. Esc again to retry."
+                            .into(),
+                        level: Level::Warning,
+                    })
+                    .ok();
+            }
         });
     }
 
@@ -766,7 +796,8 @@ impl Controls {
                         Level::Error,
                     ),
                 }
-                self.warn_cache_switch(|tokens| model_switch_warning(&from, &model, tokens));
+                let long_retention = long_cache_retention(&self.agent_dir);
+                self.warn_cache_switch(|tokens| model_switch_warning(&from, &model, tokens, long_retention));
             }
             Err(message) => self.notify(message, Level::Error),
         }
@@ -878,7 +909,9 @@ impl Controls {
             ),
         }
         if applied != before {
-            self.warn_cache_switch(|tokens| thinking_switch_warning(&self.agent.config().model, tokens));
+            let (model, kept) = (self.agent.config().model, self.cache_stats.kept_tokens());
+            let long_retention = long_cache_retention(&self.agent_dir);
+            self.warn_cache_switch(|tokens| thinking_switch_warning(&model, tokens, kept, long_retention));
         }
         self.refresh_commands();
     }
@@ -954,6 +987,20 @@ impl Controls {
 
 /// Notice of the session commands when this run keeps no session file (`--no-session`).
 const NO_FILE: &str = "Not available: this run has no session file (--no-session).";
+
+/// `/import`: the sesync session at `path` is brought into the store and opened. What the import could not bring up to date
+/// is said first.
+async fn resume_import(controls: &Controls, path: &Path, tool: &str) {
+    match resume_host::import(&controls.agent_dir, &controls.cwd(), path, tool) {
+        Ok(imported) => {
+            if let Some(notice) = imported.notice {
+                controls.notify(notice, Level::Warning);
+            }
+            controls.open_session(&imported.path).await;
+        }
+        Err(e) => controls.notify(format!("Import failed: {e}"), Level::Error),
+    }
+}
 
 /// Carries out one UI command; false when the user quit.
 #[expect(
@@ -1042,12 +1089,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             crate::resume_preview::spawn(path, tool, controls.ui.clone());
         }
         AppCommand::DeleteSesyncSession { path } => delete_sesync_session(controls, path),
-        AppCommand::ResumeImport { path, tool } => {
-            match resume_host::import(&controls.agent_dir, &controls.cwd(), &path, &tool) {
-                Ok(session) => controls.open_session(&session).await,
-                Err(e) => controls.notify(format!("Import failed: {e}"), Level::Error),
-            }
-        }
+        AppCommand::ResumeImport { path, tool } => resume_import(controls, &path, &tool).await,
         AppCommand::Tree => controls.tree_menu(),
         AppCommand::TreeTo(id) => controls.tree_to(&id).await,
         AppCommand::Revert => controls.revert().await,
@@ -1100,8 +1142,9 @@ fn input_source(text: &str) -> &'static str {
 /// user is back" handler reads (a bridge notice has `source: "bridge"`, see [`input_source`]). That holds whether the
 /// agent is idle (a prompt) or running (a steer, a follow-up, queued and delivered later: the same message, so it is
 /// dispatched once, here). A prompt then goes to `before_agent_start`. A queued steer also reaches the running tool calls
-/// (see `Agent::preempt_flag`).
-async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) {
+/// (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or `/resume` may have replaced the one
+/// it started with.
+async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
     while let Some(command) = commands.recv().await {
         // A prompt after a long idle period is first put to the operator (see `cache_idle`); a cancelled one is not sent.
         if let AppCommand::Prompt(text) = &command
@@ -1125,6 +1168,7 @@ async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppC
             break;
         }
     }
+    controls.session
 }
 
 /// The agent and its session, built with the default-on and user extensions after its guard and before its user hooks
@@ -1629,6 +1673,7 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            cache_stats: spidair_provider::CacheStats::default(),
         };
         (controls, requests)
     }
@@ -1968,6 +2013,7 @@ mod tests {
             spidair_subagents::settings::Settings::default(),
             Vec::new(),
             dir.path().join("runs"),
+            dir.path().to_path_buf(),
             1,
             None,
         );
@@ -2013,6 +2059,7 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            cache_stats: spidair_provider::CacheStats::default(),
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -2089,6 +2136,7 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
+            cache_stats: spidair_provider::CacheStats::default(),
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -2228,8 +2276,13 @@ mod tests {
         );
     }
 
+    /// The tests that move the process into another folder hold this, one at a time: the folder is the process's, so a test
+    /// running alongside reads the other test's folder.
+    static FOLDER_MOVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn resume_of_a_session_in_another_existing_folder_moves_the_run_there() {
+        let _moves = FOLDER_MOVES.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path().join("here");
         let there = dir.path().join("there");
@@ -2292,6 +2345,234 @@ mod tests {
             notices(&sent),
             [(format!("Resumed session in {}.", there.display()), Level::Info)]
         );
+    }
+
+    /// A sesync journal of a session that ran in `folder` (`imp-1`): one question and its answer, as sesync writes it.
+    fn journal_of(folder: &Path) -> String {
+        let cwd = serde_json::to_string(&folder.display().to_string()).expect("json");
+        format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"imp-1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"cwd\":{cwd}}}\n",
+                "{{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+                "\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"from elsewhere\"}}]}}}}\n",
+                "{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2026-11-20T10:00:05.000Z\",",
+                "\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}],\"model\":\"m\"}}}}\n",
+            ),
+            cwd = cwd
+        )
+    }
+
+    /// The session `imp-1` of [`journal_of`], imported into the store of `dir` from `here`, with the controls of `here`.
+    fn imported_session_controls(dir: &Path, here: &Path, there: &Path) -> (Controls, UnboundedReceiver<UiRequest>) {
+        let source = dir.join("journal.jsonl");
+        std::fs::write(&source, journal_of(there)).unwrap();
+        resume_host::import(dir, here, &source, "journal").expect("imported");
+        let config = test_config(dir);
+        let here_session = Session::create(&config.sessions_dir(here).unwrap(), here).unwrap();
+        let (mut controls, ui, _tx, _commands) = session_controls(dir, Some(here_session));
+        controls.location = Arc::new(Mutex::new(Location {
+            cwd: here.to_path_buf(),
+            sessions_dir: config.sessions_dir(here).ok(),
+        }));
+        controls.config = Arc::clone(&config);
+        (controls, ui)
+    }
+
+    /// The next yes-or-no the UI is asked: its title and the channel its answer goes back on.
+    async fn next_confirm(ui: &mut UnboundedReceiver<UiRequest>) -> Option<(String, oneshot::Sender<bool>)> {
+        while let Some(request) = ui.recv().await {
+            if let UiRequest::ConfirmDefaultNo { title, reply, .. } = request {
+                return Some((title, reply));
+            }
+        }
+        None
+    }
+
+    /// Answers the next yes-or-no the UI is asked with `answer`; returns its title.
+    async fn answer_next_confirm(ui: &mut UnboundedReceiver<UiRequest>, answer: bool) -> String {
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), next_confirm(ui)).await;
+        let (title, reply) = asked.expect("the run asks before it moves").expect("the UI is open");
+        reply.send(answer).ok();
+        title
+    }
+
+    /// An imported session that names another folder asks before the run moves there: a no keeps the run here.
+    #[tokio::test]
+    async fn an_imported_session_naming_another_folder_asks_before_the_run_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (controls, mut ui) = imported_session_controls(dir.path(), &here, &there);
+
+        let (applied, title) = tokio::join!(
+            apply(&controls, AppCommand::Resume("imp-1".into())),
+            answer_next_confirm(&mut ui, false)
+        );
+        assert!(applied);
+        assert_eq!(title, "Move into the session's folder?");
+        assert_eq!(controls.cwd(), here, "the run stays in this folder");
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            "imp-1",
+            "the session opens here"
+        );
+        let stay = format!("The run stays in this folder; the session records {}.", there.display());
+        assert!(notices(&drain(&mut ui)).contains(&(stay, Level::Warning)));
+    }
+
+    /// The same session, with a yes: the run moves into the folder the session names.
+    #[tokio::test]
+    async fn an_imported_session_naming_another_folder_moves_the_run_when_the_operator_says_yes() {
+        let _moves = FOLDER_MOVES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (controls, mut ui) = imported_session_controls(dir.path(), &here, &there);
+        let before = std::env::current_dir().unwrap();
+
+        let (applied, _title) = tokio::join!(
+            apply(&controls, AppCommand::Resume("imp-1".into())),
+            answer_next_confirm(&mut ui, true)
+        );
+        let there_real = std::fs::canonicalize(&there).unwrap();
+        let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert!(applied);
+        assert_eq!(process_cwd, there_real, "the process runs in the session's folder");
+        assert_eq!(controls.cwd(), there);
+        // The fixture's model `m` is not in the catalogue, so the restore says so too: the resume notice is what is checked.
+        let resumed = (format!("Resumed session in {}.", there.display()), Level::Info);
+        assert!(notices(&drain(&mut ui)).contains(&resumed));
+    }
+
+    #[tokio::test]
+    async fn a_resume_whose_context_cannot_be_built_leaves_the_run_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let there = dir.path().join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let config = test_config(dir.path());
+        let mut old = Session::create(&config.sessions_dir(&there).unwrap(), &there).unwrap();
+        // The index is written only for a file of a mebibyte or more: the answer is that large.
+        chat(&mut old, &["alpha", &"answer ".repeat(1 << 18)]);
+        let old_id = old.id().to_owned();
+        let old_path = old.path().to_path_buf();
+        drop(old);
+        // The open writes the index; its last record's length is then cut, so the context cannot be read.
+        drop(Session::open(&old_path).unwrap());
+        let idx = PathBuf::from(format!("{}.idx", old_path.display()));
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&idx).unwrap()).unwrap();
+        let last = index["records"].as_array_mut().unwrap().last_mut().unwrap();
+        last["len"] = Value::from(last["len"].as_u64().unwrap() / 2);
+        std::fs::write(&idx, serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let here_session = Session::create(&config.sessions_dir(&here).unwrap(), &here).unwrap();
+        let here_id = here_session.id().to_owned();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(here_session));
+        controls.location = Arc::new(Mutex::new(Location {
+            cwd: here.clone(),
+            sessions_dir: config.sessions_dir(&here).ok(),
+        }));
+        controls.config = Arc::clone(&config);
+        let before = std::env::current_dir().unwrap();
+        let sessions_before = controls.sessions_dir();
+
+        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+        let process_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert_eq!(
+            process_cwd,
+            std::fs::canonicalize(&before).unwrap(),
+            "the process does not move, to the session's folder or anywhere"
+        );
+        assert_eq!(controls.cwd(), here, "the screen and the sessions stay in the folder");
+        assert_eq!(controls.sessions_dir(), sessions_before);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            here_id,
+            "the session in place is the one it was"
+        );
+        let sent = notices(&drain(&mut ui));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].0.starts_with("Session not opened: "), "{sent:?}");
+        assert_eq!(sent[0].1, Level::Error);
+    }
+
+    /// The entry line `line` with its parent set to an id the file does not hold, when it is the entry `id`.
+    fn with_parent_gone(line: &str, id: &str) -> String {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if entry["id"] == id {
+            entry["parentId"] = Value::from("gone");
+        }
+        entry.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_resume_on_a_broken_chain_says_how_much_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        let ids = chat(&mut old, &["alpha", "answer", "beta", "reply"]);
+        let old_path = old.path().to_path_buf();
+        let old_id = old.id().to_owned();
+        drop(old);
+        // The second entry's parent becomes an id the file does not hold: the path from the last entry stops at it.
+        let text = std::fs::read_to_string(&old_path).unwrap();
+        let broken: Vec<String> = text.lines().map(|line| with_parent_gone(line, &ids[1])).collect();
+        std::fs::write(&old_path, format!("{}\n", broken.join("\n"))).unwrap();
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}.idx", old_path.display())));
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(lock(controls.session.as_ref().unwrap()).id(), old_id);
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                "Resumed session. Its chain does not reach its first entry: its path leaves out 1 of 4 entries."
+                    .to_owned(),
+                Level::Warning
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_spidair_on_an_open_session_is_told_it_is_open_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        chat(&mut old, &["alpha", "answer"]);
+        let old_id = old.id().to_owned();
+        let old_path = old.path().to_path_buf();
+        drop(old);
+        // The first spidair keeps the session open while this one resumes it: both may write, and nothing is refused.
+        // Its hold is a shared lock on the session's lock file, taken from a handle of another process's own.
+        let first = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(format!("{}.lock", old_path.display()))
+            .unwrap();
+        first.try_lock_shared().unwrap();
+        let (controls, mut ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        assert!(apply(&controls, AppCommand::Resume(old_id.clone())).await);
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).id(),
+            old_id,
+            "the session is opened anyway"
+        );
+        assert_eq!(
+            notices(&drain(&mut ui)),
+            [(
+                format!("Resumed session. {}", spidair_session::OPEN_ELSEWHERE_MESSAGE),
+                Level::Warning
+            )]
+        );
+        drop(first);
     }
 
     #[tokio::test]
@@ -3041,6 +3322,7 @@ mod tests {
                     dir.path().into(),
                     model.map(str::to_owned),
                     None,
+                    false,
                 )
                 .unwrap();
             // Distinct start times keep the runs' order (the footer's) deterministic.

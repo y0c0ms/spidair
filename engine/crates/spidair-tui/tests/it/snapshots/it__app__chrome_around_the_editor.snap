@@ -3,7 +3,7 @@ source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 40, 12)"
 ---
  HEADER
-spidair v0.2.8  ·  /hotkeys
+spidair v0.2.9  ·  /hotkeys
 
 
  Warning: hello

@@ -307,8 +307,13 @@ async fn execute(
     };
     updates.send(ToolOutput::default());
     let timeout = args.timeout.map(Duration::from_secs_f64);
+    // The script is removed when this returns, after the command has ended (or been killed).
+    let script = match platform::Script::write(&args.command) {
+        Ok(script) => script,
+        Err(e) => return ToolOutput::error(format!("Could not write the command script: {e}")),
+    };
     let mut run = Run::new(updates, progress);
-    let end = match run.go(&shell, &args.command, cwd, timeout, cancel).await {
+    let end = match run.go(&shell, script.path(), cwd, timeout, cancel).await {
         Ok(end) => end,
         Err(e) => return ToolOutput::error(format!("Could not start {}: {e}", shell.display())),
     };
@@ -392,12 +397,12 @@ impl<'a> Run<'a> {
     async fn go(
         &mut self,
         shell: &Path,
-        command: &str,
+        script: &Path,
         cwd: &Path,
         timeout: Option<Duration>,
         cancel: &CancelToken,
     ) -> std::io::Result<End> {
-        let mut child = platform::shell_command(shell, command, cwd).spawn()?;
+        let mut child = platform::shell_command(shell, script, cwd).spawn()?;
         if let Some(pid) = child.id() {
             self.progress.send(JobProgress::Pid(pid)).ok();
         }

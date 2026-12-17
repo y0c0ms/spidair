@@ -108,6 +108,9 @@ mod tests {
 
     /// A thread the operator asked and the agent answered, so it is unread.
     fn answered_thread(id: &str, question: &str, answer: &str) -> InboxItem {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let line = |from, text: &str, at| ThreadLine {
             from,
             at,
@@ -117,7 +120,11 @@ mod tests {
         };
         InboxItem::Thread(Thread {
             id: id.to_owned(),
-            items: vec![line(Speaker::You, question, 1_000), line(Speaker::Me, answer, 2_000)],
+            // Recent: an answer older than seven days is grouped under the older header, out of the reply's reach.
+            items: vec![
+                line(Speaker::You, question, now - 2_000),
+                line(Speaker::Me, answer, now - 1_000),
+            ],
             done: false,
         })
     }
@@ -129,8 +136,8 @@ mod tests {
         app.side.select("inbox");
         app.side.set_focused(true);
         app.set_inbox(vec![answered_thread("thread-1", "what model?", "whisper")], now);
-        // enter on the thread hands the prompt the reply, and the keys with it.
-        assert!(app.side_key(key(KeyCode::Enter), now));
+        // r on the thread hands the prompt the reply, and the keys with it.
+        assert!(app.side_key(key(KeyCode::Char('r')), now));
         assert_eq!(app.reply.as_ref().map(|c| c.thread.as_str()), Some("thread-1"));
         assert_eq!(app.reply.as_ref().map(|c| c.label.as_str()), Some("what model?"));
         assert!(!app.side.focused(), "the prompt has the keys");

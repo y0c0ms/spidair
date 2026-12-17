@@ -3,9 +3,6 @@ source: crates/spidair-tui/src/panel/git/tests.rs
 expression: rendered
 ---
 ⑂ repo · main ▾  ↑2 ↓0
-/repo
-                     Stage all
-5 files · nothing staged
 STAGED (0) nothing staged
 CHANGES (3)
   M crates/spidair-tui/src/app/draw.rs        +18 -4
@@ -15,10 +12,13 @@ UNTRACKED (2)
   U notes.md
   U crates/spidair-tui/src/panel/git/mod.rs
 
-STASHES (0)                                 + stash
-
-BRANCHES (4)
-  * main                                      ↑2 ↓0
-space stage · a all · u unstage · c commit
-P push · p pull · b branch · g graph
-/ filter · enter open · r reload · esc back
+╭ Commit ──────────────────────────────────────────╮
+│                                                  │
+│                                                  │
+│[ ] amend (alt+a)   [ ] sign-off (alt+s)          │
+│0 staged · 5 changed · on main ↑2 ↓0              │
+│[ Cancel ]                             [ Commit ] │
+╰──────────────────────────────────────────────────╯
+space stage · a all · u unstage · x discard
+c commit · P push · p pull · f fetch
+enter open · / filter · b branches · g graph · esc

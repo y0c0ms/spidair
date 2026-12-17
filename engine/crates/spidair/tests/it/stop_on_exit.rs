@@ -5,7 +5,8 @@
 //! that job, so the process is alive while the child is. The child is a shell that traps TERM and HUP and never reads
 //! its stdin (`childCommand` in the config): it ends only when its process group is killed, so when no one stops it
 //! it outlives the top-level. Children are found by the test root dir in their environment (as the swarm tests do).
-//! Linux only: that is where the check runs.
+//! A stop signal ends the run `interrupted (engine exit)`, not `stopped`: its output says so, and a later start lists it as
+//! interrupted (resumable by a reply). Linux only: that is where the check runs.
 
 #![cfg(target_os = "linux")]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
@@ -18,6 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use spidair_subagents::RunStatus;
+use spidair_subagents::runner::runs_dir;
+use spidair_subagents::tree::{Registry, Scope};
 use support::Env;
 use support::mock::{Reply, role, turns};
 
@@ -152,6 +156,32 @@ async fn stop_signal_stops_children(signal: &str, code: i32) {
         left.is_empty(),
         "children {children:?} still alive after SIG{signal}: {left:?}"
     );
+    assert_left_interrupted(&env, signal);
+}
+
+/// The run the exit left under the agent dir ends `interrupted (engine exit)`, and a later start lists it as interrupted.
+fn assert_left_interrupted(env: &Env, signal: &str) {
+    let runs = runs_dir(&env.agent_dir);
+    let ids: Vec<String> = std::fs::read_dir(&runs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "one run after SIG{signal}: {ids:?}");
+    let output = std::fs::read_to_string(runs.join(&ids[0]).join("output.md")).unwrap();
+    assert!(
+        output.contains("## interrupted ")
+            && output.contains("interrupted (engine exit)")
+            && !output.contains("## stopped "),
+        "output after SIG{signal}: {output}"
+    );
+    let later = Registry::new(runs);
+    later.adopt_orphans(Scope {
+        session: None,
+        top_level: true,
+        cwd: &env.repo,
+    });
+    let node = later.get(&ids[0]).unwrap();
+    assert_eq!(node.status, RunStatus::Interrupted, "after SIG{signal}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

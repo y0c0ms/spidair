@@ -1,4 +1,4 @@
-//! Unit tests of the Git tab: the porcelain parse, the branches parse, the button's state machine, the writes against
+//! Unit tests of the Git tab: the porcelain parse, the branches parse, the commit box, the writes against
 //! real `git init` fixtures, the failing write, the 2 s poll and the tab's own snapshots.
 
 use crate::prompt_frame::icons::IconMode;
@@ -315,58 +315,6 @@ fn branches_parse_the_track_field() {
 }
 
 #[test]
-fn the_button_is_a_state_machine_of_five_states() {
-    let mut view = sample_view();
-    // Nothing staged, changes present: Stage all.
-    assert_eq!(view.verb(), Verb::StageAll);
-    assert_eq!(view.button_text(), ("Stage all".to_owned(), false));
-    assert_eq!(view.subline(), "5 files · nothing staged");
-    // Staged: Commit.
-    view.status.as_mut().expect("status").staged = vec![entry('M', "a.txt", Some(2), Some(0))];
-    assert_eq!(view.verb(), Verb::Commit);
-    assert_eq!(view.button_text(), ("Commit".to_owned(), false));
-    assert_eq!(
-        view.subline(),
-        "1 staged · 6 files",
-        "five changed files plus the staged one"
-    );
-    // Staged and ahead: still Commit.
-    view.status.as_mut().expect("status").ahead = 3;
-    assert_eq!(view.verb(), Verb::Commit);
-    // A commit that just landed: Push ↑N, even with files left over.
-    view.status.as_mut().expect("status").staged.clear();
-    view.commit = Some(status::Commit {
-        hash: "a1b2c3d".to_owned(),
-        subject: "the commit".to_owned(),
-    });
-    assert_eq!(view.verb(), Verb::Push(3));
-    assert_eq!(view.button_text(), ("Push ↑3".to_owned(), false));
-    assert_eq!(view.subline(), "main → origin/main");
-}
-
-#[test]
-fn the_button_offers_no_push_without_a_fresh_commit_and_none_when_clean() {
-    let mut view = sample_view();
-    view.status.as_mut().expect("status").ahead = 3;
-    // Changes left over and no fresh commit: stage them.
-    assert_eq!(view.verb(), Verb::StageAll);
-    // A clean tree that is ahead pushes.
-    let status = view.status.as_mut().expect("status");
-    status.changed.clear();
-    status.untracked.clear();
-    assert_eq!(view.verb(), Verb::Push(3));
-    // Clean and level: the dim spacer.
-    view.status.as_mut().expect("status").ahead = 0;
-    assert_eq!(view.verb(), Verb::Blocked);
-    assert_eq!(view.button_text(), ("Stage all".to_owned(), true));
-    assert_eq!(view.subline(), "");
-    // A write in flight says so.
-    view.running = Some(act::Act::StageAll);
-    assert_eq!(view.verb(), Verb::Working);
-    assert_eq!(view.button_text(), ("working…".to_owned(), false));
-}
-
-#[test]
 fn space_stages_the_row_and_unstages_it_again() {
     let dir = repo();
     write(dir.path(), "a.txt", "a\nB\n");
@@ -421,7 +369,6 @@ fn space_on_a_group_header_takes_the_whole_group() {
         vec![('U', "new.txt".to_owned())],
         "an untracked file has its own group"
     );
-    assert_eq!(view.verb(), Verb::Commit);
 }
 
 /// A view on the clone with `a.txt` staged and committed through the box: the tab right after a commit. The two
@@ -433,30 +380,32 @@ fn committed() -> (tempfile::TempDir, tempfile::TempDir, GitView) {
     view.select(Row::Header(Group::Changed));
     assert!(view.act_on_cursor());
     settle(&mut view);
-    assert!(view.on_key(ch('c')), "c opens the commit box");
-    assert!(view.modal());
-    let Some(boxed) = &mut view.boxed else {
-        panic!("the commit box is open");
-    };
-    assert_eq!(boxed.verb(), crate::overlay::git_commit::Verb::Commit);
-    assert!(boxed.on_paste("stage the change"), "a paste goes into the message");
+    assert!(view.on_key(ch('c')), "c focuses the commit message box");
+    assert!(view.message_focus);
+    assert!(
+        view.message.on_paste("stage the change"),
+        "a paste goes into the message"
+    );
     assert!(view.on_key(key(KeyCode::Enter)), "enter commits");
     settle(&mut view);
     (origin, dir, view)
 }
 
 #[test]
-fn commit_closes_the_box_and_offers_a_push() {
+fn commit_empties_the_message_box_and_shows_the_commit() {
     let (_origin, _dir, view) = committed();
-    assert!(view.boxed.is_none(), "a successful commit closes the box");
+    assert_eq!(
+        view.message.message(),
+        "",
+        "a successful commit empties the message box"
+    );
+    assert!(!view.message_focus, "and leaves it");
     let commit = view.commit.clone().expect("the last commit is shown");
     assert_eq!(commit.subject, "stage the change");
     assert_eq!(commit.hash.len(), 7, "{commit:?}");
     let status = view.status.as_ref().expect("a status");
     assert_eq!(status.staged.len(), 0);
     assert_eq!(status.ahead, 1, "one commit ahead of origin/main");
-    assert_eq!(view.verb(), Verb::Push(1), "the button now offers the push");
-    assert_eq!(view.subline(), "main → origin/main");
     assert_eq!(view.error, None);
 }
 
@@ -472,7 +421,6 @@ fn a_push_clears_the_ahead_and_the_tab_goes_quiet() {
     assert!(view.boxed.is_none(), "and closes the box");
     let status = view.status.as_ref().expect("a status");
     assert_eq!((status.ahead, status.behind), (0, 0), "pushed");
-    assert_eq!(view.verb(), Verb::Blocked, "a clean tree is the dim spacer");
 }
 
 #[test]
@@ -663,26 +611,22 @@ fn a_click_selects_a_row_and_a_header_click_stages_its_group() {
     assert!(view.on_mouse(click(header), Rect::new(0, 0, 52, 16), Wheel::default()));
     settle(&mut view);
     assert_eq!(entries(&view, Group::Staged), vec![('M', "a.txt".to_owned())]);
-    // The button row sits above the list: a click on it runs the verb (Commit opens the box).
-    let button = view.button;
+    // A click on the commit box gives it the keys, and esc gives them back.
+    let area = view.message_area;
+    assert!(area.height > 0, "the commit box is drawn at 52x16");
     assert!(view.on_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: button.x + 1,
-            row: button.y,
+            column: area.x + 1,
+            row: area.y + 1,
             modifiers: KeyModifiers::NONE,
         },
         Rect::new(0, 0, 52, 16),
         Wheel::default()
     ));
-    assert!(view.modal(), "Commit opens the commit box");
-    // While the box is up, a click is swallowed instead of acting on the rows it covers.
-    let staged = entries(&view, Group::Staged);
-    assert!(view.on_mouse(click(header), Rect::new(0, 0, 52, 16), Wheel::default()));
-    settle(&mut view);
-    assert!(view.modal(), "the box is still open");
-    assert_eq!(entries(&view, Group::Staged), staged, "and nothing moved");
-    assert!(view.on_key(key(KeyCode::Esc)));
+    assert!(view.message_focus, "the click focuses the commit box");
+    assert!(view.on_key(key(KeyCode::Esc)), "esc leaves the box");
+    assert!(!view.message_focus);
 }
 
 #[test]
@@ -747,6 +691,100 @@ fn snapshot_ahead_36_columns() {
     let rendered = screen(&render_at(&mut view, 36, 20));
     insta::with_settings!({ snapshot_path => "../side/snapshots" }, {
         insta::assert_snapshot!("git_ahead_36", rendered);
+    });
+}
+
+/// The operator's fixture, in a folder named `repo` (the tab's chip names it, so the snapshots stay the same on every
+/// run): `a.txt` changed and staged through the tab, which prints git's CRLF notice on stderr and exits 0 (as git does
+/// with `autocrlf`), `b.txt` changed and not staged, `notes.md` untracked, and three branches.
+fn fixture() -> (tempfile::TempDir, GitView) {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("repo");
+    std::fs::create_dir(&dir).expect("repo dir");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["config", "user.name", "test"]);
+    git(&dir, &["config", "user.email", "test@example.com"]);
+    git(&dir, &["config", "core.autocrlf", "true"]);
+    write(&dir, "a.txt", "a\nb\n");
+    write(&dir, "b.txt", "b\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    git(&dir, &["branch", "feat/edit-view"]);
+    git(&dir, &["branch", "fix/keys"]);
+    write(&dir, "a.txt", "a\nB\n");
+    write(&dir, "b.txt", "b\nC\n");
+    write(&dir, "notes.md", "notes\n");
+    let mut view = view_of(&dir);
+    view.select(Row::File {
+        group: Group::Changed,
+        index: 0,
+    });
+    assert!(view.on_key(key(KeyCode::Char(' '))), "space stages a.txt");
+    settle(&mut view);
+    (root, view)
+}
+
+#[test]
+fn a_successful_write_that_warns_on_stderr_is_a_warning_and_not_an_error() {
+    let (dir, mut view) = fixture();
+    assert_eq!(view.error, None, "exit 0 is success: no red row");
+    let warning = view.warning.clone().expect("git's notice is kept");
+    assert!(warning.contains("in the working copy of 'a.txt'"), "{warning:?}");
+    assert_eq!(
+        entries(&view, Group::Staged),
+        vec![('M', "a.txt".to_owned())],
+        "and the file is staged"
+    );
+    assert!(dir.path().join("repo/a.txt").exists());
+    let rendered = screen(&render_at(&mut view, 60, 30));
+    assert!(!rendered.contains("failed"), "no failure is shown:\n{rendered}");
+    assert!(
+        rendered.contains("in the working copy of"),
+        "the notice is shown:\n{rendered}"
+    );
+}
+
+#[test]
+fn a_failing_write_is_an_error_even_when_it_warned_first() {
+    let (_dir, mut view) = fixture();
+    view.warning = Some("warning: an earlier notice".to_owned());
+    view.select(Row::File {
+        group: Group::Staged,
+        index: 0,
+    });
+    // Unstage through a missing repository path: the verb fails with git's own message, and the notice is gone.
+    view.status.as_mut().expect("status").repo = PathBuf::from("/nonexistent/spidair-git-test");
+    assert!(view.on_key(key(KeyCode::Char(' '))));
+    settle(&mut view);
+    assert!(view.error.is_some(), "a non-zero exit is the red row");
+    assert_eq!(view.warning, None, "and clears the earlier notice");
+}
+
+#[test]
+fn snapshot_fixture_60_columns() {
+    let (_dir, mut view) = fixture();
+    let rendered = screen(&render_at(&mut view, 60, 30));
+    insta::with_settings!({ snapshot_path => "../side/snapshots" }, {
+        insta::assert_snapshot!("git_fixture_60", rendered);
+    });
+}
+
+#[test]
+fn snapshot_fixture_100_columns() {
+    let (_dir, mut view) = fixture();
+    let rendered = screen(&render_at(&mut view, 100, 30));
+    insta::with_settings!({ snapshot_path => "../side/snapshots" }, {
+        insta::assert_snapshot!("git_fixture_100", rendered);
+    });
+}
+
+#[test]
+fn snapshot_fixture_branches_60_columns() {
+    let (_dir, mut view) = fixture();
+    assert!(view.on_key(ch('b')), "b opens the branch overlay");
+    let rendered = screen(&render_at(&mut view, 60, 30));
+    insta::with_settings!({ snapshot_path => "../side/snapshots" }, {
+        insta::assert_snapshot!("git_fixture_branches_60", rendered);
     });
 }
 
@@ -919,7 +957,7 @@ fn discard_and_clean_and_fetch_are_the_git_verbs_they_name() {
 #[test]
 fn the_commit_box_toggles_amend_and_signoff_and_ctrl_enter_commits_and_pushes() {
     use crate::overlay::git_commit::{BoxKey, GitBox};
-    let mut boxed = GitBox::commit("1 file staged");
+    let mut boxed = GitBox::commit();
     let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
     assert!(matches!(boxed.on_key(alt('a')), BoxKey::Used));
     assert!(matches!(boxed.on_key(alt('s')), BoxKey::Used));
@@ -950,8 +988,8 @@ fn a_poll_that_finds_the_same_repository_draws_nothing() {
 }
 
 /// Every size from 1x1 to 40x12, with the filter and a commit line shown: the block above the list is drawn only where
-/// it fits, and its button's click target stays inside the body. A body shorter than the block (the takeover or the rail
-/// on a tiny terminal) used to draw the block past the body and panic.
+/// it fits, and the commit box's click target stays inside the body. A body shorter than the block (the takeover or the
+/// rail on a tiny terminal) used to draw the block past the body and panic.
 #[test]
 fn the_tab_draws_its_block_at_every_small_size_inside_the_body() {
     for w in 1..=40u16 {
@@ -964,10 +1002,42 @@ fn the_tab_draws_its_block_at_every_small_size_inside_the_body() {
             view.filter = "notes".to_owned();
             let _ = render_at(&mut view, w, h);
             assert!(
-                view.button.height == 0 || view.button.bottom() <= h,
-                "the button's click target is inside the {w}x{h} body: {:?}",
-                view.button
+                view.message_area.height == 0 || view.message_area.bottom() <= h,
+                "the commit box's click target is inside the {w}x{h} body: {:?}",
+                view.message_area
             );
         }
     }
+}
+
+#[test]
+fn the_help_lists_the_keys_of_the_focused_pane_only() {
+    let mut view = sample_view();
+    let changes = view.key_help();
+    assert!(
+        changes.iter().any(|k| k.key == "space" && k.action == "stage"),
+        "{changes:?}"
+    );
+    assert!(
+        !changes.iter().any(|k| k.key == "S"),
+        "the branch keys are not the changes: {changes:?}"
+    );
+
+    view.graph_focus = true;
+    assert!(view.key_help().iter().any(|k| k.key == "F" && k.action == "filter"));
+    view.graph_focus = false;
+
+    view.branches_focus = true;
+    assert!(view.key_help().iter().any(|k| k.key == "S" && k.action == "switch"));
+    view.branches_focus = false;
+
+    view.message_focus = true;
+    let message = view.key_help();
+    assert!(
+        message
+            .iter()
+            .any(|k| k.key == "ctrl+enter" && k.action == "commit & push"),
+        "{message:?}"
+    );
+    assert!(!message.iter().any(|k| k.key == "space"), "{message:?}");
 }

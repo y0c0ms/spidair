@@ -48,7 +48,8 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
     let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
     let host_budget = budget.clone();
-    let (mut tools, runner) = subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), &budget).await;
+    let (mut tools, runner) =
+        subagents::tools_for_approver(&config, &env, &cwd, Some(&approver), &budget, approve::bridge(args)).await;
     let ask_rx = if subagents::spawn_depth(&env) == 0 {
         let (ask_tx, ask_rx) = mpsc::unbounded_channel();
         tools.push(Arc::new(spidair_ask::tool(ask_tx)) as Arc<dyn Tool>);
@@ -88,7 +89,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             notify: Some(stderr_notifier()),
         },
     )?;
-    subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
+    subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };

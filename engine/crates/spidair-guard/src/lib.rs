@@ -11,12 +11,16 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod command;
+mod encodings;
+mod gitleaks;
 pub mod learned;
+mod pem;
 pub mod redact;
 mod sent;
 mod settings;
 
-pub use command::{Context, Verdict, check};
+pub use command::{Context, Verdict, check, check_noting, referenced_dirs};
+pub use gitleaks::rules_compiled;
 pub use redact::Redactor;
 pub use sent::SentMessages;
 pub use settings::{GuardSettings, Mode};

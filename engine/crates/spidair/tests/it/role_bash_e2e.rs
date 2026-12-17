@@ -124,7 +124,14 @@ impl Env {
             child_command,
             ..Settings::default()
         };
-        Runner::new(settings, defs, self.root.path().join("runs"), 0, None)
+        Runner::new(
+            settings,
+            defs,
+            self.root.path().join("runs"),
+            self.root.path().to_path_buf(),
+            0,
+            None,
+        )
     }
 
     /// Launches `task` as a run of the agent `name` in the working dir and waits for its first segment.

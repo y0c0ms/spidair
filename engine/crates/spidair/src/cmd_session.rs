@@ -16,7 +16,7 @@ use spidair_session::{Entry, Session, SessionStats};
 use spidair_tui::app::UiRequest;
 use spidair_tui::source::history_events;
 use spidair_tui::widgets::Level;
-use spidair_types::{AgentEvent, Error, Message, Result};
+use spidair_types::{AgentEvent, ContentBlock, Error, Message, Result, TextContent};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
@@ -26,22 +26,32 @@ use crate::compact_host::{SharedSession, lock};
 /// thread draws between two of them rather than after the whole file.
 const HISTORY_CHUNK: usize = 64;
 
+/// Sends the conversation of the session in `shared` to the screen, so it is shown first (see [`replay`]).
+pub(crate) fn replay_session(shared: &SharedSession, ui: &UnboundedSender<UiRequest>) {
+    let (branch, from) = {
+        let session = lock(shared);
+        (session.path_reader(), session.context_start())
+    };
+    replay(branch, from, ui);
+}
+
 /// Sends the conversation of a resumed session to the screen, so it is shown first.
 ///
-/// The active branch is the one the resume read (see `Built::branch`), and it is sent in chunks: the screen starts filling
-/// while the rest of the branch is still being turned into events (see [`App::load_history`](spidair_tui::app::App::load_history)
-/// for what history does not do).
-pub(crate) fn replay(branch: Vec<Entry>, resumed: bool, ui: &UnboundedSender<UiRequest>) {
-    if !resumed {
-        return;
-    }
+/// The active branch is read from the file as it is sent, in chunks: the screen starts filling while the rest of the branch
+/// is still being read (see [`App::load_history`](spidair_tui::app::App::load_history) for what history does not do). The
+/// entries before `from`, the context start, are not in the model's context any more: their tool output is replaced by a
+/// line that says how much was left out, so a compacted session does not hold all of its output on the screen.
+pub(crate) fn replay(branch: impl IntoIterator<Item = Entry>, from: usize, ui: &UnboundedSender<UiRequest>) {
     spidair_types::startup_mark("replay_start");
     let mut events: Vec<AgentEvent> = Vec::with_capacity(HISTORY_CHUNK);
     let mut messages = 0;
-    for entry in branch {
-        let Entry::Message(entry) = entry else {
+    for (position, entry) in branch.into_iter().enumerate() {
+        let Entry::Message(mut entry) = entry else {
             continue;
         };
+        if position < from {
+            omit_output(&mut entry.message);
+        }
         history_events(entry.message, &mut events);
         messages += 1;
         if messages == HISTORY_CHUNK {
@@ -51,6 +61,33 @@ pub(crate) fn replay(branch: Vec<Entry>, resumed: bool, ui: &UnboundedSender<UiR
     }
     ui.send(UiRequest::AppendHistory(events)).ok();
     spidair_types::startup_mark("replay_sent");
+}
+
+/// What a resume keeps of a tool result that is no longer in the model's context: a text line with the bytes of text left
+/// out, and no details. The todo result is kept whole: a resume restores the todo list from its details.
+fn omit_output(message: &mut Message) {
+    let Message::ToolResult(result) = message else {
+        return;
+    };
+    if result.tool_name == spidair_todo::TOOL_NAME {
+        return;
+    }
+    let bytes: usize = result
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => text.text.len(),
+            _ => 0,
+        })
+        .sum();
+    result.content = vec![ContentBlock::Text(TextContent {
+        text: format!(
+            "{} output of {bytes} bytes not kept: it is before the session's last compaction",
+            result.tool_name
+        ),
+        ..TextContent::default()
+    })];
+    result.details = None;
 }
 
 /// Notice of the session commands when this run keeps no session file (`--no-session`).
@@ -380,7 +417,7 @@ fn read_auth(path: &Path) -> Result<Map<String, Value>> {
 mod tests {
     use super::*;
     use spidair_session::Session;
-    use spidair_types::{Message, UserMessage};
+    use spidair_types::{AssistantMessage, Message, StopReason, ToolCall, ToolResultMessage, UserMessage};
     use std::sync::Arc;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -590,5 +627,178 @@ mod tests {
         assert_eq!(preview("  first\nsecond "), "first");
         let long = "x".repeat(PREVIEW_CHARS + 5);
         assert_eq!(preview(&long).chars().count(), PREVIEW_CHARS + 1);
+    }
+
+    /// Rounds of the big-session fixture: a prompt, a bash call and its output of about [`OUTPUT_BYTES`].
+    const ROUNDS: usize = 300;
+    const OUTPUT_BYTES: usize = 100_000;
+
+    /// The output of round `round` of the fixture: whole lines of [`OUTPUT_BYTES`] or a little less.
+    fn round_output(round: usize) -> String {
+        let line = format!("round {round:04}: build output that fills a screen of log lines\n");
+        line.repeat(OUTPUT_BYTES / line.len())
+    }
+
+    /// A session of `rounds` tool rounds (see [`round_output`]). With `compaction` = `(after, kept)`, a compaction follows
+    /// round `after` and keeps the context from round `kept` on: the rounds before it are not in the model's context.
+    fn session_of(dir: &Path, rounds: usize, compaction: Option<(usize, usize)>) -> SharedSession {
+        let mut session = Session::create(dir, dir).unwrap();
+        let mut prompts: Vec<String> = Vec::new();
+        for round in 0..rounds {
+            if let Some((_, kept)) = compaction.filter(|&(after, _)| after == round) {
+                session
+                    .append_compaction(spidair_session::NewCompaction {
+                        summary: "the rounds before, summarised".into(),
+                        first_kept_entry_id: Some(prompts[kept].clone()),
+                        tokens_before: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            prompts.push(
+                session
+                    .append_message(Message::User(UserMessage::new(format!("prompt {round}"))))
+                    .unwrap(),
+            );
+            let call = ToolCall::new(
+                format!("call-{round}"),
+                "bash",
+                serde_json::json!({"command": "cat build.log"}),
+            );
+            session
+                .append_message(Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(call)],
+                    stop_reason: StopReason::ToolUse,
+                    ..Default::default()
+                }))
+                .unwrap();
+            session
+                .append_message(Message::ToolResult(ToolResultMessage {
+                    tool_call_id: format!("call-{round}"),
+                    tool_name: "bash".into(),
+                    content: vec![ContentBlock::Text(TextContent {
+                        text: round_output(round),
+                        ..Default::default()
+                    })],
+                    timestamp: 1_700_000_000_000 + round as u64,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        Arc::new(Mutex::new(session))
+    }
+
+    /// The text of the tool results the events a replay sent carry: the omitted ones, and the output kept in full.
+    fn replayed_results(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> Vec<String> {
+        let mut texts = Vec::new();
+        while let Ok(req) = rx.try_recv() {
+            if let UiRequest::AppendHistory(events) = req {
+                texts.extend(events.into_iter().flat_map(result_texts));
+            }
+        }
+        texts
+    }
+
+    /// The text blocks of the tool result an event ends, if it ends one.
+    fn result_texts(event: AgentEvent) -> Vec<String> {
+        let AgentEvent::MessageEnd { message } = event else {
+            return Vec::new();
+        };
+        let Message::ToolResult(result) = *message else {
+            return Vec::new();
+        };
+        result
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A resume reads the branch as it sends it: the first chunk of history is sent before the reader has read the
+    /// whole branch, so a long session does not hold a `Vec` of all its entries.
+    #[test]
+    fn a_resume_sends_the_branch_as_it_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let total = lock(&shared).path_reader().count();
+        let (tx, rx) = unbounded_channel();
+        // The channel is drained as the reader goes: each arrival is noted with the number of entries read so far.
+        let rx = std::cell::RefCell::new(rx);
+        let read = std::cell::Cell::new(0);
+        let arrivals = std::cell::RefCell::new(Vec::new());
+        let branch = lock(&shared).path_reader().inspect(|_| {
+            read.set(read.get() + 1);
+            while rx.borrow_mut().try_recv().is_ok() {
+                arrivals.borrow_mut().push(read.get());
+            }
+        });
+        let from = lock(&shared).context_start();
+        replay(branch, from, &tx);
+        while rx.borrow_mut().try_recv().is_ok() {
+            arrivals.borrow_mut().push(read.get());
+        }
+        let arrivals = arrivals.into_inner();
+        assert!(arrivals.len() > 1, "the history comes in chunks: {arrivals:?}");
+        assert!(
+            arrivals[0] <= HISTORY_CHUNK + 1,
+            "the first chunk is sent after its own messages, not after the branch: {arrivals:?} of {total} entries"
+        );
+    }
+
+    /// The screen holds the output of the rounds the model still sees, and a line for each round before them: a
+    /// compacted 30 MB session holds 3 MB of tool output, not 30 MB.
+    #[test]
+    fn the_output_of_a_compacted_session_is_not_held_by_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let (tx, mut rx) = unbounded_channel();
+        replay_session(&shared, &tx);
+        drop(tx);
+        let texts = replayed_results(&mut rx);
+        let kept: Vec<&String> = texts.iter().filter(|t| t.starts_with("round ")).collect();
+        let omitted = texts.iter().filter(|t| t.starts_with("bash output of ")).count();
+        let held: usize = kept.iter().map(|t| t.len()).sum();
+        assert_eq!(kept.len(), ROUNDS - 270, "the rounds of the context, in full");
+        assert_eq!(held, (ROUNDS - 270) * round_output(0).len(), "bytes held on the screen");
+        assert_eq!(omitted, 270, "one line for each round before the context");
+        assert_eq!(*kept.last().unwrap(), &round_output(ROUNDS - 1));
+        assert!(texts.iter().any(|t| t
+            == &format!(
+                "bash output of {} bytes not kept: it is before the session's last compaction",
+                round_output(0).len()
+            )));
+    }
+
+    /// A session without a compaction keeps every output in full, as a short session always did.
+    #[test]
+    fn a_session_without_a_compaction_keeps_all_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), 3, None);
+        let (tx, mut rx) = unbounded_channel();
+        replay_session(&shared, &tx);
+        drop(tx);
+        let texts = replayed_results(&mut rx);
+        assert_eq!(texts, (0..3).map(round_output).collect::<Vec<_>>());
+    }
+
+    /// The todo list a resume restores is read from the details of the last `todo` result, so those stay whatever the
+    /// context start is.
+    #[test]
+    fn a_todo_result_before_the_context_keeps_its_details() {
+        let details = serde_json::json!({"state": {"items": []}});
+        let mut message = Message::ToolResult(ToolResultMessage {
+            tool_name: spidair_todo::TOOL_NAME.into(),
+            content: Vec::new(),
+            details: Some(details.clone()),
+            ..Default::default()
+        });
+        omit_output(&mut message);
+        let Message::ToolResult(result) = message else {
+            panic!("still a tool result");
+        };
+        assert_eq!(result.details, Some(details));
     }
 }

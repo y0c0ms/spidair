@@ -1,7 +1,8 @@
-//! The Git tab of the side panel: the branch and its ahead/behind, one primary button whose verb follows the state
-//! (`Stage all` → `Commit` → `Push ↑N`), the staged, changed and untracked files, the branch tree, and the two boxes
-//! the writes use (commit, push/pull). Reads go through [`status`] and [`branches`], writes only ever come from the
-//! operator's own keypresses ([`act`]); the agent keeps reading through `panel/changes`.
+//! The Git tab of the side panel, top to bottom: the branch and its ahead/behind, the changes (the staged, changed and
+//! untracked files; `enter` opens a file's changes in the main view), the commit message box, and the rows the graph
+//! (`g`) takes at the foot. The branch list and the stashes are an overlay on `b`, in place of the changes. The push
+//! and pull preview is the one box drawn over the screen. Reads go through [`status`] and [`branches`], writes only
+//! ever come from the operator's own keypresses ([`act`]); the agent keeps reading through `panel/changes`.
 //!
 //! Git's two letters are read XY: the index letter is what STAGED lists, the worktree letter what CHANGES lists, so a
 //! file staged and modified again is in both, each with its own counts, and an untracked file sits only under
@@ -17,9 +18,10 @@
 //!
 //! Keys: `j k ↑ ↓ home end` move, `space` stages or unstages the row (on a group header, the whole group), `a`/`u`
 //! stage and unstage everything, `x` discards the file, the group or the untracked files after a confirm box (`y` or
-//! `enter` runs it, `n` or `esc` drops it), `c` the commit box (`alt+a` amend, `alt+s` sign-off, `ctrl+enter` commit and
-//! push), `P` the push box and `p` the pull box (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor,
-//! `b` focuses the branch tree (`l` expands the remote, `esc` back), `g` focuses the graph pane (below),
+//! `enter` runs it, `n` or `esc` drops it), `c` focuses the commit box (`enter` commits, `alt+enter` a new line,
+//! `ctrl+enter` commit and push, `alt+a` amend, `alt+s` sign-off, `esc` leaves it), `P` the push box and `p` the pull
+//! box (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor, `b` opens the branch overlay (`l`
+//! expands the remote, `esc` closes it), `g` opens the graph pane (below, `esc` closes it),
 //! `enter` or `o` on a file row opens the whole file in the main view with its changes marked (a double click too), `r`
 //! refreshes, `/` filters and `esc` goes back and then unfocuses. `tab` moves the focus between this tab and the main
 //! view (in `app::input`). The wheel scrolls, a click selects a row (the button runs its verb, a group header acts like
@@ -83,13 +85,8 @@ const DRAIN: Duration = Duration::from_millis(50);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Columns a path keeps before the line counts are dropped to make room for it.
 const MIN_PATH: usize = 4;
-/// The hint rows at the foot of the tab: it keys the whole map, so the eye learns one place. One convention across the
-/// tabs (see `panel::side::foot_row`): `key action`, lowercase keys, `P` for a shifted key as it prints, `esc` last.
-const HINTS: [&str; 3] = [
-    "space stage · a all · u unstage · c commit",
-    "P push · p pull · b branch · g graph",
-    "/ filter · enter open · r reload · esc back",
-];
+/// The fewest rows the changes list keeps above the commit box and the graph, so the list never vanishes.
+const MIN_LIST: u16 = 3;
 
 /// A group of file rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,21 +162,6 @@ impl Row {
     fn tree(self) -> bool {
         matches!(self, Self::Branch(_) | Self::Origin { .. } | Self::Remote { .. })
     }
-}
-
-/// What the primary button says, and what pressing it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verb {
-    /// Nothing staged and something changed: `Stage all`.
-    StageAll,
-    /// Something staged: `Commit`.
-    Commit,
-    /// Nothing staged and the branch is ahead: `Push ↑N`.
-    Push(u32),
-    /// A clean tree: the button is a spacer.
-    Blocked,
-    /// A write is in flight: `working…`.
-    Working,
 }
 
 /// One finished read of the tab's data.
@@ -262,14 +244,23 @@ pub struct GitView {
     branches: Option<branches::Branches>,
     /// The red row: the last failed read or write, until the next action.
     error: Option<String>,
+    /// What the last successful write wrote to stderr (a CRLF notice): dimmed and wrapped in the foot, until the next
+    /// action.
+    warning: Option<String>,
     /// The commit that just landed (`✓ committed a1b2c3d subject`), until the next action.
     commit: Option<status::Commit>,
     /// Set when a commit write lands: the next read fills [`GitView::commit`] in.
     pending_commit: bool,
     /// The stash list as last read.
     stashes: Vec<stash::Stash>,
-    /// The open box.
+    /// The open push or pull box.
     boxed: Option<GitBox>,
+    /// The commit message box, drawn inside the tab under the changes.
+    message: GitBox,
+    /// The commit message box has the keys (`c`, or a click on it).
+    message_focus: bool,
+    /// The commit message box's rectangle at the last render, for the mouse.
+    message_area: Rect,
     /// The write waiting for the operator's answer, when the confirm box is up.
     confirm: Option<Confirm>,
     /// The branch or stash menu, open under its row.
@@ -300,8 +291,6 @@ pub struct GitView {
     follow: bool,
     /// The rows the last render drew, with their screen row, for the mouse.
     hits: Vec<(u16, Row)>,
-    /// The primary button's rectangle at the last render.
-    button: Rect,
     /// The middle list's rectangle at the last render: where a menu is drawn and clicked.
     list: Rect,
     /// The commits the graph has read, newest first, as the pages landed.
@@ -382,10 +371,14 @@ impl GitView {
             status: None,
             branches: None,
             error: None,
+            warning: None,
             commit: None,
             pending_commit: false,
             stashes: Vec::new(),
             boxed: None,
+            message: GitBox::commit(),
+            message_focus: false,
+            message_area: Rect::default(),
             confirm: None,
             menu: None,
             picker: None,
@@ -401,7 +394,6 @@ impl GitView {
             scroll: 0,
             follow: true,
             hits: Vec::new(),
-            button: Rect::default(),
             list: Rect::default(),
             graph_commits: Vec::new(),
             graph: Vec::new(),
@@ -657,20 +649,30 @@ impl GitView {
         while let Ok(done) = self.done_rx.try_recv() {
             self.running = None;
             redraw = true;
+            self.message.set_working(false);
             if let Some(boxed) = &mut self.boxed {
                 boxed.set_working(false);
             }
             match done.result {
-                Ok(_) => self.write_landed(&done.act),
+                Ok(_) => {
+                    self.warning = (!done.warnings.is_empty()).then_some(done.warnings);
+                    self.write_landed(&done.act);
+                }
                 Err(message) => self.write_failed(&done.act, &message),
             }
         }
         redraw
     }
 
-    /// A write succeeded: the box closes, the next read shows the new state (and the commit that landed).
+    /// A write succeeded: the box closes (the commit box empties), the next read shows the new state and the commit
+    /// that landed.
     fn write_landed(&mut self, act: &act::Act) {
-        self.boxed = None;
+        if matches!(act, act::Act::Commit { .. }) {
+            self.message = GitBox::commit();
+            self.message_focus = false;
+        } else {
+            self.boxed = None;
+        }
         self.pending_commit = matches!(act, act::Act::Commit { .. });
         if self.pending_commit && std::mem::take(&mut self.push_after_commit) {
             self.start(Some(act::Act::Push));
@@ -682,7 +684,10 @@ impl GitView {
     fn write_failed(&mut self, act: &act::Act, message: &str) {
         let text = format!("`git {}` failed: {message}", act.name());
         self.error = Some(text.clone());
-        if let Some(boxed) = &mut self.boxed {
+        self.push_after_commit = false;
+        if matches!(act, act::Act::Commit { .. }) {
+            self.message.set_error(text);
+        } else if let Some(boxed) = &mut self.boxed {
             boxed.set_error(text);
         }
     }

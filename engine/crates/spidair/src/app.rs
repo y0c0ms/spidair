@@ -53,7 +53,11 @@ impl Sink {
             && let Err(e) = save_event(session, event)
         {
             crate::ext_host::log_line(&format!("session not saved: {e}"));
-            self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
+            if crate::setup::session_detached(session) {
+                self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
+            } else {
+                self.renderer.note(&format!("{e}; this message was not saved."));
+            }
         }
         self.renderer.event(event);
         if let Some(ext) = self.ext.clone() {
@@ -187,7 +191,8 @@ impl App {
         let wait_limit = print_wait_limit(&env)?;
         let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
         let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
-        let (tools, runner) = subagents::tools_for_approver(&config, &env, &cwd, Some(approver.clone()), &budget).await;
+        let (tools, runner) =
+            subagents::tools_for_approver(&config, &env, &cwd, Some(&approver), &budget, approve::bridge(args)).await;
         // The extensions run after the approval gate, checkpoints and command guard, in front of the user hooks (see
         // `wiring`).
         let mut ext = None;
@@ -199,7 +204,6 @@ impl App {
             base_prompt,
             base: _,
             todo,
-            branch: _,
         } = build_with(
             args,
             &config,
@@ -222,7 +226,7 @@ impl App {
                 notify: Some(stderr_notifier()),
             },
         )?;
-        subagents::apply_session_swarm_mode(runner.as_ref(), session.as_ref());
+        subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);

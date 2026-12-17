@@ -1,7 +1,8 @@
-//! The Git tab's rows and its drawing: what the primary button says (the state machine), the rows of the three groups
-//! and of the branch tree, the button, the subline under it, the commit line, the dim hint rows and the red row of a
-//! failed write — the body of `GitView::render`, which the side panel calls. The state, the keys and the read and
-//! write plumbing are in `mod.rs`; the two are one `impl` of the same view, split so each file stays small.
+//! The Git tab's rows and its drawing: the rows of the changes (three groups) and of the branch overlay, the top block
+//! (the branch and its ahead/behind), the commit message box, the dim hint rows of the focused pane, the red row of a
+//! failed write and the dim warning of a successful one — the body of `GitView::render`, which the side panel calls.
+//! The state, the keys and the read and write plumbing are in `mod.rs`; the two are one `impl` of the same view, split
+//! so each file stays small.
 //!
 //! Rows are `letter path +N −M` with the letters M A D R U: the index letter of a staged row, the worktree letter of a
 //! changed one, and `U` alone under UNTRACKED. Paths are cut from the left with `…`, so the file name stays, and the
@@ -12,71 +13,14 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use super::{GitView, Group, HINTS, MIN_PATH, Row, Verb, branches, status};
+use super::{GitView, Group, MIN_LIST, MIN_PATH, Row, branches, status};
+use crate::overlay::git_commit::INLINE_ROWS;
 use crate::panel::side::ViewIcon;
 use crate::prompt_frame::icons::IconMode;
 use crate::text::slice_or_empty;
 use crate::theme::{Theme, Token};
 
 impl GitView {
-    /// What the primary button says, from the state of the tree: something staged is a commit, a commit that just
-    /// landed (or a clean tree with commits waiting) is a push, changes with nothing staged are a `Stage all`, and a
-    /// clean tree keeps the dim spacer.
-    pub(super) fn verb(&self) -> Verb {
-        if self.running.is_some() {
-            return Verb::Working;
-        }
-        let Some(status) = &self.status else {
-            return Verb::Blocked;
-        };
-        let changed = status.changed_files();
-        if !status.staged.is_empty() {
-            Verb::Commit
-        } else if status.ahead > 0 && (self.commit.is_some() || changed == 0) {
-            Verb::Push(status.ahead)
-        } else if changed > 0 {
-            Verb::StageAll
-        } else {
-            Verb::Blocked
-        }
-    }
-
-    /// The button's word and whether it is the dim spacer.
-    pub(super) fn button_text(&self) -> (String, bool) {
-        match self.verb() {
-            Verb::StageAll => ("Stage all".to_owned(), false),
-            Verb::Commit => ("Commit".to_owned(), false),
-            Verb::Push(n) => (format!("Push ↑{n}"), false),
-            Verb::Blocked => ("Stage all".to_owned(), true),
-            Verb::Working => ("working…".to_owned(), false),
-        }
-    }
-
-    /// The dim line under the button: what the verb is about to do.
-    pub(super) fn subline(&self) -> String {
-        let Some(status) = &self.status else {
-            return String::new();
-        };
-        match self.verb() {
-            Verb::Commit => format!("{} staged · {} files", status.staged.len(), status.changed_files()),
-            Verb::Push(_) => {
-                let remote = self
-                    .branches
-                    .as_ref()
-                    .and_then(branches::Branches::first_remote)
-                    .map_or("origin", |remote| remote.name.as_str());
-                let target = status
-                    .upstream
-                    .clone()
-                    .unwrap_or_else(|| format!("{remote}/{}", status.branch));
-                format!("{} → {target}", status.branch)
-            }
-            Verb::StageAll => format!("{} files · nothing staged", status.changed_files()),
-            Verb::Blocked => String::new(),
-            Verb::Working => "working…".to_owned(),
-        }
-    }
-
     /// The entries of a group, as read.
     pub(super) fn entries(&self, group: Group) -> &[status::Entry] {
         let Some(status) = &self.status else {
@@ -110,13 +54,16 @@ impl GitView {
             .collect()
     }
 
-    /// Every row of the middle list, top to bottom.
+    /// Every row of the middle list, top to bottom: the changes, or the branch overlay while `b` has it open.
     pub(super) fn rows(&self) -> Vec<Row> {
         if self.repo_mode() {
             return self.repo_rows();
         }
         if self.picker.is_some() {
             return self.picker_rows();
+        }
+        if self.branches_focus {
+            return self.overlay_rows();
         }
         let mut rows = Vec::new();
         let filtering = !self.filter.trim().is_empty();
@@ -128,12 +75,16 @@ impl GitView {
             rows.push(Row::Header(group));
             rows.extend(shown.into_iter().map(|index| Row::File { group, index }));
         }
+        rows
+    }
+
+    /// The branch overlay's rows: the `BRANCHES` header and the branch tree, then the stashes.
+    pub(super) fn overlay_rows(&self) -> Vec<Row> {
+        let mut rows = vec![Row::Branches];
+        rows.extend(self.tree_rows());
         rows.push(Row::Blank);
         rows.push(Row::Stashes);
         rows.extend(self.stash_rows());
-        rows.push(Row::Blank);
-        rows.push(Row::Branches);
-        rows.extend(self.tree_rows());
         rows
     }
 
@@ -189,7 +140,8 @@ impl GitView {
         rows
     }
 
-    /// Whether the cursor may stand on `row` in the current focus.
+    /// Whether the cursor may stand on `row` in the current focus: the branch overlay takes its tree and stash rows,
+    /// the changes take their files and group headers.
     pub(super) fn target(&self, row: &Row) -> bool {
         if self.repo_mode() {
             return matches!(row, Row::Repo(_));
@@ -197,12 +149,16 @@ impl GitView {
         if self.picker.is_some() {
             return matches!(row, Row::NewBranch | Row::Pick(_));
         }
-        row.selectable() && row.tree() == self.branches_focus
+        if self.branches_focus {
+            return row.selectable() && (row.tree() || matches!(row, Row::Stashes | Row::Stash(_)));
+        }
+        row.selectable() && !row.tree()
     }
 }
 
 impl GitView {
-    /// Draws the whole body: the top block, the list and the foot.
+    /// Draws the whole body: the top block, the list, the commit message box, the graph pane (when `g` opened it) and
+    /// the foot.
     pub(super) fn draw_body(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -214,11 +170,13 @@ impl GitView {
             return;
         }
         let top = self.draw_top(area, &mut canvas);
-        let foot = self.foot_rows(area.height);
-        // The rows between the top block and the foot are shared by the list and the graph pane, the graph's rule first.
+        let foot = self.foot_rows(area);
+        // The rows between the top block and the foot: the list, the box (when there is room for it) and the graph.
         let rows = area.height.saturating_sub(top + foot);
-        let graph_rows = self.graph_height(rows);
-        let middle = rows - graph_rows;
+        let boxed = if rows >= BOX_HEIGHT + MIN_LIST { BOX_HEIGHT } else { 0 };
+        let beside = rows - boxed;
+        let graph_rows = self.graph_height(beside);
+        let middle = beside - graph_rows;
         // Each part is clipped to the body: a body shorter than the parts above it keeps only the rows that fit.
         let list = Rect::new(area.x, area.y + top, area.width, middle).intersection(area);
         self.list = list;
@@ -226,9 +184,11 @@ impl GitView {
         if let Some(menu) = &self.menu {
             menu.draw(list, &mut *canvas.buf, canvas.theme);
         }
-        let graph = Rect::new(area.x, area.y + top + middle, area.width, graph_rows).intersection(area);
+        let message = Rect::new(area.x, area.y + top + middle, area.width, boxed).intersection(area);
+        self.draw_message(message, &mut canvas);
+        let graph = Rect::new(area.x, area.y + top + middle + boxed, area.width, graph_rows).intersection(area);
         self.draw_graph(graph, &mut canvas);
-        let bottom = Rect::new(area.x, area.y + top + middle + graph_rows, area.width, foot).intersection(area);
+        let bottom = Rect::new(area.x, area.y + top + middle + boxed + graph_rows, area.width, foot).intersection(area);
         self.draw_foot(bottom, &mut canvas);
     }
 }
@@ -241,55 +201,23 @@ pub(super) struct Canvas<'a> {
     pub(super) theme: &'a Theme,
 }
 
-// Drawing: the top block (filter, commit line, button, subline), the rows, and the foot (error, hints).
+// Drawing: the top block (chip, filter), the commit box, the rows, and the foot (error, warning, hints).
 impl GitView {
-    /// Draws the rows above the list and returns how many rows they took. A row is drawn only while it is inside `area`:
-    /// a body shorter than the block (the takeover or the rail on a tiny terminal) keeps the rows that fit, and a row
-    /// that does not fit is not drawn at all (nor its click target).
+    /// Draws the top block: the chip (the branch and its ahead/behind), then the filter row while it is typed or set.
+    /// Returns how many rows the block took; a row is drawn only while it is inside `area`.
     fn draw_top(&mut self, area: Rect, canvas: &mut Canvas<'_>) -> u16 {
         let end = area.bottom();
         let row = |y: u16| Rect::new(area.x, y, area.width, 1);
         self.chip = row(area.y);
         self.draw_chip(self.chip, canvas);
         let mut y = area.y.saturating_add(1);
-        if y < end {
-            self.draw_repo_path(row(y), canvas);
-        }
-        y = y.saturating_add(1);
         if self.typing || !self.filter.is_empty() {
             if y < end {
                 self.draw_filter(row(y), canvas);
             }
             y = y.saturating_add(1);
         }
-        if let Some(commit) = self.commit.clone() {
-            if y < end {
-                draw_commit(row(y), &commit, canvas);
-            }
-            y = y.saturating_add(1);
-        }
-        self.button = if y < end { row(y) } else { Rect::default() };
-        self.draw_button(self.button, canvas);
-        y = y.saturating_add(1);
-        if y < end {
-            self.draw_subline(row(y), canvas);
-        }
-        y.saturating_add(1).saturating_sub(area.y).min(area.height)
-    }
-
-    /// The dim line under the chip: the repository's full path, cut from the left so its folder name stays.
-    fn draw_repo_path(&self, rect: Rect, canvas: &mut Canvas<'_>) {
-        let Some(status) = &self.status else {
-            return;
-        };
-        let path = fit_right(&status.repo.display().to_string(), usize::from(rect.width));
-        canvas.buf.set_stringn(
-            rect.x,
-            rect.y,
-            &path,
-            usize::from(rect.width),
-            canvas.theme.fg(Token::Dim),
-        );
+        y.saturating_sub(area.y).min(area.height)
     }
 
     /// The header's branch chip: `⑂ shelf · main ▾  ↑2 ↓0`, the repository's folder and the branch; the branch
@@ -343,66 +271,75 @@ impl GitView {
         buf.set_stringn(x, rect.y, "▌", 1, theme.fg(Token::Accent));
     }
 
-    /// The primary button: full width, blue, the verb centred; a spacer when there is nothing to do.
-    fn draw_button(&self, rect: Rect, canvas: &mut Canvas<'_>) {
-        let theme = canvas.theme;
-        let buf = &mut *canvas.buf;
-        if rect.width == 0 {
+    /// Draws the commit message box at `rect` (nothing when it is empty) and records the rectangle for the mouse.
+    fn draw_message(&mut self, rect: Rect, canvas: &mut Canvas<'_>) {
+        self.message_area = rect;
+        if rect.height == 0 || rect.width < 8 {
             return;
         }
-        let (text, dim) = self.button_text();
-        let back = if dim {
-            theme.bg(Token::SelectedBg)
-        } else {
-            theme.bg(Token::Accent)
-        };
-        buf.set_style(rect, back);
-        if dim {
-            buf.set_style(rect, back.patch(theme.fg(Token::Dim)));
-        }
-        let width = text.width().min(usize::from(rect.width));
-        let x = rect
-            .x
-            .saturating_add(rect.width.saturating_sub(u16::try_from(width).unwrap_or(0)) / 2);
-        let front = if dim {
-            theme.fg(Token::Dim)
-        } else {
-            theme.fg(Token::Text).add_modifier(Modifier::BOLD)
-        };
-        buf.set_stringn(x, rect.y, &text, width, back.patch(front));
+        let status = self.message_status();
+        self.message.set_status(status);
+        self.message.draw_inline(rect, &mut *canvas.buf, canvas.theme);
     }
 
-    /// The dim line under the button: what its verb is about to do.
-    fn draw_subline(&self, rect: Rect, canvas: &mut Canvas<'_>) {
-        if rect.width == 0 {
-            return;
+    /// The hint rows of the focused pane, one line each, with only the keys that pane answers. The commit box, the
+    /// graph, the branch overlay come first, the changes list last.
+    fn hints(&self) -> Vec<&'static str> {
+        if self.message_focus {
+            vec![
+                "enter commit · ctrl+enter commit & push · alt+enter new line",
+                "alt+a amend · alt+s sign-off · esc leave",
+            ]
+        } else if self.graph_focus {
+            vec![
+                "j k move · enter open · m menu · F filter · / search",
+                "+ - size · esc close",
+            ]
+        } else if self.branches_focus {
+            vec![
+                "enter compare · S switch · m menu · l remotes",
+                "space stash · r reload · esc close",
+            ]
+        } else {
+            vec![
+                "space stage · a all · u unstage · x discard",
+                "c commit · P push · p pull · f fetch",
+                "enter open · / filter · b branches · g graph · esc",
+            ]
         }
-        let text = self.subline();
-        canvas.buf.set_stringn(
-            rect.x,
-            rect.y,
-            &text,
-            usize::from(rect.width),
-            canvas.theme.fg(Token::Dim),
-        );
     }
 
-    /// How many rows the foot takes: the red row when there is one, then the hints.
-    fn foot_rows(&self, height: u16) -> u16 {
+    /// The warning of the last successful write, wrapped to the foot's width.
+    fn warning_lines(&self, width: u16) -> Vec<String> {
+        self.warning
+            .as_deref()
+            .map_or_else(Vec::new, |text| wrap_words(text, usize::from(width), WARNING_LINES))
+    }
+
+    /// How many rows the foot takes: the red row of a failure, the warning rows, then the name prompt or the confirm box
+    /// (two rows), or the hint rows of the focused pane.
+    fn foot_rows(&self, area: Rect) -> u16 {
+        let height = area.height;
         let error = u16::from(self.error.is_some() && height >= 4);
+        let warning = if height >= 4 {
+            u16::try_from(self.warning_lines(area.width).len()).unwrap_or(u16::MAX)
+        } else {
+            0
+        };
         if (self.confirm.is_some() || self.prompt.is_some()) && height >= 4 {
-            return 2 + error;
+            return 2 + error + warning;
         }
-        let hints = match height {
+        let shown = match height {
             0..=4 => 0,
             5..=7 => 1,
             8..=11 => 2,
             _ => 3,
         };
-        hints + error
+        error + warning + u16::try_from(self.hints().len().min(shown)).unwrap_or(0)
     }
 
-    /// Draws the foot: the red row of a failed write, then the hint rows that never move.
+    /// Draws the foot: the red row of a failed write, the dim warning of a successful one, then the name prompt, the
+    /// confirm box or the hint rows.
     fn draw_foot(&self, area: Rect, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme;
         let buf = &mut *canvas.buf;
@@ -410,6 +347,13 @@ impl GitView {
         if let Some(error) = &self.error {
             let line = one_line(error);
             crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Error);
+            y = y.saturating_add(1);
+        }
+        for line in self.warning_lines(area.width) {
+            if y >= area.bottom() {
+                break;
+            }
+            crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Dim);
             y = y.saturating_add(1);
         }
         // The name prompt takes the foot's two rows: what it names, and the keys that finish or drop it.
@@ -435,13 +379,14 @@ impl GitView {
         }
         // The confirm box replaces the hint rows while it is up: the question, and the keys that answer it.
         if let Some(confirm) = &self.confirm {
-            crate::panel::side::foot_row(area, y, buf, theme, &format!("╭ {}?", confirm.question), Token::Warning);
+            let question = format!("╭ {}?", confirm.question);
+            crate::panel::side::foot_row(area, y, buf, theme, &question, Token::Text);
             let keys = confirm_keys(&confirm.options);
             crate::panel::side::foot_row(area, y.saturating_add(1), buf, theme, &keys, Token::Dim);
             return;
         }
         // The panel's one foot convention: dim, cut with `…` rather than mid-word (see `panel::side::foot_row`).
-        for (offset, hint) in HINTS.iter().enumerate() {
+        for (offset, hint) in self.hints().iter().enumerate() {
             let row = y.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
             if row >= area.bottom() {
                 break;
@@ -719,6 +664,11 @@ impl GitView {
     }
 }
 
+/// The commit message box's height: its rows and the two borders.
+const BOX_HEIGHT: u16 = INLINE_ROWS + 2;
+/// Most lines a warning takes in the foot; a longer one ends in `…`.
+const WARNING_LINES: usize = 3;
+
 /// The colour of a file row's status letter.
 fn letter_token(letter: char) -> Token {
     match letter {
@@ -765,27 +715,6 @@ fn track_label(ahead: u32, behind: u32) -> String {
     }
 }
 
-/// The `✓ committed a1b2c3d subject` line under the header.
-fn draw_commit(rect: Rect, commit: &status::Commit, canvas: &mut Canvas<'_>) {
-    let theme = canvas.theme;
-    let buf = &mut *canvas.buf;
-    let width = usize::from(rect.width);
-    buf.set_stringn(rect.x, rect.y, "✓", 1, theme.fg(Token::Success));
-    buf.set_stringn(rect.x.saturating_add(2), rect.y, "committed", 9, theme.fg(Token::Dim));
-    let hash_x = rect.x.saturating_add(12);
-    buf.set_stringn(
-        hash_x,
-        rect.y,
-        &commit.hash,
-        width.saturating_sub(12),
-        theme.fg(Token::Accent),
-    );
-    let hash_width = commit.hash.width();
-    let subject_x = hash_x.saturating_add(u16::try_from(hash_width + 1).unwrap_or(u16::MAX));
-    let room = width.saturating_sub(12 + hash_width + 1);
-    buf.set_stringn(subject_x, rect.y, &commit.subject, room, theme.fg(Token::Dim));
-}
-
 /// Moves `scroll` so that `row` is among the `rows` visible ones.
 fn reveal(scroll: &mut usize, row: usize, rows: usize) {
     let rows = rows.max(1);
@@ -816,6 +745,45 @@ fn fit_right(text: &str, max: usize) -> String {
         return if max == 0 { String::new() } else { "…".to_owned() };
     }
     format!("{}…", crate::text::prefix_within(text, max - 1))
+}
+
+/// `text` word-wrapped to `width` columns and at most `max_lines` lines. A word longer than a line is cut by grapheme;
+/// past `max_lines` the last line ends in `…`. Blank text is no lines.
+fn wrap_words(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let joined = if line.is_empty() {
+            word.width()
+        } else {
+            line.width() + 1 + word.width()
+        };
+        if joined <= width {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        let mut pieces = crate::text::hard_wrap(word, width);
+        line = pieces.pop().unwrap_or_default();
+        lines.extend(pieces);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let cut = format!("{}…", crate::text::prefix_within(last, width.saturating_sub(1)));
+            *last = cut;
+        }
+    }
+    lines
 }
 
 /// `text` on one line, control characters dropped (a failing git prints several lines).

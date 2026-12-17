@@ -5,7 +5,7 @@ use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{Choice, Confirm, GitView, Group, Row, Verb, act, branches, status};
+use super::{Choice, Confirm, GitView, Group, Row, act, branches, status};
 use crate::overlay::git_commit::{BoxKey, GitBox, Target as BoxTarget, Verb as BoxVerb};
 use crate::panel::side::ViewRequest;
 
@@ -108,30 +108,38 @@ impl GitView {
             return true;
         };
         self.error = None;
+        self.warning = None;
         self.commit = None;
         act::spawn(repo, act.clone(), self.done_tx.clone());
         self.running = Some(act);
         true
     }
 
-    /// `c`: the commit box, while something is staged.
+    /// `c`: the commit message box takes the keys.
     pub(super) fn open_commit(&mut self) -> bool {
-        let Some(status) = &self.status else {
+        if self.status.is_none() {
             return false;
-        };
-        if status.staged.is_empty() {
-            return true;
         }
-        let line = format!(
-            "{} files staged · {} changed · on {} ↑{} ↓{}",
+        self.message_focus = true;
+        true
+    }
+
+    /// The row under the commit box's editor: what the commit takes, or the commit that just landed.
+    pub(super) fn message_status(&self) -> String {
+        if let Some(commit) = &self.commit {
+            return format!("✓ committed {} {}", commit.hash, commit.subject);
+        }
+        let Some(status) = &self.status else {
+            return String::new();
+        };
+        format!(
+            "{} staged · {} changed · on {} ↑{} ↓{}",
             status.staged.len(),
             status.changed_files(),
             status.branch,
             status.ahead,
             status.behind
-        );
-        self.boxed = Some(GitBox::commit(&line));
-        true
+        )
     }
 
     /// `P`/`p`: the push or the pull box, whose summary is read on a thread of its own.
@@ -417,6 +425,7 @@ impl GitView {
         true
     }
 
+    /// A key of the push or pull box: `esc` cancels it, `enter` runs it.
     pub(super) fn box_key(&mut self, key: KeyEvent) -> bool {
         let Some(boxed) = &mut self.boxed else {
             return false;
@@ -426,40 +435,62 @@ impl GitView {
                 self.boxed = None;
                 true
             }
-            BoxKey::Submit => self.submit(),
-            BoxKey::SubmitAndPush => {
-                self.push_after_commit = true;
-                self.submit()
-            }
+            BoxKey::Submit | BoxKey::SubmitAndPush => self.submit_transfer(),
             BoxKey::Used => true,
             BoxKey::Ignored => false,
         }
     }
 
-    /// The box's verb, started as the one write in flight; a commit needs a message first.
-    pub(super) fn submit(&mut self) -> bool {
+    /// A key while the commit message box has the keys: `esc` leaves it (the message stays), `enter` commits,
+    /// `ctrl+enter` commits and pushes; the rest edits the message.
+    pub(super) fn message_key(&mut self, key: KeyEvent) -> bool {
+        match self.message.on_key(key) {
+            BoxKey::Cancel => {
+                self.message_focus = false;
+                true
+            }
+            BoxKey::Submit => self.submit_commit(),
+            BoxKey::SubmitAndPush => {
+                self.push_after_commit = true;
+                self.submit_commit()
+            }
+            BoxKey::Used | BoxKey::Ignored => true,
+        }
+    }
+
+    /// The commit message's write, started as the one write in flight; a commit needs a message (or an amend).
+    pub(super) fn submit_commit(&mut self) -> bool {
         if self.running.is_some() {
             return true;
         }
-        let Some(boxed) = &mut self.boxed else {
+        let message = self.message.message().trim().to_owned();
+        let (amend, signoff) = self.message.options();
+        if message.is_empty() && !amend {
+            self.push_after_commit = false;
+            self.message.set_error("a commit needs a message".to_owned());
+            return true;
+        }
+        if self.start(Some(act::Act::Commit {
+            message,
+            amend,
+            signoff,
+        })) {
+            self.message.set_working(true);
+        }
+        true
+    }
+
+    /// The push or pull box's verb, started as the one write in flight.
+    pub(super) fn submit_transfer(&mut self) -> bool {
+        if self.running.is_some() {
+            return true;
+        }
+        let Some(boxed) = &self.boxed else {
             return false;
         };
         let act = match boxed.verb() {
-            BoxVerb::Commit => {
-                let message = boxed.message().trim().to_owned();
-                let (amend, signoff) = boxed.options();
-                if message.is_empty() && !amend {
-                    boxed.set_error("a commit needs a message".to_owned());
-                    return true;
-                }
-                act::Act::Commit {
-                    message,
-                    amend,
-                    signoff,
-                }
-            }
-            BoxVerb::Push => act::Act::Push,
             BoxVerb::Pull => act::Act::Pull,
+            BoxVerb::Push | BoxVerb::Commit => act::Act::Push,
         };
         if self.start(Some(act))
             && let Some(boxed) = &mut self.boxed
@@ -467,16 +498,6 @@ impl GitView {
             boxed.set_working(true);
         }
         true
-    }
-
-    /// The primary button's verb.
-    pub(super) fn press_button(&mut self) -> bool {
-        match self.verb() {
-            Verb::StageAll => self.start(Some(act::Act::StageAll)),
-            Verb::Commit => self.open_commit(),
-            Verb::Push(_) => self.open_transfer(BoxVerb::Push),
-            Verb::Blocked | Verb::Working => true,
-        }
     }
 
     /// `a`: stage everything.

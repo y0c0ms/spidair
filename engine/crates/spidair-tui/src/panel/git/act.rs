@@ -212,6 +212,8 @@ pub(crate) struct Done {
     pub(crate) act: Act,
     /// git's stdout, or its message as the error.
     pub(crate) result: Result<String, String>,
+    /// What git wrote to stderr while it succeeded (a CRLF notice, say): shown dimmed, never as a failure.
+    pub(crate) warnings: String,
 }
 
 /// Runs `act` in the repository at `repo` and blocks until it is done: the timeout of the verb at most.
@@ -221,6 +223,15 @@ pub(crate) struct Done {
 /// git's own message when the verb fails or times out, and a refusal for a branch name that could be read as an
 /// option.
 pub(crate) fn run(repo: &Path, act: &Act) -> Result<String, String> {
+    run_output(repo, act).map(|output| output.stdout)
+}
+
+/// [`run`] that keeps what a successful verb wrote to stderr (see [`status::Output`]).
+///
+/// # Errors
+///
+/// The same as [`run`].
+pub(crate) fn run_output(repo: &Path, act: &Act) -> Result<status::Output, String> {
     if let Some(branch) = act.branch_arg()
         && (branch.is_empty() || branch.starts_with('-'))
     {
@@ -228,11 +239,11 @@ pub(crate) fn run(repo: &Path, act: &Act) -> Result<String, String> {
     }
     if let Act::StashSwitch(branch) = act {
         status::git(repo, &["stash", "push", "--include-untracked"], act.timeout())?;
-        return status::git(repo, &["switch", branch], act.timeout());
+        return status::git_output(repo, &["switch", branch], act.timeout());
     }
     let args = act.args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    status::git(repo, &refs, act.timeout())
+    status::git_output(repo, &refs, act.timeout())
 }
 
 /// Stages (`cached`) or discards (`git apply -R` into the working tree) one hunk of a unified diff with `-U0`. The
@@ -255,7 +266,18 @@ pub(crate) fn apply_hunk(repo: &Path, patch: &str, cached: bool) -> Result<Strin
 /// Runs `act` on its own thread and sends the result to `tx`; the caller keeps its loop and drains `tx` in its tick.
 pub(crate) fn spawn(repo: PathBuf, act: Act, tx: Sender<Done>) {
     thread::spawn(move || {
-        let result = run(&repo, &act);
-        let _ = tx.send(Done { act, result });
+        let done = match run_output(&repo, &act) {
+            Ok(output) => Done {
+                act,
+                result: Ok(output.stdout),
+                warnings: output.warnings,
+            },
+            Err(error) => Done {
+                act,
+                result: Err(error),
+                warnings: String::new(),
+            },
+        };
+        let _ = tx.send(done);
     });
 }

@@ -129,6 +129,15 @@ impl CacheStats {
             .unwrap_or(0)
     }
 
+    /// The estimated tokens of the tools and the system prompt of the previous request: what a change of the thinking
+    /// setting keeps in the cache. 0 when this process has sent no request yet.
+    pub fn kept_tokens(&self) -> u64 {
+        self.lock()
+            .previous
+            .as_ref()
+            .map_or(0, |p| p.fingerprint.tools_and_system_tokens())
+    }
+
     /// Forgets the previous request: the next one is not compared with it. Call it after a compaction, which rewrites
     /// the conversation on purpose (Node's `session_compact`), so the rewrite is not reported as a bust.
     pub fn forget_previous(&self) {

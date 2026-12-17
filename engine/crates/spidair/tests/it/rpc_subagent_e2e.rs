@@ -82,7 +82,14 @@ impl Env {
             max_active_runs,
             ..Settings::default()
         };
-        Runner::new(settings, vec![], self.root.path().join("runs"), depth, None)
+        Runner::new(
+            settings,
+            vec![],
+            self.root.path().join("runs"),
+            self.root.path().to_path_buf(),
+            depth,
+            None,
+        )
     }
 
     /// Launches the task "hi" as a delegate run and waits for its first segment.

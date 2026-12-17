@@ -46,6 +46,7 @@ fn with_stash(view: &mut GitView) {
 #[test]
 fn enter_on_a_branch_row_asks_for_the_compare_view_of_that_branch_with_the_current_one() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(key(KeyCode::Enter)));
     match view.take_request() {
@@ -60,6 +61,7 @@ fn enter_on_a_branch_row_asks_for_the_compare_view_of_that_branch_with_the_curre
 #[test]
 fn a_click_on_a_branch_row_compares_and_a_double_click_checks_it_out() {
     let mut view = sample_view();
+    view.focus_tree();
     let y = row_at(&mut view, Row::Branch(1));
     assert!(click(&mut view, y));
     assert!(matches!(view.take_request(), Some(ViewRequest::OpenCompare { .. })));
@@ -72,6 +74,7 @@ fn a_click_on_a_branch_row_compares_and_a_double_click_checks_it_out() {
 #[test]
 fn s_on_a_dirty_tree_offers_stash_and_switch_or_carry_and_esc_cancels() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('S')));
     let keys: Vec<char> = view
@@ -90,6 +93,7 @@ fn s_on_a_dirty_tree_offers_stash_and_switch_or_carry_and_esc_cancels() {
 #[test]
 fn s_on_a_clean_tree_switches_at_once() {
     let mut view = sample_view();
+    view.focus_tree();
     view.status.as_mut().expect("status").changed.clear();
     view.status.as_mut().expect("status").untracked.clear();
     view.select(Row::Branch(1));
@@ -104,6 +108,7 @@ fn s_on_a_clean_tree_switches_at_once() {
 #[test]
 fn the_branch_menu_offers_the_verbs_and_its_keys_run_them() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('m')));
     let keys: Vec<char> = view
@@ -123,6 +128,7 @@ fn the_branch_menu_offers_the_verbs_and_its_keys_run_them() {
 #[test]
 fn push_from_the_branch_menu_asks_first_because_it_writes_to_the_remote() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('m')));
     assert!(view.on_key(ch('P')));
@@ -139,6 +145,7 @@ fn push_from_the_branch_menu_asks_first_because_it_writes_to_the_remote() {
 #[test]
 fn the_current_branch_has_no_checkout_merge_or_delete_in_its_menu() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(0));
     assert!(view.on_key(ch('m')));
     let keys: Vec<char> = view
@@ -155,6 +162,7 @@ fn the_current_branch_has_no_checkout_merge_or_delete_in_its_menu() {
 #[test]
 fn merge_and_delete_from_the_menu_ask_first_and_n_drops_them() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('m')));
     assert!(view.on_key(ch('m')), "m merges into the current branch");
@@ -173,6 +181,7 @@ fn merge_and_delete_from_the_menu_ask_first_and_n_drops_them() {
 #[test]
 fn the_branch_picker_filters_and_enter_checks_out_the_match() {
     let mut view = sample_view();
+    view.focus_tree();
     view.status.as_mut().expect("status").changed.clear();
     assert!(view.on_key(ch('B')));
     assert!(view.picker.is_some());
@@ -189,6 +198,7 @@ fn the_branch_picker_filters_and_enter_checks_out_the_match() {
 #[test]
 fn the_picker_new_branch_row_names_a_branch_from_the_filter_and_creates_it() {
     let mut view = sample_view();
+    view.focus_tree();
     assert!(view.on_key(ch('B')));
     for c in "wip".chars() {
         assert!(view.on_key(ch(c)));
@@ -208,6 +218,7 @@ fn the_picker_new_branch_row_names_a_branch_from_the_filter_and_creates_it() {
 #[test]
 fn a_blank_name_is_refused_and_the_rename_prompt_starts_with_the_old_name() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(2));
     assert!(view.on_key(ch('m')));
     assert!(view.on_key(ch('R')));
@@ -228,6 +239,7 @@ fn a_blank_name_is_refused_and_the_rename_prompt_starts_with_the_old_name() {
 #[test]
 fn stashes_list_after_the_groups_and_space_on_the_header_stashes_everything() {
     let mut view = sample_view();
+    view.focus_tree();
     with_stash(&mut view);
     let rows = view.rows();
     let header = rows.iter().position(|row| *row == Row::Stashes).expect("header");
@@ -240,6 +252,7 @@ fn stashes_list_after_the_groups_and_space_on_the_header_stashes_everything() {
 #[test]
 fn a_stash_menu_applies_pops_and_drops_with_drop_asking_first() {
     let mut view = sample_view();
+    view.focus_tree();
     with_stash(&mut view);
     view.select(Row::Stash(0));
     assert!(view.on_key(key(KeyCode::Enter)), "enter opens the stash menu");
@@ -262,6 +275,7 @@ fn a_stash_menu_applies_pops_and_drops_with_drop_asking_first() {
 #[test]
 fn a_menu_holds_keys_it_does_not_know_and_esc_closes_it() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('m')));
     assert!(view.on_key(ch('z')), "an unknown key is held by the menu");
@@ -273,6 +287,7 @@ fn a_menu_holds_keys_it_does_not_know_and_esc_closes_it() {
 #[test]
 fn a_branch_click_outside_the_open_menu_closes_it() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(ch('m')));
     assert!(click(&mut view, 39), "a click far from the menu is taken by it");

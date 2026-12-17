@@ -73,7 +73,7 @@ pub(crate) fn key_path(path: &Path) -> String {
 }
 
 /// `path` with `.` and `..` resolved lexically (no file system access).
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

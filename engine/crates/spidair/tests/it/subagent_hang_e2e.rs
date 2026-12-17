@@ -75,7 +75,14 @@ async fn a_child_process_that_never_answers_is_stopped_by_stop() {
         child_command: ["/bin/sh", "-c", "sleep 600"].map(str::to_owned).to_vec(),
         ..Settings::default()
     };
-    let runner: Arc<Runner> = Runner::new(settings, vec![], env.root.path().join("runs"), 0, None);
+    let runner: Arc<Runner> = Runner::new(
+        settings,
+        vec![],
+        env.root.path().join("runs"),
+        env.root.path().to_path_buf(),
+        0,
+        None,
+    );
     let id = runner.launch(request(&env, "hi")).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(runner.registry().get(&id).unwrap().status, RunStatus::Running);

@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/src/panel/git/tests.rs
+expression: rendered
+---
+⑂ repo · main ▾
+STAGED (1)
+  M a.txt                                                                                      +1 -1
+CHANGES (1)
+  M b.txt                                                                                      +1 -0
+UNTRACKED (1)
+  U notes.md
+
+
+
+
+
+
+
+
+
+
+
+
+╭ Commit ──────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│                                                                                                  │
+│[ ] amend (alt+a)   [ ] sign-off (alt+s)                                                          │
+│1 staged · 3 changed · on main ↑0 ↓0                                                              │
+│[ Cancel ]                                                                             [ Commit ] │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+warning: in the working copy of 'a.txt', LF will be replaced by CRLF the next time Git touches it
+space stage · a all · u unstage · x discard
+c commit · P push · p pull · f fetch
+enter open · / filter · b branches · g graph · esc

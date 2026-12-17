@@ -179,7 +179,7 @@ pub(crate) fn grants_env_value(grants: &[(String, String)]) -> String {
 /// The approver of this process: its start mode (see [`start_mode`]), for the session in `cwd`, with the grants an
 /// engine that handed the session over kept (see [`inherited_grants`]).
 pub(crate) fn approver(args: &Args, agent_dir: &Path, env: &Env, cwd: &Path) -> Result<Arc<Approver>> {
-    let approver = Approver::new(cwd, start_mode(args, agent_dir, env)?);
+    let approver = Approver::new(cwd, start_mode(args, agent_dir, env)?).with_agent_dir(agent_dir, env.home().ok());
     approver.restore_grants(&inherited_grants(env)?);
     Ok(Arc::new(approver))
 }

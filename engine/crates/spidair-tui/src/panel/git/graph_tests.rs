@@ -142,6 +142,7 @@ fn f_cycles_the_filter_and_a_branch_click_lights_that_branch() {
     assert_eq!(view.graph_filter, Filter::Mine);
     assert!(view.on_key(ch('F')));
     assert_eq!(view.graph_filter, Filter::All);
+    view.focus_tree();
     view.select(Row::Branch(1));
     assert!(view.on_key(key(KeyCode::Enter)));
     assert_eq!(view.graph_lit.as_deref(), Some("feat/edit-view"), "the branch is lit");
@@ -276,6 +277,7 @@ fn checkout_detached_refuses_a_dirty_tree_and_branch_here_names_the_branch_at_th
 #[test]
 fn plus_and_minus_resize_the_graph_pane_within_its_bounds() {
     let mut view = view_with_graph();
+    view.focus_graph();
     view.graph_rows = 10;
     assert!(view.on_key(ch('+')));
     assert_eq!(view.graph_height(40), 11, "+ makes the pane one row taller");
@@ -283,7 +285,11 @@ fn plus_and_minus_resize_the_graph_pane_within_its_bounds() {
         view.on_key(ch('-'));
     }
     assert_eq!(view.graph_height(40), 5, "the pane never shrinks below its minimum");
-    assert_eq!(view.graph_height(12), 0, "and takes no rows where there is no room");
+    assert_eq!(
+        view.graph_height(7),
+        0,
+        "and takes no rows where the list would be left under three"
+    );
 }
 
 #[test]
@@ -361,6 +367,7 @@ fn a_missing_repository_is_an_error_not_an_empty_graph() {
 /// The tab drawn at `width` columns with the graph loaded, in one icon set: the screen as text.
 fn tab_at(width: u16, icons: IconMode) -> String {
     let mut view = view_with_graph();
+    view.focus_graph();
     let theme = Theme::default();
     let area = Rect::new(0, 0, width, 30);
     let mut buf = Buffer::empty(area);
@@ -377,6 +384,7 @@ fn tab_at(width: u16, icons: IconMode) -> String {
 #[test]
 fn the_lit_branch_keeps_its_commits_bright_and_dims_the_others() {
     let mut view = view_with_graph();
+    view.focus_graph();
     // What the read flags for `main`: its two commits and the fork point, not the feature commit.
     view.graph_commits = view
         .graph_commits
@@ -439,10 +447,8 @@ fn the_tab_with_its_graph_draws_in_the_ascii_set_without_box_or_symbol_glyphs() 
         picked.contains("* ") || picked.contains('|'),
         "the graph's dots and lines are ASCII:\n{picked}"
     );
-    assert!(
-        !picked.contains('●') && !picked.contains('│') && !picked.contains('═'),
-        "{picked}"
-    );
+    // The commit box above the graph draws its border in box characters; the graph's own marks must be ASCII.
+    assert!(!picked.contains('●') && !picked.contains('═'), "{picked}");
 }
 
 /// The terminal's capabilities of a kitty terminal, and of one without any picture protocol.
@@ -741,4 +747,63 @@ fn every_branch_leaves_stashes_out() {
         commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>()
     );
     assert_eq!(commits.len(), 2, "init and c1, and nothing of the stash");
+}
+
+#[test]
+fn the_graph_columns_fill_the_row_with_a_gap_and_give_way_to_long_refs_and_authors() {
+    for total in 40..=140 {
+        let cols = graph_view::columns(total, 60);
+        let cells = cols.hash + cols.refs + cols.subject + cols.author + cols.age;
+        assert_eq!(
+            cells + 4,
+            total,
+            "{total} cells: four gaps between five columns, no cell past the row"
+        );
+        assert!(cols.author <= 16, "the author column is capped: {cols:?}");
+        assert!(cols.refs <= 60, "the refs take what they want at most: {cols:?}");
+    }
+    let wide = graph_view::columns(100, 4);
+    assert_eq!(wide.refs, 4, "short refs keep their natural width");
+    assert_eq!(wide.author, 16, "a wide row shows a whole author up to the cap");
+}
+
+#[test]
+fn a_graph_row_with_long_refs_and_an_author_keeps_a_gap_between_its_cells() {
+    let mut view = view_with_graph();
+    view.focus_graph();
+    view.graph_commits[0].author = "Bartholomew Maximilian Ferdinand-Vasquez-Holloway".to_owned();
+    view.graph_commits[0].refs = vec![
+        Ref::Head,
+        Ref::Local("feature/very-long-branch-name".to_owned()),
+        Ref::Remote("origin/feature/very-long-branch-name".to_owned()),
+    ];
+    view.graph = graph::layout(&view.graph_commits);
+    for width in [36u16, 60, 100] {
+        let area = Rect::new(0, 0, width, 30);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let cx = RenderCtx {
+            theme: &theme,
+            low_motion: true,
+            now: Instant::now(),
+            icons: IconMode::Unicode,
+        };
+        view.render(area, &mut buf, &cx);
+        let text = screen(&buf);
+        let row = text
+            .lines()
+            .find(|line| line.contains("1111111"))
+            .unwrap_or_else(|| panic!("the first commit is drawn at {width} columns:\n{text}"));
+        assert!(
+            !row.contains("origin/feature/very-long-branch-nameBar"),
+            "no glued cells: {row:?}"
+        );
+        assert!(
+            row.contains('…'),
+            "a long author or ref is cut with an ellipsis: {row:?}"
+        );
+        if width >= 60 {
+            assert!(row.contains("Bartho"), "the author starts its column: {row:?}");
+        }
+    }
 }
