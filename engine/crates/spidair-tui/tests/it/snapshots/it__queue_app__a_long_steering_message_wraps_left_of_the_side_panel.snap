@@ -2,9 +2,9 @@
 source: crates/spidair-tui/tests/it/queue_app.rs
 expression: "screen(&mut app, 100, 24)"
 ---
-            🬃          🬇              s p i d a i r                    ║  ◉ Agents    ◉1 ◇  ▤  +5 »
+            🬃          🬇              s p i d a i r                    ║  A Agents    A1 D  F  +6 »
       🬞     🬠🬏🬇🬃 🬁🬀 🬇🬃🬞🬐     🬏        ─────────────                    ║ ───────────────────────────
-       🬀🬞🬠🬌🬯 🬦🬏 🬇🬃🬇🬃 🬞🬓 🬮🬍🬐🬏🬁         v0.2.9                           ║   └── ⠋ ▪ map the crate
+       🬀🬞🬠🬌🬯 🬦🬏 🬇🬃🬇🬃 🬞🬓 🬮🬍🬐🬏🬁         v0.2.10                          ║   └── ⠋ - map the crate
          🬀🬞🬁🬬🬱🬇🬭🬏  🬞🬭🬃🬵🬝🬀🬏🬁           0 extensions · 0 context files   ║
    🬋 🬏🬞🬃  🬭🬲🬭🬅🬪🬳🬱🬭🬭🬵🬶🬜🬈🬭🬷🬭  🬇🬏🬞 🬋                                      ║
       🬆🬋🬎🬡🬏 🬂🬨🬪🬻🬬🬸🬴🬝🬺🬜🬕🬂 🬞🬒🬎🬋🬊        /hotkeys · ctrl+p model · esc in ║
@@ -18,11 +18,11 @@ expression: "screen(&mut app, 100, 24)"
       🬁     🬠🬀🬇🬃 🬞🬏 🬇🬃🬁🬐     🬀                                         ║
             🬃          🬇                                               ║ ↑↓ move · enter open · spa…
  ─ Resume ────────────────────────   ─ Todo ────────────────────────── ║ ───────────────────────────
- no earlier sessions                 none open                         ║ alt+0 focus · alt+1-9 tabs…
+ no earlier sessions                 none open                         ║ alt+0 settings · alt+1-9 t…
  Steering: steering steering steering steering steering steering
  steering steering steering steering steering steering steering
  steering steering steering steering steering steering steering…
- ↳ Alt+Up to edit all queued messages · esc to interrupt the agent and…
-╭─ no-model › ⌂  › $0.000 ─────────────────────────────────────────────────────────────────────────╮
+ ↳ Alt+Up to edit all queued messages · esc esc to interrupt the agent…
+╭─ no-model | /  | $0.000 ─────────────────────────────────────────────────────────────────────────╮
 │                                                                                                  │
-╰─ ⠋ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────╯
+╰─ ▀ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

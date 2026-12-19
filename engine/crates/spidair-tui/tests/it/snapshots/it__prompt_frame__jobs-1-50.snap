@@ -2,4 +2,4 @@
 source: crates/spidair-tui/tests/it/prompt_frame.rs
 expression: bottom
 ---
-⛁ 47% › swarm 1 › ◷ 0s › ↑ 1.2k › ↓ 300
+█ 47% › swarm 1 › @ 0s › ↑ 1.2k › ↓ 300

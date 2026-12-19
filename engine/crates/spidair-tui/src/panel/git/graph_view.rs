@@ -1,8 +1,9 @@
-//! The commit graph pane at the foot of the Git tab: the split rule, the filter header, the lanes with the commits, and what
-//! the keys and the mouse do in it. `g` focuses the pane (its cursor moves with `j`/`k`, `enter` opens the commit's diff in
-//! the main view, `m` opens its menu), `F` cycles the filter (all, current, mine), `/` searches the loaded commits, `+` and
-//! `-` make the pane taller or shorter (the size is kept for the session), and a drag of the rule does the same with the
-//! mouse. The commits are read a page at a time on the read thread: scrolling to the last loaded row asks for the next one.
+//! The commit graph view of the Git tab. In graph mode the graph takes the whole body below the top block; the changes and
+//! their commit box are not drawn meanwhile (the two modes are exclusive). It has the rule, the header with the filter, the
+//! lanes with the commits, and what the keys and the mouse do in it. `g` opens it, `g` or `esc` goes back to the changes,
+//! `j`/`k` move, `enter` opens the commit's diff in the main view, `m` opens its menu, `F` cycles the filter (all, current,
+//! mine), `/` searches the loaded commits. The commits are read a page at a time on the read thread: scrolling to the last
+//! loaded row asks for the next one.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -10,7 +11,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
-use super::MIN_LIST;
 use super::branch_ops::Action;
 use super::graph::{self, Filter, Node, Ref};
 use super::graph_image;
@@ -25,8 +25,6 @@ use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
 use crate::theme::{Theme, Token};
 
-/// The smallest block the pane takes (its rule, its header and three commit rows).
-const MIN_ROWS: u16 = 5;
 /// Columns one lane takes in the graph column.
 const LANE_WIDTH: usize = 2;
 /// The most lanes the graph column draws; a wider history is cut at this many.
@@ -75,25 +73,24 @@ impl GitView {
             .collect()
     }
 
-    /// The height of the graph block (its rule included) in `total` rows below the top block: 0 unless `g` opened the
-    /// pane, and 0 when there is no room for it beside the changes list.
-    pub(super) fn graph_height(&self, total: u16) -> u16 {
-        if !self.graph_focus || total < MIN_ROWS + MIN_LIST {
-            return 0;
-        }
-        let wanted = if self.graph_rows == 0 {
-            total * 2 / 5
-        } else {
-            self.graph_rows
-        };
-        wanted.clamp(MIN_ROWS, total - MIN_LIST)
-    }
-
-    /// `g`: the graph pane takes the keys.
+    /// `g`: the graph takes the body (the changes and their commit box leave it).
     pub(super) fn focus_graph(&mut self) -> bool {
-        self.graph_focus = true;
+        self.set_graph_focus(true);
         self.graph_cursor = self.graph_cursor.min(self.graph_shown().len().saturating_sub(1));
         true
+    }
+
+    /// Switches the body between the changes and the graph. A note from the last write belongs to the mode it was shown
+    /// in, so a switch clears it. The graph takes the keys from the message box and the branch tree.
+    pub(super) fn set_graph_focus(&mut self, on: bool) {
+        if self.graph_focus != on {
+            self.warning = None;
+        }
+        self.graph_focus = on;
+        if on {
+            self.message_focus = false;
+            self.branches_focus = false;
+        }
     }
 
     /// The graph's own keys, while it has the focus or its search row does: `Some` when it took the key.
@@ -105,8 +102,8 @@ impl GitView {
             return None;
         }
         Some(match key.code {
-            KeyCode::Esc => {
-                self.graph_focus = false;
+            KeyCode::Esc | KeyCode::Char('g') => {
+                self.set_graph_focus(false);
                 true
             }
             KeyCode::Down | KeyCode::Char('j') => self.graph_move(true),
@@ -120,8 +117,6 @@ impl GitView {
                 self.graph_typing = true;
                 true
             }
-            KeyCode::Char('+') => self.resize_graph(1),
-            KeyCode::Char('-') => self.resize_graph(-1),
             _ => return None,
         })
     }
@@ -246,15 +241,8 @@ impl GitView {
         self.refresh();
     }
 
-    /// `+` and `-` (and a drag of the rule): the pane's height moves by `delta` rows, within its bounds.
-    pub(super) fn resize_graph(&mut self, delta: i32) -> bool {
-        let current = i32::from(self.graph_rows.max(MIN_ROWS));
-        self.graph_rows = u16::try_from((current + delta).max(i32::from(MIN_ROWS))).unwrap_or(u16::MAX);
-        true
-    }
-
-    /// The mouse over the graph pane: its wheel, the drag of the rule, a click on a commit row (not while a menu is open,
-    /// whose click the tab takes) and a right click. `None` when the event is not the pane's.
+    /// The mouse over the graph: its wheel, a click on a commit row (not while a menu is open, whose click the tab
+    /// takes) and a right click. `None` when the event is not the graph's.
     pub(super) fn graph_mouse(&mut self, ev: MouseEvent, wheel: Wheel) -> Option<bool> {
         let at = Position::new(ev.column, ev.row);
         match ev.kind {
@@ -262,20 +250,7 @@ impl GitView {
                 let down = matches!(ev.kind, MouseEventKind::ScrollDown);
                 Some((0..wheel.rows).fold(false, |moved, _| self.graph_move(down) || moved))
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                // The rule follows the pointer: the pane's height is the distance from the pointer to its bottom.
-                self.graph_rows = self.graph_area.bottom().saturating_sub(ev.row).max(1);
-                Some(true)
-            }
-            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
-                self.dragging = false;
-                Some(true)
-            }
             MouseEventKind::Down(MouseButton::Left) if self.graph_area.contains(at) && self.menu.is_none() => {
-                if ev.row == self.graph_area.y {
-                    self.dragging = true;
-                    return Some(true);
-                }
                 let Some(index) = self.graph_index_at(ev.row) else {
                     return Some(true);
                 };

@@ -2,7 +2,7 @@
 //! `cc-safety-net explain` in standard mode) and from secret-guard's `detect.test.ts`.
 
 use serde_json::json;
-use spidair_guard::{Context, Verdict, check};
+use spidair_guard::{Context, RuleClass, Verdict, check, rule_class};
 
 fn cx() -> Context {
     Context {
@@ -15,7 +15,7 @@ fn cx() -> Context {
 fn rule_of(tool: &str, input: &serde_json::Value, cx: &Context) -> Option<&'static str> {
     match check(tool, input, cx) {
         Verdict::Allow => None,
-        Verdict::Block { rule, reason } => {
+        Verdict::Block { rule, reason, .. } => {
             assert!(!reason.is_empty() && reason.len() < 300, "{rule}: {reason}");
             assert_ne!(reason, "Blocked by the command guard.", "{rule} has no message");
             Some(rule)
@@ -567,4 +567,61 @@ fn file_tools() {
     assert_eq!(rule_of("grep", &json!({}), &c), None);
     assert_eq!(rule_of("bash", &json!({ "command": 1 }), &c), Some("input.malformed"));
     assert_eq!(rule_of("find", &json!({ "pattern": "*.env" }), &c), None);
+}
+
+/// Destructive rules are asked, secret rules are refused twice and asked on the third try, and the rest are refused.
+#[test]
+fn rule_classes_split_destructive_secret_and_refused() {
+    let destructive = [
+        "git.reset-hard",
+        "git.push-force",
+        "rm.recursive-force-root-or-home",
+        "rm.recursive-force-outside-cwd",
+        "rm.git-metadata",
+        "find.delete",
+        "xargs.rm-recursive-force-dynamic",
+        "parallel.rm-recursive-force-dynamic",
+        "dd.device-write",
+        "mkfs.device",
+        "shred.target",
+        "redirect.block-device",
+    ];
+    for rule in destructive {
+        assert_eq!(rule_class(rule), RuleClass::Destructive, "{rule}");
+    }
+    for rule in ["secret.file", "secret.dump-environment", "secret.unresolved-upload"] {
+        assert_eq!(rule_class(rule), RuleClass::Secret, "{rule}");
+    }
+    for rule in [
+        "shell.unparsed",
+        "shell.too-deep",
+        "shell.pipe-to-shell",
+        "input.malformed",
+        "test.unfiltered-suite",
+        "kill.self-match",
+    ] {
+        assert_eq!(rule_class(rule), RuleClass::Refuse, "{rule}");
+    }
+}
+
+/// A block of the home folder or the root names the path the recursive delete would remove; other blocks name none.
+#[test]
+fn a_root_or_home_block_names_what_it_would_delete() {
+    let cx = Context {
+        cwd: "/work/proj".into(),
+        home: "/home/u".into(),
+        child: false,
+    };
+    let home = check("bash", &json!({ "command": "rm -rf ~" }), &cx);
+    assert!(
+        matches!(&home, Verdict::Block { rule: "rm.recursive-force-root-or-home", target: Some(t), .. } if t == std::path::Path::new("/home/u")),
+        "{home:?}"
+    );
+    let root = check("bash", &json!({ "command": "rm -rf /" }), &cx);
+    assert!(
+        matches!(&root, Verdict::Block { target: Some(t), .. } if t == std::path::Path::new("/")),
+        "{root:?}"
+    );
+    let reset = check("bash", &json!({ "command": "git reset --hard" }), &cx);
+    assert!(matches!(reset, Verdict::Block { target: None, .. }), "{reset:?}");
 }

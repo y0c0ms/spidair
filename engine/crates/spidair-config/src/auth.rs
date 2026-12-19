@@ -148,7 +148,36 @@ fn from_env(provider: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<A
 }
 
 /// True when `provider` has credentials, without running commands (Pi's `checkAuth`).
+/// `OpenCode` Zen (`opencode`) and `OpenCode` Go (`opencode-go`) are one platform with one console key: the same key
+/// authenticates both, and what it may use is the workspace's subscription. A provider of the pair with no key of
+/// its own uses the other's stored key, so a Go login also reaches Zen's free models and the reverse.
+fn shared_key_sibling(provider: &str) -> Option<&'static str> {
+    match provider {
+        "opencode" => Some("opencode-go"),
+        "opencode-go" => Some("opencode"),
+        _ => None,
+    }
+}
+
+/// True when `provider` has credentials, its own or a borrowable [`shared_key_sibling`]'s stored key.
 pub(super) fn configured(provider: &str, file: &AuthFile, config: Option<&ProviderConfig>, env: &Env) -> bool {
+    configured_own(provider, file, config, env)
+        || borrowed_key_provider(provider, config)
+            .is_some_and(|s| matches!(file.0.get(s), Some(Stored::ApiKey { key: Some(_), .. })))
+}
+
+/// The sibling whose stored key `provider` may borrow: a [`shared_key_sibling`], unless its `models.json` entry sets its
+/// own `baseUrl` or `apiKey`. Such a provider talks to its own host, which must not receive the sibling's key.
+fn borrowed_key_provider(provider: &str, config: Option<&ProviderConfig>) -> Option<&'static str> {
+    let own_endpoint = config.is_some_and(|c| c.base_url.is_some() || c.api_key.is_some());
+    if own_endpoint {
+        None
+    } else {
+        shared_key_sibling(provider)
+    }
+}
+
+fn configured_own(provider: &str, file: &AuthFile, config: Option<&ProviderConfig>, env: &Env) -> bool {
     match file.0.get(provider) {
         Some(Stored::OAuth { .. }) => supports_oauth(provider),
         Some(Stored::ApiKey { key: Some(_), .. }) => true,
@@ -161,7 +190,24 @@ pub(super) fn configured(provider: &str, file: &AuthFile, config: Option<&Provid
 }
 
 /// The credentials for a request to `provider` (Pi's `resolveProviderAuth`); an OAuth login is refreshed by the caller.
+/// With none of its own, a borrowable [`shared_key_sibling`]'s stored key (see [`borrowed_key_provider`]).
 pub(super) fn resolve(
+    provider: &str,
+    file: &AuthFile,
+    config: Option<&ProviderConfig>,
+    env: &Env,
+) -> Result<Option<AuthSource>> {
+    let own = resolve_own(provider, file, config, env)?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    match borrowed_key_provider(provider, config).map(|s| (s, file.0.get(s))) {
+        Some((sibling, Some(Stored::ApiKey { .. }))) => resolve_own(sibling, file, None, env),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_own(
     provider: &str,
     file: &AuthFile,
     config: Option<&ProviderConfig>,

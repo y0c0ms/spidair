@@ -3,6 +3,8 @@
 
 use serde_json::json;
 
+use spidair_testkit::mock_anthropic::Reply;
+
 use super::harness::{MAPPED, NO_CREDENTIALS, OTHER_PROVIDER, PLAIN, PROVIDER, catalogue, mock_rig};
 
 #[tokio::test]
@@ -90,6 +92,33 @@ async fn set_thinking_level_shows_in_get_state() {
     );
     let state = rig.client.call(r#"{"type":"get_state"}"#).await;
     assert_eq!(state["data"]["thinkingLevel"], "high");
+}
+
+#[tokio::test]
+async fn set_thinking_level_is_refused_once_a_request_has_fixed_the_effort() {
+    let (mut rig, _mock) = mock_rig(vec![Reply::Text("hello".into())]).await;
+    rig.client
+        .call(r#"{"type":"set_thinking_level","level":"medium"}"#)
+        .await;
+    rig.client
+        .call_until_settled(r#"{"id":"p1","type":"prompt","message":"say hi"}"#)
+        .await;
+    let reply = rig
+        .client
+        .call(r#"{"id":"t","type":"set_thinking_level","level":"high"}"#)
+        .await;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot change the thinking level mid-session")),
+        "{reply}"
+    );
+    let state = rig.client.call(r#"{"type":"get_state"}"#).await;
+    assert_eq!(
+        state["data"]["thinkingLevel"], "medium",
+        "a refused change changes nothing"
+    );
 }
 
 #[tokio::test]

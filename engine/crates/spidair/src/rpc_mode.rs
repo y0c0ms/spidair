@@ -61,6 +61,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     // The extensions run after the approval gate, checkpoints and command guard, in front of the user hooks (see
     // `wiring`).
     let mut ext = None;
+    let away = approver.away_latch();
     let Built {
         agent,
         session,
@@ -76,6 +77,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         approver,
         |guard| {
             let host = Arc::new(ExtHost::rpc_from_settings(guard, config.dir().path(), extra)?);
+            host.set_away_latch(&away);
             ext = Some(host.clone());
             Ok((host.clone() as Arc<dyn ToolHook>, host.tools()))
         },
@@ -89,7 +91,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             notify: Some(stderr_notifier()),
         },
     )?;
-    subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
+    subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
     let Some(ext) = ext else {
         return Err(Error::Config("the extensions did not start".into()));
     };

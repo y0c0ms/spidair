@@ -46,8 +46,44 @@ secret.unresolved-upload: The upload names a file only known at run time, so the
 secret.dump-environment: Dumping the environment shows secret values. List names: env | cut -d= -f1
 ";
 
-/// The verdict for a rule that fired, with its message; `detail` (what the call would hit) follows the message.
-pub(super) fn block(rule: &'static str, detail: Option<String>) -> super::Verdict {
+/// What the operator can do about a call a rule blocks (see [`rule_class`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleClass {
+    /// The call destroys work, data or a disk: the operator is asked, allow once or deny.
+    Destructive,
+    /// The call shows or sends a secret: refused on the first two identical attempts, asked on the third.
+    Secret,
+    /// A parse error or a check the guard cannot make: refused.
+    Refuse,
+}
+
+/// The id prefixes of the destructive rules (cc-safety-net's destructive family, and the device writes).
+const DESTRUCTIVE: [&str; 9] = [
+    "git.",
+    "rm.",
+    "find.",
+    "xargs.",
+    "parallel.",
+    "dd.",
+    "mkfs.",
+    "shred.",
+    "redirect.block-device",
+];
+
+/// The class of the rule `rule`. A rule that is neither a secret nor destructive is refused.
+pub fn rule_class(rule: &str) -> RuleClass {
+    if rule.starts_with("secret.") {
+        RuleClass::Secret
+    } else if DESTRUCTIVE.iter().any(|prefix| rule.starts_with(prefix)) {
+        RuleClass::Destructive
+    } else {
+        RuleClass::Refuse
+    }
+}
+
+/// The verdict for a blocked call: the rule's message, then the blocked call's detail (what it would hit).
+pub(super) fn block(blocked: super::Blocked) -> super::Verdict {
+    let super::Blocked { rule, detail, target } = blocked;
     let line = RULES.lines().find_map(|l| l.strip_prefix(rule)?.strip_prefix(": "));
     let message = line.unwrap_or("Blocked by the command guard.");
     super::Verdict::Block {
@@ -56,5 +92,6 @@ pub(super) fn block(rule: &'static str, detail: Option<String>) -> super::Verdic
             Some(detail) => format!("{message} {detail}").into(),
             None => message.into(),
         },
+        target,
     }
 }

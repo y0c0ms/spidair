@@ -271,8 +271,11 @@ fn no_design_prints_an_agent_name_or_a_tick() {
             for tick in ['✓', '✕', '✗'] {
                 assert!(!text.contains(tick), "{design:?} at {width} has {tick}:\n{text}");
             }
-            assert!(text.contains('◆'), "the lead's role glyph at {width}:\n{text}");
-            assert!(text.contains('▸'), "a nested worker's glyph at {width}:\n{text}");
+            assert!(text.contains('+'), "the lead's role glyph at {width}:\n{text}");
+            assert!(
+                text.contains('>'),
+                "a nested worker's glyph (unicode: >) at {width}:\n{text}"
+            );
             assert!(text.contains("design"), "the lead's label at {width}:\n{text}");
         }
     }
@@ -565,7 +568,7 @@ fn spark_strip_shows_one_glyph_per_worker() {
     // Lead with a failed and a queued worker: the `!`, then the hollow circle.
     assert_eq!(buf[(STRIP, 2)].symbol(), "!", "{}", row_text(&buf, 2));
     assert_eq!(buf[(STRIP, 2)].fg, theme.fg(Token::Error).fg.unwrap());
-    assert_eq!(buf[(STRIP + 1, 2)].symbol(), "◌");
+    assert_eq!(buf[(STRIP + 1, 2)].symbol(), ".");
     assert_eq!(buf[(STRIP + 1, 2)].fg, theme.fg(Token::Dim).fg.unwrap());
     // A lead without workers has an empty strip and no count, only its elapsed.
     assert!(!row_text(&buf, 3).contains("0/0"), "{}", row_text(&buf, 3));

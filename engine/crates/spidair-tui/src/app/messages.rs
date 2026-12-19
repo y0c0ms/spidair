@@ -19,6 +19,7 @@ use crate::boot::welcome_data::Recent;
 use crate::commands::{CommandData, SwarmMode};
 use crate::footer::FooterData;
 use crate::panel::browser_feed::BrowserRequest;
+use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
 use crate::widgets::{Level, Placement};
 
@@ -134,14 +135,17 @@ pub enum AppCommand {
     Share,
     /// `/copy`: copy the last agent message to the clipboard.
     Copy,
-    /// `/settings` panel: save one setting. The host writes `value` where `save` names (settings.json, or
-    /// web-search.json for a search provider); the panel stays open and the change is at once in its rows.
+    /// The Settings tab's save: the host writes `value` where `save` names (settings.json, web-search.json for a search
+    /// provider, or the session for a Session row); the tab stays open and the change is at once in its rows.
     SaveSetting {
         /// Where the change is written.
         save: SaveKey,
         /// The new value.
         value: Value,
     },
+    /// `/settings`: shows the Settings tab (the last side tab), expanded and with the keys. The UI does it itself; it
+    /// never reaches the host.
+    OpenSettingsTab,
     /// `/login <provider>`: configure provider authentication for one provider (bare `/login` opens the panel, which
     /// sends the provider it chose).
     Login(String),
@@ -387,8 +391,17 @@ pub enum UiRequest {
         /// Its text.
         text: Option<String>,
     },
+    /// The restart's check of the candidate, while the engine runs it: `Some` shows the footer's status line (the text
+    /// is redrawn with its seconds) and stops reading the terminal keys, so they wait in the terminal for the engine
+    /// that starts next; `None` removes the line and reads keys again.
+    RestartCheck {
+        /// The status text, `None` when the check ended.
+        text: Option<String>,
+    },
     /// `ui.setFooter`: lines replacing the footer; `None` restores it.
     SetFooter(Option<Vec<Line<'static>>>),
+    /// The glyph set changed (the Settings tab's Glyphs row): the screen draws with `mode` from now on.
+    SetIconMode(IconMode),
     /// `ui.setHeader`: lines at the top of the screen; `None` removes them.
     SetHeader(Option<Vec<Line<'static>>>),
     /// `ui.setWorkingMessage`: the message while the agent runs; `None` restores `Working...`.
@@ -408,6 +421,9 @@ pub enum UiRequest {
         /// What the delete did.
         result: Result<(), String>,
     },
+    /// The session in place changed (`/new`, `/resume`, `/fork`, `/clone`, `/tree`): the Jobs tab's shell, which ran in
+    /// the session's folder, ends.
+    SessionSwitched,
     /// The answer to the `/resume` panel's rename: `Ok` names the session, `Err` says why it kept its name.
     ResumeRenamed {
         /// The transcript the rename was asked about (the row it renames).

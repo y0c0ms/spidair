@@ -408,8 +408,10 @@ fn set_model_writes_its_entries_and_clamps_the_thinking_level() {
         "set_model",
         &[
             step("1", json!({"type": "get_state"})),
-            step("2", json!({"type": "prompt", "message": "hi"})).settles(),
-            step("3", json!({"type": "set_thinking_level", "level": "high"})),
+            // The level is set before the first prompt: after a request, a model whose effort is fixed refuses a change
+            // (`fixed_effort_refusal`, a deliberate divergence from Pi), and this case records an applied change.
+            step("2", json!({"type": "set_thinking_level", "level": "high"})),
+            step("3", json!({"type": "prompt", "message": "hi"})).settles(),
             step(
                 "4",
                 json!({"type": "set_model", "provider": PROVIDER, "modelId": PLAIN}),

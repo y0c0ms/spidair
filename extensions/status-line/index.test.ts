@@ -299,7 +299,7 @@ test("the one-line fallback is used outside the TUI: one line, no frame, the sam
   const line = s.footerText(120).split("\n");
   assert.equal(line.length, 1);
   assert.ok(!line[0].includes("╭"), line[0]);
-  assert.ok(line[0].includes("claude-opus ◕ high"), line[0]);
+  assert.ok(line[0].includes("claude-opus ▓ high"), line[0]);
   assert.ok(line[0].includes("↑ 0"), line[0]);
 });
 
@@ -360,9 +360,9 @@ test("model state from the bus shows the state glyph and text in the top border"
   const s = setup();
   s.fire("session_start", { reason: "startup" });
   s.emit(MODEL_STATE_CHANNEL, { state: "swapping", detail: "gemma" });
-  assert.ok(s.footerText(120).split("\n")[0].includes("⇄ swapping: gemma"), s.footerText(120));
+  assert.ok(s.footerText(120).split("\n")[0].includes("= swapping: gemma"), s.footerText(120));
   s.emit(MODEL_STATE_CHANNEL, { state: "nonsense" });
-  assert.ok(s.footerText(120).includes("⇄ swapping: gemma"));
+  assert.ok(s.footerText(120).includes("= swapping: gemma"));
 });
 
 test("thinking tokens show only while the channel says active", () => {
@@ -370,10 +370,10 @@ test("thinking tokens show only while the channel says active", () => {
   s.fire("session_start", { reason: "startup" });
   s.emit(THINKING_CHANNEL, { tokens: 3200, active: true });
   s.clock.advance(400);
-  assert.ok(s.footerText(120).includes("✦ 3.2k"), s.footerText(120));
+  assert.ok(s.footerText(120).includes("+ 3.2k"), s.footerText(120));
   s.emit(THINKING_CHANNEL, { tokens: 3200, active: false });
   s.clock.advance(400);
-  assert.ok(!s.footerText(120).includes("✦"), s.footerText(120));
+  assert.ok(!s.footerText(120).includes("+"), s.footerText(120));
 });
 
 test("git branch and dirty count come from pi.exec and show in the top border", async () => {
@@ -385,14 +385,14 @@ test("git branch and dirty count come from pi.exec and show in the top border", 
   });
   s.fire("session_start", { reason: "startup" });
   await s.flush();
-  assert.ok(s.footerText(120).split("\n")[0].includes("⑂ main ?2"), s.footerText(120));
+  assert.ok(s.footerText(120).split("\n")[0].includes("± main ?2"), s.footerText(120));
 });
 
 test("a directory that is not a git repository shows no branch", async () => {
   const s = setup({ exec: async () => ({ code: 128, stdout: "" }) });
   s.fire("session_start", { reason: "startup" });
   await s.flush();
-  assert.ok(!s.footerText(120).includes("⑂"));
+  assert.ok(!s.footerText(120).includes("±"));
 });
 
 test("config status-line.icons = ascii switches every glyph to ASCII", () => {

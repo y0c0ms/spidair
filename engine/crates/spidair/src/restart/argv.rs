@@ -99,6 +99,10 @@ pub(super) fn restart_env(meta: &Meta, approver: Option<&Approver>) -> Vec<(OsSt
         (OsString::from("SPIDAIR_RESTARTED"), set(meta.from.clone())),
         (OsString::from("SPIDAIR_RESTART_TO"), set(meta.to.clone())),
         (
+            OsString::from("SPIDAIR_RESTART_FROM_VERSION"),
+            set(meta.from_version.clone()),
+        ),
+        (
             OsString::from("SPIDAIR_RESTART_PREFLIGHT"),
             set(format!("{:.1}", meta.preflight.as_secs_f64())),
         ),

@@ -10,8 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::interactive_pty::{ENTER, Harness, MODEL, Term};
+use crate::interactive_pty::{ENTER, Harness, MODEL, Term, wait_for_requests};
 use spidair_testkit::mock_anthropic::Reply;
+
+const DOWN: &[u8] = b"\x1b[B";
 
 /// The second model of the `/model` switch: priced like the first.
 const ALT: &str = "claude-haiku-4-5";
@@ -102,18 +104,286 @@ fn a_model_switch_warns_at_the_switch_with_the_reread_tokens_and_dollars() {
 }
 
 #[test]
-fn a_thinking_change_warns_at_the_change_with_the_reread_cost() {
+fn a_thinking_change_before_any_request_applies_at_the_next_request_without_a_question() {
+    // No request of the session has fixed the effort yet, so nothing is cached: the change costs nothing and is not asked.
     let h = Harness::new(vec![]);
     price_models(&h, true);
     let session = recent_session(&h, 50_100);
     let mut term = spawn_on(&h, &session, &[]);
     term.wait_for(MODEL);
     term.type_line("/thinking low");
-    term.wait_for("busted by the thinking change");
+    term.wait_for("Thinking level: low");
     let text = flat(&term);
-    assert!(text.contains("about 50100 tokens will be re-written"), "{text}");
-    assert!(text.contains("$0.30"), "{text}");
+    assert!(text.contains("applies from your next request"), "{text}");
+    assert!(!text.contains("Switch now"), "no question: {text}");
+    assert!(!text.contains("busted"), "no cache warning: {text}");
     assert!(h.mock.requests().is_empty(), "no request was sent");
+}
+
+/// The `anthropic` models of `price_models`, and the model of `reasoning`: `native` marks the model as one that takes
+/// mid-conversation effort (`supportsMidConvoEffort`), so its level changes switch without a question.
+fn price_models_with_native(h: &Harness, native: bool) {
+    price_models_with_compat(h, &json!({"supportsMidConvoEffort": native}));
+}
+
+/// `price_models_with_native` with the compat flags of the model given.
+fn price_models_with_compat(h: &Harness, compat: &Value) {
+    let cost = || json!({"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75});
+    let models = json!({"providers": {"anthropic": {
+        "baseUrl": h.mock.base_url(),
+        "apiKey": "[REDACTED:Generic Password Field]",
+        "models": [{"id": MODEL, "reasoning": true, "compat": compat}, {"id": ALT, "reasoning": true}],
+        "modelOverrides": {MODEL: {"subagent": true, "cost": cost()}, ALT: {"subagent": true, "cost": cost()}}
+    }}});
+    fs::write(h.agent.join("models.json"), models.to_string()).unwrap();
+}
+
+/// A session of one exchange answered just now at `thinking` (a `thinking_level_change` before it), whose last request read
+/// `read` and wrote `write` cached tokens and was sent with the request settings `settings` (none when `None`).
+fn answered_session(h: &Harness, id: &str, read: u64, write: u64, settings: Option<&str>) -> PathBuf {
+    let now = now_ms();
+    let header = json!({"type": "session", "version": 3, "id": id, "timestamp": "2026-11-26T00:00:00.000Z",
+        "cwd": h.cwd.to_str().unwrap()});
+    let level = json!({"type": "thinking_level_change", "id": "t0", "parentId": null, "timestamp": "2026-11-26T00:00:00.500Z",
+        "thinkingLevel": "medium"});
+    let user = json!({"type": "message", "id": "u0", "parentId": "t0", "timestamp": "2026-11-26T00:00:01.000Z",
+        "message": {"role": "user", "content": "an earlier question", "timestamp": now - 1000}});
+    let mut answer = json!({"type": "message", "id": "a0", "parentId": "u0", "timestamp": "2026-11-26T00:00:02.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "an earlier answer"}],
+            "api": "anthropic-messages", "provider": "anthropic", "model": MODEL, "stopReason": "stop", "timestamp": now,
+            "thinkingLevel": "medium",
+            "usage": {"input": 100, "output": 100, "cacheRead": read, "cacheWrite": write, "totalTokens": read + write + 200,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}});
+    if let Some(settings) = settings {
+        answer["message"]["requestSettings"] = json!(settings);
+    }
+    let mut text = [header, level, user, answer].map(|v: Value| v.to_string()).join("\n");
+    text.push('\n');
+    let path = h.agent.join(format!("{id}.jsonl"));
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// The text of the body's messages' text blocks, as the mock received them.
+fn sent_texts(body: &Value) -> String {
+    body["messages"].to_string()
+}
+
+/// The `thinking` object of a request, as the mock received it.
+fn thinking_of(body: &Value) -> Value {
+    body["thinking"].clone()
+}
+
+#[test]
+fn a_level_change_on_a_model_without_a_cache_safe_switch_asks_with_its_cost_and_switch_now_applies_it() {
+    let h = Harness::new(vec![Reply::Text("ok".into()), Reply::Text("ok".into())]);
+    price_models_with_native(&h, false);
+    // 50,000 tokens read from the cache at the last request: a re-read at the 1 h cache-write price ($6/M) is $0.30.
+    let session = answered_session(&h, "ask-level", 50_000, 0, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking low");
+    term.wait_for("Switch now");
+    let text = flat(&term);
+    assert!(
+        text.contains("anthropic does not support changing the thinking effort mid-session"),
+        "{text}"
+    );
+    assert!(text.contains("without re-reading the cached prompt"), "{text}");
+    assert!(
+        text.contains("Changing it to low re-reads about 50000 tokens, about $0.30."),
+        "{text}"
+    );
+    assert!(h.mock.requests().is_empty(), "nothing is sent by the question");
+    term.send(ENTER);
+    term.wait_for("Thinking level: low. It applies from your next request.");
+    assert!(h.mock.requests().is_empty(), "the switch sends nothing by itself");
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    // Medium's budget is 8192 tokens and low's 2048: the request after the switch sends low.
+    assert_eq!(
+        thinking_of(&requests[0])["budget_tokens"],
+        2048,
+        "{}",
+        thinking_of(&requests[0])
+    );
+    let session_text = fs::read_to_string(&session).unwrap();
+    assert!(
+        session_text.contains("\"thinkingLevel\":\"low\""),
+        "the change is recorded in the session"
+    );
+}
+
+#[test]
+fn a_level_change_on_a_model_that_keeps_its_cache_is_applied_without_a_question() {
+    // hy4-flash-free (opencode-go) keeps its cache on a plain level change (`levelChangeKeepsCache`, issue #47): the change
+    // is applied at the next request, with no question and no re-read cost, and no text directive.
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_compat(&h, &json!({"levelChangeKeepsCache": true}));
+    let session = answered_session(&h, "keeps-cache", 50_000, 0, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking low");
+    term.wait_for("Thinking level: low. It applies from your next request.");
+    assert!(!term.screen().contains("Switch now"), "no question:\n{}", term.screen());
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(
+        thinking_of(&requests[0])["budget_tokens"],
+        2048,
+        "the next request sends low"
+    );
+    assert!(
+        !requests[0]["messages"].to_string().contains("[reasoning effort"),
+        "the level is in the request, not in the text"
+    );
+}
+
+#[test]
+fn keep_the_current_level_changes_nothing_and_sends_nothing() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, false);
+    let session = answered_session(&h, "keep-level", 50_000, 0, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking low");
+    term.wait_for("Switch now");
+    term.send(DOWN);
+    term.send(DOWN);
+    term.send(ENTER);
+    term.wait_for("Thinking level: medium (kept)");
+    assert!(h.mock.requests().is_empty(), "no request was sent");
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(
+        thinking_of(&requests[0])["budget_tokens"],
+        8192,
+        "the level stays medium"
+    );
+}
+
+#[test]
+fn compact_then_switch_compacts_first_and_the_level_rides_on_the_rewrite() {
+    let h = Harness::new(vec![Reply::Text("ok".into()), Reply::Text("summary".into())]);
+    price_models_with_native(&h, false);
+    // The exchanges, at medium: a request has fixed the effort, so the change is asked.
+    let session = exchanges_session(&h);
+    let text = fs::read_to_string(&session).unwrap().replace(
+        "\"role\":\"assistant\"",
+        "\"role\":\"assistant\",\"thinkingLevel\":\"medium\"",
+    );
+    let level = json!({"type": "thinking_level_change", "id": "t0", "parentId": null, "timestamp": "2026-11-26T00:00:00.500Z",
+        "thinkingLevel": "medium"});
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines.insert(1, level.to_string());
+    fs::write(&session, format!("{}\n", lines.join("\n"))).unwrap();
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("/thinking low");
+    term.wait_for("Switch now");
+    term.send(DOWN);
+    term.send(ENTER);
+    term.wait_for("Thinking level: low. It applies from your next request.");
+    assert!(
+        fs::read_to_string(&session)
+            .unwrap()
+            .contains("\"type\":\"compaction\""),
+        "the compaction ran before the level was applied"
+    );
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(
+        thinking_of(requests.last().unwrap())["budget_tokens"],
+        2048,
+        "the rewrite sends low"
+    );
+}
+
+#[test]
+fn a_resumed_session_whose_settings_changed_asks_before_it_sends_and_not_now_keeps_the_prompt() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, true);
+    // The session's last request read 40,000 and wrote 10,000 cached tokens, sent by a build without these settings.
+    let session = answered_session(&h, "resume-ask", 40_000, 10_000, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("hi");
+    term.wait_for("Not now");
+    let text = flat(&term);
+    assert!(text.contains("This build's fixed request settings differ"), "{text}");
+    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    term.send(DOWN);
+    term.send(DOWN);
+    term.send(ENTER);
+    term.wait_settled(std::time::Duration::from_millis(400));
+    assert!(h.mock.requests().is_empty(), "Not now sends nothing");
+    assert!(
+        term.screen().contains("hi"),
+        "the prompt is back in the editor:\n{}",
+        term.screen()
+    );
+}
+
+#[test]
+fn go_ahead_sends_the_resumed_prompt_with_the_settings_of_this_build() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "resume-go", 40_000, 10_000, None);
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for(MODEL);
+    term.type_line("hi");
+    term.wait_for("Go ahead");
+    term.send(ENTER);
+    let requests = wait_for_requests(&h.mock, 1);
+    assert_eq!(
+        thinking_of(&requests[0])["block_binding"],
+        json!({"prefix_mismatch_behavior": "drop_block"}),
+        "this build's thinking settings on the wire"
+    );
+    assert_eq!(
+        requests[0]["output_config"],
+        json!({"effort": "low"}),
+        "the constant top-level effort"
+    );
+    // The answer records the settings it was sent with, so the next prompt of the session is not asked about again.
+    wait_for_session_text(&session, "\"requestSettings\":\"mid-convo-effort-1/");
+    term.wait_for("ok");
+    term.type_line("again");
+    let requests = wait_for_requests(&h.mock, 2);
+    assert_eq!(requests.len(), 2, "the second prompt is sent without a question");
+    assert!(
+        !term.screen().contains("Go ahead"),
+        "no second question:\n{}",
+        term.screen()
+    );
+}
+
+/// Waits until the session file contains `text` (the engine writes it after the answer).
+fn wait_for_session_text(session: &Path, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(session).unwrap().contains(text) {
+        assert!(std::time::Instant::now() < deadline, "no {text} in the session file");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_model_switch_is_not_told_to_the_agent_as_a_cache_bust() {
+    let h = Harness::new(vec![Reply::Text("one".into()), Reply::Text("two".into())]);
+    price_models(&h, false);
+    let session = recent_session(&h, 50_100);
+    let mut term = spawn_on(&h, &session, &[]);
+    switch_to_alt_model(&mut term);
+    term.type_line("hi");
+    wait_for_requests(&h.mock, 1);
+    term.wait_for("one");
+    term.type_line("again");
+    let requests = wait_for_requests(&h.mock, 2);
+    assert!(
+        !sent_texts(&requests[1]).contains("[engine notice]"),
+        "the switch is on the screen only: {}",
+        sent_texts(&requests[1])
+    );
 }
 
 #[test]

@@ -130,7 +130,12 @@ impl Transcript {
     /// Counts the query's matches again, block by block, over the blocks' texts: the whole output of a call whether it
     /// is drawn collapsed or not. Nothing is laid out here, so a long history costs one walk of its text.
     pub(super) fn recount(&mut self, now: Instant) {
-        let Self { find, blocks, .. } = self;
+        let Self {
+            find,
+            blocks,
+            thinking_style,
+            ..
+        } = self;
         let Some(finds) = find.as_mut() else {
             return;
         };
@@ -139,7 +144,7 @@ impl Transcript {
         let mut text = String::new();
         for (i, block) in blocks.iter().enumerate() {
             text.clear();
-            block.search_text(&mut text);
+            block.search_text(&mut text, thinking_style.icons);
             let count = finds.query.count(&text);
             finds.hits.extend((0..count).map(|nth| (i, nth)));
             finds.marked.push(count > 0);
@@ -198,6 +203,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: self.tools_expanded || self.find.is_some(),
+            stop_armed: self.stop_armed,
         };
         let mut seen = 0;
         for (line, text) in self.blocks[block].lines(&ctx).iter().map(line_text).enumerate() {

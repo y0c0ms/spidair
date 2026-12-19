@@ -6,12 +6,12 @@ expression: "screen(&render(&mut view, width, 16))"
 ──────────────────────────────
 + new note
 today
-▎☐ paste this into the pr… now
- ☐ buy oat milk            now
+▎o paste this into the pr… now
+ o buy oat milk            now
 this week
- ☐ tidy the panel           2d
+ o tidy the panel           2d
 older
- ☑ ship the notes tab       8d
+ x ship the notes tab       8d
 
 
 

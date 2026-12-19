@@ -18,7 +18,7 @@ fn cx() -> Context {
 fn blocked(cmd: &str) -> Option<(&'static str, String)> {
     match check("bash", &json!({ "command": cmd }), &cx()) {
         Verdict::Allow => None,
-        Verdict::Block { rule, reason } => Some((rule, reason.into_owned())),
+        Verdict::Block { rule, reason, .. } => Some((rule, reason.into_owned())),
     }
 }
 

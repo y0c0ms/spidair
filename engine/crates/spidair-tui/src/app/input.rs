@@ -22,6 +22,13 @@ use crate::widgets::Level;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 impl App {
+    /// The key as the text it types: on Windows a character that `AltGr` made (reported as Ctrl+Alt) is the character,
+    /// unless its chord is bound (see [`keys::altgr_text_key`]). Elsewhere the key is unchanged.
+    pub(super) fn typed_key(&self, key: KeyEvent) -> KeyEvent {
+        let bound = self.keymap.action(key).is_some() || keys::panel_bound(key);
+        keys::altgr_text_key(key, cfg!(windows), bound)
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
         // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open.
         if self.keymap.action(key) == Some(Action::Clear) {
@@ -106,8 +113,10 @@ impl App {
         if self.app_key(key, now) {
             return self.after_app_key();
         }
-        // Shift+Tab is Confirm's yes/no toggle inside a dialog, so it cycles the thinking level only without one (Pi).
-        if key.code == KeyCode::BackTab && self.dialogs.is_empty() {
+        // Shift+Tab cycles the thinking level (Pi) only while the prompt has the keys. A dialog's Confirm toggle, a
+        // focused side tab (its Shift+Tab moves its panes, or does nothing) and the other panes keep the key: a level
+        // change the operator did not mean rewrites the cache.
+        if key.code == KeyCode::BackTab && prompt_owns {
             return self.cycle_thinking(now);
         }
         // Tab moves the focus between the side column and the main area's file view, with the view's rule as the
@@ -179,11 +188,11 @@ impl App {
         }
     }
 
-    /// The prompt's keys that do not change the run: Alt+Up takes the queue back (the host answers), Ctrl+V pastes a
-    /// clipboard image into the prompt.
+    /// The prompt's keys that do not change the run: Alt+Up takes the queue back (the host answers), Ctrl+V pastes the
+    /// clipboard into the prompt.
     fn prompt_key(&mut self, action: Action, now: Instant) -> Option<AppCommand> {
         if action == Action::PasteImage {
-            self.paste_clipboard_image(now);
+            self.paste_clipboard(now);
             None
         } else {
             Some(AppCommand::Dequeue)
@@ -234,10 +243,10 @@ impl App {
         if self.edit.on_paste(text) {
             return None;
         }
-        // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard's image
-        // is read instead, into the prompt. Nothing else is open to take it.
+        // An empty paste is the terminal's paste of something it cannot send as text (an image): the clipboard is read
+        // instead, into the prompt. Nothing else is open to take it.
         if text.is_empty() && self.overlay.is_none() && self.dialogs.is_empty() {
-            self.paste_clipboard_image(now);
+            self.paste_clipboard(now);
             return None;
         }
         if self.side_modal() && self.side.paste(text) {
@@ -315,6 +324,11 @@ impl App {
             // `/edit`: the pane is the app's own, so the command never leaves for the host.
             CommandOutcome::Send(AppCommand::OpenEditView { path, line }) => {
                 self.open_edit_view(path, line, now);
+                None
+            }
+            // `/settings`: the Settings tab is the app's own side tab.
+            CommandOutcome::Send(AppCommand::OpenSettingsTab) => {
+                self.open_settings_tab();
                 None
             }
             CommandOutcome::Send(command) => Some(self.sent(command)),
@@ -525,7 +539,7 @@ impl App {
             self.toggle_edit_view(now);
             return true;
         }
-        // The main area's next view is the app's too, wherever the keys are: alt+0 is the side panel's focus key, so the
+        // The main area's next view is the app's too, wherever the keys are: alt+0 is the Settings tab's key, so the
         // main views cycle on alt+m.
         if self.keymap.action(key) == Some(Action::CycleMainView) {
             self.cycle_main_view();

@@ -20,9 +20,13 @@ use spidair_types::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::component::Component;
+use crate::prompt_frame::icons::{Glyphs, IconMode, glyphs};
 use crate::theme::{Theme, Token};
 
-const SEPARATOR: &str = " › ";
+/// The separator between items: the glyph set's, with a space either side.
+fn separator(g: &Glyphs) -> String {
+    format!(" {} ", g.separator)
+}
 
 /// What the footer shows. The app updates it from session and agent events.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -329,14 +333,22 @@ fn utf16_len(text: &str) -> u64 {
     u64::try_from(text.encode_utf16().count()).unwrap_or(u64::MAX)
 }
 
+impl Default for Footer {
+    fn default() -> Self {
+        Self::new(FooterData::default())
+    }
+}
+
 /// The footer component: two status lines from [`FooterData`], or an extension's own lines.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Footer {
     /// The values shown; set fields directly.
     pub data: FooterData,
     custom: Option<Vec<Line<'static>>>,
     native: bool,
     budget: Option<String>,
+    /// The glyph set of the lines (the icon mode's, see [`Footer::set_icon_mode`]).
+    glyphs: &'static Glyphs,
 }
 
 impl Footer {
@@ -347,7 +359,13 @@ impl Footer {
             custom: None,
             native: false,
             budget: None,
+            glyphs: glyphs(IconMode::Nerd),
         }
+    }
+
+    /// The glyph set of the lines: nerd keeps the symbols, unicode and ascii draw only what their tier draws.
+    pub fn set_icon_mode(&mut self, mode: IconMode) {
+        self.glyphs = glyphs(mode);
     }
 
     /// Replaces the status lines with `lines` (Pi `setFooter`); `None` restores them.
@@ -382,12 +400,17 @@ impl Footer {
             return if items.is_empty() {
                 Vec::new()
             } else {
-                vec![join(fit(items, width), theme)]
+                vec![join(fit(items, width, self.glyphs), theme, self.glyphs)]
             };
         }
+        let g = self.glyphs;
         vec![
-            join(fit(top_items(d, theme), width), theme),
-            join(fit(bottom_items(d, self.budget.as_deref(), theme), width), theme),
+            join(fit(top_items(d, g, theme), width, g), theme, g),
+            join(
+                fit(bottom_items(d, self.budget.as_deref(), g, theme), width, g),
+                theme,
+                g,
+            ),
         ]
     }
 }
@@ -442,13 +465,13 @@ fn labelled(rank: u8, icon: &'static str, value: &str, theme: &Theme) -> Item {
     )
 }
 
-fn top_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
+fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     let mut model = vec![match &d.model {
         Some(m) => Span::styled(m.clone(), theme.fg(Token::Text)),
         None => Span::styled("no-model", theme.fg(Token::Dim)),
     }];
     if let Some(level) = &d.thinking_level {
-        let (glyph, token) = thinking(level);
+        let (glyph, token) = thinking(level, g);
         model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
         model.push(Span::styled(format!(" {level}"), theme.fg(Token::Dim)));
     }
@@ -460,9 +483,9 @@ fn top_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
     if let Some(p) = &d.provider {
         items.push(item(6, vec![Span::styled(p.clone(), theme.fg(Token::Dim))]));
     }
-    items.push(labelled(3, "⌂", &d.cwd, theme));
+    items.push(labelled(3, g.folder, &d.cwd, theme));
     if let Some(b) = &d.git_branch {
-        items.push(labelled(2, "⑂", b, theme));
+        items.push(labelled(2, g.branch, b, theme));
     }
     if let Some(n) = &d.session_name {
         items.push(item(4, vec![Span::styled(n.clone(), theme.fg(Token::Accent))]));
@@ -471,12 +494,12 @@ fn top_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
     items
 }
 
-fn bottom_items(d: &FooterData, budget: Option<&str>, theme: &Theme) -> Vec<Item> {
+fn bottom_items(d: &FooterData, budget: Option<&str>, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     let mut items = Vec::new();
     if d.context_window > 0 {
         let window = tokens(d.context_window);
         let (text, token) = match d.context_used {
-            None => (format!("⛁ ?/{window}"), Token::Dim),
+            None => (format!("{} ?/{window}", g.context), Token::Dim),
             Some(used) => {
                 #[expect(clippy::cast_precision_loss, reason = "a percentage for display")]
                 let pct = used as f64 * 100.0 / d.context_window as f64;
@@ -487,7 +510,7 @@ fn bottom_items(d: &FooterData, budget: Option<&str>, theme: &Theme) -> Vec<Item
                 } else {
                     Token::Muted
                 };
-                (format!("⛁ {pct:.0}%/{window}"), token)
+                (format!("{} {pct:.0}%/{window}", g.context), token)
             }
         };
         items.push(item(0, vec![Span::styled(text, theme.fg(token))]));
@@ -496,11 +519,11 @@ fn bottom_items(d: &FooterData, budget: Option<&str>, theme: &Theme) -> Vec<Item
         items.push(item(1, vec![Span::styled(line.to_owned(), theme.fg(Token::Muted))]));
     }
     items.extend(jobs_item(d, theme));
-    items.push(labelled(2, "↑", &tokens(d.tokens_in), theme));
-    items.push(labelled(2, "↓", &tokens(d.tokens_out), theme));
+    items.push(labelled(2, g.up, &tokens(d.tokens_in), theme));
+    items.push(labelled(2, g.down, &tokens(d.tokens_out), theme));
     if d.cache_read > 0 || d.cache_write > 0 {
         let value = format!("R{} W{}", tokens(d.cache_read), tokens(d.cache_write));
-        items.push(labelled(4, "⟲", &value, theme));
+        items.push(labelled(4, g.cache_hit, &value, theme));
     }
     items.extend(status_items(d, theme));
     items
@@ -558,15 +581,15 @@ fn status_items(d: &FooterData, theme: &Theme) -> Vec<Item> {
 }
 
 /// Pi's thinking-level glyph and theme color.
-fn thinking(level: &str) -> (&'static str, Token) {
+fn thinking(level: &str, g: &Glyphs) -> (&'static str, Token) {
     match level {
-        "minimal" => ("◔", Token::ThinkingMinimal),
-        "low" => ("◔", Token::ThinkingLow),
-        "medium" => ("◑", Token::ThinkingMedium),
-        "high" => ("◕", Token::ThinkingHigh),
-        "xhigh" => ("●", Token::ThinkingXhigh),
-        "max" => ("⦿", Token::ThinkingMax),
-        _ => ("○", Token::ThinkingOff),
+        "minimal" => (g.thinking_level[1], Token::ThinkingMinimal),
+        "low" => (g.thinking_level[2], Token::ThinkingLow),
+        "medium" => (g.thinking_level[3], Token::ThinkingMedium),
+        "high" => (g.thinking_level[4], Token::ThinkingHigh),
+        "xhigh" => (g.thinking_level[5], Token::ThinkingXhigh),
+        "max" => (g.thinking_level[6], Token::ThinkingMax),
+        _ => (g.thinking_level[0], Token::ThinkingOff),
     }
 }
 
@@ -598,9 +621,9 @@ fn tokens(n: u64) -> String {
 }
 
 /// Drops the highest-ranked items (the last of equal rank first) until the line fits `width`.
-fn fit(mut items: Vec<Item>, width: usize) -> Vec<Item> {
+fn fit(mut items: Vec<Item>, width: usize, g: &Glyphs) -> Vec<Item> {
     let total = |items: &[Item]| {
-        items.iter().map(Item::width).sum::<usize>() + items.len().saturating_sub(1) * SEPARATOR.width()
+        items.iter().map(Item::width).sum::<usize>() + items.len().saturating_sub(1) * separator(g).width()
     };
     while total(&items) > width {
         let worst = items
@@ -615,12 +638,12 @@ fn fit(mut items: Vec<Item>, width: usize) -> Vec<Item> {
     items
 }
 
-fn join(items: Vec<Item>, theme: &Theme) -> Line<'static> {
+fn join(items: Vec<Item>, theme: &Theme, g: &Glyphs) -> Line<'static> {
     let sep: Style = theme.fg(Token::Border);
     let mut spans = Vec::new();
     for (i, it) in items.into_iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(SEPARATOR, sep));
+            spans.push(Span::styled(separator(g), sep));
         }
         spans.extend(it.spans);
     }
@@ -668,7 +691,15 @@ mod tests {
     fn fit_drops_high_ranks_last_first() {
         let t = Theme::default();
         let mk = |rank, text: &'static str| item(rank, vec![Span::raw(text)]);
-        let line = |w| join(fit(vec![mk(0, "aaaa"), mk(2, "bb"), mk(3, "cc"), mk(3, "dd")], w), &t).to_string();
+        let g = glyphs(IconMode::Nerd);
+        let line = |w| {
+            join(
+                fit(vec![mk(0, "aaaa"), mk(2, "bb"), mk(3, "cc"), mk(3, "dd")], w, g),
+                &t,
+                g,
+            )
+            .to_string()
+        };
         assert_eq!(line(22), "aaaa › bb › cc › dd");
         assert_eq!(line(16), "aaaa › bb › cc");
         assert_eq!(line(9), "aaaa › bb");

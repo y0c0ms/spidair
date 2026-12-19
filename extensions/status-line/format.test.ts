@@ -117,7 +117,7 @@ test("frame corners: top opens with the rounded corner and closes with its end, 
 test("top border: model with its thinking circle, state, folder, branch with untracked count, cost", () => {
   const [top] = renderFooter(busy, 120, uni);
   const t = plain(top);
-  for (const part of ["claude-opus ◕ high", "⇄ swapping: gemma", "⌂ ~/ops-folder12", "⑂ main ?7", "$1.500"]) {
+  for (const part of ["claude-opus ▓ high", "= swapping: gemma", "/ ~/ops-folder12", "± main ?7", "$1.500"]) {
     assert.ok(t.includes(part), `${part} in ${t}`);
   }
 });
@@ -127,7 +127,7 @@ test("top border: no view mode, no live timer, no context gauge, no cost icon", 
   const t = plain(top);
   assert.ok(!t.includes("¤"), t);
   assert.ok(!t.includes("▏"), t);
-  assert.ok(!t.includes("⠴ 33m"), "the live timer moved to the bottom border");
+  assert.ok(!t.includes("▀ 33m"), "the live timer moved to the bottom border");
   assert.ok(!t.match(/clean|work|full/), t);
   assert.ok(!t.includes("42%"), "context shows only above the warning threshold");
 });
@@ -135,17 +135,17 @@ test("top border: no view mode, no live timer, no context gauge, no cost icon", 
 test("bottom border: input, output, cache hit, speed and the live duration", () => {
   const [, bottom] = renderFooter(busy, 120, uni);
   const b = plain(bottom);
-  for (const part of ["⠴ 33m", "↑ 12k", "↓ 678", "⟲ 90%", "✦ 3.2k", "↯ 52"]) {
+  for (const part of ["33m", "↑ 12k", "↓ 678", "~ 90%", "+ 3.2k", "» 52"]) {
     assert.ok(b.includes(part), `${part} in ${b}`);
   }
   assert.ok(!b.includes("t/s"), "no unit on the speed");
   assert.ok(!b.includes("⇣") && !b.includes("⇡"), "cache read and write are gone");
-  assert.ok(!b.includes("◷"), "time to first token is off by default");
+  assert.ok(!b.includes("t"), "time to first token is off by default");
 });
 
 test("duration is one field: live while working, frozen to the last answer after the run", () => {
   const [, live] = renderFooter({ ...busy, working: { frame: 0, elapsedMs: 90_000 }, lastRunMs: 5_000 }, 120, uni);
-  assert.ok(plain(live).includes("⠋ 1m") || plain(live).match(/[⠋-⠏] 1m/), plain(live));
+  assert.ok(plain(live).includes(`${uni.spinner[0]} 1m`), plain(live));
   const [, frozen] = renderFooter({ ...busy, working: undefined, lastRunMs: 42_000 }, 120, uni);
   assert.ok(plain(frozen).includes(`${uni.duration} 42s`), plain(frozen));
   const [, none] = renderFooter({ ...busy, working: undefined, lastRunMs: undefined }, 120, uni);
@@ -154,24 +154,24 @@ test("duration is one field: live while working, frozen to the last answer after
 
 test("time to first token appears in the bottom border only when showTtft is on", () => {
   const [, off] = renderFooter({ ...busy, working: undefined, showTtft: false }, 120, uni);
-  assert.ok(!plain(off).includes("◷ 0.6s"), plain(off));
+  assert.ok(!plain(off).includes("t 0.6s"), plain(off));
   const [, on] = renderFooter({ ...busy, working: undefined, showTtft: true }, 120, uni);
-  assert.ok(plain(on).includes("◷ 0.6s"), plain(on));
+  assert.ok(plain(on).includes("t 0.6s"), plain(on));
 });
 
 test("speed: the dash when no rate is measured, the bare number otherwise", () => {
   const short = computeTiming({ startMs: 0, firstTokenMs: 100, endMs: 140, outputTokens: 4 });
   const [, shortBottom] = renderFooter({ ...busy, timing: short }, 120, uni);
-  assert.ok(plain(shortBottom).includes("↯ -"), plain(shortBottom));
+  assert.ok(plain(shortBottom).includes("» -"), plain(shortBottom));
   const [, longBottom] = renderFooter({ ...busy, timing: { ttftMs: 100, decodeTps: 42 } }, 120, uni);
-  assert.ok(plain(longBottom).includes("↯ 42"), plain(longBottom));
+  assert.ok(plain(longBottom).includes("» 42"), plain(longBottom));
   assert.ok(!plain(longBottom).includes("t/s"));
 });
 
 test("degradation: at 80 every number fits on the bottom border", () => {
   const [, bottom] = renderFooter({ ...busy, working: undefined, lastRunMs: 42_000 }, 80, uni);
   const b = plain(bottom);
-  for (const part of ["↑ 12k", "↓ 678", "⟲ 90%", "↯ 52"]) assert.ok(b.includes(part), b);
+  for (const part of ["↑ 12k", "↓ 678", "~ 90%", "» 52"]) assert.ok(b.includes(part), b);
 });
 
 test("degradation: at 60 the top keeps the model and the state, the bottom keeps input and output", () => {
@@ -189,18 +189,19 @@ test("a very narrow terminal shortens the model name instead of wrapping", () =>
 
 test("thinking off shows the off glyph, no thinking tokens without the channel", () => {
   const [top, bottom] = renderFooter(idle, 120, uni);
-  assert.ok(plain(top).includes("○ off"), plain(top));
-  assert.ok(!plain(bottom).includes("✦"), plain(bottom));
+  assert.ok(plain(top).includes("· off"), plain(top));
+  assert.ok(!plain(bottom).includes("+"), plain(bottom));
 });
 
 test("thinking fills step up: quarter, half, three quarters, full, red full", () => {
   // Minimal and low share the quarter circle by design; the colour tells them apart.
   const fills = (["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const).map((level) => uni.thinkingLevel[level]);
-  assert.equal(uni.thinkingLevel.minimal, uni.thinkingLevel.low, "minimal and low both quarter");
-  assert.equal(uni.thinkingLevel.medium, "\u25d1", "medium is half");
-  assert.equal(uni.thinkingLevel.high, "\u25d5", "high is three quarters");
-  assert.equal(uni.thinkingLevel.xhigh, "\u25cf", "xhigh is a full circle");
-  assert.equal(uni.thinkingLevel.max, "\u29bf", "max is a full circle inside an outline ring, coloured red");
+  assert.equal(uni.thinkingLevel.minimal, ".", "minimal is a dot");
+  assert.equal(uni.thinkingLevel.low, "\u2591", "low is a light shade");
+  assert.equal(uni.thinkingLevel.medium, "\u2592", "medium is a medium shade");
+  assert.equal(uni.thinkingLevel.high, "\u2593", "high is a dark shade");
+  assert.equal(uni.thinkingLevel.xhigh, "\u2588", "xhigh is a full block");
+  assert.equal(uni.thinkingLevel.max, "\u2588", "max is a full block (the same as xhigh: the unicode set has no fifth fill)");
   assert.equal(new Set(fills).size, 6, fills.join(" "));
   const [top] = renderFooter({ ...busy, thinking: "xhigh" }, 120, uni);
   assert.ok(plain(top).includes(`${uni.thinkingLevel.xhigh} xhigh`), plain(top));
@@ -223,7 +224,7 @@ test("cost: a cloud model shows its cost even with none yet, and only a local pr
 
 test("cache hit shows a dash when the latest response had no input", () => {
   const [, bottom] = renderFooter({ ...busy, latest: { input: 0, cacheRead: 0, cacheWrite: 0 } }, 120, uni);
-  assert.ok(plain(bottom).includes("⟲ -"), plain(bottom));
+  assert.ok(plain(bottom).includes("~ -"), plain(bottom));
 });
 
 test("pulse: bold on loading and blocked only, and only in the on phase", () => {
@@ -241,10 +242,10 @@ test("pulse: bold on loading and blocked only, and only in the on phase", () => 
 
 test("dirty count shows only when non-zero; no branch, no branch item", () => {
   const [top] = renderFooter({ ...busy, git: { branch: "dev", dirty: 0 } }, 120, uni);
-  assert.ok(plain(top).includes("⑂ dev"));
+  assert.ok(plain(top).includes("± dev"));
   assert.ok(!plain(top).includes("?"));
   const [none] = renderFooter({ ...busy, git: { dirty: 0 } }, 120, uni);
-  assert.ok(!plain(none).includes("⑂"));
+  assert.ok(!plain(none).includes("±"));
 });
 
 test("ASCII mode uses only ASCII characters", () => {
@@ -275,7 +276,7 @@ test("fallbackLine: one line with the same items and no frame, cut to the width"
   const line = fallbackLine(busy, 120, uni);
   assert.ok(lineWidth(line) <= 120);
   assert.ok(!plain(line).includes("╭"));
-  assert.ok(plain(line).includes("claude-opus ◕ high"));
+  assert.ok(plain(line).includes("claude-opus ▓ high"));
   assert.ok(plain(line).includes("↑ 12k"));
   assert.ok(lineWidth(fallbackLine(busy, 30, uni)) <= 30);
 });

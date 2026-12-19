@@ -7,6 +7,8 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 
@@ -68,6 +70,13 @@ pub trait Extension: Send {
     /// event, since an extension cannot read the session manager. The default does nothing.
     fn set_session(&mut self, session: &Value) {
         let _ = session;
+    }
+
+    /// The latch that is set while away mode is on, given once by the host before the first event: an extension that
+    /// turns away mode on or off stores that state in it, so the command guard can tell that nobody can answer. The
+    /// default does nothing.
+    fn set_away_latch(&mut self, latch: Arc<AtomicBool>) {
+        let _ = latch;
     }
 
     /// The session's background jobs that are still running (bash commands, async subagents), before a tick. The host
@@ -264,6 +273,20 @@ impl Registry {
             let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.note(kind, text, &mut cx)));
             if let Err(payload) = outcome {
                 self.effects.truncate(mark);
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+            }
+        }
+    }
+
+    /// Gives every extension the away latch (see [`Extension::set_away_latch`]).
+    pub fn set_away_latch(&mut self, latch: &Arc<AtomicBool>) {
+        for slot in &mut self.extensions {
+            if slot.is_quarantined() {
+                continue;
+            }
+            let latch = Arc::clone(latch);
+            let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_away_latch(latch)));
+            if let Err(payload) = outcome {
                 self.notices.extend(slot.record_panic(payload.as_ref()));
             }
         }

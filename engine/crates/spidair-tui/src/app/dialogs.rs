@@ -18,11 +18,16 @@ use spidair_types::AgentEvent;
 use super::edit::EditOpen;
 use super::paste::Offer;
 use super::{App, AppCommand, ApprovalId, UiRequest, approval};
+use crate::commands::CommandData;
 use crate::dialog::{ApprovalDialog, AskDialog, Confirm, Dialog, DialogOutcome, Input, Report, Select};
+use crate::panel::side::settings::SettingsSide;
 use crate::theme::Token;
 use crate::transcript::Transcript;
 use crate::widgets::Level;
 use tokio::sync::oneshot;
+
+/// The footer key of the restart check's status line (see [`UiRequest::RestartCheck`]).
+const RESTART_CHECK_KEY: &str = "restart";
 
 /// Where a dialog's answer goes. (`pub(super)`: the app and its other modules queue and read one.)
 #[derive(Debug)]
@@ -150,6 +155,18 @@ impl App {
         self.dialogs.push_back((Dialog::Ask(ask), Reply::Ask(request.reply)));
     }
 
+    /// The restart check's status line in the footer, and whether the UI loop stops reading the terminal keys (see
+    /// [`UiRequest::RestartCheck`]). The keys stay in the terminal, so the engine that starts next reads them.
+    fn set_restart_check(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            self.footer.data.statuses.insert(RESTART_CHECK_KEY.to_owned(), text);
+            self.input_pause = Some(true);
+        } else {
+            self.footer.data.statuses.remove(RESTART_CHECK_KEY);
+            self.input_pause = Some(false);
+        }
+    }
+
     /// The widget, status and footer requests: what an extension's `ui.setWidget`/`setStatus`/`setWorking` reaches.
     fn handle_widget(&mut self, req: UiRequest, now: Instant) {
         match req {
@@ -187,8 +204,9 @@ impl App {
         });
         // An answer that arrived before the expiry took the dialog already: nothing to take down, nothing to say.
         if expired {
+            let wait = approval::APPROVAL_TIMEOUT.as_secs();
             self.widgets.notify(
-                "No answer in 30s: the call was denied and the dialog closed. Silence is not consent.".to_owned(),
+                format!("Refused: no answer within {wait} s, and the dialog closed. Silence is not consent."),
                 Level::Warning,
                 now,
             );
@@ -215,6 +233,15 @@ impl App {
     /// Queues `dialog` with the reply its answer goes to.
     fn push_dialog(&mut self, dialog: Dialog, reply: Reply) {
         self.dialogs.push_back((dialog, reply));
+    }
+
+    /// The host's command data: the commands' lists, and the rows the Settings tab shows (it keeps its cursor).
+    fn set_command_data(&mut self, data: CommandData) {
+        self.commands = data;
+        let rows = self.commands.settings.clone();
+        if let Some(settings) = self.side.view_mut::<SettingsSide>() {
+            settings.set_rows(rows);
+        }
     }
 
     /// Applies an extension UI request that arrived at `now`.
@@ -260,6 +287,7 @@ impl App {
             }
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
+            UiRequest::RestartCheck { text } => self.set_restart_check(text),
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.
             widget @ (UiRequest::SetWidget { .. }
             | UiRequest::SetRuns(_)
@@ -269,10 +297,11 @@ impl App {
             | UiRequest::SetHeader(_)
             | UiRequest::SetWorking(_)) => self.handle_widget(widget, now),
             UiRequest::SetFooterData(data) => self.set_footer_data(*data, now),
+            UiRequest::SetIconMode(mode) => self.set_icon_mode(mode),
             UiRequest::SetModelState(state) => self.prompt.set_model_state(state),
             UiRequest::SetThinkingLabel(label) => self.transcript.set_thinking_label(label),
             UiRequest::SetBudget(line) => self.footer.set_budget_line(line),
-            UiRequest::SetCommandData(data) => self.commands = *data,
+            UiRequest::SetCommandData(data) => self.set_command_data(*data),
             UiRequest::ModelsRefreshed(refresh) => self.models_refreshed(*refresh),
             UiRequest::SetTodo(state) => self.show_todo(*state), // one arm; the state is computed by the host
             UiRequest::ReplaceTranscript(events) => self.replace_transcript(&events, now),
@@ -288,6 +317,7 @@ impl App {
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),
             UiRequest::SetResume(data) => self.set_resume(*data),
             UiRequest::ResumeDeleted { path, result } => self.resume_deleted(&path, result),
+            UiRequest::SessionSwitched => self.stop_shell(),
             UiRequest::ResumeRenamed { path, name, result } => self.resume_renamed(&path, &name, result),
             UiRequest::SetResumePreview { path, result } => self.resume_preview(&path, result),
             UiRequest::Browser { request, reply } => _ = reply.send(self.browser_request(request)),

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
+use serde_json::Value;
 
 use super::{App, AppCommand, Reply};
 use crate::dialog::{Confirm, Dialog};
@@ -18,7 +19,9 @@ use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
 use crate::panel::side::ViewRequest;
 use crate::panel::side::files::FilesView;
+use crate::panel::side::jobs::JobsView;
 use crate::panel::tabs::Current;
+use crate::settings::SaveKey;
 use crate::widgets::Level;
 
 impl App {
@@ -359,6 +362,51 @@ impl App {
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
             ViewRequest::SeenInbox { ids } => self.send_command(AppCommand::InboxSeen(ids)),
             ViewRequest::ReplyThread { id, label } => self.attach_reply(id, &label),
+            ViewRequest::SaveSetting { save, value } => {
+                self.adopt_jobs_shell(&save, &value);
+                self.send_command(AppCommand::SaveSetting { save, value });
+            }
+            ViewRequest::PreviewTheme(name) => self.preview_theme(&name, now),
+            ViewRequest::SetGlyphs { save, mode } => {
+                self.set_icon_mode(mode);
+                self.send_command(AppCommand::SaveSetting {
+                    save,
+                    value: Value::String(mode.as_str().to_owned()),
+                });
+            }
+            ViewRequest::RunCommand(command) => {
+                if let Some(command) = self.run_command(&format!("/{command}"), now) {
+                    self.send_command(command);
+                }
+            }
+            ViewRequest::GivePromptKeys => self.give_prompt_keys(),
+        }
+    }
+
+    /// A Jobs shell saved in Settings is the program the next shell start runs (a shell that runs keeps its own).
+    fn adopt_jobs_shell(&mut self, save: &SaveKey, value: &Value) {
+        let (SaveKey::Setting { path }, Some(program)) = (save, value.as_str()) else {
+            return;
+        };
+        if path.as_slice() != ["jobs", "shell"] {
+            return;
+        }
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_shell_program(program.to_owned());
+        }
+    }
+
+    /// The Theme row's preview: the named theme is drawn at once and is not saved (Enter saves it). A name that does not
+    /// load is a warning, and the screen keeps its theme.
+    fn preview_theme(&mut self, name: &str, now: Instant) {
+        let Some(dir) = self.themes_dir.clone() else {
+            return;
+        };
+        match spidair_theme::named(name, &dir) {
+            Ok(theme) => self.set_theme(theme),
+            Err(e) => self
+                .widgets
+                .notify(format!("theme {name} does not load: {e}"), Level::Warning, now),
         }
     }
 

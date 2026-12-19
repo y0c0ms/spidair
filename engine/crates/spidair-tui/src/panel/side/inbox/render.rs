@@ -182,6 +182,8 @@ fn filter_row(view: &InboxView) -> Option<String> {
     if !query.is_empty() {
         parts.push(format!("search \"{}\"", clean(query)));
     }
+    let (shown, total) = view.thread_counts();
+    parts.push(format!("{shown} of {total} answers"));
     Some(format!("· {} — u or / to change", parts.join(" · ")))
 }
 
@@ -236,6 +238,16 @@ fn keys(view: &InboxView) -> Vec<String> {
 }
 
 impl InboxView {
+    /// The answers the list shows under the filters, and the answers it would show with none (the done ones only with `f`).
+    pub(super) fn thread_counts(&self) -> (usize, usize) {
+        let total = self
+            .items
+            .iter()
+            .filter(|i| matches!(i, spidair_session::InboxItem::Thread(t) if self.show_done || !t.done))
+            .count();
+        (self.threads().len(), total)
+    }
+
     /// The done threads that the answers list does not show.
     pub(super) fn threads_hidden(&self) -> usize {
         self.items

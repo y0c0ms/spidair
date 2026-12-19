@@ -1,5 +1,5 @@
 {
-  "name": "working, animation frame 3 (spinner ⠸)",
+  "name": "working, animation frame 3 (spinner ▌)",
   "cols": 60,
   "icons": "unicode",
   "input": {
@@ -54,7 +54,7 @@
       "text"
     ],
     [
-      "◑",
+      "▒",
       "thinkingMedium"
     ],
     [
@@ -62,11 +62,11 @@
       "dim"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⑂",
+      "±",
       "muted"
     ],
     [
@@ -92,15 +92,15 @@
       "border"
     ],
     [
-      "⛁ 12%",
+      "█ 12%",
       "warning"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⠸",
+      "▌",
       "accent"
     ],
     [
@@ -112,7 +112,7 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
@@ -128,7 +128,7 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
@@ -144,11 +144,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⟲",
+      "~",
       "muted"
     ],
     [
@@ -160,11 +160,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "✦",
+      "+",
       "accent"
     ],
     [
@@ -176,11 +176,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "↯",
+      "»",
       "muted"
     ],
     [

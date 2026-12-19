@@ -39,6 +39,7 @@ const HALF_BLOCKS: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 
 /// A PNG of `w` x `h` pixels, base64 as the transcript holds it.
@@ -201,8 +202,8 @@ fn a_diagram_and_an_image_are_both_listed_with_1_of_2_and_2_of_2() {
     );
     assert_eq!(meta_of(&draw(&mut app)), "1/2", "the image is the newest");
 
-    // Alt+0 focuses the panel; Right goes to the older entry, the diagram; Left back to the image.
-    alt(&mut app, '0');
+    // Alt+2 shows the Diagrams tab with the keys; Right goes to the older entry, the diagram; Left back to the image.
+    alt(&mut app, '2');
     key(&mut app, KeyCode::Right);
     let view = app.diagrams().expect("diagrams view");
     assert!(view.current().is_some(), "Right reaches the diagram");
@@ -274,6 +275,7 @@ fn a_kitty_image_is_queued_when_drawn_and_deleted_when_the_tab_is_left() {
         kitty: true,
         sixel: false,
         color: true,
+        truecolor: true,
     };
     let mut app = app_with(ImageMode::Auto, kitty);
     draw(&mut app);
@@ -314,12 +316,14 @@ const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 
 const SIXEL: Caps = Caps {
     kitty: false,
     sixel: true,
     color: true,
+    truecolor: true,
 };
 
 /// A PNG of `w` x `h` pixels whose rows differ, so a scrolled window is told apart from the one before it.

@@ -12,6 +12,7 @@ use spidair_ask::{Answer, AnswerKind};
 use spidair_types::ToolOutput;
 
 use super::block::content_text;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::text;
 use crate::theme::{Theme, Token};
 
@@ -47,12 +48,13 @@ pub(super) fn card(
     expanded: bool,
     theme: &Theme,
     width: usize,
+    icons: IconMode,
 ) -> Vec<Line<'static>> {
     let questions = questions(args);
     let mut lines = call_line(&questions, theme, width);
     match result {
         None => lines.extend(question_rows(&questions, theme, width)),
-        Some(out) => lines.extend(receipt(out, &questions, expanded, theme, width)),
+        Some(out) => lines.extend(receipt(out, &questions, expanded, theme, width, icons)),
     }
     lines
 }
@@ -135,7 +137,15 @@ fn question_rows(questions: &[Asked], theme: &Theme, width: usize) -> Vec<Line<'
 }
 
 /// The result: an error, the plain `✓` when the details are unreadable, `✗ no answer` when declined, else the answers.
-fn receipt(out: &ToolOutput, questions: &[Asked], expanded: bool, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+fn receipt(
+    out: &ToolOutput,
+    questions: &[Asked],
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+    icons: IconMode,
+) -> Vec<Line<'static>> {
+    let g = glyphs(icons);
     let details = out
         .details
         .as_ref()
@@ -143,20 +153,23 @@ fn receipt(out: &ToolOutput, questions: &[Asked], expanded: bool, theme: &Theme,
     if out.is_error || details.as_ref().is_some_and(|d| d.error.is_some()) {
         let first = content_text(&out.content).lines().next().unwrap_or_default().to_owned();
         return text::wrap(
-            &Line::from(Span::styled(format!("✗ {first}"), theme.fg(Token::Error))),
+            &Line::from(Span::styled(format!("{} {first}", g.failed), theme.fg(Token::Error))),
             width,
         );
     }
     let Some(details) = details else {
-        return vec![Line::from(Span::styled("✓", theme.fg(Token::Success)))];
+        return vec![Line::from(Span::styled(g.done, theme.fg(Token::Success)))];
     };
     if details.cancelled {
-        return text::wrap(&Line::from(Span::styled("✗ no answer", theme.fg(Token::Dim))), width);
+        return text::wrap(
+            &Line::from(Span::styled(format!("{} no answer", g.failed), theme.fg(Token::Dim))),
+            width,
+        );
     }
     if questions.len() > 1 {
-        table(&details.answers, questions, expanded, theme, width)
+        table(&details.answers, questions, expanded, theme, width, icons)
     } else {
-        single(&details.answers, questions.first(), expanded, theme, width)
+        single(&details.answers, questions.first(), expanded, theme, width, icons)
     }
 }
 
@@ -167,17 +180,28 @@ fn single(
     expanded: bool,
     theme: &Theme,
     width: usize,
+    icons: IconMode,
 ) -> Vec<Line<'static>> {
     let answer = answers.first();
-    let check = vec![Span::styled("✓ ", theme.fg(Token::Success))];
+    let check = vec![Span::styled(
+        format!("{} ", glyphs(icons).done),
+        theme.fg(Token::Success),
+    )];
     let mut lines = hanging(&check, &answer_line(answer, theme), width);
     let question = question.map(|q| q.question.as_str()).filter(|_| expanded);
-    lines.extend(details(answer, question, INDENT, theme, width));
+    lines.extend(details(answer, question, INDENT, theme, width, icons));
     lines
 }
 
 /// One row per question: its chip and the answer, the details under each.
-fn table(answers: &[Answer], questions: &[Asked], expanded: bool, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+fn table(
+    answers: &[Answer],
+    questions: &[Asked],
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+    icons: IconMode,
+) -> Vec<Line<'static>> {
     let column = header_width(questions);
     let indent = " ".repeat(INDENT.len() + column + COLUMN_GAP.len());
     questions
@@ -191,7 +215,7 @@ fn table(answers: &[Answer], questions: &[Asked], expanded: bool, theme: &Theme,
                 &answer_line(answer, theme),
                 width,
             );
-            lines.extend(details(answer, question, &indent, theme, width));
+            lines.extend(details(answer, question, &indent, theme, width, icons));
             lines
         })
         .collect()
@@ -232,6 +256,7 @@ fn details(
     indent: &str,
     theme: &Theme,
     width: usize,
+    icons: IconMode,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let dim = |text: String| Span::styled(text, theme.fg(Token::Dim));
@@ -247,7 +272,7 @@ fn details(
         }
     }
     if let Some(note) = answer.and_then(|a| a.notes.as_deref()).filter(|n| !n.is_empty()) {
-        let text = Line::from(dim(format!("✎ {note}")));
+        let text = Line::from(dim(format!("{} {note}", glyphs(icons).editing)));
         lines.extend(hanging(&[Span::raw(indent.to_owned())], &text, width));
     }
     lines

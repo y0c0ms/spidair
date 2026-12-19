@@ -57,9 +57,11 @@ impl FrameItem {
 /// The glyph set of the borders: Unicode box drawing, or plain ASCII for terminals without the symbols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Chrome {
-    /// `╭─ … ─╮`, `│` sides, ` › ` between items.
+    /// `╭─ … ─╮`, `│` sides, ` | ` between items: the console repertoire only.
     #[default]
     Unicode,
+    /// The unicode frame with ` › ` between items, for the nerd set (its terminals draw the symbol).
+    Nerd,
     /// `+- … -+`, `|` sides, ` | ` between items.
     Ascii,
 }
@@ -82,7 +84,12 @@ const UNICODE_MARKS: Marks = Marks {
     bottom_end: "╯",
     fill: "─",
     side: "│",
+    separator: " | ",
+};
+
+const NERD_MARKS: Marks = Marks {
     separator: " › ",
+    ..UNICODE_MARKS
 };
 
 const ASCII_MARKS: Marks = Marks {
@@ -99,6 +106,7 @@ impl Chrome {
     fn marks(self) -> &'static Marks {
         match self {
             Self::Unicode => &UNICODE_MARKS,
+            Self::Nerd => &NERD_MARKS,
             Self::Ascii => &ASCII_MARKS,
         }
     }

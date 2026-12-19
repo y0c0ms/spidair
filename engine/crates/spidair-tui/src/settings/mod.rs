@@ -16,7 +16,10 @@ use serde_json::Value;
 
 pub use page::{PageAction, SettingsPage};
 pub use render::MAX_ROWS;
-pub use row::{Dir, RowKind, SaveKey, SettingRow, clamp, next_value, number_value, parse_number, value_text};
+pub use row::{
+    Button, Dir, RowKind, SaveKey, Section, SessionKey, SettingRow, Tone, clamp, next_value, number_value,
+    parse_number, value_text,
+};
 
 /// A function that returns the rows of one owner, given the settings value.
 pub type RowSource = fn(&Value) -> Vec<SettingRow>;

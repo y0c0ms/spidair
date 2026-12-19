@@ -636,6 +636,30 @@ fn parse_usage(u: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorded;
+
+    #[test]
+    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+        let model = Model {
+            id: "gemini-2.5-pro".into(),
+            api: "google-generative-ai".into(),
+            provider: "google".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            reasoning: true,
+            context_window: 1_000_000,
+            max_tokens: 65_536,
+            ..Model::default()
+        };
+        let mut req = StreamRequest::new(model.clone());
+        req.system_prompt = "be brief".into();
+        req.thinking = ThinkingLevel::High;
+        req.messages = recorded::thinking_history(&model);
+        let previous = request_body(&req, &model).expect("a request body");
+        req.messages.push(recorded::answer(&model, "six"));
+        req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        let next = request_body(&req, &model).expect("a request body");
+        recorded::assert_bytes_before_new_message_identical(&previous, &next, "contents");
+    }
 
     #[test]
     fn model_families() {

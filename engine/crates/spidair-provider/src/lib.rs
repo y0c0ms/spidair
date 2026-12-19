@@ -1,5 +1,6 @@
-//! Streaming model providers: Anthropic Messages (`anthropic-messages`) and OpenAI-compatible chat completions
-//! (`openai-completions`), and the Gemini API (`google-generative-ai`, `google::wire` is the format shared with
+//! Streaming model providers: Anthropic Messages (`anthropic-messages`), OpenAI-compatible chat completions
+//! (`openai-completions`), the `OpenAI` Responses API (`openai-responses`, `responses/`, ported from Pi's
+//! `api/openai-responses.js`), and the Gemini API (`google-generative-ai`, `google::wire` is the format shared with
 //! the other Gemini transports), ported from Pi's `@earendil-works/pi-ai` (`api/anthropic-messages.js`,
 //! `api/openai-completions.js`, `utils/sse.js`, `utils/provider-retry.js`, `utils/overflow.js`).
 //!
@@ -24,7 +25,10 @@ mod native_tools;
 mod openai;
 mod overflow;
 mod prefix;
+#[cfg(test)]
+mod recorded;
 mod refusal;
+mod responses;
 pub mod sse;
 mod stats;
 mod strict;
@@ -34,10 +38,11 @@ mod tools_wire;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use spidair_types::{BoxFuture, Error, Model, Provider, Result, Secret};
 
 pub use cache::{
-    BustNotifier, CacheBust, CacheOptions, bills_input, model_switch_warning, rewrite_cost, thinking_switch_warning,
+    BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, format_usd, model_switch_warning, rewrite_cost,
 };
 pub use expiry::{
     CACHE_TTL_LONG, CACHE_TTL_SHORT, MIN_CONTEXT_TOKENS, cache_ttl, expiry_question, should_ask_before_resend,
@@ -157,13 +162,88 @@ fn client() -> Result<reqwest::Client> {
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
-/// The provider for `model.api` (`anthropic-messages`, `openai-completions`, `google-generative-ai`, `google-gemini-cli` or `google-vertex`), authenticated with `auth`, with the
-/// default [`CacheOptions`] (4 breakpoints, stats kept by the provider).
+/// `OpenCode`'s router (Zen and Go) keys its routing on `x-opencode-session` and rejects a request without it
+/// (`400 MissingSessionID`), whatever the API shape (`anthropic-messages`, `google-generative-ai`, `OpenAI`). pi-ai's
+/// `withOpenCodeSessionHeader` adds it for every request to `opencode.ai`; this is the same rule.
+pub(crate) fn is_opencode(model: &Model) -> bool {
+    matches!(model.provider.as_str(), "opencode" | "opencode-go") || model.base_url.contains("opencode.ai")
+}
+
+/// The headers of a request to `OpenCode` ([`is_opencode`]): `x-opencode-client: spidair`, the product's own name
+/// (pi-ai's attribution header names Pi the same way; never another client's name), and `x-opencode-session` when
+/// the request has a session id. Empty for every other provider.
+pub(crate) fn opencode_headers<'a>(
+    model: &Model,
+    req: &'a spidair_types::StreamRequest,
+) -> Vec<(&'static str, &'a str)> {
+    if !is_opencode(model) {
+        return Vec::new();
+    }
+    let mut headers = vec![("x-opencode-client", "spidair")];
+    headers.extend(req.session_id.as_deref().map(|s| ("x-opencode-session", s)));
+    headers
+}
+
+/// The provider for `model.api` (`anthropic-messages`, `openai-completions`, `openai-responses`, `google-generative-ai`,
+/// `google-gemini-cli` or `google-vertex`), authenticated with `auth`, with the default [`CacheOptions`] (4 breakpoints, stats kept by the provider).
 ///
 /// The provider serves any request whose model uses the same API; `model` only selects it. Prompt cache
 /// retention is read from `PI_CACHE_RETENTION` here (`long`: 1 h, as spidair sets it; otherwise Pi's 5 min).
 pub fn provider_for(model: &Model, auth: Auth) -> Result<Arc<dyn Provider>> {
     provider_with_cache(model, auth, CacheOptions::default())
+}
+
+/// Whether the request of `model` has a reasoning parameter that thinking off removes (and a level above off adds back):
+/// Anthropic `thinking`, OpenAI-compatible `reasoning_effort` (or the thinking format's own field), Gemini `thinkingConfig`.
+/// The external providers send the level as a value in every request, so off changes nothing in their request.
+/// `spidair_rpc` refuses a mid-session change to or from off where this holds (see the change record
+/// `2026-12-17-thinking-level-cache-safe`).
+#[must_use]
+pub fn off_changes_the_request(model: &Model) -> bool {
+    model.reasoning && model.api != external::EXTERNAL_API
+}
+
+/// Whether `model` takes mid-conversation effort (`supportsMidConvoEffort`, Pi's effort messages): its requests carry the
+/// effort of each reply in a directive-only system turn, so a level change reaches the next request without changing the
+/// request before it. Only the Anthropic Messages wire does this (see the change record `2026-12-17-mid-convo-effort`).
+#[must_use]
+pub fn takes_mid_convo_effort(model: &Model) -> bool {
+    model.api == "anthropic-messages"
+        && model
+            .compat
+            .as_ref()
+            .and_then(|c| c.get("supportsMidConvoEffort"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+/// Whether a level change on `model` keeps its prompt cache as a plain request-level change: the effort is not part of the
+/// cached prefix of its API (the catalogue's `levelChangeKeepsCache`, measured on opencode-go `hy4-flash-free` and
+/// `longcat-2.5`, issue #47). Such a model takes the new level in its next request, with no question.
+#[must_use]
+pub fn keeps_cache_on_level_change(model: &Model) -> bool {
+    convert::compat_bool(model, "levelChangeKeepsCache") == Some(true)
+}
+
+/// The version of the fixed request settings of a model that takes mid-conversation effort: a constant top-level
+/// `output_config.effort`, `thinking` with `block_binding`, and the mid-conversation betas. A session written with another
+/// version (or none, before the settings were recorded) sends a different first request on this build.
+pub const MID_CONVO_REQUEST_SETTINGS: &str = "mid-convo-effort-1";
+
+/// The fixed request settings a request of `model` with `system_prompt` is sent with, for the session's record (see
+/// [`MID_CONVO_REQUEST_SETTINGS`]): the version, and a digest of the system prompt, which is part of the cached prefix. A
+/// request with another system prompt re-writes that prefix, as one with other settings does. `None` for a model whose
+/// request settings do not change with the level.
+#[must_use]
+pub fn request_settings(model: &Model, system_prompt: &str) -> Option<String> {
+    takes_mid_convo_effort(model).then(|| {
+        let digest = Sha256::digest(system_prompt.as_bytes());
+        let prefix = digest
+            .iter()
+            .take(8)
+            .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
+        format!("{MID_CONVO_REQUEST_SETTINGS}/{prefix:016x}")
+    })
 }
 
 /// [`provider_for`] with prompt-cache settings: the breakpoint cap, and the [`CacheStats`] that record each request,
@@ -192,6 +272,12 @@ pub fn provider_with_cache(model: &Model, auth: Auth, cache: CacheOptions) -> Re
             cache: Arc::new(cache::Control::new(cache, &model.api)),
         })),
         "openai-completions" => Ok(Arc::new(openai::OpenAi {
+            client,
+            auth,
+            long_cache,
+            cache: cache::Control::new(cache, &model.api),
+        })),
+        "openai-responses" => Ok(Arc::new(responses::Responses {
             client,
             auth,
             long_cache,

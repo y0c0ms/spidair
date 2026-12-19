@@ -55,7 +55,7 @@ const HINT_PLAIN: &str = "←/→ other diagrams · enter full screen";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
 const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll · enter full screen";
 /// The dim line at the foot of an image's body: the step keys (an image has no full screen).
-const IMAGE_HINT: &str = "←/→ other diagrams · fit to width";
+const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · fit to width";
 /// The foot of an image the terminal cannot draw: `o` opens it in the system viewer.
 const TEXT_IMAGE_HINT: &str = "←/→ other diagrams · o opens it in the system viewer";
 /// What the first row says after an image's label when the terminal cannot draw it.
@@ -578,6 +578,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::*;
+    use crate::panel::image::env_hint;
     use crate::panel::side::SidePanel;
     use crate::panel::viewer::lookup;
     use crate::theme::Theme;
@@ -929,6 +930,7 @@ mod tests {
                     kitty: false,
                     sixel: false,
                     color: true,
+                    truecolor: true,
                 },
             );
             // A 16 x 64 picture: taller than the body at these widths, so it scrolls.
@@ -994,15 +996,18 @@ mod tests {
         }
     }
 
-    /// The paths the recording opener was asked to open, in order.
-    static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    thread_local! {
+        /// The paths the recording opener was asked to open on this test's thread, in order (each test runs on its own
+        /// thread, so parallel tests do not see each other's).
+        static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     #[expect(
         clippy::unnecessary_wraps,
         reason = "the opener's type returns a Result, as the system viewer's does"
     )]
     fn record_open(path: &Path) -> io::Result<()> {
-        OPENED.lock().expect("lock").push(path.to_path_buf());
+        OPENED.with_borrow_mut(|opened| opened.push(path.to_path_buf()));
         Ok(())
     }
 
@@ -1026,6 +1031,7 @@ mod tests {
                 kitty: false,
                 sixel: false,
                 color: false,
+                truecolor: false,
             },
         );
         let image = png_image(8);
@@ -1039,7 +1045,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("o opens it")), "{rows:#?}");
         view(&mut p).opener = record_open;
         assert!(view(&mut p).on_key(key(KeyCode::Char('o'))));
-        let opened = OPENED.lock().expect("lock").pop().expect("a file was opened");
+        let opened = OPENED.with_borrow_mut(Vec::pop).expect("a file was opened");
         assert_eq!(opened.extension().and_then(|e| e.to_str()), Some("png"));
         assert_eq!(
             std::fs::read(&opened).expect("the written file"),
@@ -1053,7 +1059,50 @@ mod tests {
         let rows = draw(&mut p, 200);
         assert!(rows.iter().any(|r| r.contains("images are off")), "{rows:#?}");
         assert!(view(&mut p).on_key(key(KeyCode::Enter)));
-        let opened = OPENED.lock().expect("lock").pop().expect("a file was opened");
+        let opened = OPENED.with_borrow_mut(Vec::pop).expect("a file was opened");
+        std::fs::remove_file(&opened).expect("cleanup");
+    }
+
+    /// The caps a herdr pane on Windows gets with no query (`TERM` stays `xterm-256color`), as `detect` builds them.
+    fn herdr_windows_caps() -> Caps {
+        let hint = env_hint(
+            |key| match key {
+                "TERM" => Some("xterm-256color".to_owned()),
+                "TERM_PROGRAM" => Some("herdr".to_owned()),
+                _ => None,
+            },
+            true,
+        );
+        Caps {
+            kitty: hint.kitty,
+            sixel: false,
+            color: hint.color,
+            truecolor: hint.truecolor,
+        }
+    }
+
+    #[test]
+    fn herdr_on_windows_draws_the_image_as_half_blocks_and_o_opens_it() {
+        let mut p = panel();
+        view(&mut p).set_images(ImageMode::Auto, herdr_windows_caps());
+        view(&mut p).show_image(&png_image(8));
+        let total = 60;
+        let drawn = |buf: &Buffer| (0..10).any(|y| (0..total).any(|x| buf[(x, y)].symbol() == "▀"));
+        let mut buf = draw_buf(&mut p, total);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drawn(&buf) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            buf = draw_buf(&mut p, total);
+        }
+        assert!(
+            drawn(&buf),
+            "the Diagrams area is drawn with half blocks, not left empty"
+        );
+
+        view(&mut p).opener = record_open;
+        assert!(view(&mut p).on_key(key(KeyCode::Char('o'))));
+        let opened = OPENED.with_borrow_mut(Vec::pop).expect("a file was opened");
+        assert_eq!(opened.extension().and_then(|e| e.to_str()), Some("png"));
         std::fs::remove_file(&opened).expect("cleanup");
     }
 

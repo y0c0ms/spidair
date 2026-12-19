@@ -826,6 +826,11 @@ impl SideView for NotesView {
         }
     }
 
+    /// The `+` row is a pane of its own, reached with `k` from the first note (see `move_by`); Tab does not move to it.
+    fn pane(&self) -> Option<&'static str> {
+        Some(if self.plus_focused { "new note" } else { "list" })
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.input.is_some() {
             return self.input_key(key);

@@ -507,7 +507,7 @@ fn reload_and_pick_need_a_stream() {
 #[test]
 fn the_reload_button_spins_while_loading_and_a_nav_stops_it() {
     let mut v = streaming();
-    assert_eq!(draw(&mut v, 60)[(RELOAD, 0)].symbol(), "↻");
+    assert_eq!(draw(&mut v, 60)[(RELOAD, 0)].symbol(), "r");
     click(&mut v, RELOAD);
     assert!(v.is_spinning());
     let a = draw_with(&mut v, 60, IconMode::Unicode, 0, false)[(RELOAD, 0)]
@@ -518,8 +518,10 @@ fn the_reload_button_spins_while_loading_and_a_nav_stops_it() {
         .to_owned();
     assert_ne!(a, b, "the frames move");
     assert!(
-        a.chars().next().is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
-        "braille: {a:?}"
+        crate::prompt_frame::icons::glyphs(IconMode::Unicode)
+            .spinner
+            .contains(&a.as_str()),
+        "spinner frame: {a:?}"
     );
     let still_a = draw_with(&mut v, 60, IconMode::Unicode, 0, true)[(RELOAD, 0)]
         .symbol()
@@ -537,7 +539,7 @@ fn the_reload_button_spins_while_loading_and_a_nav_stops_it() {
         .collect();
     assert_eq!(ascii, ["|", "/", "-", "\\"]);
     v.apply(nav("https://a.test/", false, false));
-    assert_eq!(draw(&mut v, 60)[(RELOAD, 0)].symbol(), "↻");
+    assert_eq!(draw(&mut v, 60)[(RELOAD, 0)].symbol(), "r");
 }
 
 #[test]

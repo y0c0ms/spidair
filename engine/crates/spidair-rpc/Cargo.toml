@@ -16,12 +16,12 @@ spidair-budget = { path = "../spidair-budget" }
 spidair-ext.workspace = true
 spidair-usage.workspace = true
 spidair-ask.workspace = true
+spidair-provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "rt", "macros", "time"] }
 
 [dev-dependencies]
-spidair-provider.workspace = true
 reqwest.workspace = true
 wiremock.workspace = true
 tempfile.workspace = true

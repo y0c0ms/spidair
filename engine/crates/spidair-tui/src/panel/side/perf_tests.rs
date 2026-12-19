@@ -52,6 +52,7 @@ use crate::panel::side::git::GitView;
 use crate::panel::side::inbox::{InboxView, List};
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
+use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{SidePanel, SideView};
 use crate::panel::viewer::ViewerConfig;
@@ -87,6 +88,7 @@ fn fixture(id: &str, now: Instant) -> SidePanel {
         "todo" => Box::new(todo_fixture()),
         "jobs" => Box::new(jobs_fixture(now)),
         "inbox" => Box::new(inbox_fixture()),
+        "settings" => Box::new(settings_fixture()),
         other => panic!("no bench fixture for the side tab `{other}`: add one to perf_tests.rs"),
     };
     assert_eq!(view.id(), id, "the fixture for `{id}` is a different view");
@@ -239,6 +241,40 @@ fn jobs_fixture(now: Instant) -> JobsView {
         .map(|i| run_node(&format!("run-{i:02}"), RunStatus::Running, "a subagent task"))
         .collect();
     view.set_runs(&runs, now);
+    view
+}
+
+/// The Settings tab over a session's row and forty harness toggles.
+fn settings_fixture() -> SettingsSide {
+    use crate::settings::{RowKind, SaveKey, SessionKey, SettingRow};
+    let row = |id: String, save: SaveKey| SettingRow {
+        section: crate::settings::Section::Harness,
+        owner: None,
+        label: format!("Setting {id}"),
+        group: "Bench".into(),
+        kind: RowKind::Toggle,
+        value: serde_json::json!(true),
+        help: "A bench row.".into(),
+        warn: None,
+        save: Some(save),
+        id,
+    };
+    let mut rows = vec![row(
+        "session.cacheRetention".into(),
+        SaveKey::Session {
+            key: SessionKey::CacheRetention,
+        },
+    )];
+    rows.extend((0..40).map(|i| {
+        row(
+            format!("bench.{i}"),
+            SaveKey::Setting {
+                path: vec!["bench".into(), i.to_string()],
+            },
+        )
+    }));
+    let mut view = SettingsSide::new();
+    view.set_rows(rows);
     view
 }
 

@@ -2,13 +2,15 @@
 source: crates/spidair-tui/src/panel/git/tests.rs
 expression: rendered
 ---
-⑂ repo · main ▾
+G repo · main v
+CHANGES · 3 files
 STAGED (1)
   M a.txt                                              +1 -1
 CHANGES (1)
   M b.txt                                              +1 -0
 UNTRACKED (1)
   U notes.md
+
 
 
 
@@ -29,6 +31,4 @@ UNTRACKED (1)
 ╰──────────────────────────────────────────────────────────╯
 warning: in the working copy of 'a.txt', LF will be replaced
 by CRLF the next time Git touches it
-space stage · a all · u unstage · x discard
-c commit · P push · p pull · f fetch
-enter open · / filter · b branches · g graph · esc
+esc back · enter open · g graph · / filter · space stage · …

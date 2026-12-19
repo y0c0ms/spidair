@@ -141,8 +141,7 @@ fn kind_from_shebang(path: &Path) -> Option<Kind> {
 pub fn glyph(kind: Kind, mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => nerd(kind),
-        IconMode::Unicode => "\u{25AF}", // ▯ a plain page: every file falls back to the plain-file glyph
-        IconMode::Ascii => "*",
+        IconMode::Unicode | IconMode::Ascii => crate::prompt_frame::icons::glyphs(mode).file,
     }
 }
 
@@ -152,15 +151,15 @@ pub fn folder_glyph(mode: IconMode, open: bool) -> &'static str {
     match mode {
         IconMode::Nerd if open => "\u{F0770}", // nf-md-folder_open
         IconMode::Nerd => "\u{F024B}",         // nf-md-folder
-        IconMode::Unicode => "\u{25A4}",       // ▤ the header's ViewIcon::Files glyph
-        IconMode::Ascii => "/",
+        IconMode::Unicode | IconMode::Ascii => crate::prompt_frame::icons::glyphs(mode).folder,
     }
 }
 
 /// The fold chevron of an open or closed folder.
 #[must_use]
-pub fn chevron(open: bool) -> &'static str {
-    if open { "▾" } else { "▸" }
+pub fn chevron(open: bool, mode: IconMode) -> &'static str {
+    let g = crate::prompt_frame::icons::glyphs(mode);
+    if open { g.open } else { g.closed }
 }
 
 /// The theme token of a kind's family colour (folders accent, Rust amber, Go cyan, the web family blue, Python and the
@@ -337,11 +336,11 @@ mod tests {
             if kind == Kind::Folder {
                 continue;
             }
-            assert_eq!(glyph(kind, IconMode::Unicode), "\u{25AF}", "{kind:?}");
+            assert_eq!(glyph(kind, IconMode::Unicode), "·", "{kind:?}");
             assert_eq!(glyph(kind, IconMode::Ascii), "*", "{kind:?}");
         }
-        assert_eq!(folder_glyph(IconMode::Unicode, true), "\u{25A4}");
-        assert_eq!(folder_glyph(IconMode::Unicode, false), "\u{25A4}");
+        assert_eq!(folder_glyph(IconMode::Unicode, true), "/");
+        assert_eq!(folder_glyph(IconMode::Unicode, false), "/");
         assert_eq!(folder_glyph(IconMode::Ascii, true), "/");
         assert_eq!(folder_glyph(IconMode::Ascii, false), "/");
     }
@@ -367,7 +366,8 @@ mod tests {
                 assert_eq!(g.chars().count(), 1, "{mode:?} folder open={open} is one code point");
             }
         }
-        for glyph in [chevron(true), chevron(false)] {
+        for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
+            let glyph = chevron(true, mode);
             assert_eq!(glyph.width(), 1, "the fold chevron {glyph:?}");
             assert_eq!(glyph.chars().count(), 1, "the fold chevron is one code point");
         }

@@ -262,8 +262,8 @@ fn request(req: &StreamRequest, c: &Compat, auth: &Auth, body: &Value) -> spidai
             headers.extend([("x-client-request-id", session), ("x-session-affinity", session)]);
         }
     }
-    if let Some(session) = req.session_id.as_deref().filter(|_| c.opencode_session) {
-        headers.push(("x-opencode-session", session));
+    if c.opencode_session {
+        headers.extend(crate::opencode_headers(model, req));
     }
     headers.extend(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let bearer = format!("Bearer {}", auth.parts().0);
@@ -274,7 +274,7 @@ fn request(req: &StreamRequest, c: &Compat, auth: &Auth, body: &Value) -> spidai
 /// Pi's `resolveJsonSchemaStrictSampling` (constrained-sampling.js:198) and `getJsonSchemaToolParameters` for one
 /// `OpenAI` tool, `supports` being `compat.supportsStrictMode`. Returns the parameters to send and whether the tool is
 /// strict. No extra keyword check: Pi passes none for `OpenAI`. A tool without constrained sampling is non-strict.
-fn strict_parameters(tool: &ToolDef, supports: bool) -> spidair_types::Result<(Value, bool)> {
+pub(crate) fn strict_parameters(tool: &ToolDef, supports: bool) -> spidair_types::Result<(Value, bool)> {
     let Some(ConstrainedSampling::JsonSchema { strict }) = tool.constrained_sampling else {
         return Ok((tool.parameters.clone(), false));
     };
@@ -714,6 +714,7 @@ impl Handler for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorded;
     use spidair_types::{AssistantMessage, ContentBlock, ToolResultMessage};
     use spidair_types::{InputModality, Model, Secret, ThinkingContent, ToolDef, UserMessage};
 
@@ -728,6 +729,20 @@ mod tests {
             max_tokens: 16_384,
             ..Model::default()
         }
+    }
+
+    #[test]
+    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+        let model = model();
+        let mut req = StreamRequest::new(model.clone());
+        req.system_prompt = "be brief".into();
+        req.thinking = ThinkingLevel::High;
+        req.messages = recorded::thinking_history(&model);
+        let (previous, _) = body(&req);
+        req.messages.push(recorded::answer(&model, "six"));
+        req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        let (next, _) = body(&req);
+        recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
     }
 
     fn body(req: &StreamRequest) -> (Value, HttpRequest) {

@@ -862,6 +862,25 @@ impl SideView for FilesView {
         self.draw(area, buf, cx);
     }
 
+    fn pane(&self) -> Option<&'static str> {
+        Some(match self.focus {
+            Focus::None => "list",
+            Focus::Path => "path",
+            Focus::Search => "search",
+        })
+    }
+
+    /// Tab (and Shift+Tab) goes list → path → search → list; Shift+Tab the other way. The path bar and the search bar
+    /// keep Tab for their own use (completion, name or contents), so there Shift+Tab is the one that moves on.
+    fn cycle_pane(&mut self, forward: bool) -> bool {
+        match (self.focus, forward) {
+            (Focus::None, true) | (Focus::Search, false) => self.start_path(),
+            (Focus::Path, true) | (Focus::None, false) => self.start_search(),
+            (Focus::Search, true) | (Focus::Path, false) => self.focus = Focus::None,
+        }
+        true
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.pump(self.clock);
         match self.focus {
@@ -1160,7 +1179,7 @@ mod tests {
             ],
         );
         let folder = icons::folder_glyph(IconMode::Nerd, false);
-        let chevron = icons::chevron(false);
+        let chevron = icons::chevron(false, IconMode::Nerd);
         let buf = render(&mut v, 44, 10);
         assert_eq!(row(&buf, 3), "  ..");
         assert!(

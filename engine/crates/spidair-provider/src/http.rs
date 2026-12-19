@@ -637,12 +637,13 @@ pub(crate) fn decode_chunks(handler: &mut impl Handler, model: &Model, chunks: &
 
 /// True when an error text looks transient (Pi's `isRetryableAssistantError`, the common patterns).
 pub(crate) fn is_retryable_message(message: &str) -> bool {
-    const PATTERNS: [&str; 22] = [
+    const PATTERNS: [&str; 23] = [
         "overloaded",
         "rate limit",
         "rate_limit",
         "too many requests",
         "server_busy",
+        "server_error",
         "\"api_error\"",
         "internal error",
         "internal_error",
@@ -691,6 +692,9 @@ mod tests {
             "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"
         ));
         assert!(is_retryable_message("upstream said 503."));
+        assert!(is_retryable_message(
+            "{\"code\":\"server_error\",\"message\":\"An error occurred\"}"
+        ));
         assert!(!is_retryable_message("request id 15030"));
         assert!(!is_retryable_message("429 insufficient_quota"));
         assert!(!is_retryable_message("invalid_request_error: bad schema"));
@@ -1130,19 +1134,18 @@ mod stall_tests {
 
     #[tokio::test]
     async fn a_stream_of_only_keep_alives_past_the_idle_limit_ends_as_a_retryable_stall() {
-        // The keep-alives go on for 50 s; the stall must end the stream within 5 s, while they still arrive.
+        // The keep-alives go on for 50 s per connection. The stall is the only thing that can end this stream before
+        // they run out (an end of body is only reached after the 50 s), so the outcome is the check. There is no
+        // wall-clock bound here: each of the four attempts waits the 400 ms idle limit and then the retry backoff, real
+        // sleeps of 0.5, 1 and 2 s with up to a quarter's jitter, so the request takes 4 to 5 s by design. A 5 s bound
+        // raced that schedule and failed on loaded runners.
         let url = sse_server(
             vec![": keep-alive\n\n"; 1000],
             Duration::from_millis(50),
             Duration::ZERO,
         )
         .await;
-        let events = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_to_end(url, both(Duration::from_millis(400))),
-        )
-        .await
-        .expect("keep-alive comments are no progress, so the stall ends the stream while they still arrive");
+        let events = run_to_end(url, both(Duration::from_millis(400))).await;
         match events.last() {
             Some(AssistantEvent::Error { message, retryable, .. }) => {
                 assert!(retryable, "a stall may be sent again");

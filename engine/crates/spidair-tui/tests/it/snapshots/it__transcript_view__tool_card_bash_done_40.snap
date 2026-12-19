@@ -1,8 +1,8 @@
 ---
 source: crates/spidair-tui/tests/it/transcript_view.rs
-expression: "screen(&mut t, 40, 8)"
+expression: "screen(&mut timed, 40, 8)"
 ---
 
- ╭─ ● bash  $ cargo test  13.0s ───────╮
+ ╭─ • bash  $ cargo test  13.0s ───────╮
  │ ok                                  │
  ╰─────────────────────────────────────╯

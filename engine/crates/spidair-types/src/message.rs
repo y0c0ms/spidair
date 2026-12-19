@@ -155,6 +155,11 @@ pub struct AssistantMessage {
     /// Thinking level of the request (`off` ... `max`), as a string so new levels never fail parsing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    /// The version of the fixed request settings the request was sent with (the effort and thinking settings that do not
+    /// change between requests of a session). A resumed session whose last request has another version, or none, gets
+    /// one different request (see `spidair_provider::request_settings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_settings: Option<String>,
     /// Unix time in ms.
     pub timestamp: u64,
     /// How long the response took.

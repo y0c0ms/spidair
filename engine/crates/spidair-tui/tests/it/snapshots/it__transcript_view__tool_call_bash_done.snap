@@ -3,7 +3,7 @@ source: crates/spidair-tui/tests/it/transcript_view.rs
 expression: "screen(&mut t, 60, 10)"
 ---
 
- ╭─ ● bash  $ cargo test -p spidair-tui  4.0s ─────────────╮
+ ╭─ • bash  $ cargo test -p spidair-tui  4.0s ─────────────╮
  │ running 42 tests                                        │
  │ test a ... ok                                           │
  │ test b ... ok                                           │

@@ -769,52 +769,22 @@ fn run_command(app: &mut App, text: &str) {
     key(app, KeyCode::Enter, KeyModifiers::NONE);
 }
 
-/// The left border column of a centred overlay: the leftmost `╭` above the prompt frame.
-fn overlay_left(buf: &Buffer) -> u16 {
-    let frame = frame_top(buf);
-    (1..WIDTH)
-        .find(|&x| (0..frame).any(|y| buf[(x, y)].symbol() == "╭"))
-        .expect("the overlay's frame is drawn")
-}
-
 #[test]
-fn an_open_overlay_is_the_screens_and_the_column_steps_aside_at_every_width() {
+fn settings_is_a_column_tab_at_every_width_and_not_an_overlay() {
     for steps in [0i8, 3, -1] {
         let mut app = two_runs();
         draw(&mut app);
         resize_by_keys(&mut app, steps);
-        let wide = draw(&mut app);
-        assert!(
-            rows(&wide)[0].contains("Agents"),
-            "the column is drawn before the overlay (steps {steps})"
-        );
-        let side = column_x(&app);
-        assert_eq!(side, WIDTH - app.side().width(WIDTH, 60));
-        let row = row_of(&wide, "└──").expect("the builder's row");
-        let offset = col_of(&wide, row, "└──").saturating_sub(side);
-        // `/settings` opens the centred overlay: the column steps aside so nothing of it can be squeezed by the panel
-        // behind it, and the overlay is the screen's rect, not the body's minus a column.
+        draw(&mut app);
+        // `/settings` shows the Settings side tab in the column: no centred overlay, and the tab is the current one.
         run_command(&mut app, "/settings");
-        assert!(app.overlay_open(), "the settings overlay is open (steps {steps})");
+        assert!(!app.overlay_open(), "/settings is a side tab (steps {steps})");
+        assert_eq!(app.side().current_id(), Some("settings"), "steps {steps}");
         let buf = draw(&mut app);
+        let glyph = icons::glyph(ViewIcon::Settings, IconMode::Unicode);
         assert!(
-            !rows(&buf)[0].contains("Agents"),
-            "the column stepped aside for the overlay (steps {steps})"
-        );
-        assert_eq!(
-            overlay_left(&buf),
-            10,
-            "the overlay keeps the screen's own rect whatever the column's width was (steps {steps})"
-        );
-        // Closing it brings the column back at the width it has, with its view laid out for it.
-        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(!app.overlay_open(), "esc closes the overlay");
-        let after = draw(&mut app);
-        let row_after = row_of(&after, "└──").expect("the builder's row is back");
-        assert_eq!(
-            col_of(&after, row_after, "└──").saturating_sub(column_x(&app)),
-            offset,
-            "the run panel is laid out for the column's width after the overlay (steps {steps})"
+            rows(&buf)[0].contains(glyph),
+            "the column's header carries the Settings tab's icon (steps {steps})"
         );
     }
 }
@@ -828,6 +798,7 @@ fn diagrams_images_get_the_terminal_caps_without_a_browser_feed() {
             kitty: true,
             sixel: false,
             color: true,
+            truecolor: true,
         })
         .with_panel_settings(settings);
     app.detect_terminal();

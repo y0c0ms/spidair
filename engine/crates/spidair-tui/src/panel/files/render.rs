@@ -579,7 +579,13 @@ impl FilesView {
         // Column `x`: the fold chevron for a folder, the prefix mark for a file.
         if entry.dir {
             let open = self.open.contains(&entry.path);
-            buf.set_stringn(x, area.y, icons::chevron(open), 1, base.patch(theme.fg(Token::Muted)));
+            buf.set_stringn(
+                x,
+                area.y,
+                icons::chevron(open, self.icons),
+                1,
+                base.patch(theme.fg(Token::Muted)),
+            );
         } else {
             let (glyph, token) =
                 change.map_or((" ", Token::Dim), |change| (mark(change.kind), mark_token(change.kind)));

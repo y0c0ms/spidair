@@ -2,7 +2,8 @@
 //! `[image #N]` marker for that file; the host sends the image with the message (see `spidair::interactive`). Linux:
 //! `wl-paste` under Wayland, `xclip` under X11. Windows: the registered `PNG` format, else a DIB converted to PNG
 //! (`dib`), read through the Win32 clipboard (`windows`). macOS has no reader yet. The readers run through a function the
-//! caller passes, so the tests answer as the tools would.
+//! caller passes, so the tests answer as the tools would. The text and the Windows file list (`read_text`,
+//! `read_files`) are read the same way.
 
 use std::io;
 #[cfg(not(windows))]
@@ -48,10 +49,29 @@ enum Session {
     Headless,
 }
 
-/// The image on the clipboard: `Ok(None)` when it holds none. Windows reads the Win32 clipboard (see `read_windows`).
+/// The image on the Windows clipboard: `Ok(None)` when it holds none. Windows reads the Win32 clipboard (see
+/// `read_windows`).
 #[cfg(windows)]
 pub fn read() -> io::Result<Option<ClipboardImage>> {
     read_windows(windows::read_format)
+}
+
+/// The text on the Windows clipboard (see [`windows::read_text`]).
+///
+/// # Errors
+/// The Win32 clipboard cannot be read.
+#[cfg(windows)]
+pub fn read_text() -> io::Result<Option<String>> {
+    windows::read_text()
+}
+
+/// The paths of the files copied on the Windows clipboard (see [`windows::read_files`]).
+///
+/// # Errors
+/// The Win32 clipboard cannot be read.
+#[cfg(windows)]
+pub fn read_files() -> io::Result<Vec<PathBuf>> {
+    windows::read_files()
 }
 
 /// The image on the clipboard: `Ok(None)` when it holds none.
@@ -60,15 +80,40 @@ pub fn read() -> io::Result<Option<ClipboardImage>> {
 /// No reader for this platform or session, or a reader that is not installed.
 #[cfg(not(windows))]
 pub fn read() -> io::Result<Option<ClipboardImage>> {
+    read_with(cfg!(target_os = "linux"), session(), run_read)
+}
+
+/// The text on the clipboard: `Ok(None)` when it holds none, or none that is UTF-8. Windows reads the Win32 clipboard
+/// (`windows::read_text`); elsewhere the same readers as the image.
+///
+/// # Errors
+/// As [`read`].
+#[cfg(not(windows))]
+pub fn read_text() -> io::Result<Option<String>> {
+    read_text_with(cfg!(target_os = "linux"), session(), run_read)
+}
+
+/// The paths of the files copied on the clipboard (Explorer's copy, `CF_HDROP`); empty when it holds none. Only Windows
+/// has file lists.
+///
+/// # Errors
+/// Never on this platform.
+#[cfg(not(windows))]
+pub fn read_files() -> io::Result<Vec<PathBuf>> {
+    Ok(Vec::new())
+}
+
+/// The display the clipboard is read from.
+#[cfg(not(windows))]
+fn session() -> Session {
     let env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    let session = if env("WAYLAND_DISPLAY") || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
+    if env("WAYLAND_DISPLAY") || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
         Session::Wayland
     } else if env("DISPLAY") {
         Session::X11
     } else {
         Session::Headless
-    };
-    read_with(cfg!(target_os = "linux"), session, run_read)
+    }
 }
 
 /// A clipboard format the Windows reader asks for, in the order `read_windows` prefers them.
@@ -126,6 +171,29 @@ fn read_with(
         Session::X11 => x11_image(&run),
         Session::Headless => Err(io::Error::other("no Wayland or X11 display to read the clipboard from")),
     }
+}
+
+/// The text under Wayland: `wl-paste` reads the text type; under X11 `xclip` reads the selection's text. An empty
+/// clipboard is no text, and text that is not UTF-8 is none too.
+#[cfg(any(not(windows), test))]
+fn read_text_with(
+    linux: bool,
+    session: Session,
+    run: impl Fn(&str, &[&str]) -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<Option<String>> {
+    if !linux {
+        return Err(io::Error::other(
+            "reading text from the clipboard is only supported on Linux and Windows",
+        ));
+    }
+    let bytes = match session {
+        Session::Wayland => run("wl-paste", &["--no-newline", "--type", "text"])?,
+        Session::X11 => run("xclip", &["-selection", "clipboard", "-o"])?,
+        Session::Headless => return Err(io::Error::other("no Wayland or X11 display to read the clipboard from")),
+    };
+    Ok(bytes
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|text| !text.is_empty()))
 }
 
 /// The image under Wayland: `wl-paste` lists the types, then reads the chosen one.
@@ -349,6 +417,40 @@ mod tests {
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
         assert_eq!(std::fs::read(&path).expect("read back"), image.bytes);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn under_wayland_the_text_is_read_with_wl_paste_without_a_newline() {
+        let calls = Calls::default();
+        let run = fake(&calls, None, Some(b"hello\nthere"));
+        let text = read_text_with(true, Session::Wayland, run).expect("a reader ran");
+        assert_eq!(text.as_deref(), Some("hello\nthere"));
+        assert_eq!(calls.borrow().as_slice(), ["wl-paste --no-newline --type text"]);
+    }
+
+    #[test]
+    fn under_x11_the_text_is_read_with_xclip_and_empty_or_non_utf8_is_no_text() {
+        let calls = Calls::default();
+        let run = fake(&calls, None, Some(b"typed text"));
+        assert_eq!(
+            read_text_with(true, Session::X11, run)
+                .expect("a reader ran")
+                .as_deref(),
+            Some("typed text")
+        );
+        assert_eq!(calls.borrow().as_slice(), ["xclip -selection clipboard -o"]);
+
+        let empty = fake(&calls, None, Some(b""));
+        assert_eq!(read_text_with(true, Session::X11, empty).expect("a reader ran"), None);
+        let binary = fake(&calls, None, Some(b"\xff\xfe"));
+        assert_eq!(read_text_with(true, Session::X11, binary).expect("a reader ran"), None);
+    }
+
+    #[test]
+    fn no_display_has_no_text_reader() {
+        let never = |_: &str, _: &[&str]| -> io::Result<Option<Vec<u8>>> { panic!("no reader may run") };
+        assert!(read_text_with(true, Session::Headless, never).is_err(), "no display");
+        assert!(read_text_with(false, Session::Wayland, never).is_err(), "not Linux");
     }
 
     /// The formats a fake Windows clipboard was asked for, in order.

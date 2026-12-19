@@ -142,3 +142,37 @@ fn a_click_on_the_overflow_count_shows_the_nearest_hidden_tab() {
     );
     term.quit();
 }
+
+/// Alt+N shows the Agents or the Git tab with the keys, even with the file view open in the main area (the session's
+/// `/edit`); Esc gives the keys back, and typed text then lands in the prompt (issue 40, Agents and Git). Tab with a file
+/// view open moves between the column and the file, so it is not sent here (the state tests cover Tab).
+#[test]
+fn esc_from_agents_and_git_returns_the_keys_and_typing_lands_in_the_prompt() {
+    for (digit, title) in [(b'1', "Agents"), (b'4', "Git")] {
+        let (_h, mut term) = session_at(Some(200));
+        term.send(&[0x1b, digit]);
+        term.wait_settled(Duration::from_millis(400));
+        let owner = format!("keys: side panel · {title}");
+        assert!(
+            term.screen().contains(&owner),
+            "alt+{} gives {title} the keys:\n{}",
+            char::from(digit),
+            term.screen()
+        );
+        term.send(&[0x1b]);
+        term.wait_settled(Duration::from_millis(400));
+        assert!(
+            !term.screen().contains("keys: side panel"),
+            "esc gives {title}'s keys back:\n{}",
+            term.screen()
+        );
+        term.send(b"typed after esc");
+        term.wait_settled(Duration::from_millis(400));
+        assert!(
+            term.screen().contains("typed after esc"),
+            "the text after esc lands in the prompt on {title}:\n{}",
+            term.screen()
+        );
+        term.quit();
+    }
+}

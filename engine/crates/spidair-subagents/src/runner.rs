@@ -210,6 +210,9 @@ fn prompt_for_level(def: &AgentDef, may_spawn: bool, limit: u32) -> AgentDef {
     out
 }
 
+/// The environment variable of the prompt-cache lifetime the engine reads (`setup::long_retention`).
+const CACHE_RETENTION_ENV: &str = "PI_CACHE_RETENTION";
+
 /// The environment of a child process: its spawn depth, its run id, its limits and the depth limit of its tree.
 fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(String, String)> {
     let budget = serde_json::to_string(limits).unwrap_or_default();
@@ -218,6 +221,9 @@ fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(Str
         (RUN_ENV.to_owned(), id.to_owned()),
         (BUDGET_ENV.to_owned(), budget),
         (LIMIT_ENV.to_owned(), tree_limit.to_string()),
+        // A child's turns come seconds apart: the 5 min prompt cache, whatever the parent's session chose (1 h writes cost
+        // 2x). `PI_CACHE_RETENTION=short` pins it over any session choice or setting (see `setup::long_retention`).
+        (CACHE_RETENTION_ENV.to_owned(), "short".to_owned()),
     ]
 }
 
@@ -577,6 +583,21 @@ impl Runner {
         segment.ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
+    /// Whether [`Runner::reply`] would revive run `id` (start a child on it again) rather than prompt a live child. The
+    /// subagent tool checks a revival's model as it checks a spawn's.
+    #[must_use]
+    pub fn revives(&self, id: &str) -> bool {
+        let Ok(run) = self.run(id) else {
+            return false;
+        };
+        let status = run.segment.borrow().as_ref().map(|s| s.status);
+        match status {
+            Some(RunStatus::Done | RunStatus::Failed) => true,
+            Some(RunStatus::Interrupted) => run.live().child.is_none(),
+            _ => false,
+        }
+    }
+
     /// Answers a waiting or interrupted run with a new prompt, or steers a working one. A paused run first waits
     /// (status `Queued`) for an active-run slot. A finished run (done or failed), or an interrupted run with no child (its
     /// owner process ended), is revived with the message (see [`Runner::revive`]).
@@ -913,8 +934,6 @@ impl Runner {
         let (budget, spent) = self.prompt_limits(id)?;
         let mut env = spawn_env(self.budget.depth() + 1, id, &budget, self.budget.limit());
         env.push((MCP_BROKER_ENV.to_owned(), String::new()));
-        // A child's turns come seconds apart: the 5 min prompt cache, whatever the parent's (1 h writes cost 2x).
-        env.push(("PI_CACHE_RETENTION".to_owned(), "short".to_owned()));
         let setup = match &self.child_hook {
             Some(hook) => hook(&run.def).await,
             None => ChildSetup::default(),
@@ -1388,6 +1407,15 @@ mod tests {
     }
 
     #[test]
+    fn spawn_env_pins_the_child_cache_to_five_minutes() {
+        let env = spawn_env(2, "run-0000000b", &Limits::NONE, 2);
+        assert!(
+            env.contains(&(CACHE_RETENTION_ENV.to_owned(), "short".to_owned())),
+            "{env:?}"
+        );
+    }
+
+    #[test]
     fn spawn_env_carries_the_child_budget() {
         let limits = Limits {
             max_turns: Some(2),
@@ -1831,14 +1859,15 @@ mod tests {
             .collect()
     }
 
-    /// Waits until run `id`'s child has logged `count` lines of `kind`.
+    /// Waits until run `id`'s child has logged `count` lines of `kind`. The limit is 60 s, not `LONG`: a real child starts
+    /// slowly on the Windows runners under load (the same wait timed out at 20 s on two branches' gate runs).
     async fn until_child_lines(r: &Runner, id: &str, kind: &str, count: usize) {
         let logged = async {
             while child_lines(r, id, kind).len() < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(LONG, logged).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), logged).await.unwrap();
     }
 
     #[tokio::test]

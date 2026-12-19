@@ -308,3 +308,26 @@ fn a_second_ctrl_c_after_the_window_is_a_first_one() {
         None
     );
 }
+
+/// `AltGr` on Windows arrives as Ctrl+Alt: the characters it types go into the prompt, not to the shortcut that drops
+/// them. The rule is `keys::altgr_text_key`; the bound Ctrl+Alt+E keeps its action (the test above).
+#[cfg(windows)]
+#[test]
+fn an_altgr_character_is_typed_into_the_prompt_on_windows() {
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    for c in "@{[]}\\~€".chars() {
+        assert_eq!(press(&mut app, KeyCode::Char(c), CTRL | ALT, now), None, "AltGr+{c}");
+    }
+    assert_eq!(app.editor.text(), "@{[]}\\~€");
+}
+
+/// Off Windows `AltGr` is the plain character already, so a Ctrl+Alt character stays a chord the prompt does not type.
+#[cfg(not(windows))]
+#[test]
+fn a_ctrl_alt_character_is_not_typed_off_windows() {
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    assert_eq!(press(&mut app, KeyCode::Char('@'), CTRL | ALT, now), None);
+    assert_eq!(app.editor.text(), "");
+}

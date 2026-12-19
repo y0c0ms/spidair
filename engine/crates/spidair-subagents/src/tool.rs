@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -32,19 +32,10 @@ const USAGE: &str = "Give exactly one of: action, task (single run), tasks (para
 /// run's children have committed, so it is what a new allocation may be taken from.
 pub type Remaining = Arc<dyn Fn() -> Limits + Send + Sync>;
 
-/// The catalogue a call's model check reads ([`SubagentTool::with_catalogue`]): the host's live list, which a refresh
-/// replaces under the tool, so a fetch that lands after startup (the start's own, or Ctrl+R) is what the pty path
-/// judges a child's model against — not only what the `/model` panel shows.
-pub type Catalogue = Arc<RwLock<Vec<Model>>>;
-
-/// A [`Catalogue`] holding `models`, the host's starting list.
-#[must_use]
-pub fn catalogue(models: Vec<Model>) -> Catalogue {
-    Arc::new(RwLock::new(models))
-}
-
-/// Where the check reads the catalogue: [`SubagentTool::with_models`]'s fixed list, or the shared [`Catalogue`].
-type ModelSource = Arc<dyn Fn() -> Vec<Model> + Send + Sync>;
+/// The models a spawn's model is checked against, read at each check ([`SubagentTool::with_model_reader`]): the host reads
+/// the model files again then, so a mark changed after startup is what the next spawn sees. An `Err` is the reason the
+/// files could not be read; the spawn is refused with it.
+pub type ModelReader = Arc<dyn Fn() -> std::result::Result<Vec<Model>, String> + Send + Sync>;
 
 /// Whether a spawn may run a catalogue model the operator has not marked for subagents (see
 /// [`SubagentTool::with_model_approval`]). The host asks the operator on screen; `Ok` lets this spawn run, and `Err` is the
@@ -64,12 +55,15 @@ pub trait ModelApproval: Send + Sync {
 pub struct SubagentTool {
     runner: Arc<Runner>,
     remaining: Option<Remaining>,
-    /// The host's catalogue, for the model check of a call ([`SubagentTool::with_models`], [`SubagentTool::with_catalogue`]):
-    /// the capability metadata (`subagent: false` in `models.json`, a provider's `/models` answer or a discovery
-    /// override). Empty: no check, as a host that offers no catalogue has no metadata to judge by.
-    models: ModelSource,
-    /// The operator's say on an unmarked catalogue model ([`SubagentTool::with_model_approval`]). `None`: such a model is
-    /// refused, as one the operator did not mark.
+    check: SpawnCheck,
+}
+
+/// The model check of a spawn: the models the files say now ([`ModelReader`]), and the operator's say on an unmarked one
+/// ([`ModelApproval`]). Without a reader a spawn is refused: there are no marks to judge its model by.
+#[derive(Clone, Default)]
+struct SpawnCheck {
+    models: Option<ModelReader>,
+    /// `None`: an unmarked model is refused, as one the operator did not mark.
     approval: Option<Arc<dyn ModelApproval>>,
 }
 
@@ -135,16 +129,25 @@ struct Args {
     delta: Option<DeltaArg>,
 }
 
+/// A spawn as the call names it: its launch request, and whether its model came in `unlisted_model` (the operator may be
+/// asked about it) rather than in `model` (an unmarked model is refused).
+struct Spawn {
+    req: LaunchRequest,
+    unlisted: bool,
+}
+
 /// What a call waits for: runs already launched, then chain steps still to launch (each after the previous is done).
 struct Plan {
     /// A reply's send to its run. It waits for an active-run slot, so it is part of the call's work: the steer and the
     /// abort reach it. `Err` is the reason the run did not take the reply.
     send: Option<BoxFuture<'static, std::result::Result<(), String>>>,
     launched: Vec<RunId>,
-    rest: Vec<LaunchRequest>,
+    rest: Vec<Spawn>,
     chain: bool,
     /// Read again for each chain step: the steps before it may have spent the parent's budget.
     remaining: Option<Remaining>,
+    /// Checks each chain step's model as the step launches (see [`SpawnCheck`]).
+    check: SpawnCheck,
     /// What an abort of the call does to its runs.
     on_abort: OnAbort,
 }
@@ -219,16 +222,20 @@ fn unmarked_model(models: &[Model], requested: &str) -> Option<String> {
 /// Why a spawn of `requested` at `thinking` may not run for `agent`, `None` when it may. The model must carry the
 /// operator's `[sub]` mark (`subagent: true`) and, when the agent names `subagentModels`, be one of those, unless
 /// `askable`: the model is unmarked and the operator may be asked about it, which the caller does after this check. The
-/// level must be one the model supports: a subagent is not clamped to a level it lacks. An empty catalogue judges nothing.
+/// level, when given, must be one the model supports: a subagent is not clamped to a level it lacks. An empty catalogue
+/// refuses every spawn: with no model marked, none may run.
 fn model_rejection(
     models: &[Model],
     agent: Option<&AgentDef>,
     requested: &str,
-    thinking: ThinkingLevel,
+    thinking: Option<ThinkingLevel>,
     askable: bool,
 ) -> Option<String> {
+    if models.is_empty() {
+        return Some("no subagent models are marked (models.json has none); mark one with Ctrl+D in /model".to_owned());
+    }
     let model = find_model(models, requested);
-    if !askable && !models.is_empty() && !model.is_some_and(|m| spidair_types::subagent_may_run(m, None)) {
+    if !askable && !model.is_some_and(|m| spidair_types::subagent_may_run(m, None)) {
         let id = model.map_or_else(|| requested.to_owned(), Model::full_id);
         return Some(format!(
             "model {id} is not marked [sub], so it cannot run a subagent; marked: {}",
@@ -253,6 +260,7 @@ fn model_rejection(
         }
     }
     let model = model?;
+    let thinking = thinking?;
     let levels = supported_thinking_levels(model);
     if levels.contains(&thinking) {
         return None;
@@ -345,14 +353,72 @@ fn shifted(current: u64, by: i64) -> std::result::Result<u64, String> {
         .map_err(|_| format!("a delta of {by} would take the allocation below zero"))
 }
 
+impl SpawnCheck {
+    /// Checks a spawn's model `requested`, for `agent` at `thinking`, against the marks the files say now (see
+    /// [`model_rejection`]). An unmarked model goes to the operator when there is one to ask, and is refused otherwise.
+    /// `Ok` when the spawn may start; `Err` is its refusal. Without a reader there are no marks to judge by, so the spawn
+    /// is refused.
+    async fn model(
+        &self,
+        agent: Option<&AgentDef>,
+        requested: &str,
+        thinking: Option<ThinkingLevel>,
+        asked: bool,
+    ) -> std::result::Result<(), String> {
+        let Some(read) = &self.models else {
+            return Err("no subagent marks available, so the model cannot be checked".to_owned());
+        };
+        // The files are read on a blocking thread: the read is file I/O, and this runs on the async runtime.
+        let read = Arc::clone(read);
+        let models = tokio::task::spawn_blocking(move || read())
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+            .map_err(|e| format!("models.json could not be read, so the model cannot be checked: {e}"))?;
+        let unmarked = unmarked_model(&models, requested).filter(|_| asked && self.approval.is_some());
+        if let Some(reason) = model_rejection(&models, agent, requested, thinking, unmarked.is_some()) {
+            return Err(reason);
+        }
+        match (unmarked, &self.approval) {
+            (Some(id), Some(approval)) if approval.can_ask() => approval.allow(&id).await,
+            (Some(id), _) => Err(unasked_refusal(&id, &models)),
+            (None, _) => Ok(()),
+        }
+    }
+
+    /// A spawn's model and thinking level, as the call names them: the shape every spawn must have. Reads no marks.
+    fn shape(spawn: &Spawn) -> std::result::Result<(&str, ThinkingLevel), String> {
+        let Some(model) = spawn.req.model.as_deref() else {
+            return Err("model is required for a spawn".to_owned());
+        };
+        let Some(thinking) = spawn.req.thinking else {
+            return Err(format!(
+                "thinking is required for a spawn; levels: {}",
+                level_names(&ThinkingLevel::ALL)
+            ));
+        };
+        Ok((model, thinking))
+    }
+
+    /// [`SpawnCheck::model`] for a spawn, which names its model and thinking level (the schema requires both; see
+    /// [`SpawnCheck::shape`]).
+    async fn request(&self, runner: &Runner, spawn: &Spawn) -> std::result::Result<(), String> {
+        let (model, thinking) = Self::shape(spawn)?;
+        let agent = spawn
+            .req
+            .agent
+            .as_deref()
+            .and_then(|name| agents::find(runner.agents(), name).ok());
+        self.model(agent, model, Some(thinking), spawn.unlisted).await
+    }
+}
+
 impl SubagentTool {
     /// The tool, launching through `runner`. Children get the limits of their agent without a parent remainder.
     pub fn new(runner: Arc<Runner>) -> Self {
         Self {
             runner,
             remaining: None,
-            models: Arc::new(Vec::new),
-            approval: None,
+            check: SpawnCheck::default(),
         }
     }
 
@@ -362,43 +428,27 @@ impl SubagentTool {
         Self {
             runner,
             remaining: Some(remaining),
-            models: Arc::new(Vec::new),
-            approval: None,
+            check: SpawnCheck::default(),
         }
     }
 
-    /// The tool, checking a call's model against the host's catalogue: a model the metadata marks
-    /// `subagent: false` is rejected (see [`model_rejection`]), as is one an agent's `subagentModels` leaves out. The
-    /// list is read once and kept; a host whose catalogue can still change hands over [`SubagentTool::with_catalogue`]
-    /// instead.
+    /// The tool, checking each spawn's model against the models `read` returns at that spawn: a model the metadata marks
+    /// `subagent: false` is refused (see [`model_rejection`]), as is one an agent's `subagentModels` leaves out. A host
+    /// reads the model files there, so a mark changed after startup decides the next spawn, not the one the process
+    /// started with.
     #[must_use]
-    pub fn with_models(mut self, models: Vec<Model>) -> Self {
-        self.models = Arc::new(move || models.clone());
-        self
-    }
-
-    /// The tool, checking a call's model against `catalogue`, the host's live list: a refresh that lands after
-    /// startup (the start's own fetch, or Ctrl+R) replaces what this tool reads, so the child is judged by the list the
-    /// panel shows and not by the one the process started with.
-    #[must_use]
-    pub fn with_catalogue(mut self, catalogue: &Catalogue) -> Self {
-        let catalogue = Arc::clone(catalogue);
-        self.models = Arc::new(move || catalogue.read().unwrap_or_else(PoisonError::into_inner).clone());
+    pub fn with_model_reader(mut self, read: ModelReader) -> Self {
+        self.check.models = Some(read);
         self
     }
 
     /// The tool, letting a spawn run a catalogue model the operator has not marked for subagents once `approval` allows
-    /// it, for that spawn. The model stays in the schema's list of marked models; the call names it anyway. Without an
-    /// approval such a call is refused, as before. An agent's `subagentModels` still has to name the model.
+    /// it, for that spawn. The schema names no model, so the call names it anyway. Without an approval such a call is
+    /// refused, as before. An agent's `subagentModels` still has to name the model.
     #[must_use]
     pub fn with_model_approval(mut self, approval: Arc<dyn ModelApproval>) -> Self {
-        self.approval = Some(approval);
+        self.check.approval = Some(approval);
         self
-    }
-
-    /// The catalogue as it is now, for one call.
-    fn models(&self) -> Vec<Model> {
-        (self.models)()
     }
 
     async fn call(&self, args: Value, ctx: ToolContext) -> ToolOutcome {
@@ -484,16 +534,19 @@ impl SubagentTool {
                 "give a spawn's model as model (a marked model) or as unlisted_model, not both",
             ));
         }
-        let req = |s: Step| LaunchRequest {
-            agent: s.agent.or_else(|| args.agent.clone()),
-            task: s.task,
-            cwd: s.cwd.unwrap_or_else(|| cwd.clone()),
-            worktree: s.worktree.unwrap_or(args.worktree),
-            model: s.model.or(s.unlisted_model),
-            thinking: s.thinking,
-            budget: s.budget.map(limits_of),
+        let req = |s: Step| Spawn {
+            unlisted: s.model.is_none() && s.unlisted_model.is_some(),
+            req: LaunchRequest {
+                agent: s.agent.or_else(|| args.agent.clone()),
+                task: s.task,
+                cwd: s.cwd.unwrap_or_else(|| cwd.clone()),
+                worktree: s.worktree.unwrap_or(args.worktree),
+                model: s.model.or(s.unlisted_model),
+                thinking: s.thinking,
+                budget: s.budget.map(limits_of),
+            },
         };
-        let (reqs, chain): (Vec<LaunchRequest>, bool) = match (args.action, args.task, args.tasks, args.chain) {
+        let (reqs, chain): (Vec<Spawn>, bool) = match (args.action, args.task, args.tasks, args.chain) {
             (Some(action), ..) => {
                 return self
                     .action(action, args.id, args.message, args.budget, args.delta)
@@ -502,7 +555,8 @@ impl SubagentTool {
             (_, Some(task), ..) => {
                 let step = Step {
                     task,
-                    model: args.model.clone().or_else(|| args.unlisted_model.clone()),
+                    model: args.model.clone(),
+                    unlisted_model: args.unlisted_model.clone(),
                     thinking: args.thinking,
                     budget: args.budget,
                     ..Step::default()
@@ -521,40 +575,22 @@ impl SubagentTool {
 
     /// Checks the agents, reserves the spawns (all or nothing) and launches the first chain step or all runs. When a
     /// launch fails, the runs already launched are stopped and the unused spawns are released.
-    async fn launch(&self, mut reqs: Vec<LaunchRequest>, chain: bool) -> std::result::Result<Plan, ToolOutcome> {
-        for name in reqs.iter().filter_map(|r| r.agent.as_deref()) {
+    async fn launch(&self, mut reqs: Vec<Spawn>, chain: bool) -> std::result::Result<Plan, ToolOutcome> {
+        for name in reqs.iter().filter_map(|r| r.req.agent.as_deref()) {
             agents::find(self.runner.agents(), name)
                 .map_err(|_| done_err(unknown_agent(name, self.runner.agents())))?;
         }
-        let models = self.models();
+        // Every spawn's shape (its model and thinking level are named) is checked as the call starts: a malformed spawn
+        // refuses the call before any run starts. The marks are checked before any run starts too, for the call's spawns
+        // and for a chain's first step; an unmarked model is asked about only when the call would otherwise run. A chain's
+        // later steps read the marks as they launch (see `finish`): the marks may change while the steps before them run,
+        // and an operator is asked about each step once.
         for r in &reqs {
-            let def = r
-                .agent
-                .as_deref()
-                .and_then(|n| agents::find(self.runner.agents(), n).ok());
-            // A spawn names its own model and thinking level: an agent's `model:`/`thinking:` only documents its
-            // defaults and never decides for a call.
-            let Some(model) = r.model.as_deref() else {
-                return Err(done_err(format!(
-                    "model is required for a spawn; marked models: {}",
-                    capable_models(&models)
-                )));
-            };
-            let Some(thinking) = r.thinking else {
-                return Err(done_err(format!(
-                    "thinking is required for a spawn; levels: {}",
-                    level_names(&ThinkingLevel::ALL)
-                )));
-            };
-            // An unmarked model is asked about only when the call would otherwise run: the agent's list and the level
-            // are judged first, so the operator is not asked about a spawn that could not start anyway.
-            let unmarked = unmarked_model(&models, model).filter(|_| self.approval.is_some());
-            if let Some(reason) = model_rejection(&models, def, model, thinking, unmarked.is_some()) {
-                return Err(done_err(reason));
-            }
-            if let Some(id) = unmarked {
-                self.approve_unmarked(&id, &models).await?;
-            }
+            SpawnCheck::shape(r).map_err(done_err)?;
+        }
+        let at_call = if chain { 1 } else { reqs.len() };
+        for r in reqs.iter().take(at_call) {
+            self.check.request(&self.runner, r).await.map_err(done_err)?;
         }
         let n = count(reqs.len());
         self.runner.budget().reserve(n).map_err(|e| done_err(e.to_string()))?;
@@ -563,8 +599,9 @@ impl SubagentTool {
         // Each allocation is taken from what is left after the runs before it were launched (they are reserved as soon
         // as they are registered).
         let launch = reqs.into_iter().try_for_each(|r| {
-            let allocation = allocation_of(self.remaining.as_ref(), r.budget).map_err(crate::model::Error::Budget)?;
-            self.runner.launch_with(r, allocation).map(|id| launched.push(id))
+            let allocation =
+                allocation_of(self.remaining.as_ref(), r.req.budget).map_err(crate::model::Error::Budget)?;
+            self.runner.launch_with(r.req, allocation).map(|id| launched.push(id))
         });
         if let Err(e) = launch {
             for id in &launched {
@@ -579,19 +616,9 @@ impl SubagentTool {
             rest,
             chain,
             remaining: self.remaining.clone(),
+            check: self.check.clone(),
             on_abort: OnAbort::Suspend,
         })
-    }
-
-    /// The operator's answer for a spawn on the unmarked model `id` (see [`ModelApproval`]); `Err` is the spawn's refusal.
-    async fn approve_unmarked(&self, id: &str, models: &[Model]) -> std::result::Result<(), ToolOutcome> {
-        let Some(approval) = &self.approval else {
-            return Ok(());
-        };
-        if !approval.can_ask() {
-            return Err(done_err(unasked_refusal(id, models)));
-        }
-        approval.allow(id).await.map_err(done_err)
     }
 
     async fn action(
@@ -639,6 +666,15 @@ impl SubagentTool {
                 {
                     return Err(done_err(e));
                 }
+                // A revival starts a child on the model the run was launched with, which is checked as a spawn's is.
+                if let Some(model) = node.model.as_deref().filter(|_| r.revives(&id))
+                    && let Err(e) = self
+                        .check
+                        .model(agents::find(r.agents(), &node.agent).ok(), model, node.thinking, true)
+                        .await
+                {
+                    return Err(done_err(e));
+                }
                 let runner = Arc::clone(r);
                 let target = id.clone();
                 let send = Box::pin(async move { runner.reply(&target, &message).await.map_err(|e| e.to_string()) });
@@ -648,6 +684,7 @@ impl SubagentTool {
                     rest: Vec::new(),
                     chain: false,
                     remaining: None,
+                    check: self.check.clone(),
                     on_abort: OnAbort::Interrupt,
                 });
             }
@@ -803,18 +840,13 @@ fn names_twice<T>(model: Option<&T>, unlisted: Option<&T>) -> bool {
     model.is_some() && unlisted.is_some()
 }
 
-/// The `model` property of a spawn: an enum of the subagent-marked models when there are any (the model sees only
-/// those as options), else a plain string that the call refuses with the reason. The enum is what the lazy `use_tool`
-/// path validates arguments against, so a model it does not list goes in `unlisted_model` (see [`unlisted_property`]).
-fn model_property(marked: &[String]) -> Value {
-    let mut schema = json!({
+/// The `model` property of a spawn: a plain string, with no list of models. The schema is part of the cached prompt and
+/// must not change with the marks, so a spawn's model is checked when the spawn is made (see [`SpawnCheck::model`]).
+fn model_property() -> Value {
+    json!({
         "type": "string",
-        "description": "Model the run uses (provider/id), one of the models marked for subagents in this session; a model not marked goes in unlisted_model"
-    });
-    if !marked.is_empty() {
-        schema["enum"] = json!(marked);
-    }
-    schema
+        "description": "Model the run uses (provider/id); it must be marked for subagents, else the spawn is refused and the refusal names the marked models"
+    })
 }
 
 /// The `unlisted_model` property of a spawn: a catalogue model the operator has not marked for subagents. The operator
@@ -848,12 +880,7 @@ fn thinking_property() -> Value {
 
 impl Tool for SubagentTool {
     fn definition(&self) -> ToolDef {
-        // Read per call, so a mark changed in `/model` (Ctrl+D) shows in the next schema the model is sent.
-        let marked: Vec<String> = allowed_models(&self.models(), None)
-            .iter()
-            .map(|m| m.full_id())
-            .collect();
-        let model = model_property(&marked);
+        let model = model_property();
         let unlisted = unlisted_property();
         let thinking = thinking_property();
         // A spawn names its model by one of the two fields; the engine refuses a spawn that names neither.
@@ -1015,17 +1042,22 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
     let mut note = String::new();
     let mut unused = plan.rest.len();
     let remaining = plan.remaining;
-    for mut req in plan.rest {
+    for mut step in plan.rest {
         let Some(prev) = segments.last().filter(|s| s.status == RunStatus::Done) else {
             break;
         };
         if cancel.is_cancelled() {
             break;
         }
-        req.task = req.task.replace("{previous}", &prev.text);
-        let launched = allocation_of(remaining.as_ref(), req.budget)
+        step.req.task = step.req.task.replace("{previous}", &prev.text);
+        // The step's model is checked as the step launches: the marks may have changed while the steps before it ran.
+        if let Err(e) = plan.check.request(&runner, &step).await {
+            note = format!("Chain step {} of {steps} failed to launch: {e}", segments.len() + 1);
+            break;
+        }
+        let launched = allocation_of(remaining.as_ref(), step.req.budget)
             .map_err(crate::model::Error::Budget)
-            .and_then(|allocation| runner.launch_with(req, allocation));
+            .and_then(|allocation| runner.launch_with(step.req, allocation));
         match launched {
             Ok(id) => {
                 unused -= 1;
@@ -1229,6 +1261,7 @@ mod tests {
     use spidair_budget::{Commitments, Limits};
     use spidair_types::{ToolUpdates, blocks_text};
     use std::path::Path;
+    use std::sync::RwLock;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1264,6 +1297,21 @@ mod tests {
         }
     }
 
+    /// A reader that answers `models` at every read.
+    fn fixed(models: Vec<Model>) -> ModelReader {
+        Arc::new(move || -> std::result::Result<Vec<Model>, String> { Ok(models.clone()) })
+    }
+
+    /// A reader of a list the test changes after the tool is built, as the model files can be changed.
+    fn live(models: Vec<Model>) -> (Arc<RwLock<Vec<Model>>>, ModelReader) {
+        let list = Arc::new(RwLock::new(models));
+        let read = Arc::clone(&list);
+        (
+            list,
+            Arc::new(move || -> std::result::Result<Vec<Model>, String> { Ok(read.read().unwrap().clone()) }),
+        )
+    }
+
     /// The host's catalogue, with two marked models and one that is not (its metadata is silent).
     fn catalogue() -> Vec<Model> {
         vec![
@@ -1278,7 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn an_incapable_model_is_rejected_with_the_capable_ones() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
@@ -1322,32 +1370,29 @@ mod tests {
         );
     }
 
-    /// The pty path's check reads the host's live catalogue, not the list the process started with: a refresh that lands
-    /// after the tool was built (the start's own fetch, or Ctrl+R) decides what a call may name.
+    /// `model` is for a marked model: an unmarked one named there is refused with the marked models and is not put to the
+    /// operator, even when one could be asked. Only `unlisted_model` is put to the operator.
     #[tokio::test]
-    async fn a_catalogue_a_refresh_replaces_is_what_the_check_reads() {
+    async fn an_unmarked_model_named_as_model_is_refused_and_not_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let live = crate::tool::catalogue(vec![model("a", "only", Some(false))]);
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_catalogue(&live);
+        let asker = Asker::new(Ok(()));
+        let tool = SubagentTool::new(runner(dir.path(), 0))
+            .with_model_reader(fixed(catalogue()))
+            .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         let out = done(
             &tool,
-            json!({"task": "x", "thinking": "off", "model": "a/only"}),
+            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
             ctx(dir.path()),
         )
         .await;
-        assert!(out.is_error, "the list the start had refuses it: {}", text_of(&out));
-
-        // The refresh lands: models.dev lists the model as one a subagent may run, and adds one more.
-        *live.write().unwrap() = vec![model("a", "only", Some(true)), model("a", "fresh", Some(true))];
-        for ok in ["a/only", "a/fresh"] {
-            let out = done(
-                &tool,
-                json!({"model": "a/m", "task": "x", "thinking": "off", "model": ok}),
-                ctx(dir.path()),
-            )
-            .await;
-            assert!(!out.is_error, "{ok} after the refresh: {}", text_of(&out));
-        }
+        assert_eq!(
+            text(&out),
+            "model a/tiny is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
+        );
+        assert!(
+            asker.asked().is_empty(),
+            "a model named as model is not put to the operator"
+        );
     }
 
     /// A host with no screen: nobody can be asked, so `allow` must not be called.
@@ -1401,12 +1446,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let asker = Asker::new(Ok(()));
         let tool = SubagentTool::new(runner(dir.path(), 0))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         for _ in 0..2 {
             let out = done(
                 &tool,
-                json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+                json!({"task": "x", "thinking": "off", "unlisted_model": "a/tiny"}),
                 ctx(dir.path()),
             )
             .await;
@@ -1430,7 +1475,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let asker = Asker::new(Ok(()));
         let tool = SubagentTool::new(runner(dir.path(), 0))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         let out = done(
             &tool,
@@ -1453,25 +1498,6 @@ mod tests {
         assert_eq!(asker.asked().len(), 1, "a refused call asks nothing");
     }
 
-    /// The declared schema keeps `model`'s enum to the marked models, which is what the lazy `use_tool` path validates
-    /// against; a model the enum does not list goes in `unlisted_model`, a plain string. Each step of `tasks` and `chain`
-    /// names its model by one of the two.
-    #[test]
-    fn the_model_enum_stays_the_marked_models_and_unlisted_model_is_a_string() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
-        let params = tool.definition().parameters;
-        assert_eq!(params["properties"]["model"]["enum"], json!(["a/m", "b/big"]));
-        assert_eq!(params["properties"]["unlisted_model"]["type"], "string");
-        assert!(params["properties"]["unlisted_model"].get("enum").is_none());
-        let step = &params["properties"]["tasks"]["items"];
-        assert_eq!(
-            step["anyOf"],
-            json!([{"required": ["model"]}, {"required": ["unlisted_model"]}])
-        );
-        assert_eq!(step["properties"]["unlisted_model"]["type"], "string");
-    }
-
     /// The operator's refusal is the spawn's refusal: the model reads the operator's words, and no run is started.
     #[tokio::test]
     async fn a_refused_unmarked_model_starts_no_run() {
@@ -1480,11 +1506,11 @@ mod tests {
         let asker = Asker::new(Err(refusal.to_owned()));
         let run = runner(dir.path(), 0);
         let tool = SubagentTool::new(Arc::clone(&run))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         let out = done(
             &tool,
-            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+            json!({"task": "x", "thinking": "off", "unlisted_model": "a/tiny"}),
             ctx(dir.path()),
         )
         .await;
@@ -1500,11 +1526,11 @@ mod tests {
     async fn an_unmarked_model_nobody_can_ask_about_is_refused_with_the_marked_models() {
         let dir = tempfile::tempdir().unwrap();
         let tool = SubagentTool::new(runner(dir.path(), 0))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::new(NoOperator));
         let out = done(
             &tool,
-            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+            json!({"task": "x", "thinking": "off", "unlisted_model": "a/tiny"}),
             ctx(dir.path()),
         )
         .await;
@@ -1518,7 +1544,7 @@ mod tests {
     #[tokio::test]
     async fn without_an_approval_an_unmarked_model_is_refused_without_a_question() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
@@ -1539,7 +1565,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let asker = Asker::new(Ok(()));
         let tool = SubagentTool::new(runner(dir.path(), 0))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         let out = done(
             &tool,
@@ -1573,11 +1599,11 @@ mod tests {
         .unwrap();
         let asker = Asker::new(Ok(()));
         let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![picky]))
-            .with_models(catalogue())
+            .with_model_reader(fixed(catalogue()))
             .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
         let out = done(
             &tool,
-            json!({"task": "x", "agent": "picky", "thinking": "off", "model": "a/tiny"}),
+            json!({"task": "x", "agent": "picky", "thinking": "off", "unlisted_model": "a/tiny"}),
             ctx(dir.path()),
         )
         .await;
@@ -1600,7 +1626,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picky.subagent_models, Some(vec!["b/big".to_owned()]));
-        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![picky])).with_models(catalogue());
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![picky])).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"task": "x", "agent": "picky", "thinking": "off", "model": "a/m"}),
@@ -1626,7 +1652,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![bare])).with_models(catalogue());
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![bare])).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"task": "x", "agent": "bare", "thinking": "off", "model": "b/big"}),
@@ -1640,7 +1666,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![none])).with_models(catalogue());
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![none])).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"task": "x", "agent": "none", "thinking": "off", "model": "b/big"}),
@@ -1657,7 +1683,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![own])).with_models(catalogue());
+        let tool = SubagentTool::new(runner_with(dir.path(), 0, vec![own])).with_model_reader(fixed(catalogue()));
         // The call's model wins: the agent's `model: a/tiny` documents a default and is not checked for this call.
         let out = done(
             &tool,
@@ -1698,10 +1724,10 @@ mod tests {
     #[tokio::test]
     async fn a_spawn_without_model_or_thinking_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(&tool, json!({"task": "x", "thinking": "off"}), ctx(dir.path())).await;
         assert!(out.is_error);
-        assert_eq!(text(&out), "model is required for a spawn; marked models: a/m, b/big");
+        assert_eq!(text(&out), "model is required for a spawn");
         let out = done(&tool, json!({"task": "x", "model": "a/m"}), ctx(dir.path())).await;
         assert!(out.is_error);
         assert_eq!(
@@ -1740,7 +1766,7 @@ mod tests {
     #[tokio::test]
     async fn a_spawn_records_the_model_and_thinking_it_runs_with() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello"}),
@@ -1753,23 +1779,44 @@ mod tests {
         assert_eq!(run["thinking"], json!("off"));
     }
 
-    /// The `model` of a spawn is an enum of the marked models, on the call and on each `tasks` and `chain` entry; a
-    /// mark changed in `/model` (the catalogue the tool reads) shows in the next schema. `thinking` is the engine's
-    /// levels. With none marked the enum is left out, and the call is refused with the reason.
+    /// The `model` of a spawn is a plain string: the schema names no model, so it is the same whatever the marks are (it is
+    /// part of the cached prompt). `unlisted_model` stays a string too, and each `tasks` and `chain` step names its model
+    /// by one of the two.
     #[test]
-    fn the_spawn_schema_offers_only_the_marked_models() {
-        let live = crate::tool::catalogue(catalogue());
-        let tool = SubagentTool::new(runner(Path::new("/w"), 0)).with_catalogue(&live);
-        let params = tool.definition().parameters;
-        let marked = json!(["a/m", "b/big"]);
-        assert_eq!(params["properties"]["model"]["enum"], marked);
+    fn the_spawn_schema_names_no_model_and_is_the_same_for_any_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, reader) = live(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(reader);
+        let before = tool.definition();
+        *list.write().unwrap() = vec![model("a", "tiny", Some(true)), model("b", "big", Some(false))];
+        let after = tool.definition();
+        assert_eq!(before.description, after.description);
+        assert_eq!(before.parameters, after.parameters);
+        let params = &before.parameters;
+        let model_schema = json!({
+            "type": "string",
+            "description": "Model the run uses (provider/id); it must be marked for subagents, else the spawn is refused and the refusal names the marked models"
+        });
+        assert_eq!(params["properties"]["model"], model_schema);
         assert_eq!(
-            params["properties"]["tasks"]["items"]["properties"]["model"]["enum"],
-            marked
+            params["properties"]["tasks"]["items"]["properties"]["model"],
+            model_schema
         );
         assert_eq!(
-            params["properties"]["chain"]["items"]["properties"]["model"]["enum"],
-            marked
+            params["properties"]["chain"]["items"]["properties"]["model"],
+            model_schema
+        );
+        let text = params.to_string();
+        assert!(
+            !["a/m", "a/tiny", "b/big"].iter().any(|id| text.contains(id)),
+            "no marked id is in the schema: {params}"
+        );
+        assert_eq!(params["properties"]["unlisted_model"]["type"], "string");
+        assert!(params["properties"]["unlisted_model"].get("enum").is_none());
+        let step = &params["properties"]["tasks"]["items"];
+        assert_eq!(
+            step["anyOf"],
+            json!([{"required": ["model"]}, {"required": ["unlisted_model"]}])
         );
         assert_eq!(
             params["properties"]["thinking"]["enum"],
@@ -1783,13 +1830,211 @@ mod tests {
             params["properties"]["chain"]["items"]["required"],
             json!(["task", "thinking"])
         );
-        // `/model` Ctrl+D marks the tiny model and unmarks `b/big`: the next schema follows.
-        *live.write().unwrap() = vec![model("a", "tiny", Some(true)), model("b", "big", Some(false))];
-        let params = tool.definition().parameters;
-        assert_eq!(params["properties"]["model"]["enum"], json!(["a/tiny"]));
-        *live.write().unwrap() = vec![model("a", "tiny", None)];
-        let params = tool.definition().parameters;
-        assert!(params["properties"]["model"].get("enum").is_none(), "{params}");
+    }
+
+    /// A model unmarked after the tool was built is refused at the next spawn, which reads the model files again; the
+    /// refusal names the models marked now, and no run starts.
+    #[tokio::test]
+    async fn a_model_unmarked_after_startup_is_refused_with_the_marked_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, reader) = live(catalogue());
+        let run = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&run)).with_model_reader(reader);
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/m"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        // The operator unmarks `a/m` (in models.json, or with Ctrl+D in `/model`) after the engine started.
+        list.write().unwrap()[0] = model("a", "m", Some(false));
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/m"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "model a/m is not marked [sub], so it cannot run a subagent; marked: b/big"
+        );
+        assert_eq!(run.registry().snapshot().len(), 1, "the refused spawn started no run");
+    }
+
+    /// With no model marked (models.json reads as an empty list), every spawn is refused with how to mark one, and
+    /// nobody is asked: the spawn does not run on a model the marks do not know.
+    #[tokio::test]
+    async fn an_empty_models_list_refuses_every_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let asker = Asker::new(Ok(()));
+        let run = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&run))
+            .with_model_reader(fixed(Vec::new()))
+            .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
+        let refusal = "no subagent models are marked (models.json has none); mark one with Ctrl+D in /model";
+        for args in [
+            json!({"task": "x", "thinking": "off", "model": "a/m"}),
+            json!({"task": "x", "thinking": "off", "unlisted_model": "a/tiny"}),
+        ] {
+            let out = done(&tool, args, ctx(dir.path())).await;
+            assert!(out.is_error);
+            assert_eq!(text(&out), refusal);
+        }
+        assert!(
+            asker.asked().is_empty(),
+            "nobody is asked about a model when none is marked"
+        );
+        assert!(run.registry().snapshot().is_empty(), "no run was started");
+    }
+
+    /// A model marked after the tool was built is accepted at the next spawn, without a restart.
+    #[tokio::test]
+    async fn a_model_marked_after_startup_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, reader) = live(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(reader);
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error, "not marked yet: {}", text(&out));
+        list.write().unwrap()[1] = model("a", "tiny", Some(true));
+        let out = done(
+            &tool,
+            json!({"task": "x", "thinking": "off", "model": "a/tiny"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+    }
+
+    /// A chain whose later step names no thinking level is refused as the call starts: its first step starts no run.
+    #[tokio::test]
+    async fn a_malformed_chain_step_starts_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&run)).with_model_reader(fixed(catalogue()));
+        let out = done(
+            &tool,
+            json!({"chain": [{"task": "a", "model": "a/m", "thinking": "off"}, {"task": "b {previous}", "model": "a/m"}]}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(
+            text(&out).starts_with("thinking is required for a spawn"),
+            "{}",
+            text(&out)
+        );
+        assert!(run.registry().snapshot().is_empty(), "the first step did not start");
+    }
+
+    /// A chain step named by `unlisted_model` is put to the operator once, as it launches: the call does not ask for it too.
+    #[tokio::test]
+    async fn a_chain_step_unlisted_model_is_asked_once_at_its_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let asker = Asker::new(Ok(()));
+        let tool = SubagentTool::new(runner(dir.path(), 0))
+            .with_model_reader(fixed(catalogue()))
+            .with_model_approval(Arc::clone(&asker) as Arc<dyn ModelApproval>);
+        let out = done(
+            &tool,
+            json!({"chain": [
+                {"model": "a/m", "thinking": "off", "task": "first"},
+                {"unlisted_model": "a/tiny", "thinking": "off", "task": "second {previous}"}
+            ]}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        assert_eq!(asker.asked(), ["a/tiny"]);
+    }
+
+    /// Each chain step is checked as it launches: step 1 when the call starts, step 2 when it launches. The marks changed
+    /// in between, so step 2 is unmarked by then: the chain stops there and step 2 starts no run. The call asks no model
+    /// question for step 2 at the call, so the operator is asked about each step once (in `finish`).
+    #[tokio::test]
+    async fn a_chain_step_is_checked_when_it_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = runner(dir.path(), 0);
+        // The reads: step 1 at the call (marked), then step 2 as it launches (unmarked).
+        let reads = AtomicU32::new(0);
+        let read: ModelReader = Arc::new(move || -> std::result::Result<Vec<Model>, String> {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![model("a", "m", Some(n < 1))])
+        });
+        let tool = SubagentTool::new(Arc::clone(&run)).with_model_reader(read);
+        let out = done(
+            &tool,
+            json!({"chain": [
+                {"model": "a/m", "thinking": "off", "task": "first"},
+                {"model": "a/m", "thinking": "off", "task": "second {previous}"}
+            ]}),
+            ctx(dir.path()),
+        )
+        .await;
+        let t = text(&out);
+        assert!(
+            t.contains("Chain step 2 of 2 failed to launch: model a/m is not marked [sub]"),
+            "{t}"
+        );
+        assert_eq!(runs(&out).len(), 1, "only step 1 ran: {t}");
+    }
+
+    /// Parallel tasks are each checked before any of them starts: one unmarked model refuses the whole call.
+    #[tokio::test]
+    async fn a_parallel_spawn_on_an_unmarked_model_starts_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&run)).with_model_reader(fixed(catalogue()));
+        let out = done(
+            &tool,
+            json!({"tasks": [
+                {"model": "a/m", "thinking": "off", "task": "one"},
+                {"model": "a/tiny", "thinking": "off", "task": "two"}
+            ]}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "model a/tiny is not marked [sub], so it cannot run a subagent; marked: a/m, b/big"
+        );
+        assert!(run.registry().snapshot().is_empty(), "no run was started");
+    }
+
+    /// A reply that revives a finished run starts a child on the run's model, which is checked as a spawn's is: unmarked
+    /// since the run started, the revival is refused and the run stays finished.
+    #[tokio::test]
+    async fn a_reply_that_revives_a_run_on_an_unmarked_model_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, reader) = live(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(reader);
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(!out.is_error, "{}", text(&out));
+        let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        list.write().unwrap()[0] = model("a", "m", Some(false));
+        let out = done(
+            &tool,
+            json!({"action": "reply", "id": id, "message": "again"}),
+            ctx(dir.path()),
+        )
+        .await;
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "model a/m is not marked [sub], so it cannot run a subagent; marked: b/big"
+        );
     }
 
     /// A level the model does not support is refused, and the refusal lists the levels the model supports: a
@@ -1807,7 +2052,7 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(vec![reasoning]);
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(vec![reasoning]));
         let out = done(
             &tool,
             json!({"model": "a/think", "thinking": "medium", "task": "x"}),
@@ -1827,7 +2072,7 @@ mod tests {
         .await;
         assert!(!out.is_error, "{}", text_of(&out));
         // A model that does not reason has only `off`.
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "high", "task": "x"}),
@@ -1841,11 +2086,11 @@ mod tests {
     }
 
     /// The model is judged for the child that will run on it: an id the catalogue does not list is refused as one not
-    /// marked, and a host with no catalogue judges nothing (no metadata to judge by).
+    /// marked. A spawn with no model reader has no marks to judge by, so it is refused too.
     #[tokio::test]
     async fn an_unlisted_model_is_refused_as_unmarked() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0)).with_models(catalogue());
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "nowhere/x", "thinking": "off", "task": "x"}),
@@ -1863,7 +2108,11 @@ mod tests {
             ctx(dir.path()),
         )
         .await;
-        assert!(!out.is_error, "{}", text_of(&out));
+        assert!(out.is_error);
+        assert_eq!(
+            text(&out),
+            "no subagent marks available, so the model cannot be checked"
+        );
     }
 
     fn ctx(dir: &Path) -> ToolContext {
@@ -1938,7 +2187,7 @@ mod tests {
     #[tokio::test]
     async fn argument_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         for (args, want) in [
             (json!({}), "exactly one"),
             (
@@ -1987,7 +2236,7 @@ mod tests {
         // call is the one without them, and it runs (a Haiku session's `action: null` was refused). The two plain
         // booleans (`async`, `worktree`) read null only through the engine, which drops the nulls before any tool runs.
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({
@@ -2014,7 +2263,7 @@ mod tests {
     #[tokio::test]
     async fn single_foreground_streams_progress() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let (updates, mut rx) = ToolUpdates::channel();
         let c = ToolContext {
             updates,
@@ -2052,8 +2301,8 @@ mod tests {
     #[tokio::test]
     async fn parallel_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
-        let args = json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "one"}, {"task": "fail", "agent": "worker", "thinking": "off", "model": "a/b"}]});
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
+        let args = json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "one"}, {"task": "fail", "agent": "worker", "thinking": "off", "model": "a/m"}]});
         let out = done(&tool, args, ctx(dir.path())).await;
         assert_eq!(runs(&out).len(), 2);
         let t = text(&out);
@@ -2068,7 +2317,7 @@ mod tests {
     async fn chain_passes_previous_and_stops_at_failure() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"chain": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b {previous}"}]}),
@@ -2097,7 +2346,7 @@ mod tests {
     async fn launch_by_name_delegate_and_unknown_lists_valid_names() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let ToolOutcome::Pending(job) = call(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "delegate", "async": true}),
@@ -2130,7 +2379,7 @@ mod tests {
     async fn async_job_result_and_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let ToolOutcome::Pending(job) = call(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello", "async": true}),
@@ -2165,7 +2414,7 @@ mod tests {
     #[tokio::test]
     async fn question_then_reply() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "ask"}),
@@ -2201,7 +2450,7 @@ mod tests {
     #[tokio::test]
     async fn reply_on_a_finished_run_revives_it_and_returns_its_result() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = SubagentTool::new(runner(dir.path(), 0));
+        let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
@@ -2221,7 +2470,7 @@ mod tests {
 
     /// The `action=list` text of a tool whose runner sits at spawn depth `depth`.
     async fn list_at(runner: Arc<Runner>, dir: &Path) -> String {
-        let tool = SubagentTool::new(runner);
+        let tool = SubagentTool::new(runner).with_model_reader(fixed(catalogue()));
         text(&done(&tool, json!({"action": "list"}), ctx(dir)).await)
     }
 
@@ -2278,7 +2527,7 @@ mod tests {
     async fn actions() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let c = || ctx(dir.path());
         assert_eq!(text(&done(&tool, json!({"action": "status"}), c()).await), "No runs.");
         let list = text(&done(&tool, json!({"action": "list"}), c()).await);
@@ -2347,7 +2596,7 @@ mod tests {
                 ..Limits::NONE
             }
         });
-        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining);
+        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello", "agent": "worker"}),
@@ -2380,7 +2629,7 @@ mod tests {
             max_tokens: Some(1000 - pool.get().tokens),
             ..Limits::NONE
         });
-        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining);
+        let tool = SubagentTool::with_budget(Arc::clone(&r), remaining).with_model_reader(fixed(catalogue()));
         let spawn = json!({"agent": "lead", "task": "budget", "model": "a/m", "thinking": "off",
                            "budget": {"tokens": 200}});
         let out = done(&tool, spawn, ctx(dir.path())).await;
@@ -2439,7 +2688,7 @@ mod tests {
     async fn budget_refuses_all_or_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 1);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(&tool, json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b"}]}), ctx(dir.path())).await;
         assert!(out.is_error);
         assert!(text(&out).contains("session spawn cap 1 reached"), "{}", text(&out));
@@ -2451,7 +2700,7 @@ mod tests {
     async fn foreground_cancel_suspends_the_runs() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let c = ctx(dir.path());
         let cancel = c.cancel.clone();
         let mut rx = r.registry().subscribe();
@@ -2501,7 +2750,7 @@ mod tests {
             0,
             None,
         );
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "ask"}),
@@ -2554,7 +2803,7 @@ mod tests {
     async fn interrupting_a_reply_keeps_its_child_resumable() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "ask"}),
@@ -2583,7 +2832,7 @@ mod tests {
         );
 
         // The child is still there: a further reply continues its session.
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
             json!({"action": "reply", "id": id, "message": "again"}),
@@ -2597,7 +2846,7 @@ mod tests {
     async fn launch_failure_releases_spawns() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r));
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let runs_dir = dir.path().join("runs");
         std::fs::write(&runs_dir, "not a dir").unwrap();
         let out = done(&tool, json!({"tasks": [{"model": "a/m", "thinking": "off", "task": "a"}, {"model": "a/m", "thinking": "off", "task": "b"}]}), ctx(dir.path())).await;
@@ -2637,7 +2886,7 @@ mod tests {
     async fn a_queued_steer_detaches_a_synchronous_call() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r)).with_models(catalogue());
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let (steering, flag) = tokio::sync::watch::channel(false);
         let (updates, _partials) = ToolUpdates::channel();
         let c = ToolContext {

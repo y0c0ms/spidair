@@ -5,10 +5,10 @@ expression: buf
 Buffer {
     area: Rect { x: 0, y: 0, width: 60, height: 4 },
     content: [
-        "╭─ model-x › ~/src/spidair › ⎇ main ───────────────────────╮",
+        "╭─ model-x | ~/src/spidair | ⎇ main ───────────────────────╮",
         "│  hello framed editor, with some text that wraps          │",
         "│  second line                                             │",
-        "╰─ $0.01 › ctx 12% › 漢字 tokens ──────────────────────────╯", // hidden by multi-width symbols: [(22, " "), (24, " ")]
+        "╰─ $0.01 | ctx 12% | 漢字 tokens ──────────────────────────╯", // hidden by multi-width symbols: [(22, " "), (24, " ")]
     ],
     styles: [
         x: 0, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,

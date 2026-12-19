@@ -12,16 +12,16 @@
           "type": "thinking_level_change"
         },
         {
+          "thinkingLevel": "high",
+          "type": "thinking_level_change"
+        },
+        {
           "role": "user",
           "type": "message"
         },
         {
           "role": "assistant",
           "type": "message"
-        },
-        {
-          "thinkingLevel": "high",
-          "type": "thinking_level_change"
         },
         {
           "modelId": "parity-plain",
@@ -56,11 +56,11 @@
         "success": true
       },
       {
-        "command": "prompt",
+        "command": "set_thinking_level",
         "success": true
       },
       {
-        "command": "set_thinking_level",
+        "command": "prompt",
         "success": true
       },
       {

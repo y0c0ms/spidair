@@ -14,6 +14,7 @@ use ratatui::style::{Color, Style};
 use ratatui::{Frame, Terminal};
 use spidair_anim::FRAME_CAP;
 use spidair_tui::app::{App, UiRequest};
+use spidair_tui::boot::glyph::GlyphTier;
 use spidair_tui::boot::player::{Boot, Outcome, SPIDAIR, Surface, enabled, play};
 use spidair_tui::boot::pose::{self, Pose};
 use spidair_tui::boot::scene;
@@ -45,7 +46,7 @@ fn stub_pose(t_ms: f64, _rows: u16) -> Pose {
     }
 }
 
-fn stub_paint(buf: &mut Buffer, pose: &Pose, _theme: &Theme) -> u16 {
+fn stub_paint(buf: &mut Buffer, pose: &Pose, _theme: &Theme, _art: GlyphTier) -> u16 {
     buf.set_string(0, 0, "*", Style::default());
     buf.set_string(0, 1, "*", Style::default());
     stub_rows(pose.sheet, buf.area.height)
@@ -61,6 +62,7 @@ const STUB: Boot = Boot {
     pose_at: stub_pose,
     paint: stub_paint,
     rows: stub_rows,
+    art: GlyphTier::Nerd,
 };
 
 /// The app's base screen: "UI" in the top-left cell.
@@ -400,7 +402,7 @@ fn base_rows_follow_the_edge_row() {
             0
         } else {
             let mut scene = Buffer::empty(Rect::new(0, 0, W, H));
-            scene::paint(&mut scene, &pose, &theme)
+            scene::paint(&mut scene, &pose, &theme, GlyphTier::Nerd)
         };
         if n == 0 || n == H {
             continue;
@@ -437,13 +439,13 @@ const CLIMB_FIXED_ENV: Boot = Boot {
     ..SPIDAIR
 };
 
-fn fixed_env_paint(buf: &mut Buffer, pose: &Pose, theme: &Theme) -> u16 {
+fn fixed_env_paint(buf: &mut Buffer, pose: &Pose, theme: &Theme, _art: GlyphTier) -> u16 {
     let env = |key: &str| match key {
         "COLORTERM" => Some("truecolor".to_owned()),
         "SPIDAIR_GLYPHS" => Some("quadrant".to_owned()),
         _ => None,
     };
-    scene::paint_with(buf, pose, theme, &env)
+    scene::paint_with(buf, pose, theme, &env, GlyphTier::Nerd)
 }
 
 #[test]
@@ -593,9 +595,9 @@ fn no_cells_outside_the_spider_thread_sheet_and_label_during_the_drop() {
         // The spider and its thread: the scene without the sheet. The sheet strip: the scene with the spider moved
         // off the screen.
         let mut body = Buffer::empty(Rect::new(0, 0, W, H));
-        fixed_env_paint(&mut body, &Pose { sheet: None, ..at }, &theme);
+        fixed_env_paint(&mut body, &Pose { sheet: None, ..at }, &theme, GlyphTier::Nerd);
         let mut strip = Buffer::empty(Rect::new(0, 0, W, H));
-        fixed_env_paint(&mut strip, &Pose { sy: -1000.0, ..at }, &theme);
+        fixed_env_paint(&mut strip, &Pose { sy: -1000.0, ..at }, &theme, GlyphTier::Nerd);
         for (i, cell) in d.buffer.content.iter().enumerate() {
             if !inked(cell) {
                 continue;

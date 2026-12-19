@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod branch;
+mod cache_retention;
 mod context;
 mod entry;
 mod inbox;
@@ -43,8 +44,9 @@ pub use inbox::{
 pub use lock::{Claim, claim, remove_lock_file};
 pub use saver::{EventSource, Identity, Saver, SaverHandle, SharedSession, save_event, save_history};
 pub use session::{
-    DETACHED_MESSAGE, NewCompaction, OPEN_ELSEWHERE_MESSAGE, PathReader, Session, SessionInfo, default_session_dir,
-    entries_loaded_on_this_thread, replace_session_file, write_new_file,
+    DETACHED_MESSAGE, LoadObserver, NewCompaction, OPEN_ELSEWHERE_MESSAGE, PathReader, Session, SessionInfo,
+    check_opens, default_session_dir, entries_loaded_on_this_thread, replace_session_file, with_load_progress,
+    write_new_file,
 };
 pub use session_id::new_session_id;
 pub use stats::SessionStats;

@@ -10,11 +10,11 @@ use spidair_tui::app::UiRequest;
 use spidair_types::{Message, Model};
 use tokio::sync::oneshot;
 
+use super::predicted_bust;
 use super::{Controls, lock_state};
 use crate::cache_notice::ask_after_idle_enabled;
 use crate::config::Env;
 use crate::ext_host::log_line;
-use crate::setup::long_cache_retention;
 
 /// The answers of the question, in the order the dialog shows them.
 const CHOICES: [&str; 3] = [
@@ -118,11 +118,14 @@ fn away_on(controls: &Controls) -> bool {
 /// Runs the cache question before `text` is sent. `false` when the operator cancelled: the prompt goes back to the
 /// editor and is not sent. A compaction chosen here runs before the send.
 pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
+    if !predicted_bust::before_resumed_prompt(controls, text).await {
+        return false;
+    }
     let Some((timestamp, context_tokens)) = last_response(&controls.agent.messages()) else {
         return true;
     };
     let model: Model = controls.agent.config().model.clone();
-    let long_retention = long_cache_retention(&controls.agent_dir);
+    let long_retention = controls.long_retention();
     let ttl = cache_ttl(long_retention);
     let idle = Duration::from_millis(now_ms().saturating_sub(timestamp));
     let asked = lock_state(&controls.state).idle_asked == Some(timestamp);
@@ -150,7 +153,7 @@ pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
             lock_state(&controls.state).idle_asked = Some(timestamp);
             let cost = rewrite_cost(&model, context_tokens, long_retention);
             let question = expiry_question(idle, ttl, context_tokens, cost);
-            match ask(controls, question).await {
+            match ask(controls, question, &CHOICES).await {
                 Some(0) => true,
                 Some(1) if controls.compact().await => true,
                 // Cancel, Esc, or a compaction that failed: the prompt stays in the editor, nothing is sent.
@@ -163,14 +166,14 @@ pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
     }
 }
 
-/// The dialog's answer: the index of the chosen line, `None` when it was cancelled (Esc).
-async fn ask(controls: &Controls, question: String) -> Option<usize> {
+/// The dialog's answer to `question` with `choices`: the index of the chosen line, `None` when it was cancelled (Esc).
+pub(super) async fn ask(controls: &Controls, question: String, choices: &[&str]) -> Option<usize> {
     let (reply, answer) = oneshot::channel();
     controls
         .ui
         .send(UiRequest::Select {
             title: question,
-            items: CHOICES.iter().map(|c| (*c).to_owned()).collect(),
+            items: choices.iter().map(|c| (*c).to_owned()).collect(),
             reply,
         })
         .ok()?;

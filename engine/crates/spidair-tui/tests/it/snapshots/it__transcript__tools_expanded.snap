@@ -3,7 +3,7 @@ source: crates/spidair-tui/tests/it/transcript.rs
 expression: expanded
 ---
 
- ╭─ ● bash  $ seq 20 ──────────────────────────────────────────────────────────╮
+ ╭─ • bash  $ seq 20 ──────────────────────────────────────────────────────────╮
  │ line 1                                                                      │
  │ line 2                                                                      │
  │ line 3                                                                      │

@@ -4,13 +4,13 @@ expression: "screen(&mut t, 80, 60)"
 ---
 
 
- ❯ Create a file hello.txt in the current directory containing exactly the word
- hi, then print its content with a command.
+ │ Create a file hello.txt in the current directory containing exactly the word
+ │ hi, then print its content with a command.
 
 
  · thought · The user wants me to create a file hello.txt in current… · ctrl+t
 
- ╭─ ● bash  $ printf 'hi' > hello.txt && cat hello.txt ────────────────────────╮
+ ╭─ • bash  $ printf 'hi' > hello.txt && cat hello.txt ────────────────────────╮
  │ hi                                                                          │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 

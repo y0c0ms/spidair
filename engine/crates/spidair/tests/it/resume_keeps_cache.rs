@@ -266,6 +266,22 @@ fn as_this_build_offers_it(mut request: Value) -> Value {
     request
 }
 
+/// `request` as the machine-neutral comparison sees it, with its operator rules section removed from the system prompt. The
+/// section must appear once: it is the one change this build makes to the prompt, checked on its own.
+fn neutral_without_operator_rules(request: &Value) -> Value {
+    let mut neutral = machine_neutral(request);
+    let system = neutral["system"][0]["text"].as_str().unwrap().to_owned();
+    assert_eq!(
+        system.matches("<operator_rules>").count(),
+        1,
+        "the operator rules appear once"
+    );
+    let start = system.find("<operator_rules>\n").unwrap();
+    let end = system.find("</operator_rules>\n\n").unwrap() + "</operator_rules>\n\n".len();
+    neutral["system"][0]["text"] = Value::String(format!("{}{}", &system[..start], &system[end..]));
+    neutral
+}
+
 #[tokio::test]
 async fn a_session_written_by_origin_main_keeps_its_prefix() {
     // The fixture is a session file and the last request that origin/main's build (7b3a9a5f, before this change) sent for
@@ -290,8 +306,8 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         saved = replace_in_strings(&saved, was, now);
     }
     let saved = as_this_build_offers_it(machine_neutral(&saved));
-    let first = machine_neutral(&requests[0]);
-    let first = &first;
+    // A session written before the operator rules gets them once, at this first request (see the change record).
+    let first = neutral_without_operator_rules(&requests[0]);
     assert_eq!(
         without_cache_control(&first["system"]),
         without_cache_control(&saved["system"]),
@@ -349,11 +365,32 @@ async fn a_session_written_by_origin_main_keeps_its_prefix() {
         messages.len() > saved_messages.len(),
         "the resumed request adds the new prompt"
     );
-    for (index, (old, new)) in saved_messages.iter().zip(messages).enumerate() {
-        assert_eq!(
-            without_cache_control(old),
-            without_cache_control(new),
-            "message {index} of origin/main's last request"
-        );
-    }
+    assert_mid_convo_upgrade(&first, saved_messages, messages);
+}
+
+/// The first request of a saved conversation sent by a build with the fixed effort, resumed by this build, on a model that
+/// takes mid-conversation effort (Haiku 5.5 here). The request changes once, on purpose (docs/engine/changes/2026-12-17-
+/// mid-convo-effort.md): the top-level effort becomes the constant `low`, and the reply made at medium gets its effort
+/// marker. The saved conversation is kept after it.
+fn assert_mid_convo_upgrade(first: &Value, saved_messages: &[Value], messages: &[Value]) {
+    assert_eq!(
+        first["output_config"],
+        json!({"effort": "low"}),
+        "the constant top-level effort"
+    );
+    assert_eq!(
+        without_cache_control(&saved_messages[0]),
+        without_cache_control(&messages[0]),
+        "message 0 of origin/main's last request"
+    );
+    assert_eq!(
+        messages[1],
+        json!({"role": "system", "content": [], "output_config": {"effort": "medium"}}),
+        "the reply made at medium is marked before it"
+    );
+    assert_eq!(
+        without_cache_control(&saved_messages[1]),
+        without_cache_control(&messages[2]),
+        "message 1 of origin/main's last request"
+    );
 }

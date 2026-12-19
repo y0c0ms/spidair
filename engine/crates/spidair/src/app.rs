@@ -180,6 +180,10 @@ async fn expiry(deadline: Option<Instant>) {
 impl App {
     /// Reads the config, builds the agent and its session, and starts the line and print modes on them. `extra` are the
     /// user extensions (none in `spidair`; the generated binary passes its own).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "startup assembly (config, agent, tools, extensions, then the print or line mode); each part needs the ones before it"
+    )]
     pub(crate) async fn start(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<Self> {
         let cwd = std::env::current_dir()?;
         let env = Env::process();
@@ -188,6 +192,7 @@ impl App {
         config.discover_models().await;
         register_llama_swap(&mut config, &env).await;
         crate::external_host::register_external(&mut config, &env).await;
+        let config = Arc::new(config);
         let wait_limit = print_wait_limit(&env)?;
         let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
         let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
@@ -196,6 +201,7 @@ impl App {
         // The extensions run after the approval gate, checkpoints and command guard, in front of the user hooks (see
         // `wiring`).
         let mut ext = None;
+        let away = approver.away_latch();
         let Built {
             agent,
             session,
@@ -213,6 +219,7 @@ impl App {
             approver.clone(),
             |guard| {
                 let host = Arc::new(ExtHost::from_settings(guard, config.dir().path(), extra)?);
+                host.set_away_latch(&away);
                 ext = Some(host.clone());
                 Ok((host.clone() as Arc<dyn ToolHook>, host.tools()))
             },
@@ -226,7 +233,7 @@ impl App {
                 notify: Some(stderr_notifier()),
             },
         )?;
-        subagents::serve_session(runner.as_ref(), session.as_ref(), &agent);
+        subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);

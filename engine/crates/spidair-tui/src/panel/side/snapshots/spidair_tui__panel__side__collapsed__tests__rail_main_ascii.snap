@@ -2,28 +2,28 @@
 source: crates/spidair-tui/src/panel/side/collapsed.rs
 expression: "snapshot_with(mode, 12, &main, current)"
 ---
-│<<  
-│@  2
-│<> •
-│#   
-│/  +
-│[x] 
-│    
-│    
-│    
-│*   
-│F  ●
-│@   
+│<< 
+│A 2
+│D •
+│B  
+│F +
+│T  
+│   
+│   
+│   
+│*  
+│F *
+│@  
 --
-     
- ^^^^
-     
-     
-     
-     
-     
-     
-     
-     
-     
- ^^^^
+    
+ ^^^
+    
+    
+    
+    
+    
+    
+    
+    
+    
+ ^^^

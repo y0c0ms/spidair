@@ -1,12 +1,14 @@
-//! The welcome screen: snapshots at four sizes with the placeholder and with realistic data, the text it must show, the
-//! spider area it hands out, and that nothing panics at tiny sizes.
+//! The welcome screen: snapshots at four sizes with the placeholder and with realistic data, in the nerd tier and, without
+//! the mascot, in the unicode and ascii tiers; the text it must show, the spider area it hands out, and that nothing
+//! panics at tiny sizes.
 
 use std::cell::Cell;
 
 use insta::assert_snapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use spidair_boot::welcome::{height_for, render};
+use spidair_boot::glyph::GlyphTier;
+use spidair_boot::welcome::{height_for, height_for_with, render, render_with};
 use spidair_boot::welcome_data::{
     Recent, TodoItem, UsageSlot, WelcomeData, WelcomeInfo, WelcomeProvider, WelcomeSession, WelcomeTodo, WelcomeUsage,
     load, placeholder,
@@ -106,6 +108,13 @@ fn painted(cols: u16, rows: u16, data: &WelcomeData) -> Buffer {
     buf
 }
 
+/// [`painted`] in the glyph tier `tier`.
+fn painted_in(cols: u16, rows: u16, data: &WelcomeData, tier: GlyphTier) -> Buffer {
+    let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
+    render_with(&mut buf, Rect::new(0, 0, cols, rows), data, tier, &spider_box);
+    buf
+}
+
 /// The symbols of the buffer, one line per row, trailing blanks dropped.
 fn text(buf: &Buffer) -> String {
     let area = buf.area;
@@ -156,6 +165,107 @@ fn snapshot_realistic_60x20() {
 #[test]
 fn snapshot_realistic_40x14() {
     assert_snapshot!("realistic_40x14", text(&painted(40, 14, &realistic())));
+}
+
+#[test]
+fn snapshot_unicode_placeholder_100x30() {
+    assert_snapshot!(
+        "unicode_placeholder_100x30",
+        text(&painted_in(100, 30, &placeholder(), GlyphTier::Unicode))
+    );
+}
+
+#[test]
+fn snapshot_unicode_realistic_120x40() {
+    assert_snapshot!(
+        "unicode_realistic_120x40",
+        text(&painted_in(120, 40, &realistic(), GlyphTier::Unicode))
+    );
+}
+
+#[test]
+fn snapshot_unicode_realistic_60x20() {
+    assert_snapshot!(
+        "unicode_realistic_60x20",
+        text(&painted_in(60, 20, &realistic(), GlyphTier::Unicode))
+    );
+}
+
+#[test]
+fn snapshot_ascii_placeholder_100x30() {
+    assert_snapshot!(
+        "ascii_placeholder_100x30",
+        text(&painted_in(100, 30, &placeholder(), GlyphTier::Ascii))
+    );
+}
+
+#[test]
+fn snapshot_ascii_realistic_120x40() {
+    assert_snapshot!(
+        "ascii_realistic_120x40",
+        text(&painted_in(120, 40, &realistic(), GlyphTier::Ascii))
+    );
+}
+
+#[test]
+fn snapshot_ascii_realistic_60x20() {
+    assert_snapshot!(
+        "ascii_realistic_60x20",
+        text(&painted_in(60, 20, &realistic(), GlyphTier::Ascii))
+    );
+}
+
+/// The nerd tier hands the spider its area; the unicode and ascii tiers hand out an empty one at every width, so no
+/// mascot is drawn there.
+#[test]
+fn only_the_nerd_tier_hands_out_a_spider_area() {
+    let data = realistic();
+    let seen = Cell::new(Rect::default());
+    let spy = |_: &mut Buffer, area: Rect| seen.set(area);
+    for (tier, w, h) in [
+        (GlyphTier::Nerd, 100_u16, 30_u16),
+        (GlyphTier::Unicode, 100, 30),
+        (GlyphTier::Ascii, 100, 30),
+        (GlyphTier::Unicode, 120, 40),
+        (GlyphTier::Ascii, 120, 40),
+    ] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        render_with(&mut buf, Rect::new(0, 0, w, h), &data, tier, &spy);
+        let area = seen.get();
+        if tier == GlyphTier::Nerd {
+            assert!(
+                area.width > 0 && area.height > 0,
+                "nerd spider area empty at {w}x{h}: {area:?}"
+            );
+        } else {
+            assert!(
+                area.width == 0 || area.height == 0,
+                "{tier:?} spider area not empty at {w}x{h}: {area:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_art_column_is_only_in_the_nerd_tier() {
+    let data = realistic();
+    let nerd = text(&painted(120, 40, &data));
+    let unicode = text(&painted_in(120, 40, &data, GlyphTier::Unicode));
+    let title_col = |s: &str| {
+        s.lines()
+            .find(|l| l.contains("s p i d a i r"))
+            .and_then(|l| l.find("s p i d a i r"))
+    };
+    assert_eq!(
+        title_col(&nerd),
+        Some(39),
+        "nerd: the header is beside the art column (the wide layout at 120 columns):\n{nerd}"
+    );
+    assert_eq!(
+        title_col(&unicode),
+        Some(0),
+        "unicode: the header starts at column 0:\n{unicode}"
+    );
 }
 
 #[test]
@@ -315,13 +425,21 @@ fn painted_rows_stay_within_height_for() {
         for (w, h) in [(120_u16, 40_u16), (100, 30), (60, 20), (56, 30)] {
             let buf = painted(w, h, &data);
             let need = height_for(w, &data);
-            for y in need..h {
-                let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
-                assert!(
-                    row.trim().is_empty(),
-                    "row {y} past height_for({w}) = {need} is painted: {row:?}"
-                );
+            assert_rows_within(&buf, w, h, need);
+            for tier in [GlyphTier::Unicode, GlyphTier::Ascii] {
+                let buf = painted_in(w, h, &data, tier);
+                assert_rows_within(&buf, w, h, height_for_with(w, &data, tier));
             }
         }
+    }
+}
+
+fn assert_rows_within(buf: &Buffer, w: u16, h: u16, need: u16) {
+    for y in need..h {
+        let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+        assert!(
+            row.trim().is_empty(),
+            "row {y} past height_for({w}) = {need} is painted: {row:?}"
+        );
     }
 }

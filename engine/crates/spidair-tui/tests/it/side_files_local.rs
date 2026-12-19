@@ -182,11 +182,10 @@ fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
 }
 
-/// Shows and focuses the Files tab.
+/// Shows and focuses the Files tab (alt+3 gives the tab the keys).
 fn files_tab(app: &mut App) {
     rows(app);
     key(app, KeyCode::Char('3'), KeyModifiers::ALT);
-    key(app, KeyCode::Char('0'), KeyModifiers::ALT);
 }
 
 /// The tab's body as text, drawn until it shows `text` (the folder read is a thread).
@@ -300,7 +299,7 @@ fn a_change_in_a_subfolder_marks_the_folder_and_shows_inside_it() {
     files_tab(&mut app);
     let folder = format!(
         "{} {} repo",
-        icons::chevron(false),
+        icons::chevron(false, IconMode::Unicode),
         icons::folder_glyph(IconMode::Unicode, false)
     );
     assert!(

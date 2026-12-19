@@ -42,7 +42,7 @@ const NOT_IN_PREFIX: [&str; 17] = [
     "signal",
 ];
 const CACHE_CONTROL: &str = "cache_control";
-const CONVERSATION: [&str; 2] = ["messages", "contents"];
+const CONVERSATION: [&str; 3] = ["messages", "contents", "input"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {

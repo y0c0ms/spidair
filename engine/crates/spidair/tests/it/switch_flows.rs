@@ -328,7 +328,12 @@ fn assistant_text(event: &Value) -> String {
 /// Whether the last message of `body` is a prompt (a user message that carries no tool result): the first request of
 /// a run. A continuation request ends in a tool result; a run started by a delivered message ends in that message.
 fn starts_a_run(body: &Value) -> bool {
-    let Some(last) = body["messages"].as_array().and_then(|m| m.last()) else {
+    // The last turn with content: an effort marker (a directive-only system turn) comes after the prompt on a model that
+    // takes mid-conversation effort.
+    let Some(last) = body["messages"]
+        .as_array()
+        .and_then(|m| m.iter().rev().find(|m| m.get("output_config").is_none()))
+    else {
         return false;
     };
     last["role"] == "user" && !is_tool_result(last)

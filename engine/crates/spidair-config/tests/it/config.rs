@@ -379,6 +379,62 @@ fn unreadable_credential_and_settings_files_are_errors() {
 }
 
 #[test]
+fn opencode_zen_and_go_share_one_stored_key() {
+    let dir = Dir::new();
+    // A Go login only: Zen (`opencode`) uses it, and is available.
+    dir.write(
+        "auth.json",
+        &json!({"opencode-go": {"type": "api_key", "key": "console-key"}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(cfg.has_auth("opencode") && cfg.has_auth("opencode-go"));
+    assert_eq!(key(cfg.auth_for("opencode").unwrap().as_ref()), "console-key");
+    assert_eq!(key(cfg.auth_for("opencode-go").unwrap().as_ref()), "console-key");
+    // A provider's own key wins over its sibling's.
+    dir.write(
+        "auth.json",
+        &json!({"opencode-go": {"type": "api_key", "key": "go-key"}, "opencode": {"type": "api_key", "key": "zen-key"}}),
+    );
+    let cfg = dir.config(&[]);
+    assert_eq!(key(cfg.auth_for("opencode").unwrap().as_ref()), "zen-key");
+    assert_eq!(key(cfg.auth_for("opencode-go").unwrap().as_ref()), "go-key");
+    // No other provider borrows a key.
+    dir.write(
+        "auth.json",
+        &json!({"opencode-go": {"type": "api_key", "key": "console-key"}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(!cfg.has_auth("openai"));
+    assert_eq!(cfg.auth_for("openai").unwrap(), None);
+}
+
+#[test]
+fn opencode_go_key_is_not_sent_to_a_provider_with_its_own_host() {
+    let dir = Dir::new();
+    dir.write(
+        "models.json",
+        &json!({"providers": {"opencode": {"baseUrl": "http://10.0.0.5/v1"}}}),
+    );
+    dir.write(
+        "auth.json",
+        &json!({"opencode-go": {"type": "api_key", "key": "go-key"}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(
+        cfg.auth_for("opencode").unwrap().is_none(),
+        "a custom baseUrl borrows no key"
+    );
+    assert!(!cfg.has_auth("opencode"));
+    assert_eq!(key(cfg.auth_for("opencode-go").unwrap().as_ref()), "go-key");
+    dir.write(
+        "models.json",
+        &json!({"providers": {"opencode": {"apiKey": "zen-literal"}}}),
+    );
+    let cfg = dir.config(&[]);
+    assert_eq!(key(cfg.auth_for("opencode").unwrap().as_ref()), "zen-literal");
+}
+
+#[test]
 fn reload_auth_picks_up_a_changed_key() {
     let dir = Dir::new();
     dir.write(

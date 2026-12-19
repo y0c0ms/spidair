@@ -173,6 +173,30 @@ fn the_agent_restarts_the_engine_and_the_run_continues() {
     term.quit();
 }
 
+/// `/restart` with no path on the build that runs: nothing is handed over, the notice says so and names the way to run
+/// another build, and the session keeps taking prompts on the same pty.
+#[test]
+fn restart_without_a_path_on_the_running_build_says_so() {
+    let h = Harness::new(vec![
+        Reply::Text("still here".into()),
+        Reply::Text("after the notice".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("hello");
+    term.wait_for("still here");
+    term.type_line("/restart");
+    term.wait_for("already running this build");
+    assert!(
+        !term.screen().contains("restart refused") && !term.screen().contains("engine restarted:"),
+        "no refusal and no hand-over:\n{}",
+        term.screen()
+    );
+    term.type_line("are you still there?");
+    term.wait_for("after the notice");
+    term.quit();
+}
+
 /// A candidate that fails its preflight keeps the old engine running: the refusal carries its output, nothing is
 /// handed over, and the session keeps taking prompts.
 #[test]
@@ -305,4 +329,120 @@ fn wait_for_pane_file(pane: &Path, session: &Path) {
         );
         thread::sleep(POLL);
     }
+}
+
+/// A session file of about `bytes` bytes in `dir`: a header and custom entries, chained by their parent. It opens and
+/// loads as any session does; the entries are not messages, so the transcript stays empty.
+#[expect(clippy::expect_used, reason = "test helpers: a failure should fail the test loudly")]
+fn big_session(dir: &Path, bytes: usize) -> PathBuf {
+    use std::fmt::Write as _;
+    let path = dir.join("big-session.jsonl");
+    let pad = "x".repeat(1000);
+    let mut text = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"big\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{}\"}}\n",
+        dir.display()
+    );
+    let mut parent = String::new();
+    let mut i = 0;
+    while text.len() < bytes {
+        let id = format!("e{i}");
+        let parent_field = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("\"parentId\":\"{parent}\",")
+        };
+        writeln!(
+            text,
+            "{{\"type\":\"custom\",\"id\":\"{id}\",{parent_field}\"timestamp\":\"2026-01-01T00:00:00Z\",\"customType\":\"fixture\",\"data\":{{\"pad\":\"{pad}\"}}}}"
+        )
+        .expect("the fixture line is written");
+        parent = id;
+        i += 1;
+    }
+    std::fs::write(&path, text).expect("the fixture session is written");
+    path
+}
+
+/// `/restart` of a candidate that takes two seconds to refuse: the status line is on screen within half a second of
+/// Enter, a key typed while the check runs is not taken by the old engine (no answer comes before the refusal), and it
+/// reaches the old engine once the refusal is said, so nothing typed during the restart is lost.
+#[test]
+fn the_restart_check_shows_its_status_at_once_and_keeps_the_keys_typed_meanwhile() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(vec![
+        Reply::Text("still here".into()),
+        Reply::Text("after the refusal".into()),
+    ]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("hello");
+    term.wait_for("still here");
+    let slow = h.cwd.join("slow-spidair");
+    std::fs::write(&slow, "#!/bin/sh\nsleep 2\necho 'models.json: broken' >&2\nexit 3\n").unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let entered = Instant::now();
+    term.type_line(&format!("/restart {}", slow.display()));
+    term.wait_for("checking the new build");
+    assert!(
+        entered.elapsed() < Duration::from_millis(500),
+        "the status line is drawn within 500 ms of Enter: {:?}",
+        entered.elapsed()
+    );
+    // Typed while the candidate is checked: the old engine does not read it until the refusal is said.
+    term.type_line("kept");
+    term.wait_for("restart refused");
+    assert!(
+        !term.screen().contains("after the refusal"),
+        "no answer comes before the refusal: the key waited:\n{}",
+        term.screen()
+    );
+    assert!(
+        !term.screen().contains("checking the new build"),
+        "the status line is removed when the check ends:\n{}",
+        term.screen()
+    );
+    // The key the old engine kept is now read: it is the prompt the mock answers last.
+    term.wait_for("after the refusal");
+    term.quit();
+}
+
+/// A start that loads a session of tens of megabytes: the loading frame is on the screen before the transcript, and it
+/// shows the progress of the load (a percentage below 100 while the bytes are read).
+#[test]
+fn a_big_session_shows_its_loading_frame_before_the_load() {
+    let h = Harness::new(vec![Reply::Text("unused".into())]);
+    let session = big_session(&h.cwd, 60 << 20);
+    let session = session.display().to_string();
+    let started = Instant::now();
+    let mut term = h.spawn(&["--session", &session]);
+    term.wait_for("Loading session (");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the first frame comes within 500 ms of the start: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !term.screen().contains(MODEL),
+        "the loading frame is the first frame:\n{}",
+        term.screen()
+    );
+    let mut seen_progress = false;
+    let deadline = Instant::now() + RESTART_WAIT;
+    while Instant::now() < deadline {
+        let screen = term.screen();
+        if screen.contains(" %") && !screen.contains("100 %") {
+            seen_progress = true;
+        }
+        if screen.contains(MODEL) {
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    assert!(
+        seen_progress,
+        "the loading frame shows a percentage below 100:\n{}",
+        term.screen()
+    );
+    term.wait_for(MODEL);
+    term.quit();
 }

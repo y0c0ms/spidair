@@ -249,5 +249,6 @@ fn model_question(model: &str, offers_session: bool) -> AskRequest {
         summary: format!("a subagent on model {model}"),
         detail: String::new(),
         offers_session,
+        deny_focused: false,
     }
 }

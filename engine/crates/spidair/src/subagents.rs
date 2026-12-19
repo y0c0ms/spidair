@@ -23,12 +23,15 @@ use spidair_subagents::discovery;
 use spidair_subagents::model::Report;
 use spidair_subagents::runner::{self, ChildHook, ChildSetup, InboxSink, Runner};
 use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings, depth_of, from_file};
-use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, SubagentTool};
+use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
+use spidair_tui::app::UiRequest;
 use spidair_types::{BoxFuture, Tool};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, tools};
 use crate::approve::INHERITED_MODE_ENV;
 use crate::compact_host::{SharedSession, lock};
+use crate::interactive::inbox_host::send_snapshot;
 use crate::prompt;
 use crate::skills::config_path;
 use crate::wiring::BudgetLink;
@@ -209,9 +212,10 @@ pub(crate) fn append_log(agent_dir: &Path, lines: &[String]) {
 /// this process starts in the mode `approver` has when the child is spawned (`None`: the child starts in its own mode).
 /// `budget` is this process's run's budget: each child is allocated from what it has left (see `SubagentTool::with_budget`).
 /// `bridge` is the question this process asks the operator with (`approve::bridge`): an unmarked model is put to it, and
-/// without one such a model is refused.
+/// without one such a model is refused. Each spawn's model is checked against the model files read again then (see
+/// [`model_reader`]).
 pub(crate) async fn tools_for_approver(
-    config: &Config,
+    config: &Arc<Config>,
     env: &Env,
     cwd: &Path,
     approver: Option<&Arc<Approver>>,
@@ -240,18 +244,23 @@ pub(crate) fn apply_session_swarm_mode(runner: Option<&Arc<Runner>>, session: Op
 /// Makes the runs this process starts belong to `session`: their results are delivered to that session's conversation and
 /// to no other (see `Registry::set_session`), and what they report (questions, milestones) goes to its inbox (see
 /// `inbox_sink`). No session: the runs belong to none, and report nowhere.
-pub(crate) fn set_runs_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) {
+pub(crate) fn set_runs_session(
+    runner: Option<&Arc<Runner>>,
+    session: Option<&SharedSession>,
+    ui: Option<&UnboundedSender<UiRequest>>,
+) {
     let Some(runner) = runner else {
         return;
     };
     let id = session.map(|s| lock(s).id().to_owned());
     runner.set_session(id.as_deref());
-    runner.set_inbox(session.map(inbox_sink));
+    runner.set_inbox(session.map(|s| inbox_sink(s, ui.cloned())));
 }
 
 /// The sink that records what a run reports in `session`'s inbox: a question (answering it replies to the run) or a
-/// milestone, each with its run and agent. A failed write detaches the session, which the host reports once.
-fn inbox_sink(session: &SharedSession) -> InboxSink {
+/// milestone, each with its run and agent. A failed write detaches the session, which the host reports once. A recorded
+/// report sends the UI the next inbox snapshot (`ui`), since the UI refreshes its inbox only at the parent's own events.
+fn inbox_sink(session: &SharedSession, ui: Option<UnboundedSender<UiRequest>>) -> InboxSink {
     let session = Arc::clone(session);
     Arc::new(move |run: &str, agent: &str, report: &Report| {
         let run = RunRef {
@@ -273,7 +282,11 @@ fn inbox_sink(session: &SharedSession) -> InboxSink {
             ),
             Report::Progress { text, track } => lock(&session).record_run_progress(run, text.clone(), track.clone()),
         };
-        let _ = recorded;
+        if recorded.is_ok()
+            && let Some(ui) = &ui
+        {
+            send_snapshot(Some(&session), ui);
+        }
     })
 }
 
@@ -281,12 +294,17 @@ fn inbox_sink(session: &SharedSession) -> InboxSink {
 /// are its own (see `set_runs_session`), the agent is told each job whose result reaches its conversation, and the results
 /// of the session's runs that finished before they were delivered (an earlier engine process ended first) are delivered to
 /// the agent now, as their `job_result` messages.
-pub(crate) fn serve_session(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>, agent: &Agent) {
+pub(crate) fn serve_session(
+    runner: Option<&Arc<Runner>>,
+    session: Option<&SharedSession>,
+    agent: &Agent,
+    ui: Option<&UnboundedSender<UiRequest>>,
+) {
     let Some(runner) = runner else {
         return;
     };
     apply_session_swarm_mode(Some(runner), session);
-    set_runs_session(Some(runner), session);
+    set_runs_session(Some(runner), session, ui);
     let registry = Arc::clone(runner.registry());
     agent.set_job_delivered(Some(Arc::new(move |job_id: &str| registry.mark_delivered(job_id))));
     let Some(session) = session else {
@@ -298,6 +316,13 @@ pub(crate) fn serve_session(runner: Option<&Arc<Runner>>, session: Option<&Share
     }
 }
 
+/// The models a spawn's model is checked against: the model files read again at each check (`Config::reread_models`, no
+/// network), so a mark changed by hand, or by `/model`, after this process started is what the next spawn sees.
+pub(crate) fn model_reader(config: &Arc<Config>) -> ModelReader {
+    let config = Arc::clone(config);
+    Arc::new(move || config.reread_models().map_err(|e| e.to_string()))
+}
+
 /// The subagent tools this process offers at spawn depth `depth`, and the runner they use (`None` when no `subagent` is
 /// offered). The runner (and its agent definitions) is built only when `subagent` is. Its runs go under
 /// `<agent dir>/subagents/runs`. Each child gets a broker over `bundles`.
@@ -306,7 +331,7 @@ pub(crate) fn serve_session(runner: Option<&Arc<Runner>>, session: Option<&Share
     reason = "the subagent tools' parts: the config and the process's folder, the MCP bundles, the approver and its question, the budget"
 )]
 fn subagent_tools(
-    config: &Config,
+    config: &Arc<Config>,
     env: &Env,
     cwd: &Path,
     bundles: Vec<McpBundle>,
@@ -331,7 +356,6 @@ fn subagent_tools(
         );
         runner.track_commitments(&budget.commitments());
         print_problems(&problems);
-        let models = config.available().into_iter().cloned().collect();
         // The state of the runs this session started (Node's `swarm_status`). A child (a lead, a worker) does not get
         // it, as Node's subagents-tree skips children (`PI_SUBAGENT_CHILD`).
         if depth == 0 {
@@ -340,7 +364,8 @@ fn subagent_tools(
             )));
         }
         offered_runner = Some(Arc::clone(&runner));
-        let mut subagent_tool = SubagentTool::with_budget(runner, budget.remaining()).with_models(models);
+        let mut subagent_tool =
+            SubagentTool::with_budget(runner, budget.remaining()).with_model_reader(model_reader(config));
         if let Some(approver) = approver {
             subagent_tool = subagent_tool.with_model_approval(model_approval(approver, bridge));
         }
@@ -383,6 +408,7 @@ impl ModelApproval for OperatorModels {
                     "A subagent would run on {model}, which is not marked for subagents. Allow once: this spawn only. Allow for this session: every spawn on {model} until /new or /resume. Nothing is saved to models.json."
                 ),
                 offers_session: true,
+                deny_focused: false,
             };
             self.approver.confirm(req, bridge).await
         })
@@ -656,7 +682,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
         let shared: SharedSession = Arc::new(std::sync::Mutex::new(session));
-        let sink = inbox_sink(&shared);
+        let sink = inbox_sink(&shared, None);
         let run = |id: &str| RunRef {
             id: id.to_owned(),
             agent: "worker".to_owned(),
@@ -898,5 +924,80 @@ mod tests {
             ]
         );
         assert_eq!(with_profile(child_hook(Vec::new(), None), None)(&agent).await.env, []);
+    }
+
+    /// The subagent check reads `models.json` at each call (see `model_reader`): a mark the operator writes after the
+    /// engine started is what the next call sees, and so is a mark taken off.
+    #[test]
+    fn the_subagent_marks_are_read_from_models_json_at_each_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            json!({"anthropic": {"type": "api_key", "key": "k"}}).to_string(),
+        )
+        .unwrap();
+        let config = Arc::new(crate::compact_host::tests::config(dir.path()));
+        let read = model_reader(&config);
+        let marked = |read: &ModelReader| -> Vec<String> {
+            read()
+                .expect("the files read")
+                .iter()
+                .filter(|m| m.subagent_capable())
+                .map(spidair_types::Model::full_id)
+                .collect()
+        };
+        let models_json = dir.path().join("models.json");
+        let sonnet = "anthropic/claude-sonnet-4-5".to_owned();
+        std::fs::write(
+            &models_json,
+            json!({"providers": {"anthropic": {"modelOverrides": {"claude-sonnet-4-5": {"subagent": true}}}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            marked(&read).contains(&sonnet),
+            "marked by the file: {:?}",
+            marked(&read)
+        );
+        std::fs::write(&models_json, json!({}).to_string()).unwrap();
+        assert!(
+            !marked(&read).contains(&sonnet),
+            "unmarked by the file: {:?}",
+            marked(&read)
+        );
+    }
+}
+
+#[cfg(test)]
+mod inbox_snapshot_tests {
+    use super::*;
+
+    /// A run's question recorded through the sink sends the UI the session's inbox at once: the UI refreshes its inbox
+    /// only at the parent's own events, so a question from a background run would not show until the parent's next event.
+    #[test]
+    fn a_recorded_run_question_sends_the_inbox_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = spidair_session::Session::create(dir.path(), dir.path()).unwrap();
+        let shared: SharedSession = Arc::new(std::sync::Mutex::new(session));
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = inbox_sink(&shared, Some(ui));
+        sink(
+            "run-bbbb2222",
+            "worker",
+            &Report::Question {
+                text: "which one?".into(),
+                options: vec!["left".into(), "right".into()],
+                default: None,
+                recommended: None,
+            },
+        );
+        let Ok(UiRequest::SetInbox(items)) = rx.try_recv() else {
+            panic!("the recorded question sends the UI a SetInbox snapshot");
+        };
+        let question = items.iter().find_map(|i| match i {
+            spidair_session::InboxItem::Question(q) => q.run.clone(),
+            _ => None,
+        });
+        assert_eq!(question.map(|r| r.id), Some("run-bbbb2222".to_owned()));
     }
 }

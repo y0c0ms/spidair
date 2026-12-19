@@ -31,6 +31,7 @@
 mod agent;
 mod compaction;
 mod config;
+mod effort;
 mod events;
 mod hook;
 mod jobs;
@@ -42,6 +43,7 @@ mod usage_wait;
 pub use agent::{Agent, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
 pub use config::{AgentConfig, ContextHook, JobDelivered, Notifier};
+pub use effort::fixed_request_thinking;
 pub use events::{AgentEvents, TryRecvError};
 pub use hook::{HookChain, LifecycleHook, ToolHook};
 pub use jobs::{JOB_RESULT_TYPE, JOB_TOOL_NAME, JobInfo, JobStatus, deliver_recovered, job_tool};

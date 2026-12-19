@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Mode, is_read_only};
+use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode, is_read_only};
 use spidair_types::BoxFuture;
 
 /// Answers every question with `answer` and counts the questions.
@@ -189,6 +189,97 @@ fn read_only_bash_is_allowed_in_every_mode_and_mutating_bash_is_not() {
         assert!(is_read_only(command), "{command}");
     }
     assert!(!is_read_only("rm x"));
+}
+
+/// A question nobody answers in time is refused with that wait named, not as a denial by the user, and is not kept.
+#[tokio::test]
+async fn an_unanswered_question_is_refused_with_the_wait_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Approver::new(dir.path(), Mode::Ask);
+    let fake = Fake::new(Answer::TimedOut(std::time::Duration::from_secs(30)));
+    let refusal = run(&app, bash("rm a"), Some(fake.as_ref())).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        "no answer within 30 s: bash `rm a`. Do not retry it; ask the user how to proceed."
+    );
+    assert!(app.grants().is_empty(), "a refusal is not remembered");
+}
+
+fn guard_question(offers_session: bool) -> AskRequest {
+    AskRequest {
+        tool: "bash".into(),
+        pattern: "git.reset-hard git reset --hard".into(),
+        summary: "bash `git reset --hard` (git.reset-hard)".into(),
+        detail: "git reset --hard".into(),
+        offers_session,
+        deny_focused: false,
+    }
+}
+
+/// "Allow for this session" on a guard question is kept under its key and answers that key without asking; a question
+/// that does not offer it keeps nothing, and its answer is only the one time.
+#[tokio::test]
+async fn a_guard_session_grant_answers_its_key_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Approver::new(dir.path(), Mode::Ask);
+    let key = Key {
+        tool: "guard".into(),
+        pattern: "git.reset-hard git reset --hard".into(),
+    };
+    let fake = Fake::new(Answer::AllowSession);
+    let first = app.guard_ask(key.clone(), guard_question(true), fake.as_ref()).await;
+    assert_eq!(first, Answer::AllowSession);
+    let again = app.guard_ask(key.clone(), guard_question(true), fake.as_ref()).await;
+    assert_eq!(again, Answer::AllowOnce, "the grant answers without asking");
+    assert_eq!(fake.asked(), 1);
+    let other = Key {
+        tool: "guard".into(),
+        pattern: "git.reset-hard git reset --hard HEAD".into(),
+    };
+    app.guard_ask(other, guard_question(true), fake.as_ref()).await;
+    assert_eq!(fake.asked(), 2, "another command is another question");
+
+    let secret = Key {
+        tool: "guard".into(),
+        pattern: "secret.file bash cat .env".into(),
+    };
+    let fake = Fake::new(Answer::AllowSession);
+    app.guard_ask(secret.clone(), guard_question(false), fake.as_ref())
+        .await;
+    app.guard_ask(secret, guard_question(false), fake.as_ref()).await;
+    assert_eq!(fake.asked(), 2, "a question that offers no session keeps no grant");
+    assert_eq!(
+        app.grants(),
+        [
+            ("guard".to_owned(), "git.reset-hard git reset --hard".to_owned()),
+            ("guard".to_owned(), "git.reset-hard git reset --hard HEAD".to_owned()),
+        ],
+        "the offered session grants are kept, the question that offered none is not"
+    );
+}
+
+/// The command guard's attempts are counted per call in a session, and forgotten with the grants.
+#[test]
+fn attempts_are_counted_per_call_and_forgotten_with_the_grants() {
+    let app = Approver::new("/w", Mode::Ask);
+    assert_eq!(app.count_attempt("bash cat .env"), 1);
+    assert_eq!(app.count_attempt("bash cat .env"), 2);
+    assert_eq!(app.count_attempt("bash cat x"), 1);
+    app.clear_grants();
+    assert_eq!(
+        app.count_attempt("bash cat .env"),
+        1,
+        "/new starts the session with no attempts"
+    );
+}
+
+/// The away latch is the one the host gives out, and it reads what the holder stores.
+#[test]
+fn the_away_latch_is_shared_with_its_holder() {
+    let app = Approver::new("/w", Mode::Yolo);
+    assert!(!app.away());
+    app.away_latch().store(true, Ordering::SeqCst);
+    assert!(app.away());
 }
 
 /// Records the question it was asked, to check what the user is shown.

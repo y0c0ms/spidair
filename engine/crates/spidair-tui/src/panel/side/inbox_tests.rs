@@ -885,3 +885,71 @@ fn a_subagent_question_and_milestone_count_in_the_badge_and_the_lists() {
     let text = screen(&mut view, 60, 16);
     assert!(text.contains("which one?") && text.contains("from worker"), "{text}");
 }
+
+#[test]
+fn a_slash_on_the_answers_list_is_the_search_key_and_the_search_shows_its_match_count() {
+    // "cache" is a slash command's name: the `/` must still open the search here, not the prompt.
+    let mut view = view_of(vec![
+        thread(
+            "t-busts",
+            vec![
+                line(Speaker::You, at(20, 0), "why do cache busts happen?"),
+                line(Speaker::Me, at(20, 5), "the prefix changed"),
+            ],
+            false,
+        ),
+        thread(
+            "t-cache-size",
+            vec![line(Speaker::You, at(19, 0), "cache size?")],
+            false,
+        ),
+        thread(
+            "t-dictation",
+            vec![line(Speaker::Me, at(18, 0), "dictation note")],
+            false,
+        ),
+    ]);
+    assert!(
+        SideView::takes_slash(&view),
+        "the answers list takes the `/` as its own key"
+    );
+    view.select_list(List::Questions);
+    assert!(!SideView::takes_slash(&view), "no search on the questions list");
+    view.select_list(List::Answers);
+    assert!(view.on_key(typed('/')));
+    for c in "cache".chars() {
+        assert!(view.on_key(typed(c)));
+    }
+    assert!(view.on_key(key(KeyCode::Enter)));
+    assert_eq!(view.block_ids(List::Answers), ["t-busts", "t-cache-size"]);
+    let text = screen(&mut view, 60, 16);
+    assert!(
+        text.contains("search \"cache\" · 2 of 3 answers"),
+        "the foot shows the filter and its match count:\n{text}"
+    );
+}
+
+#[test]
+fn a_search_that_matches_every_thread_says_so_in_the_foot() {
+    let mut view = view_of(vec![
+        thread("t-a", vec![line(Speaker::You, at(20, 0), "cache one")], false),
+        thread("t-b", vec![line(Speaker::Me, at(20, 1), "cache two")], false),
+    ]);
+    assert!(view.on_key(typed('/')));
+    for c in "cache".chars() {
+        assert!(view.on_key(typed(c)));
+    }
+    assert!(view.on_key(key(KeyCode::Enter)));
+    let text = screen(&mut view, 60, 16);
+    assert!(
+        text.contains("2 of 2 answers"),
+        "a query that matches all is visible as such:\n{text}"
+    );
+}
+
+#[test]
+fn a_slash_with_the_inbox_on_show_is_routed_to_the_view() {
+    let mut panel = crate::panel::side::SidePanel::new(vec![Box::new(fixture()) as Box<dyn SideView>], false);
+    panel.set_focused(true);
+    assert_eq!(panel.slash_route(), crate::panel::side::SlashRoute::View);
+}

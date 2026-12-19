@@ -33,6 +33,7 @@ use crate::panel::side::git::GitView;
 use crate::panel::side::inbox::InboxView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
+use crate::panel::side::settings::SettingsSide;
 use crate::panel::side::todo::TodoView;
 use crate::panel::side::{MouseOutcome, SidePanel, SideView, SlashRoute};
 use crate::panel::viewer::{self, DiagramId, ViewerConfig};
@@ -47,6 +48,8 @@ pub(super) enum DividerDrag {
     /// The divider was pressed: the width follows the pointer until the button goes up. Holds the width at the press,
     /// so a release that changed nothing saves nothing.
     Dragging(u16),
+    /// A press on a view's own divider (the Jobs tab's shell split): its moves and release go to the view.
+    Body,
 }
 
 /// What the side column did with a mouse event.
@@ -61,9 +64,10 @@ pub(super) enum SideMouse {
 }
 
 /// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Notes, Todo, Jobs,
-/// Inbox. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs comes
-/// last so the `alt+N` numbers of the others stay where they were. The Browser tab is not here: `panel.browserTab`
-/// appends it (see [`App::with_panel_settings`]).
+/// Inbox, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
+/// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
+/// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
+/// [`App::with_panel_settings`]).
 pub(super) fn side_panel() -> SidePanel {
     let views: Vec<Box<dyn SideView>> = vec![
         Box::new(AgentsView::new()),
@@ -74,6 +78,7 @@ pub(super) fn side_panel() -> SidePanel {
         Box::new(TodoView::default()),
         Box::new(JobsView::new()),
         Box::new(InboxView::new()),
+        Box::new(SettingsSide::new()),
     ];
     let mut panel = SidePanel::new(views, false);
     panel.set_width_pct(PanelSettings::default().width_pct);
@@ -200,8 +205,28 @@ impl App {
         self.attachments = attachments;
     }
 
+    /// The program the Jobs tab's shell starts with, as the host resolved `jobs.shell` and `SPIDAIR_SHELL` (see
+    /// [`JobsView::set_shell_program`]).
+    #[must_use]
+    pub fn with_jobs_shell(mut self, program: String) -> Self {
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_shell_program(program);
+        }
+        self
+    }
+
+    /// Ends the Jobs tab's shell and its process group (see [`JobsView::stop_shell`]): on `/restart` and a session switch.
+    pub(super) fn stop_shell(&mut self) {
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.stop_shell();
+        }
+    }
+
     /// Points the screen's session folder at `cwd` (see [`App::with_session_cwd`]).
     fn set_session_cwd(&mut self, cwd: PathBuf) {
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_shell_cwd(cwd.clone());
+        }
         let view = match changes::capture(&cwd) {
             Ok(baseline) => FilesView::new(cwd.clone(), baseline),
             Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
@@ -485,6 +510,14 @@ impl App {
         let before = self.side.current_id();
         self.side.select(id);
         self.after_view_change(before);
+    }
+
+    /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for Notes).
+    pub(super) fn open_settings_tab(&mut self) {
+        self.side.set_collapsed(false);
+        self.select_view("settings");
+        self.side.set_focused(true);
+        self.dirty = true;
     }
 
     /// Runs what a view change needs: the Files tab re-reads the changes and the Git tab its status when either is
@@ -837,6 +870,11 @@ impl App {
         let was = self.side.collapsed();
         let was_focused = self.side.focused();
         let used = self.side.handle_key(key);
+        // A key that gives the column the keys (alt+N, alt+0) takes them from the edit pane, as a click on the header
+        // does: otherwise the frame names the editor and the editor keeps the next keys.
+        if !was_focused && self.side.focused() {
+            self.edit.blur();
+        }
         // Esc gave the keys back to the prompt: the run panel's own focus goes with them, or the next `j` would move
         // the Agents selection while the operator is typing again.
         if was_focused && !self.side.focused() {
@@ -880,6 +918,9 @@ impl App {
         if self.side.shows_rail() {
             let outcome = self.rail_mouse(m, on_column);
             self.drain_view_request(now);
+            return outcome;
+        }
+        if let Some(outcome) = self.view_drag_mouse(m, on_column) {
             return outcome;
         }
         match m.kind {
@@ -935,6 +976,26 @@ impl App {
             }
             _ => SideMouse::Ignored,
         }
+    }
+
+    /// A press a view takes as a drag (the Jobs tab's shell divider) starts it: its moves and its release go to the view
+    /// wherever the pointer is, as the width drag's do. `None` for every other event.
+    fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool) -> Option<SideMouse> {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
+                self.side.handle_mouse(m);
+                self.side_drag = DividerDrag::Body;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
+                self.side.handle_mouse(m);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
+                self.side.handle_mouse(m);
+                self.side_drag = DividerDrag::Idle;
+            }
+            _ => return None,
+        }
+        Some(SideMouse::Used)
     }
 
     /// A click in the column's body (a press and a release on one cell, not a drag): the view gets the click, and the

@@ -108,6 +108,25 @@ async fn ask_mode_edit_opens_the_dialog_with_the_diff() {
     assert!(pending.await.unwrap().unwrap_err().contains("Denied by the user"));
 }
 
+/// A dialog nobody answers closes at its deadline: the call is refused with the wait it had, and the screen says so.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_nobody_answers_refuses_with_no_answer_within_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(Mode::Ask, dir.path());
+    let pending = call(&gate, "bash", bash("rm a"));
+    let mut app = App::new(Theme::default());
+    asked(&mut app, &mut gate).await;
+    assert!(shows(&mut app, "Allow bash?"), "the dialog is open");
+    let refusal = pending.await.unwrap().unwrap_err();
+    assert!(refusal.starts_with("no answer within 30 s: bash `rm a`"), "{refusal}");
+    assert!(!refusal.contains("Denied by the user"), "{refusal}");
+    let expiry = gate.ui.recv().await.expect("the dialog is told to go");
+    app.handle_ui(expiry, Instant::now());
+    assert!(!shows(&mut app, "Allow bash?"), "the dialog closed");
+    assert!(shows(&mut app, "no answer within 30 s"), "the screen says why");
+    assert!(!shows(&mut app, "Denied by the user"), "nobody denied it");
+}
+
 #[tokio::test]
 async fn ask_mode_has_no_session_choice_and_a_does_nothing() {
     let dir = tempfile::tempdir().unwrap();

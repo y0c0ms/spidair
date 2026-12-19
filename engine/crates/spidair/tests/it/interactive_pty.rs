@@ -424,6 +424,22 @@ impl Term {
         }
     }
 
+    /// Waits until the screen no longer shows `text`; panics with the screen when it still does after [`WAIT`].
+    pub(crate) fn wait_until_gone(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let screen = self.screen();
+            if !screen.contains(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{text:?} still on the screen after {WAIT:?}:\n{screen}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
     /// Waits until the app's output so far contains `text`, a sequence the screen does not draw (an OSC 52 copy); panics
     /// with the output when it does not within [`WAIT`].
     pub(crate) fn wait_for_raw(&self, text: &str) {
@@ -623,6 +639,41 @@ fn a_read_tool_call_shows_its_card_and_the_final_answer() {
     term.quit();
 }
 
+/// A device write the command guard blocks is put to the operator on screen: the question names the command and the rule,
+/// and Deny returns the guard's refusal to the model. Only Deny is driven: nothing may write to a device here.
+#[test]
+fn a_device_write_asks_on_screen_and_deny_returns_the_refusal() {
+    let h = Harness::new(vec![Reply::ToolUse {
+        id: "toolu_dd_1".into(),
+        name: "bash".into(),
+        input: json!({"command": "dd if=/dev/zero of=/dev/sda count=1"}),
+        then_text: "The write was refused.".into(),
+    }]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("restore the card");
+    term.wait_for("Allow bash?");
+    term.wait_for("dd.device-write");
+    assert!(
+        term.screen().contains("dd if=/dev/zero of=/dev/sda count=1"),
+        "the question shows the command: {}",
+        term.screen()
+    );
+    assert!(term.screen().contains("Allow once"), "{}", term.screen());
+    term.send(b"n");
+    term.wait_until_gone("Allow bash?");
+    term.wait_for("The write was refused.");
+    let requests = wait_for_requests(&h.mock, 2);
+    let result = requests[1].to_string();
+    assert!(
+        result.contains("Blocked by the command guard (dd.device-write)"),
+        "the model gets the refusal: {result}"
+    );
+    assert!(!result.contains("Denied by the user"), "{result}");
+    assert_eq!(h.mock.exhausted(), 0);
+    term.quit();
+}
+
 #[test]
 fn escape_aborts_a_streaming_reply_and_the_text_stops() {
     let text = format!(
@@ -651,6 +702,29 @@ fn escape_aborts_a_streaming_reply_and_the_text_stops() {
         "the whole reply streamed before the abort"
     );
     assert!(term.child.try_wait().unwrap().is_none(), "the app exited on abort");
+    term.quit();
+}
+
+// One Esc arms the stop: the run goes on, the hint says the next Esc stops it, and the hint goes after its window.
+#[test]
+fn one_escape_during_a_reply_says_esc_again_to_stop_and_the_hint_reverts() {
+    let text = format!(
+        "{}END-MARKER",
+        "alpha bravo charlie delta echo foxtrot golf hotel. ".repeat(4)
+    );
+    let h = Harness::new(vec![Reply::Slow {
+        text,
+        chunk_delay: Duration::from_millis(50),
+    }]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("go");
+    term.wait_for("alpha");
+    term.send(ESC);
+    term.wait_for("esc again to stop");
+    term.wait_until_gone("esc again to stop");
+    assert!(!term.screen().contains("aborted"), "one esc must not stop the run");
+    term.wait_for("END-MARKER");
     term.quit();
 }
 
@@ -917,15 +991,17 @@ fn a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can(
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
     term.type_line(DELEGATE);
-    // The model is not one of the options the schema offers (only the marked models are), so the call is refused as
-    // invalid arguments and names the models that are: the model answers after it, and the screen shows it.
+    // The schema names no model, so the call reaches the tool, which refuses an unmarked model and names the marked ones:
+    // the model answers after the refusal, and the screen shows it.
     term.wait_for("the subagent was refused");
     let screen = flat(&term);
     assert!(
-        screen.contains(&format!(
-            "model: \"anthropic/{REFUSED}\" is not one of \"anthropic/{MODEL}\""
-        )),
-        "the screen names the refused model and a marked one: {screen}"
+        screen.contains(&format!("model anthropic/{REFUSED} {NO_SUBAGENT}")),
+        "the screen names the refused model: {screen}"
+    );
+    assert!(
+        screen.contains("marked: anthropic/"),
+        "the screen names the marked models (the line is cut at the pane's width): {screen}"
     );
     // No child was started: the mock saw the parent's two turns only (a child would send its own request).
     let requests = h.mock.requests();
@@ -935,7 +1011,7 @@ fn a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can(
         "two requests: the call and the answer to its refusal"
     );
     assert!(
-        requests[1].to_string().contains("Invalid arguments for"),
+        requests[1].to_string().contains(NO_SUBAGENT),
         "the model is sent the refusal"
     );
     // And the host reports no run: the runs directory of the agent dir holds no run at all.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use spidair_agent::{CompactOutcome, Compaction};
-use spidair_provider::{BustNotifier, CacheStats};
+use spidair_provider::{BustCause, BustNotifier, CacheStats};
 use spidair_tui::app::UiRequest;
 use spidair_types::{BoxFuture, CancelToken, Message, Model, Result};
 use tokio::sync::mpsc::UnboundedSender;
@@ -33,7 +33,7 @@ pub(crate) fn warning(env: &Env, ui: &UnboundedSender<UiRequest>) -> Option<Bust
         return None;
     }
     let ui = ui.clone();
-    Some(Arc::new(move |text: &str| {
+    Some(Arc::new(move |text: &str, _: BustCause| {
         ui.send(UiRequest::CacheBust { text: text.to_owned() }).ok();
     }))
 }
@@ -49,10 +49,16 @@ pub(crate) const AGENT_NOTICE_TYPE: &str = "cache_bust";
 /// ([`spidair_agent::Agent::notice`]): it never causes a request of its own, and it sits after the busted prefix. The queueing runs on a task: the provider calls
 /// the notifier while it builds a request, inside the agent's run, and steering from there could wait on the agent's
 /// own lock.
+///
+/// A model switch is not told to the agent (operator, 2026-12-17: a new model always starts a new cache, which the
+/// operator expects): its warning stays on the screen only. Only a bust of the prefix under the same model is.
 pub(crate) fn with_agent_notice(notify: Option<BustNotifier>, slot: AgentSlot) -> Option<BustNotifier> {
     let notify = notify?;
-    Some(Arc::new(move |text: &str| {
-        notify(text);
+    Some(Arc::new(move |text: &str, cause: BustCause| {
+        notify(text, cause);
+        if cause == BustCause::ModelSwitch {
+            return;
+        }
         let (Some(agent), Ok(runtime)) = (slot.get().cloned(), tokio::runtime::Handle::try_current()) else {
             return;
         };
@@ -211,10 +217,11 @@ mod tests {
     fn the_notifier_still_warns_before_the_agent_exists() {
         let told = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&told);
-        let warn: BustNotifier = Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_owned()));
+        let warn: BustNotifier = Arc::new(move |t: &str, _: BustCause| sink.lock().unwrap().push(t.to_owned()));
         let notify = with_agent_notice(Some(warn), Arc::default()).expect("a notifier");
-        notify("busted");
-        assert_eq!(*told.lock().unwrap(), vec!["busted".to_owned()]);
+        notify("busted", BustCause::PrefixChange);
+        notify("switched", BustCause::ModelSwitch);
+        assert_eq!(*told.lock().unwrap(), vec!["busted".to_owned(), "switched".to_owned()]);
     }
 
     #[test]
@@ -358,7 +365,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let notify = warning(&env_with(dir.path(), None, None), &tx).unwrap();
-        notify("Prompt cache will be busted: x. About 5 tokens will be reprocessed.");
+        notify(
+            "Prompt cache will be busted: x. About 5 tokens will be reprocessed.",
+            BustCause::PrefixChange,
+        );
         match rx.try_recv() {
             Ok(UiRequest::CacheBust { text }) => {
                 assert_eq!(

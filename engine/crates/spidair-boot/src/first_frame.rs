@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use super::glyph::GlyphTier;
 use super::model;
 use super::scene;
 use super::welcome;
@@ -34,6 +35,8 @@ pub struct FirstFrame {
     due: Option<Instant>,
     /// The terminal environment the spider's glyph set and colour depth come from (see [`FirstFrame::set_env`]).
     env: fn(&str) -> Option<String>,
+    /// The glyph tier of the spider (see [`FirstFrame::set_glyphs`]).
+    glyphs: GlyphTier,
 }
 
 impl FirstFrame {
@@ -45,6 +48,7 @@ impl FirstFrame {
             pending: None,
             due: None,
             env: process_env,
+            glyphs: GlyphTier::Nerd,
         }
     }
 
@@ -101,6 +105,12 @@ impl FirstFrame {
         self.env = env;
     }
 
+    /// The glyph tier the spider and the welcome's marks are drawn with: the TUI's icon mode, resolved at startup (see
+    /// [`GlyphTier`]). The default is the terminal's own sextant or quadrant set.
+    pub fn set_glyphs(&mut self, tier: GlyphTier) {
+        self.glyphs = tier;
+    }
+
     /// The user has pressed a key or pasted: a Resume list still waiting shows now. The welcome itself stays until the
     /// transcript has something (the prompt sent, a session resumed), so a prompt being typed does not hide it.
     pub fn input_seen(&mut self) {
@@ -113,13 +123,15 @@ impl FirstFrame {
         if !transcript_empty {
             return;
         }
-        welcome::render(buf, area, &self.data, &|buf, area| spider(buf, area, self.env));
+        welcome::render_with(buf, area, &self.data, self.glyphs, &|buf, area| {
+            spider(buf, area, self.env, self.glyphs);
+        });
     }
 }
 
-/// Paints the welcome scene (34 by 15 cells at most) into the rectangle the welcome gives, in the glyph set and colour
-/// depth `env` names.
-fn spider(buf: &mut Buffer, area: Rect, env: fn(&str) -> Option<String>) {
+/// Paints the welcome scene (34 by 15 cells at most) into the rectangle the welcome gives, in the glyph tier `tier` and the
+/// colour depth `env` names.
+fn spider(buf: &mut Buffer, area: Rect, env: fn(&str) -> Option<String>, tier: GlyphTier) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -131,6 +143,7 @@ fn spider(buf: &mut Buffer, area: Rect, env: fn(&str) -> Option<String>) {
         (area.width, area.height),
         &sample,
         &all_row,
+        tier,
         &env,
     );
 }

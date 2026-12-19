@@ -1,7 +1,9 @@
-//! The Git tab of the side panel, top to bottom: the branch and its ahead/behind, the changes (the staged, changed and
-//! untracked files; `enter` opens a file's changes in the main view), the commit message box, and the rows the graph
-//! (`g`) takes at the foot. The branch list and the stashes are an overlay on `b`, in place of the changes. The push
-//! and pull preview is the one box drawn over the screen. Reads go through [`status`] and [`branches`], writes only
+//! The Git tab of the side panel, top to bottom: the branch and its ahead/behind, then one of two exclusive modes. The
+//! changes mode is the changes (the staged, changed and untracked files; `enter` opens a file's changes in the main
+//! view) with the commit message box under them, labelled `CHANGES`; `+`/`-` size the box and a drag of its top rule does
+//! the same with the mouse. The graph mode (`g`) is the commit graph, which
+//! takes the whole body, labelled `GRAPH`. The branch list and the stashes are an overlay on `b`, in place of the
+//! changes. The push and pull preview is the one box drawn over the screen. Reads go through [`status`] and [`branches`], writes only
 //! ever come from the operator's own keypresses ([`act`]); the agent keeps reading through `panel/changes`.
 //!
 //! Git's two letters are read XY: the index letter is what STAGED lists, the worktree letter what CHANGES lists, so a
@@ -19,18 +21,17 @@
 //! Keys: `j k ↑ ↓ home end` move, `space` stages or unstages the row (on a group header, the whole group), `a`/`u`
 //! stage and unstage everything, `x` discards the file, the group or the untracked files after a confirm box (`y` or
 //! `enter` runs it, `n` or `esc` drops it), `c` focuses the commit box (`enter` commits, `alt+enter` a new line,
-//! `ctrl+enter` commit and push, `alt+a` amend, `alt+s` sign-off, `esc` leaves it), `P` the push box and `p` the pull
+//! `ctrl+enter` commit and push, `alt+a` amend, `alt+s` sign-off, `esc` leaves it; `+`/`-` size the box), `P` the push box and `p` the pull
 //! box (`--ff-only`), `f` fetches, `S` switches to the branch under the cursor, `b` opens the branch overlay (`l`
-//! expands the remote, `esc` closes it), `g` opens the graph pane (below, `esc` closes it),
+//! expands the remote, `esc` closes it), `g` opens the graph mode (`g` or `esc` goes back to the changes),
 //! `enter` or `o` on a file row opens the whole file in the main view with its changes marked (a double click too), `r`
 //! refreshes, `/` filters and `esc` goes back and then unfocuses. `tab` moves the focus between this tab and the main
 //! view (in `app::input`). The wheel scrolls, a click selects a row (the button runs its verb, a group header acts like
 //! `space`).
 //!
-//! The commit graph ([`graph`], [`graph_view`]): `g` focuses the pane at the foot of the tab (`j`/`k` move, `enter` opens
-//! the commit's diff in the main view, `m` the commit menu, `F` the filter all/current/mine, `/` a search of the loaded
-//! commits), `+` and `-` size it (also a drag of its rule with the mouse), and the wheel scrolls it. A page is 200 commits;
-//! scrolling to the last loaded row reads the next.
+//! The commit graph ([`graph`], [`graph_view`]): `g` shows it in place of the changes (`j`/`k` move, `enter` opens the
+//! commit's diff in the main view, `m` the commit menu, `F` the filter all/current/mine, `/` a search of the loaded
+//! commits), and the wheel scrolls it. A page is 200 commits; scrolling to the last loaded row reads the next.
 //!
 //! The branch and stash verbs ([`branch_ops`]): `enter` or a click on a branch row opens the compare view of that
 //! branch, a double click or `S` checks it out (a dirty tree asks: stash and switch, or carry the changes), `m` or a
@@ -261,6 +262,12 @@ pub struct GitView {
     message_focus: bool,
     /// The commit message box's rectangle at the last render, for the mouse.
     message_area: Rect,
+    /// The commit box's height in rows, remembered for the session; 0 is the default (see `view::box_height`).
+    box_rows: u16,
+    /// The box's top rule is being dragged with the mouse.
+    dragging: bool,
+    /// The panel's foot draws this tab's keys (the column has the focus, no takeover is up): the body draws no key line.
+    foot_keys: bool,
     /// The write waiting for the operator's answer, when the confirm box is up.
     confirm: Option<Confirm>,
     /// The branch or stash menu, open under its row.
@@ -320,10 +327,6 @@ pub struct GitView {
     graph_cursor: usize,
     /// The first shown graph row.
     graph_scroll: usize,
-    /// The graph block's height in rows (its rule included), remembered for the session; 0 is the default share.
-    graph_rows: u16,
-    /// The split rule is being dragged with the mouse.
-    dragging: bool,
     /// The graph block's rectangle at the last render, for the mouse and the wheel.
     graph_area: Rect,
     /// The rows the last render drew for the graph, with their screen row: the index is into the shown commits.
@@ -379,6 +382,9 @@ impl GitView {
             message: GitBox::commit(),
             message_focus: false,
             message_area: Rect::default(),
+            box_rows: 0,
+            dragging: false,
+            foot_keys: false,
             confirm: None,
             menu: None,
             picker: None,
@@ -408,8 +414,6 @@ impl GitView {
             icons: IconMode::Unicode,
             graph_cursor: 0,
             graph_scroll: 0,
-            graph_rows: 0,
-            dragging: false,
             graph_area: Rect::default(),
             graph_hits: Vec::new(),
             graph_image: None,

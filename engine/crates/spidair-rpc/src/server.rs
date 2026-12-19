@@ -22,7 +22,7 @@ mod sessions;
 mod state;
 mod usage;
 
-pub use models::{set_thinking, supported_thinking_levels, switch_model};
+pub use models::{checked_thinking, fixed_effort_refusal, set_thinking, supported_thinking_levels, switch_model};
 
 use std::io;
 use std::path::PathBuf;
@@ -60,6 +60,12 @@ pub struct Refresh {
 pub trait Host: Send + Sync {
     /// The models the user can select (Pi's `get_available_models`).
     fn available_models(&self) -> Vec<Model>;
+
+    /// Sets the prompt-cache lifetime (`true` is 1 h) of the providers this host builds from now on, and returns whether
+    /// it changed. A host that builds no providers with a cache lifetime keeps the default: nothing changed.
+    fn set_long_retention(&self, _long: bool) -> bool {
+        false
+    }
 
     /// Re-runs the sources of the model catalogue (`models.json` and the stored catalog, and every discovery
     /// provider's `/models`): the models with credentials and one error per source that failed, as `source: reason`

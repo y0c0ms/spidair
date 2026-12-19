@@ -2,14 +2,14 @@
 source: crates/spidair-tui/src/panel/side/collapsed.rs
 expression: "snapshot(IconMode::Ascii, 8)"
 ---
-│<<  
-│@  2
-│<> •
-│#   
-│/  +
-│[x] 
-│    
-│    
+│<< 
+│A 2
+│D •
+│B  
+│F +
+│T  
+│   
+│   
 --
-     
- ^^^^
+    
+ ^^^

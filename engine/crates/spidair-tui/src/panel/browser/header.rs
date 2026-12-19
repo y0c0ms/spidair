@@ -91,12 +91,13 @@ pub(super) fn glyph(button: Button, mode: IconMode) -> &'static str {
         (Button::Reload, IconMode::Nerd) => "\u{F0450}",
         (Button::Back, IconMode::Unicode) => "←",
         (Button::Forward, IconMode::Unicode) => "→",
-        (Button::Reload, IconMode::Unicode) => "↻",
+        (Button::Reload, IconMode::Unicode) => icons::glyphs(mode).reload,
         (Button::Back, IconMode::Ascii) => "<",
         (Button::Forward, IconMode::Ascii) => ">",
         (Button::Reload, IconMode::Ascii) => "r",
         (Button::Pick, IconMode::Ascii) => "+",
-        (Button::Pick, _) => "⌖",
+        (Button::Pick, IconMode::Nerd) => "⌖",
+        (Button::Pick, IconMode::Unicode) => icons::glyphs(mode).pick,
     }
 }
 
@@ -333,13 +334,14 @@ mod tests {
     fn glyphs_follow_the_icon_mode() {
         assert_eq!(glyph(Button::Back, IconMode::Nerd), "\u{F004D}");
         assert_eq!(glyph(Button::Forward, IconMode::Unicode), "→");
+        assert_eq!(glyph(Button::Reload, IconMode::Unicode), "r");
         assert_eq!(glyph(Button::Reload, IconMode::Ascii), "r");
         assert_eq!(glyph(Button::Pick, IconMode::Ascii), "+");
         assert_eq!(glyph(Button::Pick, IconMode::Nerd), "⌖");
         assert_eq!(spinner(IconMode::Ascii, 100, false), "/");
         assert_eq!(
             spinner(IconMode::Unicode, 100, true),
-            "⠋",
+            "▀",
             "low motion: the first frame"
         );
     }

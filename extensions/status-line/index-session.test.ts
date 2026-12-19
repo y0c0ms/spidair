@@ -204,7 +204,7 @@ test("the elapsed toggle hides the duration field of the bottom border; the TTFT
     h.fire("session_start", { reason: "startup" });
     h.row("status.showTtft").set(true);
     h.row("status.elapsed").set(false);
-    assert.ok(!h.bottom().includes("◷ 0s"), h.bottom());
+    assert.ok(!h.bottom().includes("@ 0s"), h.bottom());
     h.row("status.elapsed").set(true);
     assert.ok(h.bottom().length > 0);
   } finally {

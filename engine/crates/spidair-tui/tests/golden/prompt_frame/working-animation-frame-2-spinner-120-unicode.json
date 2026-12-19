@@ -1,5 +1,5 @@
 {
-  "name": "working, animation frame 2 (spinner ⠹)",
+  "name": "working, animation frame 2 (spinner ▄)",
   "cols": 120,
   "icons": "unicode",
   "input": {
@@ -54,7 +54,7 @@
       "text"
     ],
     [
-      "◑",
+      "▒",
       "thinkingMedium"
     ],
     [
@@ -62,11 +62,11 @@
       "dim"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⌂",
+      "/",
       "muted"
     ],
     [
@@ -78,11 +78,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⑂",
+      "±",
       "muted"
     ],
     [
@@ -98,7 +98,7 @@
       "warning"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
@@ -116,15 +116,15 @@
       "border"
     ],
     [
-      "⛁ 12%",
+      "█ 12%",
       "warning"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⠹",
+      "▄",
       "accent"
     ],
     [
@@ -136,7 +136,7 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
@@ -152,7 +152,7 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
@@ -168,11 +168,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "⟲",
+      "~",
       "muted"
     ],
     [
@@ -184,11 +184,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "✦",
+      "+",
       "accent"
     ],
     [
@@ -200,11 +200,11 @@
       "text"
     ],
     [
-      " › ",
+      " | ",
       "border"
     ],
     [
-      "↯",
+      "»",
       "muted"
     ],
     [

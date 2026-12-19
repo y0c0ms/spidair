@@ -12,7 +12,8 @@
 /// An sRGB colour.
 pub type Rgb = [u8; 3];
 
-/// Glyph set: sextants (2 by 3 sub-pixels) or quadrants (2 by 2).
+/// Glyph set of the spider: sextants (2 by 3 sub-pixels) or quadrants (2 by 2). The spider is drawn in the nerd tier only
+/// (see [`GlyphTier`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlyphMode {
     /// Unicode 13 sextants.
@@ -172,6 +173,32 @@ pub fn boot_depth(env: &dyn Fn(&str) -> Option<String>) -> Depth {
     }
 }
 
+// ------------------------------------------------------------------ glyph tier (the welcome and the boot animation)
+
+/// The glyph set the welcome and the boot animation draw with, from the TUI's icon mode (`status-line.icons`,
+/// `SPIDAIR_GLYPHS`, `auto`; see `spidair_tui::prompt_frame::icons`). `Nerd` draws the mascot, the sextant or quadrant
+/// art of [`glyph_mode`], and the boot animation. `Unicode` and `Ascii` draw no mascot at all: the welcome has no art
+/// column and the boot animation does not play. They set the welcome's marks and its ASCII form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphTier {
+    /// The mascot, in the terminal's sextant or quadrant glyph set ([`glyph_mode`]).
+    Nerd,
+    /// Characters every default Windows console font has; no mascot.
+    Unicode,
+    /// ASCII only; no mascot.
+    Ascii,
+}
+
+/// The glyph set of the spider in `tier`: [`boot_glyph`] in the nerd tier (the terminal's sextant or quadrant set, which
+/// `SPIDAIR_GLYPHS=sextant|quadrant` may force), `None` in the others, which draw no spider.
+#[must_use]
+pub fn tier_glyph(tier: GlyphTier, env: &dyn Fn(&str) -> Option<String>) -> Option<GlyphMode> {
+    match tier {
+        GlyphTier::Nerd => Some(boot_glyph(env)),
+        GlyphTier::Unicode | GlyphTier::Ascii => None,
+    }
+}
+
 // ------------------------------------------------------------------ colour (render.ts)
 
 fn lum(c: Rgb) -> f64 {
@@ -249,7 +276,7 @@ impl Tally {
 
 // One cell from its sub-pixel colours (row-major, `sw` wide): the two most common colours become fg and bg, and the
 // sub-pixels nearest the foreground set the bits of the glyph (cellFrom in spider.ts).
-fn cell_from(subs: &[Option<Rgb>], sw: usize, mode: GlyphMode, depth: Depth) -> CellOut {
+fn cell_from(subs: &[Option<Rgb>], sw: usize, codepoints: &[u32], depth: Depth) -> CellOut {
     let mut t = Tally::default();
     for &s in subs {
         t.add(s);
@@ -297,7 +324,7 @@ fn cell_from(subs: &[Option<Rgb>], sw: usize, mode: GlyphMode, depth: Depth) -> 
             bits |= 1 << (row * 2 + col);
         }
     }
-    let ch = glyph(mode, bits);
+    let ch = glyph(codepoints, bits);
     CellOut {
         ch,
         fg: Some(shown(a, depth)),
@@ -305,15 +332,11 @@ fn cell_from(subs: &[Option<Rgb>], sw: usize, mode: GlyphMode, depth: Depth) -> 
     }
 }
 
-fn glyph(mode: GlyphMode, bits: usize) -> char {
+fn glyph(codepoints: &[u32], bits: usize) -> char {
     if bits == 0 {
         return ' ';
     }
-    let cp = match mode {
-        GlyphMode::Sextant => SEXTANT_CODEPOINTS[bits],
-        GlyphMode::Quadrant => QUADRANT_CODEPOINTS[bits],
-    };
-    char::from_u32(cp).unwrap_or('\u{FFFD}')
+    char::from_u32(codepoints[bits]).unwrap_or('\u{FFFD}')
 }
 
 // Quadrant cell: the grid pass. A cell with only silk becomes braille dots; otherwise each quadrant pixel takes the
@@ -358,7 +381,7 @@ fn quadrant_cell(
             .find(|&m| t.count(Some(m)) >= MUST_SHARE)
             .map_or_else(|| most_common(&t), Some);
     }
-    cell_from(&subs, 2, GlyphMode::Quadrant, depth)
+    cell_from(&subs, 2, &QUADRANT_CODEPOINTS, depth)
 }
 
 // The colour of a quadrant pixel: the first colour with the most weight, empty space weighing NULL_WEIGHT.
@@ -414,7 +437,7 @@ fn braille_cell(grid: &[Option<Rgb>; 64], depth: Depth) -> CellOut {
 /// the colour there, or `None` for empty. `span(row)` gives the column range `[start, end)` sampled on that row; `None`
 /// skips the row (its cells are blank). Port of `renderScene` in spider.ts.
 ///
-/// Assumes the platform renders sextant and quadrant glyphs (see [`glyph_mode`]).
+/// The sextant and quadrant sets assume the platform draws those glyphs (see [`glyph_mode`]).
 #[must_use]
 pub fn render_scene(
     sample: &dyn Fn(f64, f64) -> Option<Rgb>,
@@ -431,12 +454,13 @@ pub fn render_scene(
         let mut line = Vec::with_capacity(usize::from(cols));
         for c in 0..cols {
             let inside = active.is_some_and(|(a, b)| c >= a && c < b);
-            line.push(if !inside {
-                BLANK
-            } else if mode == GlyphMode::Quadrant {
-                quadrant_cell(sample, c, r, depth, &mut grid)
+            line.push(if inside {
+                match mode {
+                    GlyphMode::Quadrant => quadrant_cell(sample, c, r, depth, &mut grid),
+                    GlyphMode::Sextant => sextant_cell(sample, c, r, depth),
+                }
             } else {
-                sextant_cell(sample, c, r, depth)
+                BLANK
             });
         }
         out.push(line);
@@ -453,5 +477,5 @@ fn sextant_cell(sample: &dyn Fn(f64, f64) -> Option<Rgb>, c: u16, r: u16, depth:
             subs[usize::from(j) * 2 + usize::from(i)] = sample(x, y);
         }
     }
-    cell_from(&subs, 2, GlyphMode::Sextant, depth)
+    cell_from(&subs, 2, &SEXTANT_CODEPOINTS, depth)
 }

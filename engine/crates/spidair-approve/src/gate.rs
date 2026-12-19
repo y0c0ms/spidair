@@ -1,8 +1,10 @@
 //! The approver: the session's mode and grants, and the one call that decides a tool call and, when asked, waits for
 //! the user's answer through an [`AskBridge`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use serde_json::Value;
 use spidair_types::BoxFuture;
@@ -23,15 +25,18 @@ pub trait AskBridge: Send + Sync {
 struct State {
     mode: Mode,
     grants: Grants,
+    /// The command guard's attempts per normalised call this session (see [`Approver::count_attempt`]).
+    attempts: HashMap<String, u32>,
 }
 
-/// The approval state of one session: the mode (switchable while it runs), the grants, and the agent's own files (see
-/// [`Approver::with_agent_dir`]).
+/// The approval state of one session: the mode (switchable while it runs), the grants, the agent's own files (see
+/// [`Approver::with_agent_dir`]), and whether away mode is on (see [`Approver::away_latch`]).
 #[derive(Debug)]
 pub struct Approver {
     cwd: RwLock<PathBuf>,
     files: Option<AgentFiles>,
     state: Mutex<State>,
+    away: Arc<AtomicBool>,
 }
 
 impl Approver {
@@ -43,8 +48,21 @@ impl Approver {
             state: Mutex::new(State {
                 mode,
                 grants: Grants::default(),
+                attempts: HashMap::new(),
             }),
+            away: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The latch that is set while away mode is on: nobody can answer a question then. The host gives it to the
+    /// away extension (`Extension::set_away_latch`), which stores the state in it.
+    pub fn away_latch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.away)
+    }
+
+    /// Whether away mode is on: the operator is away, and nobody can answer.
+    pub fn away(&self) -> bool {
+        self.away.load(Ordering::SeqCst)
     }
 
     /// The approver with the agent dir `dir` of the session: a call that changes its `models.json`, `models-store.json`,
@@ -80,9 +98,36 @@ impl Approver {
         self.state().mode = mode;
     }
 
-    /// Forgets every grant of the session (`/new` and `/resume` start a session that grants nothing yet).
+    /// Forgets every grant of the session, and the command guard's attempt counts (`/new` and `/resume` start a session
+    /// that grants and has tried nothing yet).
     pub fn clear_grants(&self) {
-        self.state().grants = Grants::default();
+        let mut state = self.state();
+        state.grants = Grants::default();
+        state.attempts.clear();
+    }
+
+    /// Counts one attempt of the command guard's call `key` (its normalised form) in this session, and returns the count
+    /// including this attempt.
+    pub fn count_attempt(&self, key: &str) -> u32 {
+        let mut state = self.state();
+        let count = state.attempts.entry(key.to_owned()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// Asks the operator about a call the command guard blocked, and returns the answer for the guard to act on. A session
+    /// grant under `key` (an earlier "allow for this session" of the same rule and command) answers [`Answer::AllowOnce`]
+    /// without asking. "Allow for this session" is stored under `key`, and only where `req.offers_session`.
+    pub async fn guard_ask(&self, key: Key, req: AskRequest, bridge: &dyn AskBridge) -> Answer {
+        if self.state().grants.contains(&key) {
+            return Answer::AllowOnce;
+        }
+        let offers_session = req.offers_session;
+        let answer = bridge.ask(req).await;
+        if answer == Answer::AllowSession && offers_session {
+            self.state().grants.grant(key);
+        }
+        answer
     }
 
     /// The session's grants as `(tool, pattern)` pairs, in a stable order: what an engine that hands this session over
@@ -130,6 +175,7 @@ impl Approver {
                 summary: config::summary(&base),
                 detail: String::new(),
                 offers_session: false,
+                deny_focused: false,
             };
             return (Decision::Ask(req), true);
         }
@@ -198,6 +244,10 @@ impl Approver {
             }
             Answer::Deny => Err(format!(
                 "Denied by the user: {summary}. Do not retry it; ask the user how to proceed."
+            )),
+            Answer::TimedOut(wait) => Err(format!(
+                "no answer within {} s: {summary}. Do not retry it; ask the user how to proceed.",
+                wait.as_secs()
             )),
         }
     }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use spidair::config::{AuthSource, Config, Env, ResolvedModel};
-use spidair::guard::composed_hook;
+use spidair::guard::{InboxSink, composed_hook};
 use spidair::inbox;
 use spidair::todo::todo_tool;
 use spidair::tools::web_tools;
@@ -15,7 +15,7 @@ use spidair_approve::Approver;
 use spidair_compact::RecallTool;
 use spidair_lazy::{Bundle, CallGate, Registry, STANDARD_BUNDLES, is_core};
 use spidair_provider::BearerToken;
-use spidair_provider::{Auth, BustNotifier, CacheOptions, CacheStats};
+use spidair_provider::{Auth, BustCause, BustNotifier, CacheOptions, CacheStats};
 use spidair_rolebash::RoleBashGate;
 use spidair_session::{Context, Session};
 use spidair_todo::TodoStore;
@@ -75,6 +75,19 @@ fn read_resume(session: Option<&Session>) -> Result<Option<Context>> {
         .transpose()
 }
 
+/// The session file a start loads before its first frame, when it loads one: the `--session` file, or the most recent one
+/// for `--resume`. `None` for a new session, a session id (its file is looked up on open) or no session.
+pub(crate) fn session_to_load(args: &Args, config: &Config, cwd: &Path) -> Option<PathBuf> {
+    if args.no_session {
+        return None;
+    }
+    match &args.session {
+        Some(path) => path.is_file().then(|| path.clone()),
+        None if args.resume => Session::most_recent(&config.sessions_dir(cwd).ok()?).ok().flatten(),
+        None => None,
+    }
+}
+
 /// The session the arguments ask for: none, a given file or session id (see `--session`), the most recent one, or a new
 /// one.
 fn open_session(args: &Args, config: &Config, cwd: &Path) -> Result<Option<Session>> {
@@ -102,7 +115,7 @@ fn open_session(args: &Args, config: &Config, cwd: &Path) -> Result<Option<Sessi
 }
 
 /// The model pattern: `--provider`/`--model`, else the resumed session's model, else the default.
-fn model_pattern(args: &Args, resumed: Option<&Context>) -> Result<Option<String>> {
+pub(crate) fn model_pattern(args: &Args, resumed: Option<&Context>) -> Result<Option<String>> {
     Ok(match (&args.provider, &args.model) {
         (Some(p), Some(m)) if !m.contains('/') => Some(format!("{p}/{m}")),
         (_, Some(m)) => Some(m.clone()),
@@ -191,20 +204,25 @@ pub(crate) fn headless_tools(tools: Vec<Arc<dyn Tool>>, plan_on: bool) -> Vec<Ar
     kept.into_iter().map(|(_, tool)| tool).collect()
 }
 
-/// The prompt-cache lifetime of this process: `PI_CACHE_RETENTION` when set (`long` is 1 h; the subagent runner gives
-/// every child `short`, since a child's turns come seconds apart), else `cache-control.retention` in settings.json (the
-/// `/settings` row, Node's key), else 1 h. Chosen once at start and never switched mid-session: a switch rewrites the
-/// whole prompt once.
-pub(crate) fn long_cache_retention(agent_dir: &Path) -> bool {
+/// The prompt-cache lifetime of the main session (`true` is 1 h): `session` is the session's own choice (the Settings
+/// tab's Session row, see [`long_retention`]), the rest is read from the environment and settings.json.
+pub(crate) fn long_cache_retention(agent_dir: &Path, session: Option<bool>) -> bool {
     let settings = crate::cmd_io::read_settings(&agent_dir.join("settings.json")).unwrap_or(Value::Null);
-    long_retention_from(std::env::var("PI_CACHE_RETENTION").ok().as_deref(), &settings)
+    long_retention(std::env::var("PI_CACHE_RETENTION").ok().as_deref(), session, &settings)
 }
 
-/// [`long_cache_retention`]'s rule: the variable when set, else the setting, else long.
-fn long_retention_from(env: Option<&str>, settings: &Value) -> bool {
-    match env {
-        Some(value) => value == "long",
-        None => settings.pointer("/cache-control/retention").and_then(Value::as_str) != Some("short"),
+/// The prompt-cache lifetime's rule, first match wins:
+/// 1. `PI_CACHE_RETENTION=short` pins 5 min: the subagent runner gives every child it starts this, and a child's turns
+///    come seconds apart; no session choice or setting overrides it;
+/// 2. the session's own choice (`session`), when it has one;
+/// 3. `PI_CACHE_RETENTION=long` (the launcher sets it from settings at start, so it mirrors them);
+/// 4. `cache-control.retention` in settings.json (`short` or long; absent is long, Node's default).
+fn long_retention(env: Option<&str>, session: Option<bool>, settings: &Value) -> bool {
+    match (env, session) {
+        (Some("short"), _) => false,
+        (_, Some(long)) => long,
+        (Some(value), None) => value == "long",
+        (None, None) => settings.pointer("/cache-control/retention").and_then(Value::as_str) != Some("short"),
     }
 }
 
@@ -388,6 +406,34 @@ fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<
     Ok(())
 }
 
+/// The refusal of the thinking level `chosen` at startup on a resumed session whose recorded level is `recorded`. A startup
+/// change has no question to ask, so a change that the session's fixed request effort cannot take is refused in every
+/// mode (see `spidair_rpc::fixed_effort_refusal`). Only the session's own model keeps that effort, so another model is not
+/// refused.
+fn print_thinking_refusal(
+    resumed: Option<&Context>,
+    model: &Model,
+    recorded: ThinkingLevel,
+    chosen: ThinkingLevel,
+) -> Option<String> {
+    let context = resumed.filter(|c| same_model(c, model))?;
+    spidair_rpc::fixed_effort_refusal(
+        model,
+        spidair_agent::fixed_request_thinking(&context.messages).is_some(),
+        recorded,
+        chosen,
+    )
+}
+
+/// Whether the resumed conversation `context` was sent with `model`: the provider and the model id of its last model
+/// change or message (`Context::model`). Another model starts a new cache, so its request effort is not kept.
+fn same_model(context: &Context, model: &Model) -> bool {
+    context
+        .model
+        .as_ref()
+        .is_some_and(|m| m.provider == model.provider && m.model_id == model.id)
+}
+
 /// Records the model and thinking level in the session: always for a new one, on change for a resumed one.
 fn record_settings(
     session: &mut Session,
@@ -424,11 +470,16 @@ pub(crate) async fn register_llama_swap(config: &mut Config, env: &Env) {
 /// The prompt-cache options of a run's providers: the stats they all share (the previous request, the compactions'
 /// forgetting), the bust warning, and the cache retention the config asks for. A model switch builds its provider with
 /// the same options, so the switched model's first request is compared with the last one before it.
-pub(crate) fn cache_options(agent_dir: &Path, stats: CacheStats, notify: Option<BustNotifier>) -> CacheOptions {
+pub(crate) fn cache_options(
+    agent_dir: &Path,
+    session: Option<bool>,
+    stats: CacheStats,
+    notify: Option<BustNotifier>,
+) -> CacheOptions {
     CacheOptions {
         stats,
         notify: Some(logged_bust(notify, crate::ext_host::log_line)),
-        long_retention: Some(long_cache_retention(agent_dir)),
+        long_retention: Some(long_cache_retention(agent_dir, session)),
         ..CacheOptions::default()
     }
 }
@@ -436,10 +487,10 @@ pub(crate) fn cache_options(agent_dir: &Path, stats: CacheStats, notify: Option<
 /// The bust notifier of a run: every bust is appended to `spidair.log` as `cache bust: <warning text>` (the warning
 /// names the cause), then shown through `notify` when there is one. The log keeps the bust where no warning is shown.
 fn logged_bust(notify: Option<BustNotifier>, log: impl Fn(&str) + Send + Sync + 'static) -> BustNotifier {
-    Arc::new(move |text: &str| {
+    Arc::new(move |text: &str, cause: BustCause| {
         log(&format!("cache bust: {text}"));
         if let Some(notify) = &notify {
-            notify(text);
+            notify(text, cause);
         }
     })
 }
@@ -612,9 +663,10 @@ fn swarm_section(tools: &[Arc<dyn Tool>], leads: bool) -> Option<String> {
 }
 
 /// Builds the agent the arguments ask for, with its session, in the approval mode the arguments and settings give.
-/// `extra` are tools besides the built-in ones (empty when there are none). `env` is the environment the build reads:
-/// the process's for the restart preflight (its real startup path without the TUI), a fixed one for the tests. The modes
-/// call [`build_with`] with the approver they made.
+/// `extra` are tools besides the built-in ones (empty when there are none). `env` is the environment the build reads, a
+/// fixed one for the tests. The modes call [`build_with`] with the approver they made; the restart preflight does not
+/// build (it checks the session file's tail, see `restart::preflight_startup`).
+#[cfg(test)]
 pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn Tool>>, env: &Env) -> Result<Built> {
     let approver = approve::approver(args, config.dir().path(), env, cwd)?;
     let budget = crate::wiring::BudgetLink::new(&config.settings().budget, &args.budget, env)?;
@@ -683,6 +735,10 @@ pub(crate) fn build_with(
     let resolved = config.resolve(pattern.as_deref())?;
     let resumed_thinking = resumed.as_ref().and_then(|c| c.thinking_level.as_deref()?.parse().ok());
     let thinking = args.thinking.or(resumed_thinking).unwrap_or(resolved.thinking);
+    let recorded = resumed_thinking.unwrap_or(resolved.thinking);
+    if let Some(message) = print_thinking_refusal(resumed.as_ref(), &resolved.model, recorded, thinking) {
+        return Err(Error::Config(message));
+    }
     let session_id = session.as_ref().map_or_else(ids::new_session_id, |s| s.id().to_owned());
     let mut extra = extra;
     if let Some(s) = session.as_mut() {
@@ -705,7 +761,12 @@ pub(crate) fn build_with(
     checkpoints.extend(links.edit_baselines);
     // The interactive screen's dialog answers the gate when the caller gives one; otherwise the line bridge or none.
     let approval = links.approval.or_else(|| approve::bridge(args));
-    let command = composed_hook(cwd, false, approver, approval, checkpoints);
+    // The guard's questions that nobody can answer (away mode) are filed in the session's Inbox.
+    let inbox = session.as_ref().map(|shared| {
+        let shared = Arc::clone(shared);
+        Arc::new(move |text: String| lock(&shared).record_question(text)) as InboxSink
+    });
+    let command = composed_hook(cwd, false, approver, approval, inbox, checkpoints);
     let (guard, hook_tools) = wrap(Arc::clone(&command) as Arc<dyn ToolHook>)?;
     extra.extend(hook_tools);
     let settings = config.settings();
@@ -779,10 +840,11 @@ pub(crate) fn build_with(
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     // The stats are shared with the compactions below: a compaction forgets the previous request (see `cache_notice`).
     let cache = links.cache_stats.clone();
+    let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
     let provider = build_provider_with(
         &resolved.model,
         resolved.auth.as_ref(),
-        cache_options(config.dir().path(), cache.clone(), links.bust.clone()),
+        cache_options(config.dir().path(), session_long, cache.clone(), links.bust.clone()),
     )?;
     let mut cfg = AgentConfig::new(provider, resolved.model.clone());
     cfg.usage_source = Some(Arc::new(usage_host::Windows(usage_service)));
@@ -841,7 +903,10 @@ pub(crate) fn build_with(
     }
     spidair_types::startup_mark("job_restore");
     if let Some(ctx) = resumed {
+        // The request effort the resumed conversation's last request sent: its cached prefix holds on the next request.
+        let effort = spidair_agent::fixed_request_thinking(&ctx.messages).filter(|_| same_model(&ctx, &resolved.model));
         agent.replace_messages(ctx.messages);
+        agent.set_request_thinking(effort);
     }
     spidair_types::startup_mark("agent_messages");
     wiring.session_start();
@@ -880,6 +945,8 @@ fn prompt_sections(
     if let Some(listing) = skills::prompt_listing(env, cwd, skills::current_root(env).as_deref()) {
         sections.set_section("skills", listing);
     }
+    // The operator's rules go into every run's prompt, the headless one included (see `prompt::OPERATOR_RULES`).
+    sections.set_section(prompt::OPERATOR_RULES_SECTION, prompt::OPERATOR_RULES);
     sections
 }
 
@@ -924,7 +991,8 @@ impl BasePrompt {
         }
         let default = sections.text();
         match (&self.replaced, &self.appended) {
-            (Some(replaced), _) => replaced.clone(),
+            // A prompt that replaces the default sections still carries the operator rules.
+            (Some(replaced), _) => format!("{replaced}\n\n{}", prompt::operator_rules_text()),
             (None, Some(extra)) => format!("{default}\n\n{extra}"),
             (None, None) => default,
         }
@@ -943,9 +1011,62 @@ mod tests {
     use spidair_lazy::{ENABLE_TOOL, TOOL_SEARCH, argument_problems};
     use spidair_subagents::runner::Runner;
     use spidair_subagents::settings::Settings;
-    use spidair_types::{ToolDef, without_nulls};
+    use spidair_types::{AssistantMessage, Message, ToolDef, UserMessage, without_nulls};
 
     use super::*;
+
+    #[test]
+    fn a_startup_level_change_the_resumed_effort_cannot_take_is_refused() {
+        let model = Model {
+            provider: "deepseek".into(),
+            id: "deepseek-v4".into(),
+            reasoning: true,
+            ..Model::default()
+        };
+        let reply = |thinking: &str| {
+            Message::Assistant(AssistantMessage {
+                thinking_level: Some(thinking.to_owned()),
+                ..AssistantMessage::default()
+            })
+        };
+        let resumed = |messages: Vec<Message>, provider: &str, model_id: &str| Context {
+            messages,
+            thinking_level: None,
+            model: Some(spidair_session::ModelRef {
+                provider: provider.into(),
+                model_id: model_id.into(),
+            }),
+        };
+        let sent = resumed(
+            vec![Message::User(UserMessage::new("a")), reply("medium")],
+            "deepseek",
+            "deepseek-v4",
+        );
+        let refused = print_thinking_refusal(Some(&sent), &model, ThinkingLevel::Medium, ThinkingLevel::High);
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|m| m.contains("cannot change the thinking level mid-session")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            print_thinking_refusal(Some(&sent), &model, ThinkingLevel::Medium, ThinkingLevel::Medium),
+            None,
+            "the same level is not a change"
+        );
+        let other_model = resumed(vec![reply("medium")], "anthropic", "claude-haiku-5-5");
+        assert_eq!(
+            print_thinking_refusal(Some(&other_model), &model, ThinkingLevel::Medium, ThinkingLevel::High),
+            None,
+            "another model starts its own cache"
+        );
+        let unfixed = resumed(vec![Message::User(UserMessage::new("a"))], "deepseek", "deepseek-v4");
+        assert_eq!(
+            print_thinking_refusal(Some(&unfixed), &model, ThinkingLevel::Medium, ThinkingLevel::High),
+            None,
+            "no request fixed the effort yet"
+        );
+    }
 
     #[test]
     fn a_bust_is_logged_as_a_cache_bust_line_with_or_without_a_warning() {
@@ -956,38 +1077,57 @@ mod tests {
         let text =
             "Prompt cache will be busted: message 4 of 6 (system) changed. About 900 tokens will be reprocessed.";
         let with_warning = logged_bust(
-            Some(Arc::new(move |t: &str| shown.lock().unwrap().push(t.to_owned()))),
+            Some(Arc::new(move |t: &str, _: BustCause| {
+                shown.lock().unwrap().push(t.to_owned());
+            })),
             move |line: &str| sink.lock().unwrap().push(line.to_owned()),
         );
-        with_warning(text);
+        with_warning(text, BustCause::PrefixChange);
         assert_eq!(*warned.lock().unwrap(), [text.to_owned()], "the warning is still shown");
         let sink = Arc::clone(&logged);
         let without_warning = logged_bust(None, move |line: &str| sink.lock().unwrap().push(line.to_owned()));
-        without_warning(text);
+        without_warning(text, BustCause::PrefixChange);
         let expected = format!("cache bust: {text}");
         assert_eq!(*logged.lock().unwrap(), [expected.clone(), expected]);
     }
 
     #[test]
     fn the_main_session_caches_for_an_hour_unless_told_otherwise() {
-        assert!(long_retention_from(None, &Value::Null), "absent: 1 h");
-        assert!(long_retention_from(
+        assert!(long_retention(None, None, &Value::Null), "absent: 1 h");
+        assert!(long_retention(
+            None,
             None,
             &json!({"cache-control": {"retention": "long"}})
         ));
-        assert!(!long_retention_from(
+        assert!(!long_retention(
+            None,
             None,
             &json!({"cache-control": {"retention": "short"}})
         ));
-        // The variable beats the setting: the subagent runner gives every child `short`.
-        assert!(!long_retention_from(
-            Some("short"),
-            &json!({"cache-control": {"retention": "long"}})
-        ));
-        assert!(long_retention_from(
+        // `long` in the environment is the launcher's copy of the setting: it does not beat a `short` in the file.
+        assert!(long_retention(
             Some("long"),
-            &json!({"cache-control": {"retention": "short"}})
+            None,
+            &json!({"cache-control": {"retention": "long"}})
         ));
+        assert!(long_retention(Some("long"), None, &Value::Null));
+        assert!(!long_retention(Some("short"), None, &Value::Null));
+    }
+
+    #[test]
+    fn a_session_choice_beats_the_setting_but_not_the_short_pin() {
+        let short = json!({"cache-control": {"retention": "short"}});
+        let long = json!({"cache-control": {"retention": "long"}});
+        assert!(long_retention(None, Some(true), &short), "the session's 1 h");
+        assert!(!long_retention(None, Some(false), &long), "the session's 5 min");
+        assert!(
+            !long_retention(Some("long"), Some(false), &long),
+            "the launcher's long is not a pin"
+        );
+        assert!(
+            !long_retention(Some("short"), Some(true), &long),
+            "the child's pin holds over a session choice"
+        );
     }
 
     /// The names of the tools `--tools` leaves (`only`), with the mode's `subagent` tool offered.
@@ -1869,6 +2009,36 @@ mod base_prompt_tests {
         }
     }
 
+    #[test]
+    fn the_operator_rules_are_in_the_main_and_the_subagent_prompts_and_identical_across_requests() {
+        // A subagent is a child process started with --system-prompt (replaced) or --append-system-prompt (appended).
+        let section = format!("<operator_rules>\n{}\n</operator_rules>", prompt::OPERATOR_RULES);
+        let variants = [
+            base(),
+            BasePrompt {
+                headless: true,
+                ..base()
+            },
+            BasePrompt {
+                replaced: Some("You are a child.".to_owned()),
+                ..base()
+            },
+            BasePrompt {
+                appended: Some("Child rules.".to_owned()),
+                ..base()
+            },
+        ];
+        for prompt in &variants {
+            let text = prompt.text(Path::new("/p"));
+            assert!(text.contains(&section), "the operator rules are in the prompt:\n{text}");
+            assert_eq!(
+                text,
+                prompt.text(Path::new("/p")),
+                "the prompt is identical on the next request"
+            );
+        }
+    }
+
     /// A folder as the cwd section names it: its path with `/` separators (`prompt::default_prompt`), on every platform.
     fn cwd_section(folder: &Path) -> String {
         folder.display().to_string().replace('\\', "/")
@@ -1898,6 +2068,13 @@ mod base_prompt_tests {
         let root = tempfile::tempdir().unwrap();
         let mut base = base();
         base.replaced = Some("fixed".to_owned());
-        assert_eq!(base.text(root.path()), "fixed");
+        // The arguments' prompt replaces the default sections; the operator rules follow it in every folder.
+        assert_eq!(
+            base.text(root.path()),
+            format!(
+                "fixed\n\n<operator_rules>\n{}\n</operator_rules>",
+                prompt::OPERATOR_RULES
+            )
+        );
     }
 }

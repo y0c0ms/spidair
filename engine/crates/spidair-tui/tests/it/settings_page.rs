@@ -22,6 +22,8 @@ fn ch(c: char) -> KeyEvent {
 
 fn row(id: &str, group: &str, kind: RowKind, value: Value) -> SettingRow {
     SettingRow {
+        section: spidair_tui::settings::Section::Harness,
+        owner: None,
         id: id.to_owned(),
         group: group.to_owned(),
         label: id.rsplit('.').next().unwrap_or(id).to_owned(),

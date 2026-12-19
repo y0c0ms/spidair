@@ -9,6 +9,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use spidair_boot::glyph::GlyphTier;
 use spidair_boot::model;
 use spidair_boot::pose::{Pose, pose_at};
 use spidair_boot::raster::{self, Scene};
@@ -27,7 +28,7 @@ fn text_box(pose: &Pose, cols: u16, rows: u16) -> Option<Bbox> {
     let pose = Pose { sheet: None, ..*pose };
     let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
     let env = |k: &str| (k == "SPIDAIR_GLYPHS").then(|| "sextant".to_owned());
-    scene::paint_with(&mut buf, &pose, &Theme::default(), &env);
+    scene::paint_with(&mut buf, &pose, &Theme::default(), &env, GlyphTier::Nerd);
     let mut bb: Option<Bbox> = None;
     for r in 0..rows {
         for c in 0..cols {

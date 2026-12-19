@@ -14,8 +14,10 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use spidair_tui::Theme;
 use spidair_tui::app::{App, AppCommand};
+use spidair_tui::commands::CommandData;
 use spidair_tui::theme::Token;
 use spidair_types::AgentEvent;
+use spidair_types::ThinkingLevel;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const ALT: KeyModifiers = KeyModifiers::ALT;
@@ -252,5 +254,191 @@ fn leave_welcome(app: &mut App) {
             message: Box::new(Message::User(UserMessage::new("hi".to_owned()))),
         }]),
         Instant::now(),
+    );
+}
+
+/// The Agents tab with one subagent run in it: the Esc regression the operator reported on Agents (issue 40) is checked
+/// with a run on show, since an empty tab was the first thing tried.
+fn app_with_one_run() -> App {
+    use spidair_subagents::{RunNode, RunStatus};
+    use std::path::PathBuf;
+    let run = RunNode {
+        cost_usd: 0.0,
+        subtree_tokens: 0,
+        subtree_cost_usd: 0.0,
+        allocation: None,
+        pid: None,
+        id: "run-a".to_owned(),
+        parent: None,
+        agent: "explore".to_owned(),
+        model: None,
+        thinking: None,
+        task: "task of run-a".to_owned(),
+        status: RunStatus::Running,
+        depth: 0,
+        cwd: PathBuf::from("/tmp"),
+        worktree: None,
+        output: PathBuf::from("/tmp/out"),
+        started_ms: 1_000,
+        ended_ms: None,
+        turns: 1,
+        tool_calls: 0,
+        tokens: 0,
+        cache_read: 0,
+        activity: "reading".to_owned(),
+        question: None,
+        children: Vec::new(),
+    };
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    app.handle_ui(UiRequest::SetRuns(vec![run]), Instant::now());
+    app
+}
+
+/// Esc returns the keys to the prompt from the Agents tab, with and without a run on show, after Tab and Shift+Tab (the
+/// Agents tab has one pane, so they change nothing).
+#[test]
+fn esc_returns_the_keys_from_agents_with_and_without_a_run() {
+    for mut app in [App::new(Theme::default()), app_with_one_run()] {
+        leave_welcome(&mut app);
+        alt(&mut app, '1');
+        draw(&mut app);
+        press(&mut app, KeyCode::Tab, NONE);
+        press(&mut app, KeyCode::BackTab, NONE);
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.side().focused(), "esc gives the keys back from Agents");
+        assert!(!screen(&mut app).contains("keys:"), "the frame has the keys again");
+    }
+}
+
+/// Shift+Tab with a side tab focused never changes the thinking level: the tab owns the key (Agents has no inner pane,
+/// so nothing moves), and the prompt's cycle comes back once Esc gives the keys to the prompt.
+#[test]
+fn shift_tab_on_a_focused_side_tab_does_not_cycle_the_thinking_level() {
+    let mut app = App::new(Theme::default());
+    app.handle_ui(
+        UiRequest::SetCommandData(Box::new(CommandData {
+            thinking: Some("low".into()),
+            thinking_levels: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High],
+            ..CommandData::default()
+        })),
+        Instant::now(),
+    );
+    leave_welcome(&mut app);
+    alt(&mut app, '1');
+    assert!(app.side().focused());
+    assert_eq!(press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT), None);
+    assert!(app.side().focused(), "the Agents tab keeps the keys");
+    assert!(
+        !screen(&mut app).contains("Thinking level:"),
+        "no level change on screen"
+    );
+
+    esc(&mut app, Instant::now());
+    assert_eq!(
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT),
+        Some(AppCommand::SetThinking(ThinkingLevel::High)),
+        "with the prompt's keys, shift+tab cycles the level again"
+    );
+}
+
+/// Esc returns the keys to the prompt from every tab (alt+1 to alt+8; the Browser tab is opt-in and has its own keys).
+#[test]
+fn esc_returns_the_keys_to_the_prompt_from_every_tab() {
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    for digit in '1'..='8' {
+        alt(&mut app, digit);
+        assert!(app.side().focused(), "alt+{digit} gives the tab the keys");
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.side().focused(), "esc gives the keys back from tab alt+{digit}");
+        assert!(
+            !screen(&mut app).contains("keys:"),
+            "the frame has the keys again after alt+{digit}"
+        );
+    }
+}
+
+/// The frame names the tab with the keys and, on a tab with more than one pane, the pane that has them.
+#[test]
+fn the_frame_names_each_tabs_pane() {
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    for (digit, expected) in [
+        ('1', "keys: side panel · Agents"),
+        ('2', "keys: side panel · Diagrams"),
+        ('3', "keys: side panel · Files · list"),
+        ('4', "keys: side panel · Git · changes"),
+        ('5', "keys: side panel · Notes · list"),
+        ('6', "keys: side panel · Todo"),
+        ('7', "keys: side panel · Jobs · list"),
+        ('8', "keys: side panel · Inbox · answers"),
+    ] {
+        alt(&mut app, digit);
+        assert!(
+            screen(&mut app).contains(expected),
+            "alt+{digit} frame names `{expected}`"
+        );
+        press(&mut app, KeyCode::Esc, NONE);
+    }
+}
+
+/// Tab and Shift+Tab move the keys through the Files tab's panes (list, path bar, search bar) and the frame follows.
+#[test]
+fn tab_and_shift_tab_cycle_the_files_panes() {
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    alt(&mut app, '3');
+    assert!(screen(&mut app).contains("· Files · list"));
+    press(&mut app, KeyCode::Tab, NONE);
+    assert!(screen(&mut app).contains("· Files · path"), "tab goes to the path bar");
+    press(&mut app, KeyCode::BackTab, NONE);
+    assert!(
+        screen(&mut app).contains("· Files · list"),
+        "shift+tab goes back to the list"
+    );
+    press(&mut app, KeyCode::BackTab, NONE);
+    assert!(
+        screen(&mut app).contains("· Files · search"),
+        "shift+tab from the list goes to the search bar"
+    );
+    press(&mut app, KeyCode::BackTab, NONE);
+    assert!(screen(&mut app).contains("· Files · path"));
+    assert!(app.side().focused(), "the column keeps the keys through its panes");
+}
+
+/// Tab and Shift+Tab move the keys between the Jobs tab's list and its filter line.
+#[test]
+fn tab_and_shift_tab_cycle_the_jobs_filter() {
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    alt(&mut app, '7');
+    press(&mut app, KeyCode::Tab, NONE);
+    assert!(
+        screen(&mut app).contains("· Jobs · filter"),
+        "tab goes to the filter line"
+    );
+    press(&mut app, KeyCode::BackTab, NONE);
+    assert!(
+        screen(&mut app).contains("· Jobs · list"),
+        "shift+tab goes back to the list"
+    );
+}
+
+/// A tab with one pane keeps Tab as it was: the panel does not use it (it goes on to the prompt), and the frame names no
+/// pane.
+#[test]
+fn tab_on_a_one_pane_tab_still_goes_to_the_prompt() {
+    let mut app = App::new(Theme::default());
+    leave_welcome(&mut app);
+    alt(&mut app, '6');
+    press(&mut app, KeyCode::Tab, NONE);
+    assert!(
+        screen(&mut app).contains("keys: side panel · Todo"),
+        "the column keeps the keys"
+    );
+    assert!(
+        !screen(&mut app).contains("Todo · "),
+        "no pane is named on a one-pane tab"
     );
 }

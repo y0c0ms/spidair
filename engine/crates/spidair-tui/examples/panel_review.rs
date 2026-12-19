@@ -83,6 +83,7 @@ const HALFBLOCK: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 
 fn main() -> io::Result<()> {

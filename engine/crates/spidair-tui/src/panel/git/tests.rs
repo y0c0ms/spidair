@@ -745,6 +745,41 @@ fn a_successful_write_that_warns_on_stderr_is_a_warning_and_not_an_error() {
 }
 
 #[test]
+fn each_crlf_notice_is_its_own_row() {
+    let mut view = sample_view();
+    view.warning = Some(
+        "warning: in the working copy of 'a.txt', LF will be replaced by CRLF the next time Git touches it\n\
+         warning: in the working copy of 'b.txt', LF will be replaced by CRLF the next time Git touches it"
+            .to_owned(),
+    );
+    let rendered = screen(&render_at(&mut view, 100, 30));
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.contains("in the working copy of"))
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per notice:\n{rendered}");
+    assert!(rows[0].contains("'a.txt'") && rows[1].contains("'b.txt'"), "{rendered}");
+}
+
+#[test]
+fn a_long_notice_wraps_to_two_rows_and_the_rest_past_the_foot_are_counted() {
+    let mut view = sample_view();
+    view.warning = Some(
+        (1..=5)
+            .map(|n| format!("warning: in the working copy of 'f{n}.txt', LF will be replaced by CRLF the next time Git touches it"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    // At 52 columns a notice takes its two rows whole, and the `… N more` row keeps one of the four: the first notice
+    // shows, the rest are counted.
+    let rendered = screen(&render_at(&mut view, 52, 30));
+    assert!(rendered.contains("'f1.txt'"), "{rendered}");
+    assert!(!rendered.contains("'f2.txt'"), "{rendered}");
+    assert!(rendered.contains("… 4 more"), "{rendered}");
+    assert!(rendered.contains("CRLF"), "the note's second row is shown:\n{rendered}");
+}
+
+#[test]
 fn a_failing_write_is_an_error_even_when_it_warned_first() {
     let (_dir, mut view) = fixture();
     view.warning = Some("warning: an earlier notice".to_owned());

@@ -116,8 +116,8 @@ fn column(row: &str, what: &str) -> usize {
     row.find(what).map_or(0, |at| row[..at].chars().count())
 }
 
-/// The bar's icon (the unicode mode's magnifier, the default).
-const ICON: char = '⌕';
+/// The bar's icon (the unicode mode's search mark, the default).
+const ICON: char = '?';
 
 #[test]
 fn ctrl_f_opens_the_bar_and_esc_closes_it() {

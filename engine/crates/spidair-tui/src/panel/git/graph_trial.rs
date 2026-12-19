@@ -221,6 +221,7 @@ mod tests {
             kitty: true,
             sixel: false,
             color: true,
+            truecolor: true,
         });
         assert_eq!(trial.view.plan(), Plan::Kitty);
         let area = Rect::new(0, 0, 40, 6);

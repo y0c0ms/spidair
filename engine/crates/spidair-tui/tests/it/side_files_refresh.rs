@@ -208,11 +208,10 @@ fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
 }
 
-/// Shows the Files tab: Alt+4 selects it (and refreshes it) and Alt+0 focuses the panel.
+/// Shows the Files tab: Alt+3 selects it (and refreshes it) and gives it the keys.
 fn files_tab(app: &mut App) {
     draw(app);
     key(app, KeyCode::Char('3'), KeyModifiers::ALT);
-    key(app, KeyCode::Char('0'), KeyModifiers::ALT);
 }
 
 /// The transcript reports one call of `tool` with `args` starting and ending (`is_error` false).
@@ -415,9 +414,9 @@ fn a_file_created_outside_any_tool_call_shows_when_the_tab_is_shown_again() {
     files_tab(&mut app);
     assert!(wait_for(&mut app, "b.txt"), "the folder as it is");
 
-    // No tool call wrote c.txt: only showing the tab again (which reads the folder again) finds it. The panel has to
-    // be unfocused for alt+digit to switch tabs.
-    key(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
+    // No tool call wrote c.txt: only showing the tab again (which reads the folder again) finds it. Esc gives the keys
+    // back first, as the operator does before a tab key.
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     key(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
     repo.write("c.txt", "new\n");
     key(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);

@@ -12,7 +12,7 @@ use super::jobs_host::reply_run;
 use crate::compact_host::{SharedSession, lock};
 
 /// Sends the UI the session's inbox items.
-fn send_snapshot(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) {
+pub(crate) fn send_snapshot(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) {
     let Some(session) = session else {
         return;
     };

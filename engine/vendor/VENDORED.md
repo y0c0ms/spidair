@@ -34,9 +34,12 @@ The fix:
 
 Windows does not compile this file (`#[cfg(unix)]` module); the Windows input path is unchanged.
 
-## Known, not changed
+## Local changes outside the patch
 
-- The published crate warns `unused_parens` at `src/terminal/sys/unix.rs:87` with the current rustc. It is upstream code; the patch does not touch it.
+- 2026-12-18, `src/terminal/sys/unix.rs:87` (`window_size`, the `not(feature = "libc")` branch): the parentheses around
+  the closure body `(FileDesc::Owned(file.into()))` are removed. Reason: rustc's `unused_parens` fails `cargo doc` with
+  `-D warnings` (CI job `deny, docs, machete`) on every branch. No behaviour change. It is not in `vendor/crossterm.patch`,
+  so the reproduction check above also differs at that line.
 
 ## How to drop it
 

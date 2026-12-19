@@ -46,6 +46,13 @@ pub enum PageAction {
         /// The save key and the current value of each such row, in page order.
         entries: Vec<(SaveKey, Value)>,
     },
+    /// A button of a buttons row was pressed: the host runs `command`.
+    Press {
+        /// The row's id.
+        id: String,
+        /// The slash command of the focused button, without the slash.
+        command: String,
+    },
     /// Close the page.
     Close,
 }
@@ -68,6 +75,8 @@ pub struct SettingsPage {
     pub(super) items: Vec<Item>,
     pub(super) cursor: usize,
     pub(super) edit: Option<Edit>,
+    /// The focused button of the cursor's buttons row (see [`RowKind::Buttons`]); 0 on any other row.
+    pub(super) button: usize,
 }
 
 impl SettingsPage {
@@ -101,6 +110,7 @@ impl SettingsPage {
             items,
             cursor,
             edit: None,
+            button: 0,
         }
     }
 
@@ -113,7 +123,56 @@ impl SettingsPage {
             items,
             cursor: 0,
             edit: None,
+            button: 0,
         }
+    }
+
+    /// Shows only the rows `keep` accepts, in their order. The others are not stops of the cursor and keep their values.
+    /// The cursor stays on its row when that row is kept, else goes to the first kept row. Only for a list page.
+    pub fn show_only(&mut self, keep: impl Fn(&SettingRow) -> bool) {
+        let current = self.cursor_index();
+        self.items = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| keep(row))
+            .map(|(index, _)| Item::Row(index))
+            .collect();
+        self.cursor = current
+            .and_then(|at| self.items.iter().position(|item| *item == Item::Row(at)))
+            .unwrap_or(0);
+        self.button = 0;
+    }
+
+    /// Sets the value of the row `id` without a change (the page is not told of a change): a preview the host is undoing.
+    pub fn set_value(&mut self, id: &str, value: Value) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.value = value;
+        }
+    }
+
+    /// The focused button of the cursor's buttons row (0 on any other row).
+    pub fn button(&self) -> usize {
+        self.button
+    }
+
+    /// The indices (into [`SettingsPage::rows`]) of the rows shown, in order: every row unless a filter hides some.
+    pub fn shown_rows(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Row(index) => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Replaces the rows of a list page with `rows`, keeping the cursor on the same place (clamped to the new rows). An
+    /// open edit is closed.
+    pub fn replace_rows(&mut self, rows: Vec<SettingRow>) {
+        let cursor = self.cursor.min(rows.len().saturating_sub(1));
+        *self = Self::list(rows);
+        self.cursor = cursor;
     }
 
     /// The index (in [`SettingsPage::rows`]) of the row under the cursor, `None` when the cursor is not on a row.
@@ -170,8 +229,8 @@ impl SettingsPage {
             }
             KeyCode::Enter => self.enter(),
             KeyCode::Char(' ') if plain => self.enter(),
-            KeyCode::Left => self.change(Dir::Back),
-            KeyCode::Right => self.change(Dir::Forward),
+            KeyCode::Left => self.arrow(Dir::Back),
+            KeyCode::Right => self.arrow(Dir::Forward),
             KeyCode::Char('s' | 'S') if plain => self.save(),
             _ => PageAction::None,
         }
@@ -188,8 +247,43 @@ impl SettingsPage {
             at = next;
             if !matches!(self.items[at], Item::Heading(_)) {
                 self.cursor = at;
+                self.button = 0;
                 return;
             }
+        }
+    }
+
+    /// Left or right: on a buttons row the focus moves to the neighbour button (it does not wrap), on any other row the
+    /// value changes.
+    fn arrow(&mut self, dir: Dir) -> PageAction {
+        let Some(SettingRow {
+            kind: RowKind::Buttons(buttons),
+            ..
+        }) = self.cursor_row()
+        else {
+            return self.change(dir);
+        };
+        self.button = match dir {
+            Dir::Back => self.button.saturating_sub(1),
+            Dir::Enter | Dir::Forward => (self.button + 1).min(buttons.len().saturating_sub(1)),
+        };
+        PageAction::None
+    }
+
+    /// Enter on a buttons row: the focused button's command.
+    fn press(&self) -> PageAction {
+        match self.cursor_row() {
+            Some(SettingRow {
+                id,
+                kind: RowKind::Buttons(buttons),
+                ..
+            }) => buttons
+                .get(self.button)
+                .map_or(PageAction::None, |button| PageAction::Press {
+                    id: id.clone(),
+                    command: button.command.clone(),
+                }),
+            _ => PageAction::None,
         }
     }
 
@@ -201,15 +295,17 @@ impl SettingsPage {
             Some(Item::Row(index)) => *index,
             Some(Item::Heading(_)) | None => return PageAction::None,
         };
-        if matches!(self.rows[index].kind, RowKind::Number { .. }) {
-            self.edit = Some(Edit {
-                row: index,
-                text: String::new(),
-                error: None,
-            });
-            PageAction::None
-        } else {
-            self.change(Dir::Enter)
+        match self.rows[index].kind {
+            RowKind::Number { .. } => {
+                self.edit = Some(Edit {
+                    row: index,
+                    text: String::new(),
+                    error: None,
+                });
+                PageAction::None
+            }
+            RowKind::Buttons(_) => self.press(),
+            RowKind::Toggle | RowKind::Choice(_) => self.change(Dir::Enter),
         }
     }
 

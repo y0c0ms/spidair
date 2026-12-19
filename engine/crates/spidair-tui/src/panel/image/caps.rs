@@ -18,6 +18,10 @@ const TIMEOUT: Duration = Duration::from_millis(300);
 
 /// What the terminal can draw.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the four flags are independent capabilities, each read on its own"
+)]
 pub struct Caps {
     /// Kitty graphics protocol.
     pub kitty: bool,
@@ -25,6 +29,8 @@ pub struct Caps {
     pub sixel: bool,
     /// Colours beyond the monochrome text: the environment has no `NO_COLOR` and no `dumb` terminal.
     pub color: bool,
+    /// 24-bit colour. Without it the half blocks use the 256-colour palette.
+    pub truecolor: bool,
 }
 
 /// The cell size the terminal reported to the query (`CSI 16 t`), as (width, height) in pixels; `None` when there was no
@@ -55,26 +61,41 @@ fn take_number(s: &[u8]) -> Option<(u16, &[u8])> {
 /// What the environment says before any query.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnvHint {
-    /// `TERM` is `xterm-kitty`, or `KITTY_WINDOW_ID` is set, or `TERM_PROGRAM` is ghostty, `WezTerm` or `herdr`, or
-    /// `HERDR_ENV` is `1`. herdr draws a pane's kitty graphics on its outer terminal (its `kitty_graphics` option, on by
-    /// default), and its panes keep `TERM=xterm-256color`, so the name alone does not show it.
+    /// `TERM` is `xterm-kitty`, or `KITTY_WINDOW_ID` is set, or `TERM_PROGRAM` is ghostty or `WezTerm`; or the pane is
+    /// herdr (`TERM_PROGRAM` is `herdr` or `HERDR_ENV` is `1`) off Windows. herdr draws a pane's kitty graphics on its
+    /// outer terminal (its `kitty_graphics` option, on by default), and its panes keep `TERM=xterm-256color`, so the name
+    /// alone does not show it. On Windows herdr's panes pass no graphics at all (`ConPTY` drops them), so herdr is not a
+    /// kitty terminal there; see `y0c0ms/spidair-private#52`.
     pub kitty: bool,
     /// Colours are wanted and the terminal is not `dumb`.
     pub color: bool,
+    /// 24-bit colour: `COLORTERM` is `truecolor` or `24bit`, or the terminal is Windows Terminal (`WT_SESSION`), ghostty,
+    /// `WezTerm` or iTerm2. Other terminals get the 256-colour palette.
+    pub truecolor: bool,
 }
 
-/// Reads the environment through `get` (a closure over the real environment in production, a map in tests).
-pub fn env_hint(get: impl Fn(&str) -> Option<String>) -> EnvHint {
+/// Reads the environment through `get` (a closure over the real environment in production, a map in tests). `windows`
+/// is whether the process runs on Windows, where herdr passes no graphics.
+pub fn env_hint(get: impl Fn(&str) -> Option<String>, windows: bool) -> EnvHint {
     let term = get("TERM");
+    let program = get("TERM_PROGRAM");
+    let herdr = program.as_deref() == Some("herdr") || get("HERDR_ENV").as_deref() == Some("1");
     let kitty = term.as_deref() == Some("xterm-kitty")
         || get("KITTY_WINDOW_ID").is_some()
-        || matches!(get("TERM_PROGRAM").as_deref(), Some("ghostty" | "WezTerm" | "herdr"))
-        || get("HERDR_ENV").as_deref() == Some("1");
+        || matches!(program.as_deref(), Some("ghostty" | "WezTerm"))
+        || (herdr && !windows);
     let color = get("NO_COLOR").is_none() && term.as_deref() != Some("dumb");
-    EnvHint { kitty, color }
+    let truecolor = matches!(get("COLORTERM").as_deref(), Some("truecolor" | "24bit"))
+        || get("WT_SESSION").is_some()
+        || matches!(program.as_deref(), Some("ghostty" | "WezTerm" | "iTerm.app"));
+    EnvHint {
+        kitty,
+        color,
+        truecolor,
+    }
 }
 
-/// Parses the terminal's reply bytes to [`QUERY`]. The colour flag stays `false`: it comes from the environment.
+/// Parses the terminal's reply bytes to [`QUERY`]. The colour flags stay `false`: they come from the environment.
 pub fn parse_reply(reply: &[u8]) -> Caps {
     let da1 = find_da1(reply);
     let kitty = find(reply, b"\x1b_G").is_some_and(|at| da1.is_none_or(|(end, _)| at < end));
@@ -83,6 +104,7 @@ pub fn parse_reply(reply: &[u8]) -> Caps {
         kitty,
         sixel,
         color: false,
+        truecolor: false,
     }
 }
 
@@ -91,12 +113,13 @@ pub fn parse_reply(reply: &[u8]) -> Caps {
 pub fn detect() -> Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     *CAPS.get_or_init(|| {
-        let hint = env_hint(|key| std::env::var(key).ok());
+        let hint = env_hint(|key| std::env::var(key).ok(), cfg!(windows));
         match query_tty(TIMEOUT) {
             Some(reply) => {
                 PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
                 Caps {
                     color: hint.color,
+                    truecolor: hint.truecolor,
                     ..parse_reply(&reply)
                 }
             }
@@ -104,6 +127,7 @@ pub fn detect() -> Caps {
                 kitty: hint.kitty,
                 sixel: false,
                 color: hint.color,
+                truecolor: hint.truecolor,
             },
         }
     })
@@ -177,7 +201,8 @@ mod tests {
             Caps {
                 kitty: true,
                 sixel: true,
-                color: false
+                color: false,
+                truecolor: false,
             }
         );
     }
@@ -190,7 +215,8 @@ mod tests {
             Caps {
                 kitty: false,
                 sixel: true,
-                color: false
+                color: false,
+                truecolor: false,
             }
         );
     }
@@ -245,27 +271,94 @@ mod tests {
         assert_eq!(parse_cell_size(b"\x1b[6;70000;20t"), None, "beyond u16");
     }
 
+    /// The environment `pairs` makes, as the closure `env_hint` reads.
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
+    }
+
+    /// The caps the environment gives with no query reply, as `detect` builds them: `windows` is the platform.
+    fn env_caps(pairs: &'static [(&'static str, &'static str)], windows: bool) -> Caps {
+        let hint = env_hint(env_of(pairs), windows);
+        Caps {
+            kitty: hint.kitty,
+            sixel: false,
+            color: hint.color,
+            truecolor: hint.truecolor,
+        }
+    }
+
     #[test]
     fn env_hint_reads_kitty_and_colour() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
-        };
         assert_eq!(
-            env_hint(env(&[("TERM", "xterm-kitty")])),
+            env_hint(env_of(&[("TERM", "xterm-kitty")]), false),
             EnvHint {
                 kitty: true,
-                color: true
+                color: true,
+                truecolor: false,
             }
         );
-        assert!(env_hint(env(&[("KITTY_WINDOW_ID", "3")])).kitty);
-        assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")])).kitty);
-        assert!(env_hint(env(&[("TERM_PROGRAM", "WezTerm")])).kitty);
-        assert!(!env_hint(env(&[("TERM_PROGRAM", "Apple_Terminal")])).kitty);
-        // herdr: the pane's env (TERM stays xterm-256color there).
-        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")])).kitty);
-        assert!(env_hint(env(&[("TERM", "xterm-256color"), ("HERDR_ENV", "1")])).kitty);
-        assert!(!env_hint(env(&[("HERDR_ENV", "0")])).kitty);
-        assert!(!env_hint(env(&[("TERM", "dumb")])).color);
-        assert!(!env_hint(env(&[("NO_COLOR", "1")])).color);
+        assert!(env_hint(env_of(&[("KITTY_WINDOW_ID", "3")]), false).kitty);
+        assert!(env_hint(env_of(&[("TERM_PROGRAM", "ghostty")]), false).kitty);
+        assert!(env_hint(env_of(&[("TERM_PROGRAM", "WezTerm")]), false).kitty);
+        assert!(!env_hint(env_of(&[("TERM_PROGRAM", "Apple_Terminal")]), false).kitty);
+        assert!(!env_hint(env_of(&[("HERDR_ENV", "0")]), false).kitty);
+        assert!(!env_hint(env_of(&[("TERM", "dumb")]), false).color);
+        assert!(!env_hint(env_of(&[("NO_COLOR", "1")]), false).color);
+    }
+
+    #[test]
+    fn herdr_passes_kitty_on_linux_and_macos_but_not_on_windows() {
+        let herdr_by_program = &[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")];
+        let herdr_by_env = &[("TERM", "xterm-256color"), ("HERDR_ENV", "1")];
+        for pairs in [herdr_by_program, herdr_by_env] {
+            assert!(
+                env_hint(env_of(pairs), false).kitty,
+                "herdr off Windows keeps kitty: {pairs:?}"
+            );
+            assert!(
+                !env_hint(env_of(pairs), true).kitty,
+                "herdr on Windows: none: {pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caps_decision_table_for_each_terminal() {
+        // herdr on Windows: its panes pass no graphics, and the query is not run there, so no protocol.
+        let herdr_windows = env_caps(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")], true);
+        assert_eq!((herdr_windows.kitty, herdr_windows.sixel), (false, false));
+        assert!(
+            herdr_windows.color,
+            "herdr on Windows still gets colour for half blocks"
+        );
+        // herdr on Linux: kitty, as before.
+        let herdr_linux = env_caps(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")], false);
+        assert!(herdr_linux.kitty);
+        // WezTerm on Windows is a plain terminal with kitty graphics.
+        let wezterm_windows = env_caps(&[("TERM_PROGRAM", "WezTerm")], true);
+        assert!(wezterm_windows.kitty);
+        // conhost (no TERM_PROGRAM, no TERM): no protocol, colour from the environment.
+        let conhost = env_caps(&[], true);
+        assert_eq!(
+            conhost,
+            Caps {
+                kitty: false,
+                sixel: false,
+                color: true,
+                truecolor: false,
+            }
+        );
+        // Windows Terminal: no protocol here, but 24-bit colour.
+        let windows_terminal = env_caps(&[("WT_SESSION", "1")], true);
+        assert_eq!((windows_terminal.kitty, windows_terminal.truecolor), (false, true));
+    }
+
+    #[test]
+    fn truecolor_from_colorterm_or_known_terminals_only() {
+        assert!(env_hint(env_of(&[("COLORTERM", "truecolor")]), false).truecolor);
+        assert!(env_hint(env_of(&[("COLORTERM", "24bit")]), false).truecolor);
+        assert!(env_hint(env_of(&[("TERM_PROGRAM", "WezTerm")]), false).truecolor);
+        assert!(!env_hint(env_of(&[("COLORTERM", "yes")]), false).truecolor);
+        assert!(!env_hint(env_of(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "herdr")]), false).truecolor);
     }
 }

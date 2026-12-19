@@ -1,0 +1,34 @@
+---
+source: crates/spidair-tui/tests/it/settings_tab.rs
+expression: text_of(&lines)
+---
+ 9·C Settings                  A  D  F  G  N  T  J  I  C  »
+────────────────────────────────────────────────────────────
+Session · this session only
+ Model
+› Model     anthropic/claude-opus-5-5  Change…
+  Thinking level (this session)                  ‹ medium ›
+ Prompt cache
+  Cache lifetime (this session)                    ‹ long ›
+    Restart  [Update · 0.2.9]
+Harness · every session
+ View
+  Theme                                            ‹ dark ›
+  Glyphs                                        ‹ unicode ›
+  Boot animation                                         on
+ Prompt cache
+  Cache lifetime of new sessions                   ‹ long ›
+ Side panel
+  Diagram width, % of the terminal                   ‹ 60 ›
+
+
+
+
+
+About Model.
+
+────────────────────────────────────────────────────────────
+esc back to chat · alt+1-9 tabs · alt+\ hide
+╭─ keys: side panel · Settings | no-model ─ esc to prompt ─╮
+│                                                          │
+╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────╯

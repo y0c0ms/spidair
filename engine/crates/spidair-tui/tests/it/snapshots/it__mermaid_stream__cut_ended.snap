@@ -8,4 +8,4 @@ expression: ended
    flowchart TD
      A[Start] --> B[Done]
 
- ✗ Error: stream cut
+ × Error: stream cut

@@ -28,6 +28,7 @@
 //! starts a run when idle or queues a follow-up when busy (`Agent::start`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -227,6 +228,14 @@ impl ExtHost {
             Some((id, file)) => json!({"id": id, "file": file.to_string_lossy(), "model": model}),
             None => json!({"id": null, "file": null, "model": model}),
         };
+    }
+
+    /// Gives the extensions the away latch (`Extension::set_away_latch`): set while away mode is on, read by the command
+    /// guard, which then refuses its questions instead of asking.
+    pub fn set_away_latch(&self, latch: &Arc<AtomicBool>) {
+        for slot in lock(&self.slots).iter_mut() {
+            slot.registry.set_away_latch(latch);
+        }
     }
 
     /// Gives the extensions the agent's model as `provider/id`, with the session (the herdr port reports it as the
@@ -991,6 +1000,8 @@ mod tests {
     #[tokio::test]
     async fn an_afk_call_from_the_model_turns_away_mode_on() {
         let host = Arc::new(ExtHost::new(Arc::new(Allow), &[], Vec::new()));
+        let latch = Arc::new(AtomicBool::new(false));
+        host.set_away_latch(&latch);
         let afk = host.tools().into_iter().next().expect("the afk tool");
         let agent = quiet_agent();
         let out = match afk
@@ -1002,6 +1013,10 @@ mod tests {
             ToolOutcome::Pending(_) => panic!("afk does not run in the background"),
         };
         assert!(!out.is_error);
+        assert!(
+            latch.load(std::sync::atomic::Ordering::SeqCst),
+            "the command guard sees away mode"
+        );
         let text = spidair_types::blocks_text(&out.content);
         assert!(text.starts_with("Away mode is on."), "{text}");
         assert!(text.contains("The user is away (away mode)."), "{text}");

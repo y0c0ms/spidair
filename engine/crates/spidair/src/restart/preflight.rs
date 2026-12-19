@@ -66,10 +66,10 @@ pub(super) fn managed_default(layout: &spidair_update::Layout, original: &Path) 
     }
 }
 
-/// Runs the candidate's preflight: it must exit 0 and print its version line. The returned string is the commit it
-/// printed. The child gets stdin closed and both pipes, so a candidate that asks something or writes to the terminal
-/// cannot touch the operator's screen.
-pub(super) fn preflight(candidate: &Path, args: &[OsString], timeout: Duration) -> std::result::Result<String, String> {
+/// Runs the candidate's preflight: it must exit 0 and print its version line. The returned answer is the version and the
+/// commit it printed. The child gets stdin closed and both pipes, so a candidate that asks something or writes to the
+/// terminal cannot touch the operator's screen.
+pub(super) fn preflight(candidate: &Path, args: &[OsString], timeout: Duration) -> std::result::Result<Answer, String> {
     let mut command = Command::new(candidate);
     command
         .args(args)
@@ -164,10 +164,25 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<
     rx
 }
 
-/// The commit in the candidate's `spidair <version> (<commit>)` line, from the first line that has one.
-pub(super) fn parse_version(out: &str) -> Option<String> {
-    out.lines()
-        .find_map(|line| spidair_update::commit_of_version_line(line).map(str::to_owned))
+/// What the candidate's `spidair <version> (<commit>)` line says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Answer {
+    /// The version (`0.2.9`), which is what the operator reads.
+    pub(super) version: String,
+    /// The commit the build was made from.
+    pub(super) commit: String,
+}
+
+/// The answer in the candidate's version line, from the first line that has one.
+pub(super) fn parse_version(out: &str) -> Option<Answer> {
+    out.lines().find_map(|line| {
+        let commit = spidair_update::commit_of_version_line(line)?;
+        let version = line.trim().strip_prefix("spidair ")?.split_whitespace().next()?;
+        Some(Answer {
+            version: version.to_owned(),
+            commit: commit.to_owned(),
+        })
+    })
 }
 
 /// The end of the candidate's output, for a refusal: the last lines, capped.
@@ -185,22 +200,26 @@ pub(super) fn tail(text: &str) -> String {
     format!("\n--- preflight output ---\n{out}")
 }
 
-/// The preflight main: the real startup path without the TUI. Argument parsing already happened in `Args`; this loads
-/// the config and the models, builds the agent and opens (or resumes) the session exactly as an interactive run does,
-/// then prints the version line and returns 0.
+/// The preflight main: the candidate starts, argument parsing already happened in `Args`; this loads the config and the
+/// models, resolves the model the resume names, and checks that the session opens (its header and last entries, see
+/// [`spidair_session::check_opens`]). Then it prints the version line and returns 0. The session is not parsed whole:
+/// the time of the preflight does not grow with the session file, and the new engine loads the session itself.
 #[expect(
     clippy::print_stdout,
     reason = "the `--restart-preflight` check: its version line goes to stdout; it never runs the TUI"
 )]
 pub(crate) async fn preflight_startup(args: &Args) -> Result<()> {
-    let cwd = std::env::current_dir()?;
     let env = spidair::config::Env::process();
     let mut config = spidair::config::Config::load(spidair::config::AgentDir::locate()?, env.clone())?;
     config.set_profile(args.profile.clone());
     config.discover_models().await;
     crate::setup::register_llama_swap(&mut config, &env).await;
     crate::external_host::register_external(&mut config, &env).await;
-    let _built = crate::setup::build(args, &config, &cwd, Vec::new(), &env)?;
+    let pattern = crate::setup::model_pattern(args, None)?;
+    config.resolve(pattern.as_deref())?;
+    if let Some(path) = args.session.as_deref().filter(|path| path.is_file()) {
+        spidair_session::check_opens(path)?;
+    }
     println!("{}", version_line());
     Ok(())
 }

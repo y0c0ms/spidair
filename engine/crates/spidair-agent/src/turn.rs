@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use spidair_provider::is_context_overflow;
 use spidair_types::{
     AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Error, Extra,
-    Message, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput, ToolResultMessage,
-    ToolUpdates, Usage, UserContent, convert_to_llm, ids, without_nulls,
+    Message, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput,
+    ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, without_nulls,
 };
 use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
+use crate::effort;
 use crate::hook::ToolHook;
 use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
@@ -209,10 +210,41 @@ fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
     }
 }
 
+/// The request effort of the next request. A model that takes mid-conversation effort sends the chosen level with each
+/// request (its directive markers carry the level, see `spidair_provider`), so a change reaches the next request. Any other
+/// model fixes it: the first request after the session starts or a compaction takes the chosen level, as the lifecycle
+/// hooks map it (the effort ladder), and later requests send the same level.
+fn request_effort(agent: &Agent) -> ThinkingLevel {
+    let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
+        (
+            st.request_thinking,
+            st.cfg.thinking,
+            st.cfg.lifecycle_hooks.clone(),
+            spidair_provider::takes_mid_convo_effort(&st.cfg.model),
+        )
+    });
+    if mid_convo {
+        let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
+        // The first request also fixes thinking on or off: a change to or from off is refused from then on (`refusal`).
+        if fixed.is_none() {
+            agent.with(|st| st.request_thinking = Some(level));
+        }
+        return level;
+    }
+    if let Some(level) = fixed {
+        return level;
+    }
+    let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
+    // Only the request effort takes the mapped level: the chosen level stays the user's (`cfg.thinking`).
+    agent.with(|st| st.request_thinking = Some(level));
+    level
+}
+
 /// Streams one response; emits `message_start` / `message_update` / `message_end` and appends the final message.
 /// `turn` is the 1-based number of the turn within the run.
 async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> AssistantMessage {
     let started = Instant::now();
+    let thinking = request_effort(agent);
     let (mut req, messages, provider, hook, usage_from) = agent.with(|st| {
         let cfg = &st.cfg;
         let mut tools: Vec<_> = cfg.tools.iter().map(|t| t.definition()).collect();
@@ -223,7 +255,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
         let req = StreamRequest {
             system_prompt: cfg.system_prompt.clone(),
             tools,
-            thinking: cfg.thinking,
+            thinking,
             max_tokens: cfg.max_tokens,
             overflow_recovery: !st.overflow_retried
                 && cfg
@@ -234,22 +266,24 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             tool_loads: cfg.tool_loads.clone(),
             ..StreamRequest::new(cfg.model.clone())
         };
+        let mut messages = st.messages.clone();
+        if spidair_provider::takes_mid_convo_effort(&cfg.model) {
+            effort::fill_levels(&mut messages);
+        }
         (
             req,
-            st.messages.clone(),
+            messages,
             cfg.provider.clone(),
             cfg.context_hook.clone(),
             st.usage_from,
         )
     });
-    // The message records the configured level; a request-level override (the effort ladder) changes only the request.
+    // The message records the level of its request: the request effort, which the session keeps.
     let configured = req.thinking;
     let hooks = agent.with(|st| st.cfg.lifecycle_hooks.clone());
-    req.thinking = hooks
-        .iter()
-        .fold(configured, |level, hook| hook.request_thinking(level));
     let mut acc = AssistantAccumulator::new(&req.model);
     acc.message_mut().thinking_level = Some(configured.as_str().to_owned());
+    acc.message_mut().request_settings = spidair_provider::request_settings(&req.model, &req.system_prompt);
     let mut start_sent = false;
     if let Err(reason) = hooks.iter().try_for_each(|hook| hook.before_turn(turn)) {
         fail(&mut acc, StopReason::Error, reason);
@@ -297,7 +331,10 @@ async fn stream_into(
     acc: &mut AssistantAccumulator,
     start_sent: &mut bool,
 ) {
-    let thinking_level = acc.message().thinking_level.clone();
+    let recorded = (
+        acc.message().thinking_level.clone(),
+        acc.message().request_settings.clone(),
+    );
     let mut rx = provider.stream(req, cancel.clone());
     loop {
         let event = tokio::select! {
@@ -324,7 +361,7 @@ async fn stream_into(
         acc.apply(&event);
         match event {
             AssistantEvent::Done { .. } | AssistantEvent::Error { .. } => {
-                acc.message_mut().thinking_level = thinking_level;
+                (acc.message_mut().thinking_level, acc.message_mut().request_settings) = recorded;
                 return;
             }
             AssistantEvent::Start => {}

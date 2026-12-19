@@ -179,15 +179,18 @@ struct Step {
 
 fn script() -> Vec<Step> {
     let step = |command: Value| Step { command, settle: false };
+    // The level is set before the first prompt: after a request, a model whose effort is fixed refuses a change
+    // (`fixed_effort_refusal`, a deliberate divergence from Pi, which applies it), and this case compares the shape of an
+    // applied change. The refusal has its own tests in the rpc crate.
     vec![
         step(json!({"id": "1", "type": "get_state"})),
+        step(json!({"id": "5", "type": "set_thinking_level", "level": "low"})),
         Step {
             command: json!({"id": "2", "type": "prompt", "message": "hi"}),
             settle: true,
         },
         step(json!({"id": "3", "type": "get_messages"})),
         step(json!({"id": "4", "type": "get_state"})),
-        step(json!({"id": "5", "type": "set_thinking_level", "level": "low"})),
         step(json!({"id": "6", "type": "get_available_thinking_levels"})),
         step(json!({"id": "7", "type": "get_last_assistant_text"})),
         step(json!({"id": "8", "type": "get_session_stats"})),

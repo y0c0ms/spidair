@@ -2,9 +2,9 @@
 source: crates/spidair-tui/src/panel/side/browser.rs
 expression: text(&buf)
 ---
-                    ║  ⊕ Browser                       ⊕  »
+                    ║  B Browser                       B  »
                     ║ ──────────────────────────────────────
-                    ║  ←  →  ⠋  ⌖   Search or type a URL
+                    ║  ←  →  ▀  +   Search or type a URL
                     ║ ██████████████████████████████████████
                     ║
                     ║ █████████████████████████████
@@ -13,4 +13,4 @@ expression: text(&buf)
                     ║
                     ║ █████████████████████sc releases · ct…
                     ║ ──────────────────────────────────────
-                    ║ alt+0 focus · alt+1-9 tabs · alt+\ hi…
+                    ║ alt+0 settings · alt+1-9 tabs · alt+\…

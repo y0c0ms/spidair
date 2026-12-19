@@ -69,7 +69,7 @@ fn app_with(md: &str) -> App {
     app
 }
 
-/// Alt+`key`: a side panel key (alt+0 focuses the panel).
+/// Alt+`key`: a side panel key (alt+2 is the Diagrams tab, which gives it the keys).
 fn press_alt(app: &mut App, key: char) {
     app.handle_terminal(
         Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)),
@@ -240,7 +240,7 @@ fn scroll_clamps_at_both_ends_and_wheel_goes_to_the_viewer() {
     let rows = placeholder_rows(&draw(&mut app, 100, 12));
     click(&mut app, rows[0]);
     draw(&mut app, 100, 12);
-    press_alt(&mut app, '0');
+    press_alt(&mut app, '2');
     draw(&mut app, 100, 12);
     let total = viewer(&app).diagram().unwrap().lines.len();
     assert!(total > 12, "the probe diagram is taller than the viewer: {total}");
@@ -275,7 +275,7 @@ fn brackets_cycle_and_wrap() {
     let second = viewer(&app).current_id();
     assert_ne!(first, second);
     assert_eq!(viewer(&app).count(), 2);
-    press_alt(&mut app, '0');
+    press_alt(&mut app, '2');
     press(&mut app, KeyCode::Right);
     assert_eq!(
         viewer(&app).current_id(),
@@ -324,7 +324,7 @@ fn esc_gives_the_panel_back_and_aborts_only_on_a_second_press_at_the_prompt() {
     app.handle_agent(&AgentEvent::AgentStart, Instant::now());
     click(&mut app, rows[0]);
     draw(&mut app, 100, 30);
-    press_alt(&mut app, '0');
+    press_alt(&mut app, '2');
     assert_eq!(
         press(&mut app, KeyCode::Esc),
         None,

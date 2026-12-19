@@ -312,11 +312,15 @@ fn boot_setting(value: &Value) -> Option<bool> {
 /// Saves one setting: sets `path` to `value` in the agent dir's settings.json (the other keys are kept). The file is
 /// read first, so one that is not a JSON object is left alone with the error.
 pub(crate) fn save_setting(agent_dir: &Path, path: &[String], value: Value) -> Result<(), String> {
-    let file = agent_dir.join("settings.json");
-    let mut settings = read_settings(&file)?;
+    save_setting_in(&agent_dir.join("settings.json"), path, value)
+}
+
+/// Saves one setting in `file` (a settings file: the agent dir's settings.json, or the user's user-settings.json).
+pub(crate) fn save_setting_in(file: &Path, path: &[String], value: Value) -> Result<(), String> {
+    let mut settings = read_settings(file)?;
     let keys: Vec<&str> = path.iter().map(String::as_str).collect();
     set_path(&mut settings, &keys, value);
-    write_settings(&file, &settings)
+    write_settings(file, &settings)
 }
 
 #[cfg(test)]

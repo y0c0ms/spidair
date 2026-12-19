@@ -17,10 +17,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
 use spidair_lazy::Registry;
-use spidair_provider::{Auth, CacheOptions, provider_with_cache};
+use spidair_provider::{Auth, BustCause, CacheOptions, provider_with_cache};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 use spidair_types::{
-    BoxFuture, CancelToken, Message, Model, Result, Secret, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    BoxFuture, CancelToken, Message, Model, Result, Secret, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome,
+    ToolOutput,
 };
 
 use crate::cache_common::{bundle, notice, tool_use, user};
@@ -264,7 +265,7 @@ impl Replay {
         let busts: Arc<Mutex<Vec<String>>> = Arc::default();
         let collected = Arc::clone(&busts);
         let cache = CacheOptions {
-            notify: Some(Arc::new(move |text: &str| {
+            notify: Some(Arc::new(move |text: &str, _: BustCause| {
                 collected.lock().unwrap().push(text.to_owned());
             })),
             long_retention: Some(false),
@@ -395,4 +396,183 @@ async fn cache_replay_a_lazy_load_before_a_compaction_keeps_the_prefix() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cache_replay_a_provider_rebuild_after_the_compaction_keeps_the_prefix() {
     replay(true).await;
+}
+
+/// A level change in the middle of a session with thinking in its history: the chosen level reaches the model in the new
+/// user turn, every request sends the thinking fields of the first one (the request effort is fixed for the session), and
+/// the prefix holds, so no request busts the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_level_change_keeps_the_thinking_fields_and_the_prefix() {
+    let mut replay = Replay::start().await;
+    // The replay model takes no thinking; this session does, so its requests carry the thinking fields.
+    let mut model = replay.agent.config().model;
+    model.reasoning = true;
+    replay.agent.set_model(model);
+    replay.agent.set_thinking(ThinkingLevel::Medium);
+    let mut seen = replay
+        .prompt("plain turn", user("hello"), vec![thinking(1, "hi")], false, 0)
+        .await;
+    seen = replay
+        .prompt(
+            "plain turn",
+            user("how are you"),
+            vec![thinking(2, "fine")],
+            false,
+            seen,
+        )
+        .await;
+    replay.agent.set_thinking(ThinkingLevel::High);
+    seen = replay
+        .prompt(
+            "turn after the change",
+            user("and now?"),
+            vec![thinking(3, "ok")],
+            false,
+            seen,
+        )
+        .await;
+    replay
+        .prompt(
+            "tool loop after the change",
+            user("echo this"),
+            vec![tool_use("toolu_echo", "echo", json!({"text": "b"}), "echoed")],
+            false,
+            seen,
+        )
+        .await;
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let bodies = replay.mock.requests();
+    let fields = |body: &Value| (body["thinking"].clone(), body["output_config"].clone());
+    let fixed = fields(&bodies[0]);
+    assert_ne!(fixed.0, Value::Null, "the requests send thinking");
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(
+            fields(body),
+            fixed,
+            "request {i} sends the thinking fields of the first request"
+        );
+    }
+    let turn = bodies[2]["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("the new turn")
+        .to_string();
+    assert!(
+        !turn.contains("[reasoning effort"),
+        "the new turn is the user's text alone: {turn}"
+    );
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        replay.busts.lock().unwrap().is_empty(),
+        "no request busts the cache: {:#?}",
+        replay.busts.lock().unwrap()
+    );
+}
+
+/// The session of the marker test: a model that takes mid-conversation effort, two turns at medium, then a change to high
+/// with a turn after it and a tool loop.
+async fn mid_convo_session() -> Replay {
+    let mut replay = Replay::start().await;
+    let mut model = replay.agent.config().model;
+    model.reasoning = true;
+    model.compat = Some(json!({
+        "supportsMidConvoEffort": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolChanges": true,
+    }));
+    replay.agent.set_model(model);
+    replay.agent.set_thinking(ThinkingLevel::Medium);
+    let mut seen = replay
+        .prompt("plain turn", user("hello"), vec![thinking(1, "hi")], false, 0)
+        .await;
+    seen = replay
+        .prompt(
+            "plain turn",
+            user("how are you"),
+            vec![thinking(2, "fine")],
+            false,
+            seen,
+        )
+        .await;
+    replay.agent.set_thinking(ThinkingLevel::High);
+    seen = replay
+        .prompt(
+            "turn after the change",
+            user("and now?"),
+            vec![thinking(3, "ok")],
+            false,
+            seen,
+        )
+        .await;
+    replay
+        .prompt(
+            "tool loop after the change",
+            user("echo this"),
+            vec![tool_use("toolu_echo", "echo", json!({"text": "b"}), "echoed")],
+            false,
+            seen,
+        )
+        .await;
+    replay
+}
+
+/// A level change on a model that takes mid-conversation effort (`supportsMidConvoEffort`): the change reaches the model
+/// on the markers, not in the text. The thinking fields and the top-level effort stay as the first request sent them, each
+/// reply is marked with the level it was made at, the request ends with a marker of the active level, and the prefix holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_level_change_on_a_mid_convo_model_moves_only_the_markers() {
+    let replay = mid_convo_session().await;
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let bodies = replay.mock.requests();
+    let fields = |body: &Value| (body["thinking"].clone(), body["output_config"].clone());
+    let fixed = fields(&bodies[0]);
+    assert_ne!(fixed.0, Value::Null, "the requests send thinking");
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(
+            fields(body),
+            fixed,
+            "request {i} keeps the thinking fields of the first request"
+        );
+        assert!(
+            !body.to_string().contains("[reasoning effort"),
+            "request {i} names no level in its text"
+        );
+    }
+    // The system turns that carry an effort: the reply before, made at medium, and the request's own marker at high.
+    let markers = |body: &Value| -> Vec<String> {
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["output_config"]["effort"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        markers(&bodies[2]),
+        ["medium", "medium", "high"],
+        "the change is the last marker"
+    );
+    assert_eq!(
+        markers(&bodies[3]).last().map(String::as_str),
+        Some("high"),
+        "the tool loop keeps the level"
+    );
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        replay.busts.lock().unwrap().is_empty(),
+        "no request busts the cache: {:#?}",
+        replay.busts.lock().unwrap()
+    );
 }

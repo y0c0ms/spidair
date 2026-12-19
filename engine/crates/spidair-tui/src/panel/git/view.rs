@@ -1,6 +1,6 @@
 //! The Git tab's rows and its drawing: the rows of the changes (three groups) and of the branch overlay, the top block
-//! (the branch and its ahead/behind), the commit message box, the dim hint rows of the focused pane, the red row of a
-//! failed write and the dim warning of a successful one — the body of `GitView::render`, which the side panel calls.
+//! (the branch and its ahead/behind), the commit message box, the red row of a failed write and the dim notes of a
+//! successful one: the body of `GitView::render`, which the side panel calls. The key hints are the side panel's foot.
 //! The state, the keys and the read and write plumbing are in `mod.rs`; the two are one `impl` of the same view, split
 //! so each file stays small.
 //!
@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{GitView, Group, MIN_LIST, MIN_PATH, Row, branches, status};
 use crate::overlay::git_commit::INLINE_ROWS;
 use crate::panel::side::ViewIcon;
-use crate::prompt_frame::icons::IconMode;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::text::slice_or_empty;
 use crate::theme::{Theme, Token};
 
@@ -157,8 +157,8 @@ impl GitView {
 }
 
 impl GitView {
-    /// Draws the whole body: the top block, the list, the commit message box, the graph pane (when `g` opened it) and
-    /// the foot.
+    /// Draws the whole body: the top block, then the rows of the mode (the changes with their commit box, or the graph
+    /// alone), and the foot.
     pub(super) fn draw_body(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -171,25 +171,69 @@ impl GitView {
         }
         let top = self.draw_top(area, &mut canvas);
         let foot = self.foot_rows(area);
-        // The rows between the top block and the foot: the list, the box (when there is room for it) and the graph.
-        let rows = area.height.saturating_sub(top + foot);
-        let boxed = if rows >= BOX_HEIGHT + MIN_LIST { BOX_HEIGHT } else { 0 };
-        let beside = rows - boxed;
-        let graph_rows = self.graph_height(beside);
-        let middle = beside - graph_rows;
-        // Each part is clipped to the body: a body shorter than the parts above it keeps only the rows that fit.
-        let list = Rect::new(area.x, area.y + top, area.width, middle).intersection(area);
+        let body =
+            Rect::new(area.x, area.y + top, area.width, area.height.saturating_sub(top + foot)).intersection(area);
+        if self.graph_focus {
+            // The graph is the whole body: the list, the commit box and their mouse rows are not on screen.
+            self.list = Rect::default();
+            self.hits.clear();
+            self.message_area = Rect::default();
+            self.draw_graph(body, &mut canvas);
+            if let Some(menu) = &self.menu {
+                menu.draw(body, &mut *canvas.buf, canvas.theme);
+            }
+        } else {
+            self.hide_graph_image();
+            self.draw_changes(body, &mut canvas);
+        }
+        let bottom = Rect::new(area.x, body.bottom(), area.width, foot).intersection(area);
+        self.draw_foot(bottom, &mut canvas);
+    }
+
+    /// Draws the changes mode in `body`: its label, the list of changes and, under it, the commit message box when there
+    /// is room for it beside the list.
+    fn draw_changes(&mut self, body: Rect, canvas: &mut Canvas<'_>) {
+        self.graph_area = Rect::default();
+        self.graph_hits.clear();
+        let label = Rect::new(body.x, body.y, body.width, body.height.min(1));
+        self.draw_changes_label(label, canvas);
+        let rest = body.height - label.height;
+        let boxed = self.box_height(rest);
+        let list = Rect::new(body.x, body.y + label.height, body.width, rest - boxed);
         self.list = list;
-        self.draw_rows(list, &mut canvas);
+        self.draw_rows(list, canvas);
         if let Some(menu) = &self.menu {
             menu.draw(list, &mut *canvas.buf, canvas.theme);
         }
-        let message = Rect::new(area.x, area.y + top + middle, area.width, boxed).intersection(area);
-        self.draw_message(message, &mut canvas);
-        let graph = Rect::new(area.x, area.y + top + middle + boxed, area.width, graph_rows).intersection(area);
-        self.draw_graph(graph, &mut canvas);
-        let bottom = Rect::new(area.x, area.y + top + middle + boxed + graph_rows, area.width, foot).intersection(area);
-        self.draw_foot(bottom, &mut canvas);
+        let message = Rect::new(body.x, list.bottom(), body.width, boxed);
+        self.draw_message(message, canvas);
+    }
+
+    /// The commit box's height in `total` rows below the label, from `box_rows` (0: the default); 0 when there is no room
+    /// for it beside the list.
+    pub(super) fn box_height(&self, total: u16) -> u16 {
+        if total < BOX_HEIGHT + MIN_LIST {
+            return 0;
+        }
+        let wanted = if self.box_rows == 0 { BOX_HEIGHT } else { self.box_rows };
+        wanted.clamp(BOX_HEIGHT, total - MIN_LIST)
+    }
+
+    /// The changes mode's label: `CHANGES` and how many files changed.
+    fn draw_changes_label(&self, rect: Rect, canvas: &mut Canvas<'_>) {
+        if rect.height == 0 {
+            return;
+        }
+        let count = self.count();
+        let files = if count == 1 { "file" } else { "files" };
+        let text = format!("CHANGES · {count} {files}");
+        canvas.buf.set_stringn(
+            rect.x,
+            rect.y,
+            &text,
+            usize::from(rect.width),
+            canvas.theme.fg(Token::Text),
+        );
     }
 }
 
@@ -201,7 +245,7 @@ pub(super) struct Canvas<'a> {
     pub(super) theme: &'a Theme,
 }
 
-// Drawing: the top block (chip, filter), the commit box, the rows, and the foot (error, warning, hints).
+// Drawing: the top block (chip, filter), the commit box, the rows, and the foot (error, warnings, prompt).
 impl GitView {
     /// Draws the top block: the chip (the branch and its ahead/behind), then the filter row while it is typed or set.
     /// Returns how many rows the block took; a row is drawn only while it is inside `area`.
@@ -282,64 +326,47 @@ impl GitView {
         self.message.draw_inline(rect, &mut *canvas.buf, canvas.theme);
     }
 
-    /// The hint rows of the focused pane, one line each, with only the keys that pane answers. The commit box, the
-    /// graph, the branch overlay come first, the changes list last.
-    fn hints(&self) -> Vec<&'static str> {
-        if self.message_focus {
-            vec![
-                "enter commit · ctrl+enter commit & push · alt+enter new line",
-                "alt+a amend · alt+s sign-off · esc leave",
-            ]
-        } else if self.graph_focus {
-            vec![
-                "j k move · enter open · m menu · F filter · / search",
-                "+ - size · esc close",
-            ]
-        } else if self.branches_focus {
-            vec![
-                "enter compare · S switch · m menu · l remotes",
-                "space stash · r reload · esc close",
-            ]
-        } else {
-            vec![
-                "space stage · a all · u unstage · x discard",
-                "c commit · P push · p pull · f fetch",
-                "enter open · / filter · b branches · g graph · esc",
-            ]
-        }
-    }
-
-    /// The warning of the last successful write, wrapped to the foot's width.
+    /// The notes of the last successful write, one per line git printed (a file each). A note wraps to [`NOTE_LINES`]
+    /// rows; a note that does not fit the [`WARNING_ROWS`] is counted in a `… N more` row.
     fn warning_lines(&self, width: u16) -> Vec<String> {
-        self.warning
-            .as_deref()
-            .map_or_else(Vec::new, |text| wrap_words(text, usize::from(width), WARNING_LINES))
+        let Some(text) = &self.warning else {
+            return Vec::new();
+        };
+        let notes: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let room = usize::from(width);
+        let mut rows: Vec<String> = Vec::new();
+        for (index, note) in notes.iter().enumerate() {
+            let lines = wrap_words(note, room, NOTE_LINES);
+            // A row stays free for the `… N more` line when another note follows.
+            let more = usize::from(index + 1 < notes.len());
+            if rows.len() + lines.len() + more > WARNING_ROWS {
+                rows.push(format!("… {} more", notes.len() - index));
+                break;
+            }
+            rows.extend(lines);
+        }
+        rows
     }
 
     /// How many rows the foot takes: the red row of a failure, the warning rows, then the name prompt or the confirm box
-    /// (two rows), or the hint rows of the focused pane.
+    /// (two rows). A body shorter than four rows has no foot.
     fn foot_rows(&self, area: Rect) -> u16 {
-        let height = area.height;
-        let error = u16::from(self.error.is_some() && height >= 4);
-        let warning = if height >= 4 {
-            u16::try_from(self.warning_lines(area.width).len()).unwrap_or(u16::MAX)
-        } else {
-            0
-        };
-        if (self.confirm.is_some() || self.prompt.is_some()) && height >= 4 {
-            return 2 + error + warning;
+        if area.height < 4 {
+            return 0;
         }
-        let shown = match height {
-            0..=4 => 0,
-            5..=7 => 1,
-            8..=11 => 2,
-            _ => 3,
+        let error = u16::from(self.error.is_some());
+        let warning = u16::try_from(self.warning_lines(area.width).len()).unwrap_or(u16::MAX);
+        // The name prompt or the confirm box takes two rows; otherwise a body without the panel's keys keeps one key line.
+        let question = if self.confirm.is_some() || self.prompt.is_some() {
+            2
+        } else {
+            u16::from(!self.foot_keys)
         };
-        error + warning + u16::try_from(self.hints().len().min(shown)).unwrap_or(0)
+        error + warning + question
     }
 
-    /// Draws the foot: the red row of a failed write, the dim warning of a successful one, then the name prompt, the
-    /// confirm box or the hint rows.
+    /// Draws the foot: the red row of a failed write, the dim notes of a successful one, then the name prompt or the
+    /// confirm box.
     fn draw_foot(&self, area: Rect, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme;
         let buf = &mut *canvas.buf;
@@ -377,7 +404,7 @@ impl GitView {
             );
             return;
         }
-        // The confirm box replaces the hint rows while it is up: the question, and the keys that answer it.
+        // The confirm box takes the foot while it is up: the question, and the keys that answer it.
         if let Some(confirm) = &self.confirm {
             let question = format!("╭ {}?", confirm.question);
             crate::panel::side::foot_row(area, y, buf, theme, &question, Token::Text);
@@ -385,13 +412,10 @@ impl GitView {
             crate::panel::side::foot_row(area, y.saturating_add(1), buf, theme, &keys, Token::Dim);
             return;
         }
-        // The panel's one foot convention: dim, cut with `…` rather than mid-word (see `panel::side::foot_row`).
-        for (offset, hint) in self.hints().iter().enumerate() {
-            let row = y.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-            if row >= area.bottom() {
-                break;
-            }
-            crate::panel::side::foot_row(area, row, buf, theme, hint, Token::Dim);
+        // The panel's foot draws the keys while the column has the focus; otherwise the body keeps one key line.
+        if !self.foot_keys {
+            let line = self.key_line();
+            crate::panel::side::foot_row(area, y, buf, theme, &line, Token::Dim);
         }
     }
 
@@ -583,11 +607,10 @@ impl GitView {
         let Some(group) = self.branches.as_ref().and_then(|all| all.remotes.get(remote)) else {
             return;
         };
-        let caret = match (self.icons == IconMode::Ascii, self.remote_open) {
-            (true, true) => "v",
-            (true, false) => ">",
-            (false, true) => "▾",
-            (false, false) => "▸",
+        let caret = if self.remote_open {
+            glyphs(self.icons).open
+        } else {
+            glyphs(self.icons).closed
         };
         let text = format!("  {caret} {} ({})", group.name, group.branches.len());
         buf.set_stringn(
@@ -665,9 +688,11 @@ impl GitView {
 }
 
 /// The commit message box's height: its rows and the two borders.
-const BOX_HEIGHT: u16 = INLINE_ROWS + 2;
-/// Most lines a warning takes in the foot; a longer one ends in `…`.
-const WARNING_LINES: usize = 3;
+pub(super) const BOX_HEIGHT: u16 = INLINE_ROWS + 2;
+/// Most rows the notes of a write take in the foot; the note that does not fit is counted in a `… N more` row.
+const WARNING_ROWS: usize = 4;
+/// Most rows one note takes in the foot: a longer note ends in `…`.
+const NOTE_LINES: usize = 2;
 
 /// The colour of a file row's status letter.
 fn letter_token(letter: char) -> Token {
@@ -691,7 +716,7 @@ fn counts_label(entry: &status::Entry) -> Option<String> {
 /// `↑a ↓b`, or nothing when the branch is level with its upstream.
 /// The caret after a name that opens a list: `▾`, or `v` in the ASCII set.
 pub(super) fn caret(mode: IconMode) -> &'static str {
-    if mode == IconMode::Ascii { "v" } else { "▾" }
+    glyphs(mode).open
 }
 
 /// The confirm box's keys: a single question takes `y` or `enter`; a question with choices names each key.

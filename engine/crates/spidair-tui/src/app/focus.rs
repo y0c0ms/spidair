@@ -29,7 +29,12 @@ impl App {
         }
         if self.side.focused() {
             let title = self.side.current_title().unwrap_or("side panel");
-            return Some(format!("side panel · {title}"));
+            let pane = self
+                .side
+                .current_pane()
+                .map(|pane| format!(" · {pane}"))
+                .unwrap_or_default();
+            return Some(format!("side panel · {title}{pane}"));
         }
         if self.rail.focus == Focus::Panel {
             return Some("run panel".to_owned());

@@ -7,10 +7,18 @@
 //! The script reruns when the git `HEAD` moves, so a commit made before a rebuild is what the new binary reports, and
 //! on any file of this crate, so an edit is a rebuild even without a commit. A dirty flag only changes on a rebuild of
 //! this crate: an edit to another crate after the last build is not seen until this one rebuilds.
+//!
+//! It also extracts the operator's rules (the `## Operator rules` section of the repo's `DECISIONS.md`) into `OUT_DIR`,
+//! where `prompt.rs` compiles them in. Outside the repo (the public export) the section comes from
+//! `operator_rules.md` beside this crate's manifest, which the export writes; a build with neither warns and compiles an
+//! empty section.
 
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The heading of the operator's rules section in `DECISIONS.md`.
+const OPERATOR_RULES_HEADING: &str = "## Operator rules";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -42,6 +50,50 @@ fn main() {
     println!("cargo:rustc-env=SPIDAIR_BUILD_DATE={}", utc_date(SystemTime::now()));
     let repo = git(&manifest, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
     println!("cargo:rustc-env=SPIDAIR_BUILD_REPO={repo}");
+    write_operator_rules(&manifest);
+}
+
+/// Writes the operator rules to `OUT_DIR/operator_rules.md`: the root `DECISIONS.md`'s section when that file exists, else
+/// the export's `operator_rules.md`. With neither file the section is empty and the build says so with a `cargo:warning`.
+fn write_operator_rules(manifest: &Path) {
+    let root = manifest.join("../../../DECISIONS.md");
+    let export = manifest.join("operator_rules.md");
+    println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", export.display());
+    let rules = if root.is_file() {
+        let text = std::fs::read_to_string(&root).unwrap_or_else(|e| panic!("reading {}: {e}", root.display()));
+        operator_rules_section(&text).unwrap_or_else(|| {
+            panic!(
+                "{} has no non-empty \"{OPERATOR_RULES_HEADING}\" section",
+                root.display()
+            )
+        })
+    } else if export.is_file() {
+        let text = std::fs::read_to_string(&export).unwrap_or_else(|e| panic!("reading {}: {e}", export.display()));
+        let text = text.trim().to_owned();
+        assert!(!text.is_empty(), "{} is empty", export.display());
+        text
+    } else {
+        println!(
+            "cargo:warning=no operator rules: neither {} (the repo's DECISIONS.md) nor {} (the export's copy) exists; the prompt's operator_rules section is empty",
+            root.display(),
+            export.display()
+        );
+        String::new()
+    };
+    let out = std::env::var_os("OUT_DIR").unwrap_or_else(|| panic!("cargo sets OUT_DIR"));
+    std::fs::write(Path::new(&out).join("operator_rules.md"), rules)
+        .unwrap_or_else(|e| panic!("writing the operator rules: {e}"));
+}
+
+/// The text under the `## Operator rules` heading of `decisions`, up to the next `## ` heading, trimmed. `None` when the
+/// heading is missing or the section is empty.
+fn operator_rules_section(decisions: &str) -> Option<String> {
+    let mut lines = decisions.lines();
+    lines.by_ref().find(|line| line.trim_end() == OPERATOR_RULES_HEADING)?;
+    let body: Vec<&str> = lines.take_while(|line| !line.starts_with("## ")).collect();
+    let text = body.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 /// The trimmed stdout of `git -C dir <args>`, or `Err` when git is missing, the command fails or prints nothing.

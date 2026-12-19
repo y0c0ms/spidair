@@ -4,14 +4,14 @@ expression: "screen(&mut t, 80, 80)"
 ---
 
 
- ❯ What is in this repo? Also show me the logo, and run the tests.
+ │ What is in this repo? Also show me the logo, and run the tests.
 
 
  · thought · The user wants an overview. · ctrl+t
 
  Let me look at the workspace first.
 
- ╭─ ● bash  $ ls -1 crates && wc -l crates/*/src/lib.rs ───────────────────────╮
+ ╭─ • bash  $ ls -1 crates && wc -l crates/*/src/lib.rs ───────────────────────╮
  │ spidair                                                                     │
  │ spidair-agent                                                               │
  │ ┄ 7 lines hidden · ctrl+o to expand ┄                                       │
@@ -19,15 +19,15 @@ expression: "screen(&mut t, 80, 80)"
  │    36 total                                                                 │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
- ● read  docs/logo.png
+ • read  docs/logo.png
 
- ╭─ ● bash  $ cargo nextest run ───────────────────────────────────────────────╮
+ ╭─ • bash  $ cargo nextest run ───────────────────────────────────────────────╮
  │ Started job job-1: cargo nextest run                                        │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
  · job job-1 started: cargo nextest run
 
- ● job job-1 finished
+ • job job-1 finished
    Summary: 42 tests run: 42 passed, 0 skipped
 
  Workspace overview

@@ -8,7 +8,12 @@
 //! picture from that row, clipped to the area.
 //!
 //! The terminal's protocol comes from [`caps::detect`] and the user's [`ImageMode`]: kitty graphics when the terminal
-//! has it, else sixel, else half blocks with colour, else the text placeholder `[image]`.
+//! has it, else sixel, else half blocks with colour, else the text placeholder `[image]`. Half blocks are the fallback
+//! for every terminal without graphics (Windows Terminal, conhost, and herdr on Windows, whose panes pass no graphics):
+//! truecolor when the terminal has it, else the 256-colour palette.
+
+#[cfg(test)]
+mod tests;
 
 mod caps;
 mod external;
@@ -203,6 +208,8 @@ pub struct ImageView {
     full_repaint: bool,
     /// Kitty escapes drawn since the last [`ImageView::take_pending_write`], to write after the frame is flushed.
     pending: Option<Vec<u8>>,
+    /// The caps the view was made with: half blocks take 24-bit colour from them (else the 256-colour palette).
+    caps: Caps,
 }
 
 impl ImageView {
@@ -229,6 +236,7 @@ impl ImageView {
             sixel_drawn: None,
             full_repaint: false,
             pending: None,
+            caps,
         }
     }
 
@@ -416,7 +424,7 @@ impl ImageView {
         let cols = ready.cols;
         match &ready.body {
             Body::Cells(cells) => {
-                halfblock::draw_window(cells, cols, top, area, buf);
+                halfblock::draw_window(cells, cols, top, area, buf, self.caps.truecolor);
                 false
             }
             Body::Sixel {

@@ -2,7 +2,8 @@
 source: crates/spidair-tui/src/panel/git/tests.rs
 expression: rendered
 ---
-⑂ repo · main ▾  ↑3 ↓0
+G repo · main v  ↑3 ↓0
+CHANGES · 5 files
 STAGED (0) nothing staged
 CHANGES (3)
   M …dair-tui/src/app/draw.rs +18 -4
@@ -12,6 +13,7 @@ UNTRACKED (2)
   U notes.md
   U …pidair-tui/src/panel/git/mod.rs
 
+
 ╭ Commit ──────────────────────────╮
 │                                  │
 │                                  │
@@ -19,6 +21,4 @@ UNTRACKED (2)
 │✓ committed a1b2c3d fix Files tab │
 │[ Cancel ]             [ Commit ] │
 ╰──────────────────────────────────╯
-space stage · a all · u unstage · x…
-c commit · P push · p pull · f fetch
-enter open · / filter · b branches …
+esc back · enter open · g graph · /…

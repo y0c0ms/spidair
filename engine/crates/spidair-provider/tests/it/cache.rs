@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{Mock, Reply, collect, data, event, last, model};
 use serde_json::{Value, json};
-use spidair_provider::{Auth, CacheBust, CacheOptions, CacheStats, CacheUsage, provider_with_cache};
+use spidair_provider::{Auth, BustCause, CacheBust, CacheOptions, CacheStats, CacheUsage, provider_with_cache};
 use spidair_types::{
     AssistantMessage, ContentBlock, Message, Secret, StopReason, StreamRequest, ThinkingLevel, ToolDef, UserMessage,
 };
@@ -506,7 +506,9 @@ async fn notified(api: &str, make: impl FnOnce(&str) -> Vec<StreamRequest>) -> (
     let texts = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&texts);
     let options = CacheOptions {
-        notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
+        notify: Some(Arc::new(move |text: &str, _: BustCause| {
+            sink.lock().unwrap().push(text.to_owned());
+        })),
         ..CacheOptions::default()
     };
     let stats = options.stats.clone();
@@ -552,7 +554,9 @@ async fn forgetting_the_previous_request_after_a_compaction_is_not_a_bust() {
     let texts = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&texts);
     let options = CacheOptions {
-        notify: Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned()))),
+        notify: Some(Arc::new(move |text: &str, _: BustCause| {
+            sink.lock().unwrap().push(text.to_owned());
+        })),
         ..CacheOptions::default()
     };
     let stats = options.stats.clone();

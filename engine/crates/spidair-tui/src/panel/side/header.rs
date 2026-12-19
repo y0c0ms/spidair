@@ -12,7 +12,7 @@
 //!
 //! Nothing is dropped in silence: when the tabs do not all fit, the last drawn slot becomes a dim `+N` (`+4` for ten
 //! views in six slots) — same width, and not a click target. And while the column has the keys the left part prefixes
-//! the current tab's `alt+N` number (`1·◉ Agents`), which is the only place the strip and the foot hint's `alt+1-9`
+//! the current tab's `alt+N` number (`1·A Agents`), which is the only place the strip and the foot hint's `alt+1-9`
 //! meet; the number is skipped rather than cutting the name.
 
 use ratatui::buffer::Buffer;
@@ -59,7 +59,7 @@ pub(super) struct Header<'a> {
     pub(super) slots: &'a [Slot],
     /// Index of the current view in `slots`.
     pub(super) selected: usize,
-    /// The column has the keys: the left part prefixes the current tab's `alt+N` number (`1·◉ Agents`), so the strip's
+    /// The column has the keys: the left part prefixes the current tab's `alt+N` number (`1·A Agents`), so the strip's
     /// unnumbered icons and the foot hint's `alt+1-9` meet somewhere.
     pub(super) keys: bool,
     /// Every view's name, in order, for the labelled strip (see [`plan`]). Empty when the names are not given: the strip
@@ -127,10 +127,15 @@ struct Cell {
     named: bool,
 }
 
-/// Columns of a labelled tab: `pad · glyph · space · name · space · badge · pad`.
+/// Columns of a labelled tab: `pad · glyph · space · name · space · badge · pad` in nerd, and without the glyph in
+/// unicode and ascii, where the name is the tab (`pad · name · space · badge · pad`).
 fn label_width(name: &str, mode: IconMode) -> u16 {
     let name = u16::try_from(name.width()).unwrap_or(u16::MAX);
-    name.saturating_add(icons::cell_width(mode) + 5)
+    if mode == IconMode::Nerd {
+        name.saturating_add(icons::cell_width(mode) + 5)
+    } else {
+        name.saturating_add(4)
+    }
 }
 
 /// The cells of the strip at `width`, left to right. The names come with the icons when every view's name fits beside
@@ -322,15 +327,19 @@ fn tab(buf: &mut Buffer, rect: Rect, header: &Header<'_>, cell: Cell, look: Look
     } else {
         theme.fg(Token::Dim)
     };
-    buf.set_stringn(rect.x + 1, rect.y, icons::glyph(slot.icon, mode), usize::from(cw), fg);
+    // A labelled tab in unicode or ascii is its name alone: the glyph there is the initial, which only the narrow strip
+    // shows.
+    let name_only = cell.named && mode != IconMode::Nerd;
+    if !name_only {
+        buf.set_stringn(rect.x + 1, rect.y, icons::glyph(slot.icon, mode), usize::from(cw), fg);
+    }
     let badge_x = if cell.named {
-        buf.set_stringn(
-            rect.x + cw + 2,
-            rect.y,
-            &header.names[cell.index],
-            usize::from(rect.width),
-            fg,
-        );
+        let (x, room) = if name_only {
+            (rect.x + 1, usize::from(rect.width.saturating_sub(3)))
+        } else {
+            (rect.x + cw + 2, usize::from(rect.width))
+        };
+        buf.set_stringn(x, rect.y, &header.names[cell.index], room, fg);
         rect.right() - 2
     } else {
         rect.right() - 1
@@ -831,6 +840,77 @@ mod tests {
     }
 
     /// With every name fitting beside the left part, the tabs show their names with the icons; otherwise the icons only.
+    /// The unicode strip is the names when every name fits, and every character of it is in the console repertoire.
+    #[test]
+    fn unicode_tabs_are_their_names_and_draw_only_console_characters() {
+        let names: Vec<String> = ["Agents", "Diagrams", "Browser", "Files", "Todo"]
+            .map(str::to_owned)
+            .to_vec();
+        let list = slots();
+        let theme = Theme::default();
+        let look = Look {
+            mode: IconMode::Unicode,
+            clock: Clock {
+                ms: 0,
+                low_motion: true,
+            },
+            theme: &theme,
+        };
+        let area = Rect::new(0, 0, 140, 1);
+        let mut buf = Buffer::empty(area);
+        let header = Header {
+            title: "Agents",
+            meta: "2/3 running",
+            icon: ViewIcon::Agents,
+            slots: &list,
+            selected: 0,
+            keys: true,
+            names: &names,
+        };
+        draw(area, &mut buf, &header, look);
+        let row: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            row.contains("Diagrams") && row.contains("Browser"),
+            "the names are the tabs: {row:?}"
+        );
+        for ch in row.chars() {
+            assert!(spidair_testkit::repertoire::in_repertoire(ch), "{ch:?} in {row:?}");
+        }
+    }
+
+    /// Narrow, the unicode strip falls back to the initials: one letter a tab, and no name.
+    #[test]
+    fn narrow_unicode_tabs_are_initials() {
+        let list = slots();
+        let theme = Theme::default();
+        let look = Look {
+            mode: IconMode::Unicode,
+            clock: Clock {
+                ms: 0,
+                low_motion: true,
+            },
+            theme: &theme,
+        };
+        let area = Rect::new(0, 0, 60, 1);
+        let mut buf = Buffer::empty(area);
+        let header = Header {
+            title: "Agents",
+            meta: "",
+            icon: ViewIcon::Agents,
+            slots: &list,
+            selected: 0,
+            keys: false,
+            names: &[],
+        };
+        draw(area, &mut buf, &header, look);
+        let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(!row.contains("Diagrams"), "no names when narrow: {row:?}");
+        assert!(
+            row.contains('A') && row.contains('D'),
+            "the initials of the views: {row:?}"
+        );
+    }
+
     #[test]
     fn names_come_with_the_icons_when_every_name_fits() {
         let names: Vec<String> = ["Agents", "Diagrams", "Browser", "Files", "Todo"]

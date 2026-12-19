@@ -8,15 +8,15 @@ expression: "screen(&mut t, 80, 24)"
  │    36 total                                                                │░
  ╰────────────────────────────────────────────────────────────────────────────╯░
                                                                                ░
- ● read  docs/logo.png                                                         ░
+ • read  docs/logo.png                                                         ░
                                                                                ░
- ╭─ ● bash  $ cargo nextest run ──────────────────────────────────────────────╮█
+ ╭─ • bash  $ cargo nextest run ──────────────────────────────────────────────╮█
  │ Started job job-1: cargo nextest run                                       │█
  ╰────────────────────────────────────────────────────────────────────────────╯█
                                                                                █
  · job job-1 started: cargo nextest run                                        █
                                                                                █
- ● job job-1 finished                                                          █
+ • job job-1 finished                                                          █
    Summary: 42 tests run: 42 passed, 0 skipped                                 █
                                                                                █
  Workspace overview                                                            █

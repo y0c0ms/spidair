@@ -4,9 +4,12 @@
 //! Models with `supportsMidConvoToolChanges` (and `supportsMidConvoSystemMessages`) get native mid-conversation tool
 //! changes: the request's `tools` array never grows, a tool loaded later travels as a `tool_addition` block (see
 //! [`crate::native_tools`]).
-//! Not ported (yet): message threads, server-side fallbacks and effort messages (models with `supportsMidConvoEffort`
-//! get adaptive thinking with a fixed effort instead).
+//! Models with `supportsMidConvoEffort` (Pi's `effortMessages`) send adaptive thinking with `block_binding`, a constant
+//! top-level `output_config.effort` of `low`, and a directive-only system turn (`content: []`, `output_config.effort`) before
+//! each assistant turn with the effort it was produced at and at the end with the active effort (see [`effort_messages`]).
+//! Not ported (yet): message threads and server-side fallbacks.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use reqwest::Client;
@@ -193,7 +196,12 @@ fn build(
     body.insert("model".into(), json!(model.id));
     body.insert(
         "messages".into(),
-        Value::Array(messages(&prepared, &opts, &converted.inserts)),
+        Value::Array(messages(
+            &prepared,
+            &opts,
+            &converted.inserts,
+            effort_messages(req).map(|level| (req, level)),
+        )),
     );
     body.insert("stream".into(), json!(true));
     if let Some(system) = system(&system_text(req), &opts) {
@@ -215,6 +223,9 @@ fn build(
     }
     if native {
         betas.push(INLINE_TOOLS_BETA);
+    }
+    if compat_bool(model, "supportsMidConvoEffort") == Some(true) {
+        betas.extend([MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA]);
     }
     let mut body = Value::Object(body);
     let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
@@ -254,6 +265,7 @@ fn request(
             session,
         ));
     }
+    headers.extend(crate::opencode_headers(model, req));
     if !betas.is_empty() {
         headers.push(("anthropic-beta", betas));
     }
@@ -322,17 +334,27 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> spidair_types
     let base = output_limit(req, req.max_tokens.unwrap_or(model.max_tokens).min(model.max_tokens))?;
     body.insert("max_tokens".into(), json!(base));
     let level = clamp_level(model, req.thinking);
-    let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true)
-        || compat_bool(model, "supportsMidConvoEffort") == Some(true);
+    let mid_convo = compat_bool(model, "supportsMidConvoEffort") == Some(true);
+    let adaptive = compat_bool(model, "forceAdaptiveThinking") == Some(true) || mid_convo;
     if level == ThinkingLevel::Off {
         if model.reasoning && mapped_level(model, ThinkingLevel::Off) != Some(None) {
             body.insert("thinking".into(), json!({"type": "disabled"}));
         }
-        let temperature_ok = compat_bool(model, "supportsTemperature").unwrap_or(true)
-            && compat_bool(model, "supportsMidConvoEffort") != Some(true);
+        let temperature_ok = compat_bool(model, "supportsTemperature").unwrap_or(true) && !mid_convo;
         if let Some(t) = req.temperature.filter(|_| temperature_ok) {
             body.insert("temperature".into(), json!(t));
         }
+        return Ok(false);
+    }
+    if mid_convo {
+        // Pi's effort messages: each reply's effort comes from its marker (see `messages`). The top-level effort is constant
+        // (`low`), because organizations can cap effort and reject a request with a higher one; it is part of the cached
+        // prefix, so it never changes.
+        body.insert(
+            "thinking".into(),
+            json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+        );
+        body.insert("output_config".into(), json!({"effort": "low"}));
         return Ok(false);
     }
     if adaptive {
@@ -362,8 +384,43 @@ fn thinking(req: &StreamRequest, body: &mut Map<String, Value>) -> spidair_types
     Ok(true)
 }
 
+/// The beta of Pi's `mid-conversation-output-config` (the effort markers): sent with every request of a model that takes
+/// mid-conversation effort, and the wire rejects the markers without it.
+const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
+/// The beta of `thinking.block_binding` (`drop_block`), sent with the same models.
+const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 /// The smallest `budget_tokens` the API takes for budget thinking.
 const MIN_THINKING_BUDGET: u64 = 1024;
+
+/// The effort of a request under Pi's effort messages: the level it sends when the model takes mid-conversation effort
+/// (`supportsMidConvoEffort`) and thinking is on. `None` otherwise: with thinking off there are no markers (Pi's
+/// `effortMessages`), and the other models keep their own effort.
+fn effort_messages(req: &StreamRequest) -> Option<ThinkingLevel> {
+    if compat_bool(&req.model, "supportsMidConvoEffort") != Some(true) {
+        return None;
+    }
+    let level = clamp_level(&req.model, req.thinking);
+    (level != ThinkingLevel::Off).then_some(level)
+}
+
+/// The effort an assistant turn was produced at, as its directive marker names it (Pi's `assistantLevels`): the turn's own
+/// provider and API, with thinking on. A turn without a level (or with thinking off) has no marker.
+fn recorded_effort(req: &StreamRequest, a: &AssistantMessage) -> Option<ThinkingLevel> {
+    if a.api != "anthropic-messages" || a.provider != req.model.provider {
+        return None;
+    }
+    a.thinking_level
+        .as_deref()?
+        .parse::<ThinkingLevel>()
+        .ok()
+        .filter(|level| *level != ThinkingLevel::Off)
+}
+
+/// The directive-only system turn that sets the effort of the reply after it (Pi's `insertThinkingLevelMessages`).
+fn effort_marker(req: &StreamRequest, level: ThinkingLevel) -> Value {
+    json!({"role": "system", "content": [], "output_config": {"effort": effort(req, level)}})
+}
 
 /// Pi's `mapThinkingLevelToEffort`.
 fn effort(req: &StreamRequest, level: ThinkingLevel) -> String {
@@ -395,8 +452,15 @@ fn user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
 
 /// The messages as the API takes them; the tool changes in `inserts` go in as mid-conversation system messages, each after
 /// the last message its anchored turn sent (see [`place`]).
-fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
+fn messages(
+    msgs: &[Prepared],
+    opts: &Opts,
+    inserts: &[Insert],
+    efforts: Option<(&StreamRequest, ThinkingLevel)>,
+) -> Vec<Value> {
     let mut out = Vec::new();
+    // The effort of each assistant turn of `out` that has an effort marker, by its index in `out`.
+    let mut turn_efforts: HashMap<usize, ThinkingLevel> = HashMap::new();
     // Where each prepared message's output ends in `out` (`None` when it sends nothing).
     let mut ends: Vec<Option<usize>> = vec![None; msgs.len()];
     let mut i = 0;
@@ -418,6 +482,11 @@ fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
             }
             Prepared::Assistant(a) => {
                 if let Some(message) = assistant(a, opts) {
+                    turn_efforts.extend(
+                        efforts
+                            .and_then(|(req, _)| recorded_effort(req, a))
+                            .map(|level| (out.len(), level)),
+                    );
                     out.push(message);
                     ends[i] = Some(out.len());
                 }
@@ -443,14 +512,23 @@ fn messages(msgs: &[Prepared], opts: &Opts, inserts: &[Insert]) -> Vec<Value> {
     let mut result = Vec::with_capacity(out.len() + inserts.len());
     let user_turns: Vec<bool> = out.iter().map(|m| m["role"] == "user").collect();
     let groups = place(msgs, &ends, &user_turns, inserts);
-    let mut rest = out.into_iter();
+    let mut rest = out.into_iter().enumerate();
     for group in groups {
         for insert in group {
             push_insert(&mut result, insert.message());
         }
-        if let Some(message) = rest.next() {
+        if let Some((index, message)) = rest.next() {
+            // The marker goes after the tool changes of its point and before the turn it sets the effort of.
+            if let Some((req, _)) = efforts
+                && let Some(level) = turn_efforts.get(&index)
+            {
+                result.push(effort_marker(req, *level));
+            }
             result.push(message);
         }
+    }
+    if let Some((req, active)) = efforts {
+        result.push(effort_marker(req, active));
     }
     if let Some(cc) = &opts.cache {
         mark_last(&mut result, cc);
@@ -616,7 +694,8 @@ fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<Value> {
 /// before it: the next prompt of the run goes between them (a system turn only ends the array after a user turn), so the
 /// prefix through that user turn is the same on the next request and is still read from the cache.
 fn mark_last(messages: &mut [Value], cc: &Value) {
-    let Some(last) = messages.len().checked_sub(1) else {
+    // The effort marker at the end is not the turn the breakpoint belongs to: the request's last content turn is.
+    let Some(last) = messages.iter().rposition(|m| !is_effort_marker(m)) else {
         return;
     };
     let mut marked = vec![last];
@@ -626,6 +705,11 @@ fn mark_last(messages: &mut [Value], cc: &Value) {
     for i in marked {
         mark_turn(&mut messages[i], cc);
     }
+}
+
+/// A directive-only system turn (an effort marker): no content, the effort in `output_config`.
+fn is_effort_marker(message: &Value) -> bool {
+    message["role"] == "system" && message.get("output_config").is_some()
 }
 
 /// Puts a cache breakpoint on the last block of a user or system turn (other turns are not marked).
@@ -906,6 +990,7 @@ impl Handler for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorded;
     use proptest::prelude::*;
     use spidair_types::{
         ConstrainedSampling, Message, Model, Secret, StrictMode, ThinkingContent, ToolAnchor, ToolDef, UserMessage,
@@ -956,6 +1041,164 @@ mod tests {
             !trailing[1].to_string().contains("cache_control"),
             "the assistant turn is not marked"
         );
+    }
+
+    #[test]
+    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+        // Budget and adaptive thinking: the request effort is fixed for the session, so both keep the fields they sent.
+        for adaptive in [false, true] {
+            let mut req = StreamRequest::new(model());
+            if adaptive {
+                req.model.compat = Some(json!({"forceAdaptiveThinking": true}));
+            }
+            req.system_prompt = "be brief".into();
+            req.thinking = ThinkingLevel::High;
+            req.messages = recorded::thinking_history(&req.model);
+            let auth = Auth::ApiKey(Secret("k".into()));
+            let (previous, _) = body(&req, &auth);
+            req.messages.push(recorded::answer(&req.model, "six"));
+            req.messages.push(recorded::changed_turn("then 4 + 4?"));
+            let (next, _) = body(&req, &auth);
+            recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
+        }
+    }
+
+    /// A model that takes mid-conversation effort (`supportsMidConvoEffort`), as the catalogue declares it.
+    fn mid_convo_model() -> Model {
+        let mut model = model();
+        model.compat = Some(json!({"supportsMidConvoEffort": true}));
+        model
+    }
+
+    /// An answer of `model` made at `level` (its thinking level as the engine records it).
+    fn answer_at(model: &Model, text: &str, level: ThinkingLevel) -> Message {
+        let mut message = recorded::answer(model, text);
+        if let Message::Assistant(a) = &mut message {
+            a.thinking_level = Some(level.as_str().to_owned());
+        }
+        message
+    }
+
+    /// The request without its cache markers, which move with every request and are not content.
+    fn without_markers_of(mut value: Value) -> Value {
+        recorded::without_cache_markers(&mut value);
+        value
+    }
+
+    #[test]
+    fn a_level_change_on_a_mid_convo_model_moves_only_the_final_directive() {
+        // medium, then high, then low: each request keeps every byte of the previous one before its final directive, and
+        // that directive becomes the marker of the reply the previous request produced.
+        let auth = Auth::ApiKey(Secret("k".into()));
+        let mut req = StreamRequest::new(mid_convo_model());
+        req.system_prompt = "be brief".into();
+        let mut conversation: Vec<Message> = vec![UserMessage::new("what is 2 + 2?").into()];
+        let mut previous: Option<Value> = None;
+        for (n, level) in [ThinkingLevel::Medium, ThinkingLevel::High, ThinkingLevel::Low]
+            .into_iter()
+            .enumerate()
+        {
+            req.thinking = level;
+            req.messages = conversation.clone();
+            let (next, _) = body(&req, &auth);
+            let next = without_markers_of(next);
+            let expected = effort(&req, level);
+            assert_eq!(
+                next["messages"].as_array().unwrap().last().unwrap(),
+                &json!({"role": "system", "content": [], "output_config": {"effort": expected}}),
+                "request {n}: the final directive is the active effort"
+            );
+            if let Some(previous) = &previous {
+                let mut fields = previous.as_object().unwrap().clone();
+                let mut next_fields = next.as_object().unwrap().clone();
+                let (before, after) = (
+                    fields.remove("messages").unwrap(),
+                    next_fields.remove("messages").unwrap(),
+                );
+                assert_eq!(fields, next_fields, "request {n}: every field other than the messages");
+                let before = before.as_array().unwrap();
+                let after = after.as_array().unwrap();
+                assert_eq!(
+                    &after[..before.len()],
+                    before.as_slice(),
+                    "request {n}: the messages before the previous final directive are identical, and so is that directive (now the marker of the reply before it)"
+                );
+            }
+            previous = Some(next);
+            conversation.push(answer_at(&req.model, &format!("answer {n}"), level));
+            conversation.push(UserMessage::new(format!("question {n}?")).into());
+        }
+    }
+
+    #[test]
+    fn a_mid_convo_request_sends_the_adaptive_thinking_a_constant_effort_and_a_marker_per_reply() {
+        let auth = Auth::ApiKey(Secret("k".into()));
+        let mut req = StreamRequest::new(mid_convo_model());
+        req.thinking = ThinkingLevel::High;
+        req.messages = vec![
+            UserMessage::new("q1").into(),
+            answer_at(&req.model, "a1", ThinkingLevel::Medium),
+            UserMessage::new("q2").into(),
+        ];
+        let (v, _) = body(&req, &auth);
+        assert_eq!(
+            v["thinking"],
+            json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+        assert_eq!(
+            v["output_config"],
+            json!({"effort": "low"}),
+            "the top-level effort is constant"
+        );
+        let messages = v["messages"].as_array().unwrap();
+        let marker = |effort: &str| json!({"role": "system", "content": [], "output_config": {"effort": effort}});
+        assert_eq!(
+            messages[1],
+            marker("medium"),
+            "the reply made at medium is marked before it"
+        );
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[4], marker("high"), "the active effort ends the request");
+        assert_eq!(messages.len(), 5);
+        assert!(
+            !v.to_string().contains("[reasoning effort"),
+            "no text directive on this model"
+        );
+    }
+
+    #[test]
+    fn only_a_mid_convo_model_sends_the_mid_conversation_betas() {
+        let auth = Auth::ApiKey(Secret("k".into()));
+        let betas = [
+            "mid-conversation-output-config-2026-07-01",
+            "thinking-binding-controls-2026-08-01",
+        ];
+        let (_, http) = body(&StreamRequest::new(mid_convo_model()), &auth);
+        for beta_name in betas {
+            assert!(beta(&http).contains(beta_name), "{beta_name} on a mid-convo model");
+        }
+        let (_, http) = body(&StreamRequest::new(model()), &auth);
+        for beta_name in betas {
+            assert!(
+                !beta(&http).contains(beta_name),
+                "{beta_name} on a model without mid-convo effort"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_off_on_a_mid_convo_model_sends_no_markers_and_no_effort() {
+        let auth = Auth::ApiKey(Secret("k".into()));
+        let mut req = StreamRequest::new(mid_convo_model());
+        req.thinking = ThinkingLevel::Off;
+        req.messages = vec![
+            UserMessage::new("q1").into(),
+            answer_at(&req.model, "a1", ThinkingLevel::High),
+        ];
+        let (v, _) = body(&req, &auth);
+        assert_eq!(v["thinking"], json!({"type": "disabled"}));
+        assert!(v.get("output_config").is_none());
+        assert!(v["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
     }
 
     fn body(req: &StreamRequest, auth: &Auth) -> (Value, HttpRequest) {
@@ -1471,6 +1714,28 @@ mod tests {
     }
 
     #[test]
+    fn an_opencode_request_carries_the_session_header() {
+        for provider in ["opencode", "opencode-go"] {
+            let mut req = req_with(None, vec![]);
+            req.model.provider = provider.into();
+            req.model.base_url = "https://opencode.ai/zen/go".into();
+            req.session_id = Some("sess-1".into());
+            let (_, http, _) = session_body(&req, &ToolChanges::default());
+            assert_eq!(
+                http.headers["x-opencode-session"], "sess-1",
+                "{provider} sends the header"
+            );
+        }
+        let mut req = req_with(None, vec![]);
+        req.session_id = Some("sess-1".into());
+        let (_, http, _) = session_body(&req, &ToolChanges::default());
+        assert!(
+            !http.headers.contains_key("x-opencode-session"),
+            "anthropic itself does not get it"
+        );
+    }
+
+    #[test]
     fn a_native_model_declares_its_first_tool_list_with_the_deferred_placeholder() {
         let mut req = req_with(Some(native_compat()), vec![tool("read", "reads")]);
         req.session_id = Some("s".into());
@@ -1565,7 +1830,7 @@ mod tests {
             insert(Some(0), "tool_addition"),
             insert(Some(2), "tool_addition"),
         ];
-        let out = messages(&prepared, &opts, &inserts);
+        let out = messages(&prepared, &opts, &inserts, None);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(
             roles,
@@ -1607,7 +1872,7 @@ mod tests {
             at: Some(2),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(&prepared, &opts, &inserts);
+        let out = messages(&prepared, &opts, &inserts, None);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "system", "assistant", "user"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());
@@ -1634,7 +1899,7 @@ mod tests {
             at: Some(0),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(&prepared, &opts, &inserts);
+        let out = messages(&prepared, &opts, &inserts, None);
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "user", "system", "assistant"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());

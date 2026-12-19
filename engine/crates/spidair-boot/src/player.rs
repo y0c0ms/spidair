@@ -14,6 +14,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use spidair_anim::FRAME_CAP;
 
+use super::glyph::GlyphTier;
 use super::kitty_path::KittyPath;
 use super::pose::{self, Pose};
 use super::scene;
@@ -32,17 +33,20 @@ pub struct Boot {
     /// [`pose::pose_at`].
     pub pose_at: fn(f64, u16) -> Pose,
     /// [`scene::paint`].
-    pub paint: fn(&mut Buffer, &Pose, &Theme) -> u16,
+    pub paint: fn(&mut Buffer, &Pose, &Theme, GlyphTier) -> u16,
     /// The rows [`Self::paint`] returns for a pose on a screen of this height ([`scene::painted_rows`]).
     pub rows: fn(Option<f64>, u16) -> u16,
+    /// The glyph tier of the scene (see [`GlyphTier`]).
+    pub art: GlyphTier,
 }
 
-/// The real boot animation.
+/// The real boot animation, with the environment's art tier.
 pub const SPIDAIR: Boot = Boot {
     duration_ms: pose::duration_ms,
     pose_at: pose::pose_at,
     paint: scene::paint,
     rows: scene::painted_rows,
+    art: GlyphTier::Nerd,
 };
 
 /// Where the player ends: the timeline ran out, or a key ended it early.
@@ -79,11 +83,15 @@ pub trait Surface {
 
 /// Whether the animation runs in this process: the host allows it (`on`, its setting and `SPIDAIR_BOOT`, see
 /// `spidair_tui::app::App::with_boot_animation`), a terminal on stdin and stdout, the environment allows it ([`enabled`]),
-/// and the terminal is big enough.
+/// the terminal is big enough.
 pub fn enabled_here(on: bool) -> bool {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let size = crossterm::terminal::size().unwrap_or((0, 0));
-    on && enabled(tty, size, |key| std::env::var(key).ok())
+    on && enabled(tty, size, process_env)
+}
+
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
 /// The enable rules, decided once before anything is drawn. `size` is (columns, rows); `env` looks up a variable.
@@ -210,9 +218,9 @@ fn compose(frame: &mut Frame<'_>, boot: &Boot, pose: &Pose, theme: &Theme, image
         cell.reset();
     }
     let painted = if image {
-        scene::paint_paper(buf, pose)
+        scene::paint_paper(buf, pose, boot.art)
     } else {
-        (boot.paint)(buf, pose, theme)
+        (boot.paint)(buf, pose, theme, boot.art)
     };
     debug_assert_eq!(painted, edge, "the scene paints the rows the timeline expects");
     if launching {

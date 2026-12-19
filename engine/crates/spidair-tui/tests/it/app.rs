@@ -724,9 +724,9 @@ fn prompt_frame_shows_the_folder_with_home_as_tilde() {
     );
     let s = screen(&mut app, 100, 6);
     let first = frame_top(&s);
-    assert!(first.starts_with("╭─ claude-demo › ⌂ "), "{first:?}");
+    assert!(first.starts_with("╭─ claude-demo | / "), "{first:?}");
     if !home.is_empty() {
-        assert!(first.contains("⌂ ~/src/spidair"), "{first:?}");
+        assert!(first.contains("/ ~/src/spidair"), "{first:?}");
     }
     assert!(first.ends_with("─╮"), "{first:?}");
 }
@@ -745,7 +745,7 @@ fn run_timer_moves_while_running_and_freezes_after() {
     app.tick(end);
     let s = screen(&mut app, 100, 6);
     let bottom = s.lines().last().unwrap_or_default();
-    assert!(bottom.starts_with("╰─ ◷ 3s"), "frozen at the run's length: {bottom:?}");
+    assert!(bottom.starts_with("╰─ @ 3s"), "frozen at the run's length: {bottom:?}");
 }
 
 #[test]
@@ -783,7 +783,7 @@ fn scrolled_up_shows_the_jump_hint_on_the_frame() {
     let top = frame_top(&s);
     assert!(top.contains("↓ new below · ctrl+end"), "{top:?}");
     assert!(
-        !s.contains("claude-demo › ⌂ ~/src/spidair › $0.000\n↑ 0"),
+        !s.contains("claude-demo | / ~/src/spidair › $0.000\n↑ 0"),
         "the footer lines are replaced"
     );
 }

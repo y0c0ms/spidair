@@ -2,26 +2,7 @@
 source: crates/spidair-tui/src/panel/git/graph_tests.rs
 expression: "tab_at(100, IconMode::Unicode)"
 ---
-⑂ repo · main ▾  ↑2 ↓0
-STAGED (0) nothing staged
-CHANGES (3)
-  M crates/spidair-tui/src/app/draw.rs                                                        +18 -4
-  M crates/spidair-tui/src/panel/side/files.rs                                                +12 -3
-  M crates/spidair-tui/src/panel/side/header.rs                                                +2 -1
-UNTRACKED (2)
-  U notes.md
-  U crates/spidair-tui/src/panel/git/mod.rs
-
-
-
-
-╭ Commit ──────────────────────────────────────────────────────────────────────────────────────────╮
-│                                                                                                  │
-│                                                                                                  │
-│[ ] amend (alt+a)   [ ] sign-off (alt+s)                                                          │
-│0 staged · 5 changed · on main ↑2 ↓0                                                              │
-│[ Cancel ]                                                                             [ Commit ] │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+G repo · main v  ↑2 ↓0
 ════════════════════════════════════════════════════════════════════════════════════════════════════
 GRAPH all · F filter  / search
 ●   1111111  merge feat                                                        test              now
@@ -30,5 +11,24 @@ GRAPH all · F filter  / search
 ●   4444444  init                                                              test              now
 
 
-j k move · enter open · m menu · F filter · / search
-+ - size · esc close
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+j k move · g back · enter open · m menu · F filter · / search

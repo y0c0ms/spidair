@@ -12,6 +12,7 @@ mod config;
 mod diagnose;
 mod discover;
 mod manifest;
+mod rows;
 mod schema;
 mod state;
 
@@ -19,5 +20,6 @@ pub use config::ExtConfig;
 pub use diagnose::{Finding, Level, diagnose};
 pub use discover::{Loaded, Scanned, builtin_manifests, discover_user};
 pub use manifest::{Manifest, check_api};
+pub use rows::{DeclaredKind, DeclaredRow, declared_rows};
 pub use schema::validate_settings;
 pub use state::{Entry, ExtState, Origin, resolve};

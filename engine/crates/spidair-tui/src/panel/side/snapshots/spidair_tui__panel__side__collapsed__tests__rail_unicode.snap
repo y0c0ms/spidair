@@ -3,11 +3,11 @@ source: crates/spidair-tui/src/panel/side/collapsed.rs
 expression: "snapshot(IconMode::Unicode, 8)"
 ---
 │« 
-│◉2
-│◇•
-│⊕ 
-│▤+
-│☐ 
+│A2
+│D•
+│B 
+│F+
+│T 
 │  
 │  
 --

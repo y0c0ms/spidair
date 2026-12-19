@@ -1,5 +1,6 @@
 //! Opens an image in the system viewer: the bytes go to a new file in the temporary folder, and `xdg-open` (`open` on
-//! macOS) shows it. The fallback for a terminal that draws no images.
+//! macOS, `explorer` on Windows, which opens a file with its associated program) shows it. The fallback for a terminal
+//! that draws no images.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,13 @@ pub fn write_temp_file(bytes: &[u8], extension: &str) -> io::Result<PathBuf> {
 /// # Errors
 /// The viewer program could not be started.
 pub fn open_in_system_viewer(path: &Path) -> io::Result<()> {
-    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
     let mut child = Command::new(program)
         .arg(path)
         .stdin(Stdio::null())

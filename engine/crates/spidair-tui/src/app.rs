@@ -16,6 +16,8 @@ mod draw;
 mod edit;
 mod find;
 mod focus;
+#[cfg(test)]
+mod glyph_tier_tests;
 mod inbox;
 mod input;
 mod jobs;
@@ -33,6 +35,8 @@ mod run;
 mod run_keys;
 mod run_tab;
 mod selection;
+#[cfg(test)]
+mod settings_tests;
 mod side;
 mod slash;
 mod term;
@@ -66,10 +70,12 @@ pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
 use self::prompt::Stats;
 use self::side::SideMouse;
+pub use self::term::LoadScreen;
 pub use self::term::set_panic_log;
 use crate::boot::first_frame::FirstFrame;
+use crate::boot::glyph::GlyphTier;
 use crate::boot::welcome_data::{self, WelcomeInfo};
-use crate::clipboard_image;
+use crate::clipboard_paste::{ClipboardReader, SystemClipboardReader};
 use crate::commands::CommandData;
 use crate::commands::complete::Completion;
 use crate::component::{Component, Handled};
@@ -89,6 +95,7 @@ use crate::panel::side::agents::AgentsView;
 use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
+use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
 use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
@@ -112,6 +119,9 @@ const BROWSER_POLL: Duration = Duration::from_millis(100);
 /// The interactive UI: transcript, editor, dialogs, widgets and footer. See the [module docs](self).
 pub struct App {
     theme: Theme,
+    /// The folder of the user's themes (`*.json`), which the Settings tab's Theme row chooses from. `None`: the built-in
+    /// themes only.
+    themes_dir: Option<PathBuf>,
     transcript: Transcript,
     /// The transcripts of the run tabs, by run id (see the `run_tab` module).
     run_transcripts: HashMap<String, RunTranscript>,
@@ -122,6 +132,8 @@ pub struct App {
     first_frame: FirstFrame,
     /// The host's decision on the boot animation (see [`App::with_boot_animation`]); `None` leaves it to the terminal.
     boot: Option<bool>,
+    /// The glyph tier the welcome and the boot animation draw with: the icon mode's (see [`App::set_icon_mode`]).
+    glyph_tier: GlyphTier,
     editor: Editor,
     widgets: Widgets,
     footer: Footer,
@@ -221,8 +233,8 @@ pub struct App {
     panel_text: selection::PanelText,
     /// The clipboard of the selection's copies (see [`selection::Clipboard`]).
     clipboard: selection::Clipboard,
-    /// Reads the image on the clipboard for Ctrl+V and an empty paste (see [`clipboard_image::read`]).
-    read_clipboard_image: fn() -> std::io::Result<Option<clipboard_image::ClipboardImage>>,
+    /// Reads what Ctrl+V pastes from the clipboard: files, an image or text (see [`ClipboardReader`]).
+    clipboard_reader: Box<dyn ClipboardReader>,
     /// The run panel's width and the drag in progress (see [`resize`]).
     rail: resize::RailWidth,
     /// The find bar, while one is open (see [`find`]), and where it was drawn last (its buttons' clicks).
@@ -231,6 +243,9 @@ pub struct App {
     /// The engine's request to hand over to another build (see [`Handover`]): the UI loop restores the terminal and
     /// starts it before the next frame.
     handover: Option<Handover>,
+    /// Set by a restart check (see [`UiRequest::RestartCheck`]) and taken by the UI loop: `true` stops reading the
+    /// terminal keys, `false` reads them again.
+    input_pause: Option<bool>,
 }
 
 impl App {
@@ -239,12 +254,14 @@ impl App {
         Self {
             widgets: Widgets::new(&theme),
             theme,
+            themes_dir: None,
             transcript: Transcript::new(),
             run_transcripts: HashMap::new(),
             plan_view: None,
             plan_draft: String::new(),
             first_frame: FirstFrame::new(welcome_data::placeholder()),
             boot: None,
+            glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
             footer: Footer::new(FooterData::default()),
             prompt: Stats::new(Instant::now()),
@@ -298,13 +315,14 @@ impl App {
             selection: None,
             panel_text: selection::PanelText::default(),
             clipboard: selection::Clipboard::default(),
-            read_clipboard_image: clipboard_image::read,
+            clipboard_reader: Box::new(SystemClipboardReader),
             paste_file: PasteFileConfig::default(),
             attachments: None,
             rail: resize::RailWidth::default(),
             find: None,
             find_area: Rect::default(),
             handover: None,
+            input_pause: None,
         }
     }
 
@@ -315,13 +333,10 @@ impl App {
         self
     }
 
-    /// Reads the clipboard's image with `read` instead of the system's clipboard (Ctrl+V and an empty paste use it).
+    /// Reads the clipboard with `reader` instead of the system's (Ctrl+V and an empty paste use it).
     #[must_use]
-    pub fn with_clipboard_image_reader(
-        mut self,
-        read: fn() -> std::io::Result<Option<clipboard_image::ClipboardImage>>,
-    ) -> Self {
-        self.read_clipboard_image = read;
+    pub fn with_clipboard_reader(mut self, reader: Box<dyn ClipboardReader>) -> Self {
+        self.clipboard_reader = reader;
         self
     }
 
@@ -355,6 +370,9 @@ impl App {
         }
         self.side.set_width_pct(settings.width_pct);
         self.side.set_low_motion(settings.low_motion);
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_low_motion(settings.low_motion);
+        }
         self.transcript.set_low_motion(settings.low_motion);
         self.side.set_wheel(settings.wheel);
         self.panel = settings;
@@ -420,9 +438,31 @@ impl App {
         &mut self.editor
     }
 
-    /// The glyph set of the prompt frame: [`IconMode::Ascii`] draws the frame with plain ASCII.
+    /// The folder the user's themes are in: the Settings tab's Theme row lists and previews them from there.
+    #[must_use]
+    pub fn with_themes_dir(mut self, dir: PathBuf) -> Self {
+        self.themes_dir = Some(dir);
+        self
+    }
+
+    /// Draws the whole screen with `theme` from now on; the widgets that keep colours of their own take it too.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.widgets.set_theme(&theme);
+        self.theme = theme;
+        self.dirty = true;
+    }
+
+    /// The glyph set of the prompt frame: [`IconMode::Ascii`] draws the frame with plain ASCII. The welcome's marks follow
+    /// the same mode. The welcome's spider and the boot animation are nerd only: unicode and ascii show no mascot.
     pub fn set_icon_mode(&mut self, mode: IconMode) {
+        self.glyph_tier = match mode {
+            IconMode::Nerd => GlyphTier::Nerd,
+            IconMode::Unicode => GlyphTier::Unicode,
+            IconMode::Ascii => GlyphTier::Ascii,
+        };
+        self.first_frame.set_glyphs(self.glyph_tier);
         self.prompt.set_icons(mode);
+        self.footer.set_icon_mode(mode);
         self.transcript.set_icon_mode(mode);
         self.side.set_icon_mode(mode);
         if let Some(browser) = self.side.view_mut::<BrowserSide>() {
@@ -436,6 +476,9 @@ impl App {
         }
         if let Some(notes) = self.side.view_mut::<NotesView>() {
             notes.set_icon_mode(mode);
+        }
+        if let Some(jobs) = self.side.view_mut::<JobsView>() {
+            jobs.set_icon_mode(mode);
         }
         self.dirty = true;
     }
@@ -618,6 +661,7 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
                 self.first_frame.input_seen();
+                let key = self.typed_key(key);
                 self.handle_key(key, now)
             }
             Event::Paste(text) => {

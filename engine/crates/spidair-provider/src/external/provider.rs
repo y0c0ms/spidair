@@ -243,18 +243,7 @@ impl ExternalProvider {
                 return;
             }
         };
-        let body = json!({
-            "type": "stream",
-            "requestId": rid,
-            "model": req.model,
-            "context": {"systemPrompt": req.system_prompt, "messages": req.messages, "tools": req.tools},
-            "options": {
-                "reasoning": req.thinking,
-                "temperature": req.temperature,
-                "maxTokens": req.effective_max_tokens(),
-                "sessionId": req.session_id,
-            },
-        });
+        let body = stream_request(&req, &rid);
         if !prog.shared.send(&body) {
             let text = error_text(&prog.shared.exited_error(true));
             let _ = tx.send(terminal(&acc, StopReason::Error, Some(text), true)).await;
@@ -356,11 +345,63 @@ impl Provider for ExternalProvider {
     }
 }
 
+/// The `stream` message of one request: the model, the context and the options. `options.reasoning` is the request's
+/// effort, which the session fixes (see `spidair-agent`).
+fn stream_request(req: &StreamRequest, request_id: &str) -> Value {
+    json!({
+        "type": "stream",
+        "requestId": request_id,
+        "model": req.model,
+        "context": {"systemPrompt": req.system_prompt, "messages": req.messages, "tools": req.tools},
+        "options": {
+            "reasoning": req.thinking,
+            "temperature": req.temperature,
+            "maxTokens": req.effective_max_tokens(),
+            "sessionId": req.session_id,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::recorded;
+
+    #[test]
+    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+        // The external provider sends the effort as `options.reasoning` in every request: the fixed one, so it is the same.
+        let model = spidair_types::Model {
+            id: "agent".into(),
+            api: super::super::EXTERNAL_API.into(),
+            provider: "ext".into(),
+            reasoning: true,
+            ..spidair_types::Model::default()
+        };
+        let mut req = StreamRequest::new(model.clone());
+        req.system_prompt = "be brief".into();
+        req.thinking = spidair_types::ThinkingLevel::High;
+        req.messages = recorded::thinking_history(&model);
+        // The external wire nests the conversation under `context`: its fields are compared as the request's own.
+        let flat = |body: Value| {
+            let mut body = body;
+            let context = body
+                .as_object_mut()
+                .expect("a request")
+                .remove("context")
+                .expect("a context");
+            for (key, value) in context.as_object().expect("a context object") {
+                body[key] = value.clone();
+            }
+            body
+        };
+        let previous = flat(stream_request(&req, "stream-1"));
+        req.messages.push(recorded::answer(&model, "six"));
+        req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        let next = flat(stream_request(&req, "stream-1"));
+        recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
+    }
 
     #[test]
     fn a_provider_is_shown_by_its_name() {

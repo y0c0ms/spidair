@@ -46,16 +46,23 @@ fn the_browser_tab_is_not_a_default_tab() {
     let app = App::new(Theme::default());
     assert_eq!(
         app.side_view_ids(),
-        ["agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox"],
+        [
+            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings"
+        ],
         "the default tabs, in order, without the Browser tab"
     );
 }
 
 #[test]
-fn the_setting_registers_the_browser_tab_after_the_built_in_ones() {
+fn the_setting_registers_the_browser_tab_after_the_built_in_ones_and_before_settings() {
     let app = with_browser_tab(true);
-    assert_eq!(app.side_view_ids().last(), Some(&"browser"));
-    assert_eq!(app.side_view_ids().len(), 9);
+    assert_eq!(
+        app.side_view_ids().last(),
+        Some(&"settings"),
+        "settings stays the last tab"
+    );
+    assert_eq!(app.side_view_ids()[8], "browser");
+    assert_eq!(app.side_view_ids().len(), 10);
 }
 
 #[test]

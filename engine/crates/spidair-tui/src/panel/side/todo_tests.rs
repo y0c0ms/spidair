@@ -85,9 +85,9 @@ fn renders_the_list_at_36_and_60_columns() {
         let buf = render(&mut p, width, 10);
         assert!(row(&buf, 0).contains("Todo"), "header at {width} columns");
         assert_eq!(row(&buf, 2).trim(), "Todo 1/3", "title at {width}");
-        assert!(row(&buf, 3).contains("✓ write tests"), "done item at {width}");
-        assert!(row(&buf, 4).contains("◐ ship it"), "open item at {width}");
-        assert!(row(&buf, 5).contains("○ docs"), "pending item at {width}");
+        assert!(row(&buf, 3).contains("+ write tests"), "done item at {width}");
+        assert!(row(&buf, 4).contains("» ship it"), "open item at {width}");
+        assert!(row(&buf, 5).contains("· docs"), "pending item at {width}");
     }
 }
 
@@ -147,7 +147,7 @@ fn up_and_down_scroll_the_list_and_stop_at_the_ends() {
 
     assert!(p.handle_key(key(KeyCode::Down)));
     let buf = render(&mut p, 36, 8);
-    assert!(row(&buf, 2).contains("○ step 1"), "one line down: the first item");
+    assert!(row(&buf, 2).contains("· step 1"), "one line down: the first item");
 
     assert!(p.handle_key(key(KeyCode::Up)));
     let buf = render(&mut p, 36, 8);
@@ -158,7 +158,7 @@ fn up_and_down_scroll_the_list_and_stop_at_the_ends() {
     }
     let buf = render(&mut p, 36, 8);
     assert!(
-        row(&buf, 4).contains("○ step 9"),
+        row(&buf, 4).contains("· step 9"),
         "the last window ends with the last item: {:#?}",
         screen(&mut p, 36, 8)
     );
@@ -191,7 +191,7 @@ fn wheel_over_the_body_scrolls_one_line() {
     assert_eq!(out, MouseOutcome::Consumed);
     let buf = render(&mut p, 36, 8);
     assert!(
-        row(&buf, 2).contains("○ step 1"),
+        row(&buf, 2).contains("· step 1"),
         "one line down: past the title, the first item"
     );
 }

@@ -1,8 +1,8 @@
-//! `/settings`: opens the settings panel over the chat (Pi: `/settings`). The rows come from the host (see
-//! [`CommandData::settings`]); the panel saves each change itself (see [`crate::overlay::SettingsPanel`]).
+//! `/settings`: shows the Settings side tab (Pi: `/settings`), the last tab of the side panel. The rows come from the host
+//! (see [`CommandData::settings`]); the tab saves each change itself (see [`crate::panel::side::settings`]).
 
 use super::{Command, CommandData, CommandOutcome};
-use crate::overlay::{Overlay, SettingsPanel};
+use crate::app::AppCommand;
 
 /// The command table row.
 pub(super) const COMMAND: Command = Command {
@@ -13,8 +13,8 @@ pub(super) const COMMAND: Command = Command {
     run,
 };
 
-fn run(_args: &str, data: &CommandData) -> CommandOutcome {
-    CommandOutcome::Overlay(Box::new(Overlay::Settings(SettingsPanel::new(data.settings.clone()))))
+fn run(_args: &str, _data: &CommandData) -> CommandOutcome {
+    CommandOutcome::Send(AppCommand::OpenSettingsTab)
 }
 
 #[cfg(test)]
@@ -25,6 +25,8 @@ mod tests {
 
     fn row(id: &str) -> SettingRow {
         SettingRow {
+            section: crate::settings::Section::Harness,
+            owner: None,
             id: id.into(),
             group: "View".into(),
             label: id.into(),
@@ -43,14 +45,11 @@ mod tests {
     }
 
     #[test]
-    fn opens_the_settings_panel_with_the_host_rows() {
+    fn opens_the_settings_tab() {
         let data = CommandData {
             settings: vec![row("tui.bootAnimation")],
             ..CommandData::default()
         };
-        let CommandOutcome::Overlay(overlay) = run("", &data) else {
-            panic!("expected an overlay");
-        };
-        assert_eq!(*overlay, Overlay::Settings(SettingsPanel::new(data.settings)));
+        assert_eq!(run("", &data), CommandOutcome::Send(AppCommand::OpenSettingsTab));
     }
 }

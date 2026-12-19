@@ -17,5 +17,6 @@ mod provider_overflow;
 mod queue;
 mod settle;
 mod stop_after_turn;
+mod thinking_level;
 mod usage_wait;
 mod verify_mutants;

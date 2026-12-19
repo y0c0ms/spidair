@@ -108,13 +108,13 @@ fn thinking(text: &str) -> ContentBlock {
     })
 }
 
-/// The colour of the glyph in the row that holds `needle`: the first `●` or spinner cell after the box corner.
+/// The colour of the glyph in the row that holds `needle`: the first `•` or spinner cell after the box corner.
 fn glyph_color(buf: &Buffer, row_has: &str) -> Option<Color> {
     let area = buf.area;
     let row = (0..area.height).find(|&y| text_row(buf, y).contains(row_has))?;
     (0..area.width).find_map(|x| {
         let cell = &buf[(x, row)];
-        (cell.symbol() == "●" || "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(cell.symbol())).then_some(cell.fg)
+        (cell.symbol() == "•" || "▀▐▄▌".contains(cell.symbol())).then_some(cell.fg)
     })
 }
 
@@ -259,7 +259,7 @@ fn the_call_header_is_a_glyph_the_name_and_the_command_in_the_box() {
     t.push(&end("b", "bash", ToolOutput::text("")), now);
     let top = shown(&mut t, 80, 6)[0].clone();
     assert!(
-        top.starts_with(" ╭─ ● bash  $ npm test ") && top.ends_with("─╮"),
+        top.starts_with(" ╭─ • bash  $ npm test ") && top.ends_with("─╮"),
         "{top:?}"
     );
     assert!(!top.contains("timeout"), "{top:?}");
@@ -267,7 +267,7 @@ fn the_call_header_is_a_glyph_the_name_and_the_command_in_the_box() {
     let mut g = Transcript::new();
     g.push(&start("g", "grep", json!({ "pattern": "x" })), now);
     g.push(&end("g", "grep", ToolOutput::text("")), now);
-    assert_eq!(shown(&mut g, 80, 4), [" ● grep  \"x\""]);
+    assert_eq!(shown(&mut g, 80, 4), [" • grep  \"x\""]);
 }
 
 // Port of index.test.ts: "the glyph takes its colour from the state: dim while running, green when done, red on
@@ -302,7 +302,7 @@ fn the_glyph_and_the_border_take_the_state_colour() {
     // A subagent's glyph is its indigo, and its header row takes the state colour of the arrow.
     let mut sub = Transcript::new();
     sub.push(&start("s", "subagent", json!({ "agent": "a", "task": "t" })), now);
-    assert_eq!(shown(&mut sub, 40, 4)[0], " ▸ a  t");
+    assert_eq!(shown(&mut sub, 40, 4)[0], " > a  t");
 }
 
 // Port of index.test.ts: "work: a one-line tool's result is dim, indented, first 2 + last 2 lines; a read shows nothing
@@ -333,9 +333,9 @@ fn work_results_keep_two_head_and_two_tail_lines_and_a_read_shows_nothing() {
     let mut r = Transcript::new();
     r.push(&start("r", "read", json!({ "path": "a.txt" })), now);
     r.push(&end("r", "read", ToolOutput::text("a\nb")), now);
-    assert_eq!(shown(&mut r, 80, 6), [" ● read  a.txt"]);
+    assert_eq!(shown(&mut r, 80, 6), [" • read  a.txt"]);
     r.set_tools_expanded(true);
-    assert_eq!(shown(&mut r, 80, 6), [" ● read  a.txt", "   a", "   b"]);
+    assert_eq!(shown(&mut r, 80, 6), [" • read  a.txt", "   a", "   b"]);
 }
 
 // Port of index.test.ts: "full: a 5000-line bash result is a card with its first and last lines and the hidden count"
@@ -387,7 +387,7 @@ fn an_mcp_or_unknown_tool_header_is_one_line_and_expands_to_every_argument() {
     let now = Instant::now();
     t.push(&start("m", "mcp__files__list", json!({ "query": "notes" })), now);
     t.push(&end("m", "mcp__files__list", ToolOutput::text("")), now);
-    assert_eq!(shown(&mut t, 80, 4), [r#" ● mcp__files__list query="notes""#]);
+    assert_eq!(shown(&mut t, 80, 4), [r#" • mcp__files__list query="notes""#]);
 
     let long = "x".repeat(400);
     let mut u = Transcript::new();
@@ -422,7 +422,7 @@ fn an_image_read_is_only_its_header() {
         ),
         now,
     );
-    assert_eq!(shown(&mut t, 60, 4), [" ● read  pic.png"]);
+    assert_eq!(shown(&mut t, 60, 4), [" • read  pic.png"]);
 }
 
 // Port of index.test.ts: "thinking: hidden in quiet; work and full keep the markdown for ctrl+t; the one-line hook hides
@@ -463,11 +463,29 @@ fn a_running_bash_card_shows_its_budget_bar_and_time_on_its_bottom_border() {
     assert_eq!(
         out.last().map(String::as_str),
         Some(&*format!(
-            " ╰─ ▰▱▱▱▱▱▱▱▱▱ 12s / 9m40s · esc to interrupt · ctrl+o to expand {}╯",
-            "─".repeat(24)
+            " ╰─ █░░░░░░░░░ 12s / 9m40s · esc esc to interrupt · ctrl+o to expand {}╯",
+            "─".repeat(20)
         )),
         "{out:?}"
     );
+}
+
+// One esc press arms the stop of the run, and the running card then says `esc again to stop` until the stop is
+// disarmed; the card's lines are laid out again for each change.
+#[test]
+fn a_running_card_says_esc_again_to_stop_while_the_stop_is_armed() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(&start("u", "bash", json!({ "command": "cargo test" })), now);
+    t.push(&partial("u", "bash", "compiling a"), now);
+    t.tick(now + Duration::from_secs(12));
+    let last = |t: &mut Transcript| shown(t, 90, 6).last().cloned().unwrap_or_default();
+    assert!(last(&mut t).contains("· esc esc to interrupt ·"), "{:?}", last(&mut t));
+    t.set_stop_armed(true);
+    assert!(last(&mut t).contains("· esc again to stop ·"), "{:?}", last(&mut t));
+    assert!(!last(&mut t).contains("esc esc"), "{:?}", last(&mut t));
+    t.set_stop_armed(false);
+    assert!(last(&mut t).contains("· esc esc to interrupt ·"), "{:?}", last(&mut t));
 }
 
 // A running card is a closed box at 80 and 40 columns: the live state fits the bottom border (narrow, the expand hint
@@ -489,7 +507,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     assert!(
         narrow
             .last()
-            .is_some_and(|l| l.starts_with(" ╰─ ▰▱▱▱▱▱▱▱▱▱ 12s · esc to interrupt ")),
+            .is_some_and(|l| l.starts_with(" ╰─ █░░░░░░░░░ 12s · esc esc to inte")),
         "{narrow:?}"
     );
 
@@ -503,7 +521,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     assert!(
         narrow
             .last()
-            .is_some_and(|l| l.starts_with(" ╰─ running 12s · esc to interrupt ")),
+            .is_some_and(|l| l.starts_with(" ╰─ running 12s · esc esc to in")),
         "{narrow:?}"
     );
 
@@ -529,7 +547,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     let done = shown(&mut timed, 40, 8);
     assert!(
         done.last()
-            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('▰') && !l.contains("running")),
+            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('█') && !l.contains("running")),
         "{done:?}"
     );
 }

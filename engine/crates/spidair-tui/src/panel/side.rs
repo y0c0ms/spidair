@@ -26,7 +26,8 @@
 //! truncate the same way; the panel's own key hint is the row under the rule, below them.
 //!
 //! Keys (see [`SidePanel::handle_key`]): `alt+1`…`alt+9` select a view (the wheel over the header steps with wrap; `alt+←`/`alt+→` stay the editor's word movement), `alt+-` and
-//! `alt+=` narrow and widen the panel by 4 %, `alt+0` toggles focus. Focused, `Esc` unfocuses and every other key
+//! `alt+=` narrow and widen the panel by 4 %, `alt+0` selects the Settings tab and gives it the keys (it has no number:
+//! its key is `alt+0` whatever tabs come before it). Focused, `Esc` unfocuses and every other key
 //! goes to the view — except that a view whose box is open ([`SideView::modal`]) gets every key first, `Esc` and
 //! `alt+0` included, and the panel only acts on the keys the view did not use. Mouse (see
 //! [`SidePanel::handle_mouse`]): a click on an icon selects it and takes the keys, the wheel over the header steps, a
@@ -49,6 +50,8 @@ pub mod jobs;
 mod jobs_usage;
 mod mouse;
 pub mod notes;
+mod panel_terminal;
+pub mod settings;
 mod slide;
 pub mod todo;
 
@@ -87,13 +90,18 @@ pub const WIDTH_MAX_PCT: u16 = 65;
 pub const DEFAULT_WIDTH_PCT: u16 = 30;
 /// Columns (percent) one `alt+-` / `alt+=` step changes the width by.
 const WIDTH_STEP_PCT: u16 = 4;
+/// The id of the Settings tab, which `alt+0` selects.
+const SETTINGS_ID: &str = "settings";
 /// The key hint at the foot of the column while the prompt has the keys (never wrapped: cut with an ellipsis when the
 /// column is narrower). It names the one key that gives the column the keys without a mouse.
-const HINT: &str = "alt+0 focus · alt+1-9 tabs · alt+\\ hide";
+const HINT: &str = "alt+0 settings · alt+1-9 tabs · alt+\\ hide";
 /// The hint while the column has the keys: `Esc` is the way back, so it comes first.
 const HINT_FOCUSED: &str = "esc back to prompt · alt+1-9 tabs · alt+\\ hide";
 /// The hint while a takeover has the keys: `Esc` gives back the chat, not the prompt alone.
 const HINT_TAKEN_OVER: &str = "esc back to chat · alt+1-9 tabs · alt+\\ hide";
+/// The hint while the focused tab has an inner state `Esc` closes first (see [`SideView::takes_esc`]): the first `Esc`
+/// closes it, the second gives the keys back.
+const HINT_INNER_ESC: &str = "esc closes it, esc again back to prompt · alt+1-9 tabs · alt+\\ hide";
 /// One key a view answers in its focused pane, and what it does there. A view lists its own keys (see
 /// [`SideView::key_help`]); the `?` overlay and the foot hint show them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +136,7 @@ const CHROME_MIN_HEIGHT: u16 = 5;
 /// Where a `/` typed while the side panel has the keys goes (see [`SidePanel::slash_route`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashRoute {
-    /// A text field of the view has the keys: the `/` is typed into it.
+    /// A text field of the view has the keys, or the view takes the `/` as its own key: the `/` goes to the view.
     View,
     /// The view's list has the keys and opens its filter on `/`, unless the word after it names a slash command.
     Filter,
@@ -207,6 +215,27 @@ pub enum ViewRequest {
     },
     /// Put this text in the prompt (the notes tab's `s`). The prompt gains it at the cursor; the view does not send it.
     InsertPrompt(String),
+    /// Save one setting of the Settings tab where `save` names (settings.json, web-search.json, or the session). The
+    /// app sends it to the host as [`crate::app::AppCommand::SaveSetting`]; the tab stays open.
+    SaveSetting {
+        /// Where the change is written.
+        save: crate::settings::SaveKey,
+        /// The new value.
+        value: serde_json::Value,
+    },
+    /// Show the theme `name` on the whole screen without saving it (the Settings tab's Theme row, while the cursor moves
+    /// through the choices). Enter saves it; Esc asks for the saved one again.
+    PreviewTheme(String),
+    /// Switch the glyph tier of the whole screen to `mode` and save it to `save` (the Glyphs row).
+    SetGlyphs {
+        /// Where the tier is saved (the user's settings file).
+        save: crate::settings::SaveKey,
+        /// The tier to draw with.
+        mode: IconMode,
+    },
+    /// Run this slash command, without the slash, as if the operator had typed it (the Settings tab's buttons: `model`,
+    /// `restart`, `update`).
+    RunCommand(String),
     /// Copy this text to the clipboard (the notes tab's `y`, the edit pane's).
     CopyText(String),
     /// Show this subagent run's transcript in the main area, as a tab of its own (the Agents tab's Enter, a click on its
@@ -217,6 +246,8 @@ pub enum ViewRequest {
         /// The run's task label.
         label: String,
     },
+    /// Give the keys back to the prompt (the Jobs tab's shell, on `ctrl+\`): the panel is unfocused.
+    GivePromptKeys,
     /// Ask the operator to confirm cancelling background job `id` (the Jobs tab's `x`); a yes sends the cancel.
     StopJob {
         /// The job's id.
@@ -303,6 +334,11 @@ pub trait SideView: Any {
     fn loading(&self) -> bool {
         false
     }
+    /// Whether the view stays the last tab: a view registered later goes before it (the Settings tab). `false` by
+    /// default.
+    fn stays_last(&self) -> bool {
+        false
+    }
     /// Whether the view's icon in the strip and the rail shimmers (its loading mark). Defaults to [`SideView::loading`].
     fn icon_loading(&self) -> bool {
         self.loading()
@@ -336,6 +372,10 @@ pub trait SideView: Any {
     fn key_help(&self) -> &'static [KeyHelp] {
         &[]
     }
+    /// Whether the panel's foot draws this view's keys: the column has the focus and no takeover is up. Called before
+    /// each draw. A view whose foot does not show them draws one key line of its own, so the keys show once. Nothing by
+    /// default.
+    fn set_foot_keys(&mut self, _shown: bool) {}
     /// Whether the view has a box open ([`ViewOverlay`]) and must keep every key: the panel then hands it `Esc` and
     /// `alt+0` too, and only does its own thing with a key the view did not use. `false` by default.
     fn modal(&self) -> bool {
@@ -346,14 +386,43 @@ pub trait SideView: Any {
     fn takes_esc(&self) -> bool {
         false
     }
+    /// Whether the view has the keys for `alt+1`..`alt+9` and `alt+0` (a focused terminal, which sends them to its program):
+    /// the panel then changes no tab with them while the view has the focus. `false` by default.
+    fn takes_alt_digits(&self) -> bool {
+        false
+    }
     /// Whether a text field of the view has the keys (a filter row, a name being typed, a picker's query): a `/` is then
     /// typed text. `false` by default.
     fn takes_text(&self) -> bool {
         false
     }
+    /// The inner pane that has the keys, when the view has more than one (`list`, `path`): the prompt frame names it
+    /// after the tab (`keys: side panel · Files · path`). `None` by default: a view with one pane is named by its tab.
+    fn pane(&self) -> Option<&'static str> {
+        None
+    }
+    /// Moves the keys to the next (`forward`) or the previous inner pane. Returns false when the view has no other pane
+    /// to move to, and then Tab and Shift+Tab go on as they did (to the prompt). Called only for a Tab or Shift+Tab the
+    /// view did not use. `false` by default.
+    fn cycle_pane(&mut self, _forward: bool) -> bool {
+        false
+    }
+    /// Called when the panel loses the keys (a click outside it, a collapse): a view with a focus of its own gives it
+    /// up here. Does nothing by default.
+    fn lost_focus(&mut self) {}
+    /// Whether a press at `ev` over the body (`area` is the body) starts a drag the view takes: its moves and the
+    /// release then come to [`SideView::on_mouse`] too. `false` by default.
+    fn grabs_press(&self, _ev: MouseEvent, _area: Rect) -> bool {
+        false
+    }
     /// Whether a `/` while the view's list has the keys opens its filter (the Git, Files and Notes tabs). `false` by
     /// default: the `/` then goes to the prompt.
     fn slash_filters(&self) -> bool {
+        false
+    }
+    /// Whether a `/` while the view's list has the keys is the view's own key (the Inbox's answers search): it goes to
+    /// the view whatever word follows, as a slash command name would otherwise send it to the prompt. `false` by default.
+    fn takes_slash(&self) -> bool {
         false
     }
     /// The box to draw over the whole screen, while the view has one. `None` by default.
@@ -486,12 +555,7 @@ impl SidePanel {
     /// The panel's own alt keys: tabs, step, width, focus. `None` when the key is not chrome (the view may have it).
     fn chrome_key(&mut self, code: KeyCode) -> Option<bool> {
         Some(match code {
-            KeyCode::Char('0') => {
-                let was = self.focused;
-                self.expand_on_ask();
-                self.focused = !was;
-                true
-            }
+            KeyCode::Char('0') => self.settings_key(),
             KeyCode::Char('1'..='9') => self.tab_key(KeyEvent::new(code, KeyModifiers::ALT)),
             KeyCode::Char('-') => {
                 self.set_width_pct(self.width_pct.saturating_sub(WIDTH_STEP_PCT));
@@ -505,13 +569,29 @@ impl SidePanel {
         })
     }
 
-    /// `alt+1`..`alt+9`: select a tab and hand it the keys.
+    /// `alt+0`: the Settings tab, shown and given the keys. With the keys already, it gives them back to the editor. False
+    /// when no Settings tab is registered: the key is not the panel's then.
+    fn settings_key(&mut self) -> bool {
+        let Some(index) = self.views.iter().position(|v| v.id() == SETTINGS_ID) else {
+            return false;
+        };
+        if self.focused && self.current == index {
+            self.focused = false;
+            return true;
+        }
+        self.expand_on_ask();
+        self.focused = true;
+        self.select_index(index)
+    }
+
+    /// `alt+1`..`alt+9`: select a tab and hand it the keys. The Settings tab has no number (its key is `alt+0`), so a
+    /// number that falls on it is not the panel's.
     fn tab_key(&mut self, key: KeyEvent) -> bool {
         let KeyCode::Char(c @ '1'..='9') = key.code else {
             return false;
         };
         let index = usize::from(u8::try_from(c).unwrap_or(b'1') - b'1');
-        if index >= self.views.len() {
+        if index >= self.views.len() || self.views[index].id() == SETTINGS_ID {
             return false; // no such tab: the key is not the panel's
         }
         self.expand_on_ask();
@@ -549,10 +629,11 @@ impl SidePanel {
         }
     }
 
-    /// Appends `view` as the last tab, after the built-ins, and returns its index. Its `alt+N` key is index `N-1`, so
-    /// the built-ins keep their numbers; from index 8 on only a click on its header icon or the wheel over the header reach it. Returns `None` and leaves the
-    /// panel as it is when a view with the same [`SideView::id`] is already there (ids must be unique: the unseen set
-    /// and [`SidePanel::select`] go by id).
+    /// Adds `view` after the built-ins and the views registered before it, and returns its index. A view that
+    /// [stays last](SideView::stays_last) keeps the end of the strip, so `view` goes before it. Its `alt+N` key is index
+    /// `N-1`, so the built-ins keep their numbers; from index 8 on only a click on its header icon or the wheel over the
+    /// header reach it. Returns `None` and leaves the panel as it is when a view with the same [`SideView::id`] is
+    /// already there (ids must be unique: the unseen set and [`SidePanel::select`] go by id).
     ///
     /// The built-in Todo tab is not registered here: the host builds it in `side_panel()` (`app/side.rs`) with the
     /// other five views. Nothing calls `register` in the app today, because Node has no side-tab registration API
@@ -563,8 +644,24 @@ impl SidePanel {
             return None;
         }
         let id = view.id();
-        self.views.push(view);
-        let index = self.views.len() - 1;
+        let index = if view.stays_last() {
+            self.views.len()
+        } else {
+            self.views
+                .iter()
+                .position(|v| v.stays_last())
+                .unwrap_or(self.views.len())
+        };
+        // Views after `index` move one place: the current one and a slide in flight follow the view they showed.
+        if !self.views.is_empty() && index <= self.current {
+            self.current += 1;
+        }
+        if let Some(slide) = self.slide.as_mut()
+            && index <= slide.from
+        {
+            slide.from += 1;
+        }
+        self.views.insert(index, view);
         if self.wanted.as_deref() == Some(id) {
             self.go_at(index, Instant::now());
         }
@@ -737,6 +834,7 @@ impl SidePanel {
         if self.shows_rail() {
             self.focused = false;
             self.dragging = false;
+            self.lose_focus();
         } else if was && let Some(v) = self.views.get(self.current) {
             self.unseen.remove(v.id());
         }
@@ -754,10 +852,16 @@ impl SidePanel {
     #[must_use]
     pub fn slash_route(&self) -> SlashRoute {
         match self.views.get(self.current) {
-            Some(v) if v.takes_text() => SlashRoute::View,
+            Some(v) if v.takes_text() || v.takes_slash() => SlashRoute::View,
             Some(v) if v.slash_filters() => SlashRoute::Filter,
             _ => SlashRoute::Prompt,
         }
+    }
+
+    /// The inner pane of the current view that has the keys (see [`SideView::pane`]), `None` for a one-pane view.
+    #[must_use]
+    pub fn current_pane(&self) -> Option<&'static str> {
+        self.views.get(self.current).and_then(|v| v.pane())
     }
 
     /// The title of the current view (`Git`), `None` with no view.
@@ -777,7 +881,30 @@ impl SidePanel {
         self.focused = focused;
         if focused {
             self.ask();
+        } else {
+            self.lose_focus();
         }
+    }
+
+    /// The current view is told the panel lost the keys (see [`SideView::lost_focus`]).
+    fn lose_focus(&mut self) {
+        if let Some(view) = self.views.get_mut(self.current) {
+            view.lost_focus();
+        }
+    }
+
+    /// Whether a press at `ev` over the body starts a drag the current view takes (see [`SideView::grabs_press`]).
+    #[must_use]
+    pub fn grabs_press(&self, ev: MouseEvent) -> bool {
+        let Some(layout) = self.layout else {
+            return false;
+        };
+        !self.shows_rail()
+            && layout.body.contains(Position::new(ev.column, ev.row))
+            && self
+                .views
+                .get(self.current)
+                .is_some_and(|view| view.grabs_press(ev, layout.body))
     }
 
     /// Whether the operator asked for the column (a tab key, `alt+0`, `alt+\` or a click in it) and has not collapsed it
@@ -871,8 +998,12 @@ impl SidePanel {
         }
         // The panel's own chrome stays its own whether or not a view has the keys: alt+1..9 (tabs),
         // alt+-/= (width), alt+0 (focus). Choosing a tab hands the view the keys, and a view must never swallow the key
-        // that changes tabs or gives the keys back.
+        // that changes tabs or gives the keys back. A view that takes the alt digits (a focused terminal) keeps them.
+        let view_takes_digits = self.focused
+            && matches!(key.code, KeyCode::Char('0'..='9'))
+            && self.views.get(self.current).is_some_and(|v| v.takes_alt_digits());
         if key.modifiers.contains(KeyModifiers::ALT)
+            && !view_takes_digits
             && let Some(used) = self.chrome_key(key.code)
         {
             return used;
@@ -890,6 +1021,12 @@ impl SidePanel {
                 return true;
             }
             if self.view_key(key) {
+                return true;
+            }
+            // Tab and Shift+Tab the view did not use move the keys between its inner panes (see `SideView::cycle_pane`).
+            if let Some(forward) = pane_direction(key)
+                && self.views.get_mut(self.current).is_some_and(|v| v.cycle_pane(forward))
+            {
                 return true;
             }
             // A `?` the view does not use opens the tab's key list (a view's text field took it above).
@@ -928,12 +1065,21 @@ impl SidePanel {
     /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
     /// [`SideView::key_help`]), else the panel's own.
     fn focused_hint(&self) -> String {
+        if self.view_takes_esc() {
+            return HINT_INNER_ESC.to_owned();
+        }
         let keys = self.views.get(self.current).map_or(&[][..], |v| v.key_help());
         if keys.is_empty() {
             return HINT_FOCUSED.to_owned();
         }
         let rows: Vec<String> = keys.iter().map(|k| format!("{} {}", k.key, k.action)).collect();
-        format!("{} · ? keys", rows.join(" · "))
+        // A view that keeps every key (a shell has the keys) gets the `?` itself, so the list is not offered.
+        let help = if self.views.get(self.current).is_some_and(|v| v.modal()) {
+            ""
+        } else {
+            " · ? keys"
+        };
+        format!("{}{help}", rows.join(" · "))
     }
 
     /// The `?` overlay over `body`: the current tab's keys (its own list, else the panel's), with the key column
@@ -1017,6 +1163,19 @@ impl SidePanel {
         self.views.get_mut(self.current)?.overlay()
     }
 
+    /// Whether a takeover has the body, and tells the current view whether the foot draws its keys: the column has the
+    /// focus and no takeover is up (see [`SideView::set_foot_keys`]).
+    fn takes_over_and_sync_foot_keys(&mut self) -> bool {
+        let takeover = self.takes_over();
+        // The foot names the inner `Esc` instead of the keys while the view takes `Esc` (see `focused_hint`): then the
+        // view draws its own key line.
+        let foot_keys = self.focused && !takeover && !self.view_takes_esc();
+        if let Some(view) = self.views.get_mut(self.current) {
+            view.set_foot_keys(foot_keys);
+        }
+        takeover
+    }
+
     /// Draws the panel into `area`: the divider on its left columns, the header row, and the current view's body (or
     /// the slide of the last switch). A column of [`CHROME_MIN_HEIGHT`] rows or more also gets the rule under the
     /// header, and at the foot a rule and the key hint; the body gets the rows left.
@@ -1026,7 +1185,7 @@ impl SidePanel {
             self.hits.clear();
             return;
         }
-        let takeover = self.takes_over();
+        let takeover = self.takes_over_and_sync_foot_keys();
         // A takeover has the whole body and no divider: a width drag there would change nothing on screen.
         let edge = if takeover { 0 } else { DIVIDER_COLS };
         if !takeover {
@@ -1302,6 +1461,18 @@ impl SidePanel {
     /// Milliseconds since the panel was made, at `now`.
     fn clock_ms(&self, now: Instant) -> u64 {
         u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The direction a Tab or Shift+Tab key moves the keys between a view's panes: `Some(true)` forward, `Some(false)`
+/// back, `None` for any other key.
+fn pane_direction(key: KeyEvent) -> Option<bool> {
+    match key.code {
+        KeyCode::Tab if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+            Some(!key.modifiers.contains(KeyModifiers::SHIFT))
+        }
+        KeyCode::BackTab => Some(false),
+        _ => None,
     }
 }
 

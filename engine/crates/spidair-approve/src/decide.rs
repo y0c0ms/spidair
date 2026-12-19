@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::bash;
 use crate::mode::Mode;
@@ -52,6 +53,9 @@ pub struct AskRequest {
     /// Whether "allow for this session" is offered: true in `cached` and `write`, the modes that consult grants. In
     /// `ask` a grant would never be used, so the question offers only once or deny.
     pub offers_session: bool,
+    /// Whether the dialog starts on Deny instead of "Allow once", for a call whose harm a stray Enter must not do. Only
+    /// the command guard's question for deleting the home folder or the filesystem root sets it.
+    pub deny_focused: bool,
 }
 
 /// What to do with a call.
@@ -111,6 +115,7 @@ pub fn decide(mode: Mode, risk: &Risk, key: &Key, grants: &Grants) -> Decision {
             summary: summary(risk, &key.tool),
             detail: String::new(),
             offers_session: matches!(mode, Mode::Cached | Mode::Write),
+            deny_focused: false,
         }),
     }
 }
@@ -141,6 +146,9 @@ pub enum Answer {
     AllowSession,
     /// Refuse this call. Refusals are not remembered.
     Deny,
+    /// Refuse this call because nobody answered within the wait (the dialog's own timeout, named in the refusal). It is
+    /// a refusal like [`Answer::Deny`]: silence is not consent, and it is not remembered.
+    TimedOut(Duration),
 }
 
 #[cfg(test)]

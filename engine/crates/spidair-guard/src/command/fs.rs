@@ -45,7 +45,7 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>) -> Check {
             let git_meta = |t: &&str| Path::new(t).components().any(|c| c.as_os_str() == ".git");
             when(pos.iter().any(git_meta), "rm.git-metadata")?;
             let mut blocked = pos.iter().filter(|_| rm_recursive(cmd)).filter_map(|t| classify(t, sh));
-            blocked.next().map_or(Ok(()), |rule| Err(rule.into()))
+            blocked.next().map_or(Ok(()), Err)
         }
         "dd" => when(of_device, "dd.device-write"),
         h if (h.starts_with("mk") && h.contains("fs")) || FORMATTERS.contains(&h) => when(to_device, "mkfs.device"),
@@ -55,25 +55,29 @@ pub(super) fn check(cmd: &Cmd<'_>, sh: &Shell<'_>) -> Check {
 }
 
 /// The rule that blocks a recursive delete of `target`; `None` inside cwd or a temp dir.
-fn classify(target: &str, sh: &Shell<'_>) -> Option<&'static str> {
+fn classify(target: &str, sh: &Shell<'_>) -> Option<Blocked> {
     let t = expand_home(target, &sh.cx.home);
     if t.contains(['$', '`']) || (sh.moved && !t.starts_with('/')) {
-        return Some("rm.recursive-force-dynamic-target");
+        return Some("rm.recursive-force-dynamic-target".into());
     }
     let p = normalize(&sh.cx.cwd.join(&t));
     let name = p.file_name().map(|n| n.to_string_lossy());
     let glob = name.is_some_and(|n| n.contains(['*', '?', '[']));
     let probe = if glob { p.parent().unwrap_or(&p) } else { &p };
     if sh.cx.home.starts_with(probe) {
-        Some("rm.recursive-force-root-or-home")
+        Some(Blocked {
+            rule: "rm.recursive-force-root-or-home",
+            detail: None,
+            target: Some(probe.to_path_buf()),
+        })
     } else if TEMP_ROOTS.iter().any(|r| p.starts_with(r) && p != Path::new(r)) {
         None
     } else if sh.cx.cwd == sh.cx.home {
-        Some("rm.recursive-force-home-cwd")
+        Some("rm.recursive-force-home-cwd".into())
     } else if p == sh.cx.cwd {
-        Some("rm.recursive-force-cwd-self")
+        Some("rm.recursive-force-cwd-self".into())
     } else {
-        (!p.starts_with(&sh.cx.cwd)).then_some("rm.recursive-force-outside-cwd")
+        (!p.starts_with(&sh.cx.cwd)).then(|| "rm.recursive-force-outside-cwd".into())
     }
 }
 

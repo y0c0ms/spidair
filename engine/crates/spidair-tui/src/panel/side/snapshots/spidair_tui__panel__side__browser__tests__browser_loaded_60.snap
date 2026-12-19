@@ -2,9 +2,9 @@
 source: crates/spidair-tui/src/panel/side/browser.rs
 expression: text(&buf)
 ---
-                    ║  ⊕ Browser  docs.rs              ⊕  »
+                    ║  B Browser  docs.rs              B  »
                     ║ ──────────────────────────────────────
-                    ║  ←  →  ↻  ⌖   https://docs.rs/ratatui
+                    ║  ←  →  r  +   https://docs.rs/ratatui
                     ║ ▀▀▀▀▀▀▀▀▀▀▀▀
                     ║ ▀▀▀▀▀▀▀▀▀▀▀▀
                     ║ ▀▀▀▀▀▀▀▀▀▀▀▀
@@ -13,4 +13,4 @@ expression: text(&buf)
                     ║ ▀▀▀▀▀▀▀▀▀▀▀▀
                     ║ p/F6 url · ctrl+l in page · ctrl+r re…
                     ║ ──────────────────────────────────────
-                    ║ alt+0 focus · alt+1-9 tabs · alt+\ hi…
+                    ║ alt+0 settings · alt+1-9 tabs · alt+\…

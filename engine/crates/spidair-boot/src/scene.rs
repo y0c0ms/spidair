@@ -8,7 +8,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 
-use super::glyph::{self, CellOut, Depth, Rgb};
+use super::glyph::{self, CellOut, Depth, GlyphTier, Rgb};
 use super::model::{self, Key, colour_rgb};
 use super::pose::Pose;
 use spidair_theme::{Theme, Token};
@@ -44,11 +44,6 @@ pub fn active_span(pose: &Pose, cols: u16) -> impl Fn(u16) -> Option<(u16, u16)>
     }
 }
 
-/// The glyph set and colour depth of the environment, as the boot animation picks them.
-fn boot_env(env: &dyn Fn(&str) -> Option<String>) -> (glyph::GlyphMode, Depth) {
-    (glyph::boot_glyph(env), glyph::boot_depth(env))
-}
-
 /// The number of painted rows: rows 0..=edge, where the edge is the last row that holds any sheet half-pixel (see
 /// `is_paper`). The strip is always painted in full, and the base starts on the row below it. `None` (no sheet) paints
 /// the whole screen; a sheet at or above the top paints nothing.
@@ -69,16 +64,25 @@ pub fn painted_rows(sheet: Option<f64>, height: u16) -> u16 {
 }
 
 /// Renders a scene of `cols` by `rows` cells with `sample` and `span` and writes it into `buf` at `(x0, y0)`. The glyph
-/// set and depth come from `env` ([`boot_env`]). Cells outside `buf` are skipped.
+/// set comes from `tier` ([`glyph::tier_glyph`]), the colour depth from `env`. A tier with no glyph set draws nothing.
+/// Cells outside `buf` are skipped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a painter's frame: the buffer and its origin and size, the sampler and span, the glyph tier and the environment"
+)]
 pub fn paint_cells(
     buf: &mut Buffer,
     (x0, y0): (u16, u16),
     (cols, rows): (u16, u16),
     sample: &dyn Fn(f64, f64) -> Option<Rgb>,
     span: &dyn Fn(u16) -> Option<(u16, u16)>,
+    tier: GlyphTier,
     env: &dyn Fn(&str) -> Option<String>,
 ) {
-    let (mode, depth) = boot_env(env);
+    let Some(mode) = glyph::tier_glyph(tier, env) else {
+        return;
+    };
+    let depth = glyph::boot_depth(env);
     let cells = glyph::render_scene(sample, cols, rows, mode, depth, span);
     for (r, line) in cells.iter().enumerate() {
         for (c, out) in line.iter().enumerate() {
@@ -146,8 +150,8 @@ pub fn label(buf: &mut Buffer, theme: &Theme) {
 }
 
 /// Paints only the sheet strip of `pose` into `buf` (the rows [`active_span`] gives the whole width): the kitty path's
-/// text, with the spider drawn as an image. Returns the rows painted, as [`paint`].
-pub fn paint_paper(buf: &mut Buffer, pose: &Pose) -> u16 {
+/// text, with the spider drawn as an image, in the glyph tier `tier`. Returns the rows painted, as [`paint`].
+pub fn paint_paper(buf: &mut Buffer, pose: &Pose, tier: GlyphTier) -> u16 {
     let area = buf.area;
     let rows = painted_rows(pose.sheet, area.height);
     let span = active_span(pose, area.width);
@@ -157,23 +161,35 @@ pub fn paint_paper(buf: &mut Buffer, pose: &Pose) -> u16 {
         let top = edge?;
         (top <= y && y < top + 0.7).then(|| colour_rgb(Key::Paper))
     };
-    paint_cells(buf, (area.x, area.y), (area.width, rows), &strip, &sheet_rows, &|key| {
-        std::env::var(key).ok()
-    });
+    let env = |key: &str| std::env::var(key).ok();
+    paint_cells(
+        buf,
+        (area.x, area.y),
+        (area.width, rows),
+        &strip,
+        &sheet_rows,
+        tier,
+        &env,
+    );
     rows
 }
 
-/// Paints `pose` into `buf`, in the buffer's own area, with the environment of this process. Returns the number of rows
-/// painted, from the top: the rows above and including the sheet edge (all the rows when there is no sheet, none once
-/// the sheet has left the top of the screen). Rows below the returned count belong to the caller; this never touches
-/// them.
-pub fn paint(buf: &mut Buffer, pose: &Pose, theme: &Theme) -> u16 {
-    paint_with(buf, pose, theme, &|key| std::env::var(key).ok())
+/// Paints `pose` into `buf`, in the buffer's own area, with the environment of this process and the glyph tier `tier`. Returns the number of rows painted, from the top: the rows above and including the sheet edge (all the
+/// rows when there is no sheet, none once the sheet has left the top of the screen). Rows below the returned count belong
+/// to the caller; this never touches them.
+pub fn paint(buf: &mut Buffer, pose: &Pose, theme: &Theme, tier: GlyphTier) -> u16 {
+    paint_with(buf, pose, theme, &|key| std::env::var(key).ok(), tier)
 }
 
 /// [`paint`] with the environment given: the glyph set and depth come from `env`, so a test is independent of the
 /// terminal it runs in.
-pub fn paint_with(buf: &mut Buffer, pose: &Pose, _theme: &Theme, env: &dyn Fn(&str) -> Option<String>) -> u16 {
+pub fn paint_with(
+    buf: &mut Buffer,
+    pose: &Pose,
+    _theme: &Theme,
+    env: &dyn Fn(&str) -> Option<String>,
+    tier: GlyphTier,
+) -> u16 {
     let area = buf.area;
     let rows = painted_rows(pose.sheet, area.height);
     let sample = model::boot_sampler(pose, area.width);
@@ -183,6 +199,7 @@ pub fn paint_with(buf: &mut Buffer, pose: &Pose, _theme: &Theme, env: &dyn Fn(&s
         (area.width, rows),
         &sample,
         &active_span(pose, area.width),
+        tier,
         env,
     );
     rows

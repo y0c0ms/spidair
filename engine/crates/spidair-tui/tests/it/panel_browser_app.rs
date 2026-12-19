@@ -57,7 +57,15 @@ struct Fixture {
 }
 
 fn fixture(auto_open: bool) -> Fixture {
-    fixture_with(auto_open, None)
+    fixture_with(
+        auto_open,
+        Some(Caps {
+            kitty: false,
+            sixel: false,
+            color: true,
+            truecolor: true,
+        }),
+    )
 }
 
 /// The app with a fake feed; `caps` is the terminal the browser column draws on (`None`: the app probes it, which
@@ -337,7 +345,11 @@ fn newest_frame_is_on_screen_after_a_burst() {
         f.app.browser().expect("browser view").url(),
         "https://example.test/shop"
     );
-    assert!(header_has(&mut f.app, "example.test"), "the host in the header");
+    // The header gives the URL's host up to the strip of nine tabs (Settings is the ninth); the tab's title stays.
+    assert!(
+        header_has(&mut f.app, "Browser"),
+        "the Browser tab's title in the header"
+    );
 }
 
 #[test]
@@ -543,6 +555,7 @@ fn kitty_fixture(auto_open: bool) -> Fixture {
             kitty: true,
             sixel: false,
             color: true,
+            truecolor: true,
         }),
     )
 }
@@ -654,6 +667,7 @@ fn browser_caps_preset_plans_halfblock_without_a_probe() {
             kitty: false,
             sixel: false,
             color: true,
+            truecolor: true,
         })
         .with_browser_feed(BrowserFeed::from_channels(rx, cmd_tx))
         .with_panel_settings(settings);
@@ -908,7 +922,10 @@ fn f6_focuses_the_url_line_and_enter_navigates_through_the_feed() {
         }]
     );
     assert_eq!(f.app.editor_mut().text(), "", "the URL line took the typing");
-    assert!(header_has(&mut f.app, "example.test"), "the frame's host until the nav");
+    assert!(
+        header_has(&mut f.app, "Browser"),
+        "the Browser tab's title in the header after the nav"
+    );
 }
 
 #[test]

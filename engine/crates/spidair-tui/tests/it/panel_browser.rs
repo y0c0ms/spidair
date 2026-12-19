@@ -25,6 +25,7 @@ const TRUECOLOR: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 const AREA: Rect = Rect {
     x: 0,
@@ -241,7 +242,7 @@ fn header_shows_the_url_not_the_title_and_the_driving_state_is_the_badge() {
     view.render(wide, &mut before);
     assert_eq!(
         row(&before, 0).trim_end(),
-        " ←  →  ↻  ⌖   Search or type a URL",
+        " ←  →  r  +   Search or type a URL",
         "before a frame the header has its buttons and the placeholder"
     );
     assert!(row(&before, BODY_TOP).contains("Type a URL above (F6)"));
@@ -1091,7 +1092,7 @@ fn the_picker_button_shows_active_while_picking() {
     view.toggle_pick();
     let mut on = Buffer::empty(AREA);
     view.render(AREA, &mut on);
-    assert_eq!(on[(PICK_COLUMN, 0)].symbol(), "⌖");
+    assert_eq!(on[(PICK_COLUMN, 0)].symbol(), "+");
     assert!(
         on[(PICK_COLUMN, 0)]
             .modifier

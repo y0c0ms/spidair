@@ -12,11 +12,24 @@ use crate::panel::side::{KeyHelp, RenderCtx, SideView, ViewIcon, ViewOverlay, Vi
 use crate::panel::wheel::Wheel;
 
 /// The keys the changes list answers (the default pane). `esc` comes first, as the panel's hint puts the way back first; it
-/// is not taken here: the panel gives it back to the prompt.
+/// is not taken here: the panel gives it back to the prompt. `enter`, `g` and `/` follow it, so a narrow foot still
+/// shows them.
 const CHANGES_KEYS: &[KeyHelp] = &[
     KeyHelp {
         key: "esc",
-        action: "back to prompt",
+        action: "back",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "open",
+    },
+    KeyHelp {
+        key: "g",
+        action: "graph",
+    },
+    KeyHelp {
+        key: "/",
+        action: "filter",
     },
     KeyHelp {
         key: "space",
@@ -51,20 +64,12 @@ const CHANGES_KEYS: &[KeyHelp] = &[
         action: "fetch",
     },
     KeyHelp {
-        key: "enter",
-        action: "open",
-    },
-    KeyHelp {
-        key: "/",
-        action: "filter",
-    },
-    KeyHelp {
         key: "b",
         action: "branches",
     },
     KeyHelp {
-        key: "g",
-        action: "graph",
+        key: "+ -",
+        action: "box size",
     },
 ];
 /// The keys the commit message box answers while it has the focus.
@@ -101,6 +106,10 @@ const GRAPH_KEYS: &[KeyHelp] = &[
         action: "move",
     },
     KeyHelp {
+        key: "g",
+        action: "back",
+    },
+    KeyHelp {
         key: "enter",
         action: "open",
     },
@@ -115,10 +124,6 @@ const GRAPH_KEYS: &[KeyHelp] = &[
     KeyHelp {
         key: "/",
         action: "search",
-    },
-    KeyHelp {
-        key: "+ -",
-        action: "size",
     },
 ];
 /// The keys the branch overlay answers while `b` has it open.
@@ -192,6 +197,19 @@ impl SideView for GitView {
         self.draw_body(area, buf, render.theme);
     }
 
+    /// The pane that has the keys, as [`GitView::key_help`] picks its list. Tab does not move between them yet.
+    fn pane(&self) -> Option<&'static str> {
+        Some(if self.message_focus {
+            "message"
+        } else if self.graph_focus {
+            "graph"
+        } else if self.branches_focus {
+            "branches"
+        } else {
+            "changes"
+        })
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.boxed.is_some() {
             return self.box_key(key);
@@ -213,6 +231,10 @@ impl SideView for GitView {
         }
         if let Some(result) = self.graph_key(key) {
             return result;
+        }
+        // The graph is the whole body: the changes' keys have nothing on screen to act on.
+        if self.graph_focus {
+            return false;
         }
         if self.typing {
             return self.typing_key(key);
@@ -237,6 +259,9 @@ impl SideView for GitView {
             return true;
         }
         if let Some(handled) = self.graph_mouse(ev, wheel) {
+            return handled;
+        }
+        if let Some(handled) = self.box_mouse(ev) {
             return handled;
         }
         let at = Position::new(ev.column, ev.row);
@@ -315,6 +340,10 @@ impl SideView for GitView {
         self.request.take()
     }
 
+    fn set_foot_keys(&mut self, shown: bool) {
+        self.foot_keys = shown;
+    }
+
     fn key_help(&self) -> &'static [KeyHelp] {
         if self.message_focus {
             MESSAGE_KEYS
@@ -343,7 +372,7 @@ impl SideView for GitView {
     }
 
     fn takes_esc(&self) -> bool {
-        self.typing || self.graph_typing || self.message_focus
+        self.typing || self.graph_typing || self.message_focus || self.graph_focus
     }
 
     fn takes_text(&self) -> bool {
@@ -367,5 +396,43 @@ impl SideView for GitView {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl GitView {
+    /// The mouse over the commit box's top rule: a press takes the drag that sets the box's height from the pointer, and
+    /// the drag and its release are the rule's. `None` for any other event.
+    fn box_mouse(&mut self, ev: MouseEvent) -> Option<bool> {
+        let area = self.message_area;
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if self.menu.is_none()
+                    && area.height > 0
+                    && ev.row == area.y
+                    && area.contains(Position::new(ev.column, ev.row)) =>
+            {
+                self.dragging = true;
+                Some(true)
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                // The box follows the pointer: its height is the distance from the pointer to its bottom.
+                self.box_rows = area.bottom().saturating_sub(ev.row).max(1);
+                Some(true)
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// The keys of the focused pane as one line, the form the panel's foot prints them in (see `SideView::key_help`).
+    pub(super) fn key_line(&self) -> String {
+        self.key_help()
+            .iter()
+            .map(|key| format!("{} {}", key.key, key.action))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }

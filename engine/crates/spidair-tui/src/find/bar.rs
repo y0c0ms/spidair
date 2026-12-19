@@ -218,7 +218,7 @@ impl Bar {
 fn icon(mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => "\u{f0349}", // nf-md-magnify
-        IconMode::Unicode => "⌕",
+        IconMode::Unicode => crate::prompt_frame::icons::glyphs(mode).find,
         IconMode::Ascii => "?",
     }
 }
@@ -330,7 +330,7 @@ mod tests {
         let area = Rect::new(0, 0, 20, 1);
         for (mode, glyph) in [
             (IconMode::Nerd, "\u{f0349}"),
-            (IconMode::Unicode, "⌕"),
+            (IconMode::Unicode, "?"),
             (IconMode::Ascii, "?"),
         ] {
             let mut buf = Buffer::empty(area);

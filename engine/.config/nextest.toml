@@ -75,8 +75,8 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 # The environment every test sees is pinned where it changes what is drawn. The welcome logo is drawn with sextants in a
 # kitty-class terminal (TERM_PROGRAM=ghostty, GHOSTTY_RESOURCES_DIR, KITTY_WINDOW_ID, WezTerm, foot) and with quadrants
 # anywhere else, so a snapshot of it matched only in the operator's terminal and failed in a systemd service (the night
-# run, 2026-12-08), over ssh and on the WSL box (node00win). SPIDAIR_GLYPHS forces the set; tests of the detection pass
-# their own environment to the function and are not affected.
+# run, 2026-12-08), over ssh and on the WSL box (node00win). SPIDAIR_GLYPHS forces the set (sextant is the nerd set with
+# the sextant art); tests of the detection pass their own environment to the function and are not affected.
 [scripts.setup.pin-glyphs]
 command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"']
 

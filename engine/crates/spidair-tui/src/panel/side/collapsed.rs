@@ -21,7 +21,7 @@ use ratatui::layout::Rect;
 
 use super::header::{self, Look, Slot};
 use super::icons;
-use crate::prompt_frame::icons::IconMode;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::theme::Token;
 
 /// Columns of the rail in `mode`: the divider, the glyph cells and the badge cell.
@@ -128,7 +128,7 @@ pub(super) fn draw(area: Rect, buf: &mut Buffer, rail: &Rail<'_>, look: Look<'_>
         };
         buf.set_stringn(x, y, rail.main[*slot].icon, usize::from(cw), fg);
         if rail.main[*slot].dirty {
-            buf.set_stringn(x + cells - 1, y, "●", 1, theme.fg(Token::Warning));
+            buf.set_stringn(x + cells - 1, y, glyphs(mode).mark, 1, theme.fg(Token::Warning));
         }
         hits.main.push((*slot, rect));
     }
@@ -315,15 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn widths_are_three_columns_and_five_in_ascii() {
+    fn widths_are_three_columns_in_nerd_and_unicode_and_four_in_ascii() {
         assert_eq!(width(IconMode::Nerd), 3);
         assert_eq!(width(IconMode::Unicode), 3);
-        assert_eq!(width(IconMode::Ascii), 5);
+        assert_eq!(width(IconMode::Ascii), 4, "the ascii collapse chevron is two columns");
     }
 
     #[test]
     fn icons_are_hit_per_row_and_the_button_is_the_first_row() {
-        for (mode, cells) in [(IconMode::Unicode, 2), (IconMode::Ascii, 4)] {
+        for (mode, cells) in [(IconMode::Unicode, 2), (IconMode::Ascii, 3)] {
             let (buf, hits) = draw_at(mode, 8, 0, 0, true);
             assert_eq!(hits.icons.len(), 5);
             // The expand button is the first item at the top, the expanded header's collapse button's mirror. (The ascii
@@ -435,8 +435,8 @@ mod tests {
             "│",
             "a blank row divides them"
         );
-        assert_eq!(buf[(1, first_main_y + 1)].symbol(), "▤", "the file's glyph");
-        assert_eq!(buf[(2, first_main_y + 1)].symbol(), "●", "the dirty file's badge");
+        assert_eq!(buf[(1, first_main_y + 1)].symbol(), "F", "the file's glyph");
+        assert_eq!(buf[(2, first_main_y + 1)].symbol(), "•", "the dirty file's badge");
         // The main view on show has the chip; the Agent beside it does not.
         let chip = Theme::default().color(Token::SelectedBg);
         assert_eq!(buf[(1, first_main_y + 1)].bg, chip);
@@ -452,15 +452,15 @@ mod tests {
         assert_eq!(hits.icons.len(), 4, "the side icons keep the top");
         assert_eq!(hits.main.len(), 1, "only the current main view");
         assert_eq!(hits.main[0].0, 2, "the run's icon is the one kept");
-        assert_eq!(buf[(1, 5)].symbol(), "◉", "the run's glyph on the last row");
+        assert_eq!(buf[(1, 5)].symbol(), "R", "the run's glyph on the last row");
         let text = rows(&buf).join("\n");
-        assert!(text.contains("▤"), "the side views keep the top: {text}");
+        assert!(text.contains('F'), "the side views keep the top: {text}");
         assert!(text.contains('•'), "and their badges: {text}");
         // Room for nothing but the button and one row: the current main icon is still there and no side icon is.
         let (buf, hits) = draw_with(IconMode::Unicode, 2, 0, &main, 1, 0, true);
         assert_eq!(hits.main.len(), 1);
         assert_eq!(hits.main[0].1.y, 1);
-        assert_eq!(buf[(1, 1)].symbol(), "▤", "the current main view's icon");
+        assert_eq!(buf[(1, 1)].symbol(), "F", "the current main view's icon");
         assert_eq!(hits.icons.len(), 0, "the side icons gave their rows away");
         // A rail with no main views keeps exactly what it always did.
         let (_, hits) = draw_with(IconMode::Unicode, 8, 0, &[], 0, 0, true);

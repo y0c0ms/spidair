@@ -76,22 +76,106 @@ pub(crate) async fn set_thinking_level(cx: &Context, id: Option<&str>, level: Th
     }
 }
 
+/// The refusal of a chosen level that the session's cached requests cannot take. Once the session's first request is sent
+/// its request effort is fixed, and a change to or from off would add or remove the model's reasoning parameter
+/// (`spidair_provider::off_changes_the_request`), which a request cannot take once it is sent: such a change is refused,
+/// and nothing is recorded. `None` when the change is allowed here (the models whose effort cannot change are refused by
+/// `fixed_effort_refusal`).
+fn refusal(agent: &Agent, level: ThinkingLevel) -> Option<String> {
+    let cfg = agent.config();
+    let effort = agent.request_thinking()?;
+    let crosses_off = (effort == ThinkingLevel::Off) != (level == ThinkingLevel::Off);
+    if !crosses_off || !spidair_provider::off_changes_the_request(&cfg.model) {
+        return None;
+    }
+    let (turn, how) = if level == ThinkingLevel::Off {
+        ("off", "on, and a message can't remove the reasoning parameter")
+    } else {
+        (
+            "on",
+            "off, and a message can't add the reasoning parameter that thinking needs",
+        )
+    };
+    Some(format!(
+        "Thinking can't be turned {turn} in the middle of this session ({}/{}): its requests were sent with thinking {how}. \
+         Choose it again after the next compaction or in a new session.",
+        cfg.model.provider, cfg.model.id
+    ))
+}
+
+/// The refusal of a level change that the request effort fixed by the session's first request would not take, in the modes
+/// with no question channel (RPC and print). A model with neither the mid-conversation markers nor a level change that
+/// keeps its cache (`levelChangeKeepsCache`) keeps that effort, so the change would be accepted and not applied. The
+/// interactive mode asks before such a change instead (see the interactive `predicted_bust`). `None` before the first
+/// request (`fixed` false), for a change to the level already set, and for a model that takes the change.
+pub fn fixed_effort_refusal(model: &Model, fixed: bool, before: ThinkingLevel, level: ThinkingLevel) -> Option<String> {
+    if !fixed
+        || level == before
+        || spidair_provider::takes_mid_convo_effort(model)
+        || spidair_provider::keeps_cache_on_level_change(model)
+    {
+        return None;
+    }
+    Some(format!(
+        "Thinking can't be changed to {} in the middle of this session ({}/{}): this provider cannot change the thinking \
+         level mid-session without re-reading the cached prompt; start a new session or compact first.",
+        level.as_str(),
+        model.provider,
+        model.id
+    ))
+}
+
 /// Sets the thinking level, recording the change in the session when the level differs (Pi appends the entry only on
-/// a change). A failed record leaves the level as it was.
+/// a change). A refused change, or a failed record, leaves the level as it was.
 async fn apply_thinking(cx: &Context, level: ThinkingLevel) -> Result<(), String> {
+    if let Some(message) = refusal(&cx.agent, level) {
+        return Err(message);
+    }
+    let cfg = cx.agent.config();
+    if let Some(message) = fixed_effort_refusal(&cfg.model, cx.agent.request_thinking().is_some(), cfg.thinking, level)
+    {
+        return Err(message);
+    }
     if level != cx.agent.config().thinking {
         cx.host.record_thinking(level).await?;
     }
-    cx.agent.set_thinking(level);
+    apply_level(&cx.agent, level);
     Ok(())
 }
 
-/// Sets `agent`'s thinking level, clamped to what its model supports (Pi's `setThinkingLevel`). Returns the level set.
-/// Shared by the RPC protocol and the interactive mode.
-pub fn set_thinking(agent: &Agent, level: ThinkingLevel) -> ThinkingLevel {
+/// The level `set_thinking` would set: clamped to what the model supports, or the refusal when the session's cached
+/// requests cannot take the change (see `refusal`). Changes nothing, so the interactive mode can ask before it applies.
+pub fn checked_thinking(agent: &Agent, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
     let level = clamp(&agent.config().model, level);
+    match refusal(agent, level) {
+        Some(message) => Err(message),
+        None => Ok(level),
+    }
+}
+
+/// Sets `agent`'s thinking level, clamped to what its model supports (Pi's `setThinkingLevel`). Returns the level set,
+/// or the refusal when the session's cached requests cannot take the change (see `refusal`). Shared by the RPC protocol
+/// and the interactive mode.
+pub fn set_thinking(agent: &Agent, level: ThinkingLevel) -> Result<ThinkingLevel, String> {
+    let level = checked_thinking(agent, level)?;
+    apply_level(agent, level);
+    Ok(level)
+}
+
+/// Sets `agent`'s level after the check. The request effort is fixed by the session's first request, so a change reaches
+/// the next request in one of three ways: a model that takes mid-conversation effort sends the level with each request (its
+/// markers carry it) and keeps its fixed effort; a model whose level change keeps its cache (`levelChangeKeepsCache`) takes
+/// the new level as its fixed effort, so the next request sends it; any other model keeps the fixed effort, and the change
+/// is refused (print and RPC, see `fixed_effort_refusal`) or asked first in the TUI (see the interactive `predicted_bust`).
+fn apply_level(agent: &Agent, level: ThinkingLevel) {
+    let before = agent.config().thinking;
     agent.set_thinking(level);
-    level
+    if level != before
+        && agent.request_thinking().is_some()
+        && spidair_provider::keeps_cache_on_level_change(&agent.config().model)
+    {
+        agent.set_request_thinking(Some(level));
+    }
 }
 
 /// `get_available_thinking_levels`: the levels of the current model, lowest first.
@@ -173,6 +257,138 @@ mod tests {
         let levels = supported_thinking_levels(&mapped);
         assert!(levels.contains(&ThinkingLevel::Xhigh));
         assert!(!levels.contains(&ThinkingLevel::Max));
+    }
+
+    /// A provider nothing here asks: these tests only read the thinking level.
+    struct Idle;
+
+    impl spidair_types::Provider for Idle {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+    }
+
+    /// An agent on `model` whose request effort is `effort` (`None`: no request sent yet).
+    fn agent_with(model: Model, effort: Option<ThinkingLevel>) -> Agent {
+        let agent = Agent::new(spidair_agent::AgentConfig::new(std::sync::Arc::new(Idle), model));
+        agent.set_request_thinking(effort);
+        agent
+    }
+
+    #[test]
+    fn a_change_to_or_from_off_is_refused_once_the_effort_is_fixed() {
+        let anthropic = Model {
+            reasoning: true,
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            id: "claude-opus-5-5".into(),
+            ..Model::default()
+        };
+        // Sent with thinking off: turning it on would add the reasoning parameter.
+        let off = agent_with(anthropic.clone(), Some(ThinkingLevel::Off));
+        let refused = set_thinking(&off, ThinkingLevel::High).expect_err("refused");
+        assert!(
+            refused
+                .starts_with("Thinking can't be turned on in the middle of this session (anthropic/claude-opus-5-5)"),
+            "{refused}"
+        );
+        assert!(
+            refused.ends_with("Choose it again after the next compaction or in a new session."),
+            "{refused}"
+        );
+        assert_eq!(
+            off.config().thinking,
+            ThinkingLevel::Off,
+            "a refused change changes nothing"
+        );
+        // Sent with thinking on: turning it off would remove the parameter.
+        let high = agent_with(anthropic.clone(), Some(ThinkingLevel::High));
+        assert!(
+            set_thinking(&high, ThinkingLevel::Off)
+                .expect_err("refused")
+                .contains("turned off")
+        );
+        // Between two levels above off the change is not refused here: `fixed_effort_refusal` decides it.
+        assert_eq!(set_thinking(&high, ThinkingLevel::Medium), Ok(ThinkingLevel::Medium));
+        // Before the first request nothing is fixed.
+        assert_eq!(
+            set_thinking(&agent_with(anthropic, None), ThinkingLevel::High),
+            Ok(ThinkingLevel::High)
+        );
+        // The external providers send the level as a value in every request: no refusal.
+        let external = Model {
+            reasoning: true,
+            api: "external".into(),
+            ..Model::default()
+        };
+        assert_eq!(
+            set_thinking(&agent_with(external, Some(ThinkingLevel::Off)), ThinkingLevel::High),
+            Ok(ThinkingLevel::High)
+        );
+    }
+
+    #[test]
+    fn a_level_change_reaches_the_next_request_by_the_path_of_its_model() {
+        let keeping_model = |fixed: Option<ThinkingLevel>| {
+            let mut m = reasoner(&[]);
+            m.compat = Some(serde_json::json!({"levelChangeKeepsCache": true}));
+            agent_with(m, fixed)
+        };
+        // A model whose level change keeps its cache: the new level is the fixed effort, so the next request sends it.
+        let keeps = keeping_model(Some(ThinkingLevel::Medium));
+        assert_eq!(set_thinking(&keeps, ThinkingLevel::High), Ok(ThinkingLevel::High));
+        assert_eq!(keeps.request_thinking(), Some(ThinkingLevel::High));
+        // A model that takes mid-conversation effort: the markers carry the level, the fixed effort stays.
+        let mut native = reasoner(&[]);
+        native.api = "anthropic-messages".into();
+        native.compat = Some(serde_json::json!({"supportsMidConvoEffort": true}));
+        let markers = agent_with(native, Some(ThinkingLevel::Medium));
+        assert_eq!(set_thinking(&markers, ThinkingLevel::High), Ok(ThinkingLevel::High));
+        assert_eq!(markers.request_thinking(), Some(ThinkingLevel::Medium));
+        // Any other model: the shared path (the TUI asks first, and restores a resumed level) sets the level, and the
+        // fixed effort stays; the RPC protocol refuses such a change (see `fixed_effort_refusal`).
+        let fixed = agent_with(reasoner(&[]), Some(ThinkingLevel::Medium));
+        assert_eq!(set_thinking(&fixed, ThinkingLevel::High), Ok(ThinkingLevel::High));
+        assert_eq!(fixed.request_thinking(), Some(ThinkingLevel::Medium));
+        // Nothing fixed yet: nothing is set here, the first request reads the level.
+        let unfixed = keeping_model(None);
+        assert_eq!(set_thinking(&unfixed, ThinkingLevel::High), Ok(ThinkingLevel::High));
+        assert_eq!(unfixed.request_thinking(), None);
+    }
+
+    #[test]
+    fn a_level_change_a_fixed_effort_cannot_take_is_refused_for_rpc_and_print() {
+        let plain = reasoner(&[]);
+        assert_eq!(
+            fixed_effort_refusal(&plain, false, ThinkingLevel::Medium, ThinkingLevel::High),
+            None,
+            "before the first request nothing is fixed"
+        );
+        assert_eq!(
+            fixed_effort_refusal(&plain, true, ThinkingLevel::Medium, ThinkingLevel::Medium),
+            None,
+            "the same level is not a change"
+        );
+        let mut keeps = reasoner(&[]);
+        keeps.compat = Some(serde_json::json!({"levelChangeKeepsCache": true}));
+        assert_eq!(
+            fixed_effort_refusal(&keeps, true, ThinkingLevel::Medium, ThinkingLevel::High),
+            None
+        );
+        let mut native = reasoner(&[]);
+        native.api = "anthropic-messages".into();
+        native.compat = Some(serde_json::json!({"supportsMidConvoEffort": true}));
+        assert_eq!(
+            fixed_effort_refusal(&native, true, ThinkingLevel::Medium, ThinkingLevel::High),
+            None
+        );
+        let message = fixed_effort_refusal(&plain, true, ThinkingLevel::Medium, ThinkingLevel::High)
+            .expect("a model without a cache-safe switch is refused");
+        assert!(message.contains("start a new session or compact first"), "{message}");
     }
 
     #[test]

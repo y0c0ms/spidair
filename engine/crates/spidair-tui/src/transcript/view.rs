@@ -9,6 +9,7 @@ use ratatui::style::Color;
 use serde_json::Value;
 
 use super::shell::highlight_shell;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::text;
 use crate::text::slice_or_empty;
 use crate::theme::Token;
@@ -21,18 +22,17 @@ pub(super) const WORK_EXPANDED_LINES: usize = 200;
 /// Under a collapsed result the body shows whole up to this many lines (hiding one line saves nothing).
 const WORK_WHOLE_LINES: usize = WORK_HEAD_LINES + WORK_TAIL_LINES + 1;
 pub(super) const RESULT_INDENT: &str = "  ";
-pub(super) const CALL_MARK: &str = "●";
-pub(super) const ERROR_MARK: &str = "✗";
-pub(super) const PROMPT_MARK: &str = "❯";
 /// Subagent calls draw their glyph in this indigo, which is not a theme token.
 pub(super) const SUBAGENT_HEX: Color = Color::Rgb(0x8F, 0x7F, 0xE3);
 /// Arguments that carry whole files or diffs: the header leaves them out.
 const BODY_ARGS: &[(&str, &[&str])] = &[("edit", &["edits", "oldText", "newText"]), ("write", &["content"])];
-pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// The running line and finished durations show from this age on, so quick calls stay quiet.
 pub(super) const LIVE_ELAPSED_FROM_MS: u64 = 1000;
 pub(super) const TIMEOUT_BAR_CELLS: u64 = 10;
-pub(super) const INTERRUPT_HINT: &str = "esc to interrupt";
+/// The esc hint of a running call: two presses stop it, so the hint says both.
+pub(super) const INTERRUPT_HINT: &str = "esc esc to interrupt";
+/// The esc hint once one press has armed the stop (see `App::escape`): the next press stops the run.
+pub(super) const STOP_AGAIN_HINT: &str = "esc again to stop";
 /// The last lines of streamed output while a call runs (no gutter).
 const LIVE_TAIL_LINES: usize = 3;
 /// A running call spins its glyph one frame every this many milliseconds.
@@ -106,6 +106,17 @@ pub(super) enum Outcome {
 pub(super) struct Live {
     pub(super) frame: u64,
     pub(super) elapsed_ms: u64,
+    /// One esc press has armed the stop (see [`STOP_AGAIN_HINT`]).
+    pub(super) stop_armed: bool,
+}
+
+/// The esc hint a running call shows: [`INTERRUPT_HINT`], or [`STOP_AGAIN_HINT`] while the stop is armed.
+pub(super) fn interrupt_hint(live: Live) -> &'static str {
+    if live.stop_armed {
+        STOP_AGAIN_HINT
+    } else {
+        INTERRUPT_HINT
+    }
 }
 
 /// What the header shows besides the arguments: how the call ended, how long it took, the edit's line counts.
@@ -151,23 +162,34 @@ pub(super) fn format_duration(ms: u64) -> String {
 
 /// The glyph of a call: a spinner while it runs, green when done, red on error or timeout, yellow when interrupted,
 /// indigo for subagent calls. Without a live clock the running glyph pulses between dim and muted.
-pub(super) fn glyph(state: CallState, tool: &str, pulse: bool, live: Option<Live>, outcome: Option<Outcome>) -> Seg {
+pub(super) fn glyph(
+    state: CallState,
+    tool: &str,
+    pulse: bool,
+    live: Option<Live>,
+    outcome: Option<Outcome>,
+    icons: IconMode,
+) -> Seg {
+    let g = glyphs(icons);
     if outcome == Some(Outcome::Interrupted) {
-        return seg(CALL_MARK, Token::Warning);
+        return seg(g.mark, Token::Warning);
     }
     if state == CallState::Error || outcome == Some(Outcome::Timeout) {
-        return seg(CALL_MARK, Token::Error);
+        return seg(g.mark, Token::Error);
     }
     if tool == "subagent" {
         return Seg {
             hex: Some(SUBAGENT_HEX),
-            ..plain(CALL_MARK)
+            ..plain(g.mark)
         };
     }
     match (state, live) {
-        (CallState::Running, Some(l)) => seg(SPINNER[usize::try_from(l.frame % 10).unwrap_or(0)], Token::Accent),
-        (CallState::Running, None) => seg(CALL_MARK, if pulse { Token::Muted } else { Token::Dim }),
-        _ => seg(CALL_MARK, Token::Success),
+        (CallState::Running, Some(l)) => seg(
+            g.spinner[usize::try_from(l.frame).unwrap_or(0) % g.spinner.len()],
+            Token::Accent,
+        ),
+        (CallState::Running, None) => seg(g.mark, if pulse { Token::Muted } else { Token::Dim }),
+        _ => seg(g.mark, Token::Success),
     }
 }
 
@@ -268,6 +290,10 @@ fn json_string(s: &str) -> String {
 
 /// The header of a call: glyph, bold name, the tool's short summary (or every argument as key=value), then how it
 /// ended: "interrupted after 2m13s" in yellow, "timed out after 3m00s" in red, or the duration when it took 1s+.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a header takes the call's name, arguments, state, pulse, live clock, info and icon set, one each"
+)]
 pub(super) fn header_row(
     tool: &str,
     args: &ToolArgs,
@@ -275,9 +301,10 @@ pub(super) fn header_row(
     pulse: bool,
     live: Option<Live>,
     info: HeaderInfo,
+    icons: IconMode,
 ) -> Row {
     let mut row: Row = vec![
-        glyph(state, tool, pulse, live, info.outcome),
+        glyph(state, tool, pulse, live, info.outcome, icons),
         seg(format!(" {tool}"), Token::ToolTitle).bold(),
     ];
     match summary(tool, args, info) {
@@ -309,19 +336,24 @@ pub(super) fn running_text(live: Live) -> Option<String> {
 
 /// The second row of a running call, from 1s on: "running 12s / 9m40s ▰▱▱▱▱▱▱▱▱▱  · esc to interrupt". The budget
 /// and its bar show only when the call has a timeout (bash's `timeout`, in seconds).
-pub(super) fn running_row(args: &ToolArgs, live: Live) -> Option<Row> {
+pub(super) fn running_row(args: &ToolArgs, live: Live, icons: IconMode) -> Option<Row> {
     let text = running_text(live)?;
+    let g = glyphs(icons);
     let mut row: Row = vec![seg(format!("{RESULT_INDENT}{text}"), Token::Accent)];
     if let Some(budget_ms) = num(args, "timeout").filter(|t| *t > 0).map(|t| t.saturating_mul(1000)) {
         let filled = TIMEOUT_BAR_CELLS.min((live.elapsed_ms * TIMEOUT_BAR_CELLS).div_ceil(budget_ms).max(1));
         row.push(seg(format!(" / {} ", format_elapsed(budget_ms)), Token::Dim));
-        row.push(seg("▰".repeat(usize::try_from(filled).unwrap_or(0)), Token::Accent));
         row.push(seg(
-            "▱".repeat(usize::try_from(TIMEOUT_BAR_CELLS - filled).unwrap_or(0)),
+            g.bar_full.repeat(usize::try_from(filled).unwrap_or(0)),
+            Token::Accent,
+        ));
+        row.push(seg(
+            g.bar_empty
+                .repeat(usize::try_from(TIMEOUT_BAR_CELLS - filled).unwrap_or(0)),
             Token::Dim,
         ));
     }
-    row.push(seg(format!("  · {INTERRUPT_HINT}"), Token::Dim));
+    row.push(seg(format!("  · {}", interrupt_hint(live)), Token::Dim));
     Some(row)
 }
 
@@ -329,16 +361,25 @@ pub(super) fn running_row(args: &ToolArgs, live: Live) -> Option<Row> {
 /// the timeout (a call with one), the esc hint when the call can be interrupted (`esc`), then the expand hint. Narrow,
 /// the expand hint goes first, then the budget's "/ budget" text; the bar, the time and the esc hint stay. Nothing shows
 /// under a second, as in the call's second row.
-pub(super) fn card_running_label(args: &ToolArgs, live: Live, esc: bool, expand: &str, avail: usize) -> Option<Row> {
+pub(super) fn card_running_label(
+    args: &ToolArgs,
+    live: Live,
+    esc: bool,
+    expand: &str,
+    avail: usize,
+    icons: IconMode,
+) -> Option<Row> {
     let running = running_text(live)?;
+    let g = glyphs(icons);
     let elapsed = format_elapsed(live.elapsed_ms);
     let heads: Vec<Row> = match num(args, "timeout").filter(|t| *t > 0).map(|t| t.saturating_mul(1000)) {
         Some(budget_ms) => {
             let filled = TIMEOUT_BAR_CELLS.min((live.elapsed_ms * TIMEOUT_BAR_CELLS).div_ceil(budget_ms).max(1));
             let bar = vec![
-                seg("▰".repeat(usize::try_from(filled).unwrap_or(0)), Token::Accent),
+                seg(g.bar_full.repeat(usize::try_from(filled).unwrap_or(0)), Token::Accent),
                 seg(
-                    "▱".repeat(usize::try_from(TIMEOUT_BAR_CELLS - filled).unwrap_or(0)),
+                    g.bar_empty
+                        .repeat(usize::try_from(TIMEOUT_BAR_CELLS - filled).unwrap_or(0)),
                     Token::Dim,
                 ),
             ];
@@ -350,7 +391,7 @@ pub(super) fn card_running_label(args: &ToolArgs, live: Live, esc: bool, expand:
         }
         None => vec![vec![seg(running, Token::Dim)]],
     };
-    let esc_hint = esc.then(|| seg(format!(" · {INTERRUPT_HINT}"), Token::Dim));
+    let esc_hint = esc.then(|| seg(format!(" · {}", interrupt_hint(live)), Token::Dim));
     let mut options: Vec<Row> = Vec::new();
     // Narrowest last: the full head with the expand hint, then without it, then the short head (no budget text).
     for (i, head) in heads.into_iter().enumerate() {
@@ -466,13 +507,20 @@ pub(super) struct ResultInput<'a> {
 
 /// Rows for a finished call's result. A failure is a red ✗ line with its body; an image read and a read of text show
 /// nothing unless expanded (the header names the path and the range).
-pub(super) fn result_rows(tool: &str, result: &ResultInput<'_>, expanded: bool, hint: &str) -> Vec<Row> {
+pub(super) fn result_rows(
+    tool: &str,
+    result: &ResultInput<'_>,
+    expanded: bool,
+    hint: &str,
+    icons: IconMode,
+) -> Vec<Row> {
+    let g = glyphs(icons);
     let body = trim_end(result.text.split('\n').map(str::to_owned).collect());
     if result.is_error {
         let Some((first, rest)) = body.split_first() else {
-            return vec![vec![seg(format!("{ERROR_MARK} tool failed"), Token::Error).bold()]];
+            return vec![vec![seg(format!("{} tool failed", g.failed), Token::Error).bold()]];
         };
-        let mut rows = vec![vec![seg(format!("{ERROR_MARK} {first}"), Token::Error).bold()]];
+        let mut rows = vec![vec![seg(format!("{} {first}", g.failed), Token::Error).bold()]];
         rows.extend(bounded(text_rows(rest, Token::Error), expanded, hint));
         return rows;
     }
@@ -486,23 +534,24 @@ pub(super) fn result_rows(tool: &str, result: &ResultInput<'_>, expanded: bool, 
 }
 
 /// The mark of a notice by its level: ✗ error, ! warning, ✓ success, · the rest.
-pub(super) fn notice_mark(token: Token) -> &'static str {
+pub(super) fn notice_mark(token: Token, icons: IconMode) -> &'static str {
+    let g = glyphs(icons);
     match token {
-        Token::Error => ERROR_MARK,
+        Token::Error => g.failed,
         Token::Warning => "!",
-        Token::Success => "✓",
-        _ => "·",
+        Token::Success => g.done,
+        _ => g.dot,
     }
 }
 
 /// The user prompt gets its glyph on the first line. Later lines are indented to line up under the text.
-pub(super) fn prompt_markdown(markdown: &str) -> String {
+pub(super) fn prompt_markdown(markdown: &str, icons: IconMode) -> String {
     markdown
         .split('\n')
         .enumerate()
         .map(|(i, line)| {
             if i == 0 {
-                format!("{PROMPT_MARK} {line}")
+                format!("{} {line}", glyphs(icons).pointer)
             } else {
                 format!("{RESULT_INDENT}{line}")
             }
@@ -560,35 +609,35 @@ mod tests {
     #[test]
     fn glyph_colour_follows_the_state() {
         assert_eq!(
-            glyph(CallState::Running, "bash", false, None, None),
+            glyph(CallState::Running, "bash", false, None, None, IconMode::Nerd),
             seg("●", Token::Dim)
         );
         assert_eq!(
-            glyph(CallState::Running, "bash", true, None, None),
+            glyph(CallState::Running, "bash", true, None, None, IconMode::Nerd),
             seg("●", Token::Muted)
         );
         assert_eq!(
-            glyph(CallState::Ok, "bash", false, None, None),
+            glyph(CallState::Ok, "bash", false, None, None, IconMode::Nerd),
             seg("●", Token::Success)
         );
         assert_eq!(
-            glyph(CallState::Error, "bash", false, None, None),
+            glyph(CallState::Error, "bash", false, None, None, IconMode::Nerd),
             seg("●", Token::Error)
         );
         assert_eq!(
-            glyph(CallState::Error, "subagent", false, None, None),
+            glyph(CallState::Error, "subagent", false, None, None, IconMode::Nerd),
             seg("●", Token::Error),
             "a failed subagent call is red"
         );
         assert_eq!(
-            glyph(CallState::Running, "subagent", false, None, None),
+            glyph(CallState::Running, "subagent", false, None, None, IconMode::Nerd),
             Seg {
                 hex: Some(SUBAGENT_HEX),
                 ..plain("●")
             }
         );
         assert_eq!(
-            glyph(CallState::Ok, "subagent", false, None, None).hex,
+            glyph(CallState::Ok, "subagent", false, None, None, IconMode::Nerd).hex,
             Some(Color::Rgb(0x8F, 0x7F, 0xE3))
         );
         assert_eq!(SUBAGENT_HEX, Color::Rgb(0x8F, 0x7F, 0xE3));
@@ -634,6 +683,7 @@ mod tests {
             false,
             None,
             HeaderInfo::default(),
+            IconMode::Nerd,
         );
         assert_eq!(plain_rows(&[row]), format!("● subagent task=\"{task}\""));
     }
@@ -643,25 +693,40 @@ mod tests {
     #[test]
     fn a_read_shows_no_content_unless_expanded_and_errors_still_show() {
         assert_eq!(
-            result_rows("read", &result("a\nb", false), false, HINT),
+            result_rows("read", &result("a\nb", false), false, HINT, IconMode::Nerd),
             Vec::<Row>::new()
         );
         assert_eq!(
-            plain_rows(&result_rows("read", &result("a\nb", false), true, HINT)),
+            plain_rows(&result_rows("read", &result("a\nb", false), true, HINT, IconMode::Nerd)),
             "  a\n  b"
         );
-        assert!(plain_rows(&result_rows("read", &result("ENOENT", true), false, HINT)).contains("ENOENT"));
+        assert!(
+            plain_rows(&result_rows(
+                "read",
+                &result("ENOENT", true),
+                false,
+                HINT,
+                IconMode::Nerd
+            ))
+            .contains("ENOENT")
+        );
     }
 
     // Port of modes.test.ts: "results are dim and indented two spaces".
     #[test]
     fn results_are_dim_and_indented_two_spaces() {
         assert_eq!(
-            tones(&result_rows("bash", &result("a\nb", false), false, HINT)),
+            tones(&result_rows(
+                "bash",
+                &result("a\nb", false),
+                false,
+                HINT,
+                IconMode::Nerd
+            )),
             vec!["dim", "dim"]
         );
         assert_eq!(
-            plain_rows(&result_rows("bash", &result("a", false), false, HINT)),
+            plain_rows(&result_rows("bash", &result("a", false), false, HINT, IconMode::Nerd)),
             "  a"
         );
     }
@@ -674,6 +739,7 @@ mod tests {
             &result(&lines(WORK_HEAD_LINES + WORK_TAIL_LINES + 4, "line"), false),
             false,
             HINT,
+            IconMode::Nerd,
         );
         assert_eq!(work.len(), WORK_HEAD_LINES + WORK_TAIL_LINES + 1);
         let big = result_rows(
@@ -681,6 +747,7 @@ mod tests {
             &result(&lines(WORK_EXPANDED_LINES + 100, "line"), false),
             true,
             HINT,
+            IconMode::Nerd,
         );
         assert_eq!(big.len(), WORK_EXPANDED_LINES + 1);
         assert_eq!(
@@ -694,15 +761,15 @@ mod tests {
     fn a_failure_is_a_red_cross_line_with_its_body() {
         let bad = "trace\nCommand exited with code 1";
         assert_eq!(
-            plain_rows(&result_rows("bash", &result(bad, true), false, HINT)),
+            plain_rows(&result_rows("bash", &result(bad, true), false, HINT, IconMode::Nerd)),
             "✗ trace\n  Command exited with code 1"
         );
         assert_eq!(
-            plain_rows(&result_rows("bash", &result("", true), false, HINT)),
+            plain_rows(&result_rows("bash", &result("", true), false, HINT, IconMode::Nerd)),
             "✗ tool failed"
         );
         assert_eq!(
-            tones(&result_rows("bash", &result(bad, true), false, HINT)),
+            tones(&result_rows("bash", &result(bad, true), false, HINT, IconMode::Nerd)),
             vec!["error", "error"]
         );
     }
@@ -715,7 +782,10 @@ mod tests {
             is_error: false,
             image: true,
         };
-        assert_eq!(result_rows("read", &image, false, HINT), Vec::<Row>::new());
+        assert_eq!(
+            result_rows("read", &image, false, HINT, IconMode::Nerd),
+            Vec::<Row>::new()
+        );
     }
 
     // Port of modes.test.ts: "a complete call waiting for the rest of the message says queued" is not ported: the
@@ -731,6 +801,7 @@ mod tests {
             false,
             None,
             HeaderInfo::default(),
+            IconMode::Nerd,
         );
         assert_eq!(bash[0].tone, Some(Token::Dim));
         let bash = header_row(
@@ -740,6 +811,7 @@ mod tests {
             true,
             None,
             HeaderInfo::default(),
+            IconMode::Nerd,
         );
         assert_eq!(bash[0].tone, Some(Token::Muted));
     }
@@ -752,8 +824,10 @@ mod tests {
                 &json!({ "timeout": 60 }),
                 Live {
                     frame: 0,
-                    elapsed_ms: 500
-                }
+                    elapsed_ms: 500,
+                    stop_armed: false,
+                },
+                IconMode::Nerd
             ),
             None
         );
@@ -762,22 +836,26 @@ mod tests {
                 &json!({ "timeout": 580 }),
                 Live {
                     frame: 0,
-                    elapsed_ms: 12_000
-                }
+                    elapsed_ms: 12_000,
+                    stop_armed: false,
+                },
+                IconMode::Nerd
             )
             .unwrap_or_default()]),
-            "  running 12s / 9m40s ▰▱▱▱▱▱▱▱▱▱  · esc to interrupt"
+            "  running 12s / 9m40s ▰▱▱▱▱▱▱▱▱▱  · esc esc to interrupt"
         );
         assert_eq!(
             plain_rows(&[running_row(
                 &json!({}),
                 Live {
                     frame: 0,
-                    elapsed_ms: 75_000
-                }
+                    elapsed_ms: 75_000,
+                    stop_armed: false,
+                },
+                IconMode::Nerd
             )
             .unwrap_or_default()]),
-            "  running 1m15s  · esc to interrupt"
+            "  running 1m15s  · esc esc to interrupt"
         );
         let header = header_row(
             "bash",
@@ -787,8 +865,10 @@ mod tests {
             Some(Live {
                 frame: 1,
                 elapsed_ms: 3000,
+                stop_armed: false,
             }),
             HeaderInfo::default(),
+            IconMode::Nerd,
         );
         assert_eq!(header[0].text, "⠙");
     }
@@ -807,7 +887,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                done(400)
+                done(400),
+                IconMode::Nerd
             )]),
             "● bash  $ ls"
         );
@@ -818,7 +899,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                done(4400)
+                done(4400),
+                IconMode::Nerd
             )]),
             "● bash  $ go test  4.4s"
         );
@@ -833,6 +915,7 @@ mod tests {
             false,
             None,
             intr,
+            IconMode::Nerd,
         );
         assert!(plain_rows(std::slice::from_ref(&row)).ends_with("interrupted after 2m13s"));
         assert_eq!(row[0].tone, Some(Token::Warning));
@@ -841,7 +924,15 @@ mod tests {
             outcome: Some(Outcome::Timeout),
             ..done(180_000)
         };
-        let row = header_row("bash", &json!({ "command": "x" }), CallState::Error, false, None, to);
+        let row = header_row(
+            "bash",
+            &json!({ "command": "x" }),
+            CallState::Error,
+            false,
+            None,
+            to,
+            IconMode::Nerd,
+        );
         assert!(plain_rows(std::slice::from_ref(&row)).ends_with("timed out after 3m00s"));
         assert_eq!(row.last().and_then(|s| s.tone), Some(Token::Error));
         assert_eq!(format_duration(65_000), "1m05s");
@@ -870,6 +961,7 @@ mod tests {
             false,
             None,
             HeaderInfo::default(),
+            IconMode::Nerd,
         );
         assert_eq!(plain_rows(&[read]), "● read  src/a.ts:120-175");
         let edit = HeaderInfo {
@@ -883,7 +975,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                edit
+                edit,
+                IconMode::Nerd
             )]),
             "● edit  src/a.ts  +42 -6"
         );
@@ -894,7 +987,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                HeaderInfo::default()
+                HeaderInfo::default(),
+                IconMode::Nerd
             )]),
             "● grep  \"alt+q\" in extensions/"
         );
@@ -905,7 +999,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                HeaderInfo::default()
+                HeaderInfo::default(),
+                IconMode::Nerd
             )]),
             "● ls  ."
         );
@@ -916,7 +1011,8 @@ mod tests {
                 CallState::Ok,
                 false,
                 None,
-                HeaderInfo::default()
+                HeaderInfo::default(),
+                IconMode::Nerd
             )]),
             "● custom_tool a=1"
         );
@@ -930,18 +1026,73 @@ mod tests {
 
     // Port of modes.test.ts: "the header holds..." is above; the prompt case follows.
     // Port of modes.test.ts: "prompt: the glyph on the first line, the later lines indented under the text".
+    /// A running card in the unicode tier, with its budget bar, a failed result and a prompt: every character is in the
+    /// console repertoire.
+    #[test]
+    fn unicode_running_card_writes_console_characters() {
+        let args = json!({ "command": "go test", "timeout": 60 });
+        let live = Live {
+            frame: 3,
+            elapsed_ms: 12_000,
+            stop_armed: false,
+        };
+        let icons = IconMode::Unicode;
+        let mut texts: Vec<String> = Vec::new();
+        texts.extend(
+            plain_rows(&[header_row(
+                "bash",
+                &args,
+                CallState::Running,
+                false,
+                Some(live),
+                HeaderInfo::default(),
+                icons,
+            )])
+            .chars()
+            .map(String::from),
+        );
+        texts.extend(
+            plain_rows(&[running_row(&args, live, icons).expect("a second row")])
+                .chars()
+                .map(String::from),
+        );
+        texts.extend(
+            plain_rows(&[card_running_label(&args, live, true, "ctrl+o", 60, icons).expect("a label")])
+                .chars()
+                .map(String::from),
+        );
+        let failed = ResultInput {
+            text: "boom",
+            is_error: true,
+            image: false,
+        };
+        texts.extend(
+            plain_rows(&result_rows("bash", &failed, false, HINT, icons))
+                .chars()
+                .map(String::from),
+        );
+        texts.extend(prompt_markdown("do it", icons).chars().map(String::from));
+        texts.extend(notice_mark(Token::Error, icons).chars().map(String::from));
+        for c in texts.concat().chars() {
+            assert!(
+                spidair_testkit::repertoire::in_repertoire(c),
+                "{c:?} is not in the repertoire"
+            );
+        }
+    }
+
     #[test]
     fn prompt_has_the_glyph_on_the_first_line_and_later_lines_indented() {
-        assert_eq!(prompt_markdown("do it again"), "❯ do it again");
-        assert_eq!(prompt_markdown("first\nsecond"), "❯ first\n  second");
+        assert_eq!(prompt_markdown("do it again", IconMode::Nerd), "❯ do it again");
+        assert_eq!(prompt_markdown("first\nsecond", IconMode::Nerd), "❯ first\n  second");
     }
 
     #[test]
     fn notices_mark_their_level() {
-        assert_eq!(notice_mark(Token::Error), "✗");
-        assert_eq!(notice_mark(Token::Warning), "!");
-        assert_eq!(notice_mark(Token::Success), "✓");
-        assert_eq!(notice_mark(Token::Muted), "·");
+        assert_eq!(notice_mark(Token::Error, IconMode::Nerd), "✗");
+        assert_eq!(notice_mark(Token::Warning, IconMode::Nerd), "!");
+        assert_eq!(notice_mark(Token::Success, IconMode::Nerd), "✓");
+        assert_eq!(notice_mark(Token::Muted, IconMode::Nerd), "·");
     }
 
     #[test]

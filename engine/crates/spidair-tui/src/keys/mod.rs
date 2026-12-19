@@ -6,6 +6,7 @@
 //! read them. An action the user binds replaces its default keys; an empty list unbinds it. A file entry that does not
 //! read is ignored and reported in [`Keymap::notices`].
 
+mod altgr;
 mod chord;
 
 use std::io;
@@ -13,6 +14,7 @@ use std::path::Path;
 
 use crossterm::event::KeyEvent;
 
+pub use altgr::{altgr_text_key, panel_bound};
 pub use chord::Chord;
 
 /// What a key can do in the app.
@@ -172,7 +174,7 @@ pub const TABLE: &[Row] = &[
         action: Action::PasteImage,
         name: "app.clipboard.pasteImage",
         keys: &["ctrl+v"],
-        description: "Paste an image from the clipboard (its file goes into the prompt; the message sends it)",
+        description: "Paste the clipboard: an image (its file goes into the prompt; the message sends it), files, or text",
     },
     Row {
         action: Action::PageUp,
@@ -252,8 +254,8 @@ pub enum PanelContext {
 /// What a panel key does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
-    /// alt+0: the side panel takes the keys.
-    Focus,
+    /// alt+0: the Settings tab is shown and takes the keys (again: gives them back).
+    Settings,
     /// Esc while focused: the keys go back to the editor.
     Unfocus,
     /// alt+1 … alt+9: shows the view with that number (the strip's order).
@@ -354,10 +356,10 @@ pub struct PanelRow {
 /// `/hotkeys` lists them after [`TABLE`].
 pub const PANEL: &[PanelRow] = &[
     PanelRow {
-        action: PanelAction::Focus,
+        action: PanelAction::Settings,
         context: PanelContext::Column,
         keys: &["alt+0"],
-        description: "Focus the side panel (Esc or alt+0 gives the keys back)",
+        description: "Show the Settings tab and give it the keys (Esc or alt+0 gives them back)",
     },
     PanelRow {
         action: PanelAction::SelectView,
@@ -365,7 +367,7 @@ pub const PANEL: &[PanelRow] = &[
         keys: &[
             "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
         ],
-        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Inbox: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
+        description: "Show side panel view 1 to 9 (Agents, Diagrams, Files, Git, Notes, Todo, Jobs, Inbox: alt+4 Git, alt+5 Notes, alt+6 Todo; alt+9 Browser when panel.browserTab is on; alt+0 is Settings). On the welcome screen alt+1 to alt+3 resume the three recent sessions instead (when the row exists).",
     },
     PanelRow {
         action: PanelAction::Narrow,

@@ -3,15 +3,15 @@ source: crates/spidair-tui/tests/it/side_collapse.rs
 expression: "region(&buf, column_x(&app, 120))"
 ---
 ║«
-║◉1
-║◇
-║▤
-║⑂
-║✎
-║☐
-║❯1
-║✉
-║
+║A1
+║D
+║F
+║G
+║N
+║T
+║J1
+║I
+║C
 ║
 ║
 ║

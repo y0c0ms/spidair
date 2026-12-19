@@ -29,7 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::panel::edit::EditViews;
-use crate::prompt_frame::icons::IconMode;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::theme::{Theme, Token};
 
 /// The Agent tab's label (it is always there, and it never closes).
@@ -38,9 +38,12 @@ pub const AGENT: &str = "Agent";
 pub const PLAN: &str = "Plan";
 /// The column before a tab's icon: it is the one column between two tabs, and the current tab's fill starts with it.
 const LEAD: u16 = 1;
-/// The mark after a tab's name: a file's unsaved text, or a run's state (see [`dot_of`]).
-const DOT: &str = " ●";
+/// The mark after a tab's name: a file's unsaved text, or a run's state (see [`dot_of`]), in the icon mode's bullet.
+fn dot(mode: IconMode) -> String {
+    format!(" {}", glyphs(mode).mark)
+}
 /// The close cross of the current file or run tab, pads included.
+/// Drawn in the theme's text colour, bold: the dim colour made it hard to see (operator, 2026-12-18).
 const CLOSE: &str = " ×";
 /// The columns between a tab's icon and its label.
 const GAP: u16 = 1;
@@ -355,12 +358,19 @@ impl Tabs {
         buf.set_stringn(x, area.y, &label, usize::from(cols(&label)), label_style);
         x = x.saturating_add(cols(&label));
         if let Some(token) = dot_of(slot) {
-            buf.set_stringn(x, area.y, DOT, usize::from(area.width), theme.fg(token));
-            x = x.saturating_add(cols(DOT));
+            let dot = dot(layout.mode);
+            buf.set_stringn(x, area.y, &dot, usize::from(area.width), theme.fg(token));
+            x = x.saturating_add(cols(&dot));
         }
         if selected && slot.closable {
             let close = Rect::new(x, area.y, cols(CLOSE).min(area.right().saturating_sub(x)), 1);
-            buf.set_stringn(close.x, close.y, CLOSE, usize::from(close.width), theme.fg(Token::Dim));
+            buf.set_stringn(
+                close.x,
+                close.y,
+                CLOSE,
+                usize::from(close.width),
+                theme.fg(Token::Text).add_modifier(Modifier::BOLD),
+            );
             if close.width > 0 {
                 self.hits.push((close, Hit::Close(index)));
                 x = x.saturating_add(close.width);
@@ -467,7 +477,7 @@ fn tab_width(slot: &Slot, label: u16, mode: IconMode, selected: bool) -> u16 {
     let icon = cols(glyph(&slot.view, mode));
     let mut width = LEAD.saturating_add(icon).saturating_add(GAP).saturating_add(label);
     if dot_of(slot).is_some() {
-        width = width.saturating_add(cols(DOT));
+        width = width.saturating_add(cols(&dot(mode)));
     }
     if selected && slot.closable {
         width = width.saturating_add(cols(CLOSE));
@@ -484,22 +494,20 @@ fn total(kept: &[Slot], labels: &[u16], mode: IconMode, current: usize) -> u16 {
 }
 
 /// The glyph of a main view's tab in `mode`: the Agent shows a spider, a run the robot, a file a page, the plan a
-/// clipboard. The unicode spider
-/// is `✳` (one cell, a text symbol): `🕷` is an emoji code point that many terminals draw two cells wide.
+/// clipboard (nerd). Unicode and ascii draw the view's initial instead: the symbols are not in the console fonts. The
+/// ascii spider is `*` and the run's `@`, as before.
 #[must_use]
 pub fn glyph(view: &Current, mode: IconMode) -> &'static str {
     match (view, mode) {
         (Current::File(_), IconMode::Nerd) => "\u{F0219}", // nf-md-file_document
-        (Current::File(_), IconMode::Unicode) => "▤",
-        (Current::File(_), IconMode::Ascii) => "F",
+        (Current::File(_), IconMode::Unicode | IconMode::Ascii) => "F",
         (Current::Agent, IconMode::Nerd) => "\u{F11EA}", // nf-md-spider
-        (Current::Agent, IconMode::Unicode) => "✳",
+        (Current::Agent, IconMode::Unicode) => "A",
         (Current::Agent, IconMode::Ascii) => "*",
         (Current::Plan, IconMode::Nerd) => "\u{F0131}", // nf-md-clipboard_check
-        (Current::Plan, IconMode::Unicode) => "≡",
-        (Current::Plan, IconMode::Ascii) => "P",
+        (Current::Plan, IconMode::Unicode | IconMode::Ascii) => "P",
         (_, IconMode::Nerd) => "\u{F06A9}", // nf-md-robot (the run tabs')
-        (_, IconMode::Unicode) => "◉",
+        (_, IconMode::Unicode) => "R",
         (_, IconMode::Ascii) => "@",
     }
 }
@@ -676,7 +684,7 @@ mod tests {
         let mut tabs = Tabs::new();
         tabs.set_current(Current::File(dir.path().join("a.txt")));
         let row = strip(&mut tabs, &edit, 40, IconMode::Unicode);
-        assert!(row.starts_with(" ✳ Agent ▤ a.txt"), "{row:?}");
+        assert!(row.starts_with(" A Agent F a.txt"), "{row:?}");
         assert!(row.contains("a.txt ×"), "{row:?}");
         let hits = tabs.hits().to_vec();
         assert!(hits.contains(&(Rect::new(0, 0, 8, 1), Hit::Select(0))), "{hits:?}");
@@ -690,11 +698,32 @@ mod tests {
     }
 
     #[test]
+    fn the_cross_is_drawn_in_the_text_colour_bold_not_dim() {
+        let (dir, edit) = views(&["a.txt"], &["a.txt"]);
+        let mut tabs = Tabs::new();
+        tabs.set_current(Current::File(dir.path().join("a.txt")));
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        tabs.render(area, &mut buf, &theme, IconMode::Unicode, &edit);
+        let x = (0..40)
+            .find(|&x| buf[(x, 0)].symbol() == "×")
+            .expect("the cross is drawn");
+        let cell = &buf[(x, 0)];
+        assert_eq!(
+            cell.fg,
+            theme.fg(Token::Text).fg.unwrap_or(Color::Reset),
+            "the cross uses the text colour"
+        );
+        assert!(cell.modifier.contains(Modifier::BOLD), "the cross is bold");
+    }
+
+    #[test]
     fn the_agent_alone_draws_its_tab_and_no_cross() {
         let (_dir, edit) = views(&[], &[]);
         let mut tabs = Tabs::new();
         let row = strip(&mut tabs, &edit, 30, IconMode::Unicode);
-        assert!(row.starts_with(" ✳ Agent"), "{row:?}");
+        assert!(row.starts_with(" A Agent"), "{row:?}");
         assert!(!row.contains('×'), "{row:?}");
     }
 
@@ -703,10 +732,10 @@ mod tests {
     fn the_agent_tab_is_a_spider_and_the_run_tabs_keep_the_robot() {
         let run = Current::Run("run-1".into());
         assert_eq!(glyph(&Current::Agent, IconMode::Nerd), "\u{F11EA}");
-        assert_eq!(glyph(&Current::Agent, IconMode::Unicode), "✳");
+        assert_eq!(glyph(&Current::Agent, IconMode::Unicode), "A");
         assert_eq!(glyph(&Current::Agent, IconMode::Ascii), "*");
         assert_eq!(glyph(&run, IconMode::Nerd), "\u{F06A9}");
-        assert_eq!(glyph(&run, IconMode::Unicode), "◉");
+        assert_eq!(glyph(&run, IconMode::Unicode), "R");
         assert_eq!(glyph(&run, IconMode::Ascii), "@");
         for mode in [IconMode::Nerd, IconMode::Unicode] {
             assert_eq!(glyph(&Current::Agent, mode).width(), 1, "{mode:?} is one cell");
@@ -758,11 +787,11 @@ mod tests {
         // Narrower: the labels are cut with an `…`, and a cut label still starts where the tab does.
         let cut = at(&mut tabs, &edit, 40);
         assert!(cut.contains('…'), "{cut:?}");
-        assert!(cut.contains("✳ Agent"), "{cut:?}");
+        assert!(cut.contains("A Agent"), "{cut:?}");
         // Very narrow: icons only.
         let icons = at(&mut tabs, &edit, 10);
         assert!(!icons.contains("Agent"), "{icons:?}");
-        assert!(icons.starts_with(" ✳"), "{icons:?}");
+        assert!(icons.starts_with(" A"), "{icons:?}");
         // No width at all, and no height either: nothing is drawn and nothing panics.
         assert_eq!(at(&mut tabs, &edit, 0), "");
         let area = Rect::new(0, 0, 20, 0);
@@ -780,7 +809,7 @@ mod tests {
         assert_eq!(glyph(&Current::Agent, IconMode::Nerd), "\u{F11EA}");
         assert_eq!(glyph(&Current::Run("r".into()), IconMode::Nerd), "\u{F06A9}");
         assert_eq!(glyph(&file, IconMode::Nerd), "\u{F0219}");
-        assert_eq!(glyph(&file, IconMode::Unicode), "▤");
+        assert_eq!(glyph(&file, IconMode::Unicode), "F");
         assert_eq!(glyph(&Current::Agent, IconMode::Ascii), "*");
         assert!(glyph(&file, IconMode::Ascii).is_ascii());
     }
@@ -803,7 +832,7 @@ mod tests {
         assert_eq!(buf[(1, 0)].fg, theme.color(Token::Muted));
         // The file's tab starts at column 8: its icon is in the accent on the main view's background (no fill), its
         // name bold and bright.
-        assert_eq!(buf[(9, 0)].symbol(), "▤");
+        assert_eq!(buf[(9, 0)].symbol(), "F");
         assert_eq!(
             buf[(9, 0)].bg,
             Color::Reset,
@@ -833,7 +862,7 @@ mod tests {
         tabs.render(area, &mut buf, &Theme::default(), IconMode::Unicode, &edit);
         let theme = Theme::default();
         let dots: Vec<Color> = (0..120)
-            .filter(|&x| buf[(x, 0)].symbol() == "●")
+            .filter(|&x| buf[(x, 0)].symbol() == "•")
             .map(|x| buf[(x, 0)].fg)
             .collect();
         assert_eq!(
@@ -846,7 +875,7 @@ mod tests {
             "running, done and failed; the queued run has no dot"
         );
         let row: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(row.contains("run running ●"), "{row:?}");
+        assert!(row.contains("run running •"), "{row:?}");
     }
 
     /// The Agent, a file and two runs at 40, 80 and 120 columns, in the Unicode and Nerd sets: with the run tab on show,

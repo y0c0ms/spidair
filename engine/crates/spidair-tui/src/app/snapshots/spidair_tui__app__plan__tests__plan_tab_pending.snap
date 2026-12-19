@@ -2,7 +2,7 @@
 source: crates/spidair-tui/src/app/plan.rs
 expression: "screen_of(&mut app, 100, 30)"
 ---
- ✳ Agent ≡ Plan
+ A Agent P Plan
 awaiting your decision
 
  Migrate the store

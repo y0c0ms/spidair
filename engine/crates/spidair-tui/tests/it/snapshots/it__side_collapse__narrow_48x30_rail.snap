@@ -3,14 +3,15 @@ source: crates/spidair-tui/tests/it/side_collapse.rs
 expression: rail
 ---
                                              ║«
- chat text                                   ║◉2
-                                             ║◇
-                                             ║▤
-                                             ║⑂
-                                             ║✎
-                                             ║☐
-                                             ║❯2
-                                             ║✉
+ chat text                                   ║A2
+                                             ║D
+                                             ║F
+                                             ║G
+                                             ║N
+                                             ║T
+                                             ║J2
+                                             ║I
+                                             ║C
                                              ║
                                              ║
                                              ║
@@ -28,7 +29,6 @@ expression: rail
                                              ║
                                              ║
                                              ║
-                                             ║
-╭─ no-model › ⌂  › $0.000 ─────────────────────╮
+╭─ no-model | /  | $0.000 ─────────────────────╮
 │                                              │
-╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────╯
+╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────╯

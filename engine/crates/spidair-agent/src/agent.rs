@@ -53,6 +53,11 @@ pub(crate) struct State {
     pub(crate) usage_from: usize,
     /// Awaited before a run's first model request (see [`Agent::set_request_barrier`]).
     pub(crate) request_barrier: Option<RequestBarrier>,
+    /// The request effort of the session: the level every request sends (`thinking`, `output_config.effort`), so the
+    /// cached prefix does not move with the chosen level. The first request fixes it, and so does the first request after
+    /// a compaction; `None` until then. The chosen level (`cfg.thinking`) is the user's: a lifecycle hook may map the
+    /// level the requests send, and that mapped level is the one stored here.
+    pub(crate) request_thinking: Option<ThinkingLevel>,
 }
 
 impl State {
@@ -160,6 +165,7 @@ impl Agent {
             overflow_retried: false,
             usage_from: 0,
             request_barrier: None,
+            request_thinking: None,
         };
         Self {
             inner: Arc::new(Inner {
@@ -552,11 +558,25 @@ impl Agent {
         Some((result.tool_call_id.clone(), result.details.clone()))
     }
 
-    /// Replaces the conversation (session switch, compaction); jobs and queues are kept.
+    /// Replaces the conversation (session switch, compaction); jobs and queues are kept. The request effort is fixed
+    /// again by the next request (see [`Agent::set_request_thinking`]).
     pub fn replace_messages(&self, messages: Vec<Message>) {
         let mut st = self.lock();
         st.messages = messages;
         st.usage_from = 0;
+        st.request_thinking = None;
+    }
+
+    /// The request effort of the session, `None` until its first request or after a compaction (see
+    /// `State::request_thinking`).
+    pub fn request_thinking(&self) -> Option<ThinkingLevel> {
+        self.lock().request_thinking
+    }
+
+    /// Sets the request effort of a resumed conversation: the one its last request sent (see
+    /// `fixed_request_thinking`), so the resumed requests keep the cached prefix.
+    pub fn set_request_thinking(&self, level: Option<ThinkingLevel>) {
+        self.lock().request_thinking = level;
     }
 
     /// Replaces the messages with a compaction's. Its messages (the summary and the kept ones) carry usage from before the
@@ -694,11 +714,18 @@ impl Agent {
     /// the new one (the two separate setters can pair the new provider with the old model).
     pub fn set_selection(&self, provider: Arc<dyn Provider>, model: Model) {
         let mut st = self.lock();
+        // The request effort is fixed in the cached prompt of one model: another model starts its own cache, so the next
+        // request fixes the effort again.
+        if st.cfg.model.provider != model.provider || st.cfg.model.id != model.id {
+            st.request_thinking = None;
+        }
         st.cfg.provider = provider;
         st.cfg.model = model;
     }
 
-    /// Uses `thinking` from the next request on.
+    /// Sets the chosen thinking level. It does not change the request effort: a model that cannot change its effort
+    /// mid-session refuses the change or asks first (see `spidair_rpc::fixed_effort_refusal`), and the effort changes at
+    /// the next compaction (see [`Agent::request_thinking`]).
     pub fn set_thinking(&self, thinking: ThinkingLevel) {
         self.lock().cfg.thinking = thinking;
     }

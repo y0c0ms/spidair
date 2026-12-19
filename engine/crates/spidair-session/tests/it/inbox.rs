@@ -438,6 +438,21 @@ fn progress_is_recorded_and_unread_until_seen() {
     assert!(s.mark_done(&p.id.clone()).is_err(), "progress is seen, not done");
 }
 
+/// A question the guard could not put to the operator is an unanswered Question of the session's own agent, with no run.
+#[test]
+fn a_guard_question_in_away_mode_is_an_unanswered_question() {
+    let (mut s, _) = fresh("inbox-guard-question");
+    s.record_question("The command guard blocked `dd if=x of=/dev/sda` (dd.device-write). Nobody could answer.".into())
+        .unwrap();
+    let questions = s.inbox_items(Some(ItemKind::Question)).unwrap();
+    let [InboxItem::Question(q)] = questions.as_slice() else {
+        panic!("one question: {questions:?}")
+    };
+    assert!(q.text.contains("dd.device-write"), "{}", q.text);
+    assert!(q.run.is_none() && q.answer.is_none() && !q.done);
+    assert_eq!(s.inbox_counts().unwrap().questions, 1);
+}
+
 #[test]
 fn a_question_answered_in_the_dialog_is_recorded_done() {
     let (mut s, _) = fresh("inbox-dialog");

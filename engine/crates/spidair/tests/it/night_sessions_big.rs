@@ -11,15 +11,17 @@
     reason = "test helpers: a failure should fail the test loudly"
 )]
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use spidair_session::Session;
+use spidair_session::{Entry, MessageEntry};
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_testkit::request_shape;
-use spidair_types::ids::now_ms;
-use spidair_types::{AssistantMessage, ContentBlock, Message, StopReason, TextContent, UserMessage};
+use spidair_types::ids::{new_entry_id_unique, now_iso, now_ms};
+use spidair_types::{AssistantMessage, ContentBlock, Extra, Message, StopReason, TextContent, UserMessage};
 
 use crate::interactive_pty::{Harness, MODEL, binary, user_texts};
 use crate::night_sessions_kill::{request_with, the_session_file};
@@ -31,18 +33,29 @@ const WALL_BUDGET: Duration = Duration::from_secs(60);
 /// Peak resident memory of the resume, in kB (a 16 MB session should not need more).
 const RSS_BUDGET_KB: u64 = 1_000_000;
 
-/// Appends prompts and answers to the session at `path` until it has [`ENTRIES`] entries.
-fn grow(path: &Path) {
-    let mut session = Session::open(path).expect("the seeded session opens");
+/// Appends prompts and answers to the session at `path` until it has [`ENTRIES`] entries. The lines are written straight
+/// to the file, each one serialised as a session entry is (`Entry::Message`), not through `Session::append_message`: that
+/// append takes the lock and rescans the file per entry, which took 33 s under coverage and is not what this test
+/// measures. The resume below reads the file through `Session::open`, the path a session takes in use.
+fn write_entries(path: &Path) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut parent = text.lines().last().map(|line| {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        entry["id"].as_str().unwrap().to_owned()
+    });
+    let mut ids: std::collections::HashSet<String> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut lines = String::new();
     for i in 0..ENTRIES / 2 {
-        session
-            .append_message(Message::User(UserMessage {
+        let messages = [
+            Message::User(UserMessage {
                 timestamp: now_ms(),
                 ..UserMessage::new(format!("entry {}: a prompt", i * 2))
-            }))
-            .expect("a prompt");
-        session
-            .append_message(Message::Assistant(AssistantMessage {
+            }),
+            Message::Assistant(AssistantMessage {
                 content: vec![ContentBlock::Text(TextContent {
                     text: format!("reply {}: an answer of a few words", i * 2 + 1),
                     ..TextContent::default()
@@ -52,9 +65,29 @@ fn grow(path: &Path) {
                 stop_reason: StopReason::Stop,
                 timestamp: now_ms(),
                 ..AssistantMessage::default()
-            }))
-            .expect("an answer");
+            }),
+        ];
+        for message in messages {
+            let id = new_entry_id_unique(|id| ids.contains(id));
+            let entry = Entry::Message(MessageEntry {
+                id: id.clone(),
+                parent_id: parent.take(),
+                timestamp: now_iso(),
+                message,
+                extra: Extra::new(),
+            });
+            lines.push_str(&serde_json::to_string(&entry).unwrap());
+            lines.push('\n');
+            ids.insert(id.clone());
+            parent = Some(id);
+        }
     }
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
 }
 
 #[test]
@@ -69,9 +102,9 @@ fn a_fifty_thousand_entry_session_resumes_in_print_mode_within_budget() {
     seed.wait_for("seeded answer");
     seed.quit();
     let file = the_session_file(&h.agent);
-    let grown = Instant::now();
-    grow(&file);
-    println!("grew {} entries in {:?}", ENTRIES, grown.elapsed());
+    let written = Instant::now();
+    write_entries(&file);
+    println!("wrote {} entries in {:?}", ENTRIES, written.elapsed());
     let bytes = std::fs::metadata(&file).unwrap().len();
     assert!(bytes > 10_000_000, "a session worth measuring: {bytes} bytes");
 

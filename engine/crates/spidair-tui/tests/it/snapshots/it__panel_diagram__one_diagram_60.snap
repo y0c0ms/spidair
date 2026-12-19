@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-║  ◇ Diagrams  1/1                          ◇ Diagrams    »
+║  D Diagrams  1/1                            Diagrams    »
 ║ ──────────────────────────────────────────────────────────
 ║                     ╭─────────────╮
 ║                     (  Start run  )
@@ -15,4 +15,4 @@ expression: screen(&rows)
 ║                             │
 ║ ←/→ other diagrams · enter full screen
 ║ ──────────────────────────────────────────────────────────
-║ alt+0 focus · alt+1-9 tabs · alt+\ hide
+║ alt+0 settings · alt+1-9 tabs · alt+\ hide

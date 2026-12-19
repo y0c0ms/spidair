@@ -4,36 +4,36 @@ expression: out
 ---
 
 
- ❯ Look at this
- [image: image/png, 34 KB]
+ │ Look at this
+ │ [image: image/png, 34 KB]
 
 
- ● edit  src/lib.rs  +1 -1
+ • edit  src/lib.rs  +1 -1
   1 fn a() {
  ▌2     old();
  ▌2     new();
   3 }
 
- ╭─ ⠋ bash  $ make ────────────────────────────────────────────────────────────╮
+ ╭─ ▀ bash  $ make ────────────────────────────────────────────────────────────╮
  │ compiling                                                                   │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
- ● read  a.txt:10-14
- ✗ ENOENT: a.txt
+ • read  a.txt:10-14
+ × ENOENT: a.txt
 
- ⠋ grep  "todo"
+ ▀ grep  "todo"
 
  · job job-7 started: make
 
- ● job job-7 failed
- ✗ make: *** [all] Error 2
+ • job job-7 failed
+ × make: *** [all] Error 2
 
- ✗ Error: overloaded
+ × Error: overloaded
 
- ✗ Operation aborted
+ × Operation aborted
 
- ╭─ ● bash  $ ls ──────────────────────────────────────────────────────────────╮
- │ ✗ a                                                                         │
+ ╭─ • bash  $ ls ──────────────────────────────────────────────────────────────╮
+ │ × a                                                                         │
  │ b                                                                           │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 

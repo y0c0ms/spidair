@@ -2,7 +2,7 @@
 source: crates/spidair-tui/src/panel/side/agents.rs
 expression: "joined(&screen(&mut p, 36, 8))"
 ---
-║  1·◉ Agents                  ◉  » 
+║  1·A Agents                  A  » 
 ║ ──────────────────────────────────
 ║ no subagents yet · a run appears …
 ║                                   

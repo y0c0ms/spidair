@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -24,7 +25,7 @@ use spidair_approve::{Approver, AskBridge};
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_plan::PlanMode;
-use spidair_provider::{model_switch_warning, thinking_switch_warning};
+use spidair_provider::model_switch_warning;
 use spidair_rpc::Host;
 
 use crate::SideViewsFn;
@@ -34,13 +35,13 @@ use crate::signals;
 use spidair_subagents::runner::Runner;
 use spidair_subagents::tool::SubagentTool;
 use spidair_todo::TodoStore;
-use spidair_tui::app::{App, AppCommand, PlanLink, UiRequest, approval_bridge, plan_link};
+use spidair_tui::app::{App, AppCommand, LoadScreen, PlanLink, UiRequest, approval_bridge, plan_link};
 use spidair_tui::commands::{CommandData, ModelInfo, ModelRefresh, SwarmMode};
 use spidair_tui::footer::FooterData;
 use spidair_tui::keys::Keymap;
 use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_tui::run_panel::show_until_stopped;
-use spidair_tui::settings::SaveKey;
+use spidair_tui::settings::{SaveKey, SessionKey};
 use spidair_tui::theme::Theme;
 use spidair_tui::widgets::Level;
 use spidair_types::{Error, InputModality, Result, ThinkingLevel, Tool, UserMessage};
@@ -51,11 +52,12 @@ use crate::approval_forward;
 use crate::approve;
 use crate::args::Args;
 use crate::cache_notice;
+use crate::cmd_auto_compact::user_settings_path;
 use crate::cmd_io;
 use crate::cmd_login;
 use crate::cmd_session::{self, Branch};
 use crate::compact_host::{SharedSession, lock};
-use crate::settings_rows;
+use crate::settings_rows::{self, SessionValues};
 
 use crate::edit_baseline::EditBaselineHook;
 use crate::ext_screen::Ext;
@@ -63,25 +65,27 @@ use crate::footer_data;
 use crate::panel_host;
 use crate::prompt;
 use crate::rpc_host::RpcHost;
-use crate::setup::{Built, build_with, cache_options, long_cache_retention, register_llama_swap};
+use crate::setup::{self, Built, build_with, cache_options, long_cache_retention, register_llama_swap};
 use crate::subagents::{append_log, child_hook, on_screen, serve_session, subagent_runner, subagent_settings_found};
 use crate::swarm_tool;
 use crate::usage_host;
 use crate::welcome_recent::{self, welcome_info};
 use crate::wiring::{BudgetLink, Links};
+use spidair_session::with_load_progress;
 
 mod cache_idle;
 mod capability;
 mod favorites;
 mod feed;
 mod folder;
-mod icon_mode;
+pub(crate) mod icon_mode;
 mod images;
 mod import_panel;
-mod inbox_host;
+pub(crate) mod inbox_host;
 mod jobs_host;
 mod loop_host;
 pub(crate) mod model_info;
+mod predicted_bust;
 mod prompts;
 mod relay;
 mod restart_host;
@@ -134,6 +138,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let env = Env::process();
     let mut config = Config::load(AgentDir::locate()?, env.clone())?;
     config.set_profile(args.profile.clone());
+    // The loading frame comes before anything else that takes time: the first frame does not wait for the models or
+    // the session (see `loading_screen`).
+    let loading = loading_screen(args, &config, &cwd);
     config.discover_models().await;
     register_llama_swap(&mut config, &env).await;
     crate::external_host::register_external(&mut config, &env).await;
@@ -147,15 +154,12 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     // The plan approver goes to `propose_plan` now; the app that answers it is built on the UI thread below.
     let (plan_ui, link) = plan_link();
     let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
-    // The catalogue the `subagent` tool checks a child's model against, shared with the host: the start's own fetch (or
-    // Ctrl+R) replaces it under the tool, so the pty path judges by the list the panel shows.
-    let catalogue = spidair_subagents::tool::catalogue(config.available().into_iter().cloned().collect());
     // The approval questions go to the app's dialog (the same UI channel the extensions use, made here). The subagent tool
     // asks on it too, so the channel and the bridge exist before the tools are built.
     let (ui_tx, ui_rx) = unbounded_channel();
     let approval = approval_bridge(ui_tx.clone());
     let (runner, mut tools, problems, mcp_bundles) =
-        runner_and_tools(&config, &env, &cwd, &approver, &budget, &catalogue, &approval).await;
+        runner_and_tools(&config, &env, &cwd, &approver, &budget, &approval).await;
     // The restart tool and the state the hand-over shares: the handle is filled once the agent, the run registry and
     // the session exist, and the tool rides the lazy `restart_engine` bundle (only this TUI registers it).
     let restart = Arc::new(crate::restart::Handle::default());
@@ -204,23 +208,25 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             todo,
         },
         host,
-    ) = build_hosted(
-        args,
-        &config,
-        &cwd,
-        tools,
-        approver,
-        extra,
-        Links {
-            plan_approver: Some(plan_ui),
-            budget: budget.clone(),
-            approval: Some(Arc::clone(&approval)),
-            bust: bust.clone(),
-            cache_stats: cache_stats.clone(),
-            edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
-            notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
-        },
-    )?;
+    ) = while_loading(loading.as_ref(), || {
+        build_hosted(
+            args,
+            &config,
+            &cwd,
+            tools,
+            approver,
+            extra,
+            Links {
+                plan_approver: Some(plan_ui),
+                budget: budget.clone(),
+                approval: Some(Arc::clone(&approval)),
+                bust: bust.clone(),
+                cache_stats: cache_stats.clone(),
+                edit_baselines: Some(Arc::clone(&edit_hook) as Arc<dyn ToolHook>),
+                notify: Some(notice_notifier(ui_tx.clone(), Level::Info)),
+            },
+        )
+    })?;
     let _ = bust_agent.set(agent.clone());
     host.set_todo_store(todo.clone());
     if let Some(session) = &session {
@@ -253,14 +259,21 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     if let Some(shared) = &session
         && !messages.is_empty()
     {
-        cmd_session::replay_session(shared, &ui_tx);
+        while_loading(loading.as_ref(), || cmd_session::replay_session(shared, &ui_tx));
     }
+    // The loading frame ends here: the terminal is the app's from the next line on.
+    drop(loading);
     // A restart hands this session the state of the engine that started it (away mode with its events, the approval
     // mode): give it back before the session start, so the first frame and the continuation run are what the operator
     // left. An ordinary start of the session restores nothing.
     crate::restart::restore_carried_state(&ext, &agent);
     ui_tx.send(UiRequest::SetFooterData(Box::new(footer.clone()))).ok();
-    report_problems(&ui_tx, config.dir().path(), &problems);
+    let (theme, theme_problem) = start_theme(config.dir().path());
+    report_problems(
+        &ui_tx,
+        config.dir().path(),
+        &theme_problem.into_iter().chain(problems).collect::<Vec<String>>(),
+    );
     show_startup_notices(&ui_tx, spidair_types::take_startup_notices());
     if let Some(text) = &args.folder_notice {
         ui_tx
@@ -279,8 +292,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     }
 
     let leads = session.as_ref().is_some_and(|s| lock(s).leads_mode());
+    let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
     runner.swarm_leads().store(leads, Ordering::SeqCst);
-    serve_session(Some(&runner), session.as_ref(), &agent);
+    serve_session(Some(&runner), session.as_ref(), &agent, Some(&ui_tx));
     let scope = scope::initial(&config.settings().enabled_models, &config.available());
     let state = Arc::new(Mutex::new(Shared {
         footer,
@@ -294,9 +308,12 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let controls = Controls {
         agent: agent.clone(),
         host: Arc::new(
-            RpcHost::new(Arc::clone(&config), Arc::clone(&usage), &env, &cwd)
-                .with_catalogue(&catalogue)
-                .with_cache(cache_options(config.dir().path(), cache_stats.clone(), bust.clone())),
+            RpcHost::new(Arc::clone(&config), Arc::clone(&usage), &env, &cwd).with_cache(cache_options(
+                config.dir().path(),
+                session_long,
+                cache_stats.clone(),
+                bust.clone(),
+            )),
         ),
         ui: ui_tx.clone(),
         approver: controls_approver,
@@ -319,7 +336,6 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         restart,
         todo,
         runner: Some(Arc::clone(&runner)),
-        cache_stats: cache_stats.clone(),
     };
     controls.refresh_commands();
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
@@ -381,6 +397,13 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     crate::local_state::watch(ui_tx.clone(), agent.clone(), &env);
     // A dev build behind main says so once (off the hot path: a background git read, see `behind_main`).
     crate::behind_main::watch(ui_tx.clone(), &env);
+    // The Jobs tab's shell: the program `jobs.shell` names when it exists, else the detected default, said once.
+    let shell_settings =
+        cmd_io::read_settings(&config.dir().path().join("settings.json")).unwrap_or_else(|_| json!({}));
+    let shell = crate::jobs_shell::startup(&shell_settings, env.get("SPIDAIR_SHELL").as_deref());
+    if let Some(text) = spidair_tui::panel::side::jobs::shell_detect::missing_notice(&shell) {
+        ui_tx.send(UiRequest::Notice { text }).ok();
+    }
 
     let keys_file = config.dir().path().join("keybindings.json");
     let welcome = welcome_info(&agent.config().model);
@@ -408,8 +431,9 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     }
     let ui = App::run(
         move || {
-            let app = ui_app(&keys_file, plan, link, icons, &config, &cwd)
+            let app = ui_app(&keys_file, plan, link, icons, theme, &config, &cwd)
                 .with_session_cwd(cwd.clone())
+                .with_jobs_shell(shell.program.clone())
                 .with_edit_baselines(baselines.clone())
                 .with_boot_animation(boot)
                 .with_welcome_info(welcome);
@@ -459,8 +483,22 @@ fn follow_context_edit(footer: &mut FooterData, session: Option<&SharedSession>)
 
 /// The UI's app: the plan mode of the agent, and Pi's key defaults with the user's `keybindings.json` applied (read
 /// here, on the UI thread), and the `paste-file` settings of the session of `cwd`.
-fn ui_app(keys_file: &Path, plan: PlanMode, link: PlanLink, icons: IconMode, config: &Config, cwd: &Path) -> App {
-    let mut app = crate::paste_file_host::apply(App::new(Theme::default()).with_plan_mode(plan, link), config, cwd);
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the UI's app is built from the keys, the plan, the icons, the theme and the session's folder"
+)]
+fn ui_app(
+    keys_file: &Path,
+    plan: PlanMode,
+    link: PlanLink,
+    icons: IconMode,
+    theme: Theme,
+    config: &Config,
+    cwd: &Path,
+) -> App {
+    let themes = config.dir().path().join(spidair_tui::theme::USER_THEMES_DIR);
+    let app = App::new(theme).with_themes_dir(themes).with_plan_mode(plan, link);
+    let mut app = crate::paste_file_host::apply(app, config, cwd);
     app.set_icon_mode(icons);
     app.set_keybindings(Keymap::load(keys_file), Instant::now());
     app
@@ -469,17 +507,12 @@ fn ui_app(keys_file: &Path, plan: PlanMode, link: PlanLink, icons: IconMode, con
 /// The agent's runner and the tools it offers at the top level: `subagent` when the depth allows it, and the MCP tools.
 /// This process is the top-level session (children run in rpc mode), so it has no supervisor to contact. The problems
 /// of the agent definitions come back for [`report_problems`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the subagent tools' parts: the config and the process's folder and budget, the approver and its question, the catalogue"
-)]
 async fn runner_and_tools(
-    config: &Config,
+    config: &Arc<Config>,
     env: &Env,
     cwd: &Path,
     approver: &Arc<Approver>,
     budget: &BudgetLink,
-    catalogue: &spidair_subagents::tool::Catalogue,
     approval: &Arc<dyn AskBridge>,
 ) -> (
     Arc<Runner>,
@@ -508,7 +541,7 @@ async fn runner_and_tools(
     runner.track_commitments(&budget.commitments());
     let mut tools: Vec<Arc<dyn Tool>> = if subagent {
         let tool = SubagentTool::with_budget(Arc::clone(&runner), budget.remaining())
-            .with_catalogue(catalogue)
+            .with_model_reader(crate::subagents::model_reader(config))
             .with_model_approval(crate::subagents::model_approval(approver, Some(Arc::clone(approval))));
         let mut offered: Vec<Arc<dyn Tool>> = vec![Arc::new(tool)];
         // The state of the runs of this session (Node's `swarm_status`), as `subagent_tools` offers it in the other
@@ -547,6 +580,24 @@ fn show_startup_notices(ui: &UnboundedSender<UiRequest>, notices: Vec<String>) {
             level: Level::Warning,
         })
         .ok();
+    }
+}
+
+/// The theme `settings.json` names (`theme`), from the built-ins or the agent's themes folder. Absent, it is the default;
+/// a name that does not load is the default too, and the reason is the notice.
+fn start_theme(agent_dir: &Path) -> (Theme, Option<String>) {
+    let name = cmd_io::read_settings(&agent_dir.join("settings.json"))
+        .ok()
+        .and_then(|settings| settings.get("theme").and_then(Value::as_str).map(str::to_owned));
+    let Some(name) = name else {
+        return (Theme::default(), None);
+    };
+    match spidair_tui::theme::named(&name, &agent_dir.join(spidair_tui::theme::USER_THEMES_DIR)) {
+        Ok(theme) => (theme, None),
+        Err(e) => (
+            Theme::default(),
+            Some(format!("theme {name} does not load: {e}; the default theme is used")),
+        ),
     }
 }
 
@@ -621,8 +672,6 @@ pub(crate) struct Controls {
     todo: TodoStore,
     /// The subagent runner the Jobs tab stops and replies to; `None` where no runs are started (tests).
     runner: Option<Arc<Runner>>,
-    /// The run's prompt-cache stats: the tools and system prompt a thinking change keeps cached (see `set_thinking`).
-    cache_stats: spidair_provider::CacheStats,
 }
 
 impl Controls {
@@ -796,7 +845,7 @@ impl Controls {
                         Level::Error,
                     ),
                 }
-                let long_retention = long_cache_retention(&self.agent_dir);
+                let long_retention = self.long_retention();
                 self.warn_cache_switch(|tokens| model_switch_warning(&from, &model, tokens, long_retention));
             }
             Err(message) => self.notify(message, Level::Error),
@@ -804,13 +853,37 @@ impl Controls {
         self.refresh_commands();
     }
 
-    /// `/settings` panel: saves one setting where its row says (settings.json, or web-search.json for a search
-    /// provider), says when it takes effect, and sends the rows again.
-    fn save_setting(&self, save: &SaveKey, value: &Value) {
+    /// The Settings tab: saves one setting where its row says (settings.json, web-search.json for a search provider, or
+    /// the session), says when it takes effect, and sends the rows again.
+    async fn save_setting(&self, save: &SaveKey, value: &Value) {
         let result = match save {
             SaveKey::Setting { path } => cmd_io::save_setting(&self.agent_dir, path, value.clone()),
+            SaveKey::UserSetting { path } => {
+                let saved = cmd_io::save_setting_in(&user_settings_path(&Env::process()), path, value.clone());
+                if saved.is_ok() {
+                    self.send_icon_mode();
+                }
+                saved
+            }
             SaveKey::SearchProvider { id } => {
                 spidair_search::set_provider_enabled(&self.agent_dir, id, value.as_bool().unwrap_or(false)).map(|_| ())
+            }
+            SaveKey::Session {
+                key: SessionKey::CacheRetention,
+            } => self.save_cache_retention(value),
+            // The thinking level is `/thinking`'s own change: it clamps, records, shows the footer and the cache warning,
+            // and says so itself.
+            SaveKey::Session {
+                key: SessionKey::Thinking,
+            } => {
+                match value.as_str().and_then(|text| text.parse::<ThinkingLevel>().ok()) {
+                    Some(level) => self.set_thinking(level).await,
+                    None => self.notify(
+                        format!("Settings not saved: {value} is not a thinking level"),
+                        Level::Error,
+                    ),
+                }
+                return self.refresh_commands();
             }
         };
         match result {
@@ -884,11 +957,49 @@ impl Controls {
         });
     }
 
-    /// `/thinking`: the level, clamped to the model as the rpc command does, then the footer. A change is recorded in
-    /// the session (`thinking_level_change`), which is what a resume reads back.
-    fn set_thinking(&self, level: ThinkingLevel) {
+    /// `/thinking`: the chosen level, clamped to the model as the rpc command does, then the footer. A change is recorded
+    /// in the session (`thinking_level_change`), which is what a resume reads back. A change the cached requests cannot
+    /// take is refused and changes nothing. On a model without a cache-safe switch a change that re-reads the cached
+    /// prompt is put to the operator first (see `predicted_bust`): switch now, compact and then switch, or keep the level.
+    async fn set_thinking(&self, level: ThinkingLevel) {
+        let target = match spidair_rpc::checked_thinking(&self.agent, level) {
+            Ok(target) => target,
+            Err(refusal) => {
+                self.notify(refusal, Level::Error);
+                return;
+            }
+        };
         let before = self.agent.config().thinking;
-        let applied = spidair_rpc::set_thinking(&self.agent, level);
+        let mut switch_now = false;
+        if predicted_bust::level_change_asks(
+            &self.agent.config().model,
+            self.agent.request_thinking().is_some(),
+            target != before,
+        ) {
+            match predicted_bust::ask_level(self, target.as_str()).await {
+                // Switch now: the next request sends the level, and re-reads the prompt.
+                Some(0) => switch_now = true,
+                // Compact, then switch: the level rides on the compaction's rewrite.
+                Some(1) if self.compact().await => {}
+                Some(1) => return,
+                _ => {
+                    self.notify(format!("Thinking level: {} (kept)", before.as_str()), Level::Info);
+                    return;
+                }
+            }
+        }
+        let applied = match spidair_rpc::set_thinking(&self.agent, target) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                self.notify(refusal, Level::Error);
+                return;
+            }
+        };
+        if switch_now {
+            // The next request sends the level as its fixed effort. The on/off state of the session is kept: it is what the
+            // refusal reads (`Agent::request_thinking`), and a change to or from off was refused before the question.
+            self.agent.set_request_thinking(Some(applied));
+        }
         let recorded = match &self.session {
             Some(session) if applied != before => lock(session)
                 .append_thinking_level_change(applied)
@@ -898,8 +1009,16 @@ impl Controls {
         };
         let reasoning = self.agent.config().model.reasoning;
         self.footer(|f| f.thinking_level = reasoning.then(|| applied.as_str().to_owned()));
+        let text = if applied == before {
+            format!("Thinking level: {}", applied.as_str())
+        } else {
+            format!(
+                "Thinking level: {}. It applies from your next request.",
+                applied.as_str()
+            )
+        };
         match recorded {
-            Ok(()) => self.notify(format!("Thinking level: {}", applied.as_str()), Level::Info),
+            Ok(()) => self.notify(text, Level::Info),
             Err(e) => self.notify(
                 format!(
                     "Thinking level: {} (the session could not record it, a resume will not keep it: {e})",
@@ -908,12 +1027,23 @@ impl Controls {
                 Level::Error,
             ),
         }
-        if applied != before {
-            let (model, kept) = (self.agent.config().model, self.cache_stats.kept_tokens());
-            let long_retention = long_cache_retention(&self.agent_dir);
-            self.warn_cache_switch(|tokens| thinking_switch_warning(&model, tokens, kept, long_retention));
-        }
         self.refresh_commands();
+    }
+
+    /// The session's prompt-cache lifetime: `long` (1 h) or `short` (5 min), stored on the session file; the running
+    /// provider follows at once (see [`Controls::apply_retention`]).
+    fn save_cache_retention(&self, value: &Value) -> std::result::Result<(), String> {
+        let long = match value.as_str() {
+            Some("long") => true,
+            Some("short") => false,
+            _ => return Err(format!("{value} is not long or short")),
+        };
+        let Some(session) = &self.session else {
+            return Err("no session is open".to_owned());
+        };
+        lock(session).set_cache_retention(long).map_err(|e| e.to_string())?;
+        self.apply_retention();
+        Ok(())
     }
 
     /// `/swarm`, `/leads`: stored on the session (see `spidair_session::swarm`) and set on the runner, so the children
@@ -939,11 +1069,46 @@ impl Controls {
         self.refresh_commands();
     }
 
-    /// Sends the data `/model`, `/thinking`, `/swarm`, `/resume` and `/login` show: the models with credentials, the
-    /// model and level in use, the levels the model supports, the swarm mode, and the signed-in `/login` entries.
+    /// The prompt-cache lifetime of the main session now (`true` is 1 h): the session's own choice, else the environment
+    /// and settings.json (see `setup::long_cache_retention`).
+    fn long_retention(&self) -> bool {
+        let session = self.session.as_ref().and_then(|s| lock(s).cache_retention());
+        long_cache_retention(&self.agent_dir, session)
+    }
+
+    /// Brings the running provider to the lifetime the session uses now. The host builds its providers with the new one
+    /// from then on, and the running one is rebuilt for the same model only when the lifetime changed: a rebuild sends no
+    /// switch warning, and the conversation's prefix is the same, so the next request reads the cache as before.
+    fn apply_retention(&self) {
+        if !self.host.set_long_retention(self.long_retention()) {
+            return;
+        }
+        let model = self.agent.config().model;
+        if let Err(message) = spidair_rpc::switch_model(&self.agent, self.host.as_ref(), &model.provider, &model.id) {
+            self.notify(message, Level::Error);
+        }
+    }
+
+    /// The glyph set in force now (`icon_mode::load`: `SPIDAIR_GLYPHS`, else the saved value, else auto), sent to the screen
+    /// so a change in the Settings tab draws at once.
+    fn send_icon_mode(&self) {
+        let mode = icon_mode::load(&Env::process(), std::env::current_exe().ok().as_deref());
+        self.ui.send(UiRequest::SetIconMode(mode)).ok();
+    }
+
+    /// Sends the data `/model`, `/thinking`, `/swarm`, `/resume`, `/login` and the Settings tab show: the models with
+    /// credentials, the model and level in use, the levels the model supports, the swarm mode, the signed-in `/login`
+    /// entries, and the settings rows.
     fn refresh_commands(&self) {
         let cfg = self.agent.config();
         let scope = lock_state(&self.state).scope.clone();
+        let session = SessionValues {
+            model: format!("{}/{}", cfg.model.provider, cfg.model.id),
+            thinking: cfg.thinking,
+            levels: spidair_rpc::supported_thinking_levels(&cfg.model),
+            cache_long: self.session.as_ref().and_then(|s| lock(s).cache_retention()),
+        };
+        let icons = icon_mode::load(&Env::process(), std::env::current_exe().ok().as_deref());
         let available = self.host.available_models();
         let models = scope::panel_models(available.clone(), scope.as_deref());
         let cycle = scope::in_scope(available, scope.as_deref());
@@ -960,7 +1125,12 @@ impl Controls {
                 cmd_login::signed_in(&self.agent_dir, &crate::skills::config_path(&env), &env)
             },
             login_external: crate::external_host::login_names(),
-            settings: settings_rows::for_agent_dir(&self.agent_dir),
+            settings: settings_rows::for_agent_dir(
+                &self.agent_dir,
+                &crate::ext_cli::extensions_dir().unwrap_or_default(),
+                &session,
+                icons,
+            ),
             provider_errors: Vec::new(),
             model_sources: self.host.model_sources(),
         };
@@ -1005,7 +1175,8 @@ async fn resume_import(controls: &Controls, path: &Path, tool: &str) {
 /// Carries out one UI command; false when the user quit.
 #[expect(
     clippy::too_many_lines,
-    reason = "one arm per host command; the Inbox tab adds four to the table"
+    clippy::cognitive_complexity,
+    reason = "one arm per host command; the Inbox tab adds four to the table; the `/thinking` command and the Settings tab's thinking row each await the level question"
 )]
 async fn apply(controls: &Controls, command: AppCommand) -> bool {
     match command {
@@ -1032,14 +1203,14 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::SetModel { provider, model_id } => controls.set_model(&provider, &model_id),
         AppCommand::SetSubagentModel { provider, model_id } => controls.set_subagent_model(&provider, &model_id),
         AppCommand::RefreshModels => controls.refresh_models(Refresh::Asked),
-        AppCommand::SetThinking(level) => controls.set_thinking(level),
+        AppCommand::SetThinking(level) => controls.set_thinking(level).await,
         AppCommand::SetSwarm(mode) => controls.set_swarm(mode),
         AppCommand::Restart(path) => restart_command(controls, path).await,
         // The hand-over failed after the turn ended: this engine and this session are still here.
         AppCommand::RestartFailed(error) => restart_failed(controls, &error),
         AppCommand::Fork => cmd_session::fork(&controls.ui, controls.session.as_ref(), controls.branching()),
         AppCommand::Clone => match controls.session.as_ref() {
-            Some(session) if crate::setup::session_detached(session) => controls.save_copy().await,
+            Some(session) if setup::session_detached(session) => controls.save_copy().await,
             _ => cmd_session::clone_session(&controls.ui, controls.session.as_ref(), controls.branching()),
         },
         AppCommand::Name(name) => cmd_session::name(&controls.ui, controls.session.as_ref(), &name),
@@ -1063,13 +1234,14 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Logout(provider) => cmd_session::logout(&controls.ui, &provider),
         AppCommand::Export(path) => cmd_io::export(&controls.ui, controls.session.as_ref(), &path),
         AppCommand::Share => cmd_io::share(&controls.ui, controls.session.as_ref()),
-        AppCommand::SaveSetting { save, value } => controls.save_setting(&save, &value),
+        AppCommand::SaveSetting { save, value } => controls.save_setting(&save, &value).await,
         // The UI does these itself (see `app::run`); they never reach the host.
         AppCommand::ImportProviders(request) => import_panel::handle(controls, request),
         // Loop(_) is the host's `/loop` driver (interactive::loop_host); its arm is above.
         AppCommand::Copy
         | AppCommand::ExternalEditor
         | AppCommand::SetPanelWidth(_)
+        | AppCommand::OpenSettingsTab
         | AppCommand::OpenEditView { .. } => {}
         // The URL bar with no browser running: the view navigates to the URL itself once the feed's hello arrives.
         AppCommand::OpenBrowser(_url) => {
@@ -1171,6 +1343,35 @@ async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppC
     controls.session
 }
 
+/// Sessions smaller than this load without a loading frame: the frame would only flash.
+const LOADING_MIN_BYTES: u64 = 1 << 20;
+
+/// The loading frame of this start, when it loads a session big enough to show one (see [`LoadScreen`]). `None` when
+/// there is no terminal to draw it on.
+fn loading_screen(args: &Args, config: &Config, cwd: &Path) -> Option<Arc<Mutex<LoadScreen>>> {
+    let path = setup::session_to_load(args, config, cwd)?;
+    let size = std::fs::metadata(&path).ok()?.len();
+    if size < LOADING_MIN_BYTES {
+        return None;
+    }
+    LoadScreen::enter(size).ok().map(|screen| Arc::new(Mutex::new(screen)))
+}
+
+/// Runs `f` with the bytes it reads from the session reported to the loading frame, when there is one. Only for work
+/// on this thread: the observer is set for the thread, and `f` must not await.
+fn while_loading<T>(loading: Option<&Arc<Mutex<LoadScreen>>>, f: impl FnOnce() -> T) -> T {
+    match loading {
+        Some(screen) => {
+            let screen = Arc::clone(screen);
+            with_load_progress(
+                Rc::new(move |bytes| screen.lock().unwrap_or_else(PoisonError::into_inner).advance(bytes)),
+                f,
+            )
+        }
+        None => f(),
+    }
+}
+
 /// The agent and its session, built with the default-on and user extensions after its guard and before its user hooks
 /// (see `build_with`), and the host, for the screen's wiring.
 #[expect(
@@ -1187,6 +1388,7 @@ fn build_hosted(
     links: Links,
 ) -> Result<(Built, Arc<ExtHost>)> {
     let mut hosted = None;
+    let away = approver.away_latch();
     let built = build_with(
         args,
         config,
@@ -1196,6 +1398,7 @@ fn build_hosted(
         approver,
         |guard| {
             let host = Arc::new(ExtHost::tui_from_settings(guard, config.dir().path(), extra)?);
+            host.set_away_latch(&away);
             hosted = Some(host.clone());
             Ok((host.clone() as Arc<dyn ToolHook>, host.tools()))
         },
@@ -1307,6 +1510,27 @@ mod tests {
             }
         }
         assert!(rx.try_recv().is_err(), "no other message");
+    }
+
+    #[test]
+    fn the_saved_theme_starts_the_engine_and_an_unknown_one_falls_back_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"theme":"high-contrast"}"#).unwrap();
+        assert_eq!(
+            start_theme(dir.path()),
+            (
+                spidair_tui::theme::named("high-contrast", &dir.path().join("themes")).unwrap(),
+                None
+            )
+        );
+        std::fs::write(dir.path().join("settings.json"), r#"{"theme":"no-such-theme"}"#).unwrap();
+        let (theme, problem) = start_theme(dir.path());
+        assert_eq!(theme, Theme::default());
+        let problem = problem.unwrap_or_default();
+        assert!(
+            problem.contains("no-such-theme") && problem.contains("the default theme is used"),
+            "{problem}"
+        );
     }
 
     fn session_with_question(name: &str) -> (SharedSession, String) {
@@ -1673,7 +1897,6 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
-            cache_stats: spidair_provider::CacheStats::default(),
         };
         (controls, requests)
     }
@@ -1795,6 +2018,99 @@ mod tests {
         );
     }
 
+    /// A Settings tab's Session row for the cache lifetime, saved on the session.
+    fn session_cache_save(value: &str) -> AppCommand {
+        AppCommand::SaveSetting {
+            save: SaveKey::Session {
+                key: SessionKey::CacheRetention,
+            },
+            value: serde_json::json!(value),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_row_is_kept_on_the_session_and_writes_no_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let (controls, _ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        assert!(apply(&controls, session_cache_save("short")).await);
+        assert_eq!(lock(controls.session.as_ref().unwrap()).cache_retention(), Some(false));
+        assert!(
+            !dir.path().join("settings.json").exists(),
+            "the session row writes no settings file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_harness_row_persists_to_settings_json_and_not_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let (controls, _ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        let harness = AppCommand::SaveSetting {
+            save: SaveKey::Setting {
+                path: vec!["cache-control".into(), "retention".into()],
+            },
+            value: serde_json::json!("short"),
+        };
+        assert!(apply(&controls, harness).await);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["cache-control"]["retention"], "short");
+        assert_eq!(
+            lock(controls.session.as_ref().unwrap()).cache_retention(),
+            None,
+            "the session keeps no choice"
+        );
+    }
+
+    #[test]
+    fn a_session_cache_choice_is_the_main_sessions_lifetime_over_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"cache-control":{"retention":"long"}}"#,
+        )
+        .unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.set_cache_retention(false).unwrap();
+        let (controls, _ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+        assert!(!controls.long_retention(), "the session's 5 min beats the file's 1 h");
+    }
+
+    #[tokio::test]
+    async fn a_session_cache_choice_reaches_the_host_that_builds_the_main_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]);
+        let config = Arc::new(Config::load(AgentDir::new(dir.path()), env.clone()).unwrap());
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let (base, _ui) = controls(idle_agent(Model::default()), Vec::new());
+        let controls = Controls {
+            host: Arc::new(RpcHost::new(
+                Arc::clone(&config),
+                usage_host::service(dir.path()).unwrap(),
+                &env,
+                dir.path(),
+            )),
+            agent_dir: dir.path().to_path_buf(),
+            session: Some(Arc::new(Mutex::new(session))),
+            ..base
+        };
+        // The save stored the choice and set the host's lifetime: setting the same lifetime again changes nothing.
+        controls
+            .save_setting(
+                &SaveKey::Session {
+                    key: SessionKey::CacheRetention,
+                },
+                &serde_json::json!("short"),
+            )
+            .await;
+        assert!(
+            !controls.host.set_long_retention(false),
+            "the host builds 5 min providers now"
+        );
+        assert!(controls.host.set_long_retention(true), "and changes back when asked");
+    }
+
     #[tokio::test]
     async fn set_thinking_records_the_level_so_a_resume_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1868,7 +2184,7 @@ mod tests {
         )));
         assert!(sent.iter().any(|r| matches!(
             r,
-            UiRequest::Notify { text, .. } if text == "Thinking level: medium"
+            UiRequest::Notify { text, .. } if text.starts_with("Thinking level: medium.")
         )));
         assert!(sent.iter().any(|r| matches!(
             r,
@@ -2059,7 +2375,6 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
-            cache_stats: spidair_provider::CacheStats::default(),
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -2136,7 +2451,6 @@ mod tests {
             restart: Arc::new(crate::restart::Handle::default()),
             todo: TodoStore::new(spidair_todo::TodoState::default()),
             runner: None,
-            cache_stats: spidair_provider::CacheStats::default(),
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -2231,6 +2545,38 @@ mod tests {
             UiRequest::SetFooterData(d) if d.model.as_deref() == Some("b")
         )));
         assert_eq!(notices(&sent), [("Resumed session.".to_owned(), Level::Info)]);
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_the_request_effort_the_session_was_sent_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path()).unwrap();
+        old.append_thinking_level_change(ThinkingLevel::High).unwrap();
+        old.append_message(Message::User(UserMessage::new("alpha"))).unwrap();
+        old.append_message(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::text("answer")],
+            provider: "p".into(),
+            model: "a".into(),
+            thinking_level: Some("low".to_owned()),
+            ..AssistantMessage::default()
+        }))
+        .unwrap();
+        let old_id = old.id().to_owned();
+        let (controls, _ui, _tx, _commands) =
+            session_controls(dir.path(), Some(Session::create(dir.path(), dir.path()).unwrap()));
+
+        // The session's model is the current one, so no model switch clears the effort the session was sent with.
+        assert!(apply(&controls, AppCommand::Resume(old_id)).await);
+        assert_eq!(
+            controls.agent.config().thinking,
+            ThinkingLevel::High,
+            "the chosen level comes back"
+        );
+        assert_eq!(
+            controls.agent.request_thinking(),
+            Some(ThinkingLevel::Low),
+            "the restored level is checked against the effort of the restored requests"
+        );
     }
 
     #[tokio::test]

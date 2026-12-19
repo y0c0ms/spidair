@@ -8,6 +8,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use spidair_todo::{TodoItem, TodoState, TodoStatus};
 
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::theme::{Theme, Token};
 
 /// Most item rows drawn (Node's collapsed widget); the rest are counted on a "more" line.
@@ -16,16 +17,17 @@ const MAX_ITEMS: usize = 6;
 /// The widget key the host uses (`UiRequest::SetWidget`).
 pub const WIDGET_KEY: &str = "spidair-todo";
 
-fn glyph(status: TodoStatus) -> &'static str {
+fn glyph(status: TodoStatus, icons: IconMode) -> &'static str {
+    let g = glyphs(icons);
     match status {
-        TodoStatus::Pending => "○",
-        TodoStatus::InProgress => "◐",
-        TodoStatus::Done => "✓",
-        TodoStatus::Blocked => "⊘",
+        TodoStatus::Pending => g.pending,
+        TodoStatus::InProgress => g.in_progress,
+        TodoStatus::Done => g.done,
+        TodoStatus::Blocked => g.blocked,
     }
 }
 
-fn item_line(t: &TodoItem, theme: &Theme) -> Line<'static> {
+fn item_line(t: &TodoItem, theme: &Theme, icons: IconMode) -> Line<'static> {
     let (glyph_token, text_token) = match t.status {
         TodoStatus::Done => (Token::Success, Token::Dim),
         TodoStatus::InProgress => (Token::Accent, Token::Text),
@@ -37,7 +39,7 @@ fn item_line(t: &TodoItem, theme: &Theme) -> Line<'static> {
         text = text.add_modifier(Modifier::CROSSED_OUT);
     }
     Line::from(vec![
-        Span::styled(format!("  {} ", glyph(t.status)), theme.fg(glyph_token)),
+        Span::styled(format!("  {} ", glyph(t.status, icons)), theme.fg(glyph_token)),
         Span::styled(t.text.clone(), text),
     ])
 }
@@ -53,7 +55,7 @@ fn window(items: &[TodoItem]) -> &[TodoItem] {
 }
 
 /// The widget lines for `state`, or `None` when the list is empty (the widget is then removed).
-pub fn lines(state: &TodoState, theme: &Theme) -> Option<Vec<Line<'static>>> {
+pub fn lines(state: &TodoState, theme: &Theme, icons: IconMode) -> Option<Vec<Line<'static>>> {
     if state.items.is_empty() {
         return None;
     }
@@ -72,7 +74,7 @@ pub fn lines(state: &TodoState, theme: &Theme) -> Option<Vec<Line<'static>>> {
     }
     let mut rows = vec![Line::raw(""), Line::from(title)];
     let shown = window(&state.items);
-    rows.extend(shown.iter().map(|t| item_line(t, theme)));
+    rows.extend(shown.iter().map(|t| item_line(t, theme, icons)));
     let hidden = state.items.len() - shown.len();
     if hidden > 0 {
         rows.push(Line::styled(
@@ -86,15 +88,15 @@ pub fn lines(state: &TodoState, theme: &Theme) -> Option<Vec<Line<'static>>> {
 /// The Todo tab's lines for `state` at `width` columns, or `None` for an empty list: the title, then every item (no
 /// window, no "more" line: the tab scrolls), each word-wrapped to the width with its continuation rows indented under
 /// the item's text, so a long item stays readable in a narrow column instead of being cut at the edge.
-pub fn panel_lines(state: &TodoState, theme: &Theme, width: u16) -> Option<Vec<Line<'static>>> {
+pub fn panel_lines(state: &TodoState, theme: &Theme, width: u16, icons: IconMode) -> Option<Vec<Line<'static>>> {
     if state.items.is_empty() {
         return None;
     }
     // The title row of the widget (`Todo done/total`, plus "all done"): row 1 after the leading blank row.
-    let mut rows: Vec<Line<'static>> = lines(state, theme)?.into_iter().skip(1).take(1).collect();
+    let mut rows: Vec<Line<'static>> = lines(state, theme, icons)?.into_iter().skip(1).take(1).collect();
     let width = usize::from(width).max(8);
     for item in &state.items {
-        let line = item_line(item, theme);
+        let line = item_line(item, theme, icons);
         // The item text wraps at the width minus the 4-column glyph prefix; continuation rows get that indent.
         let mut wrapped = crate::text::wrap(&line, width.saturating_sub(INDENT).max(4)).into_iter();
         if let Some(first) = wrapped.next() {
@@ -164,7 +166,7 @@ mod tests {
             ("ask about the key", TodoStatus::Blocked),
             ("docs", TodoStatus::Pending),
         ]);
-        let rows = lines(&state, &Theme::default()).unwrap_or_default();
+        let rows = lines(&state, &Theme::default(), IconMode::Nerd).unwrap_or_default();
         assert_eq!(
             drawn(&rows),
             [
@@ -181,7 +183,7 @@ mod tests {
     #[test]
     fn done_items_are_struck_through() {
         let state = state_with(&[("a", TodoStatus::Done), ("b", TodoStatus::Pending)]);
-        let rows = lines(&state, &Theme::default()).unwrap_or_default();
+        let rows = lines(&state, &Theme::default(), IconMode::Nerd).unwrap_or_default();
         let modifier = |row: &Line<'static>, i: usize| row.spans[i].style.add_modifier.contains(Modifier::CROSSED_OUT);
         assert!(modifier(&rows[2], 1));
         assert!(!modifier(&rows[3], 1));
@@ -190,8 +192,8 @@ mod tests {
     #[test]
     fn is_none_when_the_list_is_empty_and_all_done_is_one_title_line() {
         let theme = Theme::default();
-        assert!(lines(&TodoState::default(), &theme).is_none());
-        let done = lines(&state_with(&[("a", TodoStatus::Done)]), &theme).unwrap_or_default();
+        assert!(lines(&TodoState::default(), &theme, IconMode::Nerd).is_none());
+        let done = lines(&state_with(&[("a", TodoStatus::Done)]), &theme, IconMode::Nerd).unwrap_or_default();
         assert_eq!(drawn(&done), ["", "Todo 1/1  all done"]);
     }
 
@@ -212,7 +214,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<(&str, TodoStatus)> = items.iter().map(|(t, s)| (t.as_str(), *s)).collect();
-        let rows = lines(&state_with(&refs), &Theme::default()).unwrap_or_default();
+        let rows = lines(&state_with(&refs), &Theme::default(), IconMode::Nerd).unwrap_or_default();
         assert_eq!(rows.len(), 9);
         let text = drawn(&rows);
         assert_eq!(text[1], "Todo 3/9");
@@ -234,7 +236,7 @@ mod tests {
     fn pending_list_starts_at_the_top_and_caps_at_six_items() {
         let items: Vec<(String, TodoStatus)> = (1..=9).map(|i| (format!("step {i}"), TodoStatus::Pending)).collect();
         let refs: Vec<(&str, TodoStatus)> = items.iter().map(|(t, s)| (t.as_str(), *s)).collect();
-        let text = drawn(&lines(&state_with(&refs), &Theme::default()).unwrap_or_default());
+        let text = drawn(&lines(&state_with(&refs), &Theme::default(), IconMode::Nerd).unwrap_or_default());
         assert_eq!(text[1], "Todo 0/9");
         assert_eq!(text[2], "  ○ step 1");
         assert_eq!(text[8], "  … 3 more (/todo to see all)");
@@ -245,7 +247,7 @@ mod tests {
         let long = "SWITCH: final release build, install, dry run on the session copy, live restart, hand over";
         let mut items: Vec<(&str, TodoStatus)> = (0..9).map(|_| ("short", TodoStatus::Pending)).collect();
         items.push((long, TodoStatus::InProgress));
-        let rows = panel_lines(&state_with(&items), &Theme::default(), 30).unwrap_or_default();
+        let rows = panel_lines(&state_with(&items), &Theme::default(), 30, IconMode::Nerd).unwrap_or_default();
         let text: Vec<String> = rows
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())

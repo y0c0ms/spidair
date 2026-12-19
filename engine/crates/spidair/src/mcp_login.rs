@@ -32,7 +32,7 @@ const DESCRIPTION: &str = "Sign the user in to an MCP server that needs an OAuth
 
 /// The running call's label while the operator finishes the sign-in in the browser (it replaces the generic "piped
 /// output" text of a call with no output).
-const WAITING_TEXT: &str = "waiting for the browser sign-in · esc to cancel";
+const WAITING_TEXT: &str = "waiting for the browser sign-in · esc esc to cancel";
 
 #[derive(Deserialize)]
 struct Args {

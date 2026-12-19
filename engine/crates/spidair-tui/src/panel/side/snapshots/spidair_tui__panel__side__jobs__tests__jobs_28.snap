@@ -1,18 +1,30 @@
 ---
 source: crates/spidair-tui/src/panel/side/jobs_tests.rs
-expression: "screen(&mut p, 28, 14, t0)"
+expression: "screen(&mut p, 28, 26, t0)"
 ---
-║  1·❯ Jobs            ❯3 » 
+║  1·J Jobs            J3 » 
 ║ ──────────────────────────
-║ ▌● job-1a2b3c4d running 1m
+║  shell · sh · enter starts
+║ sh runs in /work/session  
+║                           
+║                           
+║                           
+║                           
+║                           
+║                           
+║                           
+║                           
+║ ──────────────────────────
+║ ▌• job-1a2b3c4d running 1m
 ║  cargo test --workspace -…
 ║  ↳ test result: running 4…
-║  ● run-a1 running 3m      
+║  • run-a1 running 3m      
 ║  explore anthropic/sonnet…
 ║  ↳ reading src/panel.rs ·…
-║  ◐ run-b2 waiting 3m      
+║  • run-b2 waiting 3m      
 ║  review anthropic/sonnet …
 ║  ↳ asks: which branch? · …
+║                           
 ║ ↑↓ · enter open · x stop …
 ║ ──────────────────────────
-║ esc back to prompt · alt+…
+║ ↑↓ j k move · enter open …

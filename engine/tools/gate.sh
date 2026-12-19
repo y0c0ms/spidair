@@ -30,7 +30,9 @@ step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
     skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
     echo "ok ($((SECONDS - t))s)${skipped:+ $skipped}"
     # full gate: the step's nextest PASS lines, one per test (merge-lead's proof check reads them from the CI log)
-    if [ "$LEVEL" = full ]; then printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *PASS \[' || true; fi
+    if [ "$LEVEL" = full ]; then printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *PASS \[' || true
+      # the unittest steps run with -v: each passing test is a PASS line too (merge-lead's proof check reads them as nextest's)
+      printf '%s\n' "$out" | grep -oE '^test_[A-Za-z0-9_]* \(.*\) \.\.\. ok$' | sed -E 's/^(test_[A-Za-z0-9_]*) .*/PASS [python] tools \1/' || true; fi
   else echo "FAIL"; echo "$out" | tail -400; exit 1; fi; }
 
 changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.md (the rule is at the file's head)
@@ -44,6 +46,10 @@ changelog() {  # a merge that changes engine/ adds its line to engine/CHANGELOG.
 knowledge() {  # the OKF bundle (knowledge/): format and links, then one Crate concept per crate (fails)
   [ -d ../knowledge ] || return 0  # not in the public copy (public-export ships engine/, config/, extensions/ and .github/)
   python3 ../knowledge/tools/okf_lint.py && python3 ../knowledge/tools/coverage_check.py
+}
+decisions() {  # DECISIONS.md (repo root): the Port gaps table is current (SKIPPED without the Pi bundle; a failure under CI=true or PORT_GAPS_REQUIRE=1), the Design index lints
+  [ -f ../DECISIONS.md ] || return 0  # not in the public copy
+  python3 tools/port-gaps.py --check && python3 tools/design-index.py lint
 }
 knowledge_stale() {  # crate concepts whose public surface changed after their verified: date (warnings only)
   [ -d ../knowledge ] || return 0
@@ -295,6 +301,9 @@ step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
 step install-test bash tools/test_install.sh
 step knowledge knowledge
+step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
+step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
+step decisions decisions
 knowledge_stale
 if [ "$LEVEL" = fast ]; then
   step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM

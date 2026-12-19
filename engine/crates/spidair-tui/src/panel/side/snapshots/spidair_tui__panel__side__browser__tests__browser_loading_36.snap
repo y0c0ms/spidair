@@ -1,11 +1,10 @@
 ---
 source: crates/spidair-tui/src/panel/side/browser.rs
-assertion_line: 547
 expression: text(&buf)
 ---
-            ║  ⊕ Browser       ⊕  »
+            ║  B Browser       B  »
             ║ ──────────────────────
-            ║  ←  →  ⠋  ⌖   Search …
+            ║  ←  →  ▀  +   Search …
             ║ ██████████████████████
             ║
             ║ █████████████████
@@ -14,4 +13,4 @@ expression: text(&buf)
             ║
             ║ ████████████ keys · e…
             ║ ──────────────────────
-            ║ alt+0 focus · alt+1-9…
+            ║ alt+0 settings · alt+…

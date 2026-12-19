@@ -2,6 +2,6 @@
 source: crates/spidair-tui/src/panel/side/header.rs
 expression: "snapshot(36, IconMode::Ascii)"
 ---
- @   Agents  @  2 <> • #    +2   >> 
-            ^^^^^                   
-                      _____
+ A Agents         A2 D• B  F  T  >> 
+                 ^^^                
+                       ___

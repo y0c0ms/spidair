@@ -236,6 +236,7 @@ mod tests {
         kitty: false,
         sixel: false,
         color: true,
+        truecolor: true,
     };
     /// Screen height of the tests.
     const ROWS: u16 = 12;

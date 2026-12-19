@@ -58,15 +58,16 @@ impl State {
 
     /// The glyph of `state` in `mode`, one cell wide.
     pub(super) fn glyph(self, mode: IconMode) -> &'static str {
+        let glyphs = crate::prompt_frame::icons::glyphs(mode);
         match (self, mode) {
             (State::Open, IconMode::Nerd) => "\u{F0131}", // nf-md-checkbox_blank_outline
             (State::Complete, IconMode::Nerd) => "\u{F0135}", // nf-md-checkbox_marked_outline
             (State::Editing, IconMode::Nerd) => "\u{F03EB}", // nf-md-pencil
             (State::Plain, IconMode::Nerd) => "\u{F11D7}", // nf-md-note_text_outline
-            (State::Open, _) => "☐",
-            (State::Complete, _) => "☑",
-            (State::Editing, _) => "✎",
-            (State::Plain, _) => "·",
+            (State::Open, _) => glyphs.box_open,
+            (State::Complete, _) => glyphs.box_done,
+            (State::Editing, _) => glyphs.editing,
+            (State::Plain, _) => glyphs.dot,
         }
     }
 

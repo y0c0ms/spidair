@@ -1090,6 +1090,7 @@ mod tests {
                 kitty: false,
                 sixel: false,
                 color: true,
+                truecolor: true,
             },
         );
         view.url = "https://shop.example.test/checkout".to_owned();

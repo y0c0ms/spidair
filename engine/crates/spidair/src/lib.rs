@@ -105,6 +105,7 @@ mod external_trust;
 mod footer_data;
 mod google_oauth;
 mod interactive;
+mod jobs_shell;
 #[expect(
     clippy::print_stderr,
     clippy::print_stdout,

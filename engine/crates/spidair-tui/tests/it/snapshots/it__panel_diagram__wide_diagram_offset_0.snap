@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: "screen(&draw(&mut p, 40, 14))"
 ---
-║  1·◇ Diagrams  1/1               ◇  »
+║  1·D Diagrams  1/1               D  »
 ║ ──────────────────────────────────────
 ║ ┌───────────────────────┐     ┌───────
 ║ │ Ingest the raw events │────▸│ Normal

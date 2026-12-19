@@ -14,6 +14,8 @@ mod scan;
 mod watch;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -127,6 +129,8 @@ pub struct PortedExt {
     watch_cwd: Option<String>,
     /// `hook.active`, the flag read by the dialog patch through `globalThis.__spidairAway`. HOST-READ (see README).
     hook_active: bool,
+    /// The latch the host gave (`Extension::set_away_latch`): set while away mode is on, read by the command guard.
+    away_latch: Option<Arc<AtomicBool>>,
     /// `todoNow(ctx)`. HOST-READ: the list is in the session branch (`ctx.sessionManager.getBranch()`, read by
     /// todo/list.ts `stateFromBranch`). spidair-ext does not give the branch: the host sets it with `set_todo_list`,
     /// and until then it is empty, so no planned work is ever open.
@@ -174,6 +178,7 @@ impl PortedExt {
             watch_cwd: None,
             todo: TodoState::default(),
             hook_active: false,
+            away_latch: None,
             jobs_running: 0.0,
             subagents_running: 0.0,
             usage_waiting: false,
@@ -389,6 +394,7 @@ impl PortedExt {
         });
         self.wd = snapshot.watchdog;
         self.hook_active = true;
+        self.publish_away();
         self.ctx_ref = true;
         self.restored_since = Some(snapshot.since);
     }
@@ -424,6 +430,13 @@ impl PortedExt {
 
     fn is_active(&self) -> bool {
         self.st.as_ref().is_some_and(|s| s.active)
+    }
+
+    /// Stores whether away mode is on in the latch the host gave, if it gave one.
+    fn publish_away(&self) {
+        if let Some(latch) = &self.away_latch {
+            latch.store(self.is_active(), Ordering::SeqCst);
+        }
     }
 
     fn stall_ms(&self) -> f64 {
@@ -582,6 +595,7 @@ impl PortedExt {
         self.st = Some(new_away_state(now));
         cx.effects.push(activation_entry(source, by, now));
         self.hook_active = true;
+        self.publish_away();
         self.ctx_ref = true;
         self.wd = Watchdog::default();
         // HOST-READ: `watchCwd = ctx.cwd`. Without it, the git heads are read only for `watchRepos`.
@@ -605,6 +619,7 @@ impl PortedExt {
         let text = report(st, &self.todo, now);
         st.active = false;
         self.hook_active = false;
+        self.publish_away();
         self.report_notice = Some(text.clone());
         self.set_status(cx);
         // After the status: the effects of the turn-off keep their order.
@@ -925,6 +940,11 @@ impl Extension for PortedExt {
     /// `todoNow(ctx)`: the session's task list, read by the host from the session branch (HOST-READ 1 in README.md).
     fn set_todo_list(&mut self, list: &Value) {
         self.todo = todo_from_json(list);
+    }
+
+    fn set_away_latch(&mut self, latch: Arc<AtomicBool>) {
+        self.away_latch = Some(latch);
+        self.publish_away();
     }
 
     /// The host's timer: one watchdog look while away (HOST-READ 2 in README.md).

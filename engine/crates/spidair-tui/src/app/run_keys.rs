@@ -1,7 +1,7 @@
 //! The run panel's keyboard. j and k move the selected run through the visible rows and space collapses the selected
 //! run's workers; Esc gives the focus back. They act only while the panel holds the focus: a press inside the side
 //! column gives it, a press outside releases it (see `mouse` in the app shell). Otherwise the keys reach the prompt as
-//! before, and the side panel's own keys (alt+0 focus, its view's keys when focused) come first.
+//! before, and the side panel's own keys (alt+0 Settings, its view's keys when focused) come first.
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;

@@ -659,6 +659,15 @@ impl SideView for InboxView {
         render::draw(self, area, buf, cx);
     }
 
+    /// Tab and Shift+Tab step the lists in `on_key`; the pane is the list shown.
+    fn pane(&self) -> Option<&'static str> {
+        Some(match self.list {
+            List::Answers => "answers",
+            List::Questions => "questions",
+            List::Progress => "progress",
+        })
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.draft.is_some() && self.draft_key(key) {
             return true;
@@ -741,6 +750,10 @@ impl SideView for InboxView {
 
     fn takes_esc(&self) -> bool {
         self.draft.is_some() || self.search_draft.is_some()
+    }
+
+    fn takes_slash(&self) -> bool {
+        self.list == List::Answers
     }
 
     fn as_any(&self) -> &dyn Any {

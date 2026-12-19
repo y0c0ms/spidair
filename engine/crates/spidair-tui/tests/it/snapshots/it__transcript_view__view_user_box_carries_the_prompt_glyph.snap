@@ -4,5 +4,5 @@ expression: "screen(&mut t, 40, 5)"
 ---
 
 
- ❯ first line
- second line
+ │ first line
+ │ second line

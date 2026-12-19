@@ -2,14 +2,14 @@
 source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 100, 30)"
 ---
-                                                                      ░║  ◇ Diagrams  ◉  ◇  ▤  +5 »
- ╭─ ● bash  $ cargo nextest run ─────────────────────────────────────╮░║ ───────────────────────────
+                                                                      ░║  D Diagrams  A  D  F  +6 »
+ ╭─ • bash  $ cargo nextest run ─────────────────────────────────────╮░║ ───────────────────────────
  │ Started job job-1: cargo nextest run                              │░║ [image: image/png, 70 B] ·
  ╰───────────────────────────────────────────────────────────────────╯░║
                                                                       ░║
  · job job-1 started: cargo nextest run                               ░║
                                                                       ░║
- ● job job-1 finished                                                 ░║
+ • job job-1 finished                                                 ░║
    Summary: 42 tests run: 42 passed, 0 skipped                        ░║
                                                                       ░║
  Workspace overview                                                   ░║
@@ -28,7 +28,7 @@ expression: "screen(&mut app, 100, 30)"
  ────────────────────────────────────                                 █║
                                                                       █║ ←/→ other diagrams · o ope…
  See the design notes (https://example.com/docs/engine/LEAN-CORE.md)  █║ ───────────────────────────
- for the plan.                                                        █║ alt+0 focus · alt+1-9 tabs…
-╭─ claude-demo › ⌂ ~/src/spidair › $0.000 ─────────────────────────────────────────────────────────╮
+ for the plan.                                                        █║ alt+0 settings · alt+1-9 t…
+╭─ claude-demo | / ~/src/spidair | $0.000 ─────────────────────────────────────────────────────────╮
 │                                                                                                  │
-╰─ ◷ 7s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ───────────────────────────────────────────────────────────────────╯
+╰─ @ 7s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

@@ -83,6 +83,10 @@ struct View {
 }
 
 /// The conversation view.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view switches: thinking, tool output, the scrollbar and the armed stop hint"
+)]
 pub struct Transcript {
     blocks: Vec<Block>,
     /// The older history of a resumed session, as the events it was read as, in order: all of it precedes every block.
@@ -103,6 +107,8 @@ pub struct Transcript {
     thinking_label: Option<String>,
     thinking_style: ThinkingStyle,
     tools_expanded: bool,
+    /// One esc press has armed the stop of the run (see [`Transcript::set_stop_armed`]).
+    stop_armed: bool,
     theme: Theme,
     /// The widest diagram that stays a placeholder (see [`Transcript::set_diagram_cap`]).
     diagram_cap: u16,
@@ -143,6 +149,7 @@ impl Transcript {
                 low_motion: false,
             },
             tools_expanded: false,
+            stop_armed: false,
             theme: Theme::default(),
             diagram_cap: u16::MAX,
             scroll: Scroll::Tail,
@@ -291,6 +298,15 @@ impl Transcript {
         if self.tools_expanded != expanded {
             self.tools_expanded = expanded;
             self.reset(|k| matches!(k, Kind::Tool(_) | Kind::User(_, Some(_))));
+        }
+    }
+
+    /// Whether one esc press has armed the stop of the run: the running calls then show `esc again to stop`, and
+    /// their lines are laid out again.
+    pub fn set_stop_armed(&mut self, on: bool) {
+        if self.stop_armed != on {
+            self.stop_armed = on;
+            self.reset(|k| matches!(k, Kind::Tool(_)));
         }
     }
 
@@ -678,6 +694,7 @@ impl Transcript {
             thinking_label: self.thinking_label.as_deref(),
             thinking_style: self.thinking_style,
             tools_expanded: expanded,
+            stop_armed: self.stop_armed,
         };
         self.blocks[i].lines(&ctx).len()
     }
@@ -806,6 +823,7 @@ impl Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                stop_armed: self.stop_armed,
             };
             let texts: Vec<String> = self.blocks[i].lines(&ctx).iter().map(line_text).collect();
             let first = if i == from.0 { from.1 } else { 0 };
@@ -899,6 +917,7 @@ impl Component for Transcript {
                 thinking_label: self.thinking_label.as_deref(),
                 thinking_style: self.thinking_style,
                 tools_expanded: expanded,
+                stop_armed: self.stop_armed,
             };
             // The find bar's highlights: the query again over the rows of a block with matches, so a frame reads the
             // rows it draws and never the whole history.

@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 pub use refs::referenced_dirs;
+pub use rules::{RuleClass, rule_class};
 
 /// Nesting limit for shells inside shells and substitutions; deeper commands are blocked.
 const MAX_DEPTH: usize = 6;
@@ -49,6 +50,9 @@ pub enum Verdict {
         rule: &'static str,
         /// Short message for the model: what was blocked and what to do instead.
         reason: Cow<'static, str>,
+        /// For `rm.recursive-force-root-or-home`: the path the recursive delete would remove, so the question can say
+        /// what it deletes. `None` for other rules.
+        target: Option<PathBuf>,
     },
 }
 
@@ -88,9 +92,7 @@ pub fn check_noting(tool: &str, input: &Value, cx: &Context) -> (Verdict, Vec<Pa
         }
         _ => Ok(()),
     };
-    let verdict = res
-        .err()
-        .map_or(Verdict::Allow, |blocked| rules::block(blocked.rule, blocked.detail));
+    let verdict = res.err().map_or(Verdict::Allow, rules::block);
     (verdict, seen.into_inner())
 }
 
@@ -99,11 +101,17 @@ pub fn check_noting(tool: &str, input: &Value, cx: &Context) -> (Verdict, Vec<Pa
 struct Blocked {
     rule: &'static str,
     detail: Option<String>,
+    /// The path a recursive delete would remove (see [`Verdict::Block`]).
+    target: Option<PathBuf>,
 }
 
 impl From<&'static str> for Blocked {
     fn from(rule: &'static str) -> Self {
-        Self { rule, detail: None }
+        Self {
+            rule,
+            detail: None,
+            target: None,
+        }
     }
 }
 

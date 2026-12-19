@@ -138,6 +138,19 @@ async fn wait_settled<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>) {
 }
 
 /// The tool names offered in one request.
+/// The last turn of a request that has content. An effort marker (a directive-only system turn, with `output_config`) comes
+/// after it, at the end of a model that takes mid-conversation effort.
+fn last_content_turn(request: &Value) -> Value {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m.get("output_config").is_none())
+        .unwrap()
+        .clone()
+}
+
 /// The tools a request offers the model, in declaration order: the request-level list (without the hidden deferred
 /// placeholder), then each tool a mid-conversation `tool_addition` block defines (native tool changes keep the
 /// request-level list fixed and add later tools there, so the cached prefix survives).
@@ -467,7 +480,7 @@ async fn a_resumed_session_keeps_the_bundle_it_loaded_and_calls_its_tool() {
         "{:?}",
         tool_names(&requests[2])
     );
-    let receipt = requests[3]["messages"].as_array().unwrap().last().unwrap().to_string();
+    let receipt = last_content_turn(&requests[3]).to_string();
     assert!(
         receipt.contains("toolu_web") && receipt.contains("web_search"),
         "{receipt}"

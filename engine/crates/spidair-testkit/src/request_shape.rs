@@ -44,7 +44,7 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
         Value::Array(blocks) => blocks.is_empty(),
         _ => true,
     };
-    if empty && !(last && role == "assistant") {
+    if empty && !(last && role == "assistant") && !is_directive(turn) {
         return Err(format!(
             "messages.{i}.content: all messages must have non-empty content except for the optional final assistant message"
         ));
@@ -68,9 +68,13 @@ fn check_turn(i: usize, turn: &Value, last: bool) -> Result<(), String> {
 /// text ("role 'system' must follow a 'user' message or an 'assistant' message ending in a server tool result"). The second
 /// (precede an assistant turn or end the array) is the engine's reading, not seen in a live 400: unverified. The engine never
 /// produces a server tool result, so the second form is accepted only when the body carries one.
+///
+/// A directive-only system turn (`content: []` with `output_config.effort`, Pi's effort marker) is valid at any position: the
+/// API accepts it with the `mid-conversation-output-config` beta (live, 2026-12-17; without the beta it answers `Extra inputs
+/// are not permitted`). A tool change may precede one, and a directive-only turn may follow a tool change.
 fn check_system_turns(turns: &[Value]) -> Result<(), String> {
     for (i, turn) in turns.iter().enumerate() {
-        if turn["role"] != "system" {
+        if turn["role"] != "system" || is_directive(turn) {
             continue;
         }
         let follows = i > 0
@@ -81,7 +85,9 @@ fn check_system_turns(turns: &[Value]) -> Result<(), String> {
                 "messages.{i}: role 'system' must follow a 'user' message or an 'assistant' message ending in a server tool result"
             ));
         }
-        let precedes = turns.get(i + 1).is_none_or(|next| next["role"] == "assistant");
+        let precedes = turns
+            .get(i + 1)
+            .is_none_or(|next| next["role"] == "assistant" || is_directive(next));
         if !precedes {
             return Err(format!(
                 "messages.{i}: role 'system' must precede an 'assistant' message or end the array"
@@ -89,6 +95,11 @@ fn check_system_turns(turns: &[Value]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A directive-only system turn: no content, the effort in `output_config` (Pi's effort marker).
+fn is_directive(turn: &Value) -> bool {
+    turn["role"] == "system" && turn.get("output_config").is_some()
 }
 
 /// True when the last block of an assistant turn is a server tool result (`web_search_tool_result` and its kin).

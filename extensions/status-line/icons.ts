@@ -1,10 +1,15 @@
 // Every glyph the status line and header use. Change them here only.
-// Each glyph is one code point and one terminal cell wide. No emoji and no Nerd Font glyphs.
-// Selected by the config key status-line.icons: "unicode" or "ascii". Unset, it is unicode, except in a Windows console that
-// is not Windows Terminal, where the glyphs do not render (see defaultIconMode).
-import { unicodeCapable } from "../../lib/terminal.mjs";
+// Each glyph is one code point and one terminal cell wide. No emoji and no Nerd Font glyphs. The unicode set is the
+// console repertoire (spidair-testkit::repertoire), the same set the engine's unicode tier draws.
+// Selected by the config key status-line.icons, the same key the engine reads: "auto" (the default), "nerd", "unicode" or
+// "ascii", and by SPIDAIR_GLYPHS, which overrides it. This status line has no Nerd Font glyphs, so "auto" and "nerd" are
+// unicode here; "ascii" is ascii; so is any other value.
 
 export type IconMode = "unicode" | "ascii";
+
+// The values SPIDAIR_GLYPHS takes (the engine's tiers, and the sextant and quadrant art styles, which this status line
+// reads as unicode).
+const GLYPH_VALUES = ["auto", "nerd", "unicode", "ascii", "sextant", "quadrant"];
 export type LevelGlyphs = Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", string>;
 export type StateGlyphs = Record<"loading" | "ready" | "swapping" | "busy" | "blocked", string>;
 
@@ -39,19 +44,19 @@ export interface Glyphs {
 }
 
 const UNICODE: Glyphs = {
-  spinner: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
-  folder: "⌂",
-  branch: "⑂",
+  spinner: ["▀", "▐", "▄", "▌"],
+  folder: "/",
+  branch: "±",
   dirtyPrefix: "?",
   up: "↑",
   down: "↓",
-  cacheHit: "⟲",
-  context: "⛁",
-  thinkTokens: "✦",
-  speed: "↯",
-  duration: "◷",
-  ttft: "◷",
-  separator: "›",
+  cacheHit: "~",
+  context: "█",
+  thinkTokens: "+",
+  speed: "»",
+  duration: "@",
+  ttft: "t",
+  separator: "|",
   frameTop: "╭─",
   frameBottom: "╰─",
   frameTopEnd: "╮",
@@ -60,8 +65,8 @@ const UNICODE: Glyphs = {
   fill: "─",
   ellipsis: "…",
   dot: "·",
-  thinkingLevel: { off: "○", minimal: "◔", low: "◔", medium: "◑", high: "◕", xhigh: "●", max: "⦿" },
-  state: { loading: "⟳", ready: "●", swapping: "⇄", busy: "◌", blocked: "⊘" },
+  thinkingLevel: { off: "·", minimal: ".", low: "░", medium: "▒", high: "▓", xhigh: "█", max: "█" },
+  state: { loading: "~", ready: "•", swapping: "=", busy: "o", blocked: "!" },
 };
 
 const ASCII: Glyphs = {
@@ -94,13 +99,14 @@ export function glyphsFor(mode: IconMode): Glyphs {
   return mode === "ascii" ? ASCII : UNICODE;
 }
 
-// Config value to mode. Anything unknown falls back to unicode.
+// Config value to mode. Only "ascii" is ascii; "auto", "nerd", "unicode" and anything unknown are unicode.
 export function parseIconMode(value: unknown): IconMode {
   return value === "ascii" ? "ascii" : "unicode";
 }
 
-// The mode when the config does not say. A Windows console outside Windows Terminal (and outside an IDE terminal, which sets
-// TERM_PROGRAM) gets ascii: its fonts lack the braille, box and symbol glyphs.
-export function defaultIconMode(env: Record<string, string | undefined> = process.env, platform: string = process.platform): IconMode {
-  return unicodeCapable(env, platform) ? "unicode" : "ascii";
+// The mode in force: SPIDAIR_GLYPHS when it names a value (any case), else the config value. An unknown SPIDAIR_GLYPHS
+// is ignored, as the engine ignores it.
+export function resolveIconMode(value: unknown, env: Record<string, string | undefined> = process.env): IconMode {
+  const forced = env.SPIDAIR_GLYPHS?.trim().toLowerCase() ?? "";
+  return parseIconMode(GLYPH_VALUES.includes(forced) ? forced : value);
 }

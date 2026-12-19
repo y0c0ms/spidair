@@ -132,9 +132,18 @@ impl Listed {
                 DEFAULT_MAX_TOKENS
             },
             cost: self.cost.clone(),
+            compat: mid_convo_effort(provider, self).then(|| serde_json::json!({"supportsMidConvoEffort": true})),
             ..Model::default()
         })
     }
+}
+
+/// Whether a models.dev row takes its thinking level as configuration updates (`supportsMidConvoEffort`): the GPT-6
+/// family on the `@ai-sdk/openai` package, on `OpenCode` Go only (measured live). `OpenCode` Zen's rows are unmeasured and
+/// get no default. The `OpenCode` gateway passes the updates through, so a level change keeps the cached prompt; a
+/// `models.json` override can turn it off.
+fn mid_convo_effort(provider: &str, listed: &Listed) -> bool {
+    provider == "opencode-go" && listed.npm.as_deref() == Some("@ai-sdk/openai") && listed.id.starts_with("gpt-6")
 }
 
 /// The wire API and base URL of one remote model: the mapping the catalog already uses for that provider.
@@ -142,6 +151,7 @@ impl Listed {
 /// - `@ai-sdk/anthropic` (or an `.../anthropic/...` URL) is the anthropic messages API, whose base URL the catalog
 ///   keeps without the trailing `/v1` (`https://opencode.ai/inference/go/anthropic`);
 /// - `@ai-sdk/google` (or an `.../google/...` URL) is the Gemini API, whose base URL keeps its `/v1beta`;
+/// - `@ai-sdk/openai` is the `OpenAI` Responses API (`openai-responses`), as Pi's catalog maps every such model;
 /// - everything else is `openai-completions` on the URL as models.dev gives it.
 ///
 /// The base URL is the one the catalog has for a model of this provider on that api (so the two providers' mapping
@@ -155,13 +165,24 @@ fn derive(listed: &Listed, provider: &str, catalog: &[Model]) -> Option<(String,
         "anthropic-messages"
     } else if google {
         "google-generative-ai"
+    } else if npm == "@ai-sdk/openai" {
+        "openai-responses"
     } else {
         "openai-completions"
     };
-    let known = catalog
-        .iter()
-        .find(|m| m.provider == provider && m.api == api)
-        .map(|m| m.base_url.clone());
+    // The base the catalog has for this provider on this api; a Responses model without one of its own shares the
+    // chat completions base (the same OpenAI-compatible URL on the gateways).
+    let candidates: &[&str] = if api == "openai-responses" {
+        &["openai-responses", "openai-completions"]
+    } else {
+        &[api]
+    };
+    let known = candidates.iter().find_map(|a| {
+        catalog
+            .iter()
+            .find(|m| m.provider == provider && m.api == *a)
+            .map(|m| m.base_url.clone())
+    });
     let base_url = known.or_else(|| {
         let url = (!url.is_empty()).then(|| url.to_owned())?;
         Some(if api == "anthropic-messages" {
@@ -200,8 +221,8 @@ impl Remote {
     }
 
     /// How many of `provider`'s listed models route to each wire API, in catalog terms ([`derive`](fn@derive)): the check that a
-    /// models.dev change did not quietly re-route a provider (the opencode-go split is 36 openai-completions, 7
-    /// anthropic-messages, 2 google-generative-ai).
+    /// models.dev change did not quietly re-route a provider (the opencode-go split is 30 openai-completions, 6
+    /// openai-responses, 7 anthropic-messages, 2 google-generative-ai).
     #[must_use]
     pub fn api_split(&self, provider: &str, catalog: &[Model]) -> BTreeMap<String, usize> {
         let mut out: BTreeMap<String, usize> = BTreeMap::new();
@@ -423,7 +444,7 @@ pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<S
     for (provider, listed) in &remote.providers {
         for entry in listed {
             match models.iter_mut().find(|m| &m.provider == provider && m.id == entry.id) {
-                Some(existing) => existing.stale = false,
+                Some(existing) => mark_listed(existing, entry),
                 None => added.extend(entry.to_model(provider, &catalog)),
             }
         }
@@ -442,6 +463,23 @@ pub fn merge(models: &mut Vec<Model>, remote: &Remote, user_defined: &BTreeSet<S
         }
     }
     stale
+}
+
+/// A catalog row models.dev lists: it is not stale, and a GPT-6 row gets the effort switch unless it has a value.
+fn mark_listed(model: &mut Model, listed: &Listed) {
+    model.stale = false;
+    if mid_convo_effort(&model.provider, listed) {
+        set_compat_default(model, "supportsMidConvoEffort");
+    }
+}
+
+/// Sets `key` to true in a row's `compat` unless the row has a value for it: a catalog row keeps its own switches, and
+/// only one that does not say gets the models.dev default.
+fn set_compat_default(model: &mut Model, key: &str) {
+    let compat = model.compat.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(switches) = compat.as_object_mut() {
+        switches.entry(key).or_insert(Value::Bool(true));
+    }
 }
 
 /// The cache file of `agent_dir`.
@@ -544,7 +582,7 @@ mod tests {
                 .and_then(|m| m.to_model("opencode-go", &catalog))
         };
         let grok = listed("grok-4.7").unwrap();
-        assert_eq!(grok.api, "openai-completions");
+        assert_eq!(grok.api, "openai-responses", "@ai-sdk/openai is the Responses API");
         assert_eq!(grok.base_url, "https://opencode.ai/inference/go/openai/v1");
         assert_eq!((grok.context_window, grok.max_tokens), (500_000, 500_000));
         assert!((grok.cost.input - 2.0).abs() < 1e-9 && (grok.cost.cache_read - 0.5).abs() < 1e-9);
@@ -758,7 +796,8 @@ mod tests {
             )]),
         };
         let split = remote.api_split("opencode-go", &catalog);
-        assert_eq!(split.get("openai-completions"), Some(&2), "{split:?}");
+        assert_eq!(split.get("openai-responses"), Some(&2), "{split:?}");
+        assert_eq!(split.get("openai-completions"), None, "{split:?}");
         assert_eq!(split.get("anthropic-messages"), Some(&1), "{split:?}");
         assert_eq!(split.get("google-generative-ai"), Some(&1), "{split:?}");
     }
@@ -811,6 +850,74 @@ mod tests {
         assert_eq!(listed_model("m", &json!({"limit": {"context": 1500.4}})).context, 1500);
     }
 
+    /// The GPT-6 family on `@ai-sdk/openai` takes the effort switch; the other `OpenAI` rows and other packages do not.
+    #[test]
+    fn a_gpt6_row_on_the_openai_package_takes_the_effort_switch_and_no_other_does() {
+        let catalog = catalog();
+        let row = |id: &str, npm: &str| {
+            listed(json!({"id": id, "npm": npm, "api": "https://opencode.ai/inference/go/openai/v1"}))
+                .to_model("opencode-go", &catalog)
+                .unwrap()
+        };
+        let luna = row("gpt-6-luna", "@ai-sdk/openai");
+        assert_eq!(luna.api, "openai-responses");
+        assert_eq!(luna.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(luna.compat, Some(json!({"supportsMidConvoEffort": true})));
+        assert_eq!(row("grok-4.7", "@ai-sdk/openai").api, "openai-responses");
+        assert_eq!(row("grok-4.7", "@ai-sdk/openai").compat, None, "not the GPT-6 family");
+        assert_eq!(
+            row("gpt-5.6-luna", "@ai-sdk/openai").compat,
+            None,
+            "not the GPT-6 family"
+        );
+        let other = row("gpt-6-luna", "@ai-sdk/openai-compatible");
+        assert_eq!((other.api.as_str(), other.compat), ("openai-completions", None));
+        let zen = listed(json!({"id": "gpt-6-luna", "npm": "@ai-sdk/openai", "api": "https://opencode.ai/zen/v1"}))
+            .to_model("opencode", &catalog)
+            .unwrap();
+        assert_eq!(zen.compat, None, "OpenCode Zen is unmeasured: no default");
+    }
+
+    /// A merge adds the effort switch to a catalog's GPT-6 row that has no value of its own, keeps the row's other
+    /// switches, and keeps a value the row has (an explicit `false` stays).
+    #[test]
+    fn a_merge_gives_a_stored_gpt6_row_the_switch_unless_it_says_otherwise() {
+        let stored = |id: &str, compat: Option<Value>| Model {
+            id: id.into(),
+            api: "openai-responses".into(),
+            provider: "opencode-go".into(),
+            compat,
+            ..Model::default()
+        };
+        let mut models = vec![
+            stored("gpt-6-luna", Some(json!({"sessionAffinityFormat": "openai-nosession"}))),
+            stored("gpt-6-sol", Some(json!({"supportsMidConvoEffort": false}))),
+            stored("grok-4.7", None),
+        ];
+        let remote = Remote {
+            url: URL.into(),
+            fetched_at: 0,
+            providers: BTreeMap::from([(
+                "opencode-go".to_owned(),
+                vec![
+                    listed(json!({"id": "gpt-6-luna", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
+                    listed(json!({"id": "gpt-6-sol", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
+                    listed(json!({"id": "grok-4.7", "npm": "@ai-sdk/openai", "api": "https://h/v1"})),
+                ],
+            )]),
+        };
+        merge(&mut models, &remote, &BTreeSet::new());
+        assert_eq!(
+            models[0].compat,
+            Some(json!({"sessionAffinityFormat": "openai-nosession", "supportsMidConvoEffort": true}))
+        );
+        assert_eq!(models[1].compat, Some(json!({"supportsMidConvoEffort": false})));
+        assert_eq!(
+            models[2].compat, None,
+            "a row the family rule does not reach gets nothing"
+        );
+    }
+
     #[test]
     fn a_listed_entry_reads_its_id_reasoning_and_images() {
         let by_key = listed_model("key-name", &json!({"id": ""}));
@@ -847,7 +954,12 @@ mod tests {
             derive(&google, "opencode-go", &catalog).unwrap().0,
             "google-generative-ai"
         );
-        let plain = listed(json!({"id": "x", "npm": "@ai-sdk/openai"}));
+        let responses = listed(json!({"id": "x", "npm": "@ai-sdk/openai"}));
+        assert_eq!(
+            derive(&responses, "opencode-go", &catalog).unwrap().0,
+            "openai-responses"
+        );
+        let plain = listed(json!({"id": "x"}));
         assert_eq!(derive(&plain, "opencode-go", &catalog).unwrap().0, "openai-completions");
     }
 }

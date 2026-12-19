@@ -243,10 +243,11 @@ fn files_tab(app: &mut App) {
 }
 
 /// Puts the column on the Git tab, whose frame holds no path and no clock: the snapshots stay the same on every
-/// machine. It re-reads its status first, which lands on its own thread.
+/// machine. It re-reads its status first, which lands on its own thread: the `CHANGES (n)` group header is drawn only
+/// once that read shows the changed file (the `CHANGES ·` label is drawn before it, so it cannot be waited for).
 fn git_tab(app: &mut App, width: u16, height: u16) {
     alt(app, '4');
-    wait_for(app, width, height, "CHANGES");
+    wait_for(app, width, height, "CHANGES (");
 }
 
 /// A finished assistant message of `lines` paragraphs, so the transcript has something to scroll and to replace.
@@ -539,6 +540,54 @@ fn enter_in_the_git_tab_opens_the_file_in_the_pane() {
         "the Git tab stays in the column:\n{shown}"
     );
     assert_eq!(app.side().current_id(), Some("git"), "the tab did not change");
+}
+
+#[test]
+fn the_git_tab_shows_one_mode_and_one_key_line_in_each() {
+    let dir = repo();
+    let mut app = app_in(dir.path());
+    changed(dir.path());
+    files_tab(&mut app);
+    git_tab(&mut app, WIDTH, HEIGHT);
+    let changes = screen(&small(&mut app));
+    assert!(
+        changes.contains("CHANGES ·"),
+        "the changes mode is labelled:\n{changes}"
+    );
+    assert!(changes.contains("staged · "), "with the commit box:\n{changes}");
+    assert!(!changes.contains("GRAPH all"), "and no graph:\n{changes}");
+    assert_eq!(changes.matches("enter open").count(), 1, "one key line:\n{changes}");
+
+    plain(&mut app, KeyCode::Char('g'));
+    let graph = screen(&small(&mut app));
+    assert!(graph.contains("GRAPH all"), "the graph mode is labelled:\n{graph}");
+    assert!(
+        !graph.contains("CHANGES ·") && !graph.contains("staged · "),
+        "the changes and the commit box are not drawn with the graph:\n{graph}"
+    );
+    assert_eq!(graph.matches("j k move").count(), 1, "one key line:\n{graph}");
+
+    plain(&mut app, KeyCode::Esc);
+    let back = screen(&small(&mut app));
+    assert!(back.contains("CHANGES ·"), "esc brings the changes back:\n{back}");
+}
+
+/// With the Git tab focused at 100 columns, the panel's foot names `enter open` and `g graph`: the keys the Git tab
+/// answers first are the ones a narrow foot still shows.
+#[test]
+fn the_focused_git_foot_names_enter_open_and_graph_at_100_columns() {
+    let dir = repo();
+    let mut app = app_in(dir.path());
+    changed(dir.path());
+    files_tab(&mut app);
+    git_tab(&mut app, WIDTH, HEIGHT);
+    assert!(app.side().focused(), "the panel takes the keys");
+    let shown = screen(&small(&mut app));
+    let foot = shown.lines().find(|line| line.contains("esc back")).unwrap_or("");
+    assert!(
+        foot.contains("enter open") && foot.contains("g graph"),
+        "the panel's foot:\n{shown}"
+    );
 }
 
 #[test]

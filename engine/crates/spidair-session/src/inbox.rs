@@ -374,6 +374,27 @@ impl Session {
         .map(|_| ())
     }
 
+    /// Records a question the session's own agent could not put to the operator (the command guard, in away mode, where
+    /// nobody can answer): an unanswered Question with no run and no options.
+    pub fn record_question(&mut self, text: String) -> Result<()> {
+        self.append_inbox(|id| {
+            InboxItem::Question(Question {
+                id,
+                text,
+                run: None,
+                options: Vec::new(),
+                default: None,
+                recommended: None,
+                answer: None,
+                by_default: false,
+                asked_at: now_ms(),
+                answered_at: None,
+                done: false,
+            })
+        })
+        .map(|_| ())
+    }
+
     /// Records a milestone that subagent run `run` reported (its `progress_update` or its `progress` tool).
     pub fn record_run_progress(&mut self, run: RunRef, text: String, track: Option<String>) -> Result<()> {
         self.append_inbox(|id| {

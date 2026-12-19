@@ -37,7 +37,8 @@ pub struct ApprovalDialog {
 }
 
 impl ApprovalDialog {
-    /// The question for `request`: its tool as the title, its detail under it. "Allow once" is highlighted first.
+    /// The question for `request`: its tool as the title, its detail under it. "Allow once" is highlighted first, or Deny
+    /// when `request.deny_focused`.
     pub fn new(request: &AskRequest) -> Self {
         let description = (!request.detail.is_empty()).then(|| request.detail.clone());
         let (labels, hints) = if request.offers_session {
@@ -45,11 +46,12 @@ impl ApprovalDialog {
         } else {
             (vec!["Allow once", "Deny"], HINTS_ONCE)
         };
+        let selected = if request.deny_focused { labels.len() - 1 } else { 0 };
         Self {
             chrome: Chrome::new(format!("Allow {}?", request.tool), description, hints),
             labels,
             session: request.offers_session,
-            selected: 0,
+            selected,
             outcome: None,
         }
     }
@@ -126,6 +128,7 @@ mod tests {
             summary: "bash `rm x`".into(),
             detail: "rm x".into(),
             offers_session: true,
+            deny_focused: false,
         }
     }
 
@@ -170,6 +173,22 @@ mod tests {
         let mut d = ApprovalDialog::new(&req);
         assert_eq!(d.labels, ["Allow once", "Deny"]);
         assert_eq!(d.handle_key(key(KeyCode::Char('a'))), Handled::Ignored);
+    }
+
+    /// A question that starts on Deny: Enter picks Deny (the last choice), with or without the session choice.
+    #[test]
+    fn a_deny_focused_question_starts_on_deny() {
+        let mut once_only = request();
+        once_only.offers_session = false;
+        once_only.deny_focused = true;
+        let mut d = ApprovalDialog::new(&once_only);
+        d.handle_key(key(KeyCode::Enter));
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(1)));
+        let mut with_session = request();
+        with_session.deny_focused = true;
+        let mut d = ApprovalDialog::new(&with_session);
+        d.handle_key(key(KeyCode::Enter));
+        assert_eq!(d.outcome(), Some(DialogOutcome::Selected(2)));
     }
 
     #[test]

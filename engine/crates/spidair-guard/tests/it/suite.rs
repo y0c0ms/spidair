@@ -19,7 +19,7 @@ fn cx(child: bool) -> Context {
 fn child_rule(command: &str) -> Option<&'static str> {
     match check("bash", &json!({ "command": command }), &cx(true)) {
         Verdict::Allow => None,
-        Verdict::Block { rule, reason } => {
+        Verdict::Block { rule, reason, .. } => {
             assert!(!reason.is_empty(), "{rule} has no message");
             Some(rule)
         }

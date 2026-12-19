@@ -18,10 +18,10 @@ use tokio::sync::oneshot;
 use super::UiRequest;
 use crate::dialog::DialogOutcome;
 
-/// How long an approval waits for the operator before it denies. Silence is not consent, and a dialog left open (the
+/// How long an approval waits for the operator before it refuses. Silence is not consent, and a dialog left open (the
 /// operator walked away, or the terminal is on another tab) must not hold a tool call open forever: the answer becomes
-/// Deny, and the dialog is taken down so a late click cannot land on a decision that was already made.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// [`Answer::TimedOut`], and the dialog is taken down so a late click cannot land on a decision that was already made.
+pub(super) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The id of one approval question: allocated by [`UiBridge::ask`], carried in [`UiRequest::Approve`] and named by
 /// [`UiRequest::ApproveExpired`], so an expiry takes down the dialog of its own question and no other.
@@ -64,7 +64,7 @@ impl AskBridge for UiBridge {
                 Err(_) => {
                     // The dialog is still on screen with a dead answer: take it down, and only it.
                     self.ui.send(UiRequest::ApproveExpired { id }).ok();
-                    Answer::Deny
+                    Answer::TimedOut(APPROVAL_TIMEOUT)
                 }
             }
         })
@@ -100,6 +100,7 @@ mod tests {
             summary: format!("bash: {detail}"),
             detail: detail.to_owned(),
             offers_session: true,
+            deny_focused: false,
         }
     }
 
@@ -155,7 +156,10 @@ mod tests {
         tokio::time::advance(just_before).await;
         assert!(!question.is_finished(), "nothing happens before the deadline");
         tokio::time::advance(Duration::from_millis(2)).await;
-        assert_eq!(question.await.expect("the ask task finished"), Answer::Deny);
+        assert_eq!(
+            question.await.expect("the ask task finished"),
+            Answer::TimedOut(APPROVAL_TIMEOUT)
+        );
         assert!(
             matches!(asked.recv().await, Some(UiRequest::ApproveExpired { .. })),
             "the dialog is told to go"
@@ -212,11 +216,14 @@ mod tests {
             "the expiry names the first question"
         );
         app.handle_ui(expiry, now);
-        assert_eq!(first.await.expect("the first ask finished"), Answer::Deny);
+        assert_eq!(
+            first.await.expect("the first ask finished"),
+            Answer::TimedOut(APPROVAL_TIMEOUT)
+        );
         assert_eq!(app.dialogs(), 1, "the second question keeps its dialog");
         assert!(!second.is_finished(), "the second call still waits for its operator");
         assert!(
-            screen(&mut app).contains("No answer in 30s"),
+            screen(&mut app).contains("no answer within 30 s"),
             "the operator is told why the first dialog closed"
         );
 
@@ -255,7 +262,7 @@ mod tests {
         assert_eq!(app.dialogs(), 0);
         let shown = screen(&mut app);
         assert!(
-            !shown.contains("No answer in 30s"),
+            !shown.contains("no answer within 30 s"),
             "no dialog closed, so nothing is said: {shown}"
         );
     }

@@ -1,7 +1,8 @@
 //! The welcome screen, the first frame the boot animation climbs into. A port of `welcomeLayout` and `headerLine` of
-//! `extensions/status-line/welcome.ts` and `format.ts`, joined the way `index.ts` joins them: the spider scene on the
-//! left (painted by the caller through the `spider` callback), the header, Usage and the others next to it, and the
-//! Resume, Todo and Usage columns below.
+//! `extensions/status-line/welcome.ts` and `format.ts`, joined the way `index.ts` joins them: in the nerd tier the spider
+//! scene on the left (painted by the caller through the `spider` callback), the header, Usage and the others next to it,
+//! and the Resume, Todo and Usage columns below. The unicode and ascii tiers draw no spider: the same sections start at
+//! column 0, with no art column.
 //!
 //! The layout is the static, fully typed one (Node's `typeLayout` at the end of its typing): this renderer has no
 //! clock. Colours are the theme tokens of the built-in `spidair-minimal` theme. Below [`WELCOME_MIN_COLS`] the
@@ -14,6 +15,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+use super::glyph::GlyphTier;
 use super::welcome_data::{
     RESUME_SLOTS, UsageSlot, WelcomeData, WelcomeInfo, WelcomeSession, WelcomeTodo, WelcomeUsage,
 };
@@ -26,7 +28,7 @@ pub const WELCOME_MIN_COLS: u16 = 56;
 const SCENE_COLS: u16 = 34;
 /// Height of the spider scene in rows (`SCENE.rows` of `spider.ts`).
 const SCENE_ROWS: u16 = 15;
-/// The art column: one leading space, then the scene.
+/// The nerd tier's art column: one leading space, then the scene.
 const ART_COLS: usize = 1 + SCENE_COLS as usize;
 /// From this width the header and Usage sit beside the spider and Resume | Todo | Usage run in three columns.
 const WIDE_COLS: usize = 110;
@@ -70,62 +72,99 @@ fn theme() -> &'static Theme {
     THEME.get_or_init(Theme::default)
 }
 
-/// Paints the welcome into `area` of `buf`. `spider` paints the big spider into the rectangle it is given: 34 by 15
-/// cells right of the margin, or an empty rectangle when the welcome is the one-line header.
+/// Paints the welcome into `area` of `buf` in the nerd tier, with the spider (see [`render_with`]).
 pub fn render(buf: &mut Buffer, area: Rect, data: &WelcomeData, spider: &dyn Fn(&mut Buffer, Rect)) {
+    render_with(buf, area, data, GlyphTier::Nerd, spider);
+}
+
+/// Paints the welcome into `area` of `buf` in the glyph tier `tier` (the TUI's icon mode, see [`GlyphTier`]). `spider`
+/// paints the big spider into the rectangle it is given: 34 by 15 cells right of the margin in the nerd tier, or an
+/// empty rectangle when the welcome is the one-line header or the tier draws no mascot (unicode and ascii).
+pub fn render_with(
+    buf: &mut Buffer,
+    area: Rect,
+    data: &WelcomeData,
+    tier: GlyphTier,
+    spider: &dyn Fn(&mut Buffer, Rect),
+) {
     let theme = theme();
     if area.width < WELCOME_MIN_COLS {
         spider(buf, Rect::new(area.x, area.y, 0, 0));
+        let header = for_tier(&header_line(&data.info.version, usize::from(area.width)), tier);
+        draw(buf, area, area.x, area.y, &header, theme);
+        return;
+    }
+    let scene = if tier == GlyphTier::Nerd {
+        Rect::new(
+            area.x.saturating_add(1),
+            area.y,
+            area.width.saturating_sub(1).min(SCENE_COLS),
+            area.height.min(SCENE_ROWS),
+        )
+    } else {
+        Rect::new(area.x, area.y, 0, 0)
+    };
+    spider(buf, scene);
+
+    let laid = layout(usize::from(area.width), data, tier);
+    let side_x = area.x.saturating_add(u16::try_from(laid.side_x).unwrap_or(u16::MAX));
+    for (i, row) in laid.side.iter().enumerate() {
+        draw(buf, area, side_x, row_y(area.y, i), &for_tier(row, tier), theme);
+    }
+    for (i, row) in laid.below.iter().enumerate() {
         draw(
             buf,
             area,
             area.x,
-            area.y,
-            &header_line(&data.info.version, usize::from(area.width)),
+            row_y(area.y, laid.top_rows + i),
+            &for_tier(row, tier),
             theme,
         );
-        return;
-    }
-    let scene_w = area.width.saturating_sub(1).min(SCENE_COLS);
-    let scene_h = area.height.min(SCENE_ROWS);
-    spider(buf, Rect::new(area.x.saturating_add(1), area.y, scene_w, scene_h));
-
-    let width = usize::from(area.width);
-    let laid = layout(width, data);
-    let with_text = width >= ART_COLS + laid.gap + 20;
-    let rows = usize::from(SCENE_ROWS).max(if with_text { laid.side.len() } else { 0 });
-    if with_text {
-        let side_x = area
-            .x
-            .saturating_add(u16::try_from(ART_COLS + laid.gap).unwrap_or(u16::MAX));
-        for (i, row) in laid.side.iter().enumerate() {
-            draw(buf, area, side_x, row_y(area.y, i), row, theme);
-        }
-    }
-    for (i, row) in laid.below.iter().enumerate() {
-        draw(buf, area, area.x, row_y(area.y, rows + i), row, theme);
     }
 }
 
 /// The number of rows [`render`] uses at `width` with `data`: the scene or the side column, then the rows below.
 pub fn height_for(width: u16, data: &WelcomeData) -> u16 {
+    height_for_with(width, data, GlyphTier::Nerd)
+}
+
+/// [`height_for`] in the glyph tier `tier` (the rows of [`render_with`]).
+pub fn height_for_with(width: u16, data: &WelcomeData, tier: GlyphTier) -> u16 {
     if width < WELCOME_MIN_COLS {
         return 1;
     }
-    let width = usize::from(width);
-    let laid = layout(width, data);
-    let side = if width >= ART_COLS + laid.gap + 20 {
-        laid.side.len()
-    } else {
-        0
-    };
-    let rows = usize::from(SCENE_ROWS).max(side) + laid.below.len();
-    u16::try_from(rows).unwrap_or(u16::MAX)
+    let laid = layout(usize::from(width), data, tier);
+    u16::try_from(laid.top_rows + laid.below.len()).unwrap_or(u16::MAX)
 }
 
 /// `y` plus `i` rows, saturating.
 fn row_y(y: u16, i: usize) -> u16 {
     y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX))
+}
+
+/// The line in the ascii tier: every character becomes one ASCII character of the same width (`─` a dash, `█` the bar's
+/// fill, `░` its gap, `·` and `…` a dot, `—` a dash), and any other non-ASCII character a `?`, so the columns keep their
+/// widths and the tier draws nothing but ASCII. The unicode and nerd tiers keep their characters.
+fn for_tier(line: &[Seg], tier: GlyphTier) -> Line {
+    if tier != GlyphTier::Ascii {
+        return line.to_vec();
+    }
+    line.iter()
+        .map(|s| Seg {
+            text: s
+                .text
+                .chars()
+                .map(|c| match c {
+                    '─' | '—' => '-',
+                    '█' => '#',
+                    '░' | '·' | '…' => '.',
+                    c if c.is_ascii() => c,
+                    _ => '?',
+                })
+                .collect(),
+            ..s.clone()
+        })
+        .collect()
 }
 
 /// Writes one line at (`x`, `y`), clipped to `area` and to the buffer.
@@ -148,15 +187,35 @@ fn draw(buf: &mut Buffer, area: Rect, x: u16, y: u16, line: &[Seg], theme: &Them
     }
 }
 
-/// The header and the sections, laid out for `width` (`welcomeLayout` of welcome.ts): `side` runs right of the scene,
-/// `below` is the full-width rows under it. Both are untyped: all rows are complete.
+/// The header and the sections, laid out for `width` (`welcomeLayout` of welcome.ts): `side` runs at column `side_x`
+/// from the top row (right of the art in the nerd tier, column 0 otherwise), and `below` is the full-width rows under
+/// the top block, which is `top_rows` tall. All rows are complete.
 struct Layout {
-    gap: usize,
+    side_x: usize,
     side: Vec<Line>,
     below: Vec<Line>,
+    top_rows: usize,
 }
 
-fn layout(width: usize, data: &WelcomeData) -> Layout {
+/// The layout from its two parts: the side runs drawn only when they fit beside the art (or at column 0), and the top
+/// block is the scene's height in the nerd tier, or the side's height when that is taller.
+fn finish(width: usize, tier: GlyphTier, side_x: usize, side: Vec<Line>, below: Vec<Line>) -> Layout {
+    let side = if width >= side_x + 20 { side } else { Vec::new() };
+    let scene_rows = if tier == GlyphTier::Nerd {
+        usize::from(SCENE_ROWS)
+    } else {
+        0
+    };
+    Layout {
+        side_x,
+        top_rows: scene_rows.max(side.len()),
+        side,
+        below,
+    }
+}
+
+fn layout(width: usize, data: &WelcomeData, tier: GlyphTier) -> Layout {
+    let marks = todo_marks(tier);
     let now = data.now_ms;
     let todo_title = data
         .todo
@@ -165,15 +224,22 @@ fn layout(width: usize, data: &WelcomeData) -> Layout {
         .map(|t| format!("{}/{} done", t.done, t.total));
     let todo = data.todo.as_ref().map(Option::as_ref);
 
-    // Wide: the header from row 1, then the three columns from row 8.
+    // The nerd tier's art column and the gap after it; the other tiers start the sections at column 0.
     let wide_gap = 4;
-    let cw = (width.saturating_sub(ART_COLS + wide_gap + 1 + 4) / 3).min(34);
+    let wide_side_x = if tier == GlyphTier::Nerd {
+        ART_COLS + wide_gap
+    } else {
+        0
+    };
+
+    // Wide: the header from row 1, then the three columns from row 8.
+    let cw = (width.saturating_sub(wide_side_x + 1 + 4) / 3).min(34);
     if width >= WIDE_COLS && cw >= 22 {
         let mut side: Vec<Line> = vec![Vec::new()];
         side.extend(
             text_block(&data.info, "  ")
                 .into_iter()
-                .map(|l| cut(l, width.saturating_sub(ART_COLS + wide_gap))),
+                .map(|l| cut(l, width.saturating_sub(wide_side_x))),
         );
         let resume = data
             .sessions
@@ -181,7 +247,12 @@ fn layout(width: usize, data: &WelcomeData) -> Layout {
             .map(|s| with_rule(rule("Resume", cw, None), resume_rows(s, cw, now)))
             .unwrap_or_default();
         let todo_col = todo
-            .map(|t| with_rule(rule("Todo", cw, todo_title.as_deref()), todo_rows(t, cw, TODO_ROWS)))
+            .map(|t| {
+                with_rule(
+                    rule("Todo", cw, todo_title.as_deref()),
+                    todo_rows(t, cw, TODO_ROWS, marks),
+                )
+            })
             .unwrap_or_default();
         let usage = data
             .usage
@@ -193,16 +264,12 @@ fn layout(width: usize, data: &WelcomeData) -> Layout {
             side.push(Vec::new());
             side.extend(body);
         }
-        return Layout {
-            gap: wide_gap,
-            side,
-            below: Vec::new(),
-        };
+        return finish(width, tier, wide_side_x, side, Vec::new());
     }
 
     // Narrow: the header from row 0 with Usage under it, beside the scene; Resume | Todo below both.
-    let gap = 3;
-    let rw = width.saturating_sub(ART_COLS + gap + 1);
+    let narrow_side_x = if tier == GlyphTier::Nerd { ART_COLS + 3 } else { 0 };
+    let rw = width.saturating_sub(narrow_side_x + 1);
     let pad = if rw < 46 { " " } else { "  " };
     let mut side: Vec<Line> = text_block(&data.info, pad).into_iter().map(|l| cut(l, rw)).collect();
     if let Some(u) = data.usage.as_ref().filter(|_| rw >= 26) {
@@ -220,7 +287,7 @@ fn layout(width: usize, data: &WelcomeData) -> Layout {
         .map(|t| {
             with_rule(
                 rule("Todo", inner.saturating_sub(half), todo_title.as_deref()),
-                todo_rows(t, inner.saturating_sub(half), TODO_ROWS),
+                todo_rows(t, inner.saturating_sub(half), TODO_ROWS, marks),
             )
         })
         .unwrap_or_default();
@@ -232,7 +299,7 @@ fn layout(width: usize, data: &WelcomeData) -> Layout {
             below.push(line);
         }
     }
-    Layout { gap, side, below }
+    finish(width, tier, narrow_side_x, side, below)
 }
 
 /// The header block: the wordmark, a rule, the version and model, the facts, and the hotkey hints.
@@ -317,7 +384,17 @@ fn resume_rows(sessions: &[WelcomeSession], w: usize, now: u64) -> Vec<Line> {
     rows
 }
 
-fn todo_rows(todo: Option<&WelcomeTodo>, w: usize, h: usize) -> Vec<Line> {
+/// The marks of the todo list, in progress and pending. Nerd keeps the symbols; unicode uses `»` and `·`, which every
+/// console font has; ascii uses `>` and `-`.
+fn todo_marks(tier: GlyphTier) -> (&'static str, &'static str) {
+    match tier {
+        GlyphTier::Nerd => ("◐ ", "○ "),
+        GlyphTier::Unicode => ("» ", "· "),
+        GlyphTier::Ascii => ("> ", "- "),
+    }
+}
+
+fn todo_rows(todo: Option<&WelcomeTodo>, w: usize, h: usize, marks: (&'static str, &'static str)) -> Vec<Line> {
     let open: &[_] = todo.map_or(&[], |t| t.open.as_slice());
     if open.is_empty() {
         return vec![vec![dim("none open")], vec![dim("(newest session)")]];
@@ -332,9 +409,9 @@ fn todo_rows(todo: Option<&WelcomeTodo>, w: usize, h: usize) -> Vec<Line> {
         .iter()
         .map(|it| {
             let (mark, token) = if it.in_progress {
-                ("◐ ", Token::Accent)
+                (marks.0, Token::Accent)
             } else {
-                ("○ ", Token::Dim)
+                (marks.1, Token::Dim)
             };
             vec![seg(mark, token), seg(trunc(&it.text, w.saturating_sub(2)), Token::Text)]
         })
@@ -689,22 +766,24 @@ mod hostile {
             }
         }
 
-        /// The layout at every width the screen uses it (from [`WELCOME_MIN_COLS`]): the rows below the scene are at most
-        /// the width, the rows beside it at most the room left after the art and the gap. Narrower, the screen is the
-        /// one-line header, which must fit too.
+        /// The layout at every width the screen uses it (from [`WELCOME_MIN_COLS`]) in every tier: the rows below the scene
+        /// are at most the width, the rows beside it at most the room left after the art and the gap (the whole width
+        /// without the art). Narrower, the screen is the one-line header, which must fit too.
         #[test]
         fn layout_rows_fit_the_width(t in hostile_text(), sessions in 0usize..=4, width in 0usize..=200) {
             prop_assert!(line_width(&header_line(&t, width)) <= width, "header wider than {width}");
             if width < usize::from(WELCOME_MIN_COLS) {
                 return Ok(());
             }
-            let laid = layout(width, &data(&t, sessions));
-            for row in &laid.below {
-                prop_assert!(line_width(row) <= width, "below row {} > {width}", line_width(row));
-            }
-            let beside = width.saturating_sub(ART_COLS + laid.gap);
-            for row in &laid.side {
-                prop_assert!(line_width(row) <= beside, "side row {} > {beside}", line_width(row));
+            for tier in [GlyphTier::Nerd, GlyphTier::Unicode, GlyphTier::Ascii] {
+                let laid = layout(width, &data(&t, sessions), tier);
+                for row in &laid.below {
+                    prop_assert!(line_width(row) <= width, "below row {} > {width}", line_width(row));
+                }
+                let beside = width.saturating_sub(laid.side_x);
+                for row in &laid.side {
+                    prop_assert!(line_width(row) <= beside, "side row {} > {beside}", line_width(row));
+                }
             }
         }
 

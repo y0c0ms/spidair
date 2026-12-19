@@ -76,7 +76,7 @@ fn line_width_is_exact_with_wide_text() {
     assert_eq!(line(&items[..1], 20, Edge::Top), format!("╭─ 漢字 {}╮", "─".repeat(11)));
     assert_eq!(
         line(&items, 20, Edge::Bottom),
-        format!("╰─ 漢字 › 🚀go {}╯", "─".repeat(4))
+        format!("╰─ 漢字 | 🚀go {}╯", "─".repeat(4))
     );
     assert_eq!(
         line(&[], 8, Edge::Bottom),
@@ -311,8 +311,8 @@ fn borders_and_sides_are_exact() {
     let (buf, _, _) = render(&mut e, 40);
     let rows = rows(&buf);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], "╭─ model-x › ~/src/spidair › ⎇ main ───╮");
-    assert_eq!(rows[2], "╰─ $0.01 › ctx 12% › 漢字 tokens ──────╯");
+    assert_eq!(rows[0], "╭─ model-x | ~/src/spidair | ⎇ main ───╮");
+    assert_eq!(rows[2], "╰─ $0.01 | ctx 12% | 漢字 tokens ──────╯");
     assert_eq!(rows[1], format!("│  text{}│", " ".repeat(32)));
     let theme = Theme::default();
     let model = &buf[(3, 0)];

@@ -1,6 +1,8 @@
 //! The tool hook of one agent, as [`spidair_agent::ToolHook`]. Per call, in order: the command guard (`spidair_guard::check`,
-//! first in `gate` too, so a blocked command never reaches the user); the approval gate (`spidair_approve`, which asks
-//! through the bridge); the extra members, after the gate, in the order given (the checkpoint hook goes there). Results
+//! first in `gate` too). A destructive command the guard blocks is put to the operator (allow once or deny); a secret
+//! rule refuses its first two identical attempts in a session and asks on the third (see `GuardHook::ask_operator`). Allowed
+//! by the operator, the call skips the approval gate. Otherwise the approval gate (`spidair_approve`, which asks through
+//! the bridge); the extra members, after the gate, in the order given (the checkpoint hook goes there). Results
 //! are redacted (`spidair_guard::learned::LearnedSecrets`), then the extra members' `after` run in order. The redaction is
 //! the one the model gets: the result is scrubbed before it enters the conversation. Before each result the credential
 //! files of the working directory and home are read again, so a value written to a `.env` during the session is
@@ -8,16 +10,29 @@
 //! and the secret files its rules look at, before it runs, so a secret file outside the working directory is scrubbed too.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use spidair_agent::ToolHook;
-use spidair_approve::{Approver, AskBridge, Mode};
+use spidair_approve::{Answer, Approver, AskBridge, AskRequest, Key, Mode};
 use spidair_guard::learned::LearnedSecrets;
 use spidair_guard::redact::{credential_files, home_dir, referenced_credential_files};
-use spidair_guard::{Context, Verdict, check_noting, referenced_dirs};
+use spidair_guard::{Context, RuleClass, Verdict, check_noting, referenced_dirs, rule_class};
 use spidair_types::{BoxFuture, ContentBlock, ToolOutput};
+
+/// The rule that deletes a home folder or the filesystem root: its question says what it deletes, starts on Deny, and
+/// offers no "allow for this session".
+const ROOT_OR_HOME: &str = "rm.recursive-force-root-or-home";
+/// A secret rule refuses the attempts of one call below this count, and asks from it on.
+const SECRET_ASKS_FROM: u32 = 3;
+
+/// Files a question nobody can answer (away mode) into the session's Inbox. A failure to file is logged; the call is
+/// refused either way.
+pub type InboxSink = Arc<dyn Fn(String) -> spidair_types::Result<()> + Send + Sync>;
 
 /// The members of one agent's hook (see the module docs).
 pub struct GuardHook {
@@ -26,6 +41,10 @@ pub struct GuardHook {
     secrets: RwLock<LearnedSecrets>,
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
+    inbox: Option<InboxSink>,
+    /// The tool call ids the operator allowed in a question of the command guard. Such a call skips the approval gate
+    /// and the guard's check in `before_call`: the operator's answer is the decision for that one call.
+    allowed: Mutex<HashSet<String>>,
     extra: Vec<Arc<dyn ToolHook>>,
 }
 
@@ -35,9 +54,9 @@ impl GuardHook {
         self.cx.write().unwrap_or_else(PoisonError::into_inner).cwd = cwd.to_path_buf();
     }
 
-    /// The command guard's refusal for the call, if it has one. The call first teaches the known values the secret files
-    /// it names (blocked or not) and the credential files of the directories it names.
-    fn guard(&self, tool: &str, args: &Value) -> Result<(), String> {
+    /// The command guard's verdict for the call. The call first teaches the known values the secret files it names
+    /// (blocked or not) and the credential files of the directories it names.
+    fn verdict(&self, tool: &str, args: &Value) -> Verdict {
         let (verdict, files) = {
             let cx = self.cx.read().unwrap_or_else(PoisonError::into_inner);
             let (verdict, mut files) = check_noting(tool, args, &cx);
@@ -48,10 +67,104 @@ impl GuardHook {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .learn_files(&files);
-        match verdict {
+        verdict
+    }
+
+    /// The refusal of a blocked call that is not put to the operator (`before_call`, and the refusals of `gate`).
+    fn guard(&self, tool: &str, args: &Value) -> Result<(), String> {
+        match self.verdict(tool, args) {
             Verdict::Allow => Ok(()),
-            Verdict::Block { rule, reason } => Err(format!("Blocked by the command guard ({rule}): {reason}")),
+            Verdict::Block { rule, reason, .. } => Err(refusal(rule, &reason)),
         }
+    }
+
+    /// Puts a call the command guard blocked to the operator, when the rule's class allows it, and returns `Ok` when the
+    /// operator allowed it. The refusal is the guard's own text, unless the dialog timed out. What the operator gets:
+    /// - a destructive rule: the question at once, with the command, the rule and its reason (`allow once`, `allow for
+    ///   this session` for the same rule and command, or `deny`);
+    /// - a secret rule: a refusal for the first two identical attempts of the session, then the question;
+    /// - nobody can answer (no question channel, or away mode): a refusal, and in away mode an Inbox question that names
+    ///   the command and the rule.
+    async fn ask_operator(&self, call: &BlockedCall<'_>) -> Result<(), String> {
+        let BlockedCall {
+            id,
+            tool,
+            args,
+            rule,
+            reason,
+            target,
+        } = *call;
+        let refused = refusal(rule, reason);
+        let subject = subject(args);
+        let attempt = format!("{tool} {}", normalised(&subject));
+        let asks = match rule_class(rule) {
+            RuleClass::Refuse => false,
+            RuleClass::Destructive => true,
+            RuleClass::Secret => self.approver.count_attempt(&attempt) >= SECRET_ASKS_FROM,
+        };
+        if !asks {
+            return Err(refused);
+        }
+        if self.approver.away() {
+            self.file_question(rule, tool, &subject, reason);
+            log_decision(rule, &attempt, "away: refused, filed in the Inbox");
+            return Err(refused);
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            log_decision(rule, &attempt, "no question channel: refused");
+            return Err(refused);
+        };
+        let home = self.cx.read().unwrap_or_else(PoisonError::into_inner).home.clone();
+        let offers_session = rule_class(rule) == RuleClass::Destructive && rule != ROOT_OR_HOME;
+        let key = Key {
+            tool: GRANT_TOOL.to_owned(),
+            pattern: format!("{rule} {attempt}"),
+        };
+        let req = AskRequest {
+            tool: tool.to_owned(),
+            pattern: key.pattern.clone(),
+            summary: format!("{tool} `{subject}` ({rule})"),
+            detail: question_detail(rule, reason, &subject, target, &home),
+            offers_session,
+            deny_focused: rule == ROOT_OR_HOME,
+        };
+        let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
+        match answer {
+            Answer::AllowOnce => {
+                log_decision(rule, &attempt, "allow once");
+                self.allowed_calls().insert(id.to_owned());
+                Ok(())
+            }
+            Answer::AllowSession => {
+                log_decision(rule, &attempt, "allow for this session");
+                self.allowed_calls().insert(id.to_owned());
+                Ok(())
+            }
+            Answer::Deny => {
+                log_decision(rule, &attempt, "deny");
+                Err(refused)
+            }
+            Answer::TimedOut(wait) => {
+                log_decision(rule, &attempt, "no answer");
+                Err(format!("no answer within {} s: {refused}", wait.as_secs()))
+            }
+        }
+    }
+
+    /// Files the refused question of a call nobody could answer in the session's Inbox (see [`InboxSink`]).
+    fn file_question(&self, rule: &str, tool: &str, subject: &str, reason: &str) {
+        let Some(inbox) = &self.inbox else { return };
+        let text = format!(
+            "The command guard blocked {tool} `{subject}` ({rule}: {reason}) and did not run it: away mode is on, so nobody \
+             could answer. Ask the user when they are back, or ask them to run it."
+        );
+        if let Err(e) = inbox(text) {
+            crate::ext_host::log_line(&format!("guard: the Inbox question for {rule} was not filed: {e}"));
+        }
+    }
+
+    fn allowed_calls(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Redacts the text and details of `out`, then runs the extra members' `after` in order.
@@ -84,8 +197,25 @@ impl ToolHook for GuardHook {
     fn gate(&self, tool_call_id: &str, tool: &str, args: &Value) -> BoxFuture<'_, Result<(), String>> {
         let (id, tool, args) = (tool_call_id.to_owned(), tool.to_owned(), args.clone());
         Box::pin(async move {
-            self.guard(&tool, &args)?;
-            self.approver.check(&tool, &args, self.bridge.as_deref()).await?;
+            let asked = match self.verdict(&tool, &args) {
+                Verdict::Allow => false,
+                Verdict::Block { rule, reason, target } => {
+                    let call = BlockedCall {
+                        id: &id,
+                        tool: &tool,
+                        args: &args,
+                        rule,
+                        reason: &reason,
+                        target: target.as_deref(),
+                    };
+                    self.ask_operator(&call).await?;
+                    true
+                }
+            };
+            // A call the operator allowed in a guard question is the operator's answer: no second question for it.
+            if !asked {
+                self.approver.check(&tool, &args, self.bridge.as_deref()).await?;
+            }
             for member in &self.extra {
                 member.gate(&id, &tool, &args).await?;
             }
@@ -95,6 +225,15 @@ impl ToolHook for GuardHook {
 
     fn before(&self, tool: &str, args: &Value) -> Result<(), String> {
         self.guard(tool, args)?;
+        self.extra.iter().try_for_each(|member| member.before(tool, args))
+    }
+
+    /// The command guard, unless the operator allowed this call in a question (see `GuardHook::allowed`), then the
+    /// extensions' members as before.
+    fn before_call(&self, tool_call_id: &str, tool: &str, args: &Value) -> Result<(), String> {
+        if !self.allowed_calls().remove(tool_call_id) {
+            self.guard(tool, args)?;
+        }
         self.extra.iter().try_for_each(|member| member.before(tool, args))
     }
 
@@ -137,33 +276,55 @@ fn redact_string(secrets: &LearnedSecrets, text: &mut String) {
 /// redaction only. The home directory is `$HOME` (empty when unset), and the secrets to redact are read from the
 /// environment and the credential files once, here.
 pub fn guard_hook(cwd: &Path) -> Arc<GuardHook> {
-    composed_hook(cwd, false, Arc::new(Approver::new(cwd, Mode::Yolo)), None, Vec::new())
+    composed_hook(
+        cwd,
+        false,
+        Arc::new(Approver::new(cwd, Mode::Yolo)),
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// The guard for a child agent: as [`guard_hook`], and it also blocks a whole-suite test run (`test.unfiltered-suite`).
 pub fn child_guard_hook(cwd: &Path) -> Arc<GuardHook> {
-    composed_hook(cwd, true, Arc::new(Approver::new(cwd, Mode::Yolo)), None, Vec::new())
+    composed_hook(
+        cwd,
+        true,
+        Arc::new(Approver::new(cwd, Mode::Yolo)),
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// The hook of an agent working in `cwd`: the command guard (`child` also blocks a whole-suite test run), then the
-/// approval gate of `approver` (an `ask` it cannot answer, with no `bridge`, is refused), then `extra` in order.
+/// approval gate of `approver` (an `ask` it cannot answer, with no `bridge`, is refused), then `extra` in order. The
+/// guard's questions go to `bridge`; with none, or with `approver` away, a blocked call is refused, and in away mode it is
+/// filed through `inbox`.
 pub fn composed_hook(
     cwd: &Path,
     child: bool,
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
+    inbox: Option<InboxSink>,
     extra: Vec<Arc<dyn ToolHook>>,
 ) -> Arc<GuardHook> {
-    build_hook(cwd, &home_dir(), child, approver, bridge, extra)
+    build_hook(cwd, &home_dir(), child, approver, bridge, inbox, extra)
 }
 
 /// [`composed_hook`] with the home directory given.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the hook's parts: the working directory and home, the child flag, the approver, the question channel, the Inbox sink and the extra members"
+)]
 fn build_hook(
     cwd: &Path,
     home: &Path,
     child: bool,
     approver: Arc<Approver>,
     bridge: Option<Arc<dyn AskBridge>>,
+    inbox: Option<InboxSink>,
     extra: Vec<Arc<dyn ToolHook>>,
 ) -> Arc<GuardHook> {
     Arc::new(GuardHook {
@@ -175,14 +336,79 @@ fn build_hook(
         secrets: RwLock::new(LearnedSecrets::from_env_in(cwd, home)),
         approver,
         bridge,
+        inbox,
+        allowed: Mutex::new(HashSet::new()),
         extra,
     })
+}
+
+/// A call the command guard blocked, as the question about it is made: its tool call id, its tool and arguments, and the
+/// blocking rule with its reason and target (see [`Verdict::Block`]).
+#[derive(Clone, Copy)]
+struct BlockedCall<'a> {
+    id: &'a str,
+    tool: &'a str,
+    args: &'a Value,
+    rule: &'static str,
+    reason: &'a str,
+    target: Option<&'a Path>,
+}
+
+/// The grant namespace of the command guard's questions: a key `(GRANT_TOOL, "<rule> <attempt>")` in the approver's grants.
+const GRANT_TOOL: &str = "guard";
+
+/// The refusal the model gets for a blocked call.
+fn refusal(rule: &str, reason: &str) -> String {
+    format!("Blocked by the command guard ({rule}): {reason}")
+}
+
+/// What the call acts on: its command, or its path.
+fn subject(args: &Value) -> String {
+    args.get("command")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A command or path with its whitespace runs made one space: two attempts that differ only in spacing are the same.
+fn normalised(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The dialog's detail: the command, the rule and its reason, and for a root-or-home delete what it removes.
+fn question_detail(rule: &str, reason: &str, subject: &str, target: Option<&Path>, home: &Path) -> String {
+    let mut lines = vec![subject.to_owned(), format!("Rule {rule}: {reason}")];
+    if let Some(target) = target {
+        let what = if target == Path::new("/") {
+            "the filesystem root"
+        } else if target == home {
+            "your home folder"
+        } else {
+            "a folder that holds your home folder"
+        };
+        lines.push(format!("It deletes everything under {}: {what}.", target.display()));
+    }
+    lines.join("\n")
+}
+
+/// One line in `spidair.log` for an operator decision on a guard question: the rule, a hash of the normalised call (the
+/// command itself is not logged), what was decided, and the time.
+fn log_decision(rule: &str, attempt: &str, outcome: &str) {
+    let hash = Sha256::digest(attempt.as_bytes());
+    let short = hash.iter().take(8).fold(String::with_capacity(16), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    let at = spidair_types::ids::now_ms();
+    crate::ext_host::log_line(&format!("guard {rule} call {short}: {outcome} (at {at} ms)"));
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use serde_json::json;
     use spidair_approve::{Answer, AskRequest};
@@ -246,6 +472,7 @@ mod tests {
             false,
             Arc::new(Approver::new("/w", mode)),
             bridge,
+            None,
             extra,
         )
     }
@@ -254,16 +481,284 @@ mod tests {
         hook.gate("call-1", tool, &args).await
     }
 
+    /// Answers every question with `answer` and keeps the questions, to check what the operator is shown.
+    struct Questions {
+        answer: Answer,
+        seen: Mutex<Vec<AskRequest>>,
+    }
+
+    impl Questions {
+        fn asked(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
+        fn last(&self) -> AskRequest {
+            self.seen.lock().unwrap().last().cloned().expect("a question was asked")
+        }
+    }
+
+    impl AskBridge for Questions {
+        fn ask(&self, req: AskRequest) -> BoxFuture<'_, Answer> {
+            self.seen.lock().unwrap().push(req);
+            let answer = self.answer;
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// A hook for a session in `/w` with home `/home/u`, whose questions go to a [`Questions`] bridge, and whose Inbox
+    /// sink (when `inbox` is given) collects the texts it files.
+    fn questioned(
+        answer: Answer,
+        mode: Mode,
+        inbox: Option<&Arc<Mutex<Vec<String>>>>,
+    ) -> (Arc<GuardHook>, Arc<Questions>) {
+        let questions = Arc::new(Questions {
+            answer,
+            seen: Mutex::new(Vec::new()),
+        });
+        let sink = inbox.map(|filed| {
+            let filed = Arc::clone(filed);
+            Arc::new(move |text: String| {
+                filed.lock().unwrap().push(text);
+                Ok(())
+            }) as InboxSink
+        });
+        let hook = build_hook(
+            Path::new("/w"),
+            Path::new("/home/u"),
+            false,
+            Arc::new(Approver::new("/w", mode)),
+            Some(Arc::clone(&questions) as Arc<dyn AskBridge>),
+            sink,
+            Vec::new(),
+        );
+        (hook, questions)
+    }
+
+    /// One tool call as the agent runs it: `gate`, then `before_call` with the same call id.
+    async fn run_call(hook: &dyn ToolHook, id: &str, tool: &str, args: &Value) -> Result<(), String> {
+        hook.gate(id, tool, args).await?;
+        hook.before_call(id, tool, args)
+    }
+
+    fn bash_call(command: &str) -> Value {
+        json!({ "command": command })
+    }
+
+    /// A destructive command is put to the operator at once, with the command, the rule and its reason; allow runs it
+    /// once, and the approval gate does not ask a second time for that call (Ask mode would).
     #[tokio::test]
-    async fn a_blocked_command_never_reaches_the_bridge() {
-        let bridge = counting(Answer::AllowOnce);
-        let hook = make_hook(Mode::Ask, Some(&bridge), Vec::new());
-        let err = gate(hook.as_ref(), "bash", json!({"command": "rm -rf /"}))
+    async fn a_destructive_command_asks_and_allow_once_runs_it_without_a_second_question() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
             .await
-            .expect_err("the guard blocks it");
-        assert!(err.starts_with("Blocked by the command guard"), "{err}");
-        assert!(hook.before("bash", &json!({"command": "rm -rf /"})).is_err());
-        assert_eq!(bridge.asked.load(Ordering::SeqCst), 0, "the user is not asked");
+            .expect("the operator allowed it");
+        assert_eq!(
+            questions.asked(),
+            1,
+            "one question for the call, not one from the guard and one from the mode"
+        );
+        let shown = questions.last();
+        assert_eq!(shown.tool, "bash");
+        assert_eq!(shown.summary, "bash `git reset --hard` (git.reset-hard)");
+        assert!(
+            shown
+                .detail
+                .starts_with("git reset --hard\nRule git.reset-hard: git reset --hard destroys"),
+            "{}",
+            shown.detail
+        );
+        assert!(shown.offers_session && !shown.deny_focused, "{shown:?}");
+        run_call(hook.as_ref(), "call-2", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect("a second call is a second question, not the first call's answer");
+        assert_eq!(questions.asked(), 2, "allow once is for one call");
+    }
+
+    /// Deny refuses the call with the guard's refusal text, as the refusal was before the question.
+    #[tokio::test]
+    async fn deny_returns_the_guards_refusal_as_today() {
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, None);
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            err,
+            "Blocked by the command guard (git.reset-hard): git reset --hard destroys uncommitted changes. Use 'git stash' first."
+        );
+        assert_eq!(questions.asked(), 1);
+    }
+
+    /// A dialog nobody answers in time says so: the wait is named, and the refusal is not a denial by the user.
+    #[tokio::test]
+    async fn a_timed_out_question_says_no_answer_within_the_wait() {
+        let (hook, _questions) = questioned(Answer::TimedOut(Duration::from_secs(30)), Mode::Ask, None);
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect_err("refused");
+        assert!(
+            err.starts_with("no answer within 30 s: Blocked by the command guard (git.reset-hard): "),
+            "{err}"
+        );
+        assert!(!err.contains("Denied by the user"), "{err}");
+    }
+
+    /// "Allow for this session" keeps the rule and the normalised command: the same command with other spacing runs
+    /// without a question, another command asks again.
+    #[tokio::test]
+    async fn allow_for_this_session_keeps_the_rule_and_the_normalised_command() {
+        let (hook, questions) = questioned(Answer::AllowSession, Mode::Ask, None);
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect("allowed");
+        run_call(hook.as_ref(), "call-2", "bash", &bash_call("git  reset   --hard"))
+            .await
+            .expect("the same command runs under the session grant");
+        assert_eq!(questions.asked(), 1);
+        run_call(hook.as_ref(), "call-3", "bash", &bash_call("git reset --hard HEAD~1"))
+            .await
+            .expect("allowed again");
+        assert_eq!(questions.asked(), 2, "another command is another question");
+    }
+
+    /// The home folder and the filesystem root are asked with what they delete, the question starts on Deny, and no
+    /// session grant is offered.
+    #[tokio::test]
+    async fn deleting_the_home_folder_or_the_root_starts_on_deny_and_offers_no_session() {
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, None);
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("rm -rf ~"))
+            .await
+            .expect_err("denied");
+        let home = questions.last();
+        assert!(home.deny_focused && !home.offers_session, "{home:?}");
+        // The path is checked by its components in spidair-guard's tests: the text names it with the host's separators, so
+        // here the question is checked by what it says it deletes.
+        assert!(home.detail.contains("It deletes everything under "), "{}", home.detail);
+        assert!(home.detail.contains(": your home folder."), "{}", home.detail);
+        run_call(hook.as_ref(), "call-2", "bash", &bash_call("rm -rf /"))
+            .await
+            .expect_err("denied");
+        let root = questions.last();
+        assert!(root.detail.contains(": the filesystem root."), "{}", root.detail);
+    }
+
+    /// A secret is refused on its first two identical tries, asked on the third, and the answer is not remembered: the
+    /// normalised call counts, and no session grant is offered.
+    #[tokio::test]
+    async fn a_secret_is_refused_twice_then_asked_on_the_third_identical_try() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
+        for id in ["call-1", "call-2"] {
+            let err = run_call(hook.as_ref(), id, "bash", &bash_call("cat .env"))
+                .await
+                .expect_err("refused");
+            assert!(err.starts_with("Blocked by the command guard (secret.file)"), "{err}");
+        }
+        assert_eq!(
+            questions.asked(),
+            0,
+            "the first two tries are refused without a question"
+        );
+        run_call(hook.as_ref(), "call-3", "bash", &bash_call("cat  .env"))
+            .await
+            .expect("the operator allowed the third try");
+        assert_eq!(questions.asked(), 1);
+        assert!(!questions.last().offers_session, "a secret offers no session grant");
+        run_call(hook.as_ref(), "call-4", "bash", &bash_call("cat .env"))
+            .await
+            .expect("allowed once: the fourth try asks again and gets allowed again");
+        assert_eq!(questions.asked(), 2, "the answer is not remembered");
+    }
+
+    /// A secret the operator denies on the third try is refused, and the question comes again on the next try.
+    #[tokio::test]
+    async fn a_denied_secret_question_is_refused_and_asked_again_on_the_next_try() {
+        let (hook, questions) = questioned(Answer::Deny, Mode::Ask, None);
+        for id in ["call-1", "call-2", "call-3", "call-4"] {
+            run_call(hook.as_ref(), id, "bash", &bash_call("cat .env"))
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(questions.asked(), 2, "asked on the third and the fourth try");
+    }
+
+    /// Away mode: nobody can answer, so the call is refused without a question, and the Inbox gets a question that names
+    /// the command and the rule. A secret's first two tries file nothing.
+    #[tokio::test]
+    async fn away_mode_refuses_and_files_an_inbox_question_naming_the_command_and_rule() {
+        let filed = Arc::new(Mutex::new(Vec::new()));
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, Some(&filed));
+        hook.approver.away_latch().store(true, Ordering::SeqCst);
+        run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect_err("refused");
+        assert_eq!(questions.asked(), 0, "nobody is asked while away");
+        let texts = filed.lock().unwrap().clone();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].contains("`git reset --hard`") && texts[0].contains("git.reset-hard"),
+            "{}",
+            texts[0]
+        );
+        for id in ["call-2", "call-3"] {
+            run_call(hook.as_ref(), id, "bash", &bash_call("cat .env"))
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(
+            filed.lock().unwrap().len(),
+            1,
+            "a secret's first two tries file nothing"
+        );
+        run_call(hook.as_ref(), "call-4", "bash", &bash_call("cat .env"))
+            .await
+            .expect_err("refused on the third try too, while away");
+        let texts = filed.lock().unwrap().clone();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[1].contains("`cat .env`") && texts[1].contains("secret.file"),
+            "{}",
+            texts[1]
+        );
+    }
+
+    /// Print and rpc have no question channel: a destructive call is refused as before, and nothing is filed (away mode
+    /// is off).
+    #[tokio::test]
+    async fn without_a_question_channel_the_call_is_refused_and_nothing_is_filed() {
+        let filed = Arc::new(Mutex::new(Vec::new()));
+        let hook = build_hook(
+            Path::new("/w"),
+            Path::new("/home/u"),
+            false,
+            Arc::new(Approver::new("/w", Mode::Yolo)),
+            None,
+            Some(Arc::new(move |text: String| {
+                filed.lock().unwrap().push(text);
+                Ok(())
+            }) as InboxSink),
+            Vec::new(),
+        );
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("git reset --hard"))
+            .await
+            .expect_err("refused");
+        assert!(
+            err.starts_with("Blocked by the command guard (git.reset-hard)"),
+            "{err}"
+        );
+    }
+
+    /// The guard's refusal of what is not a safety rule (a parse error) is a refusal, never a question.
+    #[tokio::test]
+    async fn a_parse_error_stays_a_refusal_and_is_not_asked() {
+        let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("echo 'it"))
+            .await
+            .expect_err("refused");
+        assert!(
+            err.starts_with("Blocked by the command guard (shell.unparsed)"),
+            "{err}"
+        );
+        assert_eq!(questions.asked(), 0);
     }
 
     #[tokio::test]
@@ -292,6 +787,7 @@ mod tests {
             false,
             approver,
             Some(Arc::clone(&bridge) as Arc<dyn AskBridge>),
+            None,
             Vec::new(),
         );
         let edit = json!({"path": "/home/u/.config/spidair/agent/models.json", "edits": []});
@@ -451,6 +947,7 @@ mod leak_tests {
             false,
             Arc::new(Approver::new(&repo, Mode::Yolo)),
             None,
+            None,
             Vec::new(),
         );
 
@@ -489,6 +986,7 @@ mod leak_tests {
             false,
             Arc::new(Approver::new(&repo, Mode::Yolo)),
             None,
+            None,
             Vec::new(),
         );
         let before = hook.after("read", ToolOutput::text("nothing secret"));
@@ -521,6 +1019,7 @@ mod leak_tests {
             &home,
             false,
             Arc::new(Approver::new(&repo, Mode::Yolo)),
+            None,
             None,
             Vec::new(),
         )

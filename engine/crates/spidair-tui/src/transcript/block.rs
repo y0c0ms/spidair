@@ -13,6 +13,7 @@ use super::tool::Tool;
 use super::view::{notice_mark, prompt_markdown};
 use crate::markdown::{self, Finished, OpenCode, pad};
 use crate::panel::viewer::DiagramId;
+use crate::prompt_frame::icons::IconMode;
 use crate::text::slice_or_empty;
 use crate::text::{self, wrap};
 use crate::theme::{Theme, Token};
@@ -76,6 +77,8 @@ pub(super) struct Ctx<'a> {
     pub(super) thinking_label: Option<&'a str>,
     pub(super) thinking_style: ThinkingStyle,
     pub(super) tools_expanded: bool,
+    /// One esc press has armed the stop of the run: the running calls say so (see `view::STOP_AGAIN_HINT`).
+    pub(super) stop_armed: bool,
 }
 
 /// A transcript entry with its lines cached for one width.
@@ -174,7 +177,7 @@ impl Block {
         let mut diagrams = Vec::new();
         let lines = match &mut self.kind {
             Kind::User(text, brief) => {
-                let (mut lines, marks) = user(text, ctx.width, ctx.diagram_cap, theme);
+                let (mut lines, marks) = user(text, ctx.width, ctx.diagram_cap, theme, ctx.thinking_style.icons);
                 if let Some(b) = brief {
                     lines.extend(brief_lines(b, ctx, inner));
                 }
@@ -187,7 +190,7 @@ impl Block {
             }
             Kind::Thinking(r) => hidden_thinking(r, ctx, inner, thinking),
             Kind::Tool(tool) => tool.layout(ctx),
-            Kind::Label(text, token) => vec![label(text, *token, inner, theme)],
+            Kind::Label(text, token) => vec![label(text, *token, inner, theme, ctx.thinking_style.icons)],
         };
         Cache::whole(ctx.width, lines, diagrams)
     }
@@ -213,11 +216,11 @@ impl Block {
 
     /// The text the find bar searches this block in: the content as it reads, the whole output of a call whether it is
     /// drawn collapsed or not, and the row a call's header shows.
-    pub(super) fn search_text(&self, out: &mut String) {
+    pub(super) fn search_text(&self, out: &mut String, icons: IconMode) {
         match &self.kind {
             Kind::User(text, _) | Kind::Label(text, _) => out.push_str(text),
             Kind::Text(r) | Kind::Thinking(r) => out.push_str(r.stream.text()),
-            Kind::Tool(tool) => tool.search_text(out),
+            Kind::Tool(tool) => tool.search_text(out, icons),
         }
     }
 }
@@ -326,9 +329,15 @@ fn spacer() -> Line<'static> {
 
 /// The user's prompt: markdown on `userMessageBg` behind the prompt glyph (the first line, the rest indented), one row
 /// and column of padding. Also the diagram rows.
-fn user(text: &str, width: u16, diagram_cap: u16, theme: &Theme) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
+fn user(
+    text: &str,
+    width: u16,
+    diagram_cap: u16,
+    theme: &Theme,
+    icons: IconMode,
+) -> (Vec<Line<'static>>, Vec<(usize, DiagramId)>) {
     let bg = theme.bg(Token::UserMessageBg);
-    let md = prompt_markdown(text.trim());
+    let md = prompt_markdown(text.trim(), icons);
     let (body, marks) = markdown::render_prompt(&md, width.saturating_sub(2).max(1), diagram_cap, theme);
     let mut lines = vec![Line::default()];
     lines.extend(pad(body, theme.fg(Token::UserMessageText)));
@@ -341,7 +350,13 @@ fn user(text: &str, width: u16, diagram_cap: u16, theme: &Theme) -> (Vec<Line<'s
 /// The brief under a user box, outside its background: a dim chip, and with tools expanded the block.
 fn brief_lines(b: &Brief, ctx: &Ctx<'_>, width: usize) -> Vec<Line<'static>> {
     let dim = ctx.theme.fg(Token::Muted);
-    let mut lines = vec![label(&b.chip(), Token::Muted, width, ctx.theme)];
+    let mut lines = vec![label(
+        &b.chip(),
+        Token::Muted,
+        width,
+        ctx.theme,
+        ctx.thinking_style.icons,
+    )];
     if ctx.tools_expanded {
         for l in b.body.lines() {
             lines.extend(wrap(&Line::styled(format!(" {l}"), dim), width));
@@ -386,11 +401,11 @@ fn hidden_thinking(r: &mut Reveal, ctx: &Ctx<'_>, width: usize, style: Style) ->
 }
 
 /// One notice: its level mark and text, in the level's colour, cut to `width` columns (a longer text is cut with `…`).
-fn label(text: &str, token: Token, width: usize, theme: &Theme) -> Line<'static> {
+fn label(text: &str, token: Token, width: usize, theme: &Theme, icons: IconMode) -> Line<'static> {
     let first = text.lines().next().unwrap_or_default();
     let more = if text.lines().nth(1).is_some() { "…" } else { "" };
     let shown = Line::from(Span::styled(
-        format!("{} {first}{more}", notice_mark(token)),
+        format!("{} {first}{more}", notice_mark(token, icons)),
         theme.fg(token),
     ));
     let mut line = text::truncate(&shown, width.saturating_sub(1), "…");
@@ -458,6 +473,7 @@ mod tests {
                 low_motion: false,
             },
             tools_expanded: false,
+            stop_armed: false,
         }
     }
 
@@ -605,7 +621,7 @@ mod tests {
         // unless the prompt keeps its line breaks.
         let theme = Theme::default();
         let text = "Away mode off (away 0 min, since 22:13 UTC).\nAnswered for you:\n- 22:13 the agent asked: blocked\nReminders sent to keep going: 1.";
-        let (lines, _) = user(text, 80, DIAGRAM_CAP, &theme);
+        let (lines, _) = user(text, 80, DIAGRAM_CAP, &theme, IconMode::Nerd);
         let rows: Vec<String> = lines
             .iter()
             .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())

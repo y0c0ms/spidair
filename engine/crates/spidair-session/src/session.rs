@@ -38,6 +38,33 @@ pub fn entries_loaded_on_this_thread() -> u64 {
 
 thread_local! {
     static ENTRIES_LOADED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LOAD_OBSERVER: std::cell::RefCell<Option<LoadObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Told the bytes of a session file each read of this thread takes (see [`with_load_progress`]).
+pub type LoadObserver = std::rc::Rc<dyn Fn(u64)>;
+
+/// Runs `f` with `observer` told each chunk of session bytes this thread reads: each line the scan of a file reads and
+/// each entry the loads and the path reader parse. The observer is removed when `f` returns (or panics), so the caller
+/// can draw progress while the load runs on its thread.
+pub fn with_load_progress<T>(observer: LoadObserver, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<LoadObserver>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            LOAD_OBSERVER.with(|o| *o.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(LOAD_OBSERVER.with(|o| o.replace(Some(observer))));
+    f()
+}
+
+/// Reports `bytes` read from a session file to the observer of this thread, if one is set.
+pub(crate) fn report_load(bytes: u64) {
+    let observer = LOAD_OBSERVER.with(|o| o.borrow().clone());
+    if let Some(observer) = observer {
+        observer(bytes);
+    }
 }
 
 /// A compaction to append (see [`Session::append_compaction`]).
@@ -93,8 +120,10 @@ impl Iterator for PathReader {
                 }
             };
             if let Ok(entry) = serde_json::from_slice(&bytes) {
+                report_load(len);
                 return Some(entry);
             }
+            report_load(len);
         }
         None
     }
@@ -184,6 +213,40 @@ fn read_header(path: &Path) -> Result<SessionHeader> {
         }
         Err(Error::Session(format!("not a session file: {}", path.display())))
     })
+}
+
+/// The bytes read from the end of a session file by [`check_opens`]: the last entries that the check parses.
+const OPEN_CHECK_TAIL_BYTES: u64 = 64 << 10;
+
+/// Checks that the session file at `path` opens, reading only its header line and its last [`OPEN_CHECK_TAIL_BYTES`]:
+/// the time does not grow with the file, which is what a restart's preflight needs. Garbage lines are skipped, as on
+/// open. Writes nothing and takes no claim on the file.
+///
+/// # Errors
+/// The file cannot be read, or it has no session header.
+pub fn check_opens(path: &Path) -> Result<SessionHeader> {
+    check_opens_with_tail(path, OPEN_CHECK_TAIL_BYTES).map(|(header, _)| header)
+}
+
+/// [`check_opens`] with the tail length given, and the bytes of the tail it read (at most `tail`).
+fn check_opens_with_tail(path: &Path, tail: u64) -> Result<(SessionHeader, u64)> {
+    let header = read_header(path)?;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(tail);
+    let read = index::read_shared(&mut file, |file| {
+        file.seek(SeekFrom::Start(start))?;
+        let mut lines = BufReader::new(file).split(b'\n');
+        if start > 0 {
+            // The line the tail starts in is cut: the entry before it is not read.
+            lines.next();
+        }
+        for line in lines {
+            index::parse_line(&line?, 0);
+        }
+        Ok(len - start)
+    })?;
+    Ok((header, read))
 }
 
 /// The text of the first user message of the session file `file`, read from its start (see `Session::first_user_text`).
@@ -936,6 +999,7 @@ impl Session {
                     index::read_shared(f, |file| index::read_at(file, r.off, r.len))?
                 };
                 ENTRIES_LOADED.with(|n| n.set(n.get() + 1));
+                report_load(r.len);
                 Ok(serde_json::from_slice(&bytes)?)
             })
             .collect()
@@ -2457,5 +2521,79 @@ mod tests {
             4,
             "that copy, the summary, then the two kept user messages"
         );
+    }
+
+    /// A session file of about `bytes` bytes: a header and custom entries of `pad` bytes each, chained by their parent.
+    fn large_session_file(dir: &Path, bytes: usize) -> PathBuf {
+        use std::fmt::Write as _;
+        let path = dir.join("large.jsonl");
+        let pad = "x".repeat(1000);
+        let mut text = String::from(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"large\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/work\"}\n",
+        );
+        let mut parent = String::new();
+        let mut i = 0;
+        while text.len() < bytes {
+            let id = format!("e{i}");
+            let parent_field = if parent.is_empty() {
+                String::new()
+            } else {
+                format!("\"parentId\":\"{parent}\",")
+            };
+            writeln!(
+                text,
+                "{{\"type\":\"custom\",\"id\":\"{id}\",{parent_field}\"timestamp\":\"2026-01-01T00:00:00Z\",\"customType\":\"fixture\",\"data\":{{\"pad\":\"{pad}\"}}}}"
+            )
+            .unwrap();
+            parent = id;
+            i += 1;
+        }
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_open_check_reads_only_the_tail_of_a_large_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 20 << 20);
+        let (header, read) = check_opens_with_tail(&path, OPEN_CHECK_TAIL_BYTES).unwrap();
+        assert_eq!(header.id, "large");
+        assert!(
+            read <= OPEN_CHECK_TAIL_BYTES,
+            "the check reads the tail only: {read} bytes of a {} byte file",
+            fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(check_opens(&path).unwrap().id, "large");
+    }
+
+    #[test]
+    fn the_open_check_refuses_a_file_without_a_session_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.jsonl");
+        fs::write(&path, "not json\n{\"type\":\"custom\",\"id\":\"a\"}\n").unwrap();
+        let error = check_opens(&path).unwrap_err();
+        assert!(error.to_string().contains("not a session file"), "{error}");
+    }
+
+    #[test]
+    fn the_load_observer_is_told_each_line_of_a_scan_and_is_removed_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 4 << 20);
+        let size = fs::metadata(&path).unwrap().len();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((0_u64, 0_u64)));
+        let sink = std::rc::Rc::clone(&seen);
+        let observer: LoadObserver = std::rc::Rc::new(move |bytes: u64| {
+            let mut seen = sink.borrow_mut();
+            seen.0 += 1;
+            seen.1 += bytes;
+        });
+        let session = with_load_progress(observer, || Session::open(&path).unwrap());
+        let (calls, bytes) = *seen.borrow();
+        assert!(calls > 1000, "the observer is told each line: {calls} calls");
+        assert_eq!(bytes, size, "every byte of the file is reported once");
+        assert_eq!(session.len(), session.entries().unwrap().len());
+        let before = calls;
+        report_load(1);
+        assert_eq!(seen.borrow().0, before, "no observer is set after the call");
     }
 }

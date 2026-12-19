@@ -288,6 +288,7 @@ pub(crate) fn scan_file(file: &mut File, from: u64) -> Result<Scan> {
         if n == 0 {
             break;
         }
+        crate::session::report_load(n);
         let complete = line.last() == Some(&b'\n');
         let body = if complete { &line[..line.len() - 1] } else { &line[..] };
         let mut entry = false;

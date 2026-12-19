@@ -1,11 +1,10 @@
 ---
 source: crates/spidair-tui/src/panel/side/browser.rs
-assertion_line: 414
 expression: text(&buf)
 ---
-                 ║  ⊕ Browser  ⊕  »
+                 ║  B Browser  B  »
                  ║ ─────────────────
-                 ║  ←  →  ↻  ⌖   Se…
+                 ║  ←  →  r  +   Se…
                  ║ Type a URL above
                  ║ (F6) to open the
                  ║ browser.
@@ -14,4 +13,4 @@ expression: text(&buf)
                  ║
                  ║ p/F6 url · ctrl+…
                  ║ ─────────────────
-                 ║ alt+0 focus · al…
+                 ║ alt+0 settings ·…

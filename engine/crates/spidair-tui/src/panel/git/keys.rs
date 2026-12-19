@@ -5,6 +5,7 @@ use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::view::BOX_HEIGHT;
 use super::{Choice, Confirm, GitView, Group, Row, act, branches, status};
 use crate::overlay::git_commit::{BoxKey, GitBox, Target as BoxTarget, Verb as BoxVerb};
 use crate::panel::side::ViewRequest;
@@ -500,6 +501,13 @@ impl GitView {
         true
     }
 
+    /// `+` and `-`: the commit box grows or shrinks by `delta` rows, within its bounds (see `view::box_height`).
+    pub(super) fn resize_box(&mut self, delta: i32) -> bool {
+        let current = i32::from(self.box_rows.max(BOX_HEIGHT));
+        self.box_rows = u16::try_from((current + delta).max(i32::from(BOX_HEIGHT))).unwrap_or(u16::MAX);
+        true
+    }
+
     /// `a`: stage everything.
     pub(super) fn stage_all(&mut self) -> bool {
         self.start(Some(act::Act::StageAll))
@@ -539,9 +547,9 @@ impl GitView {
             'p' => self.open_transfer(BoxVerb::Pull),
             'b' => self.focus_tree(),
             'g' => self.focus_graph(),
+            '+' => self.resize_box(1),
+            '-' => self.resize_box(-1),
             'F' => self.cycle_filter(),
-            '+' => self.resize_graph(1),
-            '-' => self.resize_graph(-1),
             'S' => self.switch_branch(),
             'm' => self.open_menu_at_cursor(),
             'B' => self.open_picker(),

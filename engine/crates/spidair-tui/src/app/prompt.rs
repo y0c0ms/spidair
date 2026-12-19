@@ -138,7 +138,8 @@ impl Stats {
     /// The chrome the editor draws the frame with.
     pub(super) fn chrome(&self) -> Chrome {
         match self.icons {
-            IconMode::Unicode | IconMode::Nerd => Chrome::Unicode,
+            IconMode::Unicode => Chrome::Unicode,
+            IconMode::Nerd => Chrome::Nerd,
             IconMode::Ascii => Chrome::Ascii,
         }
     }

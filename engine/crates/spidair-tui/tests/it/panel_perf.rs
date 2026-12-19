@@ -42,16 +42,19 @@ const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 const SIXEL: Caps = Caps {
     kitty: false,
     sixel: true,
     color: true,
+    truecolor: true,
 };
 const TRUECOLOR: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 const PROSE: &str = "The run plans three steps, then writes the report. The flow is below.\n\n";
 const FLOW: &str = "```mermaid\nflowchart TD\n  A[Start run] --> B[Plan]\n  B --> C[Write report]\n```\n";

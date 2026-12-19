@@ -38,6 +38,7 @@ use spidair_tui::app::{Handover, UiRequest};
 use spidair_tui::widgets::Level;
 use spidair_types::{BoxFuture, Result, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use crate::args::Args;
 use crate::compact_host::{SharedSession, lock};
@@ -66,6 +67,8 @@ const CARRIED_FROM: &str = "from";
 /// How long the candidate may take to answer the preflight. It loads a large session and a provider, so it is not
 /// short; a hung or interactive candidate is refused at the deadline and the old engine keeps running.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_mins(1);
+/// How often the status line of a running check is redrawn with its elapsed seconds.
+const CHECKING_TICK: Duration = Duration::from_secs(1);
 /// The binary this process was started from, remembered once at startup (see [`remember_exe`]).
 static ORIGINAL: OnceLock<Option<Original>> = OnceLock::new();
 
@@ -155,6 +158,9 @@ struct Meta {
     from: String,
     /// The commit the preflight read from the candidate.
     to: String,
+    /// The version the old engine runs (`0.2.7`), and the one the candidate reports; what the operator reads.
+    from_version: String,
+    to_version: String,
     /// How long the preflight took.
     preflight: Duration,
     reason: Option<String>,
@@ -168,6 +174,8 @@ pub(crate) struct Report {
     pub(crate) from: String,
     /// The new build's commit (the preflight's answer).
     pub(crate) to: String,
+    /// The old build's version, when the old engine said it (`SPIDAIR_RESTART_FROM_VERSION`).
+    pub(crate) from_version: Option<String>,
     /// The preflight duration in seconds.
     pub(crate) preflight_secs: f64,
     /// Why the restart was asked for, when the caller said.
@@ -276,10 +284,12 @@ impl Handle {
             ));
         }
         let started = Instant::now();
-        let preflight = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
+        let answer = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
         let meta = Meta {
             from: crate::build_identity::build_commit().to_owned(),
-            to: preflight,
+            from_version: env!("CARGO_PKG_VERSION").to_owned(),
+            to: answer.commit,
+            to_version: answer.version,
             preflight: started.elapsed(),
             reason: reason.map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned),
             who,
@@ -317,10 +327,10 @@ impl Accepted {
             "restart scheduled: {} (preflight {:.1}s, {} -> {})\n\
              It happens when this turn ends, in the same terminal (the run ends there, so no model request is \
              cut off): the new engine resumes this session ({}) on {}/{} (thinking {}).",
-            self.candidate.display(),
+            display_path(&self.candidate),
             meta.preflight.as_secs_f64(),
-            meta.from,
-            meta.to,
+            meta.from_version,
+            meta.to_version,
             self.resumed.session.display(),
             self.resumed.provider,
             self.resumed.model,
@@ -339,11 +349,11 @@ impl Accepted {
     /// The operator's notice: now, or at the end of the run.
     fn operator_text(&self) -> String {
         format!(
-            "restarting into {} (preflight {:.1}s, {} -> {})",
-            self.candidate.display(),
-            self.meta.preflight.as_secs_f64(),
-            self.meta.from,
-            self.meta.to
+            "restarting into spidair {} ({} -> {}, preflight {:.1}s)",
+            self.meta.to_version,
+            self.meta.from_version,
+            self.meta.to_version,
+            self.meta.preflight.as_secs_f64()
         )
     }
 }
@@ -442,16 +452,81 @@ impl Tool for RestartTool {
     }
 }
 
+/// A path as the operator reads it: the Windows extended-length prefix that `canonicalize` adds (`\\?\`, or `\\?\UNC\`
+/// for a share) is dropped.
+fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(plain) = text.strip_prefix(r"\\?\") {
+        plain.to_owned()
+    } else {
+        text
+    }
+}
+
+/// What the status line names while the candidate is checked: its path as the operator reads it. The version is only
+/// known once the candidate has answered, so the line names the path.
+fn candidate_target(path: &str) -> String {
+    match candidate((!path.is_empty()).then_some(path)) {
+        Ok((candidate, _)) => display_path(&candidate),
+        Err(_) => "the new build".to_owned(),
+    }
+}
+
+/// The footer's status line while a candidate is checked: `Restarting into <target>: checking the new build… Ns`, its
+/// seconds redrawn every [`CHECKING_TICK`]. Dropping it ends the line: the task that draws it removes the line as its
+/// last message, so no tick can land after the removal.
+struct Checking {
+    _stop: oneshot::Sender<()>,
+}
+
+impl Checking {
+    fn start(ui: UnboundedSender<UiRequest>, target: String) -> Self {
+        let started = Instant::now();
+        let (stop, mut stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(CHECKING_TICK);
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => {
+                        ui.send(UiRequest::RestartCheck { text: None }).ok();
+                        return;
+                    }
+                    _ = tick.tick() => {
+                        let text = format!(
+                            "Restarting into {target}: checking the new build\u{2026} {}s",
+                            started.elapsed().as_secs()
+                        );
+                        ui.send(UiRequest::RestartCheck { text: Some(text) }).ok();
+                    }
+                }
+            }
+        });
+        Self { _stop: stop }
+    }
+}
+
 /// `/restart [path]`: the operator asks for the same checks, without a continuation and with no way to force.
 /// Answers whether a restart is now waiting for the end of the turn (or the caller's immediate hand-over).
 pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>, path: String) -> bool {
     let candidate = path.trim().to_owned();
+    // The status line is drawn at once: the check of the candidate takes seconds on a long session.
+    let target = candidate_target(&candidate);
+    let checking = Checking::start(ui.clone(), target);
     let asked = Arc::clone(&handle);
     let result = tokio::task::spawn_blocking(move || {
         let path = (!candidate.is_empty()).then_some(candidate.as_str());
-        asked.request(path, None, false, Who::Operator)
+        // No path on the running build: there is nothing to hand over, so it is a notice, not a refusal.
+        if path.is_none() && running_default() {
+            return Err((Level::Info, already_running_text()));
+        }
+        asked
+            .request(path, None, false, Who::Operator)
+            .map_err(|message| (Level::Error, message))
     })
     .await;
+    drop(checking);
     match result {
         Ok(Ok(accepted)) => {
             ui.send(UiRequest::Notify {
@@ -461,12 +536,8 @@ pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>
             .ok();
             true
         }
-        Ok(Err(message)) => {
-            ui.send(UiRequest::Notify {
-                text: message,
-                level: Level::Error,
-            })
-            .ok();
+        Ok(Err((level, text))) => {
+            ui.send(UiRequest::Notify { text, level }).ok();
             false
         }
         Err(e) => {
@@ -478,6 +549,19 @@ pub(crate) async fn command(ui: &UnboundedSender<UiRequest>, handle: Arc<Handle>
             false
         }
     }
+}
+
+/// Whether the default candidate (what a `/restart` with no path runs) is the build this engine is running.
+fn running_default() -> bool {
+    matches!(candidate(None), Ok((_, true)))
+}
+
+/// The notice a `/restart` with no path gets on the running build: the way to run another one.
+fn already_running_text() -> String {
+    format!(
+        "already running this build ({}); /restart <path> runs another one",
+        crate::build_identity::version_string()
+    )
 }
 
 /// Hands a waiting request over: the session is flushed first (a new session's first lines may still be pending), then
@@ -691,6 +775,7 @@ pub(crate) fn report_from(env: impl Fn(&str) -> Option<String>) -> Option<Report
     let from = env("SPIDAIR_RESTARTED").filter(|value| !value.trim().is_empty())?;
     Some(Report {
         from,
+        from_version: env("SPIDAIR_RESTART_FROM_VERSION").filter(|value| !value.trim().is_empty()),
         to: env("SPIDAIR_RESTART_TO")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| crate::build_identity::build_commit().to_owned()),
@@ -702,11 +787,14 @@ pub(crate) fn report_from(env: impl Fn(&str) -> Option<String>) -> Option<Report
     })
 }
 
-/// The line the new engine shows and carries into the continuation.
+/// The line the new engine shows and carries into the continuation: the versions the operator reads (a commit when the
+/// old engine did not say its version).
 pub(crate) fn line(report: &Report) -> String {
     format!(
         "engine restarted: {} -> {} (preflight {:.1}s)",
-        report.from, report.to, report.preflight_secs
+        report.from_version.as_deref().unwrap_or(&report.from),
+        env!("CARGO_PKG_VERSION"),
+        report.preflight_secs
     )
 }
 
@@ -755,7 +843,7 @@ fn continuation(text: &str, report: &Report) -> String {
 mod tests {
     #[cfg(unix)]
     use super::preflight::managed_default;
-    use super::preflight::parse_version;
+    use super::preflight::{Answer, parse_version};
     use super::*;
     use spidair_session::Session;
     use spidair_subagents::model::RunStatus;
@@ -776,10 +864,17 @@ mod tests {
 
     #[test]
     fn the_version_line_parses_and_garbage_does_not() {
-        assert_eq!(parse_version("spidair 0.1.0 (abc123)\n").as_deref(), Some("abc123"));
+        let answer = |version: &str, commit: &str| {
+            Some(Answer {
+                version: version.to_owned(),
+                commit: commit.to_owned(),
+            })
+        };
+        assert_eq!(parse_version("spidair 0.1.0 (abc123)\n"), answer("0.1.0", "abc123"));
         assert_eq!(
-            parse_version("warning: x\nspidair 0.1.0 (abc123)\n").as_deref(),
-            Some("abc123")
+            parse_version("warning: x\nspidair 0.2.9 (abc123, dirty, 2026-12-17)\n"),
+            answer("0.2.9", "abc123"),
+            "the version is the word after `spidair`, the commit the first of the brackets"
         );
         assert_eq!(parse_version("spidair 0.1.0\n"), None);
         assert_eq!(parse_version("garbage\n"), None);
@@ -833,7 +928,10 @@ mod tests {
             "cat > /dev/null\nif [ -t 0 ]; then echo 'stdin is a terminal' >&2; exit 9; fi\n\
              echo 'spidair 0.1.0 (feedface)'; exit 0",
         );
-        assert_eq!(preflight(&asker, &[], Duration::from_secs(10)).unwrap(), "feedface");
+        assert_eq!(
+            preflight(&asker, &[], Duration::from_secs(10)).unwrap().commit,
+            "feedface"
+        );
     }
 
     #[cfg(unix)]
@@ -841,7 +939,9 @@ mod tests {
     fn the_preflight_child_answers_with_the_version_line() {
         let dir = tempfile::tempdir().unwrap();
         let candidate = script(dir.path(), "good", "echo 'spidair 0.1.0 (deadbeef)'; exit 0");
-        assert_eq!(preflight(&candidate, &[], Duration::from_secs(5)).unwrap(), "deadbeef");
+        let answer = preflight(&candidate, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(answer.commit, "deadbeef");
+        assert_eq!(answer.version, "0.1.0");
     }
 
     #[test]
@@ -1011,7 +1111,9 @@ mod tests {
     fn the_restart_variables_carry_the_line_the_reason_and_the_requester() {
         let meta = Meta {
             from: "aaaa".into(),
+            from_version: "0.2.7".into(),
             to: "bbbb".into(),
+            to_version: "0.2.9".into(),
             preflight: Duration::from_millis(1234),
             reason: Some("the parser fix is built".into()),
             who: Who::Agent,
@@ -1025,6 +1127,7 @@ mod tests {
         };
         assert_eq!(env("SPIDAIR_RESTARTED").as_deref(), Some("aaaa"));
         assert_eq!(env("SPIDAIR_RESTART_TO").as_deref(), Some("bbbb"));
+        assert_eq!(env("SPIDAIR_RESTART_FROM_VERSION").as_deref(), Some("0.2.7"));
         assert_eq!(env("SPIDAIR_RESTART_PREFLIGHT").as_deref(), Some("1.2"));
         assert_eq!(
             env("SPIDAIR_RESTART_REASON").as_deref(),
@@ -1046,14 +1149,46 @@ mod tests {
         .unwrap();
         assert!(!report.agent);
         assert_eq!(report.reason, None);
-        assert_eq!(line(&report), "engine restarted: aaaa -> bbbb (preflight 1.2s)");
+        assert_eq!(
+            line(&report),
+            format!(
+                "engine restarted: 0.2.7 -> {} (preflight 1.2s)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "the restart variables carry the old version"
+        );
+        let commit_only = report_from(|key| (key == "SPIDAIR_RESTARTED").then(|| "aaaa".to_owned())).unwrap();
+        assert_eq!(
+            line(&commit_only),
+            format!(
+                "engine restarted: aaaa -> {} (preflight 0.0s)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "no version from the old engine: its commit names it"
+        );
+        let versioned = report_from(|key| match key {
+            "SPIDAIR_RESTARTED" => Some("aaaa".to_owned()),
+            "SPIDAIR_RESTART_FROM_VERSION" => Some("0.2.7".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            line(&versioned),
+            format!(
+                "engine restarted: 0.2.7 -> {} (preflight 0.0s)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "the versions the operator reads, not the commits"
+        );
     }
 
     #[test]
     fn the_restart_variables_carry_the_live_approval_mode_and_the_session_grants() {
         let meta = Meta {
             from: "aaaa".into(),
+            from_version: "0.2.7".into(),
             to: "bbbb".into(),
+            to_version: "0.2.9".into(),
             preflight: Duration::from_millis(10),
             reason: None,
             who: Who::Agent,
@@ -1322,7 +1457,7 @@ mod tests {
         assert_eq!(accepted.candidate, std::fs::canonicalize(&candidate).unwrap());
         let text = accepted.tool_text(false);
         assert!(
-            text.starts_with("restart scheduled:") && text.contains("-> cafe"),
+            text.starts_with("restart scheduled:") && text.contains("-> 0.2.0"),
             "{text}"
         );
         assert!(!text.contains("force was set"), "{text}");
@@ -1412,12 +1547,23 @@ mod tests {
         assert!(out.is_error && text_of(&out).contains("no session file"), "{out:?}");
     }
 
+    /// The next notice, past the status lines of a restart check (they come and go with the check, in any order against
+    /// the notice).
+    async fn next_notice(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> UiRequest {
+        loop {
+            let message = rx.recv().await.expect("a message");
+            if !matches!(message, UiRequest::RestartCheck { .. }) {
+                return message;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_operator_restart_notices_its_refusal_or_its_schedule() {
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let bare = Arc::new(Handle::default());
         assert!(!command(&ui, bare, String::new()).await);
-        let UiRequest::Notify { text, level, .. } = rx.recv().await.expect("a notice") else {
+        let UiRequest::Notify { text, level, .. } = next_notice(&mut rx).await else {
             panic!("a notice")
         };
         assert_eq!(level, Level::Error);
@@ -1432,18 +1578,63 @@ mod tests {
         let candidate = script(dir.path(), "op-spidair", "echo 'spidair 0.2.0 (abcd)'; exit 0");
         let (handle, _shared) = attached(dir.path());
         assert!(command(&ui, Arc::clone(&handle), candidate.display().to_string()).await);
-        let Some(UiRequest::Notify { text, level, .. }) = rx.recv().await else {
+        let UiRequest::Notify { text, level, .. } = next_notice(&mut rx).await else {
             panic!("a notice")
         };
         assert_eq!(level, Level::Info);
         assert!(
-            text.starts_with("restarting into ") && text.contains("-> abcd"),
+            text.starts_with("restarting into spidair 0.2.0 ") && text.contains("-> 0.2.0"),
             "{text}"
         );
         assert!(
             handle.take_pending().is_some(),
             "the operator's restart waits for the turn's end"
         );
+    }
+
+    #[test]
+    fn a_windows_path_is_shown_without_its_extended_length_prefix() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\rt\spidair.exe")),
+            r"C:\Users\rt\spidair.exe"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\share\rt\spidair.exe")),
+            r"\\share\rt\spidair.exe"
+        );
+        assert_eq!(display_path(Path::new("/usr/bin/spidair")), "/usr/bin/spidair");
+    }
+
+    /// The next message of a test's channel, within five seconds.
+    async fn next_within(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> UiRequest {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a message in time")
+            .expect("a message")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_check_status_is_drawn_at_once_and_removed_last() {
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let checking = Checking::start(ui, "/srv/spidair".to_owned());
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the first status comes at once")
+            .expect("a status");
+        let UiRequest::RestartCheck { text: Some(text) } = first else {
+            panic!("a status line")
+        };
+        assert_eq!(text, "Restarting into /srv/spidair: checking the new build\u{2026} 0s");
+        drop(checking);
+        let mut message = next_within(&mut rx).await;
+        while matches!(message, UiRequest::RestartCheck { text: Some(_) }) {
+            message = next_within(&mut rx).await;
+        }
+        assert!(
+            matches!(message, UiRequest::RestartCheck { text: None }),
+            "the status line is removed last"
+        );
+        assert!(rx.try_recv().is_err(), "nothing after the removal");
     }
 
     #[cfg(unix)]

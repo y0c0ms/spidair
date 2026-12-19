@@ -79,12 +79,13 @@ impl Widgets {
             notes: Vec::new(),
             ticker: Ticker::new(),
             working: None,
-            working_style: (
-                theme.fg(Token::Accent),
-                theme.fg(Token::Muted),
-                theme.color(Token::Text),
-            ),
+            working_style: working_style(theme),
         }
+    }
+
+    /// Refreshes the colours of the working indicator after the theme changed (see `App::set_theme`).
+    pub fn set_theme(&mut self, theme: &Theme) {
+        self.working_style = working_style(theme);
     }
 
     /// Sets the widget `key` to `lines` at `placement`, or removes it (`None`). A replaced widget moves to the end of
@@ -263,6 +264,15 @@ fn draw<'a>(lines: impl IntoIterator<Item = &'a Line<'static>>, area: Rect, buf:
         };
     }
     area
+}
+
+/// The working indicator's (spinner, message, highlight) colours of `theme`.
+fn working_style(theme: &Theme) -> (Style, Style, Color) {
+    (
+        theme.fg(Token::Accent),
+        theme.fg(Token::Muted),
+        theme.color(Token::Text),
+    )
 }
 
 #[cfg(test)]

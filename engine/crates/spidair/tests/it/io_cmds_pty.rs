@@ -30,6 +30,7 @@ const DUMMY_KEY: &str = "mock-key-not-a-secret";
 const ENTER: &[u8] = b"\r";
 const ESC: &[u8] = b"\x1b";
 const CTRL_C: &[u8] = b"\x03";
+const LEFT: &[u8] = b"\x1b[D";
 
 /// A temp home, agent dir and working dir, and the mock with its script.
 struct Harness {
@@ -212,6 +213,12 @@ impl Drop for Term {
 
 /// Reads the pty's output until it ends: into the screen and the raw bytes, and the terminal's answers to the queries
 /// in it into `input`.
+/// Presses Esc and lets the terminal read it alone: two Escs in one write read as Alt+Esc.
+fn esc(term: &mut Term) {
+    term.send(ESC);
+    thread::sleep(Duration::from_millis(150));
+}
+
 fn pump(
     mut output: Box<dyn Read + Send>,
     screen: &Mutex<vt100::Parser>,
@@ -350,8 +357,7 @@ fn export_writes_the_html_page_and_the_session_copy() {
     term.quit();
 }
 
-/// Tab: the settings list takes the focus from the group list.
-const TAB: &[u8] = b"\t";
+/// Down: the cursor moves to the next row of the Settings tab.
 
 #[test]
 fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
@@ -359,92 +365,133 @@ fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
     let mut term = h.spawn(&[], &[]);
     term.wait_for(READY);
     term.type_line("/settings");
+    term.wait_for("Harness · every session");
+    // `/settings` gives the tab the keys. `/` opens the filter; "boot" leaves the boot animation row, Enter ends the
+    // filter and keeps it, and the next Enter flips the row. The notice says when it takes effect.
+    term.send(b"/");
+    term.send(b"boot");
+    term.send(ENTER);
     term.wait_for("Boot animation");
-    // The first setting is the boot animation: Tab moves to the settings, Enter flips it, and the notice says when it
-    // takes effect.
-    term.send(TAB);
     term.send(ENTER);
     term.wait_for("Saved tui.bootAnimation: false. Takes effect at the next start.");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved["tui"]["bootAnimation"], json!(false));
     assert_eq!(saved["defaultProvider"], json!("anthropic"), "other keys are kept");
-    // The panel stays open after a change; Esc closes it.
-    term.wait_for("saved to settings.json");
-    term.send(ESC);
-    term.wait_gone("saved to settings.json");
+    // The tab stays open after a change. The first Esc clears the kept filter, the second gives the keys back to the
+    // prompt (the frame stops saying `esc to prompt`), and the saved notice fades before the quit hint, a notice too.
+    esc(&mut term);
+    esc(&mut term);
+    term.wait_gone("esc to prompt");
+    term.wait_gone("Saved tui.bootAnimation");
     term.quit();
 
-    // A new start reads the file back, and the panel says SPIDAIR_BOOT overrides the setting.
+    // A new start reads the file back, and the tab says SPIDAIR_BOOT overrides the setting (its help line, on the row).
     let mut term = h.spawn(&[], &[("SPIDAIR_BOOT", "1")]);
     term.wait_for(READY);
     term.type_line("/settings");
-    term.wait_for("SPIDAIR_BOOT, when set, overrides it");
-    term.send(ESC);
-    term.wait_gone("saved to settings.json");
+    term.wait_for("Harness · every session");
+    term.send(b"/");
+    term.send(b"boot");
+    term.send(ENTER);
+    // The help line is cut at this width after `SPIDAIR_`.
+    term.wait_for("The start-up animation. SPIDAIR_");
+    esc(&mut term);
+    esc(&mut term);
+    term.wait_gone("esc to prompt");
     term.quit();
 }
 
 #[test]
-fn settings_opens_a_centred_panel_over_the_chat() {
+fn alt_zero_shows_the_settings_tab_from_the_chat_and_its_keys_go_back() {
     let h = Harness::new(vec![]);
     let mut term = h.spawn(&[], &[]);
     term.wait_for(READY);
-    // A notice in the chat, so there is text behind the panel to see at its edges.
+    // The tab's key is alt+0 (ESC then 0), whatever tabs come before it: the column opens on the Settings tab.
+    term.send(b"\x1b0");
+    term.wait_for("Session · this session only");
+    term.wait_for("Harness · every session");
+    term.send(ESC);
+    term.wait_gone("esc to prompt");
+    term.quit();
+}
+
+#[test]
+fn a_theme_moves_the_whole_screen_as_the_cursor_moves_and_esc_restores_the_saved_one() {
+    // The accent of the user theme below: no colour of the built-in themes is this one.
+    const ACCENT: &str = "38;2;18;52;86";
+    let h = Harness::new(vec![]);
+    // The built-in dark theme with its accent changed: `themes/loud.json` is listed after the built-in choices.
+    let dark = spidair_tui::theme::BUILTIN[0].1;
+    let loud = dark
+        .replace("\"name\": \"spidair-minimal\"", "\"name\": \"loud\"")
+        .replace("\"accent\": 12,", "\"accent\": \"#123456\",");
+    assert!(
+        loud.contains("#123456") && loud.contains("\"loud\""),
+        "the test theme is edited"
+    );
+    std::fs::create_dir_all(h.agent.join("themes")).unwrap();
+    std::fs::write(h.agent.join("themes").join("loud.json"), loud).unwrap();
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    term.type_line("/settings");
+    term.wait_for("Harness · every session");
+    assert!(
+        !String::from_utf8_lossy(&term.raw()).contains(ACCENT),
+        "no loud accent before the change"
+    );
+    // `/` then "theme" leaves the Theme row, and Enter ends the filter. Left from the saved dark theme wraps to loud.
+    term.send(b"/");
+    term.send(b"theme");
+    term.send(ENTER);
+    term.wait_for("Theme");
+    term.send(LEFT);
+    term.wait_for("‹ loud ›");
+    let drawn = |term: &Term| String::from_utf8_lossy(&term.raw()).contains(ACCENT);
+    assert!(
+        drawn(&term),
+        "the screen is drawn in the loud accent as the cursor moves"
+    );
+    // Esc restores the saved theme (dark) at once; the next Esc clears the kept filter and the one after gives the keys
+    // back to the prompt.
+    term.send(ESC);
+    term.wait_for("‹ dark ›");
+    esc(&mut term);
+    esc(&mut term);
+    term.wait_gone("esc to prompt");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.agent.join("settings.json")).unwrap()).unwrap();
+    assert!(
+        saved.get("theme").is_none_or(|t| t != &json!("loud")),
+        "nothing was saved: {saved}"
+    );
+    term.quit();
+}
+
+#[test]
+fn settings_opens_its_tab_in_the_column_with_both_sections() {
+    let h = Harness::new(vec![]);
+    let mut term = h.spawn(&[], &[]);
+    term.wait_for(READY);
+    // A notice in the chat, so the column is drawn beside text the operator can see.
     term.type_line("/copy");
     term.wait_for("No agent messages to copy yet.");
     term.type_line("/settings");
-    term.wait_for("Boot animation");
-    term.wait_for("esc close");
+    term.wait_for("Session · this session only");
+    term.wait_for("Harness · every session");
+    // The column is narrow at this width: the label is cut after its first words.
+    term.wait_for("Thinking level (th");
     let screen = term.screen();
-    let lines: Vec<Vec<char>> = screen.lines().map(|line| line.chars().collect()).collect();
-    // The title row: the box's left border, the title, and the right border.
-    let title_row = lines
-        .iter()
-        .position(|line| line.iter().collect::<String>().contains("│Settings"))
-        .unwrap_or_else(|| panic!("no panel title on the screen:\n{screen}"));
-    let line = &lines[title_row];
-    let left = line.iter().position(|c| *c == '│').expect("left border");
-    let right = line.iter().rposition(|c| *c == '│').expect("right border");
-    // The bottom border: the first row below the title with a corner at the left border.
-    let bottom_row = (title_row + 1..lines.len())
-        .find(|&y| lines[y].get(left) == Some(&'╰'))
-        .unwrap_or_else(|| panic!("no bottom border:\n{screen}"));
-    let top_row = title_row - 1;
-    assert_eq!(
-        lines[top_row].get(left),
-        Some(&'╭'),
-        "the top border is above the title"
-    );
-
-    // Centred: the margins left and right, and above and below, differ by at most one cell or line.
-    let width = usize::from(COLS);
-    let height = usize::from(ROWS);
-    let (left_margin, right_margin) = (left, width - 1 - right);
-    let (top_margin, bottom_margin) = (top_row, height - 1 - bottom_row);
+    let session = screen.find("Session · this session only").expect("the Session heading");
+    let harness = screen.find("Harness · every session").expect("the Harness heading");
+    assert!(session < harness, "Session comes first:\n{screen}");
     assert!(
-        left_margin.abs_diff(right_margin) <= 1,
-        "left {left_margin} right {right_margin}:\n{screen}"
+        !screen.contains("saved to settings.json"),
+        "no overlay footer:\n{screen}"
     );
-    assert!(
-        top_margin.abs_diff(bottom_margin) <= 1,
-        "top {top_margin} bottom {bottom_margin}:\n{screen}"
-    );
-    // The chat is still there around it: the notice of the chat below the panel, and the footer at the bottom.
-    let below: String = lines[bottom_row + 1..]
-        .iter()
-        .map(|line| line.iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        below.contains("No agent messages to copy yet."),
-        "the chat below the panel:\n{screen}"
-    );
-    assert!(
-        screen.contains(READY),
-        "the footer behind the panel is visible:\n{screen}"
-    );
+    // Esc gives the keys back (the frame stops saying `esc to prompt`); the tab stays in the column.
     term.send(ESC);
-    term.wait_gone("esc close");
+    term.wait_gone("esc to prompt");
+    // The saved notice is shown until it fades; the quit hint is a notice too, shown after it.
+    term.wait_gone("Saved tui.bootAnimation");
     term.quit();
 }
 

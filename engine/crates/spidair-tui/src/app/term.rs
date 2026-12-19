@@ -5,6 +5,7 @@ use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -17,7 +18,8 @@ use crossterm::{cursor, execute, queue};
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::widgets::{Gauge, Paragraph};
 
 use super::{App, Handover};
 use scroll::ScrollBackend;
@@ -150,6 +152,101 @@ impl Term {
 }
 
 /// Raw escapes for the boot animation's images, written in a synchronized update after the frame they go with.
+/// The loading frame of a start that reads a session (see the spidair crate's interactive start): the session's size,
+/// the percentage of it read so far, a bar and the elapsed time. It owns the terminal until it is dropped, so the app's
+/// own entry follows it; it is the first thing the operator sees while a big session loads.
+pub struct LoadScreen {
+    term: Term,
+    size: u64,
+    read: u64,
+    started: Instant,
+    drawn: Instant,
+}
+
+/// How often the loading frame is redrawn: a read reports every entry, and a frame per entry would cost more than the
+/// read.
+const LOAD_REDRAW: Duration = Duration::from_millis(100);
+
+impl LoadScreen {
+    /// Enters the terminal and draws the loading frame for a session file of `size` bytes.
+    ///
+    /// # Errors
+    /// The terminal cannot be entered or drawn.
+    pub fn enter(size: u64) -> io::Result<Self> {
+        let now = Instant::now();
+        let mut screen = Self {
+            term: Term::enter()?,
+            size,
+            read: 0,
+            started: now,
+            drawn: now,
+        };
+        screen.draw()?;
+        Ok(screen)
+    }
+
+    /// Counts `bytes` more read from the session and redraws the frame when the last redraw is old enough. A frame that
+    /// cannot be drawn is skipped: the load goes on, and the next redraw tries again.
+    pub fn advance(&mut self, bytes: u64) {
+        self.read = self.read.saturating_add(bytes);
+        if self.drawn.elapsed() >= LOAD_REDRAW {
+            self.draw().ok();
+        }
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        self.drawn = Instant::now();
+        let percent = load_percent(self.read, self.size);
+        let title = format!("Loading session ({}) \u{2026} {percent} %", size_label(self.size));
+        let timing = format!("elapsed {:.1} s", self.started.elapsed().as_secs_f64());
+        let ratio = f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0;
+        self.term.draw_with(false, &mut |frame| {
+            let [_, middle, _] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(3), Constraint::Fill(1)]).areas(frame.area());
+            let [title_row, bar_row, timing_row] = Layout::vertical([Constraint::Length(1); 3]).areas(middle);
+            frame.render_widget(Paragraph::new(title.as_str()).centered(), title_row);
+            frame.render_widget(Gauge::default().ratio(ratio).label(""), bar_row);
+            frame.render_widget(Paragraph::new(timing.as_str()).centered(), timing_row);
+        })
+    }
+}
+
+/// The percentage of `size` that `read` is, at most 100; a file of no size counts as read.
+fn load_percent(read: u64, size: u64) -> u64 {
+    read.min(size).saturating_mul(100).checked_div(size).unwrap_or(100)
+}
+
+/// A file size as the loading frame names it: whole megabytes, or gigabytes to one decimal.
+fn size_label(bytes: u64) -> String {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if bytes >= GB {
+        format!("{}.{} GB", bytes / GB, (bytes % GB) * 10 / GB)
+    } else {
+        format!("{} MB", bytes.div_ceil(MB))
+    }
+}
+
+#[cfg(test)]
+mod load_screen_tests {
+    use super::{load_percent, size_label};
+
+    #[test]
+    fn the_loading_frame_names_the_size_and_the_percentage() {
+        assert_eq!(size_label(273 << 20), "273 MB");
+        assert_eq!(size_label((273 << 20) - 1), "273 MB", "a part megabyte is rounded up");
+        assert_eq!(size_label(3 << 30), "3.0 GB");
+        assert_eq!(load_percent(0, 273 << 20), 0);
+        assert_eq!(load_percent(137 << 20, 273 << 20), 50);
+        assert_eq!(
+            load_percent(400 << 20, 273 << 20),
+            100,
+            "more read than the size is 100"
+        );
+        assert_eq!(load_percent(0, 0), 100, "an empty file is loaded");
+    }
+}
+
 pub(super) fn write_escapes(bytes: &[u8]) -> io::Result<()> {
     let mut out = io::stdout();
     queue!(out, BeginSynchronizedUpdate)?;

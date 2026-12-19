@@ -1133,3 +1133,16 @@ fn restored_away_state_is_recorded_at_the_next_session_start() {
     assert_eq!(acts.len(), 1);
     assert_eq!(source_of(&acts[0]), "restored");
 }
+
+/// The latch the host gives follows away mode: set while it is on, cleared when the operator turns it off.
+#[test]
+fn the_away_latch_follows_away_mode() {
+    let mut h = Harness::new();
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.ext.set_away_latch(std::sync::Arc::clone(&latch));
+    assert!(!latch.load(std::sync::atomic::Ordering::SeqCst));
+    h.command("");
+    assert!(latch.load(std::sync::atomic::Ordering::SeqCst), "away is on");
+    h.command("off");
+    assert!(!latch.load(std::sync::atomic::Ordering::SeqCst), "away is off");
+}

@@ -21,6 +21,7 @@ use super::view::{
     header_row, live_tail_rows, outcome_of, quiet_row, result_rows, running_row, seg, text_rows,
 };
 use crate::markdown::pad;
+use crate::prompt_frame::icons::IconMode;
 use crate::text;
 use crate::theme::{Theme, Token};
 
@@ -92,8 +93,16 @@ impl Tool {
 
     /// The call's text for the find bar: its header as the row draws it, its title when it has one, then the whole
     /// output, collapsed or not.
-    pub(super) fn search_text(&self, out: &mut String) {
-        for seg in header_row(&self.name, &self.args, self.state(), false, None, HeaderInfo::default()) {
+    pub(super) fn search_text(&self, out: &mut String, icons: IconMode) {
+        for seg in header_row(
+            &self.name,
+            &self.args,
+            self.state(),
+            false,
+            None,
+            HeaderInfo::default(),
+            icons,
+        ) {
             out.push_str(&seg.text);
         }
         if let Some(title) = &self.title {
@@ -140,6 +149,7 @@ impl Tool {
             return self.ask_layout(ctx);
         }
         let theme = ctx.theme;
+        let icons = ctx.thinking_style.icons;
         let width = usize::from(ctx.width);
         let state = self.state();
         let text = self.text();
@@ -152,6 +162,7 @@ impl Tool {
         let live = elapsed.filter(|_| !self.done).map(|e| Live {
             frame: e / PULSE_MS,
             elapsed_ms: e,
+            stop_armed: ctx.stop_armed,
         });
         let duration_ms = self.duration.filter(|_| self.done).map(millis);
         let info = HeaderInfo {
@@ -160,20 +171,20 @@ impl Tool {
             diff_stat: self.diff().map(diff_stat),
         };
         if self.name == "subagent" {
-            let rows = self.subagent_rows(state, ctx.tools_expanded, &text);
+            let rows = self.subagent_rows(state, ctx.tools_expanded, &text, icons);
             return plain_lines(&rows, theme, width, ctx.tools_expanded);
         }
         let mut head = vec![match &self.title {
             Some(t) => vec![
-                glyph(state, &self.name, false, live, outcome),
+                glyph(state, &self.name, false, live, outcome, icons),
                 seg(format!(" {t}"), Token::ToolTitle).bold(),
             ],
-            None => header_row(&self.name, &self.args, state, false, live, info),
+            None => header_row(&self.name, &self.args, state, false, live, info, icons),
         }];
         // A card carries the live state on its bottom border instead of a row under the header.
         let card = CARD_TOOLS.contains(&self.name.as_str());
         let card_live = live.filter(|_| card);
-        if let Some(running) = live.filter(|_| !card).and_then(|l| running_row(&self.args, l)) {
+        if let Some(running) = live.filter(|_| !card).and_then(|l| running_row(&self.args, l, icons)) {
             head.push(running);
         }
         if let Some(diff) = self.diff().filter(|_| self.done && self.name == "edit") {
@@ -187,7 +198,7 @@ impl Tool {
             return lines;
         }
         let mut body = if self.done {
-            self.result_body(&text, ctx.tools_expanded)
+            self.result_body(&text, ctx.tools_expanded, icons)
         } else {
             let tail = live_tail_rows(&text);
             if tail.is_empty() && elapsed.is_some_and(|e| e > QUIET_AFTER_MS) {
@@ -217,11 +228,12 @@ impl Tool {
         ctx: &Ctx<'_>,
     ) -> Vec<Line<'static>> {
         let theme = ctx.theme;
+        let icons = ctx.thinking_style.icons;
         // The live state sits on the bottom border, fitted to the box's inner width (the label is cut to it).
         let pad = usize::from(usize::from(ctx.width) > CARD_MIN_WIDTH);
         let avail = usize::from(ctx.width).saturating_sub(pad).saturating_sub(6);
         let label = live
-            .and_then(|l| card_running_label(&self.args, l, self.name == "bash", EXPAND_HINT, avail))
+            .and_then(|l| card_running_label(&self.args, l, self.name == "bash", EXPAND_HINT, avail, icons))
             .map(|row| row_line(&row, theme));
         let rest: Vec<Row> = head.split_off(1);
         let header = row_line(&head[0], theme);
@@ -250,12 +262,12 @@ impl Tool {
 
     /// The header and the state of a subagent call, and its result rows once done. Collapsed, the header is one line
     /// and only the first few tasks show.
-    fn subagent_rows(&self, state: CallState, expanded: bool, text: &str) -> Vec<Row> {
+    fn subagent_rows(&self, state: CallState, expanded: bool, text: &str, icons: IconMode) -> Vec<Row> {
         let info: Option<SubagentInfo> = self.done.then(|| {
             let details = self.output.as_ref().and_then(|o| o.details.as_ref());
             subagent_info(details, &self.args)
         });
-        let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded);
+        let mut rows = subagent_call_rows(&self.args, state, info.as_ref(), false, expanded, icons);
         if !expanded {
             let tasks = rows.len().saturating_sub(2);
             if tasks > TASKS_COLLAPSED {
@@ -280,13 +292,13 @@ impl Tool {
                 .map(|(line, tone)| vec![seg(format!("{RESULT_INDENT}{line}"), tone)]),
         );
         if self.done {
-            rows.extend(self.result_body(text, expanded));
+            rows.extend(self.result_body(text, expanded, icons));
         }
         rows
     }
 
     /// The body of a finished call: an edit's diff, else the result as the work view shows it.
-    fn result_body(&self, text: &str, expanded: bool) -> Vec<Row> {
+    fn result_body(&self, text: &str, expanded: bool, icons: IconMode) -> Vec<Row> {
         let image = self
             .output
             .as_ref()
@@ -296,7 +308,7 @@ impl Tool {
             is_error: self.is_error(),
             image,
         };
-        result_rows(&self.name, &input, expanded, EXPAND_HINT)
+        result_rows(&self.name, &input, expanded, EXPAND_HINT, icons)
     }
 
     /// Expanded, a multi-line command shows its lines after the first (the header has the first).
@@ -312,6 +324,7 @@ impl Tool {
     /// The ask questionnaire has its own card; its receipt waits for the result, as in Node.
     fn ask_layout(&self, ctx: &Ctx<'_>) -> Vec<Line<'static>> {
         let theme = ctx.theme;
+        let icons = ctx.thinking_style.icons;
         let bg = match (&self.output, self.done) {
             (Some(out), true) if out.is_error => Token::ToolErrorBg,
             (_, true) => Token::ToolSuccessBg,
@@ -321,7 +334,7 @@ impl Tool {
         let mut lines = vec![Line::default()];
         let result = self.output.as_ref().filter(|_| self.done);
         lines.extend(pad(
-            ask::card(&self.args, result, ctx.tools_expanded, theme, inner),
+            ask::card(&self.args, result, ctx.tools_expanded, theme, inner, icons),
             Style::new(),
         ));
         lines.push(Line::default());

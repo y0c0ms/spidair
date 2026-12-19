@@ -129,7 +129,7 @@ impl SideView for TodoView {
             let rows = self
                 .state
                 .as_ref()
-                .and_then(|s| todo_widget::panel_lines(s, cx.theme, area.width));
+                .and_then(|s| todo_widget::panel_lines(s, cx.theme, area.width, cx.icons));
             self.rows = Some((area.width, rows));
             #[cfg(test)]
             {

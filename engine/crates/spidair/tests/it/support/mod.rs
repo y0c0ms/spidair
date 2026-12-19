@@ -49,8 +49,8 @@ fn inherited_var_names() -> Vec<std::ffi::OsString> {
 }
 
 /// The keys among `keys` that [`inherited_var_names`] takes (a prefix match: `SPIDAIR_` but not `SPIDAIRX`). The one
-/// `SPIDAIR_*` kept is `SPIDAIR_GLYPHS`: `.config/nextest.toml` pins it for every test (`pin-glyphs`), so a child keeps
-/// the glyph set the logo tests expect, not the one its terminal would pick.
+/// `SPIDAIR_*` kept is `SPIDAIR_GLYPHS`: `.config/nextest.toml` pins it for every test (`pin-glyphs`), so a child keeps the
+/// glyph set the logo tests expect, not the one its terminal would pick.
 fn inherited_among(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     keys.filter(|key| {
         let key = key.to_string_lossy();

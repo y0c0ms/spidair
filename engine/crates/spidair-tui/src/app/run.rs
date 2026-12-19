@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use super::plan::PlanRequest;
 use super::term::Term;
 use super::{App, AppCommand, UiRequest};
+use crate::boot::glyph::GlyphTier;
 use crate::boot::kitty_path::{self, KittyPath};
 use crate::boot::player::{self, Outcome, Surface};
 use crate::highlight;
@@ -161,14 +162,19 @@ impl App {
     fn run_thread(&mut self, inbox: &mut Inbox, tx: &Outbox, out: &UnboundedSender<AppCommand>) -> io::Result<()> {
         let mut term = Term::enter()?;
         // The boot animation owns the terminal until the first UI frame, which the loop then draws on the same
-        // buffer. A key that ended it goes to the loop first.
+        // buffer. A key that ended it goes to the loop first. It plays only in the nerd tier: its spider is the mascot,
+        // and the unicode and ascii tiers show no mascot (the welcome is the first screen there).
         let mut urgent = false;
         // The last reply `/copy` copies, kept as the agent's events come in.
         let mut reply: Option<String> = None;
         // Set when the user asked for the external editor (see the loop).
         let mut edit = false;
-        if player::enabled_here(self.boot.unwrap_or(true)) {
+        if self.glyph_tier == GlyphTier::Nerd && player::enabled_here(self.boot.unwrap_or(true)) {
             let theme = self.theme.clone();
+            let boot = player::Boot {
+                art: self.glyph_tier,
+                ..player::SPIDAIR
+            };
             // Images when the terminal draws kitty graphics (probed once, here, before the first frame).
             let mut kitty = kitty_path::enabled_here().then(KittyPath::default);
             // The base is drawn with the state the UI has at that moment: the requests that arrived meanwhile (the
@@ -177,8 +183,7 @@ impl App {
                 self.apply_queued(inbox.queued(), out, &mut reply, &mut edit);
                 self.draw(frame);
             };
-            if let Outcome::Skipped(key) = player::play(&mut term, &player::SPIDAIR, &mut base, &theme, kitty.as_mut())?
-            {
+            if let Outcome::Skipped(key) = player::play(&mut term, &boot, &mut base, &theme, kitty.as_mut())? {
                 urgent = self.apply(Msg::Term(key), out, &mut reply, &mut edit);
             }
         }
@@ -200,6 +205,7 @@ impl App {
             for msg in inbox.wait(Some(Duration::ZERO))? {
                 urgent |= self.apply(msg, out, &mut reply, &mut edit);
             }
+            self.apply_input_pause(&input);
             if std::mem::take(&mut edit) {
                 self.edit_externally(&mut term, &input)?;
                 urgent = true;
@@ -235,6 +241,7 @@ impl App {
                 let took = started.elapsed().as_micros();
                 trace::line(|| format!("apply {} {took}us", label.as_deref().unwrap_or("-")));
             }
+            self.apply_input_pause(&input);
             // The engine asked to hand the session over to another build: only this thread owns the terminal, so the
             // restore and the exec happen here, between frames. A hand-over that cannot start returns and the app
             // keeps running with the terminal taken back.
@@ -244,6 +251,16 @@ impl App {
             if self.should_quit() {
                 return Ok(());
             }
+        }
+    }
+
+    /// Applies the pause a restart check asked for (see [`UiRequest::RestartCheck`]) before the next read of the terminal:
+    /// the keys typed while the check runs are not read here, so they reach the engine that starts next.
+    fn apply_input_pause(&mut self, input: &InputGate) {
+        match self.input_pause.take() {
+            Some(true) => input.park(),
+            Some(false) => input.resume(),
+            None => {}
         }
     }
 
@@ -260,6 +277,8 @@ impl App {
             return false;
         };
         input.park();
+        // The Jobs tab's shell is a child of this process: it ends before the new build takes the console.
+        self.stop_shell();
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {

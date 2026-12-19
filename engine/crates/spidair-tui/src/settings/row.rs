@@ -6,6 +6,9 @@ use serde_json::{Number, Value};
 /// What kind of value a row holds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowKind {
+    /// Buttons. The value is shown before them (the model in use, for example); Enter presses the focused button, which
+    /// runs its command. Left and right move the focus between them.
+    Buttons(Vec<Button>),
     /// `true` or `false`, shown as `on` or `off`.
     Toggle,
     /// One of the strings, in cycle order.
@@ -21,6 +24,35 @@ pub enum RowKind {
     },
 }
 
+/// One button of a [`RowKind::Buttons`] row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Button {
+    /// The text on the button.
+    pub label: String,
+    /// The colours it is drawn in.
+    pub tone: Tone,
+    /// The slash command Enter runs, without the slash (`model`, `restart`).
+    pub command: String,
+}
+
+/// How a button is drawn: a filled block in the accent colour, or an outline in the ok colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// A filled block in the accent colour.
+    Accent,
+    /// An outline in the ok colour (the Update button).
+    Ok,
+}
+
+/// The two sections of the Settings tab: the values of this session only, and the values every session reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// The values of this session only (saved on the session file, or an action of this session).
+    Session,
+    /// The values of every session (saved in the harness's settings files).
+    Harness,
+}
+
 /// Where a change of a row is written. The names and the defaults are those of the file each engine reads, so the
 /// host writes what the engine will read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +62,34 @@ pub enum SaveKey {
         /// The keys from the root of settings.json.
         path: Vec<String>,
     },
+    /// The value at this path of the user settings file (`SPIDAIR_USER_SETTINGS`, else `~/.config/spidair/user-settings.json`),
+    /// the layer the engine's icon mode and Node's config read: `["status-line", "icons"]` for the glyph set.
+    UserSetting {
+        /// The keys from the root of the user settings file.
+        path: Vec<String>,
+    },
     /// Whether this web search provider is one of the enabled ones: `searchRouting.providers` in the agent dir's
     /// web-search.json, the list both engines route through.
     SearchProvider {
         /// The provider id, as `web-search.json` names it (`searxng`, `duckduckgo`, `parallel-mcp`).
         id: String,
     },
+    /// A value of this session only: written to the session file (the current branch), not to a settings file. The
+    /// Session section of the Settings tab is the rows with this key.
+    Session {
+        /// Which of the session's values.
+        key: SessionKey,
+    },
+}
+
+/// A value the session keeps for itself (see [`SaveKey::Session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKey {
+    /// The thinking level, recorded as `/thinking` records it (`thinking_level_change`).
+    Thinking,
+    /// The prompt-cache lifetime of this session: `long` (1 h) or `short` (5 min), stored as `cache-control.retention`
+    /// on the session file. A session without one uses the harness value.
+    CacheRetention,
 }
 
 // Numbers in a row are finite (the page takes no NaN or infinity), so equality is reflexive and `Eq` holds. This lets
@@ -47,6 +101,10 @@ impl Eq for RowKind {}
 pub struct SettingRow {
     /// Unique across the page, prefixed by its owner, for example `subagents.mode`.
     pub id: String,
+    /// The section the row is listed under.
+    pub section: Section,
+    /// The extension that declared the row, `None` for a core row. Such a row is drawn with the plug icon.
+    pub owner: Option<String>,
     /// The heading the row is listed under.
     pub group: String,
     /// The text before the value.
@@ -79,6 +137,7 @@ pub enum Dir {
 pub fn next_value(row: &SettingRow, current: &Value, dir: Dir) -> Value {
     match &row.kind {
         RowKind::Toggle => Value::Bool(current != &Value::Bool(true)),
+        RowKind::Buttons(_) => current.clone(),
         RowKind::Choice(list) => {
             if list.is_empty() {
                 return current.clone();

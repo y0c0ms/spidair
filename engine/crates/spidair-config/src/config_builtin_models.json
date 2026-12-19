@@ -1850,7 +1850,8 @@
     "compat": {
       "supportsStore": false,
       "supportsStrictMode": true,
-      "maxTokensField": "max_tokens"
+      "maxTokensField": "max_tokens",
+      "levelChangeKeepsCache": true
     },
     "thinkingLevelMap": {
       "off": "none",
@@ -2873,7 +2874,8 @@
     "compat": {
       "supportsStore": false,
       "supportsStrictMode": true,
-      "maxTokensField": "max_tokens"
+      "maxTokensField": "max_tokens",
+      "levelChangeKeepsCache": true
     },
     "thinkingLevelMap": {
       "off": "none",
@@ -3101,7 +3103,8 @@
     "compat": {
       "supportsStore": false,
       "supportsStrictMode": true,
-      "maxTokensField": "max_tokens"
+      "maxTokensField": "max_tokens",
+      "levelChangeKeepsCache": true
     },
     "inputLimits": {
       "images": {

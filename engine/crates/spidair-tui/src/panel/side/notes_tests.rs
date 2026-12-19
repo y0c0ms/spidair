@@ -195,7 +195,7 @@ fn the_list_shows_the_state_glyph_the_title_the_count_and_the_hint() {
     assert_eq!(row(&buf, 3), "today", "the label over the first section");
     let title = row(&buf, 4);
     assert!(
-        title.starts_with("▎☐ paste this into the prompt"),
+        title.starts_with("▎o paste this into the prompt"),
         "the bar, the open-box glyph and the title: {title:?}"
     );
     assert!(
@@ -208,11 +208,11 @@ fn the_list_shows_the_state_glyph_the_title_the_count_and_the_hint() {
         "the hint, under the title"
     );
     assert_eq!(row(&buf, 6), "this week", "the next section's label");
-    assert!(row(&buf, 7).starts_with(" ☐ tidy the panel"), "{:?}", row(&buf, 7));
+    assert!(row(&buf, 7).starts_with(" o tidy the panel"), "{:?}", row(&buf, 7));
     assert!(row(&buf, 7).ends_with("2d 0/3"), "{:?}", row(&buf, 7));
     assert_eq!(row(&buf, 9), "older");
     let complete = row(&buf, 10);
-    assert!(complete.starts_with(" ☑ ship the notes tab"), "{complete:?}");
+    assert!(complete.starts_with(" x ship the notes tab"), "{complete:?}");
     assert!(complete.ends_with("8d 5/5"), "{complete:?}");
     assert_eq!(row(&buf, 11), "", "a note with no open item has no hint row");
     assert_eq!(view.selected, 0);
@@ -631,15 +631,15 @@ fn at_30_columns_the_label_stays_and_the_rows_keep_glyph_title_and_age() {
     assert!(!text.contains("needs_approval"), "so does the hint:\n{text}");
     assert_eq!(row(&buf, 3), "today", "the label stays at 30 columns");
     let first = row(&buf, 4);
-    assert!(first.starts_with("▎☐ "), "the bar and the glyph stay: {first:?}");
+    assert!(first.starts_with("▎o "), "the bar and the glyph stay: {first:?}");
     assert!(first.contains("paste this into the pr"), "{first:?}");
     assert!(first.ends_with("now"), "the age stays: {first:?}");
     assert_eq!(row(&buf, 5), "this week", "and so does every label");
     let second = row(&buf, 6);
-    assert!(second.starts_with(" ☐ tidy the panel"), "one row per note: {second:?}");
+    assert!(second.starts_with(" o tidy the panel"), "one row per note: {second:?}");
     assert!(second.ends_with("2d") && !second.contains('/'), "{second:?}");
     assert_eq!(row(&buf, 7), "older");
-    assert!(row(&buf, 8).starts_with(" ☑ ship the notes tab"), "{:?}", row(&buf, 8));
+    assert!(row(&buf, 8).starts_with(" x ship the notes tab"), "{:?}", row(&buf, 8));
     assert!(row(&buf, 8).ends_with("8d"), "{:?}", row(&buf, 8));
 }
 
@@ -704,19 +704,19 @@ fn the_labels_sit_over_their_notes_and_an_empty_section_is_not_drawn() {
     let buf = render(&mut view, 44, 16);
     assert_eq!(row(&buf, 3), "today");
     assert!(
-        row(&buf, 4).starts_with("▎☐ paste this into the prompt"),
+        row(&buf, 4).starts_with("▎o paste this into the prompt"),
         "{:?}",
         row(&buf, 4)
     );
     assert_eq!(row(&buf, 5), "   needs_approval is checked in");
-    assert!(row(&buf, 6).starts_with(" ☐ buy oat milk"), "{:?}", row(&buf, 6));
+    assert!(row(&buf, 6).starts_with(" o buy oat milk"), "{:?}", row(&buf, 6));
     assert_eq!(row(&buf, 7), "   the barista one, not the carton");
     assert_eq!(row(&buf, 8), "this week");
-    assert!(row(&buf, 9).starts_with(" ☐ tidy the panel"), "{:?}", row(&buf, 9));
+    assert!(row(&buf, 9).starts_with(" o tidy the panel"), "{:?}", row(&buf, 9));
     assert_eq!(row(&buf, 10), "   first the header");
     assert_eq!(row(&buf, 11), "older");
     assert!(
-        row(&buf, 12).starts_with(" ☑ ship the notes tab"),
+        row(&buf, 12).starts_with(" x ship the notes tab"),
         "{:?}",
         row(&buf, 12)
     );
@@ -793,7 +793,7 @@ fn a_label_scrolls_with_its_notes_and_stays_above_the_selection() {
     let buf = render(&mut view, 44, 8);
     assert_eq!(row(&buf, 4), "older", "the label came up with the note it belongs to");
     assert!(
-        row(&buf, 5).starts_with("▎☑ ship the notes tab"),
+        row(&buf, 5).starts_with("▎x ship the notes tab"),
         "and the selected note is right under it: {:?}",
         row(&buf, 5)
     );
@@ -812,7 +812,7 @@ fn the_filter_is_one_flat_group_and_clearing_it_restores_the_labels() {
     for label in ["today", "this week", "older"] {
         assert!(!text.contains(label), "no {label} label under a filter:\n{text}");
     }
-    assert!(row(&buf, 3).starts_with("▎☐ tidy the panel"), "{:?}", row(&buf, 3));
+    assert!(row(&buf, 3).starts_with("▎o tidy the panel"), "{:?}", row(&buf, 3));
     assert!(view.on_key(key(KeyCode::Esc)));
     let buf = render(&mut view, 44, 16);
     assert_eq!(row(&buf, 3), "today", "the labels are back");
@@ -838,8 +838,8 @@ fn the_note_being_renamed_draws_the_pencil() {
     let (_dir, mut view) = view_of(design_notes());
     assert!(view.on_key(key(KeyCode::Char('r'))));
     let buf = render(&mut view, 44, 14);
-    assert!(row(&buf, 4).starts_with("▎✎ "), "{:?}", row(&buf, 4));
-    assert!(row(&buf, 10).starts_with(" ☑ "), "the others keep their own glyph");
+    assert!(row(&buf, 4).starts_with("▎/ "), "{:?}", row(&buf, 4));
+    assert!(row(&buf, 10).starts_with(" x "), "the others keep their own glyph");
 }
 
 #[test]

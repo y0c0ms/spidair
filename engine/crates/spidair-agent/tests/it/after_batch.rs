@@ -128,7 +128,7 @@ async fn hook_chain_runs_after_batch_of_each_member_in_order() {
     assert_eq!(outs[0].content.len(), 3);
 }
 
-/// Maps the requested level down to `Low` for every request (a stand-in for the effort ladder).
+/// Maps the chosen level down to `Low` (a stand-in for the effort ladder): the session's request effort.
 struct Lower;
 
 impl LifecycleHook for Lower {
@@ -142,7 +142,7 @@ impl LifecycleHook for Lower {
 }
 
 #[tokio::test]
-async fn request_thinking_changes_the_request_and_not_the_configured_level() {
+async fn request_thinking_sets_the_request_effort_and_the_configured_level_stays() {
     let mock = Mock::new(vec![]);
     let mut cfg = AgentConfig::new(mock.clone(), common::model());
     cfg.thinking = ThinkingLevel::High;
@@ -150,12 +150,12 @@ async fn request_thinking_changes_the_request_and_not_the_configured_level() {
     let agent = Agent::new(cfg);
     agent.prompt(user("x")).await;
     assert_eq!(mock.request(0).thinking, ThinkingLevel::Low);
+    // The effort is fixed for the session by the hook; the configured level is the user's and stays as it was chosen.
     assert_eq!(agent.config().thinking, ThinkingLevel::High);
-    // The assistant message records the configured level: the override is for the request only.
     let Message::Assistant(reply) = agent.messages().last().unwrap().clone() else {
         panic!("last message is not the assistant's");
     };
-    assert_eq!(reply.thinking_level.as_deref(), Some("high"));
+    assert_eq!(reply.thinking_level.as_deref(), Some("low"));
 }
 
 #[tokio::test]

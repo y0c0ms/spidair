@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/edit_view.rs
 expression: steady(&frame)
 ---
- ✳ Agent ▤ plain.txt ×
+ A Agent F plain.txt ×
  VIEW plain.txt   not a changed file              reloaded Ns ago
 ─────────────────────────────────────────────────────────────────
 1 a plain file
@@ -29,6 +29,6 @@ expression: steady(&frame)
 
 
 1 lines · 100% · i edit · t diff · [ ] next file · esc to prompt
-╭─ keys: editor › no-model › ⌂  › $0.000 ────────────────────────
+╭─ keys: editor | no-model | /  | $0.000 ────────────────────────
 │
-╰─ ◷ 0s › ↑ 0 › ↓ 0 › ⟲ - › ↯ - ─────────────────────────────────
+╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ─────────────────────────────────

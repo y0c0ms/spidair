@@ -6,6 +6,7 @@ use insta::assert_snapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use spidair_boot::glyph::GlyphTier;
 use spidair_boot::model::{Key, colour_rgb};
 use spidair_boot::pose::{CLIMB_MS, DROP_MS, PINCH_MS, Pose, REACH_MS, TUG_HALF_ROWS, TUG_MS, duration_ms, pose_at};
 use spidair_boot::scene::{paint, paint_with};
@@ -32,7 +33,7 @@ const CLIMB_START_MS: f64 = DROP_MS + REACH_MS + PINCH_MS + TUG_MS;
 
 fn painted(cols: u16, rows: u16, t_ms: f64) -> (Buffer, u16) {
     let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
-    let n = paint_with(&mut buf, &pose_at(t_ms, rows), &Theme::default(), &env);
+    let n = paint_with(&mut buf, &pose_at(t_ms, rows), &Theme::default(), &env, GlyphTier::Nerd);
     (buf, n)
 }
 
@@ -151,7 +152,7 @@ fn end_pose_reveals_everything() {
         assert_eq!(pose_at(duration_ms(rows) + 1000.0, rows), end);
         // Nothing is painted: the caller shows the whole UI, the buffer is left as it was.
         let mut buf = Buffer::filled(Rect::new(0, 0, 40, rows), ratatui::buffer::Cell::new("x"));
-        assert_eq!(paint(&mut buf, &end, &Theme::default()), 0);
+        assert_eq!(paint(&mut buf, &end, &Theme::default(), GlyphTier::Nerd), 0);
         assert!((0..40).all(|x| buf[(x, 0)].symbol() == "x"));
     }
 }
@@ -168,7 +169,7 @@ fn sheet_edge_is_the_paper_strip() {
     };
     let mut buf = Buffer::empty(Rect::new(0, 0, 40, 20));
     // Rows 0..=10 are painted: the edge is the row of the sheet's top line (20 half-rows = row 10).
-    assert_eq!(paint_with(&mut buf, &pose, &theme, &env), 11);
+    assert_eq!(paint_with(&mut buf, &pose, &theme, &env, GlyphTier::Nerd), 11);
     let edge = &buf[(0, 10)];
     let paper = rgb(Key::Paper);
     assert!(
@@ -201,7 +202,7 @@ fn assert_edge_strip(rows: u16, t: f64) {
         return;
     };
     let mut buf = Buffer::empty(Rect::new(0, 0, 40, rows));
-    let n = paint_with(&mut buf, &pose, &theme, &env);
+    let n = paint_with(&mut buf, &pose, &theme, &env, GlyphTier::Nerd);
     assert!(n >= 1 && n <= rows, "rows {rows} t {t}: {n} painted");
     let edge = n - 1;
     // How much of the edge cell the strip covers, in half-rows: a sliver is below what a cell can show.

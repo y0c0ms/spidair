@@ -562,7 +562,7 @@ fn ask_user_question_escape_tells_the_model_the_user_declined() {
 }
 
 #[test]
-fn thinking_command_changes_the_thinking_budget_of_the_next_request() {
+fn thinking_command_asks_before_a_change_that_rereads_the_prompt_and_switch_now_applies_it() {
     let h = Harness::new(vec![
         Reply::Text("First answer, at the default level.".into()),
         Reply::Text("Second answer, at low.".into()),
@@ -572,13 +572,18 @@ fn thinking_command_changes_the_thinking_budget_of_the_next_request() {
     term.type_line("first");
     term.wait_for("First answer, at the default level.");
     term.type_line("/thinking low");
-    term.wait_for("Thinking level: low");
+    // The model has no cache-safe switch and its request effort is fixed by the first request: the change is put first.
+    term.wait_for("Switch now");
+    term.send(ENTER);
+    term.wait_for("Thinking level: low. It applies from your next request.");
     // The footer shows the level next to the model.
     assert!(term.screen().contains("◔ low"), "footer:\n{}", term.screen());
+    // The change re-reads the cached prompt, so the mock is told of the bust before the request that makes it.
+    h.mock.expect_bust("the thinking level changed");
     term.type_line("second");
     term.wait_for("Second answer, at low.");
     let requests = wait_for_requests(&h.mock, 2);
-    // Medium is the default (budget 8192); low is 2048 (the provider's budgets).
+    // Medium is the default (budget 8192), low is 2048: the request after the switch sends low, and no text directive.
     assert_eq!(
         thinking_of(&requests[0]),
         json!({"type": "enabled", "budget_tokens": 8192, "display": "summarized"})
@@ -587,7 +592,37 @@ fn thinking_command_changes_the_thinking_budget_of_the_next_request() {
         thinking_of(&requests[1]),
         json!({"type": "enabled", "budget_tokens": 2048, "display": "summarized"})
     );
+    assert!(
+        !requests[1]["messages"].to_string().contains("[reasoning effort"),
+        "the level is in the request, not in the text"
+    );
     term.assert_alive("after the level change");
+}
+
+#[test]
+fn thinking_command_keep_the_current_level_sends_nothing_and_keeps_the_footer() {
+    let h = Harness::new(vec![
+        Reply::Text("First answer, at the default level.".into()),
+        Reply::Text("Second answer, at the default level.".into()),
+    ]);
+    let term = h.spawn();
+    term.wait_for(MODEL);
+    term.type_line("first");
+    term.wait_for("First answer, at the default level.");
+    term.type_line("/thinking low");
+    term.wait_for("Switch now");
+    term.send(b"\x1b[B");
+    term.send(b"\x1b[B");
+    term.send(ENTER);
+    term.wait_for("Thinking level: medium (kept)");
+    assert!(!term.screen().contains("◔ low"), "footer:\n{}", term.screen());
+    term.type_line("second");
+    term.wait_for("Second answer, at the default level.");
+    let requests = wait_for_requests(&h.mock, 2);
+    assert_eq!(
+        thinking_of(&requests[1]),
+        json!({"type": "enabled", "budget_tokens": 8192, "display": "summarized"})
+    );
 }
 
 #[test]

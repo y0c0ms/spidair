@@ -305,7 +305,8 @@ fn check(scanned: &Scanned, settings: &Map<String, Value>) -> Result<(), String>
 
 /// Prints every finding as `error|warning: <extension>: <message>`. Exit 1 when there is an error; `ok` when none.
 ///
-/// The last line is the `browser (gemini_answer)` row (see [`browser_row`]); a missing browser is a warning, not a failure.
+/// The row before the last is the `glyphs` row (see [`glyphs_row`](crate::interactive::icon_mode::glyphs_row)); the last is the
+/// `browser (gemini_answer)` row (see [`browser_row`]). A missing browser is a warning, not a failure.
 fn doctor(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     let setup = Setup::load(user_manifests)?;
     let (_, config) = setup.config()?;
@@ -317,6 +318,11 @@ fn doctor(user_manifests: &[&'static str]) -> Result<ExitCode, String> {
     for finding in &findings {
         println!("{}", finding_line(finding));
     }
+    let exe = env::current_exe().ok();
+    println!(
+        "{}",
+        crate::interactive::icon_mode::glyphs_row(&crate::config::Env::process(), exe.as_deref())
+    );
     println!("{}", browser_row()?);
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }

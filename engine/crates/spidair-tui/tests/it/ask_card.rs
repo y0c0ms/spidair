@@ -164,8 +164,8 @@ fn single_question_is_one_check_line_with_its_note() {
     ]);
     let screen = screen_of(&[start(one), end(answered(&answers))], 80, 10, false);
     let lines = card_lines(&screen);
-    assert_eq!(lines[1], "✓ SQLite");
-    assert_eq!(lines[2], "  ✎ for the prototype");
+    assert_eq!(lines[1], "+ SQLite");
+    assert_eq!(lines[2], "  / for the prototype");
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn expanded_single_question_shows_question_and_preview() {
     ]);
     let screen = screen_of(&[start(one), end(answered(&answers))], 80, 12, true);
     let lines = card_lines(&screen);
-    assert_eq!(lines[1], "✓ SQLite");
+    assert_eq!(lines[1], "+ SQLite");
     assert_eq!(lines[2], "  Which database should the project use?");
     assert_eq!(lines[3], "  │ file.db");
 }
@@ -211,7 +211,7 @@ fn declined_questionnaire_says_no_answer() {
     let declined =
         ToolOutput::text("User declined to answer questions").with_details(json!({"answers": [], "cancelled": true}));
     let screen = screen_of(&[start(args()), end(declined)], 80, 10, false);
-    assert_eq!(card_lines(&screen).last().copied(), Some("✗ no answer"));
+    assert_eq!(card_lines(&screen).last().copied(), Some("× no answer"));
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn rejected_call_shows_the_first_line_of_the_error() {
     let screen = screen_of(&[start(args()), end(rejected)], 80, 10, false);
     assert_eq!(
         card_lines(&screen).last().copied(),
-        Some("✗ Error: At most 4 questions are allowed per invocation")
+        Some("× Error: At most 4 questions are allowed per invocation")
     );
 }
 
@@ -232,14 +232,14 @@ fn a_failed_tool_result_is_an_error_line_too() {
         ..ToolOutput::text("Error: UI not available (running in non-interactive mode)")
     };
     let screen = screen_of(&[start(args()), end(failed)], 80, 10, false);
-    assert!(screen.contains("✗ Error: UI not available"), "{screen}");
+    assert!(screen.contains("× Error: UI not available"), "{screen}");
 }
 
 #[test]
 fn result_without_readable_details_is_a_plain_check() {
     let bare = ToolOutput::text("ok").with_details(json!({"answers": "not a list"}));
     let screen = screen_of(&[start(args()), end(bare)], 80, 10, false);
-    assert_eq!(card_lines(&screen).last().copied(), Some("✓"));
+    assert_eq!(card_lines(&screen).last().copied(), Some("+"));
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn partial_output_while_asking_is_not_a_receipt() {
         partial_result: ToolOutput::text("still waiting"),
     };
     let screen = screen_of(&[start(args()), partial], 80, 12, false);
-    assert!(!screen.contains("✓") && !screen.contains("still waiting"), "{screen}");
+    assert!(!screen.contains('+') && !screen.contains("still waiting"), "{screen}");
     assert_eq!(
         card_lines(&screen)[1],
         "  Database  Which database should the project use?"
@@ -276,7 +276,7 @@ fn malformed_arguments_fall_back_to_a_plain_title() {
 fn malformed_arguments_with_a_result_still_render_the_answer() {
     let answers = json!([{"questionIndex": 0, "question": "q", "kind": "option", "answer": "yes"}]);
     let screen = screen_of(&[start(json!({"questions": 5})), end(answered(&answers))], 80, 8, false);
-    assert_eq!(card_lines(&screen).last().copied(), Some("✓ yes"));
+    assert_eq!(card_lines(&screen).last().copied(), Some("+ yes"));
 }
 
 #[test]

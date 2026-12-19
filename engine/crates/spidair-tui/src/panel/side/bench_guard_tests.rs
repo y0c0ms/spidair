@@ -4,11 +4,13 @@
 use crate::app::App;
 use crate::theme::Theme;
 
-/// The tabs the render bench covers (`perf_tests.rs`), in the strip's order: the built-ins. The Browser tab is opt-in
-/// (`panel.browserTab`), so the default bench leaves it out; its fixture stays in `perf_tests.rs` for a run that enables
-/// it. An extension's tab is not here: it is benched by its own crate. The guard below checks this list against the views
-/// the app registers.
-pub(crate) const BENCH_TABS: [&str; 8] = ["agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox"];
+/// The tabs the render bench covers (`perf_tests.rs`), in the strip's order: the built-ins, Settings last. The Browser tab
+/// is opt-in (`panel.browserTab`), so the default bench leaves it out; its fixture stays in `perf_tests.rs` for a run that
+/// enables it. An extension's tab is not here: it is benched by its own crate. The guard below checks this list against
+/// the views the app registers.
+pub(crate) const BENCH_TABS: [&str; 9] = [
+    "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings",
+];
 
 /// Every registered side view has a bench fixture, and no fixture is left for a view that is gone.
 #[test]

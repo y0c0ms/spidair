@@ -24,6 +24,8 @@ use super::Msg;
 pub(in crate::app) struct Outbox {
     tx: Sender<Msg>,
     wake: std::sync::Arc<mio::Waker>,
+    /// Set while the terminal keys are not read (see [`InputGate::park`]).
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -81,30 +83,32 @@ pub(in crate::app) fn channel_pair() -> io::Result<(Outbox, Inbox)> {
 #[cfg(unix)]
 fn build(tty: bool) -> io::Result<(Outbox, Inbox)> {
     let (tx, rx) = channel();
-    let (wait, wake) = unix::Wait::new(tty)?;
-    Ok((Outbox { tx, wake }, Inbox { rx, wait }))
+    let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wait, wake) = unix::Wait::new(tty, std::sync::Arc::clone(&paused))?;
+    Ok((Outbox { tx, wake, paused }, Inbox { rx, wait }))
 }
 
-/// The handle that stops the terminal input from being read while an external editor runs (Ctrl+G). Unix has no
-/// input thread: the UI thread polls the terminal itself and runs the editor, so there is nothing to stop.
+/// The handle that stops the terminal input from being read while the engine is handed over or checked (a restart), or
+/// while an external editor runs (Ctrl+G). Unix has no input thread: the UI thread polls the terminal itself, and while
+/// it is parked it reads nothing, so the keys wait in the terminal's input buffer for whoever reads it next.
 #[cfg(unix)]
-pub(in crate::app) struct InputGate;
+pub(in crate::app) struct InputGate {
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<mio::Waker>,
+}
 
 #[cfg(unix)]
 impl InputGate {
-    /// Nothing to stop: the UI thread is the only reader, and it is the one that runs the editor.
-    #[expect(
-        clippy::unused_self,
-        reason = "unix has no input thread to park: the same call as non-unix"
-    )]
-    pub(in crate::app) fn park(&self) {}
+    /// Stops reading the terminal until [`InputGate::resume`]: keys typed meanwhile are not taken by this process.
+    pub(in crate::app) fn park(&self) {
+        self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 
-    /// Nothing to start again; see [`InputGate::park`].
-    #[expect(
-        clippy::unused_self,
-        reason = "unix has no input thread to resume: the same call as non-unix"
-    )]
-    pub(in crate::app) fn resume(&self) {}
+    /// Reads the terminal again, at once when keys waited meanwhile.
+    pub(in crate::app) fn resume(&self) {
+        self.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.wake.wake().ok();
+    }
 }
 
 /// The input thread's orders: stop reading the terminal (an external editor takes it) or go on.
@@ -161,8 +165,11 @@ impl InputGate {
     clippy::unnecessary_wraps,
     reason = "the non-unix start_input can fail: the thread spawn"
 )]
-pub(in crate::app) fn start_input(_out: &Outbox) -> io::Result<InputGate> {
-    Ok(InputGate)
+pub(in crate::app) fn start_input(out: &Outbox) -> io::Result<InputGate> {
+    Ok(InputGate {
+        paused: std::sync::Arc::clone(&out.paused),
+        wake: std::sync::Arc::clone(&out.wake),
+    })
 }
 
 /// Starts the thread that reads the terminal input (non-unix). Call once the terminal is set up.
@@ -226,7 +233,7 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
         match gate.try_recv() {
             Ok(Gate::Park) => {
                 parked.send(()).ok();
-                if !wait_for_resume(gate) {
+                if !wait_for_resume(gate, parked) {
                     return;
                 }
             }
@@ -298,13 +305,16 @@ fn burst_msgs(burst: &[event::Event]) -> Vec<Msg> {
     super::burst::events(burst).into_iter().map(Msg::Term).collect()
 }
 
-/// Blocks while parked; false when the UI is gone and the thread should end.
+/// Blocks while parked; false when the UI is gone and the thread should end. Every [`Gate::Park`] is answered: a park
+/// that comes while parked (a restart check repeats it every second) returns at once.
 #[cfg(not(unix))]
-fn wait_for_resume(gate: &Receiver<Gate>) -> bool {
+fn wait_for_resume(gate: &Receiver<Gate>, parked: &Sender<()>) -> bool {
     loop {
         match gate.recv() {
             Ok(Gate::Resume) => return true,
-            Ok(Gate::Park) => {}
+            Ok(Gate::Park) => {
+                parked.send(()).ok();
+            }
             Err(_) => return false,
         }
     }
@@ -353,6 +363,8 @@ mod unix {
         tty: Option<TtyInput>,
         /// Keeps the waker's fd open while the poll waits on it: closing it drops a wake that is already pending.
         _wake: Arc<Waker>,
+        /// Set while the terminal keys are not read (see [`super::InputGate::park`]).
+        paused: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// The terminal input fd: stdin when it is a terminal, else `/dev/tty` (crossterm reads the same one). Kept open
@@ -363,8 +375,9 @@ mod unix {
     }
 
     impl Wait {
-        /// The poll and its waker. `tty` decides whether the terminal input is polled.
-        pub(super) fn new(tty: bool) -> io::Result<(Self, Arc<Waker>)> {
+        /// The poll and its waker. `tty` decides whether the terminal input is polled; while `paused` is set the
+        /// terminal is not read.
+        pub(super) fn new(tty: bool, paused: Arc<std::sync::atomic::AtomicBool>) -> io::Result<(Self, Arc<Waker>)> {
             let poll = mio::Poll::new()?;
             let registry = poll.registry();
             let wake = Arc::new(Waker::new(registry, WAKE)?);
@@ -383,6 +396,7 @@ mod unix {
                 sigwinch_id,
                 tty,
                 _wake: Arc::clone(&wake),
+                paused,
             };
             Ok((this, wake))
         }
@@ -409,7 +423,7 @@ mod unix {
 
         /// Appends the terminal events that are ready, if there is a terminal.
         pub(super) fn read_terminal(&mut self, batch: &mut Vec<Msg>) -> io::Result<()> {
-            if self.tty.is_some() {
+            if self.tty.is_some() && !self.paused.load(std::sync::atomic::Ordering::SeqCst) {
                 read_terminal_events(batch)?;
             }
             Ok(())

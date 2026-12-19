@@ -7,6 +7,7 @@
 use serde_json::Value;
 
 use super::view::{CallState, Row, seg};
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::theme::Token;
 
 /// Progress of a foreground run, from the result details (`results[0].progress`).
@@ -149,7 +150,8 @@ fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
 
 /// The header: ▸ agent · model  first line of the task (+N lines · ctrl+o). Expanded: the task in full. A parallel
 /// call's header counts its tasks.
-pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, expanded: bool) -> Row {
+pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, expanded: bool, icons: IconMode) -> Row {
+    let arrow = glyphs(icons).closed;
     let glyph = match state {
         CallState::Error => Token::Error,
         CallState::Ok => Token::Success,
@@ -169,7 +171,7 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
                 .filter_map(|t| short_model(t.get("model")).or_else(|| short_model(args.get("model")))),
         );
         let mut row: Row = vec![
-            seg("▸ ", glyph),
+            seg(format!("{arrow} "), glyph),
             seg(format!("{} tasks", tasks.len()), Token::Text).bold(),
         ];
         row.push(seg(format!(" · {}", agents.join(", ")), Token::Muted));
@@ -184,7 +186,7 @@ pub(super) fn subagent_header_row(args: &Value, state: CallState, pulse: bool, e
         .and_then(Value::as_str)
         .filter(|a| !a.is_empty())
         .unwrap_or("subagent");
-    let mut row: Row = vec![seg("▸ ", glyph), seg(agent, Token::Text).bold()];
+    let mut row: Row = vec![seg(format!("{arrow} "), glyph), seg(agent, Token::Text).bold()];
     if let Some(model) = short_model(args.get("model")) {
         row.push(seg(format!(" · {model}"), Token::Dim));
     }
@@ -306,8 +308,9 @@ pub(super) fn subagent_call_rows(
     info: Option<&SubagentInfo>,
     pulse: bool,
     expanded: bool,
+    icons: IconMode,
 ) -> Vec<Row> {
-    let mut rows = vec![subagent_header_row(args, state, pulse, expanded)];
+    let mut rows = vec![subagent_header_row(args, state, pulse, expanded, icons)];
     rows.extend(subagent_task_rows(args, expanded));
     rows.push(subagent_state_row(state, info));
     rows
@@ -339,6 +342,7 @@ mod tests {
             None,
             false,
             false,
+            IconMode::Nerd,
         );
         assert_eq!(
             row_text(&rows[0]),
@@ -351,6 +355,7 @@ mod tests {
             None,
             false,
             false,
+            IconMode::Nerd,
         );
         assert!(row_text(&collapsed[0]).ends_with('…'));
         let full = subagent_call_rows(
@@ -359,6 +364,7 @@ mod tests {
             None,
             false,
             true,
+            IconMode::Nerd,
         );
         assert_eq!(row_text(&full[0]), format!("▸ scout  {long}"));
     }
@@ -378,6 +384,7 @@ mod tests {
                 None,
                 false,
                 false,
+                IconMode::Nerd,
             ));
             assert_eq!(
                 rows[..3],
@@ -395,7 +402,8 @@ mod tests {
                 CallState::Running,
                 None,
                 false,
-                false
+                false,
+                IconMode::Nerd
             )),
             ["▸ scout  t", "└ Running"]
         );
@@ -410,7 +418,8 @@ mod tests {
                 CallState::Ok,
                 Some(&info),
                 false,
-                false
+                false,
+                IconMode::Nerd
             )),
             ["▸ scout  t", "└ Running in background (ID abc123)"]
         );
@@ -428,6 +437,7 @@ mod tests {
             Some(&info),
             false,
             false,
+            IconMode::Nerd,
         ));
         assert_eq!(rows.last().map(String::as_str), Some("└ Done · 7 tools · 8k tok · 19s"));
     }
@@ -441,6 +451,7 @@ mod tests {
             None,
             false,
             false,
+            IconMode::Nerd,
         );
         assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Failed"));
         assert_eq!(rows[0][0].tone, Some(Token::Error));
@@ -455,6 +466,7 @@ mod tests {
             None,
             false,
             false,
+            IconMode::Nerd,
         );
         assert_eq!(rows.last().map(row_text).as_deref(), Some("└ Done"));
     }
@@ -478,13 +490,22 @@ mod tests {
                 CallState::Running,
                 None,
                 false,
-                false
+                false,
+                IconMode::Nerd
             )[0][0]
                 .tone,
             Some(Token::Accent)
         );
         assert_eq!(
-            subagent_call_rows(&json!({ "agent": "a", "task": "t" }), CallState::Ok, None, false, false)[0][0].tone,
+            subagent_call_rows(
+                &json!({ "agent": "a", "task": "t" }),
+                CallState::Ok,
+                None,
+                false,
+                false,
+                IconMode::Nerd
+            )[0][0]
+                .tone,
             Some(Token::Success)
         );
     }

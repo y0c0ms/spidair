@@ -151,7 +151,7 @@ Process trees for spidair: end a spawned child and every process it started.
 - top refs: ProcessTree (48), Usage (18), ProcStat (11), assign (10), engines (10), cpu_percent (8), Sampler (7), cpu_ticks (7), gpu_percent (7), release (7)
 
 ## spidair-provider
-Streaming model providers: Anthropic Messages (`anthropic-messages`) and OpenAI-compatible chat completions (`openai-completions`), and the Gemini API (`google-generative-ai`, `google::wire` is the format shared with...
+Streaming model providers: Anthropic Messages (`anthropic-messages`), OpenAI-compatible chat completions (`openai-completions`), the OpenAI Responses API (`openai-responses`, `responses/`), and the Gemini API (`google-generative-ai`, `google::wire` is the format shared with...
 - 9,148 lines, 186 pub items; uses: spidair-proctree, spidair-types; used by: spidair, spidair-agent, spidair-search
 - top refs: url (81), Reply (65), Auth (64), collect (64), Mock (62), last (57), ANTHROPIC (54), start (54), CacheOptions (46), seen (41)
 

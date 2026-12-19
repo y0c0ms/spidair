@@ -6,10 +6,12 @@
 //! [`crate::paste_file`].
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{App, AppCommand, Reply};
-use crate::clipboard_image;
+use crate::clipboard_image::{self, ClipboardImage};
+use crate::clipboard_paste::{Contents, FileAction, file_actions};
 use crate::commands;
 use crate::component::Component;
 use crate::dialog::{Dialog, DialogOutcome, Select, SelectItem};
@@ -48,25 +50,58 @@ fn prompt_command(text: String, running: bool, follow_up: bool) -> AppCommand {
 }
 
 impl App {
-    /// Ctrl+V (and an empty paste, the terminal's answer to a clipboard that holds no text): an image on the clipboard is
+    /// Ctrl+V (and an empty paste, the terminal's answer to a clipboard that holds no text) pastes what the clipboard
+    /// holds. Files copied in Explorer: an image is attached, another file is inserted as its quoted path. An image is
     /// saved to a file and the prompt gets an `[image #N]` marker for it, which the message sends as that image (Node's
-    /// clipboard paste). Nothing to paste, or no reader on this system, is a notice.
-    pub(super) fn paste_clipboard_image(&mut self, now: Instant) {
-        match (self.read_clipboard_image)() {
-            Ok(Some(image)) => match clipboard_image::save(&image) {
-                Ok(path) => {
-                    self.editor.insert_image(&path.display().to_string());
-                }
-                Err(e) => self
-                    .widgets
-                    .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
-            },
-            Ok(None) => self.widgets.notify("No image on the clipboard", Level::Info, now),
+    /// clipboard paste). Text is inserted as a bracketed paste is (see [`Self::paste_into_prompt`]). Nothing to paste,
+    /// or no reader on this system, is a notice.
+    pub(super) fn paste_clipboard(&mut self, now: Instant) {
+        match self.clipboard_reader.contents() {
+            Ok(Contents::Files(paths)) => self.paste_files(&paths, now),
+            Ok(Contents::Image(image)) => self.attach_clipboard_image(&image, now),
+            Ok(Contents::Text(text)) => self.paste_into_prompt(&text, now),
+            Ok(Contents::Nothing) => self
+                .widgets
+                .notify("Nothing on the clipboard to paste", Level::Info, now),
             Err(e) => self
                 .widgets
-                .notify(format!("Clipboard image unavailable: {e}"), Level::Error, now),
+                .notify(format!("Clipboard unavailable: {e}"), Level::Error, now),
         }
         self.dirty = true;
+    }
+
+    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice.
+    fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
+        match clipboard_image::save(image) {
+            Ok(path) => {
+                self.editor.insert_image(&path.display().to_string());
+            }
+            Err(e) => self
+                .widgets
+                .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
+        }
+    }
+
+    /// The files copied in Explorer, in order: an image is attached (read from its file), any other file is inserted as
+    /// its quoted path followed by a space.
+    fn paste_files(&mut self, paths: &[PathBuf], now: Instant) {
+        for action in file_actions(paths) {
+            match action {
+                FileAction::Image { path, mime } => match std::fs::read(&path) {
+                    Ok(bytes) => self.attach_clipboard_image(
+                        &ClipboardImage {
+                            bytes,
+                            mime: mime.to_owned(),
+                        },
+                        now,
+                    ),
+                    Err(e) => self
+                        .widgets
+                        .notify(format!("Could not read {}: {e}", path.display()), Level::Error, now),
+                },
+                FileAction::Quoted(quoted) => self.editor.insert_text(&format!("{quoted} ")),
+            }
+        }
     }
 
     /// A paste into the prompt (the editor, not a dialog). A big one is not inserted yet: it is offered as a file, and

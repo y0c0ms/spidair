@@ -19,13 +19,13 @@ const QUEUE_WIDGET: &str = "spidair-queue";
 /// Most lines one queued message takes; the rest is cut with an ellipsis.
 const MAX_MESSAGE_LINES: usize = 3;
 
-/// The queued messages as the agent reported them, and the width their lines were laid out for (`None`: not yet, or
-/// the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
+/// The queued messages as the agent reported them, and the width and stop state their lines were laid out for (`None`:
+/// not yet, or the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
 #[derive(Default)]
 pub(super) struct QueueView {
     steering: Vec<String>,
     follow_up: Vec<String>,
-    laid_out_for: Option<u16>,
+    laid_out_for: Option<(u16, bool)>,
 }
 
 impl App {
@@ -40,13 +40,13 @@ impl App {
         self.dirty = true;
     }
 
-    /// Lays the queue out for `width` columns, the transcript's (the band above the editor is that wide). Redone only
-    /// when the queue or the width changed.
-    pub(super) fn sync_queue(&mut self, width: u16) {
-        if self.queue.laid_out_for == Some(width) {
+    /// Lays the queue out for `width` columns, the transcript's (the band above the editor is that wide), and for the
+    /// stop state (its hint changes with it). Redone only when the queue, the width or the stop state changed.
+    pub(super) fn sync_queue(&mut self, width: u16, stop_armed: bool) {
+        if self.queue.laid_out_for == Some((width, stop_armed)) {
             return;
         }
-        self.queue.laid_out_for = Some(width);
+        self.queue.laid_out_for = Some((width, stop_armed));
         let lines = if self.queue.steering.is_empty() && self.queue.follow_up.is_empty() {
             None
         } else {
@@ -62,7 +62,7 @@ impl App {
             let wrapped = messages.flat_map(|text| wrap_message(&text.replace('\n', " "), text_width));
             let mut lines: Vec<Line<'static>> = wrapped.map(|line| Line::from(Span::styled(line, dim))).collect();
             lines.push(Line::from(Span::styled(
-                fit_with_ellipsis(&self.queue_hint(), text_width),
+                fit_with_ellipsis(&self.queue_hint(stop_armed), text_width),
                 dim,
             )));
             Some(lines)
@@ -71,11 +71,17 @@ impl App {
             .set_uncapped_widget(QUEUE_WIDGET, lines, Placement::AboveEditor);
     }
 
-    /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now.
-    fn queue_hint(&self) -> String {
+    /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now. Once
+    /// one esc press has armed the stop, the esc part says `esc again to stop`.
+    fn queue_hint(&self, stop_armed: bool) -> String {
+        let esc = if stop_armed {
+            "esc again to stop"
+        } else {
+            "esc esc to interrupt the agent and send now"
+        };
         match self.keymap.label(Action::Dequeue) {
-            Some(key) => format!("↳ {key} to edit all queued messages · esc to interrupt the agent and send now"),
-            None => "↳ esc to interrupt the agent and send now".to_owned(),
+            Some(key) => format!("↳ {key} to edit all queued messages · {esc}"),
+            None => format!("↳ {esc}"),
         }
     }
 

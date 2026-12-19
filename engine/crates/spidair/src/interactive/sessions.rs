@@ -58,13 +58,15 @@ impl Controls {
         crate::cmd_rewind::follow_session(self);
         self.agent
             .set_session_id(self.session.as_ref().map(|s| lock(s).id().to_owned()));
-        crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref());
+        crate::subagents::set_runs_session(self.runner.as_ref(), self.session.as_ref(), Some(&self.ui));
         let state = self
             .session
             .as_ref()
             .map_or_else(TodoState::default, |s| crate::todo::session_state(&lock(s)));
         self.todo.replace(state);
         self.ext.session_switched(&self.agent, self.session.as_ref());
+        // The Jobs tab's shell ran in the session before this one: it ends.
+        self.ui.send(UiRequest::SessionSwitched).ok();
     }
 
     /// Takes the swarm mode of the session now in place.
@@ -232,8 +234,7 @@ impl Controls {
         *lock(shared) = session;
         self.approver.clear_grants();
         self.session_switched();
-        self.restore_settings(&context);
-        self.agent.replace_messages(context.messages.clone());
+        self.replace_conversation(&context);
         self.conversation_replaced();
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
@@ -289,9 +290,21 @@ impl Controls {
         }
     }
 
+    /// Replaces the conversation with `context`'s (a resume, a tree or rewind move) and restores its settings. The request
+    /// effort is fixed from the restored messages first, so the restored level is checked against the effort the cached
+    /// requests of this conversation were sent with; a model switch then clears it (`Agent::set_selection`).
+    fn replace_conversation(&self, context: &Context) {
+        self.agent.replace_messages(context.messages.clone());
+        self.agent
+            .set_request_thinking(spidair_agent::fixed_request_thinking(&context.messages));
+        self.restore_settings(context);
+    }
+
     /// Model and thinking level of a resumed conversation (Pi restores them with the session). A model that cannot
     /// be used is said and the current one kept.
     pub(super) fn restore_settings(&self, context: &Context) {
+        // The session's own prompt-cache lifetime comes back first, so a model switch below builds with it.
+        self.apply_retention();
         if let Some(model) = &context.model {
             let current = self.agent.config().model;
             let same = model.provider == current.provider && model.model_id == current.id;
@@ -307,7 +320,13 @@ impl Controls {
             .as_deref()
             .and_then(|l| l.parse::<ThinkingLevel>().ok())
         {
-            spidair_rpc::set_thinking(&self.agent, level);
+            // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
+            // chosen level becomes the request effort, which is what the requests send.
+            if spidair_rpc::set_thinking(&self.agent, level).is_err()
+                && let Some(effort) = self.agent.request_thinking()
+            {
+                self.agent.set_thinking(effort);
+            }
         }
     }
 
@@ -439,7 +458,7 @@ impl Controls {
             }
         };
         self.session_switched();
-        self.agent.replace_messages(context.messages.clone());
+        self.replace_conversation(&context);
         self.conversation_replaced();
         self.show_conversation(&context.messages, replay_messages(context.messages.clone()));
         Some(text)

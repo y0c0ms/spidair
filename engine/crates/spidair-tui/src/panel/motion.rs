@@ -13,6 +13,8 @@ pub const SLIDE_START_PCT: u64 = 30;
 pub const SHIMMER_PERIOD_MS: u64 = 1000;
 /// Full period of the status-dot pulse (bright half, dim half).
 pub const PULSE_PERIOD_MS: u64 = 1400;
+/// Full period of a running job's breath in the Jobs list: its mark goes from dim up to full and back, 1.6 s.
+pub const BREATH_PERIOD_MS: u64 = 1600;
 /// Gap between two animation frames (20 frames per second). The ticker's [`spidair_anim::FRAME_CAP`] (16 ms) is the
 /// fastest it may draw; the side panel needs no more than this.
 pub const FRAME_MS: u64 = 50;
@@ -55,6 +57,18 @@ pub fn shimmer_column(elapsed_ms: u64, width: u16, low_motion: bool) -> Option<u
 /// Whether the status dot is in its bright half at `elapsed_ms`. Always bright when `low_motion` is set.
 pub fn pulse_bright(elapsed_ms: u64, low_motion: bool) -> bool {
     low_motion || elapsed_ms % PULSE_PERIOD_MS < PULSE_PERIOD_MS / 2
+}
+
+/// How far a running job's mark is toward full at `elapsed_ms`: 0 (dim) to 100 (full) and back over each
+/// [`BREATH_PERIOD_MS`], a triangle wave. Always 100 when `low_motion` is set, so the mark stays still.
+pub fn breath_percent(elapsed_ms: u64, low_motion: bool) -> u8 {
+    if low_motion {
+        return 100;
+    }
+    let half = BREATH_PERIOD_MS / 2;
+    let phase = elapsed_ms % BREATH_PERIOD_MS;
+    let rise = if phase < half { phase } else { BREATH_PERIOD_MS - phase };
+    u8::try_from(rise * 100 / half).unwrap_or(100)
 }
 
 /// Whether the panel must keep drawing frames: a slide is in flight (`since_slide_ms` is the time since it began,
@@ -144,6 +158,22 @@ mod tests {
     fn pulse_is_always_bright_under_low_motion() {
         for t in [0, PULSE_PERIOD_MS / 2, 999] {
             assert!(pulse_bright(t, true));
+        }
+    }
+
+    #[test]
+    fn breath_goes_from_dim_to_full_and_back_in_one_period() {
+        assert_eq!(breath_percent(0, false), 0);
+        assert_eq!(breath_percent(BREATH_PERIOD_MS / 2, false), 100);
+        assert_eq!(breath_percent(BREATH_PERIOD_MS, false), 0);
+        assert_eq!(breath_percent(BREATH_PERIOD_MS / 4, false), 50);
+        assert_eq!(breath_percent(3 * BREATH_PERIOD_MS / 4, false), 50);
+    }
+
+    #[test]
+    fn breath_is_full_under_low_motion() {
+        for t in [0, 400, 800, 1234] {
+            assert_eq!(breath_percent(t, true), 100);
         }
     }
 

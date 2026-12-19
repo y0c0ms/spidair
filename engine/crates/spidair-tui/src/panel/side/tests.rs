@@ -111,6 +111,11 @@ fn five() -> SidePanel {
     SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), false)
 }
 
+/// Five tabs and the Settings tab (`alt+0`) last.
+fn five_and_settings() -> SidePanel {
+    SidePanel::new(boxed(&["a", "b", "c", "d", "settings"]), false)
+}
+
 fn alt(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::ALT)
 }
@@ -258,11 +263,12 @@ fn alt_minus_and_equals_change_width_in_steps_and_clamp() {
 }
 
 #[test]
-fn alt_zero_toggles_focus_and_esc_unfocuses_other_keys_go_to_view() {
-    let mut p = five();
+fn alt_zero_shows_the_settings_tab_and_esc_or_alt_zero_gives_the_keys_back() {
+    let mut p = five_and_settings();
     assert!(!p.focused());
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(p.focused());
+    assert_eq!(p.current_id(), Some("settings"));
     // Focused, alt+digits still switch tabs (they are the panel's own chrome), and the new tab keeps the keys.
     assert!(p.handle_key(alt(KeyCode::Char('2'))));
     assert_eq!(p.current_id(), Some("b"), "alt+2 selects the second tab");
@@ -277,9 +283,21 @@ fn alt_zero_toggles_focus_and_esc_unfocuses_other_keys_go_to_view() {
         !p.handle_key(plain(KeyCode::Char('y'))),
         "unfocused plain keys are not the panel's"
     );
+}
+
+#[test]
+fn alt_zero_from_another_tab_selects_the_settings_tab_and_again_gives_the_keys_back() {
+    let mut p = five_and_settings();
+    assert!(p.handle_key(alt(KeyCode::Char('2'))));
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
+    assert_eq!(
+        p.current_id(),
+        Some("settings"),
+        "alt+0 selects the Settings tab from any tab"
+    );
+    assert!(p.focused());
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
-    assert!(!p.focused(), "alt+0 toggles back");
+    assert!(!p.focused(), "alt+0 with the keys gives them back");
 }
 
 #[test]
@@ -576,7 +594,7 @@ fn chrome_puts_the_header_rule_on_row_1_and_the_hint_on_the_last_row_at_60_and_3
         assert_eq!(rows[8], format!("║ {rule}"), "foot rule above the hint at {width}");
         let hint: String = rows[9].chars().skip(usize::from(DIVIDER_COLS)).collect();
         assert!(
-            hint.starts_with("alt+0 focus"),
+            hint.starts_with("alt+0 settings"),
             "hint is the last row at {width}: {hint:?}"
         );
         assert_eq!(
@@ -601,7 +619,7 @@ fn chrome_shows_the_whole_hint_when_the_column_is_wide_enough() {
         .collect::<String>()
         .trim_end()
         .to_owned();
-    assert_eq!(hint, "alt+0 focus · alt+1-9 tabs · alt+\\ hide");
+    assert_eq!(hint, "alt+0 settings · alt+1-9 tabs · alt+\\ hide");
 }
 
 #[test]
@@ -733,6 +751,13 @@ fn click(col: u16, row: u16) -> MouseEvent {
 }
 
 /// A collapsed low-motion five-view panel, rendered once.
+fn collapsed_five_and_settings() -> SidePanel {
+    let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "settings"]), true);
+    p.set_collapsed(true);
+    rail_rendered(&mut p);
+    p
+}
+
 fn collapsed_five() -> SidePanel {
     let mut p = SidePanel::new(boxed(&["a", "b", "c", "d", "e"]), true);
     p.set_collapsed(true);
@@ -831,8 +856,8 @@ fn width_is_the_rail_width_while_collapsed_or_narrow() {
     assert_eq!(p.width(100, 65), 31);
     p.set_icon_mode(IconMode::Ascii);
     p.set_collapsed(true);
-    assert_eq!(p.rail_width(), 5);
-    assert_eq!(p.width(100, 65), 5);
+    assert_eq!(p.rail_width(), 4);
+    assert_eq!(p.width(100, 65), 4);
 }
 
 #[test]
@@ -876,7 +901,7 @@ fn rail_renders_the_icons_and_the_expand_button() {
     assert_eq!(buf[(57, 4)].symbol(), "║");
     // The expand button is the rail's first row; the icons stack under it.
     assert_eq!(buf[(58, 0)].symbol(), "«");
-    assert_eq!(buf[(58, 1)].symbol(), "◉");
+    assert_eq!(buf[(58, 1)].symbol(), "A");
     assert_eq!(p.hits.len(), 5);
 }
 
@@ -935,10 +960,10 @@ fn alt_digits_expand_then_select_on_a_collapsed_panel() {
 
 #[test]
 fn alt_zero_expands_then_focuses() {
-    let mut p = collapsed_five();
+    let mut p = collapsed_five_and_settings();
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(!p.collapsed() && p.focused());
-    let mut p = collapsed_five();
+    let mut p = collapsed_five_and_settings();
     p.set_narrow(true);
     assert!(p.handle_key(alt(KeyCode::Char('0'))));
     assert!(
@@ -1195,7 +1220,7 @@ fn the_foot_hint_follows_the_focus() {
         (DIVIDER..DIVIDER + 30).map(|x| buf[(x, 9)].symbol()).collect()
     };
     let unfocused = foot(&mut p);
-    assert!(unfocused.contains("alt+0 focus"), "{unfocused:?}");
+    assert!(unfocused.contains("alt+0 settings"), "{unfocused:?}");
     assert!(!unfocused.contains("esc back"), "{unfocused:?}");
     p.set_focused(true);
     let focused = foot(&mut p);
@@ -1275,7 +1300,7 @@ fn the_foot_hint_names_the_focused_panes_keys_when_the_view_lists_them() {
         p.set_focused(false);
         panel_row(&rendered(&mut p), 9)
     };
-    assert!(unfocused.contains("alt+0 focus"), "{unfocused:?}");
+    assert!(unfocused.contains("alt+0 settings"), "{unfocused:?}");
 }
 
 #[test]

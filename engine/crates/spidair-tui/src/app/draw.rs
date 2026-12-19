@@ -166,7 +166,9 @@ impl App {
         } else {
             width.saturating_sub(side.unwrap_or(0))
         };
-        self.sync_queue(main_width);
+        self.sync_queue(main_width, self.prompt.stop_armed());
+        // The running calls of the transcript carry the same stop hint (see `Transcript::set_stop_armed`).
+        self.transcript.set_stop_armed(self.prompt.stop_armed());
         (side, main_width)
     }
 

@@ -13,7 +13,6 @@ use spidair_budget::Limits;
 use spidair_provider::CacheOptions;
 use spidair_rpc::{Prepared, Refresh, ServeInfo};
 use spidair_session::SaverHandle;
-use spidair_subagents::tool::Catalogue;
 use spidair_types::{BoxFuture, Message, Model, Provider, Result, ThinkingLevel};
 use spidair_usage::UsageService;
 
@@ -67,13 +66,10 @@ pub(crate) struct RpcHost {
     refreshed: Mutex<Option<(u64, Vec<Model>)>>,
     /// The generation of the next read: every refresh and re-read takes one, so an answer names the read it came from.
     reads: AtomicU64,
-    /// The same list where another reader needs it live: the `subagent` tool checks a child's model against it, so a
-    /// refresh that lands after startup (the start's own fetch, Ctrl+R, Ctrl+D's re-read) reaches the pty path as well
-    /// as the panel. `None` when no tool reads it (an rpc or print run).
-    catalogue: Option<Catalogue>,
     /// The prompt-cache options of the providers this host builds: a model switch gets the run's shared stats and
-    /// bust warning (see `setup::cache_options`). The default for a host with no notice channel.
-    cache: CacheOptions,
+    /// bust warning (see `setup::cache_options`). The default for a host with no notice channel. The lifetime in it
+    /// changes with the session's choice (see `RpcHost::set_long_retention`).
+    cache: Mutex<CacheOptions>,
     /// The run's budget, which the `budget` command sets (see `wiring::BudgetLink::set_parent_left`); `None` refuses it.
     budget: Option<BudgetLink>,
 }
@@ -99,8 +95,7 @@ impl RpcHost {
             saver: None,
             refreshed: Mutex::new(None),
             reads: AtomicU64::new(0),
-            catalogue: None,
-            cache: CacheOptions::default(),
+            cache: Mutex::new(CacheOptions::default()),
             budget: None,
         }
     }
@@ -112,39 +107,27 @@ impl RpcHost {
         self
     }
 
-    /// The same host, publishing every catalogue it reads to `catalogue`
-    /// ([`spidair_subagents::tool::SubagentTool::with_catalogue`]).
-    #[must_use]
-    pub(crate) fn with_catalogue(mut self, catalogue: &Catalogue) -> Self {
-        self.catalogue = Some(Arc::clone(catalogue));
-        self
-    }
-
     /// The generation of a read starting now: a read that starts later has a higher one, whatever order the answers
     /// land in.
     fn next_generation(&self) -> u64 {
         self.reads.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Records the catalogue the read `generation` produced: what the panel is served next, and what the `subagent`
-    /// tool judges the next child's model against. An answer older than the one already recorded is dropped: two
-    /// refreshes may answer in either order, and the newer read's list must not be replaced by the older one's.
+    /// Records the catalogue the read `generation` produced: what the panel is served next. An answer older than the one
+    /// already recorded is dropped: two refreshes may answer in either order, and the newer read's list must not be
+    /// replaced by the older one's.
     fn remember(&self, generation: u64, models: &[Model]) {
         let mut slot = self.refreshed.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.as_ref().is_some_and(|(recorded, _)| *recorded > generation) {
             return;
         }
         *slot = Some((generation, models.to_vec()));
-        drop(slot);
-        if let Some(catalogue) = &self.catalogue {
-            *catalogue.write().unwrap_or_else(PoisonError::into_inner) = models.to_vec();
-        }
     }
 
     /// The same host, building its providers with `cache` (the run's shared stats and bust warning).
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheOptions) -> Self {
-        self.cache = cache;
+        self.cache = Mutex::new(cache);
         self
     }
 
@@ -269,9 +252,17 @@ impl spidair_rpc::Host for RpcHost {
         self.config.reload_auth().map_err(|e| e.to_string())
     }
 
+    fn set_long_retention(&self, long: bool) -> bool {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = cache.long_retention != Some(long);
+        cache.long_retention = Some(long);
+        changed
+    }
+
     fn provider_for(&self, model: &Model) -> Result<Arc<dyn Provider>, String> {
         let auth = self.config.auth_for(&model.provider).map_err(|e| e.to_string())?;
-        build_provider_with(model, auth.as_ref(), self.cache.clone()).map_err(|e| e.to_string())
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        build_provider_with(model, auth.as_ref(), cache).map_err(|e| e.to_string())
     }
 
     fn usage(&self) -> Option<Arc<UsageService>> {
@@ -469,11 +460,10 @@ mod tests {
         server
     }
 
-    /// The host publishes every catalogue it reads to the `subagent` tool's live list: the start's own fetch (and
-    /// Ctrl+D's re-read) lands there, so the pty path judges a child's model by the list the panel shows, not by the
-    /// one the process started with.
+    /// The `subagent` tool's check reads the model files at each spawn (see `subagents::model_reader`): a refresh's
+    /// models.dev listing is what the next spawn's check sees, as it is what the panel shows.
     #[tokio::test]
-    async fn a_refresh_reaches_the_subagent_tools_catalogue() {
+    async fn a_refresh_is_what_the_next_spawns_check_reads() {
         let server = serving_models_dev(serde_json::json!({
             "opencode-go": {"models": {"glm-5.2": {"id": "glm-5.2", "name": "GLM-5.2"}}}
         }))
@@ -488,41 +478,34 @@ mod tests {
         let env = Env::fixed([(spidair_config::MODELS_DEV_URL, url.as_str())]);
         let config = Arc::new(Config::load(AgentDir::new(dir.path()), env.clone()).expect("config"));
 
-        // The list the tool was built with: the built-in catalog, which has no glm-5.2.
-        let live = spidair_subagents::tool::catalogue(config.available().into_iter().cloned().collect());
-        assert!(!live.read().unwrap().iter().any(|m| m.id == "glm-5.2"));
-        let host =
-            RpcHost::new(config, usage_host::service(dir.path()).unwrap(), &env, dir.path()).with_catalogue(&live);
+        let read = crate::subagents::model_reader(&config);
+        assert!(
+            !read().expect("the files read").iter().any(|m| m.id == "glm-5.2"),
+            "the built-in catalog has no glm-5.2"
+        );
+        let host = RpcHost::new(config, usage_host::service(dir.path()).unwrap(), &env, dir.path());
 
         let answer = Host::refresh_models(&host).await;
-        let models = answer.models;
         assert!(answer.errors.is_empty(), "{:?}", answer.errors);
         assert!(answer.generation > 0, "a read names its generation");
-        assert!(models.iter().any(|m| m.id == "glm-5.2"), "the refresh read models.dev");
-        let published = live.read().unwrap().clone();
-        assert_eq!(published.len(), models.len(), "the tool sees the whole refreshed list");
         assert!(
-            published
-                .iter()
-                .any(|m| m.provider == "opencode-go" && m.id == "glm-5.2"),
-            "including the model models.dev listed"
+            answer.models.iter().any(|m| m.id == "glm-5.2"),
+            "the refresh read models.dev"
         );
-
-        // Ctrl+D's re-read publishes too (a capability change is what the tool is judged by).
-        let reread = Host::reread_models(&host).expect("the files read again");
-        assert_eq!(live.read().unwrap().len(), reread.len());
-        assert!(live.read().unwrap().iter().any(|m| m.id == "glm-5.2"));
+        let checked = read().expect("the files read");
+        assert!(
+            checked.iter().any(|m| m.provider == "opencode-go" && m.id == "glm-5.2"),
+            "the next spawn's check sees the model models.dev listed"
+        );
     }
 
     /// Two reads answer in reverse order (a refresh runs on a task of its own, Ctrl+D's re-read on another): the older
-    /// answer does not put its list back, neither in what the panel is served next nor in the catalogue the `subagent`
-    /// tool judges a child's model against.
+    /// answer does not put its list back in what the panel is served next.
     #[test]
     fn an_older_read_does_not_overwrite_a_newer_one() {
         let dir = agent_dir("http://127.0.0.1:1");
         let cfg = config(&dir, &[]);
-        let live = spidair_subagents::tool::catalogue(cfg.available().into_iter().cloned().collect());
-        let host = host(&cfg, dir.path()).with_catalogue(&live);
+        let host = host(&cfg, dir.path());
         let listed = |id: &str| Model {
             id: id.to_owned(),
             provider: "oai".to_owned(),
@@ -537,11 +520,6 @@ mod tests {
             Host::available_models(&host),
             newer,
             "the panel is served the newer read's list"
-        );
-        assert_eq!(
-            live.read().unwrap().clone(),
-            newer,
-            "and so is the subagent tool: a child is judged by the newest read"
         );
     }
 }

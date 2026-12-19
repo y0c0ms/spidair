@@ -10,10 +10,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use spidair_subagents::{RunNode, RunStatus};
 use spidair_testkit::hostile::{cases, hostile_text};
+
+use crate::prompt_frame::icons::IconMode;
 use spidair_types::ThinkingLevel;
 
 use super::super::{Badge, MouseOutcome, SidePanel, SideView, ViewRequest};
 use super::*;
+use crate::panel::motion;
 use crate::panel::side::agents::AgentsView;
 use crate::theme::Theme;
 
@@ -99,7 +102,9 @@ fn fixture(t0: Instant) -> JobsView {
     view
 }
 
-fn panel(view: JobsView) -> SidePanel {
+fn panel(mut view: JobsView) -> SidePanel {
+    // A fixed shell, so the shell pane's idle line reads the same on every machine (its program and folder are the host's).
+    view.shell = PanelTerminal::new("sh".to_owned(), PathBuf::from("/work/session"));
     let mut panel = SidePanel::new(vec![Box::new(view) as Box<dyn SideView>], true);
     panel.set_focused(true);
     panel
@@ -135,7 +140,7 @@ fn screen(p: &mut SidePanel, width: u16, height: u16, t0: Instant) -> String {
 fn the_mixed_list_has_both_kinds_and_their_states_at_60_columns() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    let text = screen(&mut p, 60, 14, t0);
+    let text = screen(&mut p, 60, 26, t0);
     assert!(text.contains("job-1a2b3c4d"), "{text}");
     assert!(text.contains("cargo test --workspace"), "{text}");
     assert!(text.contains("test result: running 42 tests"), "{text}");
@@ -157,7 +162,7 @@ fn the_mixed_list_has_both_kinds_and_their_states_at_60_columns() {
 fn header_says_jobs_with_the_running_count() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    let rows = screen_at(&mut p, 60, 14, t0 + Duration::from_secs(95));
+    let rows = screen_at(&mut p, 60, 26, t0 + Duration::from_secs(95));
     assert!(rows[0].contains("Jobs"), "{}", rows[0]);
     assert!(rows[0].contains("3 running"), "{}", rows[0]);
 }
@@ -166,21 +171,21 @@ fn header_says_jobs_with_the_running_count() {
 fn snapshot_at_28_columns() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    insta::assert_snapshot!("jobs_28", screen(&mut p, 28, 14, t0));
+    insta::assert_snapshot!("jobs_28", screen(&mut p, 28, 26, t0));
 }
 
 #[test]
 fn snapshot_at_40_columns() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    insta::assert_snapshot!("jobs_40", screen(&mut p, 40, 14, t0));
+    insta::assert_snapshot!("jobs_40", screen(&mut p, 40, 26, t0));
 }
 
 #[test]
 fn snapshot_at_60_columns() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    insta::assert_snapshot!("jobs_60", screen(&mut p, 60, 14, t0));
+    insta::assert_snapshot!("jobs_60", screen(&mut p, 60, 26, t0));
 }
 
 #[test]
@@ -198,12 +203,12 @@ fn f_shows_the_finished_rows_and_f_again_hides_them() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     assert!(p.handle_key(typed('f')));
-    let shown = screen(&mut p, 60, 20, t0);
+    let shown = screen(&mut p, 60, 44, t0);
     assert!(shown.contains("run-c3"), "{shown}");
     assert!(shown.contains("npm run build"), "{shown}");
     assert!(shown.contains("f hide"), "{shown}");
     assert!(p.handle_key(typed('f')));
-    assert!(!screen(&mut p, 60, 20, t0).contains("run-c3"));
+    assert!(!screen(&mut p, 60, 44, t0).contains("run-c3"));
 }
 
 #[test]
@@ -211,7 +216,7 @@ fn finished_rows_sit_below_the_running_ones_when_shown() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     p.handle_key(typed('f'));
-    let text = screen(&mut p, 60, 20, t0);
+    let text = screen(&mut p, 60, 44, t0);
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} missing:\n{text}"));
     assert!(at("job-1a2b3c4d") < at("npm run build"), "running first:\n{text}");
     assert!(at("run-b2") < at("run-c3"), "running first:\n{text}");
@@ -318,17 +323,17 @@ fn slash_opens_the_filter_and_typed_text_narrows_the_rows_by_title_or_id() {
     for c in "cargo".chars() {
         assert!(p.handle_key(typed(c)));
     }
-    let text = screen(&mut p, 60, 14, t0);
+    let text = screen(&mut p, 60, 26, t0);
     assert!(text.contains("cargo test"), "{text}");
     assert!(!text.contains("map the panel tree"), "{text}");
     assert!(text.contains("filter: cargo"), "{text}");
     // enter keeps the filter and gives the keys back to the list.
     assert!(p.handle_key(key(KeyCode::Enter)));
     assert!(!SideView::takes_text(view(&mut p)));
-    assert!(screen(&mut p, 60, 14, t0).contains("filter: cargo"));
+    assert!(screen(&mut p, 60, 26, t0).contains("filter: cargo"));
     // esc clears it, and the rows come back.
     assert!(p.handle_key(key(KeyCode::Esc)));
-    assert!(screen(&mut p, 60, 14, t0).contains("map the panel tree"));
+    assert!(screen(&mut p, 60, 26, t0).contains("map the panel tree"));
 }
 
 #[test]
@@ -339,7 +344,7 @@ fn a_filter_that_matches_nothing_says_so() {
     for c in "zzz".chars() {
         p.handle_key(typed(c));
     }
-    assert!(screen(&mut p, 60, 14, t0).contains("no job or run matches the filter"));
+    assert!(screen(&mut p, 60, 26, t0).contains("no job or run matches the filter"));
 }
 
 #[test]
@@ -348,13 +353,13 @@ fn a_running_row_with_no_news_for_ten_minutes_is_stale() {
     let mut p = panel(fixture(t0));
     // Ten minutes and a bit after the last output of the job (30 s) and the activity of the run (the start).
     let late = t0 + Duration::from_mins(11);
-    let text = screen_at(&mut p, 60, 14, late).join("\n");
+    let text = screen_at(&mut p, 60, 26, late).join("\n");
     assert!(
         text.contains("stale"),
         "a running row past ten minutes is stale:\n{text}"
     );
     // Just under ten minutes, nothing is stale yet.
-    let fresh = screen_at(&mut p, 60, 14, t0 + Duration::from_mins(9)).join("\n");
+    let fresh = screen_at(&mut p, 60, 26, t0 + Duration::from_mins(9)).join("\n");
     assert!(!fresh.contains("stale"), "{fresh}");
 }
 
@@ -364,7 +369,7 @@ fn a_new_line_restarts_the_stale_count() {
     let mut p = panel(fixture(t0));
     let minutes = |m: u64| t0 + Duration::from_secs(m * 60);
     view(&mut p).job_progress("job-1a2b3c4d", "still going", minutes(10));
-    let text = screen_at(&mut p, 60, 14, minutes(11)).join("\n");
+    let text = screen_at(&mut p, 60, 26, minutes(11)).join("\n");
     let job_line = text.lines().find(|l| l.contains("job-1a2b3c4d")).unwrap_or_default();
     assert!(!job_line.contains("stale"), "the job printed at minute 10: {job_line}");
 }
@@ -374,7 +379,7 @@ fn a_finished_row_is_never_stale() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
     p.handle_key(typed('f'));
-    let text = screen_at(&mut p, 60, 20, t0 + Duration::from_hours(1)).join("\n");
+    let text = screen_at(&mut p, 60, 44, t0 + Duration::from_hours(1)).join("\n");
     let failed = text.lines().find(|l| l.contains("job-5e6f7a8b")).unwrap_or_default();
     assert!(!failed.contains("stale"), "{text}");
     assert!(text.contains("failed"), "{text}");
@@ -457,12 +462,16 @@ fn the_elapsed_time_of_a_job_is_drawn_from_the_frame_clock() {
 fn a_click_on_a_row_selects_it() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    screen(&mut p, 60, 14, t0);
-    // Row 0 starts on the header rule's next line (screen row 2); row 1 is three lines below it.
+    screen(&mut p, 60, 26, t0);
+    // The rows follow the shell pane: row 1 of the list is found by its text on screen.
+    let row = screen_at(&mut p, 60, 26, t0 + Duration::from_secs(95))
+        .iter()
+        .position(|line| line.contains("run-a1"))
+        .expect("run-a1 is on screen");
     let outcome = p.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 40,
-        row: 2 + 3,
+        row: u16::try_from(row).expect("a row"),
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(outcome, MouseOutcome::Consumed);
@@ -473,7 +482,7 @@ fn a_click_on_a_row_selects_it() {
 fn the_legend_names_the_keys_and_the_agents_tab_is_unchanged_beside_it() {
     let t0 = t0();
     let mut p = panel(fixture(t0));
-    let text = screen(&mut p, 60, 14, t0);
+    let text = screen(&mut p, 60, 26, t0);
     assert!(text.contains("x stop"), "{text}");
     assert!(text.contains("r reply"), "{text}");
     assert!(text.contains("/ filter"), "{text}");
@@ -510,7 +519,7 @@ proptest! {
             theme: &theme,
             low_motion: true,
             now,
-            icons: crate::prompt_frame::icons::IconMode::Nerd,
+            icons: IconMode::Nerd,
         };
         for row in view.visible() {
             for line in view.lines(row, true, now, width, &cx) {
@@ -538,7 +547,10 @@ fn the_strip_shows_the_running_count_and_the_unseen_dot_of_the_jobs_icon() {
         true,
     );
     let header = screen_at(&mut both, 60, 4, t0).remove(0);
-    assert!(header.contains("❯3"), "the running count shows on the strip: {header}");
+    assert!(
+        header.contains("Jobs 3"),
+        "the running count shows on the strip: {header}"
+    );
 
     // Nothing running: the finished job leaves a dot only while the tab is unseen.
     let mut done = JobsView::new();
@@ -593,7 +605,7 @@ fn a_job_shows_its_pid_while_running_and_its_exit_code_when_done() {
     view.job_finished("job-c", true, true, None, t0 + Duration::from_secs(1));
     let mut p = panel(view);
     p.handle_key(typed('f'));
-    let text = screen_at(&mut p, 60, 20, t0 + Duration::from_secs(5)).join("\n");
+    let text = screen_at(&mut p, 60, 44, t0 + Duration::from_secs(5)).join("\n");
     assert!(text.contains("job-p running 5s pid 4242"), "{text}");
     assert!(text.contains("job-e failed 2s exit 3"), "{text}");
     assert!(
@@ -622,11 +634,11 @@ fn an_unseen_failure_wins_the_strip_then_the_count_returns_when_the_tab_is_shown
     );
     both.mark_unseen("jobs");
     let header = screen_at(&mut both, 60, 4, t0).remove(0);
-    assert!(header.contains("❯•"), "the red dot wins over the count: {header}");
-    assert!(!header.contains("❯1"), "{header}");
+    assert!(header.contains("Jobs •"), "the red dot wins over the count: {header}");
+    assert!(!header.contains("Jobs 1"), "{header}");
     assert!(both.select("jobs"));
     let header = screen_at(&mut both, 60, 4, t0).remove(0);
-    assert!(header.contains("❯1"), "shown: the count is back: {header}");
+    assert!(header.contains("Jobs 1"), "shown: the count is back: {header}");
     assert!(!header.contains('•'), "shown: no dot: {header}");
 }
 
@@ -642,10 +654,10 @@ fn a_restored_run_starts_its_stale_clock_at_the_load() {
     restored.started_ms = UNIX - 3_600_000;
     view.set_runs(&[restored], load);
     let mut p = panel(view);
-    let early = screen_at(&mut p, 60, 14, load + Duration::from_mins(9)).join("\n");
+    let early = screen_at(&mut p, 60, 26, load + Duration::from_mins(9)).join("\n");
     assert!(early.contains("run-old"), "the restored run is listed:\n{early}");
     assert!(!early.contains("stale"), "nine minutes after the load: {early}");
-    let late = screen_at(&mut p, 60, 14, load + Duration::from_mins(11)).join("\n");
+    let late = screen_at(&mut p, 60, 26, load + Duration::from_mins(11)).join("\n");
     assert!(late.contains("stale"), "eleven minutes after the load: {late}");
 }
 
@@ -688,7 +700,7 @@ fn a_running_row_shows_its_tree_usage_at_the_right_of_its_title_at_each_width() 
         (40, "cpu 340% · 2.1G · gpu 12%"),
         (28, "cpu 340%"),
     ] {
-        let rows = screen_at(&mut p, width, 14, t0 + Duration::from_secs(5));
+        let rows = screen_at(&mut p, width, 26, t0 + Duration::from_secs(5));
         let title = title_line_of(&rows, "job-p");
         assert!(title.trim_end().ends_with(want), "{width} columns: {title:?}");
         assert_eq!(
@@ -697,7 +709,7 @@ fn a_running_row_shows_its_tree_usage_at_the_right_of_its_title_at_each_width() 
             "the line fills the width: {title:?}"
         );
     }
-    let narrow = screen_at(&mut p, 28, 14, t0 + Duration::from_secs(5)).join("\n");
+    let narrow = screen_at(&mut p, 28, 26, t0 + Duration::from_secs(5)).join("\n");
     assert!(
         !narrow.contains("2.1G"),
         "the memory is left out at 28 columns:\n{narrow}"
@@ -717,7 +729,7 @@ fn a_finished_row_and_a_row_with_no_reading_show_no_usage() {
     view.job_finished("job-f", false, false, Some(0), t0 + Duration::from_secs(1));
     let mut p = panel(view);
     p.handle_key(typed('f'));
-    let rows = screen_at(&mut p, 60, 20, t0 + Duration::from_secs(5));
+    let rows = screen_at(&mut p, 60, 44, t0 + Duration::from_secs(5));
     assert!(!title_line_of(&rows, "job-n").contains("cpu"), "no reading yet");
     assert!(
         !title_line_of(&rows, "job-f").contains("cpu"),
@@ -738,7 +750,7 @@ fn an_idle_tree_is_drawn_with_its_usage_too() {
         t0,
     );
     let mut p = panel(view);
-    let rows = screen_at(&mut p, 60, 14, t0 + Duration::from_secs(5));
+    let rows = screen_at(&mut p, 60, 26, t0 + Duration::from_secs(5));
     assert!(
         title_line_of(&rows, "job-i").trim_end().ends_with("cpu 0% · 340M"),
         "{rows:?}"
@@ -765,7 +777,7 @@ fn s_cycles_the_order_start_cpu_memory_and_the_header_names_it() {
     assert_eq!(order(&mut p), ["job-c", "job-b", "job-a"], "newest first by default");
     p.handle_key(typed('s'));
     assert_eq!(order(&mut p), ["job-b", "job-c", "job-a"], "most cpu first");
-    assert!(screen_at(&mut p, 60, 14, t0).join("\n").contains("by cpu"));
+    assert!(screen_at(&mut p, 60, 26, t0).join("\n").contains("by cpu"));
     p.handle_key(typed('s'));
     assert_eq!(order(&mut p), ["job-a", "job-c", "job-b"], "most memory first");
     p.handle_key(typed('s'));
@@ -785,4 +797,90 @@ fn a_sorted_finished_row_stays_below_the_running_ones() {
     p.handle_key(typed('s'));
     let order: Vec<String> = view(&mut p).visible().iter().map(|r| r.id.clone()).collect();
     assert_eq!(order, ["job-hot", "job-done"]);
+}
+
+/// One row per state: a running job, a waiting run, a done job, a failed job, a cancelled job and a stopped run.
+fn mark_fixture(t0: Instant) -> JobsView {
+    let mut view = JobsView::new();
+    view.set_clock(t0, UNIX);
+    view.job_started("job-run", "make", None, t0);
+    view.job_started("job-done", "make test", None, t0 + Duration::from_secs(1));
+    view.job_finished("job-done", false, false, Some(0), t0 + Duration::from_secs(10));
+    view.job_started("job-fail", "make lint", None, t0 + Duration::from_secs(2));
+    view.job_finished("job-fail", true, false, Some(1), t0 + Duration::from_secs(11));
+    view.job_started("job-cancel", "make docs", None, t0 + Duration::from_secs(3));
+    view.job_finished("job-cancel", false, true, None, t0 + Duration::from_secs(12));
+    let mut stopped = node("run-stop", "build", RunStatus::Stopped, "build it", "stopped");
+    stopped.ended_ms = Some(UNIX - 60_000);
+    let runs = vec![
+        node("run-live", "explore", RunStatus::Running, "map the tree", "reading"),
+        node("run-wait", "review", RunStatus::Waiting, "check", "asks: which?"),
+        stopped,
+    ];
+    view.set_runs(&runs, t0);
+    view
+}
+
+/// Each listed row's status mark as the screen draws it at `now`: the row's id, then the mark's glyph and its colour.
+/// The mark is the two cells before the id (the selection bar and a gap come before the mark).
+fn marks_at(p: &mut SidePanel, now: Instant) -> Vec<String> {
+    let (width, height) = (60, 80);
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, &Theme::default(), now);
+    (0..height)
+        .filter_map(|y| {
+            let cells: Vec<&str> = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            let line = cells.concat();
+            let id = line
+                .split_whitespace()
+                .find(|word| word.starts_with("job-") || word.starts_with("run-"))?;
+            let at = (0..cells.len()).find(|&x| cells[x..].concat().starts_with(id))?;
+            let mark = &buf[(u16::try_from(at.checked_sub(2)?).ok()?, y)];
+            Some(format!("{id:<12} {} {:?} {:?}", mark.symbol(), mark.fg, mark.modifier))
+        })
+        .collect()
+}
+
+#[test]
+fn the_status_marks_per_state_in_both_tiers_at_the_breath_ends() {
+    let t0 = t0();
+    let mut p = panel(mark_fixture(t0));
+    // The panel's low motion is off here: the breath is what is under test.
+    p.set_low_motion(false);
+    view(&mut p).set_low_motion(false);
+    assert!(p.handle_key(typed('f')), "f shows the finished rows");
+    let mut lines: Vec<String> = Vec::new();
+    // Every row has ended by 13 s; the breath is at its dim end at 19.2 s (12 periods) and at full half a period later.
+    let base = motion::BREATH_PERIOD_MS * 12;
+    for (tier, name) in [(IconMode::Unicode, "unicode"), (IconMode::Ascii, "ascii")] {
+        view(&mut p).set_icon_mode(tier);
+        for (phase, ms) in [("dim", base), ("full", base + motion::BREATH_PERIOD_MS / 2)] {
+            lines.push(format!("{name} breath {phase}"));
+            lines.extend(marks_at(&mut p, t0 + Duration::from_millis(ms)));
+        }
+    }
+    insta::assert_snapshot!("job_marks_by_state", lines.join("\n"));
+}
+
+#[test]
+fn a_running_mark_asks_for_frames_only_while_it_breathes() {
+    let t0 = t0();
+    let mut view = mark_fixture(t0);
+    let frame = Some(t0 + Duration::from_millis(motion::FRAME_MS));
+    assert_eq!(view.deadline_shown(t0, true), frame);
+    assert!(view.tick_shown(t0, true));
+    assert_eq!(
+        view.deadline_shown(t0, false),
+        None,
+        "a tab that is not shown asks for nothing"
+    );
+    view.set_low_motion(true);
+    assert_eq!(view.deadline_shown(t0, true), None, "low motion keeps the mark still");
+    assert!(!view.tick_shown(t0, true));
+    assert_eq!(
+        JobsView::new().deadline_shown(t0, true),
+        None,
+        "no running row, no frames"
+    );
 }

@@ -116,6 +116,7 @@ pub(crate) fn extra_headers<'a>(model: &'a Model, req: &'a spidair_types::Stream
         .iter()
         .flatten()
         .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(crate::opencode_headers(model, req))
         .chain(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .collect()
 }
@@ -168,6 +169,38 @@ mod tests {
         for status in [200, 400, 401, 403, 499] {
             assert!(!falls_back(status), "{status} does not");
         }
+    }
+
+    #[test]
+    fn an_opencode_request_carries_the_session_header() {
+        let model = Model {
+            provider: "opencode".into(),
+            base_url: "https://opencode.ai/zen/v1".into(),
+            ..Model::default()
+        };
+        let mut req = StreamRequest {
+            session_id: Some("sess-1".into()),
+            ..StreamRequest::default()
+        };
+        assert_eq!(
+            extra_headers(&model, &req),
+            [("x-opencode-client", "spidair"), ("x-opencode-session", "sess-1")]
+        );
+        req.session_id = None;
+        assert_eq!(
+            extra_headers(&model, &req),
+            [("x-opencode-client", "spidair")],
+            "no session id: none is invented"
+        );
+        let other = Model {
+            provider: "google".into(),
+            ..Model::default()
+        };
+        req.session_id = Some("sess-1".into());
+        assert!(
+            extra_headers(&other, &req).is_empty(),
+            "another provider does not get it"
+        );
     }
 
     #[test]

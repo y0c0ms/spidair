@@ -16,6 +16,23 @@ use spidair_types::{Error, Result};
 
 /// The built-in theme (a copy of the harness's `themes/spidair-minimal.json`).
 const DEFAULT_JSON: &str = include_str!("../assets/spidair-minimal.json");
+/// The light built-in theme, with the same tokens as the default (colours from the Settings tab mock-up).
+const LIGHT_JSON: &str = include_str!("../assets/spidair-light.json");
+/// The high-contrast built-in theme, with the same tokens as the default.
+const HIGH_CONTRAST_JSON: &str = include_str!("../assets/spidair-high-contrast.json");
+
+/// The built-in themes by the name `theme` in settings.json chooses them with. `dark` is the default.
+pub const BUILTIN: [(&str, &str); 3] = [
+    ("dark", DEFAULT_JSON),
+    ("light", LIGHT_JSON),
+    ("high-contrast", HIGH_CONTRAST_JSON),
+];
+
+/// The folder of the user's themes, under the agent dir: `themes/<name>.json`.
+pub const USER_THEMES_DIR: &str = "themes";
+
+/// The name the launcher writes for the default theme (its file is `spidair-minimal.json`): the same theme as `dark`.
+const DEFAULT_FILE_NAME: &str = "spidair-minimal";
 
 macro_rules! tokens {
     ($($field:ident $variant:ident,)*) => {
@@ -172,6 +189,37 @@ impl Theme {
     pub fn bg(&self, token: Token) -> Style {
         Style::new().bg(self.color(token))
     }
+}
+
+/// The theme `name` names: a built-in (see [`BUILTIN`]), else `<themes_dir>/<name>.json`. `spidair-minimal` is `dark`.
+/// The name is one file name, so it cannot step out of `themes_dir`.
+pub fn named(name: &str, themes_dir: &Path) -> Result<Theme> {
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return Err(Error::Config(format!("theme {name:?} is not a theme name")));
+    }
+    let key = if name == DEFAULT_FILE_NAME { "dark" } else { name };
+    match BUILTIN.iter().find(|(builtin, _)| *builtin == key) {
+        Some((_, json)) => Theme::from_json(json),
+        None => Theme::load(&themes_dir.join(format!("{name}.json"))),
+    }
+}
+
+/// The names a theme can be chosen by: the built-ins in order, then the `*.json` files of `themes_dir` that load, by
+/// their file name, in name order. A user file with a built-in's name is not listed twice; a file that does not load is
+/// not listed. A folder that does not exist lists the built-ins only.
+pub fn choices(themes_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = BUILTIN.iter().map(|(name, _)| (*name).to_owned()).collect();
+    let mut user: Vec<String> = std::fs::read_dir(themes_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json") && Theme::load(path).is_ok())
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned))
+        .filter(|name| !names.contains(name) && name != DEFAULT_FILE_NAME)
+        .collect();
+    user.sort();
+    names.extend(user);
+    names
 }
 
 /// `MdHeading` -> `mdHeading`.
@@ -335,6 +383,65 @@ mod tests {
         assert_eq!(Token::from_name("md_heading"), None);
         assert_eq!(Token::from_name("nope"), None);
         assert_eq!(Token::from_name(""), None);
+    }
+
+    #[test]
+    fn every_built_in_theme_has_every_token() {
+        for (name, json) in BUILTIN {
+            let theme = Theme::from_json(json).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(theme.color(Token::Text), theme.colors.text, "{name}");
+            assert_ne!(theme.color(Token::Accent), Color::Reset, "{name} has an accent");
+        }
+        let light = Theme::from_json(LIGHT_JSON).unwrap();
+        assert_eq!(
+            light.color(Token::Accent),
+            Color::Rgb(0x3d, 0x55, 0xd6),
+            "the mock-up's light accent"
+        );
+        let contrast = Theme::from_json(HIGH_CONTRAST_JSON).unwrap();
+        assert_eq!(
+            contrast.color(Token::Accent),
+            Color::Rgb(0xff, 0xd4, 0x00),
+            "the mock-up's contrast accent"
+        );
+    }
+
+    #[test]
+    fn named_reads_a_built_in_the_launcher_name_or_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(named("dark", dir.path()).unwrap(), Theme::default());
+        assert_eq!(named("spidair-minimal", dir.path()).unwrap(), Theme::default());
+        assert_eq!(named("light", dir.path()).unwrap().name, "spidair-light");
+        assert_eq!(
+            named("high-contrast", dir.path()).unwrap().name,
+            "spidair-high-contrast"
+        );
+        std::fs::write(
+            dir.path().join("mine.json"),
+            DEFAULT_JSON.replace("spidair-minimal", "mine"),
+        )
+        .unwrap();
+        assert_eq!(named("mine", dir.path()).unwrap().name, "mine");
+        assert!(named("missing", dir.path()).is_err());
+        assert!(named("../mine", dir.path()).is_err(), "a name is one file name");
+        assert!(named("", dir.path()).is_err());
+    }
+
+    #[test]
+    fn choices_are_the_built_ins_then_the_loadable_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(choices(dir.path()), ["dark", "light", "high-contrast"]);
+        assert_eq!(choices(&dir.path().join("absent")), ["dark", "light", "high-contrast"]);
+        std::fs::write(
+            dir.path().join("zed.json"),
+            DEFAULT_JSON.replace("spidair-minimal", "zed"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("broken.json"), "{not json").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), DEFAULT_JSON).unwrap();
+        std::fs::write(dir.path().join("light.json"), DEFAULT_JSON).unwrap();
+        std::fs::write(dir.path().join("spidair-minimal.json"), DEFAULT_JSON).unwrap();
+        assert_eq!(choices(dir.path()), ["dark", "light", "high-contrast", "zed"]);
     }
 
     #[test]

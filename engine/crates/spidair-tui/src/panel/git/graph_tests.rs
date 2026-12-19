@@ -1,5 +1,6 @@
 //! Tests of the Git tab's commit graph: the reads of a real fixture (refs, the page on scroll), the keys (`g`, `enter`,
-//! `F`, `/`, `+`/`-`), the commit menu, the rule drag and the wheel over the pane.
+//! `F`, `/`), the commit menu, the wheel over the graph, the two modes of the tab, and the commit box's `+`/`-` and rule
+//! drag in the changes mode.
 
 use std::path::Path;
 
@@ -7,7 +8,7 @@ use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use super::graph::{self, Commit, Filter, Ref};
-use super::tests::{ch, git, key, sample_view, screen, settle, view_of, write};
+use super::tests::{ch, git, key, render_at, sample_view, screen, settle, view_of, write};
 use super::view::Canvas;
 use super::*;
 use crate::panel::settings::GitGraph;
@@ -275,27 +276,30 @@ fn checkout_detached_refuses_a_dirty_tree_and_branch_here_names_the_branch_at_th
 }
 
 #[test]
-fn plus_and_minus_resize_the_graph_pane_within_its_bounds() {
+fn plus_and_minus_resize_the_commit_box_within_its_bounds() {
     let mut view = view_with_graph();
-    view.focus_graph();
-    view.graph_rows = 10;
+    view.box_rows = 10;
     assert!(view.on_key(ch('+')));
-    assert_eq!(view.graph_height(40), 11, "+ makes the pane one row taller");
+    assert_eq!(view.box_height(40), 11, "+ makes the box one row taller");
     for _ in 0..40 {
         view.on_key(ch('-'));
     }
-    assert_eq!(view.graph_height(40), 5, "the pane never shrinks below its minimum");
     assert_eq!(
-        view.graph_height(7),
+        view.box_height(40),
+        view::BOX_HEIGHT,
+        "the box never shrinks below its minimum"
+    );
+    assert_eq!(
+        view.box_height(7),
         0,
         "and takes no rows where the list would be left under three"
     );
 }
 
 #[test]
-fn a_drag_of_the_rule_sets_the_pane_height_from_the_pointer() {
+fn a_drag_of_the_rule_sets_the_box_height_from_the_pointer() {
     let mut view = view_with_graph();
-    view.graph_area = Rect::new(0, 20, 52, 10);
+    view.message_area = Rect::new(0, 20, 52, 10);
     let at = |kind, row| MouseEvent {
         kind,
         column: 3,
@@ -304,11 +308,11 @@ fn a_drag_of_the_rule_sets_the_pane_height_from_the_pointer() {
     };
     let area = Rect::new(0, 0, 52, 40);
     assert!(view.on_mouse(at(MouseEventKind::Down(MouseButton::Left), 20), area, Wheel::default()));
-    assert!(view.dragging, "the rule takes the drag");
+    assert!(view.dragging, "the box's top rule takes the drag");
     assert!(view.on_mouse(at(MouseEventKind::Drag(MouseButton::Left), 15), area, Wheel::default()));
     assert_eq!(
-        view.graph_rows, 15,
-        "the pane is as tall as the pointer's distance to its bottom"
+        view.box_rows, 15,
+        "the box is as tall as the pointer's distance to its bottom"
     );
     assert!(view.on_mouse(at(MouseEventKind::Up(MouseButton::Left), 15), area, Wheel::default()));
     assert!(!view.dragging);
@@ -457,6 +461,7 @@ fn kitty_caps() -> crate::panel::image::Caps {
         kitty: true,
         sixel: false,
         color: true,
+        truecolor: true,
     }
 }
 
@@ -506,11 +511,16 @@ fn herdr_is_a_picture_terminal_for_the_graph() {
         "TERM_PROGRAM" => Some("herdr".to_owned()),
         _ => None,
     };
-    let EnvHint { kitty, color } = env_hint(herdr);
+    let EnvHint {
+        kitty,
+        color,
+        truecolor,
+    } = env_hint(herdr, false);
     let caps = crate::panel::image::Caps {
         kitty,
         sixel: false,
         color,
+        truecolor,
     };
     let mut view = view_with_graph();
     view.graph_env = None;
@@ -806,4 +816,74 @@ fn a_graph_row_with_long_refs_and_an_author_keeps_a_gap_between_its_cells() {
             assert!(row.contains("Bartho"), "the author starts its column: {row:?}");
         }
     }
+}
+
+#[test]
+fn the_changes_and_the_graph_are_exclusive_modes() {
+    let mut view = view_with_graph();
+    let changes = screen(&render_at(&mut view, 60, 30));
+    assert!(
+        changes.contains("CHANGES ·"),
+        "the changes mode is labelled:\n{changes}"
+    );
+    assert!(
+        changes.contains(&view.message_status()),
+        "with the commit box:\n{changes}"
+    );
+    assert!(!changes.contains("GRAPH"), "and no graph:\n{changes}");
+
+    assert!(view.focus_graph());
+    let graph = screen(&render_at(&mut view, 60, 30));
+    assert!(graph.contains("GRAPH all"), "the graph mode is labelled:\n{graph}");
+    assert!(graph.contains("merge feat"), "with its commits:\n{graph}");
+    assert!(
+        !graph.contains("CHANGES ·") && !graph.contains("STAGED"),
+        "no changes:\n{graph}"
+    );
+    assert!(!graph.contains(&view.message_status()), "no commit box:\n{graph}");
+    assert_eq!(
+        graph.matches("j k move").count(),
+        1,
+        "one key line, in the body:\n{graph}"
+    );
+    assert_eq!(
+        changes.matches("space stage").count(),
+        1,
+        "one key line, in the body:\n{changes}"
+    );
+    view.set_foot_keys(true);
+    let foot = screen(&render_at(&mut view, 60, 30));
+    assert!(
+        !foot.contains("j k move"),
+        "the panel's foot shows the keys, so the body draws none:\n{foot}"
+    );
+}
+
+#[test]
+fn g_opens_the_graph_and_g_or_esc_brings_the_changes_back() {
+    let mut view = view_with_graph();
+    assert!(view.on_key(ch('g')));
+    assert!(view.graph_focus);
+    assert!(
+        !view.on_key(ch('a')),
+        "stage all has nothing on screen to act on in the graph"
+    );
+    assert!(!view.on_key(ch('c')), "and the commit box does not open");
+    assert!(!view.message_focus);
+    assert!(view.on_key(key(KeyCode::Esc)));
+    assert!(!view.graph_focus, "esc goes back to the changes");
+    assert!(view.on_key(ch('g')));
+    assert!(view.on_key(ch('g')));
+    assert!(!view.graph_focus, "g again goes back too");
+}
+
+#[test]
+fn a_note_is_cleared_when_the_mode_changes() {
+    let mut view = view_with_graph();
+    view.warning = Some("warning: in the working copy of 'a.txt'".to_owned());
+    assert!(view.on_key(ch('g')));
+    assert_eq!(view.warning, None, "the note of the changes is not kept for the graph");
+    view.warning = Some("warning: later".to_owned());
+    assert!(view.on_key(key(KeyCode::Esc)));
+    assert_eq!(view.warning, None, "and not for the changes either");
 }

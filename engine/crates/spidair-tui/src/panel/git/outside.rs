@@ -9,6 +9,7 @@ use super::repos;
 use super::view::Canvas;
 use super::{GitView, Row};
 use crate::panel::side::foot_row;
+use crate::prompt_frame::icons::glyphs;
 use crate::theme::Token;
 
 /// Draws `lines` from row `y` down, as far as `area` goes.
@@ -83,7 +84,7 @@ impl GitView {
         canvas.buf.set_stringn(
             rect.x,
             rect.y,
-            format!("▸ {rel}"),
+            format!("{} {rel}", glyphs(self.icons).closed),
             usize::from(rect.width),
             base.patch(canvas.theme.fg(Token::Text)),
         );

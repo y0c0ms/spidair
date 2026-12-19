@@ -2,14 +2,16 @@
 //! context the session builds afterwards (see `spidair_agent::Compaction`).
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use sha2::{Digest, Sha256};
 use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed};
 use spidair_agent::{CompactOutcome, Compaction, context_tokens};
 use spidair_compact::{CompactInput, Source};
 use spidair_session::{Entry, NewCompaction, Session};
-use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result};
+use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result, log_line};
 
 use crate::compact_headless;
 
@@ -128,11 +130,7 @@ pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: 
     let from = session.context_start();
     let branch = session.path_from(from)?;
     let context = session.context_of(&branch, from)?;
-    if context.messages != messages {
-        return Err(Error::Session(
-            "compaction: the session context differs from the agent messages".into(),
-        ));
-    }
+    let messages = session_order(&context.messages, messages)?;
     let ids = context_entry_ids(&branch)?;
     if ids.len() != messages.len() {
         return Err(Error::Session(
@@ -180,6 +178,137 @@ fn last_summary(branch: &[Entry]) -> Option<String> {
         Entry::Compaction(c) => Some(c.summary.clone()),
         _ => None,
     })
+}
+
+/// The messages a compaction works on. They are the agent's when they equal the session context. When the two hold the same
+/// messages in another order, the session's are used: that is the order a resume gives, and the outcome replaces the
+/// agent's messages with the session's context, so the agent is re-synced from the file. A message on one side only is
+/// refused. Both cases are logged as one line of kinds, counts and hashes (see `mismatch_line`), never content.
+fn session_order<'a>(session: &'a [Message], agent: &'a [Message]) -> Result<&'a [Message]> {
+    if session == agent {
+        return Ok(agent);
+    }
+    let (only_session, only_agent) = multiset_gap(session, agent);
+    let same = only_session == 0 && only_agent == 0;
+    let verdict = if same {
+        "compacting from the session file's order"
+    } else {
+        "refused"
+    };
+    log_line(&format!("{}; {verdict}", mismatch_line(session, agent)));
+    if same {
+        Ok(session)
+    } else {
+        Err(Error::Session(format!(
+            "compaction: the session context differs from the agent messages {}",
+            mismatch_detail(session, agent)
+        )))
+    }
+}
+
+/// The first index where the two lists differ, the kind of the message on each side (no content) and both counts.
+fn mismatch_detail(session: &[Message], agent: &[Message]) -> String {
+    let at = first_difference(session, agent);
+    format!(
+        "at #{at} (session: {}, agent: {}); {} vs {} messages",
+        kind_at(session, at),
+        kind_at(agent, at),
+        session.len(),
+        agent.len()
+    )
+}
+
+/// The first index where `session` and `agent` differ (the shorter length when one is a prefix of the other).
+fn first_difference(session: &[Message], agent: &[Message]) -> usize {
+    session
+        .iter()
+        .zip(agent)
+        .position(|(s, a)| s != a)
+        .unwrap_or(session.len().min(agent.len()))
+}
+
+/// The log line of a mismatch: the detail, whether the two sides hold the same messages in another order (the messages
+/// compared by hash, with the counts of those on one side only), and the hashes at the first difference.
+fn mismatch_line(session: &[Message], agent: &[Message]) -> String {
+    let (only_session, only_agent) = multiset_gap(session, agent);
+    let order = if only_session == 0 && only_agent == 0 {
+        "yes".to_owned()
+    } else {
+        format!("no ({only_session} only in the session, {only_agent} only in the agent)")
+    };
+    let at = first_difference(session, agent);
+    format!(
+        "compaction: the session context differs from the agent messages {}; same messages in another order: {order}; \
+         hashes at #{at}: {} vs {}",
+        mismatch_detail(session, agent),
+        hash_at(session, at),
+        hash_at(agent, at)
+    )
+}
+
+/// How many messages of each list have no equal message in the other (as a multiset of content hashes).
+fn multiset_gap(session: &[Message], agent: &[Message]) -> (usize, usize) {
+    let (session, agent) = (hashes(session), hashes(agent));
+    (unmatched(&session, &agent), unmatched(&agent, &session))
+}
+
+/// The number of hashes of `list` that `other` has no equal one for (each `other` hash matches once).
+fn unmatched(list: &[String], other: &[String]) -> usize {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for hash in other {
+        *counts.entry(hash).or_default() += 1;
+    }
+    list.iter()
+        .filter(|hash| match counts.get_mut(hash.as_str()) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .count()
+}
+
+fn hashes(messages: &[Message]) -> Vec<String> {
+    messages.iter().map(message_hash).collect()
+}
+
+/// The hash of the message's stored JSON, 16 hex digits: enough to tell two messages apart in a log.
+fn message_hash(message: &Message) -> String {
+    let bytes = serde_json::to_vec(message).unwrap_or_default();
+    let mut hex = String::with_capacity(16);
+    for byte in Sha256::digest(bytes).iter().take(8) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The hash of the message at `at`, or `none` past the end.
+fn hash_at(messages: &[Message], at: usize) -> String {
+    messages.get(at).map_or_else(|| "none".to_owned(), message_hash)
+}
+
+/// What the message at `at` is, or `end of context` past its end.
+fn kind_at(messages: &[Message], at: usize) -> String {
+    messages
+        .get(at)
+        .map_or_else(|| "end of context".to_owned(), message_kind)
+}
+
+/// The kind of a message without its content: its role, and the type of a custom message.
+fn message_kind(message: &Message) -> String {
+    match message {
+        Message::User(m) if matches!(m.content, spidair_types::UserContent::Text(_)) => "user text".into(),
+        Message::User(_) => "user blocks".into(),
+        Message::Assistant(_) => "assistant".into(),
+        Message::ToolResult(_) => "tool result".into(),
+        Message::System(_) => "system".into(),
+        Message::BashExecution(_) => "bash execution".into(),
+        Message::Custom(m) => format!("custom notice ({})", m.custom_type),
+        Message::BranchSummary(_) => "branch summary".into(),
+        Message::CompactionSummary(_) => "compaction summary".into(),
+        Message::Other(_) => "unknown message".into(),
+    }
 }
 
 /// The entry id behind each message of `build_context`, in the same order: the last compaction first (its system
@@ -708,6 +837,104 @@ pub(crate) mod tests {
         messages.pop();
         let before = std::fs::read(&path).expect("read");
         assert!(compact_session(&mut session, &messages).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), before, "no line written");
+    }
+
+    #[test]
+    fn a_mismatch_names_the_first_differing_message_by_kind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = big_session(dir.path());
+        let context = session.build_context().expect("context").messages;
+        let notice = Message::Custom(spidair_types::CustomMessage {
+            custom_type: "cache_bust".into(),
+            content: spidair_types::UserContent::Text("a notice".into()),
+            display: false,
+            details: None,
+            timestamp: 0,
+            extra: spidair_types::Extra::new(),
+        });
+        let mut inserted = context.clone();
+        inserted.insert(2, notice);
+        let error = compact_session(&mut session, &inserted).expect_err("a notice the session lacks");
+        assert_eq!(
+            error.to_string(),
+            "session: compaction: the session context differs from the agent messages at #2 (session: user blocks, \
+             agent: custom notice (cache_bust)); 6 vs 7 messages"
+        );
+        let mut shorter = context;
+        shorter.pop();
+        let error = compact_session(&mut session, &shorter).expect_err("one message fewer");
+        assert!(
+            error
+                .to_string()
+                .ends_with("at #5 (session: assistant, agent: end of context); 6 vs 5 messages"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_mismatch_line_has_kinds_counts_and_hashes_but_no_content() {
+        let notice = Message::Custom(spidair_types::CustomMessage {
+            custom_type: "cache_bust".into(),
+            content: spidair_types::UserContent::Text("secret notice text".into()),
+            display: false,
+            details: None,
+            timestamp: 0,
+            extra: spidair_types::Extra::new(),
+        });
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = big_session(dir.path()).build_context().expect("context").messages;
+        let mut reordered = context.clone();
+        reordered.swap(2, 3);
+        let line = super::mismatch_line(&context, &reordered);
+        assert!(line.contains("same messages in another order: yes"), "{line}");
+        assert!(
+            line.contains("at #2 (session: user blocks, agent: assistant)"),
+            "{line}"
+        );
+        let mut inserted = context.clone();
+        inserted.insert(2, notice);
+        let line = super::mismatch_line(&context, &inserted);
+        assert!(
+            line.contains("same messages in another order: no (0 only in the session, 1 only in the agent)"),
+            "{line}"
+        );
+        assert!(!line.contains("secret notice text") && !line.contains("aaaa"), "{line}");
+    }
+
+    #[test]
+    fn a_reordered_context_compacts_from_the_session_file_and_resyncs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = big_session(dir.path());
+        let path = session.path().to_owned();
+        let mut reordered = session.build_context().expect("context").messages;
+        reordered.swap(2, 3);
+        let outcome = compact_session(&mut session, &reordered).expect("the same messages in another order compact");
+        assert_eq!(compaction_count(&path), 1, "one entry written");
+        assert!(matches!(outcome.messages.first(), Some(Message::CompactionSummary(_))));
+        let reopened = Session::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.build_context().expect("context").messages,
+            outcome.messages,
+            "the agent gets the session file's context"
+        );
+    }
+
+    #[test]
+    fn a_message_missing_on_one_side_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = big_session(dir.path());
+        let path = session.path().to_owned();
+        let mut missing = session.build_context().expect("context").messages;
+        missing.remove(1);
+        let before = std::fs::read(&path).expect("read");
+        let error = compact_session(&mut session, &missing).expect_err("a message the agent lacks");
+        assert!(
+            error
+                .to_string()
+                .ends_with("at #1 (session: assistant, agent: user blocks); 6 vs 5 messages"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&path).expect("read"), before, "no line written");
     }
 

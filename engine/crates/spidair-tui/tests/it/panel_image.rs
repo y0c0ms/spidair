@@ -16,11 +16,13 @@ const KITTY: Caps = Caps {
     kitty: true,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 const TRUECOLOR: Caps = Caps {
     kitty: false,
     sixel: false,
     color: true,
+    truecolor: true,
 };
 
 fn encode(img: &RgbImage, format: ImageFormat) -> Vec<u8> {
@@ -82,9 +84,9 @@ fn environment_hints_and_modes() {
     let env = |pairs: &'static [(&'static str, &'static str)]| {
         move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned())
     };
-    assert!(env_hint(env(&[("TERM", "xterm-kitty")])).kitty);
-    assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")])).kitty);
-    assert!(!env_hint(env(&[("TERM", "xterm-256color")])).kitty);
+    assert!(env_hint(env(&[("TERM", "xterm-kitty")]), false).kitty);
+    assert!(env_hint(env(&[("TERM_PROGRAM", "ghostty")]), false).kitty);
+    assert!(!env_hint(env(&[("TERM", "xterm-256color")]), false).kitty);
 
     assert_eq!(ImageMode::parse("auto"), Some(ImageMode::Auto));
     assert_eq!(ImageMode::parse("on"), Some(ImageMode::On));
@@ -562,11 +564,13 @@ fn plan_order_is_kitty_then_sixel_then_halfblock_then_text() {
         kitty: false,
         sixel: true,
         color: true,
+        truecolor: true,
     };
     let both = Caps {
         kitty: true,
         sixel: true,
         color: true,
+        truecolor: true,
     };
     assert_eq!(plan(ImageMode::On, both), Plan::Kitty);
     assert_eq!(plan(ImageMode::Auto, both), Plan::Kitty);
@@ -583,6 +587,7 @@ fn sixel_frame_is_drawn_at_the_panel_pixels_with_a_sixel_escape() {
         kitty: false,
         sixel: true,
         color: true,
+        truecolor: true,
     };
     // 120x40 cells of 10x20 px: the picture is 1200x800 px, sent as sixel at the area's top-left.
     let frame = halves(1200, 800, [12, 34, 56], [200, 100, 50]);
@@ -760,6 +765,7 @@ fn sixel_window_is_encoded_for_its_rows_and_a_move_asks_for_a_repaint() {
         kitty: false,
         sixel: true,
         color: true,
+        truecolor: true,
     };
     // 80x160 px at 10x20 px cells: 8 natural rows. Red above row 4, blue from it on (the halves split at 80 px).
     let mut view = ImageView::with_caps(ImageMode::On, sixel);

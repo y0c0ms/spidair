@@ -13,7 +13,7 @@
 use spidair_subagents::{RunNode, RunStatus};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::prompt_frame::icons::IconMode;
+use crate::prompt_frame::icons::{IconMode, glyphs};
 use crate::text::slice_or_empty;
 
 /// Columns the task part of a label is shortened to before a role prefix or the row width cuts it further.
@@ -107,10 +107,10 @@ pub(crate) fn role_glyph(role: Role, nested: bool, mode: IconMode) -> &'static s
             (Role::Worker, true) => "\u{F0A89}",  // nf-md-account_child
         },
         IconMode::Unicode => match (role, nested) {
-            (Role::Manager, _) => "★",
-            (Role::Lead, _) => "◆",
-            (Role::Worker, false) => "▪",
-            (Role::Worker, true) => "▸",
+            (Role::Manager, _) => glyphs(mode).star,
+            (Role::Lead, _) => glyphs(mode).diamond,
+            (Role::Worker, false) => glyphs(mode).small,
+            (Role::Worker, true) => glyphs(mode).closed,
         },
         IconMode::Ascii => match (role, nested) {
             (Role::Manager, _) => "M",
@@ -162,7 +162,7 @@ pub(crate) fn state_glyph(kind: StateKind, mode: IconMode) -> &'static str {
             StateKind::Stopped => "#",
             StateKind::Blocked => "?",
         },
-        IconMode::Nerd | IconMode::Unicode => match kind {
+        IconMode::Nerd => match kind {
             StateKind::Running => "●",
             StateKind::Queued => "◌",
             StateKind::Done => "·",
@@ -170,6 +170,17 @@ pub(crate) fn state_glyph(kind: StateKind, mode: IconMode) -> &'static str {
             StateKind::Stopped => "■",
             StateKind::Blocked => "?",
         },
+        IconMode::Unicode => {
+            let g = glyphs(mode);
+            match kind {
+                StateKind::Running => g.mark,
+                StateKind::Queued => g.queued,
+                StateKind::Done => "·",
+                StateKind::Failed => "!",
+                StateKind::Stopped => g.stopped,
+                StateKind::Blocked => "?",
+            }
+        }
     }
 }
 
@@ -482,7 +493,7 @@ mod tests {
     #[test]
     fn interrupted_reads_as_stopped_in_the_glyph_but_keeps_its_word() {
         assert_eq!(state_kind(RunStatus::Interrupted), StateKind::Stopped);
-        assert_eq!(state_glyph(state_kind(RunStatus::Interrupted), IconMode::Unicode), "■");
+        assert_eq!(state_glyph(state_kind(RunStatus::Interrupted), IconMode::Unicode), "#");
         assert_eq!(status_word(RunStatus::Interrupted), "interrupted");
     }
 }

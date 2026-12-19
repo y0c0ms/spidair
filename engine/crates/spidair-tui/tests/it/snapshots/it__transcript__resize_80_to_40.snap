@@ -2,13 +2,13 @@
 source: crates/spidair-tui/tests/it/transcript.rs
 expression: narrow
 ---
- ╭─ ● bash  $ cargo nextest run ──────╮░
+ ╭─ • bash  $ cargo nextest run ──────╮░
  │ Started job job-1: cargo nextest … │░
  ╰────────────────────────────────────╯░
                                        ░
  · job job-1 started: cargo nextest r… ░
                                        ░
- ● job job-1 finished                  ░
+ • job job-1 finished                  ░
    Summary: 42 tests run: 42 passed, 0…░
                                        ░
  Workspace overview                    ░

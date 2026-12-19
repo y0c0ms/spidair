@@ -2,8 +2,8 @@
 //! `panels.ts`: `ctx.ui.custom` with the overlay anchor centre, width 80%, maxHeight 80%, on a surface a little
 //! different from the terminal).
 //!
-//! An [`Overlay`] is one panel: `/model` ([`ModelPanel`]), `/login` ([`LoginPanel`]) or `/settings`
-//! ([`SettingsPanel`]). It is a [`Component`] (its body) and a [`Panel`] (title, hint, and what it wants done). The app
+//! An [`Overlay`] is one panel: `/model` ([`ModelPanel`]), `/login` ([`LoginPanel`]) or `/import-providers`. `/settings`
+//! is a side tab now (see [`crate::panel::side::settings`]). It is a [`Component`] (its body) and a [`Panel`] (title, hint, and what it wants done). The app
 //! opens one with [`App::open_overlay`](crate::app::App::open_overlay) (a command answers
 //! `CommandOutcome::Overlay`), routes every key to it, forwards what it sends, and drops it when it closes. [`draw`]
 //! paints the frame: the surface, the rounded border, the title and hint lines, and the body inside.
@@ -15,7 +15,6 @@ pub mod model;
 pub mod pane;
 pub mod resume;
 pub mod resume_preview;
-pub mod settings;
 
 pub(crate) mod git_commit;
 
@@ -40,7 +39,6 @@ pub use import::ImportPanel;
 pub use login::LoginPanel;
 pub use model::ModelPanel;
 pub use resume::ResumePanel;
-pub use settings::SettingsPanel;
 
 /// What a panel wants the app to do after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +88,6 @@ pub enum Overlay {
     Model(ModelPanel),
     /// `/login`: the providers to sign in to.
     Login(LoginPanel),
-    /// `/settings`: the settings menu.
-    Settings(SettingsPanel),
     /// `/import-providers`: the providers and keys of other harnesses.
     Import(ImportPanel),
     /// `/resume`: the sessions of this folder, of the machine and of sesync, on tabs.
@@ -107,7 +103,6 @@ macro_rules! each {
         match $overlay {
             Overlay::Model($panel) => $body,
             Overlay::Login($panel) => $body,
-            Overlay::Settings($panel) => $body,
             Overlay::Import($panel) => $body,
             Overlay::Resume($panel) => $body,
             Overlay::Fixture($panel) => $body,

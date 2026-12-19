@@ -64,7 +64,7 @@ import {
 import { INTRO_MS, SCENE, sceneLines } from "./spider.ts";
 import { autoGlyphs as autoGlyphsFor, BOOT } from "./boot.ts";
 import { FrameEditor, type SlashCommand } from "./frame-editor.ts";
-import { defaultIconMode, glyphsFor, parseIconMode, type Glyphs } from "./icons.ts";
+import { glyphsFor, resolveIconMode, type Glyphs } from "./icons.ts";
 import { openSlashPanel } from "../model-panels/panels.ts";
 import { openSettingsPage } from "../model-panels/settings-overlay.ts";
 import {
@@ -754,7 +754,7 @@ export function createStatusLine(pi: ExtensionAPI, options: StatusLineOptions = 
   let welcomeGlyphs: "half" | "quadrant" | "sextant" = "quadrant";
   const applySession = (ctx: ExtensionContext) => {
     const cfg = loadConfig(NAMESPACE, {
-      icons: defaultIconMode(),
+      icons: "auto",
       contextWarnPct: DEFAULT_STATUS.contextWarnPct,
       showTtft: DEFAULT_STATUS.showTtft,
       mascot: DEFAULT_STATUS.mascot,
@@ -766,7 +766,7 @@ export function createStatusLine(pi: ExtensionAPI, options: StatusLineOptions = 
       welcomeGlyphs: "auto",
     });
     welcomeGlyphs = cfg.welcomeGlyphs === "sextant" || cfg.welcomeGlyphs === "half" || cfg.welcomeGlyphs === "quadrant" ? cfg.welcomeGlyphs : autoGlyphsFor(env());
-    glyphs = glyphsFor(parseIconMode(cfg.icons));
+    glyphs = glyphsFor(resolveIconMode(cfg.icons));
     defaults = statusFromConfig(cfg);
     mascotDefaults = mascotDefaultsFromConfig(cfg, tierIds(mascotData()));
     status = restoreStatus(ctx);
