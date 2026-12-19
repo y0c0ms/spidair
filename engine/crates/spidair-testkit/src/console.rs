@@ -18,8 +18,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, H
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Console::{
     AllocConsole, CONSOLE_SCREEN_BUFFER_INFO, COORD, FreeConsole, GetConsoleScreenBufferInfo, INPUT_RECORD,
-    INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, LEFT_CTRL_PRESSED, ReadConsoleOutputCharacterW,
-    WriteConsoleInputW,
+    INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
+    ReadConsoleOutputCharacterW, WriteConsoleInputW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -106,7 +106,18 @@ impl ConsoleInput {
     /// # Errors
     /// The write fails.
     pub fn write_keys(&self, text: &str) -> io::Result<()> {
-        let records: Vec<INPUT_RECORD> = text.chars().flat_map(key_records).collect();
+        let records: Vec<INPUT_RECORD> = text.chars().flat_map(|ch| key_records(ch, false)).collect();
+        self.write_records(&records)
+    }
+
+    /// Writes `text` in one write as a layout types its symbols with `AltGr`: each symbol (a character that is neither a
+    /// letter, a digit nor a space) carries Left Ctrl and Right Alt with it, as Windows reports the key. Letters, digits
+    /// and line ends are written as [`ConsoleInput::write_keys`] writes them.
+    ///
+    /// # Errors
+    /// The write fails.
+    pub fn write_altgr_keys(&self, text: &str) -> io::Result<()> {
+        let records: Vec<INPUT_RECORD> = text.chars().flat_map(|ch| key_records(ch, true)).collect();
         self.write_records(&records)
     }
 
@@ -116,7 +127,7 @@ impl ConsoleInput {
     /// A write fails.
     pub fn type_keys(&self, text: &str, gap: Duration) -> io::Result<()> {
         for ch in text.chars() {
-            self.write_records(&key_records(ch))?;
+            self.write_records(&key_records(ch, false))?;
             thread::sleep(gap);
         }
         Ok(())
@@ -175,8 +186,8 @@ fn open_console(name: &str) -> io::Result<HANDLE> {
 /// a CR is an Enter key, an LF is an Enter key with Control set). An escape character is Escape (the first byte of a
 /// bracketed-paste marker). A letter or digit has its upper-case code as the virtual key; any other character has none
 /// (0), because some codes are keys of their own (`.` is `VK_DELETE`, `-` is `VK_INSERT`): the program reads the
-/// character itself.
-fn key_records(ch: char) -> [INPUT_RECORD; 2] {
+/// character itself. With `altgr`, a symbol also carries Left Ctrl and Right Alt (see [`ConsoleInput::write_altgr_keys`]).
+fn key_records(ch: char, altgr: bool) -> [INPUT_RECORD; 2] {
     let mut control = 0;
     let (vk, unicode) = if matches!(ch, '\n' | '\r') {
         if ch == '\n' {
@@ -193,6 +204,9 @@ fn key_records(ch: char) -> [INPUT_RECORD; 2] {
         } else {
             0
         };
+        if altgr && !ch.is_ascii_alphanumeric() && !ch.is_whitespace() {
+            control = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+        }
         (vk, u16::try_from(u32::from(ch)).unwrap_or(0))
     };
     [

@@ -32,6 +32,7 @@ mod find_bar;
 mod git_status;
 mod import_panel;
 mod io_cmds;
+mod key_record_flood;
 mod keys;
 mod keys_app;
 mod login_panel;

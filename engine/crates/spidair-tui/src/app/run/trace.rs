@@ -1,6 +1,7 @@
 //! `SPIDAIR_INPUT_TRACE`: one line per step of the UI loop (the wait and what it returned, each terminal event read and
 //! applied with its duration, each draw), each with the microseconds since the first line. For finding where a paste or a
-//! key press goes: the raw events (kind, code, modifiers, state, as crossterm reports them) are the first lines of a burst.
+//! key press goes: the raw events (kind, code, modifiers, state, as crossterm reports them) are the first lines of a burst (the
+//! first 64 of each burst, see `inbox::TRACED_RECORDS`; the burst's own line counts the rest).
 //! `1` appends the lines to `spidair.log`; any other value is a file the lines are appended to. Off, and free, unless set.
 
 use std::fs::{File, OpenOptions};

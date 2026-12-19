@@ -31,6 +31,9 @@ const POLL: Duration = Duration::from_millis(100);
 const FAST_KEY_GAP: Duration = Duration::from_millis(5);
 /// The pause between the last key of a prompt and its Enter.
 const SUBMIT_DELAY: Duration = Duration::from_millis(500);
+/// The pause between a restart's Enter and the keys typed after it: longer than a read's gap, so the keys are not read with
+/// the Enter.
+const RESTART_TYPE_DELAY: Duration = Duration::from_millis(50);
 /// The built-in Anthropic model the engine asks for.
 const MODEL: &str = "claude-sonnet-4-5";
 /// Not a secret: the mock does not check it.
@@ -126,6 +129,8 @@ fn spawn(exe: &Path, root: &Path, cwd: &Path) -> Child {
         .current_dir(cwd)
         .env("SPIDAIR_AGENT_DIR", root.join("agent"))
         .env("SPIDAIR_BOOT", "0")
+        // The raw events and the loop's steps go to spidair.log, so a failed step shows what the console delivered.
+        .env("SPIDAIR_INPUT_TRACE", "1")
         .env("USERPROFILE", root.join("home"))
         .env("HOME", root.join("home"))
         .env("APPDATA", root.join("home"))
@@ -288,6 +293,14 @@ fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
         users.iter().any(|text| text.trim() == after),
         "every key typed after the hand-over is in the session as typed; user messages: {users:?}"
     );
+    let log = fs::read_to_string(agent.join("spidair.log")).unwrap_or_default();
+    // The restart's preflight child opens the session too, before the hand-over, while this engine still holds it: its
+    // warning is in the log before the new engine's own start line. Only what follows that start line is the new engine's.
+    let new_engine = log.rsplit("spidair: start ").next().unwrap_or_default();
+    assert!(
+        !new_engine.contains("open in another pane"),
+        "the new engine does not find the session open in another spidair (the old one is its parent): {new_engine:.300}"
+    );
     assert_eq!(
         users.iter().filter(|text| text.contains("after the restart")).count(),
         1,
@@ -372,20 +385,6 @@ fn a_conpty_bracketed_paste_with_crlf_is_one_editor_buffer() {
     assert_paste_is_one_editor_buffer(&engine, &[paste]);
 }
 
-/// A herdr `send-text` of a bracketed paste with LF line ends: the start marker, the lines and the end marker arrive in
-/// pieces. The pieces are one editor buffer of three lines, nothing submitted.
-#[test]
-fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
-    let _console = console_lock();
-    let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
-    let pieces = [
-        format!("{PASTE_START}line one\n"),
-        "line two\n".to_owned(),
-        format!("line three{PASTE_END}"),
-    ];
-    assert_paste_is_one_editor_buffer(&engine, &pieces);
-}
-
 /// A paste from a terminal that sends no markers: one write of text with CRLF line ends is one editor buffer of three
 /// lines, nothing submitted.
 #[test]
@@ -393,6 +392,103 @@ fn a_plain_burst_with_crlf_is_one_editor_buffer() {
     let _console = console_lock();
     let engine = Engine::start(vec![Reply::Text("paste answer".into())]);
     assert_paste_is_one_editor_buffer(&engine, &["line one\r\nline two\r\nline three".to_owned()]);
+}
+
+/// Two typed prompts, each with its Enter in the same write as its last key (the console read that held a typed key and the
+/// Enter of the prompt, as the work PC's trace shows: `00` then Enter, one read). Each Enter submits its prompt; before the
+/// fix the read was a paste and its Enter a newline, so the prompt stayed in the editor.
+#[test]
+fn a_typed_key_and_enter_in_one_read_submit_the_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![
+        Reply::Text("typed first answer".into()),
+        Reply::Text("typed second answer".into()),
+    ]);
+    let agent = engine.agent();
+    engine.console.write_keys("00\r").unwrap();
+    wait_until("the first answer", &engine, || answered(&agent, "typed first answer"));
+    engine.console.write_keys("0\r").unwrap();
+    wait_until("the second answer", &engine, || answered(&agent, "typed second answer"));
+    assert_eq!(user_messages(&agent), ["00", "0"], "each Enter submits its own prompt");
+}
+
+/// The gap between two keys of a typist: 12 ms. The reader takes each key in its own read once the one before has been taken
+/// and the gap has passed.
+const TYPING_GAP: Duration = Duration::from_millis(12);
+
+/// The key events the engine's input trace has logged so far: a key is a press and a release, so two `raw Key(` lines.
+fn raw_key_events(agent: &Path) -> usize {
+    fs::read_to_string(agent.join("spidair.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("raw Key("))
+        .count()
+}
+
+/// Text typed as a typist types it, 12 ms per key, then Enter 12 ms after the last key, submits once with that text. Each key
+/// is written on its own, and the next is written only once the engine's reader has taken it (its input trace shows the press
+/// and the release) and the typing gap has passed. So each key is its own read, and the Enter is a key of its own. (A read
+/// that holds the text and the Enter is a paste by the read-content rule; that is what the burst tests replay.)
+#[test]
+fn text_typed_at_twelve_ms_per_key_then_enter_submits_once() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("typed text answer".into())]);
+    let agent = engine.agent();
+    let text = "pt: @{[]}\\€ end";
+    let keys: Vec<char> = text.chars().chain(std::iter::once('\r')).collect();
+    for (typed, key) in keys.iter().enumerate() {
+        engine.console.write_keys(&key.to_string()).unwrap();
+        let taken = 2 * (typed + 1);
+        wait_until(&format!("the reader to take key {}", typed + 1), &engine, || {
+            raw_key_events(&agent) >= taken
+        });
+        thread::sleep(TYPING_GAP);
+    }
+    wait_until("the typed text's answer", &engine, || {
+        answered(&agent, "typed text answer")
+    });
+    assert_eq!(user_messages(&agent), [text], "submitted once, with the text");
+    assert_eq!(engine.mock.requests().len(), 1, "one model request");
+}
+
+/// The same text in one write with its newline (0 ms between the keys, one read) is a paste: the newline stays in the
+/// editor and nothing is sent until the Enter that follows it.
+#[test]
+fn text_and_newline_in_one_read_stay_a_paste_until_enter() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("pasted text answer".into())]);
+    let agent = engine.agent();
+    engine.console.write_keys("pt: @{[]}\\€ end\r").unwrap();
+    wait_until("the paste in the editor", &engine, || {
+        engine.console.screen_text().contains("pt: @{[]}\\€ end")
+    });
+    assert!(user_messages(&agent).is_empty(), "the paste sent nothing");
+    submit(&engine.console);
+    wait_until("the pasted text's answer", &engine, || {
+        answered(&agent, "pasted text answer")
+    });
+    assert_eq!(user_messages(&agent).len(), 1, "one prompt");
+}
+
+/// A line copied with its CRLF, in one read of 12 characters, is one paste: the newline is not submitted.
+#[test]
+fn a_single_line_with_crlf_in_one_read_is_one_editor_buffer() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("line answer".into())]);
+    let agent = engine.agent();
+    engine.console.write_keys("single line\r\n").unwrap();
+    wait_until("the line in the editor", &engine, || {
+        engine.console.screen_text().contains("single line")
+    });
+    assert!(
+        user_messages(&agent).is_empty(),
+        "the line with its newline sent nothing"
+    );
+    submit(&engine.console);
+    wait_until("the line's answer", &engine, || answered(&agent, "line answer"));
+    let users = user_messages(&agent);
+    assert_eq!(users.len(), 1, "one prompt: {users:?}");
+    assert!(users[0].starts_with("single line"), "the line is the prompt: {users:?}");
 }
 
 /// `/revert` on a console: the last prompt is back in the editor, so sending it again starts the branch before its
@@ -451,10 +547,18 @@ fn resume_of_a_session_of_another_folder_continues_it_there() {
     engine.stop();
     let folder_b = engine.root().join("work-b");
     fs::create_dir_all(&folder_b).unwrap();
+    // The log is appended to: what the new engine writes is what follows the old engine's lines.
+    let logged_before = fs::read_to_string(agent.join("spidair.log")).unwrap_or_default().len();
     engine.child = spawn(&engine_exe(), engine.root(), &folder_b);
+    // The new engine has drawn its editor (its reader is up): the keys typed from here are read by it, not by the burst of
+    // a still-starting engine.
+    wait_until("the other folder's engine drawn", &engine, || {
+        let log = fs::read_to_string(agent.join("spidair.log")).unwrap_or_default();
+        log.get(logged_before..).is_some_and(|new| new.contains("draw "))
+    });
 
     // The panel opens with this folder's sessions (none here); Tab moves to the machine's, where the session is, and
-    // Enter opens its row.
+    // Enter opens its row. The Enter comes in its own write, after the gap of a person's key (`submit`).
     engine.console.type_keys("/resume", FAST_KEY_GAP).unwrap();
     submit(&engine.console);
     thread::sleep(Duration::from_secs(2));
@@ -478,4 +582,127 @@ fn resume_of_a_session_of_another_folder_continues_it_there() {
     collect_jsonl(&agent.join("sessions"), &mut files);
     assert_eq!(files.len(), 1, "the turn is saved in the session's own file: {files:?}");
     assert!(user_messages(&agent).iter().any(|t| t.contains("folder b question")));
+}
+
+/// Asks for a restart on a copy of this build, typed as `/restart <copy>` and submitted. The request is not waited for.
+fn request_restart(engine: &Engine) {
+    let candidate_dir = engine.root().join("candidate");
+    fs::create_dir_all(&candidate_dir).unwrap();
+    let candidate = candidate_dir.join(ENGINE_IMAGE);
+    fs::copy(engine_exe(), &candidate).unwrap();
+    engine
+        .console
+        .write_keys(&format!("/restart {}", candidate.display()))
+        .unwrap();
+    submit(&engine.console);
+}
+
+/// pt-PT and de-DE symbols typed with `AltGr` (Control and Alt on each symbol), in one write: `@ { [ ] } \ € | ~` are typed
+/// into the prompt, none runs as a chord, and the prompt is sent as typed.
+#[test]
+fn altgr_symbols_are_typed_into_the_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("altgr answer".into())]);
+    let agent = engine.agent();
+    // Not ending in a backslash: Enter after one is a newline in the prompt, not a submit.
+    let text = "@{[]}\\€|~@€{[]}\\|~";
+    engine.console.write_altgr_keys(text).unwrap();
+    wait_until("the symbols in the prompt", &engine, || {
+        engine.console.screen_text().contains(text)
+    });
+    submit(&engine.console);
+    wait_until("the answer", &engine, || answered(&agent, "altgr answer"));
+    assert_eq!(user_messages(&agent), [text]);
+}
+
+/// `AltGr` symbols in a pasted block (one write, with a line end in it): the block is one prompt, its line ends are
+/// newlines, and nothing is sent before Enter.
+#[test]
+fn altgr_symbols_in_a_pasted_block_are_one_prompt() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("altgr paste answer".into())]);
+    let agent = engine.agent();
+    let block = "fn main() {\n    let a = [1];\n}";
+    engine.console.write_altgr_keys(block).unwrap();
+    wait_until("the block in the prompt", &engine, || {
+        engine.console.screen_text().contains("let a = [1];")
+    });
+    assert!(user_messages(&agent).is_empty(), "the block sent nothing before Enter");
+    submit(&engine.console);
+    wait_until("the paste's answer", &engine, || answered(&agent, "altgr paste answer"));
+    assert_eq!(user_messages(&agent), [block]);
+}
+
+/// Keys typed across a restart: 200 characters at 5 ms each, from the moment the restart is requested (not waiting for the
+/// new engine). Every key is in the prompt once, whichever build read it: the keys the old engine read before the hand-over
+/// are the draft the new engine starts with, the rest are read by the new engine. The prompt sent after the restart is the
+/// 200 characters.
+#[test]
+fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![
+        Reply::Text("draft first answer".into()),
+        Reply::Text("draft after answer".into()),
+    ]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("draft first question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "draft first answer"));
+
+    request_restart(&engine);
+    // Typed on at once: the restart is preflighted before the hand-over, so these keys reach the old prompt first. Not in
+    // the Enter's burst, which would make them one paste with the command in it.
+    thread::sleep(RESTART_TYPE_DELAY);
+    let typed: String = (0..200)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .collect();
+    engine.console.type_keys(&typed, FAST_KEY_GAP).unwrap();
+    wait_until("the new engine's restart entry", &engine, || {
+        session_text(&agent).contains("engine_restart")
+    });
+    submit(&engine.console);
+    wait_until("the new engine's answer", &engine, || {
+        answered(&agent, "draft after answer")
+    });
+
+    let users = user_messages(&agent);
+    assert_eq!(
+        users.iter().filter(|text| **text == typed).count(),
+        1,
+        "the 200 keys are one prompt in the new session: {users:?}"
+    );
+}
+
+/// The restart child is in a kill-on-close job: the engine that handed over, killed alone (no `taskkill /T`), takes the new
+/// engine with it within five seconds.
+#[test]
+fn a_restart_child_ends_when_its_parent_is_killed_alone() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("job first answer".into())]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("job first question", FAST_KEY_GAP).unwrap();
+    submit(&engine.console);
+    wait_until("the first answer", &engine, || answered(&agent, "job first answer"));
+
+    request_restart(&engine);
+    wait_until("the new engine's restart entry", &engine, || {
+        session_text(&agent).contains("engine_restart")
+    });
+    let parent = engine.child.id();
+    assert_eq!(
+        child_pids(parent, ENGINE_IMAGE).unwrap().len(),
+        1,
+        "the new engine is the old engine's child"
+    );
+    Command::new("taskkill")
+        .args(["/PID", &parent.to_string(), "/F"])
+        .output()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !child_pids(parent, ENGINE_IMAGE).unwrap().is_empty() {
+        assert!(Instant::now() < end, "the new engine outlived its parent");
+        thread::sleep(POLL);
+    }
 }

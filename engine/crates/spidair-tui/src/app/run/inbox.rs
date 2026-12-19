@@ -13,6 +13,8 @@ use std::time::Duration;
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 #[cfg(not(unix))]
 use std::thread;
+#[cfg(any(not(unix), test))]
+use std::time::Instant;
 
 use crossterm::event;
 
@@ -123,17 +125,24 @@ enum Gate {
 const POLL: Duration = Duration::from_millis(50);
 
 /// How long the input thread waits for the next event of a burst (see [`read_burst`]). Crossterm's zero-timeout poll
-/// stops at the first key release it ignores, so the poll needs a few milliseconds to see the rest of a paste.
-#[cfg(not(unix))]
+/// stops at the first record it drops (a modifier key on its own is one: it is no event), so the poll waits a few
+/// milliseconds to see the rest of a paste.
+#[cfg(any(not(unix), test))]
 const BURST_GAP: Duration = Duration::from_millis(5);
-/// How long the input thread waits after an Enter for the next event: a terminal can send a pasted block in pieces, and
-/// a piece can end on a newline.
-#[cfg(not(unix))]
-const PASTE_GAP: Duration = Duration::from_millis(20);
 /// How long the input thread waits for the next event while a bracketed paste is open (its end marker has not come): a
 /// terminal sends a paste in pieces, and a piece can come a while after the last. Past this the paste is taken as it is.
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 const PASTE_STALL: Duration = Duration::from_millis(500);
+/// How many records of one burst are traced, one line each (see [`trace_record`]). A flood's records beyond them are counted in
+/// the burst's line only: each trace line is a file append on the work PC, and one per record of a 64 KB paste took the
+/// reader 110 s.
+#[cfg(any(not(unix), test))]
+const TRACED_RECORDS: usize = 64;
+/// How long after a paste a read with a line end is still part of that paste. A terminal sends a paste in pieces: herdr
+/// about 50 ms apart, and a split inside a paste 30 ms apart. A piece that starts with its newline has no text before that
+/// newline, so the paste it belongs to is what makes it a paste. A read later than this is typing (see `burst::paste_of`).
+#[cfg(not(unix))]
+const PASTE_CONTINUES_FOR: Duration = Duration::from_millis(100);
 
 /// The input thread's handle: [`InputGate::park`] makes it stop reading the terminal and returns once it has; nothing
 /// reads the terminal until [`InputGate::resume`].
@@ -229,6 +238,8 @@ impl Inbox {
 /// left behind when the UI returns (the process ends right after).
 #[cfg(not(unix))]
 fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
+    // When the last read was a paste, so that the read after it can continue the paste (see `PASTE_CONTINUES_FOR`).
+    let mut paste_ended: Option<Instant> = None;
     loop {
         match gate.try_recv() {
             Ok(Gate::Park) => {
@@ -248,15 +259,20 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
                 return;
             }
         }
-        let burst = match read_burst() {
-            Ok(burst) => burst,
+        let (started, burst) = match read_burst(&mut Terminal) {
+            Ok(read) => read,
             Err(e) => {
                 out.send(Msg::Input(e));
                 return;
             }
         };
-        let msgs = burst_msgs(&burst);
+        let after_paste = paste_ended.is_some_and(|ended| started.duration_since(ended) <= PASTE_CONTINUES_FOR);
+        let msgs = burst_msgs(&burst, after_paste);
         super::trace::line(|| format!("burst of {} events is {} messages", burst.len(), msgs.len()));
+        paste_ended = msgs
+            .iter()
+            .any(|msg| matches!(msg, Msg::Term(event::Event::Paste(_))))
+            .then(Instant::now);
         for msg in msgs {
             if !out.send(msg) {
                 return;
@@ -265,44 +281,84 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
     }
 }
 
-/// Reads one burst of terminal events: the event that woke the thread and every event that follows within
-/// [`BURST_GAP`] (within [`PASTE_GAP`] after an Enter). Inside a bracketed paste the burst waits for the end marker, up to
-/// [`PASTE_STALL`] between events. A pasted block arrives in one burst, and a typed key is a burst of its own, so a key
-/// costs a few milliseconds at most.
+/// Where the reader takes its terminal events from: crossterm's ([`Terminal`]), or a script in the tests.
+#[cfg(any(not(unix), test))]
+trait Records {
+    /// Whether an event is ready within `wait`, as crossterm's `poll` reports it.
+    fn poll(&mut self, wait: Duration) -> io::Result<bool>;
+    /// The next event, waiting for it when none is ready.
+    fn read(&mut self) -> io::Result<event::Event>;
+}
+
+/// The terminal's events, from crossterm.
 #[cfg(not(unix))]
-fn read_burst() -> io::Result<Vec<event::Event>> {
-    let first = event::read()?;
-    super::trace::line(|| format!("raw {first:?}"));
-    let mut burst = vec![first];
-    let mut in_paste = super::burst::paste_open_after(false, &burst);
-    loop {
-        let wait = if in_paste {
-            PASTE_STALL
-        } else if burst.last().is_some_and(is_enter) {
-            PASTE_GAP
-        } else {
-            BURST_GAP
-        };
-        if !event::poll(wait)? {
-            return Ok(burst);
-        }
-        let next = event::read()?;
-        super::trace::line(|| format!("raw {next:?}"));
-        burst.push(next);
-        in_paste = super::burst::paste_open_after(in_paste, &burst);
+struct Terminal;
+
+#[cfg(not(unix))]
+impl Records for Terminal {
+    fn poll(&mut self, wait: Duration) -> io::Result<bool> {
+        event::poll(wait)
+    }
+
+    fn read(&mut self) -> io::Result<event::Event> {
+        event::read()
     }
 }
 
-#[cfg(not(unix))]
-fn is_enter(ev: &event::Event) -> bool {
-    matches!(ev, event::Event::Key(key) if key.code == event::KeyCode::Enter)
+/// Reads one burst of terminal events: the event that woke the thread and every event that follows within
+/// [`BURST_GAP`]. Inside a bracketed paste the burst waits for the end marker, up to [`PASTE_STALL`] between events, and ends
+/// when the paste has been open for [`PASTE_MAX_OPEN`] or is [`PASTE_MAX_EVENTS`] long (see `burst::open_paste_is_full`). A
+/// pasted block arrives in one burst, and a typed key is a burst of its own, so a key costs a few milliseconds at most. An Enter does not hold the burst open: the keys after it are a burst of their own, and whether
+/// the Enter submits is judged by the burst's content (see `burst::events`). Returns the instant the first event was read
+/// with the burst.
+#[cfg(any(not(unix), test))]
+fn read_burst(records: &mut impl Records) -> io::Result<(Instant, Vec<event::Event>)> {
+    let first = records.read()?;
+    let started = Instant::now();
+    let mut burst = vec![first];
+    trace_record(&burst);
+    let mut paste_since = super::burst::paste_open_after(false, &burst).then(Instant::now);
+    loop {
+        let wait = match paste_since {
+            Some(since) => {
+                let open_for = since.elapsed();
+                if super::burst::open_paste_is_full(open_for, burst.len()) {
+                    return Ok((started, burst));
+                }
+                PASTE_STALL.min(super::burst::PASTE_MAX_OPEN.saturating_sub(open_for))
+            }
+            None => BURST_GAP,
+        };
+        if !records.poll(wait)? {
+            return Ok((started, burst));
+        }
+        let next = records.read()?;
+        burst.push(next);
+        trace_record(&burst);
+        let open = super::burst::paste_open_after(paste_since.is_some(), &burst);
+        paste_since = open.then(|| paste_since.unwrap_or_else(Instant::now));
+    }
+}
+
+/// Traces the record the burst holds last, for the first [`TRACED_RECORDS`] records of a burst.
+#[cfg(any(not(unix), test))]
+fn trace_record(burst: &[event::Event]) {
+    if burst.len() > TRACED_RECORDS {
+        return;
+    }
+    if let Some(record) = burst.last() {
+        super::trace::line(|| format!("raw {record:?}"));
+    }
 }
 
 /// The messages of a burst: a paste is one `Event::Paste` (see `burst::events`), after the window's focus and resize
 /// events of the burst; anything else goes on as the events it is, in order.
 #[cfg(not(unix))]
-fn burst_msgs(burst: &[event::Event]) -> Vec<Msg> {
-    super::burst::events(burst).into_iter().map(Msg::Term).collect()
+fn burst_msgs(burst: &[event::Event], after_paste: bool) -> Vec<Msg> {
+    super::burst::events(burst, after_paste)
+        .into_iter()
+        .map(Msg::Term)
+        .collect()
 }
 
 /// Blocks while parked; false when the UI is gone and the thread should end. Every [`Gate::Park`] is answered: a park
@@ -548,5 +604,156 @@ mod tests {
         let (_out, mut inbox) = build(false).unwrap();
         let batch = inbox.wait(Some(Duration::from_millis(10))).unwrap();
         assert!(batch.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod read_burst_tests {
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    use super::*;
+    use crate::app::run::burst;
+
+    /// The terminal's events as a script: each event with the time that passes before it.
+    struct Script(VecDeque<(Duration, Event)>);
+
+    impl Records for Script {
+        fn poll(&mut self, wait: Duration) -> io::Result<bool> {
+            let Some((gap, _)) = self.0.front_mut() else {
+                return Ok(false);
+            };
+            if *gap <= wait {
+                return Ok(true);
+            }
+            *gap -= wait;
+            Ok(false)
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            self.0
+                .pop_front()
+                .map(|(_, event)| event)
+                .ok_or_else(|| io::Error::other("the script is over"))
+        }
+    }
+
+    /// The key presses and releases of `text` as `ConPTY` sends them: a character is a press and a release, a line feed is an
+    /// Enter key with Control set. `gap` is the time before the first record of `text`; the others follow at once.
+    fn conpty_records(text: &str, gap: Duration) -> VecDeque<(Duration, Event)> {
+        let mut records = VecDeque::new();
+        for (i, c) in text.chars().enumerate() {
+            let (code, modifiers) = if c == '\n' {
+                (KeyCode::Enter, KeyModifiers::CONTROL)
+            } else {
+                (KeyCode::Char(c), KeyModifiers::NONE)
+            };
+            let press_gap = if i == 0 { gap } else { Duration::ZERO };
+            records.push_back((press_gap, key(code, modifiers, KeyEventKind::Press)));
+            records.push_back((Duration::ZERO, key(code, modifiers, KeyEventKind::Release)));
+        }
+        records
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
+
+    /// The reads of a script, until it is over: each burst's events.
+    fn reads(mut script: Script) -> Vec<Vec<Event>> {
+        let mut bursts = Vec::new();
+        while !script.0.is_empty() {
+            bursts.push(read_burst(&mut script).unwrap().1);
+        }
+        bursts
+    }
+
+    /// Keys typed a few characters apart with a gap before their line end are two reads: the typed prompt is not held.
+    #[test]
+    fn typed_keys_before_a_line_end_after_a_gap_are_their_own_read() {
+        let mut records = conpty_records("abc", Duration::ZERO);
+        records.extend(conpty_records("\n", Duration::from_millis(300)));
+        let bursts = reads(Script(records));
+        assert_eq!(bursts.len(), 2, "the keys, then the Enter");
+        let enter: Vec<Event> = conpty_records("\n", Duration::ZERO)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert_eq!(bursts[1], enter, "the Enter is keys, and submits");
+    }
+
+    /// A 64 KB unbracketed paste split into four pieces by pauses (no line end anywhere) is four reads of text keys: none of
+    /// them is a paste or an Enter, so nothing is sent before a line end comes.
+    #[test]
+    fn a_split_unbracketed_flood_sends_nothing_before_its_line_end() {
+        let piece = "x".repeat(16 * 1024);
+        let mut records = VecDeque::new();
+        for _ in 0..4 {
+            records.extend(conpty_records(&piece, Duration::from_millis(300)));
+        }
+        let bursts = reads(Script(records));
+        assert_eq!(bursts.len(), 4, "each piece is its own read");
+        for events in bursts.iter().map(|burst| burst::events(burst, false)) {
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event,
+                    Event::Paste(_)
+                        | Event::Key(KeyEvent {
+                            code: KeyCode::Enter,
+                            kind: KeyEventKind::Press,
+                            ..
+                        })
+                )),
+                "a piece sends nothing: {} events",
+                events.len()
+            );
+        }
+    }
+
+    /// The limit of a split unbracketed paste: when its line end is the first key of a read of its own, that Enter is a typed
+    /// Enter and submits the text before it (the rule keeps a line end in the read it came in). A bracketed paste is not split
+    /// this way; see `a_64_kb_paste_is_one_editor_buffer` in `windows_conpty.rs`.
+    #[test]
+    fn a_line_end_in_its_own_read_after_a_split_flood_is_an_enter_key() {
+        let mut records = conpty_records(&"x".repeat(64 * 1024 - 9), Duration::ZERO);
+        records.extend(conpty_records("\nline two", Duration::from_millis(300)));
+        let bursts = reads(Script(records));
+        assert_eq!(bursts.len(), 2, "the text, then the line end");
+        let events = burst::events(&bursts[1], false);
+        assert!(
+            matches!(events.first(), Some(Event::Key(key)) if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press),
+            "the line end is an Enter key: {:?}",
+            events.first()
+        );
+    }
+
+    /// Keys typed 40 ms apart are one read each.
+    #[test]
+    fn keys_typed_40_ms_apart_are_one_read_each() {
+        let mut records = VecDeque::new();
+        for c in "typed".chars() {
+            records.extend(conpty_records(&c.to_string(), Duration::from_millis(40)));
+        }
+        assert_eq!(reads(Script(records)).len(), 5);
+    }
+
+    /// Timing: the 131,072 records of a 64 KB paste, read with no trace. Run with `cargo test -p spidair-tui --lib --release --
+    /// --ignored --nocapture a_64_kb_flood_is_read_in_milliseconds`.
+    #[test]
+    #[ignore = "timing; run with --release"]
+    fn a_64_kb_flood_is_read_in_milliseconds() {
+        let payload = format!("{}\nline two", "x".repeat(64 * 1024 - 9));
+        let records = conpty_records(&payload, Duration::ZERO);
+        let count = records.len();
+        let started = Instant::now();
+        let bursts = reads(Script(records));
+        println!(
+            "read {count} records in {} us as {} read(s)",
+            started.elapsed().as_micros(),
+            bursts.len()
+        );
+        assert_eq!(bursts.len(), 1);
     }
 }

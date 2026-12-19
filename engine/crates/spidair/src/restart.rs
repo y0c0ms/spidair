@@ -635,6 +635,12 @@ pub(crate) fn hand_over(
             }
         }
     }
+    // The new engine opens the session file itself. This process gives up its hold first, so the new engine does not find
+    // the file open in another spidair (this one waits as the parent and writes nothing more). A hand-over that fails takes
+    // the hold again (see `restart_host::restart_failed`).
+    if let Some(session) = session {
+        lock(session).release_hold();
+    }
     let handover = Handover {
         program: pending.candidate,
         args: pending.resumed.args.clone(),

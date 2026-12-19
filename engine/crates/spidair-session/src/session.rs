@@ -826,6 +826,24 @@ impl Session {
         self.open_elsewhere
     }
 
+    /// Gives up the shared hold on the file: another spidair's open of it is then not open elsewhere, and a claim on it is
+    /// granted. A hand-over does this before the new build starts (it opens the file itself; the old process waits as its
+    /// parent and writes nothing more). A hand-over that fails is undone with [`Session::take_hold`].
+    pub fn release_hold(&mut self) {
+        self.hold = None;
+    }
+
+    /// Takes the shared hold again after [`Session::release_hold`], when the hand-over did not start the new build.
+    ///
+    /// # Errors
+    /// The file is being deleted or rewritten by another spidair (see `lock::hold`).
+    pub fn take_hold(&mut self) -> Result<()> {
+        if self.hold.is_none() {
+            self.hold = Some(lock::hold(&self.path)?);
+        }
+        Ok(())
+    }
+
     /// Keeps `entry` pending (its file is created with the first user or assistant message) and makes it the leaf.
     fn write_pending(&mut self, entry: &Entry) -> Result<String> {
         let mut line = serde_json::to_vec(entry)?;
@@ -2025,6 +2043,20 @@ mod tests {
             !Session::open(&path).unwrap().is_open_elsewhere(),
             "the other process is gone"
         );
+    }
+
+    #[test]
+    fn a_released_hold_leaves_the_session_claimable_until_it_is_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handed.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("first")))
+            .unwrap();
+        session.release_hold();
+        assert!(lock::claim(&path).unwrap().is_some(), "released: a claim is granted");
+        session.take_hold().unwrap();
+        assert!(lock::claim(&path).unwrap().is_none(), "taken again: a claim is refused");
     }
 
     #[test]

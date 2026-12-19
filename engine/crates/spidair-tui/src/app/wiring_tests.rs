@@ -331,3 +331,18 @@ fn a_ctrl_alt_character_is_not_typed_off_windows() {
     assert_eq!(press(&mut app, KeyCode::Char('@'), CTRL | ALT, now), None);
     assert_eq!(app.editor.text(), "");
 }
+
+/// Ctrl+Enter is a newline in the prompt, as Ctrl+J is on unix (a line feed on a `ConPTY` is Enter with Control): it does
+/// not submit.
+#[test]
+fn ctrl_enter_is_a_newline_and_does_not_submit() {
+    let mut app = App::new(Theme::default());
+    let now = Instant::now();
+    assert_eq!(press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE, now), None);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter, CTRL, now),
+        None,
+        "Ctrl+Enter does not submit"
+    );
+    assert_eq!(app.editor.text(), "a\n");
+}
