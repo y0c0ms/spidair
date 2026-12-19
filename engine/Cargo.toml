@@ -79,7 +79,7 @@ rat-text = { version = "3.1", default-features = false }
 # The TUI's unix event loop (spidair-tui app/run/inbox): one poll over the terminal input, a SIGWINCH self-pipe and a
 # waker. Both are already in the lock file through crossterm and tokio; no new packages.
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 unicode-width = "0.2.3"
 # browser view stream client (spidair-browser-view): localhost ws:// only, no TLS feature; reuses tungstenite 0.28 from the lock
 tokio-tungstenite = { version = "0.28.0", default-features = false }
