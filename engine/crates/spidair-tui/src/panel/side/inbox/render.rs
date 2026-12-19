@@ -28,7 +28,9 @@ const EMPTY_PROGRESS: &str = "No progress today. Milestones the agent reports ap
 /// The body's line while the list is empty but its done ones are hidden.
 const ALL_DONE: &str = "nothing open · f shows the done ones";
 /// The body's line while the answers filter matches nothing.
-const NO_MATCH: &str = "No answers match the filter. u shows all, / changes the search.";
+const NO_MATCH_UNREAD: &str = "No answers match the filter. u shows all, / changes the search.";
+/// The empty answers list with a search applied: `esc` drops it (`u` does not).
+const NO_MATCH_SEARCH: &str = "No answers match the search. esc clears the search, / changes it.";
 
 /// The local calendar day of unix time `at_ms` at `offset_secs` east of UTC.
 pub(super) fn day_of(at_ms: u64, offset_secs: i32) -> Date {
@@ -318,7 +320,8 @@ pub(super) fn draw(view: &mut InboxView, area: Rect, buf: &mut Buffer, cx: &Rend
             List::Progress => 0,
         };
         let empty = match (view.list, hidden > 0 && !view.show_done) {
-            _ if view.list == List::Answers && view.filtering() => NO_MATCH,
+            _ if view.list == List::Answers && view.searched() => NO_MATCH_SEARCH,
+            _ if view.list == List::Answers && view.filtering() => NO_MATCH_UNREAD,
             (_, true) => ALL_DONE,
             (List::Answers, false) => EMPTY_ANSWERS,
             (List::Questions, false) => EMPTY_QUESTIONS,
@@ -648,11 +651,19 @@ fn question_lines(
     )
 }
 
-/// The asker of a question that a subagent run asked, as the meta line shows it (` · from <agent>`); none otherwise.
+/// The asker of a question that a subagent run asked, as the meta line shows it (` · from <agent>`), and that the
+/// session's own agent asked too (` · also asked by the agent`); empty otherwise.
 fn run_note(q: &Question) -> String {
-    q.run
+    let from = q
+        .run
         .as_ref()
-        .map_or_else(String::new, |run| format!(" · from {}", clean(&run.agent)))
+        .map_or_else(String::new, |run| format!(" · from {}", clean(&run.agent)));
+    let also = if q.also_asked {
+        " · also asked by the agent"
+    } else {
+        ""
+    };
+    format!("{from}{also}")
 }
 
 /// The draft line under a question: the text being written, with its caret.

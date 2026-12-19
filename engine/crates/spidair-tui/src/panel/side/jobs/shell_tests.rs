@@ -18,6 +18,10 @@ use crate::theme::Theme;
 
 const AREA: Rect = Rect::new(0, 0, 80, 30);
 
+/// How long the shell may take to print its prompt, and then a line. A PowerShell start on a loaded Windows runner took
+/// over 10 s (CI run 50436499276); the nextest limit of these tests (`.config/nextest.toml`) allows three of these.
+const SHELL_WAIT: Duration = Duration::from_secs(60);
+
 /// A Jobs tab in a panel, focused and drawn once (the draw is what tells the tab its shell pane is shown), with a
 /// shell in `cwd` for it to run.
 fn focused_panel(cwd: &std::path::Path) -> SidePanel {
@@ -54,27 +58,35 @@ fn type_text(side: &mut SidePanel, text: &str) {
 
 /// Draws and polls until the shell has printed its prompt (see `panel_terminal_tests`' `wait_for_prompt`).
 fn wait_for_prompt(side: &mut SidePanel) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SHELL_WAIT;
     loop {
         draw(side);
         if view(side).shell.text().lines().any(|line| !line.trim().is_empty()) {
             return;
         }
-        assert!(Instant::now() < deadline, "the shell printed no prompt");
+        assert!(
+            Instant::now() < deadline,
+            "the shell printed no prompt; its screen:\n{}",
+            view(side).shell.text()
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
 
 /// Draws and polls until the shell's screen has a line equal to `want`.
 fn wait_for_shell_line(side: &mut SidePanel, want: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SHELL_WAIT;
     loop {
         draw(side);
         let found = view(side).shell.text().lines().any(|line| line.trim_end() == want);
         if found {
             return;
         }
-        assert!(Instant::now() < deadline, "the shell did not print {want:?}");
+        assert!(
+            Instant::now() < deadline,
+            "the shell did not print {want:?}; its screen:\n{}",
+            view(side).shell.text()
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }

@@ -5,7 +5,7 @@
 use crate::common::temp_dir;
 
 use serde_json::{Value, json};
-use spidair_session::{Entry, InboxItem, ItemKind, Session, Speaker, save_event};
+use spidair_session::{Entry, InboxItem, ItemKind, RunRef, Session, Speaker, save_event};
 use spidair_types::{
     AgentEvent, AssistantMessage, ContentBlock, Extra, Message, StopReason, ToolCall, ToolResultMessage, UserContent,
     UserMessage,
@@ -338,6 +338,99 @@ fn ask_does_not_block_and_its_default_is_taken_when_the_run_settles() {
         0,
         "answered by default: not unread"
     );
+}
+
+fn questions_of(session: &Session) -> Vec<spidair_session::Question> {
+    session
+        .inbox_items(Some(ItemKind::Question))
+        .unwrap()
+        .into_iter()
+        .filter_map(|i| match i {
+            InboxItem::Question(q) => Some(q),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The subagent run `worker` asked "Should the new file be named alpha or beta?" (the question the Inbox shows from it).
+fn worker_question(session: &mut Session) -> String {
+    session
+        .record_run_question(
+            RunRef {
+                id: "run-1".to_owned(),
+                agent: "worker".to_owned(),
+            },
+            "Should the new file be named alpha or beta?".to_owned(),
+            vec!["alpha".to_owned(), "beta".to_owned()],
+            None,
+            None,
+        )
+        .unwrap();
+    questions_of(session)[0].id.clone()
+}
+
+#[test]
+fn an_ask_repeating_a_run_question_links_to_it_instead_of_adding_one() {
+    let (mut s, _) = fresh("inbox-run-ask-linked");
+    let asked_by_run = worker_question(&mut s);
+    // The parent wakes when the run ends and asks the same question again, its text only differently spaced and cased.
+    let ask_args = json!({"question": "  should the new file be named  alpha OR beta ", "options": ["alpha", "beta"]});
+    let mut events = vec![
+        run_start(),
+        user("name it", 1),
+        assistant("", vec![call("q1", "ask", ask_args)]),
+        tool_result("q1", "ask", "Question recorded", None, false),
+        assistant("waiting for the name", vec![]),
+    ];
+    events.extend(run_end());
+    feed(&mut s, &events);
+    let questions = questions_of(&s);
+    assert_eq!(questions.len(), 1, "one item for both sources: {questions:?}");
+    let q = &questions[0];
+    assert_eq!(q.id, asked_by_run);
+    assert_eq!(
+        q.run.as_ref().map(|r| r.agent.as_str()),
+        Some("worker"),
+        "the run stays the source"
+    );
+    assert!(q.also_asked, "the agent's own ask is shown with it");
+    assert_eq!(s.inbox_counts().unwrap().questions, 1, "still one unread question");
+    let text = s.answer_question(&q.id, "alpha").unwrap();
+    assert!(text.contains("alpha"), "{text}");
+    assert_eq!(
+        s.question_run(&q.id).unwrap().map(|r| r.id),
+        Some("run-1".to_owned()),
+        "the answer replies to the run"
+    );
+}
+
+#[test]
+fn an_ask_of_another_question_is_its_own_item_and_an_answered_run_question_is_not_linked() {
+    let (mut s, _) = fresh("inbox-run-ask-other");
+    let first = worker_question(&mut s);
+    let other = json!({"question": "Should the file be in src or lib?"});
+    let mut events = vec![
+        run_start(),
+        user("where", 1),
+        assistant("", vec![call("q1", "ask", other)]),
+        tool_result("q1", "ask", "Question recorded", None, false),
+    ];
+    events.extend(run_end());
+    feed(&mut s, &events);
+    let questions = questions_of(&s);
+    assert_eq!(questions.len(), 2, "a different question is listed on its own");
+    assert!(questions.iter().all(|q| !q.also_asked), "{questions:?}");
+    s.answer_question(&first, "beta").unwrap();
+    let again = json!({"question": "Should the new file be named alpha or beta?"});
+    let mut events = vec![
+        run_start(),
+        user("again", 2),
+        assistant("", vec![call("q2", "ask", again)]),
+        tool_result("q2", "ask", "Question recorded", None, false),
+    ];
+    events.extend(run_end());
+    feed(&mut s, &events);
+    assert_eq!(questions_of(&s).len(), 3, "an answered run question is not linked to");
 }
 
 #[test]

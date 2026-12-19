@@ -178,6 +178,10 @@ pub struct Question {
     /// True once the operator dismissed it or it was answered in a dialog (it moves to the seen list).
     #[serde(default, skip_serializing_if = "is_false")]
     pub done: bool,
+    /// True when the session's own agent asked the same question with `ask` after the subagent run asked it: one item
+    /// with both sources, so the run's question is not listed twice.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub also_asked: bool,
 }
 
 /// A progress milestone.
@@ -281,6 +285,20 @@ fn str_list(args: &Value, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether two question texts are the same question: case, runs of white space and the final punctuation do not count.
+fn same_question(a: &str, b: &str) -> bool {
+    let key = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .trim_end_matches(['?', '.', '!'])
+            .trim_end()
+            .to_owned()
+    };
+    key(a) == key(b)
+}
+
 /// The thread that `target` names (its id, or the id of a message among its lines); with no target, the latest one
 /// that is not done.
 fn thread_for_answer(threads: Vec<Thread>, target: Option<&str>) -> Option<Thread> {
@@ -369,6 +387,7 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at: None,
                 done: false,
+                also_asked: false,
             })
         })
         .map(|_| ())
@@ -390,6 +409,7 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at: None,
                 done: false,
+                also_asked: false,
             })
         })
         .map(|_| ())
@@ -656,6 +676,15 @@ impl Session {
         let Some(text) = str_arg(args, "question") else {
             return Ok(());
         };
+        if let Some(run_question) = self.open_run_question(&text)? {
+            if !run_question.also_asked {
+                self.put_item(InboxItem::Question(Question {
+                    also_asked: true,
+                    ..run_question
+                }))?;
+            }
+            return Ok(());
+        }
         let question = self.append_inbox(|question_id| {
             InboxItem::Question(Question {
                 id: question_id,
@@ -669,12 +698,29 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at: None,
                 done: false,
+                also_asked: false,
             })
         })?;
         if args.get("default").is_some() {
             self.inbox.asked.push(question);
         }
         Ok(())
+    }
+
+    /// The open question a subagent run asked whose text is `text` (compared with [`same_question`]), if any: the
+    /// session's agent asking it again links to that item instead of adding a second one.
+    fn open_run_question(&self, text: &str) -> Result<Option<Question>> {
+        Ok(self
+            .inbox_items(Some(ItemKind::Question))?
+            .into_iter()
+            .find_map(|i| match i {
+                InboxItem::Question(q)
+                    if q.run.is_some() && q.answer.is_none() && !q.done && same_question(&q.text, text) =>
+                {
+                    Some(q)
+                }
+                _ => None,
+            }))
     }
 
     /// The `progress` tool: a milestone.
@@ -731,6 +777,7 @@ impl Session {
                 asked_at: now_ms(),
                 answered_at,
                 done: true,
+                also_asked: false,
             }))?;
         }
         Ok(())

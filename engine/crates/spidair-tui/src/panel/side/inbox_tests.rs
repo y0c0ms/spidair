@@ -57,6 +57,7 @@ fn question(id: &str, text: &str, options: &[&str], default: Option<&str>, asked
         asked_at: asked,
         answered_at: None,
         done: false,
+        also_asked: false,
     }
 }
 
@@ -848,6 +849,91 @@ fn esc_drops_a_search_being_typed() {
     assert!(view.on_key(key(KeyCode::Esc)));
     assert!(!view.takes_text());
     assert_eq!(view.block_ids(List::Answers), ["t-a"], "the search was not applied");
+}
+
+/// A view of two threads with the search `query` applied (`/`, the text, `enter`).
+fn searched_view(query: &str) -> InboxView {
+    let mut view = view_of(vec![
+        thread(
+            "t-dictation",
+            vec![line(Speaker::Me, at(20, 0), "dictation note")],
+            false,
+        ),
+        thread(
+            "t-budget",
+            vec![line(Speaker::You, at(19, 0), "budget question")],
+            false,
+        ),
+    ]);
+    assert!(view.on_key(typed('/')));
+    for c in query.chars() {
+        assert!(view.on_key(typed(c)));
+    }
+    assert!(view.on_key(key(KeyCode::Enter)));
+    view
+}
+
+#[test]
+fn esc_clears_an_applied_search_and_the_next_esc_is_not_the_views() {
+    let mut view = searched_view("zzz");
+    assert!(view.block_ids(List::Answers).is_empty(), "the search matches nothing");
+    assert!(view.takes_esc(), "esc is the search's while it is applied");
+    assert!(view.on_key(key(KeyCode::Esc)));
+    assert_eq!(view.block_ids(List::Answers).len(), 2, "the search is cleared");
+    assert!(!view.takes_esc());
+    assert!(!view.on_key(key(KeyCode::Esc)), "a second esc is not used by the view");
+}
+
+#[test]
+fn esc_on_the_questions_list_does_not_clear_the_answers_search() {
+    let mut view = searched_view("dictation");
+    view.select_list(List::Questions);
+    assert!(!view.takes_esc());
+    assert!(!view.on_key(key(KeyCode::Esc)));
+    view.select_list(List::Answers);
+    assert_eq!(
+        view.block_ids(List::Answers),
+        ["t-dictation"],
+        "the search is still there"
+    );
+}
+
+#[test]
+fn the_panel_clears_the_search_on_the_first_esc_and_leaves_on_the_second() {
+    let mut panel =
+        crate::panel::side::SidePanel::new(vec![Box::new(searched_view("zzz")) as Box<dyn SideView>], false);
+    panel.set_focused(true);
+    assert!(panel.handle_key(key(KeyCode::Esc)));
+    assert!(panel.focused(), "the first esc clears the search and keeps the keys");
+    assert!(panel.handle_key(key(KeyCode::Esc)));
+    assert!(!panel.focused(), "the second esc gives the keys back");
+}
+
+#[test]
+fn an_empty_answers_list_with_a_search_says_esc_clears_it() {
+    let mut view = searched_view("zzz");
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("esc clears the search"), "{text}");
+    assert!(!text.contains("u shows all"), "u does not clear the search: {text}");
+}
+
+#[test]
+fn an_empty_unread_list_still_says_u_shows_all() {
+    let mut view = view_of(vec![thread(
+        "t-read",
+        vec![line(Speaker::You, at(20, 0), "read")],
+        true,
+    )]);
+    assert!(view.on_key(typed('u')));
+    let text = screen(&mut view, 60, 16);
+    assert!(text.contains("u shows all"), "{text}");
+    assert!(!text.contains("esc clears"), "{text}");
+}
+
+#[test]
+fn snapshot_answers_search_with_no_match_60() {
+    let mut view = searched_view("zzz");
+    insta::assert_snapshot!("inbox_answers_search_no_match_60", screen(&mut view, 60, 16));
 }
 
 #[test]

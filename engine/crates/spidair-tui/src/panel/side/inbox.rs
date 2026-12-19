@@ -255,7 +255,12 @@ impl InboxView {
 
     /// Whether the answers list is filtered: unread only, or a search on.
     pub(super) fn filtering(&self) -> bool {
-        self.unread_only || !self.query.trim().is_empty()
+        self.unread_only || self.searched()
+    }
+
+    /// Whether a search is applied to the answers list (its text, blank when none).
+    pub(super) fn searched(&self) -> bool {
+        !self.query.trim().is_empty()
     }
 
     /// Whether the answers list shows thread `t` under the unread filter and the search (a thread matches when one of its
@@ -426,6 +431,17 @@ impl InboxView {
     /// `u`: the answers list shows the unread threads only, or all of them again.
     fn toggle_unread(&mut self) -> bool {
         self.unread_only = !self.unread_only;
+        self.revision += 1;
+        true
+    }
+
+    /// `esc` on the answers list with a search applied: the search is dropped (the unread filter stays). False
+    /// otherwise, so the next `esc` is the panel's.
+    fn clear_search(&mut self) -> bool {
+        if self.list != List::Answers || !self.searched() {
+            return false;
+        }
+        self.query.clear();
         self.revision += 1;
         true
     }
@@ -700,6 +716,7 @@ impl SideView for InboxView {
                 List::Progress => false,
             },
             KeyCode::Char(c @ ('r' | 'u' | '/')) if plain && self.list == List::Answers => self.answers_key(c),
+            KeyCode::Esc => self.clear_search(),
             KeyCode::Char('e') if plain && self.list == List::Questions => self.write_answer(),
             KeyCode::Char('d') if plain => self.done_selected(),
             KeyCode::Char('f') if plain => self.toggle_more(),
@@ -749,7 +766,7 @@ impl SideView for InboxView {
     }
 
     fn takes_esc(&self) -> bool {
-        self.draft.is_some() || self.search_draft.is_some()
+        self.draft.is_some() || self.search_draft.is_some() || (self.list == List::Answers && self.searched())
     }
 
     fn takes_slash(&self) -> bool {

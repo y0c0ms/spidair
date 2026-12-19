@@ -46,6 +46,13 @@ filter = 'binary_id(spidair::it) & test(/^windows_conpty::/)'
 test-group = 'pty'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The Jobs tab's shell tests (spidair-tui, panel::side::jobs::shell::tests): each starts the platform shell in a pty and waits for
+# its prompt and an echo (`SHELL_WAIT`, 60 s each). PowerShell's first start on a loaded Windows runner took over 10 s (CI run
+# 50436499276, 2026-12-19), so the limit is three periods of 60 s, not the one of the default below.
+[[profile.default.overrides]]
+filter = 'package(spidair-tui) & test(/^panel::side::jobs::shell::tests::/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Every other test: a hang fails at 60 s instead of holding the run forever (2026-12-06: mutation testing showed mutants
 # that only "fail" by hanging, and a hang in a gate run has no default limit). Overrides are matched in order, so the
 # slower suites listed above and below keep their longer limits.
