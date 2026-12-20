@@ -119,13 +119,13 @@ pub const TABLE: &[Row] = &[
     Row {
         action: Action::CycleForward,
         name: "app.model.cycleForward",
-        keys: &["ctrl+p"],
+        keys: &[],
         description: "Next model",
     },
     Row {
         action: Action::CycleBackward,
         name: "app.model.cycleBackward",
-        keys: &["shift+ctrl+p"],
+        keys: &[],
         description: "Previous model",
     },
     Row {

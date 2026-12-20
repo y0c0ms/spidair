@@ -22,6 +22,7 @@ use spidair_testkit::console::{ConsoleInput, child_pids};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 
 use crate::support::IsolateState;
+use crate::support::session::{holds_entry, session_files_text};
 
 /// How long any single step may take on a loaded runner before the test fails.
 const WAIT: Duration = Duration::from_secs(120);
@@ -186,13 +187,6 @@ fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The text of every session file under the agent dir.
-fn session_text(agent: &Path) -> String {
-    let mut files = Vec::new();
-    collect_jsonl(&agent.join("sessions"), &mut files);
-    files.iter().filter_map(|f| fs::read_to_string(f).ok()).collect()
-}
-
 /// The user messages of the session, in order.
 pub(super) fn user_messages(agent: &Path) -> Vec<String> {
     messages(agent)
@@ -271,7 +265,7 @@ fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
     // The new engine has started once it has written its restart entry. Its preflight child is a process too, so the
     // child count alone would say the restart began while the old engine still reads the keys.
     wait_until("the new engine's restart entry", &engine, || {
-        session_text(&agent).contains("engine_restart")
+        holds_entry(&session_files_text(&agent), "engine_restart")
     });
     let pids = child_pids(engine.child.id(), ENGINE_IMAGE).unwrap();
     assert_eq!(
@@ -540,6 +534,12 @@ fn resume_of_a_session_of_another_folder_continues_it_there() {
     let agent = engine.agent();
 
     engine.console.type_keys("folder a question", FAST_KEY_GAP).unwrap();
+    // Enter once the text is in the prompt, not a fixed delay after it: on a loaded runner the engine can read the text and
+    // the Enter in one batch, which takes the Enter for a newline of a paste; then no prompt is sent (CI run 50547441050,
+    // partition 3: 120 s without an answer, the engine's log shows the Enter read 1 ms after the last character).
+    wait_until("the question in the prompt", &engine, || {
+        engine.console.screen_text().contains("folder a question")
+    });
     submit(&engine.console);
     wait_until("the first answer", &engine, || answered(&agent, "folder a answer"));
 
@@ -659,7 +659,7 @@ fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
         .collect();
     engine.console.type_keys(&typed, FAST_KEY_GAP).unwrap();
     wait_until("the new engine's restart entry", &engine, || {
-        session_text(&agent).contains("engine_restart")
+        holds_entry(&session_files_text(&agent), "engine_restart")
     });
     submit(&engine.console);
     wait_until("the new engine's answer", &engine, || {
@@ -688,7 +688,7 @@ fn a_restart_child_ends_when_its_parent_is_killed_alone() {
 
     request_restart(&engine);
     wait_until("the new engine's restart entry", &engine, || {
-        session_text(&agent).contains("engine_restart")
+        holds_entry(&session_files_text(&agent), "engine_restart")
     });
     let parent = engine.child.id();
     assert_eq!(

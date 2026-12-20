@@ -19,7 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE
 use windows_sys::Win32::System::Console::{
     AllocConsole, CONSOLE_SCREEN_BUFFER_INFO, COORD, FreeConsole, GetConsoleScreenBufferInfo, INPUT_RECORD,
     INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
-    ReadConsoleOutputCharacterW, WriteConsoleInputW,
+    ReadConsoleOutputCharacterW, SetConsoleCtrlHandler, WriteConsoleInputW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -159,6 +159,17 @@ impl Drop for ConsoleInput {
             FreeConsole();
         }
     }
+}
+
+/// Clears this process's Ctrl+C ignore. A process that ignores Ctrl+C hands the ignore to every child it starts, so a shell
+/// started from it ignores `^C` too: the CI runner's test process does, and its PowerShell then never saw the interrupt.
+/// Unix children get their `SIGINT` back at exec (portable-pty resets it), Windows children do not.
+pub fn allow_ctrl_c() -> io::Result<()> {
+    // SAFETY: a NULL handler routine with FALSE only removes the ignore; no pointer is passed.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Opens a console buffer of this process's console by its device name (`CONIN$` or `CONOUT$`).

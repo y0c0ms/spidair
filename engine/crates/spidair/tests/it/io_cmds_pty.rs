@@ -550,9 +550,10 @@ fn changelog_lists_the_entries_of_the_named_file_and_esc_closes_it() {
 }
 
 #[test]
-fn the_saved_model_list_drives_ctrl_p_from_the_start() {
+fn the_saved_model_list_starts_the_session_and_ctrl_p_opens_the_files_search() {
     // `enabledModels` is what the `/model` panel's favourites save. A start reads it: the session starts on the first
-    // listed model (the saved default is not in the list), and Ctrl+P walks the list from there.
+    // listed model (the saved default is not in the list). Ctrl+P is the Files search from anywhere (2026-12-19), so it
+    // opens the search field rather than walking the list; models change on `/model` and Ctrl+L.
     let h = Harness::new(vec![]);
     let file = h.agent.join("settings.json");
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -561,7 +562,7 @@ fn the_saved_model_list_drives_ctrl_p_from_the_start() {
     let mut term = h.spawn(&[], &[]);
     term.wait_for("claude-opus-4-6");
     term.send(b"\x10");
-    term.wait_for("Model: anthropic/claude-sonnet-4-6");
+    term.wait_for("Files · search");
     term.quit();
 }
 

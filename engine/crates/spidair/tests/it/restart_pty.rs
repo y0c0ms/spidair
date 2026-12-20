@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, user_texts};
+use crate::support::session::holds_entry;
 
 /// How long the restart (preflight, exec, the new engine's first frame) may take.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -108,7 +109,7 @@ fn the_operator_restarts_into_a_second_build_and_the_session_continues() {
     );
     let after = std::fs::read_to_string(&session).unwrap();
     assert!(
-        after.contains("\"engine_restart\""),
+        holds_entry(&after, "engine_restart"),
         "the new engine writes the restart entry:\n{after}"
     );
     assert!(after.contains("first answer"), "the conversation carried over");
@@ -161,7 +162,7 @@ fn the_agent_restarts_the_engine_and_the_run_continues() {
     let session = only_session(&h);
     let text = std::fs::read_to_string(&session).unwrap();
     assert!(
-        text.contains("\"engine_restart\""),
+        holds_entry(&text, "engine_restart"),
         "the new engine writes the restart entry:\n{text}"
     );
     // The tool's result was saved before the hand-over: the new engine resumes a session that has it.

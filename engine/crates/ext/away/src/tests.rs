@@ -876,23 +876,26 @@ fn the_snapshot_carries_away_on_since_the_events_and_the_counters() {
 }
 
 #[test]
-fn away_off_carries_nothing() {
+fn away_off_carries_an_explicit_off_state() {
     let mut h = Harness::new();
-    assert_eq!(h.ext.carried_state(), None);
+    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
     h.command("");
-    assert!(h.ext.carried_state().is_some());
+    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(false)));
     h.command("off");
+    let pending = h.ext.carried_state().expect("away off carries its state");
+    assert_eq!(pending["awayOff"], json!(true));
     assert!(
-        h.ext.carried_state().is_some(),
-        "away off carries the report until the agent has it"
+        pending["reportNotice"].is_string(),
+        "the report until the agent has it: {pending}"
     );
     let notice = json!({"role": "custom", "customType": "system_notice", "content": h.ext.report_notice.clone()});
     h.event(EventName::MessageEnd, json!({"message": notice}));
-    assert_eq!(
-        h.ext.carried_state(),
-        None,
-        "away off and delivered is nothing to carry"
-    );
+    let delivered = h
+        .ext
+        .carried_state()
+        .expect("away off and delivered still carries the off state");
+    assert_eq!(delivered["awayOff"], json!(true));
+    assert_eq!(delivered["reportNotice"], Value::Null, "delivered: no report to carry");
 }
 
 /// The report reaches the agent as a notice, and stays pending until the notice is a message: a restart before that
@@ -920,7 +923,11 @@ fn the_report_waits_for_the_agent_across_a_restart_and_is_sent_once() {
     // The notice is a message now: the message_end clears it, so the next restart carries nothing.
     let notice = json!({"role": "custom", "customType": "system_notice", "content": sent[0]});
     new.event(EventName::MessageEnd, json!({"message": notice}));
-    assert_eq!(new.ext.carried_state(), None, "delivered: nothing to carry");
+    assert_eq!(
+        new.ext.carried_state().map(|s| s["awayOff"].clone()),
+        Some(json!(true)),
+        "delivered: the off state, with no report"
+    );
     new.event(EventName::SessionStart, json!({}));
     assert!(system_notices(&new.take()).is_empty(), "not sent again");
 }
@@ -948,7 +955,7 @@ fn the_restored_state_is_away_on_with_the_same_since_events_and_counters() {
 
     // The engine that took the session over: a fresh instance, away off, given the state.
     let mut new = Harness::new();
-    assert_eq!(new.ext.carried_state(), None);
+    assert_eq!(new.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
     new.ext.restore_carried(&snapshot);
     assert!(new.ext.carried_state().is_some(), "away is on again");
     assert_eq!(new.ext.st.as_ref().map(|st| st.since), Some(T0), "the same since");
@@ -1016,8 +1023,7 @@ fn the_host_notes_enter_the_report_only_while_away_and_a_failed_restart_wakes_th
     // Away off: the note is not away's to record, and nothing starts a turn.
     h.with_cx(|ext, cx| ext.note("restart_failed", "restart failed: exec: no such file", cx));
     assert_eq!(h.take(), Vec::<Effect>::new());
-    assert_eq!(h.ext.carried_state(), None);
-
+    assert_eq!(h.ext.carried_state().map(|s| s["awayOff"].clone()), Some(json!(true)));
     h.command("");
     h.take();
     h.with_cx(|ext, cx| ext.note("restart", "engine restarted aaa -> bbb", cx));
@@ -1053,7 +1059,10 @@ fn a_state_of_another_build_is_read_what_this_one_knows() {
     // A value that is not a snapshot at all leaves away off.
     let mut fresh = Harness::new();
     fresh.ext.restore_carried(&json!("not a snapshot"));
-    assert_eq!(fresh.ext.carried_state(), None);
+    assert_eq!(
+        fresh.ext.carried_state().map(|s| s["awayOff"].clone()),
+        Some(json!(true))
+    );
 }
 
 /// The data of every away-activation entry, in order.
