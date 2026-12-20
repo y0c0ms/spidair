@@ -26,7 +26,7 @@ pub struct Favorites {
 /// A missing file means no favourites. A file that is not a JSON object is an error, and is left as it is.
 pub fn load(dir: &Path) -> Result<Favorites, String> {
     let file = dir.join(FILE);
-    let text = match std::fs::read_to_string(&file) {
+    let text = match spidair_types::open_shared(&file).and_then(std::io::read_to_string) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Favorites::default()),
         Err(e) => return Err(e.to_string()),
@@ -84,13 +84,14 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let _lock = spidair_types::lock_for_write(path).map_err(|e| e.to_string())?;
     let tmp = spidair_types::temp_beside(path);
     let written = create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
+    spidair_types::replace_file(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
@@ -221,6 +222,18 @@ mod unreadable_tests {
         );
     }
 
+    /// The text of `path` as a reader sees it while writers replace the file: a rename that another writer's rename
+    /// refuses on Windows is retried, a read that gets a whole file is returned.
+    fn read_whole(path: &Path) -> String {
+        for _ in 0..1000 {
+            if let Ok(text) = spidair_types::open_shared(path).and_then(std::io::read_to_string) {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("{} never read back", path.display());
+    }
+
     #[test]
     fn concurrent_writes_of_one_favorites_file_all_land() {
         let dir = tempfile::tempdir().unwrap();
@@ -228,8 +241,18 @@ mod unreadable_tests {
         let write = |t: usize, i: usize| {
             write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
         };
+        let read = || {
+            let text = read_whole(&path);
+            assert!(
+                text.split_once('-')
+                    .is_some_and(|(t, i)| t.parse::<usize>().is_ok() && i.parse::<usize>().is_ok()),
+                "{text:?} is not a whole write"
+            );
+        };
         std::thread::scope(|s| {
             let write = &write;
+            let read = &read;
+            s.spawn(move || (0..400).for_each(|_| read()));
             for t in 0..8 {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }

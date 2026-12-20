@@ -67,7 +67,7 @@ pub(super) fn builtin_providers() -> Vec<String> {
 
 impl Registry {
     pub(super) fn load(models_json: &Path, store_json: &Path) -> Result<Self> {
-        let config = match std::fs::read_to_string(models_json) {
+        let config = match spidair_types::open_shared(models_json).and_then(std::io::read_to_string) {
             Ok(text) => ModelsConfig::parse(text.trim_start_matches('\u{feff}'))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => ModelsConfig::default(),
             Err(e) => return Err(e.into()),
