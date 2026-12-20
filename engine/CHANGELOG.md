@@ -9,7 +9,9 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-20
+- release: the 0.2.11 Windows archive smoke leaves out one restart test that failed three runs in a row (keys typed during a Windows /restart may be lost in 0.2.11; the launcher of #33 replaces that hand-over) (release/0.2.11)
 - release: version 0.2.11 (the changes since 0.2.10 below: the Files tab's roots and fuzzy search, the PDF view, Ctrl+C in the Jobs shell and the Windows PowerShell silence fix, the Windows console submit and test fixes, the tool spinner glyph, the weekly dependency updates, the race fixes; `/revert` is in 0.2.10 already) (release-0.2.11)
+- windows: the config, models, favourites, search and sign-in files are read with delete sharing, so a save that replaces one is not refused while another spidair reads it; the save also retries a busy rename for about a second, with jitter (engine/windows-replace-retry)
 - glyphs: a running call draws its braille spinner in the nerd tier again: a conversation replaced in on a resume or restart (and a subagent run tab, the plan tab) drew the unicode half-block spinner (engine/tool-spinner-glyph)
 - tools: the weekly dependency updates (`engine/tools/dep-update`, a systemd --user timer): compatible updates merge with a change record, majors go to the Board as cards, dependabot keeps alerts only (tools/dep-updates)
 

@@ -79,7 +79,7 @@ fn child(map: &Map<String, Value>, key: &str) -> Map<String, Value> {
 
 /// `models.json` as JSON: a missing file is `{}`; a file that does not parse is an error (never overwritten blind).
 fn read(path: &Path) -> Result<Value> {
-    match std::fs::read_to_string(path) {
+    match spidair_types::open_shared(path).and_then(std::io::read_to_string) {
         Ok(text) => {
             let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
             Ok(root)
@@ -95,6 +95,7 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let _lock = spidair_types::lock_for_write(path)?;
     let tmp = spidair_types::temp_beside(path);
     let written = {
         let mut file = create_private(&tmp)?;
@@ -104,7 +105,7 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = spidair_types::replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -215,6 +216,18 @@ mod tests {
         assert_eq!(subagent(&file, "p", "m"), None);
     }
 
+    /// The text of `path` as a reader sees it while writers replace the file: a rename that another writer's rename
+    /// refuses on Windows is retried, a read that gets a whole file is returned.
+    fn read_whole(path: &Path) -> String {
+        for _ in 0..1000 {
+            if let Ok(text) = spidair_types::open_shared(path).and_then(std::io::read_to_string) {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("{} never read back", path.display());
+    }
+
     #[test]
     fn concurrent_writes_of_one_config_file_all_land() {
         let dir = tempfile::tempdir().unwrap();
@@ -222,11 +235,23 @@ mod tests {
         let write = |t: usize, i: usize| {
             write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
         };
+        let read = || {
+            let text = read_whole(&path);
+            assert!(is_a_write(&text), "{text:?} is not a whole write");
+        };
         std::thread::scope(|s| {
             let write = &write;
+            let read = &read;
+            s.spawn(move || (0..400).for_each(|_| read()));
             for t in 0..8 {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+    }
+
+    /// Whether `text` is one of the `t-i` values the concurrent test writes.
+    fn is_a_write(text: &str) -> bool {
+        text.split_once('-')
+            .is_some_and(|(t, i)| t.parse::<usize>().is_ok() && i.parse::<usize>().is_ok())
     }
 }
