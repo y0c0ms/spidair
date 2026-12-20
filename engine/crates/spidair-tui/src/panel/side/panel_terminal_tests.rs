@@ -188,3 +188,48 @@ fn a_cursor_position_query_is_answered_on_the_shells_input() {
     term.start();
     wait_for_line(&mut term, |line| line == "6");
 }
+
+/// A writer that keeps the bytes the shell is answered with.
+struct Answers(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Answers {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cursor_query_split_across_two_reads_is_answered_once() {
+    // The shell waits for the answer to `ESC [ 6 n` before it goes on (PowerShell does after ctrl+c): a query that a read
+    // cut in two is answered when the next read completes it, and not again after that.
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer: std::sync::Mutex<Box<dyn std::io::Write + Send>> =
+        std::sync::Mutex::new(Box::new(Answers(std::sync::Arc::clone(&answers))));
+    let parser = std::sync::Mutex::new(vt100::Parser::new(
+        std::num::NonZeroU16::new(24).expect("rows"),
+        std::num::NonZeroU16::new(80).expect("columns"),
+        0,
+    ));
+    let mut carry = Vec::new();
+    let got = |answers: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+
+    super::feed(&parser, &writer, b"ab\x1b[", &mut carry);
+    assert_eq!(got(&answers), b"", "the query is not whole yet");
+    super::feed(&parser, &writer, b"6n", &mut carry);
+    assert_eq!(got(&answers), b"\x1b[1;3R", "the split query is answered at the cursor");
+    super::feed(&parser, &writer, b"ok", &mut carry);
+    assert_eq!(got(&answers), b"\x1b[1;3R", "a read after it is not a second answer");
+}

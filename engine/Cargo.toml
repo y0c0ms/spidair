@@ -66,6 +66,9 @@ unicode-normalization = "0.1.25"
 tempfile = "3.27.0"
 # Counts the allocations of a frame in the render bench (dev only; the crate forbids unsafe, so the allocator is this crate's).
 stats_alloc = "0.1.10"
+# Randomised schedules of small in-process protocols (dev only, crates/spidair/src/restart/race.rs): the restart slot is
+# checked and stored from threads that interleave at each lock. AWS, Apache-2.0. SPIDAIR_RACE_SCHEDULES sets the count.
+shuttle = "0.9.12"
 # Property tests (dev only, spidair-testkit::hostile): PROPTEST_CASES raises the default 64 cases per property.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2

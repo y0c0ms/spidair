@@ -1,0 +1,13 @@
+---
+source: crates/spidair-tui/src/panel/side/files/tests.rs
+expression: "screen(&render(&mut v, 40, 9))"
+---
+ 1  session   2  /              + pin
+/  work  spidair-dev  engine  empty
+ search the project   Names   Contents
+[ ] changed only              sort: name
+────────────────────────────────────────
+
+             (empty folder)
+
+enter open · / search · ctrl+p anywhere…

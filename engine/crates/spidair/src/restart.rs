@@ -47,6 +47,8 @@ use crate::ext_screen::Ext;
 
 mod argv;
 mod preflight;
+#[cfg(test)]
+mod race;
 
 use self::argv::{launch_args, restart_env, resume_args};
 pub(crate) use self::preflight::preflight_startup;
@@ -271,7 +273,7 @@ impl Handle {
             return Err(refusal(&blockers));
         }
         if self.lock_pending().is_some() {
-            return Err("restart refused: a restart is already scheduled for the end of this turn".to_owned());
+            return Err(ALREADY_SCHEDULED.to_owned());
         }
         let cfg = agent.config();
         let resumed = resume_of(resume, &cfg.model.provider, &cfg.model.id, cfg.thinking)?;
@@ -294,11 +296,18 @@ impl Handle {
             reason: reason.map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned),
             who,
         };
-        *self.lock_pending() = Some(Pending {
-            candidate: candidate.clone(),
-            meta: meta.clone(),
-            resumed: resumed.clone(),
-        });
+        // The check above ran before the preflight: another request may have stored its restart meanwhile.
+        let stored = store_once(
+            &self.pending,
+            Pending {
+                candidate: candidate.clone(),
+                meta: meta.clone(),
+                resumed: resumed.clone(),
+            },
+        );
+        if !stored {
+            return Err(ALREADY_SCHEDULED.to_owned());
+        }
         // The run ends with this turn's tool results (no request the hand-over would cut off): the hand-over then
         // happens at the run's end, with nothing in flight.
         agent.stop_after_turn();
@@ -317,6 +326,34 @@ impl Handle {
     fn take_pending(&self) -> Option<Pending> {
         self.lock_pending().take()
     }
+}
+
+/// The refusal of a request while another restart of this turn is scheduled.
+const ALREADY_SCHEDULED: &str = "restart refused: a restart is already scheduled for the end of this turn";
+
+/// A slot a value is stored in under its lock. [`store_once`] runs on it; the exploration tests (`restart/race.rs`)
+/// run the same function on a model-checked lock.
+trait Slot<T> {
+    fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R;
+}
+
+impl<T> Slot<T> for Mutex<T> {
+    fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        change(&mut self.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Stores `value` in an empty slot, and says whether it did. The check and the store are one critical section: a request
+/// that found the slot empty before its preflight (which takes seconds) does not overwrite the restart another request
+/// stored meanwhile.
+fn store_once<V>(slot: &impl Slot<Option<V>>, value: V) -> bool {
+    slot.update(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(value);
+        true
+    })
 }
 
 impl Accepted {
@@ -617,22 +654,22 @@ pub(crate) fn hand_over(
             .ok();
             return false;
         }
-        // The extensions' own state, under the commit that wrote it: the new engine restores it only when its
-        // `SPIDAIR_RESTARTED` is that commit, so a later resume of this session does not resurrect away mode.
+        // The extensions' own state, under the commit that wrote it, on every hand-over (an object of the extensions that
+        // have state; away always has one, its off state included). The new engine restores it only when its
+        // `SPIDAIR_RESTARTED` is that commit and no restart marker follows it (see `carried_state_of`), so a state an
+        // earlier restart left in the session is never picked up.
         let carried = host.carried_state();
-        if !carried.as_object().is_none_or(serde_json::Map::is_empty) {
-            let data = json!({"from": pending.meta.from, "extensions": carried});
-            if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
-                ui.send(UiRequest::Notify {
-                    text: format!(
-                        "restart cancelled: the extensions' state could not be saved ({e}); the engine keeps running \
-                         with this session"
-                    ),
-                    level: Level::Error,
-                })
-                .ok();
-                return false;
-            }
+        let data = json!({"from": pending.meta.from, "extensions": carried});
+        if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
+            ui.send(UiRequest::Notify {
+                text: format!(
+                    "restart cancelled: the extensions' state could not be saved ({e}); the engine keeps running \
+                     with this session"
+                ),
+                level: Level::Error,
+            })
+            .ok();
+            return false;
         }
     }
     // The new engine opens the session file itself. This process gives up its hold first, so the new engine does not find
@@ -653,8 +690,8 @@ pub(crate) fn hand_over(
 }
 
 /// Hands the new engine the extensions' state the old one wrote before the hand-over, and records the restart in the
-/// extensions that keep one (away). Only for a restart this process came from: the entry's `from` must be the commit
-/// named by `SPIDAIR_RESTARTED`, so an ordinary start of the session restores nothing.
+/// extensions that keep one (away). Only for a restart this process came from: the state must be the one that restart
+/// wrote (see [`carried_state_of`]), so an ordinary start of the session restores nothing.
 pub(crate) fn restore_carried_state(ext: &Ext, agent: &Agent) {
     let Some(report) = report() else {
         return;
@@ -679,17 +716,25 @@ pub(crate) fn restart_event(report: &Report) -> String {
     }
 }
 
-/// The extensions' state of the [`CARRIED_ENTRY`] the engine built from `from` wrote, if there is one: the last such
-/// entry wins, and an entry of another build (or of the same build after a restart that failed before the `exec`) is
-/// not this restart's and is ignored.
+/// The extensions' state the restart this process came from wrote: the newest [`CARRIED_ENTRY`] of the session, if it is
+/// the newest of the restart entries (no [`ENTRY_TYPE`] marker comes after it) and its `from` is the commit named by
+/// `SPIDAIR_RESTARTED`. The marker of this restart is written by the new engine after this read, so the newest marker is
+/// the one of the restart before: a state older than it was restored by that restart's engine, and a state of another
+/// commit is not this restart's. Anything else restores nothing.
 fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
-    entries.iter().rev().find_map(|entry| match entry {
-        Entry::Custom(custom) if custom.custom_type == CARRIED_ENTRY => {
-            let data = custom.data.as_ref()?;
-            (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from)).then(|| data.get("extensions").cloned())?
+    let newest = entries.iter().rev().find_map(|entry| match entry {
+        Entry::Custom(custom) if custom.custom_type == CARRIED_ENTRY || custom.custom_type == ENTRY_TYPE => {
+            Some(custom)
         }
         _ => None,
-    })
+    })?;
+    if newest.custom_type != CARRIED_ENTRY {
+        return None;
+    }
+    let data = newest.data.as_ref()?;
+    (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from))
+        .then(|| data.get("extensions").cloned())
+        .flatten()
 }
 
 /// Refuses a restart while things run: one line per running job and subagent run.
@@ -1308,11 +1353,11 @@ mod tests {
         assert!(error.contains("no session file"), "{error}");
     }
 
-    /// The session entry the hand-over writes before the `exec`, as the old engine writes it.
-    fn carried_entry(from: &str, away: &Value) -> Entry {
+    /// A session entry of `custom_type` with `data`, as the engine writes it.
+    fn custom_entry(custom_type: &str, data: Value) -> Entry {
         Entry::Custom(spidair_session::CustomEntry {
-            custom_type: CARRIED_ENTRY.to_owned(),
-            data: Some(json!({"from": from, "extensions": {"away": away}})),
+            custom_type: custom_type.to_owned(),
+            data: Some(data),
             id: "entry".to_owned(),
             parent_id: None,
             timestamp: String::new(),
@@ -1320,47 +1365,62 @@ mod tests {
         })
     }
 
-    fn a_message_entry() -> Entry {
-        Entry::Custom(spidair_session::CustomEntry {
-            custom_type: "engine_restart".to_owned(),
-            data: Some(json!({"from": "aaaa"})),
-            id: "other".to_owned(),
-            parent_id: None,
-            timestamp: String::new(),
-            extra: spidair_types::Extra::new(),
-        })
+    /// The session entry the hand-over writes before the `exec`, as the old engine writes it.
+    fn carried_entry(from: &str, away: &Value) -> Entry {
+        custom_entry(CARRIED_ENTRY, json!({"from": from, "extensions": {"away": away}}))
+    }
+
+    /// The `engine_restart` marker the new engine writes once it is up (`after_restart`).
+    fn marker_entry(from: &str) -> Entry {
+        custom_entry(ENTRY_TYPE, json!({"from": from}))
     }
 
     #[test]
     fn the_carried_state_is_restored_only_by_the_restart_that_wrote_it() {
-        let entries = vec![
-            a_message_entry(),
-            carried_entry("aaaa", &json!({"since": 1.0})),
-            carried_entry("cccc", &json!({"since": 3.0})),
-        ];
-        // The restart this process came from: `SPIDAIR_RESTARTED` is the commit that wrote the entry.
         assert_eq!(
-            carried_state_of(&entries, "aaaa"),
+            carried_state_of(
+                &[marker_entry("zzzz"), carried_entry("aaaa", &json!({"since": 1.0}))],
+                "aaaa"
+            ),
             Some(json!({"away": {"since": 1.0}})),
-            "the last entry of that build wins"
+            "the state written after the last marker is this restart's"
         );
         assert_eq!(
-            carried_state_of(&entries, "bbbb"),
+            carried_state_of(&[carried_entry("aaaa", &json!({"since": 1.0}))], "bbbb"),
             None,
             "an entry of another build is not this restart's"
         );
         assert_eq!(carried_state_of(&[], "aaaa"), None);
         assert_eq!(
-            carried_state_of(&[a_message_entry()], "aaaa"),
+            carried_state_of(&[marker_entry("aaaa")], "aaaa"),
             None,
-            "the restart's own entry carries no extension state"
+            "a marker alone carries no extension state"
         );
-        // A later entry of this build wins over an earlier one: two restarts of the same build in a row.
-        let twice = vec![
-            carried_entry("aaaa", &json!({"since": 1.0})),
-            carried_entry("aaaa", &json!({"since": 2.0})),
+    }
+
+    /// A state older than the newest marker belongs to an earlier restart, which its own engine restored. A restart that
+    /// wrote no state (an engine from before the state was always written) must not bring that one back: away turned
+    /// off since would be on again.
+    #[test]
+    fn a_state_older_than_the_last_restart_marker_restores_nothing() {
+        let entries = vec![
+            carried_entry("aaaa", &json!({"awayOff": false, "since": 1.0})),
+            marker_entry("aaaa"),
+            custom_entry("message", json!({})),
         ];
-        assert_eq!(carried_state_of(&twice, "aaaa"), Some(json!({"away": {"since": 2.0}})));
+        assert_eq!(
+            carried_state_of(&entries, "aaaa"),
+            None,
+            "the on state of the earlier restart is not restored by a later one"
+        );
+        // The same state with no marker after it is this restart's, and a later state of this build replaces it.
+        let mut written = entries[..1].to_vec();
+        written.push(carried_entry("aaaa", &json!({"awayOff": true})));
+        assert_eq!(
+            carried_state_of(&written, "aaaa"),
+            Some(json!({"away": {"awayOff": true}})),
+            "the newest state wins"
+        );
     }
 
     #[test]
@@ -1370,6 +1430,132 @@ mod tests {
             custom.data = Some(json!({"from": "aaaa"}));
         }
         assert_eq!(carried_state_of(&[entry], "aaaa"), None);
+    }
+
+    /// The hand-over of the engine `host` (the one running now) into `candidate`: it writes the restart's state, then
+    /// the `exec` (the new engine is the caller's next step).
+    #[cfg(unix)]
+    fn hand_over_into(
+        handle: &Arc<Handle>,
+        ui: &UnboundedSender<UiRequest>,
+        shared: &SharedSession,
+        approver: &Approver,
+        host: &ExtHost,
+        candidate: &Path,
+    ) {
+        handle.request(candidate.to_str(), None, false, Who::Agent).unwrap();
+        assert!(
+            hand_over(handle, ui, Some(shared), approver, host),
+            "the restart hands over"
+        );
+    }
+
+    /// The new engine's marker, written once it is up: after it restored the state (`after_restart` runs during the
+    /// session's setup, after `restore_carried_state`).
+    #[cfg(unix)]
+    fn new_engine_starts(shared: &SharedSession) {
+        lock(shared)
+            .append_custom(ENTRY_TYPE, Some(json!({"from": crate::build_identity::build_commit()})))
+            .unwrap();
+    }
+
+    /// What the new engine restores into `host` from the session, as `restore_carried_state` reads it.
+    #[cfg(unix)]
+    fn restore_into(shared: &SharedSession, host: &ExtHost, from: &str) {
+        let entries = lock(shared).path_entries().unwrap_or_default();
+        if let Some(state) = carried_state_of(&entries, from) {
+            host.restore_state(&state);
+        }
+    }
+
+    /// A hand-over writes its state entry even when no extension has state: the entry is then the restart's own, and an
+    /// older state of the session is never the one the new engine reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_hand_over_writes_its_state_entry_even_when_no_extension_has_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = script(dir.path(), "empty-state-spidair", "echo 'spidair 0.2.0 (0e00)'; exit 0");
+        let (handle, shared) = attached(dir.path());
+        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        let host = ExtHost::new(Arc::new(Allow), &["away".to_owned()], Vec::new());
+        hand_over_into(&handle, &ui, &shared, &approver, &host, &candidate);
+        let entries = lock(&shared).path_entries().unwrap();
+        assert_eq!(
+            carried_state_of(&entries, crate::build_identity::build_commit()),
+            Some(json!({})),
+            "the restart wrote its (empty) state"
+        );
+    }
+
+    /// Away is on across a restart: the new engine restores it with the same `since`.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_with_away_on_restores_it_in_the_new_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = script(dir.path(), "away-on-spidair", "echo 'spidair 0.2.0 (a0a0)'; exit 0");
+        let (handle, shared) = attached(dir.path());
+        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        let old = ExtHost::new(Arc::new(Allow), &[], Vec::new());
+        old.command("afk", "");
+        let since = old.carried_state()["away"]["since"].clone();
+        hand_over_into(&handle, &ui, &shared, &approver, &old, &candidate);
+        let new = ExtHost::new(Arc::new(Allow), &[], Vec::new());
+        restore_into(&shared, &new, crate::build_identity::build_commit());
+        assert_eq!(
+            new.carried_state()["away"]["awayOff"],
+            json!(false),
+            "away is on in the new engine"
+        );
+        assert_eq!(new.carried_state()["away"]["since"], since, "the same since");
+    }
+
+    /// The regression: away on, the operator turns it off by typing and the agent has the report; the next restart writes
+    /// that off state, so the engine after it stays off. Before the fix the restart after the turn-off wrote nothing (the
+    /// off state was empty), and the `engine_restart_state` of the earlier restart, away on, was restored instead.
+    #[cfg(unix)]
+    #[test]
+    fn an_away_turned_off_by_the_operator_stays_off_across_a_later_restart() {
+        use spidair_ext::event::EventName;
+        let dir = tempfile::tempdir().unwrap();
+        let first_candidate = script(dir.path(), "away-off-first", "echo 'spidair 0.2.0 (0f01)'; exit 0");
+        let second_candidate = script(dir.path(), "away-off-second", "echo 'spidair 0.2.0 (0f02)'; exit 0");
+        let (handle, shared) = attached(dir.path());
+        let (ui, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        let build = crate::build_identity::build_commit();
+
+        // The first restart: away is on.
+        let first = ExtHost::new(Arc::new(Allow), &[], Vec::new());
+        first.command("afk", "");
+        hand_over_into(&handle, &ui, &shared, &approver, &first, &first_candidate);
+
+        // The new engine has away on; the operator is back and types, so away is off and the report reaches the agent.
+        let second = ExtHost::new(Arc::new(Allow), &[], Vec::new());
+        restore_into(&shared, &second, build);
+        new_engine_starts(&shared);
+        assert_eq!(second.carried_state()["away"]["awayOff"], json!(false));
+        second.emit(EventName::Input, json!({"text": "back", "source": "interactive"}));
+        let report = second.carried_state()["away"]["reportNotice"]
+            .as_str()
+            .expect("the report waits for the agent")
+            .to_owned();
+        second.emit(
+            EventName::MessageEnd,
+            json!({"message": {"role": "custom", "customType": "system_notice", "content": report}}),
+        );
+        assert_eq!(second.carried_state()["away"]["awayOff"], json!(true));
+
+        // The second restart, with away off: the engine after it restores off, not the on state of the first restart.
+        hand_over_into(&handle, &ui, &shared, &approver, &second, &second_candidate);
+        let third = ExtHost::new(Arc::new(Allow), &[], Vec::new());
+        restore_into(&shared, &third, build);
+        assert_eq!(
+            third.carried_state()["away"]["awayOff"],
+            json!(true),
+            "away stays off across the restart"
+        );
     }
 
     #[cfg(unix)]
@@ -1487,6 +1673,32 @@ mod tests {
         let (handle, _shared) = attached(dir.path());
         let accepted = handle.request(candidate.to_str(), None, true, Who::Agent).unwrap();
         assert!(accepted.tool_text(true).contains("force was set"));
+    }
+
+    /// Two requests race through their preflights (each takes half a second): the production `request`, not the model.
+    /// One is scheduled and the other is refused; the scheduled one is the one handed over.
+    #[cfg(unix)]
+    #[test]
+    fn two_restart_requests_racing_through_their_preflights_schedule_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = script(dir.path(), "race-a", "sleep 0.5; echo 'spidair 0.2.0 (aaaa)'; exit 0");
+        let second = script(dir.path(), "race-b", "sleep 0.5; echo 'spidair 0.2.0 (bbbb)'; exit 0");
+        let (handle, _shared) = attached(dir.path());
+        let mut requests = Vec::new();
+        for candidate in [first, second] {
+            let handle = Arc::clone(&handle);
+            requests.push(std::thread::spawn(move || {
+                handle
+                    .request(candidate.to_str(), None, false, Who::Agent)
+                    .map(|a| a.meta.to)
+            }));
+        }
+        let answers: Vec<_> = requests.into_iter().map(|r| r.join().unwrap()).collect();
+        let scheduled: Vec<&String> = answers.iter().filter_map(|a| a.as_ref().ok()).collect();
+        assert_eq!(scheduled.len(), 1, "one restart is scheduled: {answers:?}");
+        let pending = handle.take_pending().expect("the scheduled restart");
+        assert_eq!(&pending.meta.to, scheduled[0], "the hand-over is the scheduled restart");
+        assert!(handle.take_pending().is_none(), "handed over once");
     }
 
     #[cfg(unix)]

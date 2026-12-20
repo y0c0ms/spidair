@@ -21,6 +21,8 @@ mod glyph_tier_tests;
 mod inbox;
 mod input;
 mod jobs;
+#[cfg(test)]
+mod jobs_shell_tests;
 mod main_views;
 mod messages;
 mod notes;

@@ -391,6 +391,11 @@ pub trait SideView: Any {
     fn takes_alt_digits(&self) -> bool {
         false
     }
+    /// Whether the view has the keys for `ctrl+c` and `ctrl+d` (a focused terminal sends them to its program): the app's
+    /// Ctrl+C double press (quit) then does not run while the view has the focus. `false` by default.
+    fn takes_quit_keys(&self) -> bool {
+        false
+    }
     /// Whether a text field of the view has the keys (a filter row, a name being typed, a picker's query): a `/` is then
     /// typed text. `false` by default.
     fn takes_text(&self) -> bool {
@@ -597,6 +602,17 @@ impl SidePanel {
         self.expand_on_ask();
         // Choosing a tab hands it the keys: its own letters (`n` in Notes, `/` in Files, `space` in Git) must reach
         // the view, not the prompt. Esc (or alt+0) gives them back — and the tab stays on screen, empty or not.
+        self.focused = true;
+        self.select_index(index)
+    }
+
+    /// Shows the view `id` and gives the column the keys, as `alt+N` does (the column expands if it was collapsed).
+    /// False when no view has that id.
+    pub fn focus_view(&mut self, id: &str) -> bool {
+        let Some(index) = self.views.iter().position(|v| v.id() == id) else {
+            return false;
+        };
+        self.expand_on_ask();
         self.focused = true;
         self.select_index(index)
     }
@@ -1152,6 +1168,11 @@ impl SidePanel {
     #[must_use]
     pub fn modal(&self) -> bool {
         self.focused && self.views.get(self.current).is_some_and(|v| v.modal())
+    }
+
+    /// Whether the focused view has the keys for `ctrl+c` and `ctrl+d` (see [`SideView::takes_quit_keys`]).
+    pub fn takes_quit_keys(&self) -> bool {
+        self.focused && self.views.get(self.current).is_some_and(|v| v.takes_quit_keys())
     }
 
     /// The current view's box ([`ViewOverlay`]) to draw over the whole screen; `None` while the rail shows (there is
