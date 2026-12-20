@@ -66,7 +66,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use self::approval::{ApprovalId, approval_bridge};
 use self::dialogs::Reply;
-pub use self::messages::{AppCommand, Handover, UiRequest};
+pub use self::messages::{AppCommand, HANDOVER_EXIT_CODE, Handover, LAUNCHER_HANDOVER_ENV, UiRequest, ready_marker};
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;

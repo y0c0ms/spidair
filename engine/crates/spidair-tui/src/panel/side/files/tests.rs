@@ -144,18 +144,22 @@ fn a_listing_that_lands_while_the_view_is_not_drawn_ends_the_loading_state() {
     let mut view = FilesView::local(dir.path().to_path_buf(), EditBaselines::default());
     assert!(SideView::loading(&view), "the first read is in flight");
     assert!(
-        view.next_deadline(Instant::now()).is_some(),
+        view.next_deadline(Instant::now(), true).is_some(),
         "a read in flight asks for a tick"
     );
     let until = Instant::now() + Duration::from_secs(10);
     let mut changed = false;
     while SideView::loading(&view) && Instant::now() < until {
-        changed |= view.tick(Instant::now());
+        changed |= view.tick(Instant::now(), true);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!SideView::loading(&view), "the listing landed without a render");
     assert!(changed, "the tick reported the change, so the rail is drawn again");
-    assert_eq!(view.next_deadline(Instant::now()), None, "nothing in flight, no tick");
+    assert_eq!(
+        view.next_deadline(Instant::now(), true),
+        None,
+        "nothing in flight, no tick"
+    );
 }
 
 #[test]
@@ -1184,4 +1188,28 @@ fn the_search_field_shows_its_placeholder_until_it_is_typed_in() {
         "the focused field is framed with the query: {:?}",
         row(&buf, 2)
     );
+}
+
+/// A view hidden for ten minutes drops its project index (the largest thing it keeps); a shown one keeps it, and the
+/// next search walks the project again. The deadline of the drop is the one wake a hidden view asks for.
+#[test]
+fn a_view_hidden_for_ten_minutes_drops_its_project_index() {
+    let dir = tree(&[("a.txt", "x")]);
+    let mut view = view_at(dir.path(), Vec::new());
+    let t0 = Instant::now();
+    view.index.entries = vec![fuzzy::Entry::new("a.txt".to_owned(), false)];
+    view.tick(t0, false);
+    view.tick(t0 + Duration::from_mins(9), false);
+    assert_eq!(view.index.entries.len(), 1, "hidden for nine minutes: the index stays");
+    assert_eq!(view.next_deadline(t0, false), Some(t0 + Duration::from_mins(10)));
+    view.tick(t0 + Duration::from_mins(10), false);
+    assert!(
+        view.index.entries.is_empty(),
+        "hidden for ten minutes: the index is dropped"
+    );
+    assert_eq!(view.next_deadline(t0 + Duration::from_mins(10), false), None);
+    view.index.entries = vec![fuzzy::Entry::new("a.txt".to_owned(), false)];
+    view.tick(t0 + Duration::from_mins(11), true);
+    view.tick(t0 + Duration::from_mins(30), true);
+    assert_eq!(view.index.entries.len(), 1, "shown: the index is kept");
 }
