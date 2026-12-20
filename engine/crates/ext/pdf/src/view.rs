@@ -46,6 +46,9 @@ const MAX_SEND_HEIGHT_PX: u32 = 8000;
 const MAX_COUNT_DIGITS: usize = 5;
 /// How long a page that is still being drawn waits before the screen is drawn again.
 const REDRAW: Duration = Duration::from_millis(16);
+/// How long the tab may stay hidden before its page images are freed. The pages render again when it is shown; the
+/// document stays open (see [`PdfView::tick_shown`]).
+const FREE_HIDDEN_AFTER: Duration = Duration::from_mins(10);
 /// How often the open file is checked for a change (live reload).
 const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The key line in highlight mode with nothing selected.
@@ -148,6 +151,8 @@ pub struct PdfView {
     images: BTreeMap<usize, (PageKey, ImageView)>,
     /// The keys of the renders asked for and not yet back, by page.
     asked: BTreeMap<usize, PageKey>,
+    /// When the tab was last seen hidden, while it is hidden (see [`FREE_HIDDEN_AFTER`]).
+    hidden_since: Option<Instant>,
     /// Kitty escapes for images that left the screen, to write with the next frame.
     kitty_out: Vec<u8>,
     images_mode: ImageMode,
@@ -218,6 +223,7 @@ impl PdfView {
             count: String::new(),
             images: BTreeMap::new(),
             asked: BTreeMap::new(),
+            hidden_since: None,
             kitty_out: Vec::new(),
             images_mode: ImageMode::Auto,
             caps: Caps::default(),
@@ -425,6 +431,21 @@ impl PdfView {
         view.hide();
         if let Some(bytes) = view.take_pending_write() {
             self.kitty_out.extend_from_slice(&bytes);
+        }
+    }
+
+    /// Frees the page images once the tab has been hidden for [`FREE_HIDDEN_AFTER`]: the terminal's copies go and the
+    /// renders asked for are forgotten, so the visible pages render again when the tab is shown. The document and its
+    /// page sizes stay. A shown tab forgets the time it was hidden at.
+    fn free_when_hidden(&mut self, now: Instant, shown: bool) {
+        if shown {
+            self.hidden_since = None;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= FREE_HIDDEN_AFTER && !self.images.is_empty() {
+            self.retire_all();
+            self.asked.clear();
         }
     }
 
@@ -1352,11 +1373,15 @@ impl SideView for PdfView {
             changed = true;
         }
         changed |= self.check_file(now);
+        self.free_when_hidden(now, shown);
         changed || (shown && self.decoding())
     }
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
-        (shown && self.decoding()).then(|| now + REDRAW)
+        let decoding = (shown && self.decoding()).then(|| now + REDRAW);
+        let freed = (!shown && !self.images.is_empty())
+            .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
+        [decoding, freed].into_iter().flatten().min()
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
@@ -1687,6 +1712,31 @@ mod tests {
         let mut view = PdfView::new();
         let rows = draw(&mut view, 50, 6);
         assert!(rows[1].contains("open a PDF from the Files tab"), "{:?}", rows[1]);
+    }
+
+    /// A hidden tab frees its page images after ten minutes and keeps its document; a shown tab keeps them.
+    #[test]
+    fn a_hidden_pdf_tab_frees_its_page_images_after_ten_minutes() {
+        let mut view = with_pages(3);
+        let t0 = Instant::now();
+        let page = PageKey {
+            generation: 0,
+            page: 0,
+            zoom: 100,
+            pan: 0,
+            cols: 80,
+            ink: 0,
+        };
+        let image = view.new_view();
+        view.images.insert(0, (page, image));
+        view.tick_shown(t0, false);
+        view.tick_shown(t0 + Duration::from_mins(9), false);
+        assert_eq!(view.images.len(), 1, "hidden for nine minutes: the page stays");
+        assert_eq!(view.deadline_shown(t0, false), Some(t0 + Duration::from_mins(10)));
+        view.tick_shown(t0 + Duration::from_mins(10), false);
+        assert!(view.images.is_empty(), "hidden for ten minutes: the page is freed");
+        assert_eq!(view.pages.len(), 3, "the document stays open");
+        assert_eq!(view.deadline_shown(t0 + Duration::from_mins(10), false), None);
     }
 }
 

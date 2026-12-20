@@ -29,6 +29,7 @@ pub mod panel_host;
 pub mod rewind;
 pub mod todo;
 pub mod tools;
+pub mod voice_answer;
 pub mod welcome_recent;
 
 mod app;
