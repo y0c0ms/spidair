@@ -442,9 +442,7 @@ pub(crate) fn save(
         unknown,
     };
     let target = index_path(path);
-    let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = spidair_types::temp_beside(&target);
     let result = serde_json::to_vec(&idx)
         .map_err(std::io::Error::from)
         .and_then(|bytes| fs::write(&tmp, bytes))
@@ -657,6 +655,30 @@ mod tests {
             vec![kept],
             "a record at the covered offset is a partial line"
         );
+    }
+
+    #[test]
+    fn a_save_never_writes_the_temp_name_another_writer_may_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
+        let header: SessionHeader = serde_json::from_value(json!({
+            "type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/work"
+        }))
+        .unwrap();
+        // Another engine's save of this session, in progress: its temp file holds bytes the saver must not touch.
+        let mut other = index_path(&path).into_os_string();
+        other.push(".tmp");
+        let other = PathBuf::from(other);
+        fs::write(&other, b"another writer's partial index").unwrap();
+        save(&path, &header, &[], 0, 0, 0).unwrap();
+        assert_eq!(
+            fs::read(&other).unwrap(),
+            b"another writer's partial index",
+            "the other writer's temp file is left as it was"
+        );
+        let saved: IndexFile = serde_json::from_slice(&fs::read(index_path(&path)).unwrap()).unwrap();
+        assert_eq!(saved.covered, 0);
     }
 
     #[cfg(windows)]

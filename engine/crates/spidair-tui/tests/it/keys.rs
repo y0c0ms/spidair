@@ -18,11 +18,6 @@ fn defaults_are_pis_keys() {
         (key(KeyCode::Esc, KeyModifiers::NONE), Action::Interrupt),
         (key(KeyCode::Char('c'), CTRL), Action::Clear),
         (key(KeyCode::Char('d'), CTRL), Action::Exit),
-        (key(KeyCode::Char('p'), CTRL), Action::CycleForward),
-        (
-            key(KeyCode::Char('P'), CTRL | KeyModifiers::SHIFT),
-            Action::CycleBackward,
-        ),
         (key(KeyCode::Char('l'), CTRL), Action::SelectModel),
         (key(KeyCode::Char('o'), CTRL), Action::ToolsExpand),
         (key(KeyCode::Char('t'), CTRL), Action::ThinkingToggle),

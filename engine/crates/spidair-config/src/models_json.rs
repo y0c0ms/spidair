@@ -95,9 +95,7 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
+    let tmp = spidair_types::temp_beside(path);
     let written = {
         let mut file = create_private(&tmp)?;
         file.write_all(text.as_bytes())
@@ -215,5 +213,20 @@ mod tests {
         assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
         assert_eq!(subagent(&file, "p", "m"), None);
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_config_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let write = |t: usize, i: usize| {
+            write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

@@ -319,16 +319,15 @@ impl PortedExt {
     }
 
     /// The away state the engine carries into the new build when it restarts itself (`Extension::carried_state`): away
-    /// on, since when, the events of the "while you were away" report, and the watchdog's counters. `None` while away
-    /// is off: there is nothing to keep then. The JSON is camelCase and every field is optional on the way back in, so
-    /// the two builds of a restart may differ.
+    /// on, since when, the events of the "while you were away" report, and the watchdog's counters. While away is off the
+    /// state says so (`awayOff`), with the report the agent has not had yet: a restart always carries an off state, so an
+    /// older "on" in the session can never be picked up. The JSON is camelCase and every field is optional on the way
+    /// back in, so the two builds of a restart may differ.
     pub fn carried_state(&self) -> Option<Value> {
         let Some(st) = self.st.as_ref().filter(|s| s.active) else {
-            // Away is off: nothing of the run is kept, but a report the agent has not had yet must still reach it.
-            let report_notice = self.report_notice.clone()?;
             let state = Snapshot {
                 away_off: true,
-                report_notice: Some(report_notice),
+                report_notice: self.report_notice.clone(),
                 ..Snapshot::default()
             };
             return serde_json::to_value(state).ok();

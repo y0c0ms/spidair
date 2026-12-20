@@ -217,15 +217,51 @@ fn shell_script<'a>(cmd: &Cmd<'a>) -> Option<&'a str> {
     None
 }
 
-/// A shell that reads its script from stdin: `bash`, `sh -s` (no `-c`, no script file).
+/// A shell that reads its script from stdin: `bash`, `sh -s` (no `-c`, no script file). `-s` reads the script from stdin
+/// even when operands follow it: they are the script's arguments (`bash -s arg`).
 fn reads_stdin(cmd: &Cmd<'_>) -> bool {
-    SHELLS.contains(&cmd.head) && cmd.args.iter().all(|a| a.starts_with(['-', '+'])) && shell_script(cmd).is_none()
+    let options: Vec<&String> = cmd.args.iter().take_while(|a| a.starts_with(['-', '+'])).collect();
+    SHELLS.contains(&cmd.head)
+        && shell_script(cmd).is_none()
+        && (options.len() == cmd.args.len() || short(&options, 's'))
 }
 
 /// Interpreters whose arguments may hold code (`python -c`, `node -e`, `perl -e`, `ruby -e`, `deno eval`).
 fn is_interpreter(head: &str) -> bool {
     let name = head.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     ["python", "py", "node", "nodejs", "perl", "ruby", "deno", "php"].contains(&name)
+}
+
+/// The last name of a call that runs its argument as a command (`os.system`, `subprocess.run`, `child_process.execSync`).
+const RUNNERS: [&str; 15] = [
+    "system",
+    "popen",
+    "exec",
+    "execSync",
+    "execFile",
+    "execFileSync",
+    "spawn",
+    "spawnSync",
+    "Popen",
+    "run",
+    "call",
+    "check_call",
+    "check_output",
+    "getoutput",
+    "getstatusoutput",
+];
+
+/// True when the code before a quoted string ends with a call to one of [`RUNNERS`]: `os.system(` or `subprocess.run([`.
+fn runs_command(before: &str) -> bool {
+    let Some(open) = before.trim_end().trim_end_matches('[').trim_end().strip_suffix('(') else {
+        return false;
+    };
+    let callee = open
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .next()
+        .unwrap_or_default();
+    let last = callee.rsplit('.').next().unwrap_or_default();
+    RUNNERS.contains(&last)
 }
 
 /// Walks a command line. After a `cd` the directory is only known at run time.
@@ -323,13 +359,16 @@ impl Shell<'_> {
 
     /// Checks the quoted strings in interpreter code (`os.system('rm -rf /')`) as shell commands. A quoted string holds
     /// a value, though: `print('set')` and `print({'env': 1})` print a string and a dict, and no rule may read the words
-    /// of one as the command the operator wrote (see `secret::stage`).
+    /// of one as the command the operator wrote (see `secret::stage`). A string passed to a call that runs a command
+    /// (see [`runs_command`]) is such a command, and is checked as one.
     fn interpreter(&mut self, code: &str, depth: usize) -> Check {
         let mut rest = code;
         while let Some(start) = rest.find(['\'', '"', '`']) {
             let end = rest[start + 1..].find(&rest[start..=start]);
             let Some(len) = end else { return Ok(()) };
-            match self.command(&rest[start + 1..start + 1 + len], depth + 1, true) {
+            let before = &code[..code.len() - rest.len() + start];
+            let literal = !runs_command(before);
+            match self.command(&rest[start + 1..start + 1 + len], depth + 1, literal) {
                 Err(blocked) if blocked.rule != "shell.unparsed" => return Err(blocked),
                 _ => rest = &rest[start + 2 + len..],
             }

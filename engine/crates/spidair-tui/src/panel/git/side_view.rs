@@ -11,14 +11,9 @@ use super::{DOUBLE_CLICK, GitView, Row};
 use crate::panel::side::{KeyHelp, RenderCtx, SideView, ViewIcon, ViewOverlay, ViewRequest};
 use crate::panel::wheel::Wheel;
 
-/// The keys the changes list answers (the default pane). `esc` comes first, as the panel's hint puts the way back first; it
-/// is not taken here: the panel gives it back to the prompt. `enter`, `g` and `/` follow it, so a narrow foot still
-/// shows them.
+/// The keys the changes list answers (the default pane). Its `esc` is not listed: the panel's foot names the way back to
+/// the prompt first (`esc back to prompt`). `enter`, `g` and `/` come next, so a narrow foot still shows them.
 const CHANGES_KEYS: &[KeyHelp] = &[
-    KeyHelp {
-        key: "esc",
-        action: "back",
-    },
     KeyHelp {
         key: "enter",
         action: "open",

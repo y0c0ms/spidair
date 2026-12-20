@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, user_texts};
+use crate::support::session::holds_entry;
 
 /// How long the restart (preflight, exec, the new engine's first frame) may take.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -108,7 +109,7 @@ fn the_operator_restarts_into_a_second_build_and_the_session_continues() {
     );
     let after = std::fs::read_to_string(&session).unwrap();
     assert!(
-        after.contains("\"engine_restart\""),
+        holds_entry(&after, "engine_restart"),
         "the new engine writes the restart entry:\n{after}"
     );
     assert!(after.contains("first answer"), "the conversation carried over");
@@ -161,7 +162,7 @@ fn the_agent_restarts_the_engine_and_the_run_continues() {
     let session = only_session(&h);
     let text = std::fs::read_to_string(&session).unwrap();
     assert!(
-        text.contains("\"engine_restart\""),
+        holds_entry(&text, "engine_restart"),
         "the new engine writes the restart entry:\n{text}"
     );
     // The tool's result was saved before the hand-over: the new engine resumes a session that has it.
@@ -396,11 +397,9 @@ fn the_restart_check_shows_its_status_at_once_and_keeps_the_keys_typed_meanwhile
         "no answer comes before the refusal: the key waited:\n{}",
         term.screen()
     );
-    assert!(
-        !term.screen().contains("checking the new build"),
-        "the status line is removed when the check ends:\n{}",
-        term.screen()
-    );
+    // The status line is removed after the refusal is sent (the check task ends on its own): the line is waited for, not
+    // read at the moment the refusal shows, which a loaded runner draws first.
+    term.wait_until_gone("checking the new build");
     // The key the old engine kept is now read: it is the prompt the mock answers last.
     term.wait_for("after the refusal");
     term.quit();

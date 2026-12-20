@@ -963,6 +963,10 @@ impl SideView for JobsView {
         self.shell_focus == shell::ShellFocus::Focused
     }
 
+    fn takes_quit_keys(&self) -> bool {
+        self.shell_focus == shell::ShellFocus::Focused
+    }
+
     fn modal(&self) -> bool {
         self.shell_focus == shell::ShellFocus::Focused
     }

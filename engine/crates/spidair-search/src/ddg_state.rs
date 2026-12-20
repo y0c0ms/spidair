@@ -136,7 +136,7 @@ fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     // The pid keeps two processes from writing the same temp file.
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let tmp = spidair_types::temp_beside(path);
     let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -324,5 +324,20 @@ mod tests {
         assert_eq!(st.admit(T0), Some(Duration::from_secs(10)));
         // The next slot is 20 s after T0: 15 s from 5 s after T0, which is exactly the longest wait.
         assert_eq!(st.admit(T0 + 5 * SEC), Some(Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_state_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("duckduckgo-cooldown.json");
+        let write = |_: usize, _: usize| {
+            write_atomic(&path, &State::default()).expect("a concurrent save");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

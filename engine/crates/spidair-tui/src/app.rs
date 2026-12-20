@@ -21,6 +21,8 @@ mod glyph_tier_tests;
 mod inbox;
 mod input;
 mod jobs;
+#[cfg(test)]
+mod jobs_shell_tests;
 mod main_views;
 mod messages;
 mod notes;
@@ -464,6 +466,10 @@ impl App {
         self.prompt.set_icons(mode);
         self.footer.set_icon_mode(mode);
         self.transcript.set_icon_mode(mode);
+        self.set_run_icon_mode(mode);
+        if let Some(plan) = self.plan_view.as_mut() {
+            plan.transcript.set_icon_mode(mode);
+        }
         self.side.set_icon_mode(mode);
         if let Some(browser) = self.side.view_mut::<BrowserSide>() {
             browser.set_icon_mode(mode);
@@ -924,6 +930,9 @@ impl App {
             .unwrap_or_default();
         out.extend(self.diagram_kitty_write().unwrap_or_default());
         out.extend(self.git_graph_write().unwrap_or_default());
+        for view in self.side.views_mut() {
+            out.extend(view.take_kitty_write().unwrap_or_default());
+        }
         (!out.is_empty()).then_some(out)
     }
 }

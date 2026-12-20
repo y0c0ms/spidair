@@ -587,9 +587,7 @@ fn write_record(dir: &Path, record: &Record) -> Result<()> {
 /// Writes `bytes` to `path` through a temp file renamed over it (see [`replace_file`]): a crash or a power cut leaves
 /// the old file or the new one, never a part of either.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = spidair_types::temp_beside(path);
     let written = std::fs::write(&tmp, bytes).and_then(|()| replace_file(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1379,5 +1377,20 @@ mod tests {
         let (_d, r) = reg();
         add(&r, None, "live");
         assert!(render(&r.snapshot()).ends_with(" live queued 0t 0 tools 0 0s\n"));
+    }
+
+    #[test]
+    fn concurrent_record_writes_to_one_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let write = |t: usize, i: usize| {
+            write_atomic(&path, format!("{t}-{i}").as_bytes()).expect("a concurrent write");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

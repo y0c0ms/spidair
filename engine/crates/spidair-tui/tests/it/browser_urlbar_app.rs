@@ -542,7 +542,7 @@ fn typing_with_the_files_tab_selected_still_filters_it() {
     sent(&mut f);
     key(&mut f.app, KeyCode::Char('3'), KeyModifiers::ALT);
     assert_eq!(f.app.side().current_id(), Some("files"));
-    key(&mut f.app, KeyCode::Char('p'), KeyModifiers::NONE);
+    key(&mut f.app, KeyCode::Char('l'), KeyModifiers::CONTROL);
     type_text(&mut f.app, "abc");
     assert!(!url_focused(&f.app), "the URL row is not the Files tab's");
     assert_eq!(f.app.editor_mut().text(), "", "the path row took the letters");

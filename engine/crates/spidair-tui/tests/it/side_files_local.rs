@@ -373,10 +373,7 @@ fn an_empty_folder_says_so_in_both_modes() {
     let screen = view_screen(&mut local, "(empty folder)");
     assert!(screen.contains("(empty folder)"), "{screen}");
     assert_eq!(local.meta(), "0 entries", "the header counts none");
-    assert!(
-        screen.contains("name"),
-        "the path bar and the search chip stay: {screen}"
-    );
+    assert!(screen.contains("search"), "the search field stays: {screen}");
 
     let mut git_view = FilesView::new(dir.path().to_path_buf(), Baseline::default());
     let screen = view_screen(&mut git_view, "(empty folder)");

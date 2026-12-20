@@ -38,20 +38,24 @@ fn read_namespace(agent_dir: &Path) -> Option<Map<String, Value>> {
     }
 }
 
-/// The saved layout under `agent_dir`. A missing file, or a key that is not a bool (or a string), reads as the default
-/// (expanded, no tab).
+/// The saved layout under `agent_dir`. A missing file reads as a first launch, and so does a collapsed state that is
+/// missing or not a bool, the saved tab included.
 pub(crate) fn read_layout(agent_dir: &Path) -> SideLayout {
+    // Start on the icon rail. The rail shows which tabs exist and takes one click (or Alt+4/5/6) to open; an expanded
+    // column on an empty Agents view drew nothing at all, which read as "the panel is broken".
+    let first_launch = SideLayout {
+        collapsed: true,
+        tab: None,
+    };
     let Some(ns) = read_namespace(agent_dir) else {
-        // Nothing saved yet: start on the icon rail. The rail shows which tabs exist and takes one click (or Alt+4/5/6)
-        // to open; an expanded column on an empty Agents view drew nothing at all, which read as "the panel is broken".
-        return SideLayout {
-            collapsed: true,
-            tab: None,
-        };
+        return first_launch;
+    };
+    // A missing or bad collapsed state is a first launch, not a column that may draw nothing.
+    let Some(collapsed) = ns.get(COLLAPSED_KEY).and_then(Value::as_bool) else {
+        return first_launch;
     };
     SideLayout {
-        // A missing or bad value behaves like a first launch: the rail, not a column that may draw nothing.
-        collapsed: ns.get(COLLAPSED_KEY).and_then(Value::as_bool).unwrap_or(true),
+        collapsed,
         tab: ns.get(TAB_KEY).and_then(Value::as_str).map(str::to_owned),
     }
 }
@@ -186,6 +190,24 @@ mod tests {
             "a width save keeps the layout"
         );
         assert_eq!(read(dir.path()), Some(40));
+    }
+
+    #[test]
+    fn prefs_layout_with_a_bad_collapsed_value_drops_the_saved_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(FILE),
+            r#"{"subagents-tree":{"sidePanelCollapsed":"yes","sidePanelTab":"git"}}"#,
+        )
+        .expect("seed");
+        assert_eq!(
+            read_layout(dir.path()),
+            SideLayout {
+                collapsed: true,
+                tab: None
+            },
+            "a non-boolean collapsed state behaves like a first launch, tab included"
+        );
     }
 
     #[test]

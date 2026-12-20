@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use super::icons::ViewIcon;
 use super::{KeyHelp, RenderCtx, SideView, ViewRequest};
 use crate::prompt_frame::icons::IconMode;
-use crate::settings::{Button, PageAction, RowKind, SaveKey, Section, SettingRow, SettingsPage, Tone, value_text};
+use crate::settings::{
+    Button, PageAction, RowKind, SaveKey, Section, SettingRow, SettingsPage, Tone, pins, value_text,
+};
 use crate::text::{clip, width};
 use crate::theme::Token;
 
@@ -232,7 +234,7 @@ impl SettingsSide {
             _ => current,
         };
         match row.kind {
-            RowKind::Toggle | RowKind::Buttons(_) => text,
+            RowKind::Toggle | RowKind::Buttons(_) | RowKind::Pin => text,
             RowKind::Choice(_) | RowKind::Number { .. } => format!("‹ {text} ›"),
         }
     }
@@ -318,6 +320,52 @@ impl SettingsSide {
             PageAction::Press { command, .. } => self.request = Some(ViewRequest::RunCommand(command)),
             _ => {}
         }
+    }
+
+    /// The keys of a pinned folder's row: left and right move it along the list, enter (or space) removes it, and the
+    /// whole list is saved as `files.pins`. Another key, or another row, is the page's (false).
+    fn pin_key(&mut self, key: KeyEvent) -> bool {
+        let Some(at) = self.page.cursor_row().and_then(pins::position) else {
+            return false;
+        };
+        let mut folders = pins::paths(self.page.rows());
+        if at >= folders.len() {
+            return false;
+        }
+        let cursor = match key.code {
+            KeyCode::Left if at > 0 => {
+                folders.swap(at, at - 1);
+                at - 1
+            }
+            KeyCode::Right if at + 1 < folders.len() => {
+                folders.swap(at, at + 1);
+                at + 1
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                folders.remove(at);
+                at.min(folders.len().saturating_sub(1))
+            }
+            KeyCode::Left | KeyCode::Right => return true,
+            _ => return false,
+        };
+        let rows = pins::with_pins(self.page.rows(), &folders);
+        self.page.replace_rows(rows);
+        self.apply_filter();
+        if let Some(index) = self
+            .page
+            .rows()
+            .iter()
+            .position(|row| pins::position(row) == Some(cursor))
+        {
+            self.page.select_row(index);
+        }
+        self.request = Some(ViewRequest::SaveSetting {
+            save: SaveKey::Setting {
+                path: pins::PINS_KEY.iter().map(|key| (*key).to_owned()).collect(),
+            },
+            value: Value::Array(folders.into_iter().map(Value::String).collect()),
+        });
+        true
     }
 
     /// One row's line: its marker and label (with the plug when an extension declared it), then its value at the end of
@@ -519,6 +567,9 @@ impl SideView for SettingsSide {
         }
         if self.filtering {
             return self.filter_key(key);
+        }
+        if self.pin_key(key) {
+            return true;
         }
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {

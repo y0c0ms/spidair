@@ -283,6 +283,12 @@ impl ImageView {
         self.top
     }
 
+    /// Sets the top offset to `top` rows. The next [`ImageView::render`] clamps it to the picture and the area, as a
+    /// scroll does; a document page drawn in a window that starts inside it uses this to start at its own row.
+    pub fn set_top(&mut self, top: u16) {
+        self.top = top;
+    }
+
     /// Moves the top offset by `rows` (negative goes up), clamped to `0..=max_top`, where `max_top` is the natural
     /// height minus the rows of the last render's area (saturating; the natural height with
     /// [`ImageView::set_scroll_out`]). Before a frame has finished there is no natural height, so a positive delta is

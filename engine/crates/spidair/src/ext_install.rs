@@ -35,6 +35,10 @@ pub(crate) fn run_cli(target: &str, finish: bool) -> ExitCode {
 }
 
 fn install(target: &str, finish: bool) -> Result<ExitCode, String> {
+    if crate::packs::KNOWN.contains(&target) {
+        println!("{}", crate::packs::switch(target, true)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if !is_path(target) {
         eprintln!("spidair ext install: npm install not supported yet, use a path");
         return Ok(ExitCode::from(2));

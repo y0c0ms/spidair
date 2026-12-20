@@ -43,7 +43,7 @@ pub use model::{
     subagent_may_run, supported_thinking_levels,
 };
 pub use provider::{CancelToken, Provider, StreamRequest, ToolAnchor, ToolLoad, ToolLoads};
-pub use replace::replace_file;
+pub use replace::{replace_file, temp_beside};
 pub use startup_notice::{startup_notice, take_startup_notices};
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};
 pub use stream::{AssistantAccumulator, AssistantEvent};

@@ -95,7 +95,7 @@ impl App {
     /// open tab's plan and counts up; a plan after the tab was closed starts again at the first.
     pub(super) fn show_plan(&mut self, plan: &str, now: Instant) {
         let revision = self.plan_view.as_ref().map_or(1, |view| view.revision + 1);
-        let mut transcript = Transcript::new();
+        let mut transcript = Transcript::with_icon_mode(self.transcript.icon_mode());
         transcript.push_markdown(plan, now);
         transcript.scroll_to_top();
         self.plan_view = Some(PlanView {

@@ -8,7 +8,8 @@ const SAFE_DEVICES: [&str; 6] = ["null", "zero", "full", "stdout", "stderr", "tt
 const FORMATTERS: [&str; 4] = ["newfs", "wipefs", "sgdisk", "mkswap"];
 
 /// A `/dev` path other than null, zero, full, the standard streams and `/dev/fd/*`. The path is normalized first, so
-/// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file.
+/// `/./dev/sda` and `//dev/sda` are the device `/dev/sda` and not some other file. Only the entry directly under `/dev`
+/// names the device: `/dev/null/x` is not one.
 pub(super) fn is_device(t: &str) -> bool {
     // The command's paths are POSIX on every host: read as Windows paths, `//dev/sda` would be a UNC share. So the
     // segments are read as text: empty and `.` ones dropped, `..` taken back.
@@ -26,8 +27,8 @@ pub(super) fn is_device(t: &str) -> bool {
     let [first, rest @ ..] = segments.as_slice() else {
         return false;
     };
-    let dev = rest.join("/");
-    *first == "dev" && !SAFE_DEVICES.contains(&dev.as_str()) && !dev.starts_with("fd/")
+    let entry = rest.first().copied().unwrap_or_default();
+    *first == "dev" && !SAFE_DEVICES.contains(&entry) && !(entry == "fd" && rest.len() > 1)
 }
 
 fn rm_recursive(cmd: &Cmd<'_>) -> bool {

@@ -236,6 +236,18 @@ impl SettingsPage {
         }
     }
 
+    /// Puts the cursor on the row at `index` (the page's own order) when that row is shown.
+    pub fn select_row(&mut self, index: usize) {
+        if let Some(at) = self
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Row(row) if *row == index))
+        {
+            self.cursor = at;
+            self.button = 0;
+        }
+    }
+
     /// Moves the cursor one selectable item (skipping headings) in `dir`. Never wraps.
     fn move_cursor(&mut self, dir: isize) {
         let mut at = self.cursor;
@@ -305,6 +317,7 @@ impl SettingsPage {
                 PageAction::None
             }
             RowKind::Buttons(_) => self.press(),
+            RowKind::Pin => PageAction::None,
             RowKind::Toggle | RowKind::Choice(_) => self.change(Dir::Enter),
         }
     }
