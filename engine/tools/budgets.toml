@@ -122,3 +122,18 @@ gate_tabs = ["agents", "jobs", "git"]
 gate_seconds = 10
 cpu_percent_max = 0.4      # 2 x the worst tab's 0.20 % before the fix (the fix measured 0.03 %; kept)
 frames_per_s_max = 0.2     # 2 x a single draw in the gate's 10 s window (was 6.0 with the 2 Hz baseline)
+
+# The lazy-and-quiet rule (docs/engine/design/lazy-quiet.md), checked by `tools/tab-perf.py lazy`. Wakeups are the
+# context switches of the process's threads (/proc, as in the 2026-12-20 audit); redraws are the trace's `redraw` lines.
+# Measured on 2026-12-20 (load 3): idle rail, after the change, see docs/engine/PERF-BUDGETS.md "Lazy and quiet".
+# fast gate: the idle rail for fast_seconds. nightly: the idle rail for nightly_seconds (RSS), and the hidden-while-working
+# windows for working_seconds (a subagent's child holds its stream; the Agents and Jobs tabs are hidden or shown).
+[lazy]
+fast_seconds = 20
+idle_wakeups_per_s_max = 8.0    # the audit measured 4.8 to 5.2 before the change; the fast gate allows about 1.6 times that
+idle_redraws_per_s_max = 0.1    # one draw in the window at most (the first frame)
+nightly_seconds = 60
+rss_mib_max = 60.0              # the audit measured 42 to 50 MiB
+working_seconds = 30
+hidden_side_redraws_per_s_max = 0.2  # agents, jobs and views redraws while their tab is hidden; the status line's
+                                     # spinner is not counted (it stays while the lead's run does, see the design doc)
