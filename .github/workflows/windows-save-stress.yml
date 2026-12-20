@@ -1,0 +1,65 @@
+name: windows save stress (temporary, ci/ branches only)
+# The Windows save-race proof for engine/windows-replace-retry (2026-12-20): the four crates' concurrent_ tests, 3 processes
+# in parallel, many rounds, on a real Windows runner. Not part of main: the export ci branch carries it for one run.
+on:
+  push:
+    branches: ["ci/windows-save-stress*"]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: mingw gcc
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - name: build the four test executables
+        working-directory: engine
+        run: |
+          cargo test --locked --no-run -p spidair-models -p spidair-mcp -p spidair-config -p spidair-search --message-format=json \
+            | python -c "import sys,json
+          for l in sys.stdin:
+              try: d=json.loads(l)
+              except Exception: continue
+              if d.get('reason')=='compiler-artifact' and d.get('executable') and d.get('profile',{}).get('test') and 'lib' in d.get('target',{}).get('kind',[]): print(d['executable'])" > "$RUNNER_TEMP/exes.txt"
+          cat "$RUNNER_TEMP/exes.txt"
+          test "$(wc -l < "$RUNNER_TEMP/exes.txt")" = 4
+      - name: stress (4 executables x 3 processes x 90 rounds = 1080 process runs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exes = Get-Content (Join-Path $env:RUNNER_TEMP 'exes.txt')
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
+          $runs = 0; $bad = 0
+          for ($round = 1; $round -le 90; $round++) {
+            foreach ($exe in $exes) {
+              $procs = @(); $outs = @()
+              for ($p = 1; $p -le 3; $p++) {
+                $out = Join-Path $logs ("$round-$p-" + (Split-Path $exe -Leaf) + '.out'); $outs += $out
+                $procs += Start-Process -FilePath $exe -ArgumentList 'concurrent_' -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError ($out + '.err')
+              }
+              $procs | Wait-Process
+              for ($i = 0; $i -lt $procs.Count; $i++) {
+                $runs++
+                if ($procs[$i].ExitCode -ne 0) { $bad++; "FAIL code=$($procs[$i].ExitCode) $(Split-Path $outs[$i] -Leaf)"; Get-Content $outs[$i], ($outs[$i] + '.err') | Select-String -Pattern 'panicked|Access|error' | Select-Object -First 3 }
+              }
+            }
+          }
+          $ok = (Get-ChildItem $logs -Filter '*.out' | Where-Object { (Get-Content -Raw $_.FullName) -match 'test result: ok\. ' }).Count
+          "STRESS-TOTAL runs=$runs failures=$bad with-test-result-ok=$ok"
+          if ($bad -ne 0 -or $ok -ne $runs) { exit 1 }

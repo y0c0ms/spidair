@@ -28,7 +28,7 @@ pub struct SavedLlamaSwap {
 /// The whole config object. A missing file is empty; an unreadable, invalid or non-object file is an error, so the
 /// caller can report it and the file is never overwritten.
 fn read_config(path: &Path) -> Result<Map<String, Value>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match spidair_types::open_shared(path).and_then(std::io::read_to_string) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(e.into()),
@@ -65,6 +65,11 @@ pub fn load_saved(path: &Path) -> Result<Option<SavedLlamaSwap>> {
 /// Writes the llama-swap namespace of the config at `path` and keeps every other namespace. Atomic (temp file, then
 /// rename), mode 0600 on unix. A broken config file is an error and is left as it is.
 pub fn save_saved(value: &SavedLlamaSwap, path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    // The read, the merge and the rename under one lock: two writers neither rename at once nor lose each other's namespace.
+    let _lock = spidair_types::lock_for_write(path)?;
     let mut config = read_config(path)?;
     config.insert(
         NAMESPACE.to_owned(),
@@ -72,16 +77,13 @@ pub fn save_saved(value: &SavedLlamaSwap, path: &Path) -> Result<()> {
     );
     let mut text = serde_json::to_string_pretty(&config)?;
     text.push('\n');
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
     let tmp = spidair_types::temp_beside(path);
     let written = platform::create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
+    spidair_types::replace_file(&tmp, path)?;
     Ok(())
 }
 
@@ -160,8 +162,20 @@ mod unreadable_tests {
             };
             save_saved(&value, &path).expect("a concurrent save");
         };
+        let read = || {
+            for _ in 0..1000 {
+                if let Ok(Some(back)) = load_saved(&path) {
+                    assert!(back.base_url.starts_with("http://h"), "a whole saved entry: {back:?}");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("the saved file never read back");
+        };
         std::thread::scope(|s| {
             let write = &write;
+            let read = &read;
+            s.spawn(move || (0..400).for_each(|_| read()));
             for t in 0..8 {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
