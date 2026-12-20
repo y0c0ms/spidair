@@ -6,6 +6,8 @@
 //! and a contents search streams its matches the same way (the `rg` child when ripgrep is on `PATH`, else the
 //! in-process `ignore` + `grep-searcher` pair).
 
+pub mod bars;
+pub mod fuzzy;
 pub mod icons;
 pub mod render;
 pub mod search;

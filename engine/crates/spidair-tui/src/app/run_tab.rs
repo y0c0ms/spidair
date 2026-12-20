@@ -91,7 +91,7 @@ impl RunTranscript {
         let mut events = Vec::new();
         let rewound = self.tail.read(&mut events);
         if rewound {
-            self.transcript = Transcript::new();
+            self.transcript = Transcript::with_icon_mode(self.transcript.icon_mode());
             self.questions.clear();
             self.reported = false;
             self.cost = 0.0;
@@ -201,9 +201,12 @@ impl App {
             .and_then(|agents| agents.runs.node(&id))
             .map(|node| node.agent.clone())
             .unwrap_or_default();
-        self.run_transcripts
+        let icons = self.transcript.icon_mode();
+        let run = self
+            .run_transcripts
             .entry(id.clone())
             .or_insert_with(|| RunTranscript::new(session, agent));
+        run.transcript.set_icon_mode(icons);
         self.tabs.open_run(id, label);
         let view = self.tabs.current().clone();
         self.show_main(view);
@@ -268,6 +271,13 @@ impl App {
             _ => None,
         };
         shown.unwrap_or(&mut self.transcript)
+    }
+
+    /// Applies the icon mode to every run's transcript, so a change of glyph set shows in all of them.
+    pub(super) fn set_run_icon_mode(&mut self, mode: IconMode) {
+        for run in self.run_transcripts.values_mut() {
+            run.transcript.set_icon_mode(mode);
+        }
     }
 
     /// Applies the Agent's tool and thinking toggles to every run's transcript, so a toggle shows in all of them.

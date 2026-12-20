@@ -54,8 +54,8 @@ impl App {
         }
     }
 
-    /// Alt+< (shrink) and Alt+> (grow) move the side panel by a step, while it is drawn and no dialog is open. True when
-    /// the key was one of them.
+    /// Alt+< and Alt+- (shrink), Alt+> and Alt+= (grow) move the side panel by a step, and save the width when it changed,
+    /// while it is drawn and no dialog is open. True when the key was one of them.
     pub(super) fn rail_key(&mut self, key: KeyEvent) -> bool {
         let KeyCode::Char(c) = key.code else {
             return false;
@@ -63,15 +63,10 @@ impl App {
         if !key.modifiers.contains(KeyModifiers::ALT) || !self.dialogs.is_empty() || self.side_area.width == 0 {
             return false;
         }
-        let grow = match c {
-            '>' => true,
-            '<' => false,
+        let pct = match c {
+            '>' | '=' | '+' => self.rail_pct().saturating_add(STEP_PCT),
+            '<' | '-' => self.rail_pct().saturating_sub(STEP_PCT),
             _ => return false,
-        };
-        let pct = if grow {
-            self.rail_pct().saturating_add(STEP_PCT)
-        } else {
-            self.rail_pct().saturating_sub(STEP_PCT)
         };
         if self.set_rail_pct(pct) {
             self.save_rail_pct();

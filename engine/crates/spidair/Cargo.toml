@@ -64,6 +64,7 @@ spidair-userexts.workspace = true
 spidair-ext.workspace = true
 semver.workspace = true
 ext-builtin.workspace = true
+ext-pdf.workspace = true
 spidair-import.workspace = true
 spidair-budget = { path = "../spidair-budget" }
 spidair-verify = { path = "../spidair-verify" }
@@ -79,6 +80,7 @@ nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 base64.workspace = true
+shuttle.workspace = true
 ratatui.workspace = true
 wiremock.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "process"] }

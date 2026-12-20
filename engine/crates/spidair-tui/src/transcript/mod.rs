@@ -131,6 +131,14 @@ impl Default for Transcript {
 }
 
 impl Transcript {
+    /// An empty transcript that draws its glyphs in `mode`. A transcript from [`Transcript::new`] draws in the unicode set,
+    /// so a transcript the app makes again takes the mode in force from here.
+    pub fn with_icon_mode(mode: IconMode) -> Self {
+        let mut transcript = Self::new();
+        transcript.set_icon_mode(mode);
+        transcript
+    }
+
     /// An empty transcript with thinking collapsed to its line, tools collapsed, following the bottom.
     pub fn new() -> Self {
         Self {
@@ -277,12 +285,18 @@ impl Transcript {
         }
     }
 
-    /// The icon set of the thinking line: ASCII draws its dots with `.` and a space.
+    /// The icon set of every glyph the transcript draws: the spinner, the call marks, the prompt mark, the notices and
+    /// the thinking dots. A change lays every block out again.
     pub fn set_icon_mode(&mut self, mode: IconMode) {
         if self.thinking_style.icons != mode {
             self.thinking_style.icons = mode;
-            self.reset(|k| matches!(k, Kind::Thinking(_)));
+            self.reset(|_| true);
         }
+    }
+
+    /// The icon set the transcript draws with.
+    pub fn icon_mode(&self) -> IconMode {
+        self.thinking_style.icons
     }
 
     /// Low motion: the thinking line keeps three still dim dots instead of the wave.

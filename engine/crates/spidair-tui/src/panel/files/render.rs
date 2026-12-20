@@ -1,9 +1,10 @@
-//! What the Files tab draws: the two bars, the rule, the list or the search's results, the scrollbar column and the
-//! two hint rows, with the small helpers they need — the bars' line editor, the body's row layout, the chips, the
-//! marks' glyphs, the `…` cuts and the label a path is shown as.
+//! What the Files tab draws in its list and at its foot: the folder's rows, the menu of roots, the project's matches, or the
+//! lines of a contents search; the scrollbar column and the two hint rows. The bars above the list are drawn by
+//! [`super::bars`]. Helpers here: the field editor, the body's row layout, the marks' glyphs, the `…` cuts and the
+//! label a path is shown as.
 //!
-//! Everything here is pixels: the state lives in [`FilesView`] (its fields are
-//! `pub(crate)` so this module can read them) and the keys that change it live beside it in `panel/side/files.rs`.
+//! Everything here is pixels: the state lives in [`FilesView`] (its fields are `pub(crate)` so this module can read
+//! them) and the keys that change it live in `panel/side/files`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,10 +16,12 @@ use ratatui::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::bars::{cells, chrome_of};
+use super::icons::chrome;
 use super::{icons, search, walk};
 use crate::panel::changes::{Change, ChangeKind};
 use crate::panel::side::RenderCtx;
-use crate::panel::side::files::{FilesView, Focus, GAP, MIN_ROWS, Mode};
+use crate::panel::side::files::{FilesView, Focus, Showing};
 use crate::text::slice_or_empty;
 use crate::theme::{Theme, Token};
 
@@ -46,6 +49,18 @@ fn indent_of(depth: usize, width: u16) -> u16 {
 struct Paint {
     base: Style,
     selected: bool,
+}
+
+/// The paint of the row `row` of the list: the selected one takes the selection background across its width.
+fn select_paint(buf: &mut Buffer, row: Rect, selected: bool, theme: &Theme) -> Paint {
+    if !selected {
+        return Paint::default();
+    }
+    buf.set_style(row, theme.bg(Token::SelectedBg));
+    Paint {
+        base: Style::new().fg(theme.color(Token::Text)),
+        selected: true,
+    }
 }
 
 /// The text of a bar and its cursor (a byte index, always on a `char` boundary).
@@ -112,53 +127,65 @@ impl Edit {
     }
 }
 
-/// Where the body's rows go.
+/// Where the body's rows go: the four bars at the top, the rule under them when there is room, the list, the act row
+/// and the two hints at the foot. A short body gives the list up first, then the act row, then the hints.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Slots {
-    /// The path bar's row.
-    pub(crate) path: Rect,
-    /// The search chip and sort row.
-    pub(crate) chips: Rect,
-    /// The rule under the chips.
+    /// The roots row.
+    pub(crate) roots: Rect,
+    /// The breadcrumb (or the path field).
+    pub(crate) crumbs: Rect,
+    /// The search field.
+    pub(crate) search: Rect,
+    /// The filters row.
+    pub(crate) filters: Rect,
+    /// The rule under the bars.
     pub(crate) rule: Rect,
     /// The list, or the search's results.
     pub(crate) list: Rect,
-    /// The two rows at the foot: the range counter, then the keys.
+    /// The act row under the list.
+    pub(crate) act: Rect,
+    /// The two rows at the foot: the range counter (or the matches), then the keys.
     pub(crate) foot: [Rect; 2],
 }
 
 impl Slots {
-    /// The layout of a body `area` rows high: the two bars and the rule at the top, the two hints at the foot, the
-    /// list between them; a short body gives the list up first, then the rule and the hints.
+    /// The layout of a body `area` rows high (see [`Slots`]).
     pub(crate) fn of(area: Rect) -> Self {
+        let height = area.height;
         let line = |dy: u16| {
-            if dy < area.height {
+            if dy < height {
                 Rect::new(area.x, area.y + dy, area.width, 1)
             } else {
                 Rect::new(area.x, area.y, 0, 0)
             }
         };
-        let chrome = area.height >= MIN_ROWS;
-        let foot_h = if chrome { 2 } else { 0 };
-        let top = area.y + 3.min(area.height);
-        let bottom = area.bottom().saturating_sub(foot_h).max(top);
-        let foot = |i: u16| {
-            if i < foot_h {
-                line(area.height - foot_h + i)
-            } else {
-                Rect::new(area.x, area.y, 0, 0)
-            }
+        let none = Rect::new(area.x, area.y, 0, 0);
+        let foot_rows = match height {
+            0..=8 => 0,
+            9..=11 => 1,
+            _ => 2,
         };
+        let act_rows = u16::from(height >= 12);
+        let rule_row = 4;
+        let list_top = if height > rule_row {
+            rule_row + 1
+        } else {
+            height.min(rule_row)
+        };
+        let list_end = height.saturating_sub(foot_rows + act_rows).max(list_top);
         Self {
-            path: line(0),
-            chips: line(1),
-            rule: if area.height >= 3 {
-                line(2)
-            } else {
-                Rect::new(area.x, area.y, 0, 0)
-            },
-            list: Rect::new(area.x, top, area.width, bottom - top),
-            foot: [foot(0), foot(1)],
+            roots: line(0),
+            crumbs: line(1),
+            search: line(2),
+            filters: line(3),
+            rule: if height > rule_row { line(rule_row) } else { none },
+            list: Rect::new(area.x, area.y + list_top, area.width, list_end - list_top),
+            act: if act_rows > 0 { line(list_end) } else { none },
+            foot: [
+                if foot_rows > 0 { line(height - foot_rows) } else { none },
+                if foot_rows > 1 { line(height - 1) } else { none },
+            ],
         }
     }
 }
@@ -289,114 +316,156 @@ pub(crate) fn sanitize(text: &str, at: usize) -> (String, usize) {
     (out, cursor.unwrap_or(end))
 }
 
-impl FilesView {
-    /// The path bar: the `p` chip and the folder (or what is being typed in it), with the reason the last path did
-    /// not go at the right edge.
-    pub(crate) fn render_path(&self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        if area.height == 0 {
-            return;
-        }
-        let theme = cx.theme;
-        let x = area.x + chip(buf, area, area.x, "p", false, theme) + GAP;
-        let room = usize::from(area.right().saturating_sub(x));
-        if room == 0 {
-            return;
-        }
-        if self.focus == Focus::Path {
-            path_field(buf, x, area.y, room, &self.edit, theme);
-        } else {
-            let shown = fit_left(&clean(&short_path(&self.dir)), room);
-            buf.set_stringn(x, area.y, &shown, room, theme.fg(Token::Dim));
-        }
-        if let Some(error) = &self.error {
-            let width = UnicodeWidthStr::width(error.as_str()).min(usize::from(area.width) / 2);
-            if width > 0 {
-                let at = area.right() - u16::try_from(width).unwrap_or(0);
-                let shown = fit_left(error, width);
-                buf.set_stringn(at, area.y, &shown, width, theme.fg(Token::Error));
-            }
-        }
+/// A one-line field `room` cells wide from `at`: `[`, the text and `]`, in the colour and text style `style` gives (the
+/// frame's token, the text's modifier). The text scrolls so that the caret, the cell under the cursor, stays in view.
+/// Narrower than a frame (three cells), it draws nothing.
+pub(crate) fn field(
+    buf: &mut Buffer,
+    at: (u16, u16),
+    room: usize,
+    edit: &Edit,
+    style: (Token, Modifier),
+    theme: &Theme,
+) {
+    if room < 3 {
+        return;
     }
+    let (x, y) = at;
+    let (frame, text_style) = style;
+    let frame_style = Style::new().fg(theme.color(frame));
+    let (text, cursor) = sanitize(&edit.text, edit.at);
+    let inner = room - 2;
+    buf.set_stringn(x, y, "[", 1, frame_style);
+    buf.set_stringn(x + u16::try_from(room - 1).unwrap_or(0), y, "]", 1, frame_style);
+    // The first character from which the cursor still fits in the field.
+    let start = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|&index| UnicodeWidthStr::width(slice_or_empty(&text, index..cursor)) < inner)
+        .unwrap_or(cursor);
+    let shown = slice_or_empty(&text, start..);
+    buf.set_stringn(x + 1, y, shown, inner, Style::new().add_modifier(text_style));
+    let column = UnicodeWidthStr::width(slice_or_empty(&text, start..cursor));
+    if column < inner {
+        caret(buf, x + 1 + u16::try_from(column).unwrap_or(0), y, theme);
+    }
+}
 
-    /// The search row: the title chip (`name`, or the accent `contents`), the query or its placeholder, and the sort
-    /// chip at the right.
-    pub(crate) fn render_chips(&self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        if area.height == 0 {
-            return;
-        }
-        let theme = cx.theme;
-        let mut x = area.x;
-        if self.mode == Mode::Contents {
-            buf.set_stringn(x, area.y, "⌕", 1, theme.fg(Token::Accent));
-            x += 2;
+/// Marks the cursor's cell: the selected background, and the character under it stays.
+fn caret(buf: &mut Buffer, x: u16, y: u16, theme: &Theme) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_style(
+            Style::new()
+                .bg(theme.color(Token::SelectedBg))
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+}
+
+/// Draws `text` centred in `area`, cut to its width: the state a list shows instead of rows.
+fn draw_notice(area: Rect, buf: &mut Buffer, theme: &Theme, text: &str, token: Token) {
+    let text = fit_left(&clean(text), usize::from(area.width));
+    let width = cells(&text);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    buf.set_stringn(x, area.y + area.height / 2, &text, usize::from(width), theme.fg(token));
+}
+
+/// Draws a path with the characters at `hit` (indices into the characters of `rel`) in the accent: the path is cut
+/// from the left to `room` cells, as [`fit_left`] does, and the highlight follows the cut.
+fn draw_path(buf: &mut Buffer, at: (u16, u16), room: usize, rel: &str, hit: &[usize], style: (Style, &Theme)) {
+    let (base, theme) = style;
+    let text = clean(rel);
+    let shown = fit_left(&text, room);
+    let total = text.chars().count();
+    let (mut x, body, skip) = if shown == text {
+        (at.0, shown.as_str(), 0)
+    } else {
+        let tail = shown.chars().count().saturating_sub(1);
+        buf.set_stringn(at.0, at.1, "…", 1, base.patch(theme.fg(Token::Dim)));
+        (
+            at.0 + 1,
+            shown.get('…'.len_utf8()..).unwrap_or(""),
+            total.saturating_sub(tail),
+        )
+    };
+    let highlight = base.patch(Style::new().fg(theme.color(Token::Accent)).add_modifier(Modifier::BOLD));
+    for (index, c) in body.chars().enumerate() {
+        let w = cells(c.encode_utf8(&mut [0; 4]));
+        let style = if hit.binary_search(&(skip + index)).is_ok() {
+            highlight
         } else {
-            x += chip(buf, area, x, "name", false, theme) + GAP;
-        }
-        // The sort label keeps the right edge only while the row is still readable before it: on a 21-column panel it
-        // was drawn over the placeholder (`searsort: name`), so it gives the room to the query instead.
-        let sort = format!("sort: {}", self.listing.sort_mode().label());
-        let width = UnicodeWidthStr::width(sort.as_str()).min(usize::from(area.width) / 2);
-        let at = area.right().saturating_sub(u16::try_from(width).unwrap_or(0));
-        let sort_fits = width > 0 && at.saturating_sub(x) >= MIN_NAME + 4;
-        let room = if sort_fits {
-            usize::from(at.saturating_sub(x))
-        } else {
-            usize::from(area.right().saturating_sub(x))
+            base
         };
-        let (text, cursor) = sanitize(&self.query.text, self.query.at);
-        if text.is_empty() && self.focus != Focus::Search {
-            buf.set_stringn(x, area.y, "search", room, theme.fg(Token::Dim));
-        } else {
-            let style = if self.focus == Focus::Search {
-                Style::new().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            buf.set_stringn(x, area.y, &text, room, style);
-            let column = UnicodeWidthStr::width(slice_or_empty(&text, ..cursor));
-            if self.focus == Focus::Search && column < room {
-                caret(buf, x + u16::try_from(column).unwrap_or(0), area.y, theme);
-            }
+        buf.set_stringn(x, at.1, c.to_string(), usize::from(w), style);
+        x += w;
+    }
+}
+
+impl FilesView {
+    /// Draws the whole body: the bars, the rule, the list (or the menu, or the matches, or the lines of a search), the
+    /// act row and the foot. The workers are drained first, so nothing a thread sent waits for the next frame.
+    pub(crate) fn draw(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        if area.width == 0 || area.height == 0 {
+            return;
         }
-        if self.mode == Mode::Contents {
-            let used = UnicodeWidthStr::width(text.as_str()).min(room);
-            let at = x + u16::try_from(used).unwrap_or(0) + GAP;
-            let fits = at + 12 <= area.right();
-            if fits {
-                chip(buf, area, at, "contents", true, theme);
-            }
+        let slots = Slots::of(area);
+        self.slots = slots;
+        self.draw_bars(&slots, buf, cx);
+        if slots.rule.height > 0 {
+            let rule = "─".repeat(usize::from(slots.rule.width));
+            buf.set_stringn(
+                slots.rule.x,
+                slots.rule.y,
+                &rule,
+                usize::from(slots.rule.width),
+                cx.theme.fg(Token::Border),
+            );
         }
-        if sort_fits {
-            buf.set_stringn(at, area.y, &sort, width, theme.fg(Token::Dim));
+        match self.showing() {
+            Showing::Contents => self.render_hits(slots.list, buf, cx),
+            Showing::Names => self.render_names(slots.list, buf, cx),
+            Showing::Tree | Showing::Menu => self.render_list(slots.list, buf, cx),
         }
+        if slots.act.height > 0 {
+            self.draw_acts(slots.act, buf, cx);
+        }
+        self.render_foot(slots.foot, buf, cx);
     }
 
-    /// The list: the rows of the folder, the `(empty folder)` state, the scrollbar column and the selection.
+    /// The window the list shows of `total` rows, following the selection when it moved.
+    fn window_for(&mut self, total: usize) -> walk::Window {
+        let window = if self.follow {
+            walk::Window::following(total, self.page, self.selected, self.scroll)
+        } else {
+            walk::Window::of(total, self.page, self.scroll)
+        };
+        self.follow = false;
+        self.scroll = window.start;
+        self.window = window;
+        window
+    }
+
+    /// The list of the folder, or the menu of roots while one is open: the rows, the `(empty folder)` state, the
+    /// scrollbar column and the selection.
     pub(crate) fn render_list(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         if area.height == 0 {
             return;
         }
         self.page = usize::from(area.height);
+        if self.showing() == Showing::Menu {
+            self.render_menu(area, buf, cx);
+            return;
+        }
         if self.rows.is_empty() {
             let (text, token) = match &self.error {
-                Some(error) => (clean(error), Token::Error),
+                Some(error) => (error.clone(), Token::Error),
                 None => ("(empty folder)".to_owned(), Token::Dim),
             };
-            let text = fit_left(&text, usize::from(area.width));
-            let width = UnicodeWidthStr::width(text.as_str());
-            let x = area.x + (area.width.saturating_sub(u16::try_from(width).unwrap_or(0))) / 2;
-            buf.set_stringn(x, area.y + area.height / 2, &text, width, cx.theme.fg(token));
+            draw_notice(area, buf, cx.theme, &text, token);
             self.window = walk::Window::of(0, self.page, 0);
             return;
         }
-        let window = if self.follow {
-            walk::Window::following(self.rows.len(), self.page, self.selected, self.scroll)
-        } else {
-            walk::Window::of(self.rows.len(), self.page, self.scroll)
-        };
-        self.follow = false;
-        self.scroll = window.start;
-        self.window = window;
+        let window = self.window_for(self.rows.len());
         let width = if window.scrolled() {
             area.width.saturating_sub(1)
         } else {
@@ -407,19 +476,119 @@ impl FilesView {
                 continue;
             };
             let y = area.y + u16::try_from(row - window.start).unwrap_or(0);
-            let paint = if row == self.selected {
-                buf.set_style(Rect::new(area.x, y, area.width, 1), cx.theme.bg(Token::SelectedBg));
-                Paint {
-                    base: Style::new().fg(cx.theme.color(Token::Text)),
-                    selected: true,
-                }
-            } else {
-                Paint::default()
-            };
+            let paint = select_paint(buf, Rect::new(area.x, y, area.width, 1), row == self.selected, cx.theme);
             self.draw_row(buf, Rect::new(area.x, y, width, 1), entry, paint, cx.theme);
         }
         if window.scrolled() {
             draw_scrollbar(buf, area, window, cx.theme);
+        }
+    }
+
+    /// The menu of roots: one row per root, its glyph and label, and its folder dim after it.
+    fn render_menu(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        let menu = self.menu_roots();
+        if menu.is_empty() {
+            draw_notice(area, buf, cx.theme, "no other roots", Token::Dim);
+            self.window = walk::Window::of(0, self.page, 0);
+            return;
+        }
+        let window = self.window_for(menu.len());
+        let width = if window.scrolled() {
+            area.width.saturating_sub(1)
+        } else {
+            area.width
+        };
+        for at in window.range() {
+            let Some(target) = menu.get(at).and_then(|&index| self.roots.get(index)) else {
+                continue;
+            };
+            let y = area.y + u16::try_from(at - window.start).unwrap_or(0);
+            let paint = select_paint(buf, Rect::new(area.x, y, area.width, 1), at == self.selected, cx.theme);
+            let label = format!("{} {}", chrome(chrome_of(target.kind), self.icons), target.label);
+            buf.set_stringn(area.x, y, &label, usize::from(width), paint.base);
+            let label_w = cells(&label) + 2;
+            let room = usize::from(width.saturating_sub(label_w));
+            if room > 0 {
+                let folder = fit_left(&short_path(&target.path), room);
+                buf.set_stringn(
+                    area.x + label_w,
+                    y,
+                    &folder,
+                    room,
+                    paint.base.patch(cx.theme.fg(Token::Dim)),
+                );
+            }
+        }
+        if window.scrolled() {
+            draw_scrollbar(buf, area, window, cx.theme);
+        }
+    }
+
+    /// The project's matches: one row per path, its glyph, the path with the matched characters in the accent (the end
+    /// of a long path stays), and the git letter of a change at the right edge.
+    fn render_names(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        if area.height == 0 {
+            return;
+        }
+        self.page = usize::from(area.height);
+        if self.found.is_empty() {
+            let text = if self.index_busy {
+                "indexing the project…".to_owned()
+            } else {
+                format!("no path matches \"{}\"", self.query.text.trim())
+            };
+            draw_notice(area, buf, cx.theme, &text, Token::Dim);
+            self.window = walk::Window::of(0, self.page, 0);
+            return;
+        }
+        let window = self.window_for(self.found.len());
+        let width = if window.scrolled() {
+            area.width.saturating_sub(1)
+        } else {
+            area.width
+        };
+        for at in window.range() {
+            let y = area.y + u16::try_from(at - window.start).unwrap_or(0);
+            let row = Rect::new(area.x, y, width, 1);
+            let paint = select_paint(buf, Rect::new(area.x, y, area.width, 1), at == self.selected, cx.theme);
+            self.draw_found(buf, row, at, paint, cx.theme);
+        }
+        if window.scrolled() {
+            draw_scrollbar(buf, area, window, cx.theme);
+        }
+    }
+
+    /// One match row: the type glyph of the path, the path, and the git letter of the change it carries.
+    fn draw_found(&self, buf: &mut Buffer, row: Rect, at: usize, paint: Paint, theme: &Theme) {
+        let Some(found) = self.found.get(at) else {
+            return;
+        };
+        let Some(entry) = self.index.entries.get(found.at) else {
+            return;
+        };
+        let Paint { base, selected } = paint;
+        let name = entry.rel.rsplit('/').next().unwrap_or(entry.rel.as_str());
+        let kind = icons::kind_of(name, entry.dir, Path::new(""));
+        let glyph = if entry.dir {
+            icons::folder_glyph(self.icons, false)
+        } else {
+            icons::glyph(kind, self.icons)
+        };
+        let glyph_token = if selected { Token::Accent } else { icons::token(kind) };
+        buf.set_stringn(row.x, row.y, glyph, 1, base.patch(theme.fg(glyph_token)));
+        let change = self.changed.get(&entry.rel).and_then(|&index| self.changes.get(index));
+        let reserve = if change.is_some() { 2 } else { 0 };
+        let room = usize::from(row.width.saturating_sub(2 + reserve));
+        draw_path(buf, (row.x + 2, row.y), room, &entry.rel, &found.hit, (base, theme));
+        if let Some(change) = change {
+            let x = row.right().saturating_sub(1);
+            buf.set_stringn(
+                x,
+                row.y,
+                git_letter(change.kind),
+                1,
+                base.patch(theme.fg(mark_token(change.kind))),
+            );
         }
     }
 
@@ -470,23 +639,64 @@ impl FilesView {
         }
     }
 
-    /// The two rows at the foot: the visible range and the keys that matter in the state the tab is in.
+    /// The contents search's status line: what it is doing, and the counts it has.
+    fn status(&self, cx: &RenderCtx<'_>) -> (String, Token) {
+        if let Some(err) = &self.error {
+            return (format!("search failed: {err}"), Token::Error);
+        }
+        let live = self.live.as_ref();
+        let matches = format!(
+            "{} match{}",
+            self.hits.len(),
+            if self.hits.len() == 1 { "" } else { "es" }
+        );
+        let counts = match live.and_then(search::Running::files) {
+            Some(files) => format!("{} files · {matches}", walk::thousands(files)),
+            None => matches,
+        };
+        if live.is_some_and(search::Running::running) {
+            let spin = spinner(cx.now, self.epoch, cx.low_motion);
+            return (format!("{spin} searching the project… {counts}"), Token::Dim);
+        }
+        let text = if live.is_some_and(search::Running::capped) {
+            format!("{counts} · stopped at {}", walk::thousands(search::MAX_HITS))
+        } else {
+            counts
+        };
+        (text, Token::Dim)
+    }
+
+    /// The two rows at the foot: the visible range (or the counts of a search) and the keys that matter in the state the
+    /// tab is in.
     pub(crate) fn render_foot(&self, foot: [Rect; 2], buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        let lines = if self.in_contents() {
+        let lines = if self.focus == Focus::Search {
             [
-                "tab name · esc name · esc esc close".to_owned(),
-                "esc stops the search mid-stream".to_owned(),
-            ]
-        } else if self.window.scrolled() {
-            [
-                self.window.counter_below(usize::from(self.listing.has_up())),
-                "g/G ends · pgup/pgdn · wheel = 3 rows".to_owned(),
+                "typing searches the project · tab names or contents · ↑↓ results".to_owned(),
+                "enter opens · esc gives the keys back (the query stays)".to_owned(),
             ]
         } else {
-            [
-                "enter open · p path · / search · s sort".to_owned(),
-                "h up · . session · r reload · space fold".to_owned(),
-            ]
+            match self.showing() {
+                Showing::Contents => [
+                    "tab names · esc gives the keys back · enter opens the line".to_owned(),
+                    "esc stops the search mid-stream".to_owned(),
+                ],
+                Showing::Names => [
+                    self.names_counts(),
+                    "enter opens · @ attaches · tab contents · esc gives the keys back".to_owned(),
+                ],
+                Showing::Menu => [
+                    "enter opens the root · esc closes the menu".to_owned(),
+                    "1-9 choose a root · ↑↓ move".to_owned(),
+                ],
+                Showing::Tree if self.window.scrolled() => [
+                    self.window.counter_below(usize::from(self.listing.has_up())),
+                    "g/G ends · pgup/pgdn · wheel = 3 rows".to_owned(),
+                ],
+                Showing::Tree => [
+                    "enter open · / search · ctrl+p anywhere · 1-9 roots · ctrl+l path".to_owned(),
+                    "+ pin · x unpin · alt+←/→ move · c changed · s sort · r reload".to_owned(),
+                ],
+            }
         };
         for (rect, text) in foot.iter().zip(lines) {
             if rect.height == 0 {
@@ -496,72 +706,66 @@ impl FilesView {
             crate::panel::side::foot_row(*rect, rect.y, buf, cx.theme, &text, Token::Dim);
         }
     }
-}
 
-/// Draws a chip (` p `, ` name `) into `area` from `x`, on the selected background or, when `active`, on the accent,
-/// and returns the columns it took.
-fn chip(buf: &mut Buffer, row: Rect, x: u16, label: &str, active: bool, theme: &Theme) -> u16 {
-    let width = u16::try_from(UnicodeWidthStr::width(label)).unwrap_or(0) + 2;
-    let max = row.right().saturating_sub(x);
-    if width > max || max == 0 {
-        return 0;
+    /// The counts of the name search: the matches, the paths searched, and whether the index is still being read.
+    fn names_counts(&self) -> String {
+        let matches = walk::thousands(self.found.len());
+        let paths = walk::thousands(self.index.entries.len());
+        let cut = if self.index.truncated {
+            ", the first 100k paths"
+        } else {
+            ""
+        };
+        let busy = if self.index_busy { " · indexing…" } else { "" };
+        format!("{matches} matches in {paths} paths{cut}{busy}")
     }
-    let style = if active {
-        Style::new().bg(theme.color(Token::Accent)).fg(theme.color(Token::Text))
-    } else {
-        Style::new()
-            .bg(theme.color(Token::SelectedBg))
-            .fg(theme.color(Token::Muted))
-    };
-    buf.set_stringn(x, row.y, format!(" {label} "), usize::from(width), style);
-    width
-}
 
-/// The path bar while it is edited: the text in a bracketed, reversed field `room` columns wide from `x`, with the caret
-/// on the cell under the cursor. A long path scrolls so that the cursor stays in the field. Too narrow for a frame, it
-/// draws nothing.
-fn path_field(buf: &mut Buffer, x: u16, y: u16, room: usize, edit: &Edit, theme: &Theme) {
-    if room < 3 {
-        return;
+    /// How much there is, as the header says it: the folder's entries, the matches of a name search, the roots of a menu,
+    /// or the files and matches of a contents search.
+    pub(crate) fn count_label(&self) -> String {
+        match self.showing() {
+            Showing::Contents => {
+                let matches = format!("{} matches", self.hits.len());
+                match self.live.as_ref().and_then(search::Running::files) {
+                    Some(files) => format!("{} files · {matches}", walk::thousands(files)),
+                    None => matches,
+                }
+            }
+            Showing::Names => format!("{} matches", walk::thousands(self.found.len())),
+            Showing::Menu => format!("{} roots", self.menu_roots().len()),
+            Showing::Tree => {
+                let children = self.rows.len().saturating_sub(usize::from(self.listing.has_up()));
+                format!("{} entries", walk::thousands(children))
+            }
+        }
     }
-    let (text, cursor) = sanitize(&edit.text, edit.at);
-    let inner = room - 2;
-    let frame = Style::new().fg(theme.color(Token::Dim));
-    buf.set_stringn(x, y, "[", 1, frame);
-    buf.set_stringn(x + u16::try_from(room - 1).unwrap_or(0), y, "]", 1, frame);
-    // The first character from which the cursor still fits in the field.
-    let start = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .find(|&index| UnicodeWidthStr::width(slice_or_empty(&text, index..cursor)) < inner)
-        .unwrap_or(cursor);
-    let field = slice_or_empty(&text, start..);
-    buf.set_stringn(x + 1, y, field, inner, Style::new().add_modifier(Modifier::REVERSED));
-    let column = UnicodeWidthStr::width(slice_or_empty(&text, start..cursor));
-    if column < inner {
-        caret(buf, x + 1 + u16::try_from(column).unwrap_or(0), y, theme);
-    }
-}
 
-/// Marks the cursor's cell: the selected background, and the character under it stays.
-fn caret(buf: &mut Buffer, x: u16, y: u16, theme: &Theme) {
-    if let Some(cell) = buf.cell_mut((x, y)) {
-        cell.set_style(
-            Style::new()
-                .bg(theme.color(Token::SelectedBg))
-                .add_modifier(Modifier::BOLD),
-        );
+    /// The row under screen row `y` of the last frame: a hit of the contents search, or a row of the list. `None` over
+    /// the bars, the foot, below the last row, and — in a contents search — over the status rows the frame draws above
+    /// the first hit and below the last one.
+    pub(crate) fn row_at_point(&self, y: u16) -> Option<usize> {
+        let list = self.slots.list;
+        if list.height == 0 || y < list.y || y >= list.bottom() {
+            return None;
+        }
+        if self.showing() == Showing::Contents {
+            // The hits are drawn from the third row of the list slot (two status rows sit above them), two rows a hit:
+            // the row drawn for hit `n` is `list.y + 2 + 2n`, and its matching line is the row under it.
+            let offset = usize::from(y - list.y).checked_sub(2)?;
+            let at = self.hit_scroll + offset / 2;
+            return (at < self.hits.len()).then_some(at);
+        }
+        let at = self.window.start + usize::from(y - list.y);
+        (at < self.seen()).then_some(at)
     }
-}
 
-impl FilesView {
-    /// Draws one list row on top of `paint`: the indentation, the fold chevron (folders) or the change mark (files),
-    /// the one-cell type glyph, the name cut from the left, and the git letter at the right edge.
+    /// Draws one tree row on top of `paint`: the indentation, the fold chevron (folders) or the change mark (files), the
+    /// one-cell type glyph, the name cut from the left, and the git letter at the right edge.
     fn draw_row(&self, buf: &mut Buffer, area: Rect, row: walk::Row<'_>, paint: Paint, theme: &Theme) {
         let Paint { base, selected } = paint;
         let entry = match row {
             walk::Row::Up => {
-                // The way up is not a file: today's `  ..` row, dim, no type glyph and no git letter.
+                // The way up is not a file: a dim `..` row, with no type glyph and no git letter.
                 buf.set_stringn(area.x + 2, area.y, "..", 2, base.patch(theme.fg(Token::Dim)));
                 return;
             }
@@ -584,7 +788,7 @@ impl FilesView {
                 area.y,
                 icons::chevron(open, self.icons),
                 1,
-                base.patch(theme.fg(Token::Muted)),
+                base.patch(theme.fg(Token::Dim)),
             );
         } else {
             let (glyph, token) =
@@ -636,7 +840,7 @@ impl FilesView {
     }
 }
 
-/// The scrollbar column of a windowed list: `scrollbarTrack` for the track, `scrollbarThumb` for the thumb.
+/// The scrollbar column of a windowed list: `ScrollbarTrack` for the track, `ScrollbarThumb` for the thumb.
 fn draw_scrollbar(buf: &mut Buffer, area: Rect, window: walk::Window, theme: &Theme) {
     let x = area.right().saturating_sub(1);
     let (top, size) = window.thumb(usize::from(area.height));
@@ -651,98 +855,8 @@ fn draw_scrollbar(buf: &mut Buffer, area: Rect, window: walk::Window, theme: &Th
     }
 }
 
-impl FilesView {
-    /// The contents search's status line: what it is doing, and the counts it has.
-    fn status(&self, cx: &RenderCtx<'_>) -> (String, Token) {
-        if let Some(err) = &self.error {
-            return (format!("search failed: {err}"), Token::Error);
-        }
-        let live = self.live.as_ref();
-        let matches = format!(
-            "{} match{}",
-            self.hits.len(),
-            if self.hits.len() == 1 { "" } else { "es" }
-        );
-        let counts = match live.and_then(search::Running::files) {
-            Some(files) => format!("{} files · {matches}", walk::thousands(files)),
-            None => matches,
-        };
-        if live.is_some_and(search::Running::running) {
-            let spin = spinner(cx.now, self.epoch, cx.low_motion);
-            return (format!("{spin} searching contents… {counts}"), Token::Dim);
-        }
-        let text = if live.is_some_and(search::Running::capped) {
-            format!("{counts} · stopped at {}", walk::thousands(search::MAX_HITS))
-        } else {
-            counts
-        };
-        (text, Token::Dim)
-    }
-}
-
-impl FilesView {
-    /// Draws the whole body: the two bars, the rule, the list or the search's results, and the foot. The workers are
-    /// drained first, so nothing a thread sent waits for the next frame.
-    pub(crate) fn draw(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let slots = Slots::of(area);
-        self.slots = slots;
-        self.render_path(slots.path, buf, cx);
-        self.render_chips(slots.chips, buf, cx);
-        if slots.rule.height > 0 {
-            let rule = "─".repeat(usize::from(slots.rule.width));
-            buf.set_stringn(
-                slots.rule.x,
-                slots.rule.y,
-                &rule,
-                usize::from(slots.rule.width),
-                cx.theme.fg(Token::BorderMuted),
-            );
-        }
-        if self.in_contents() {
-            self.render_hits(slots.list, buf, cx);
-        } else {
-            self.render_list(slots.list, buf, cx);
-        }
-        self.render_foot(slots.foot, buf, cx);
-    }
-
-    /// How much there is, as the header says it: the folder's entries, or the files and matches of a contents search.
-    pub(crate) fn count_label(&self) -> String {
-        if self.in_contents() {
-            let matches = format!("{} matches", self.hits.len());
-            return match self.live.as_ref().and_then(search::Running::files) {
-                Some(files) => format!("{} files · {matches}", walk::thousands(files)),
-                None => matches,
-            };
-        }
-        let children = self.rows.len().saturating_sub(usize::from(self.listing.has_up()));
-        format!("{} entries", walk::thousands(children))
-    }
-
-    /// The row under screen row `y` of the last frame: a hit of the contents search, or a row of the folder. `None`
-    /// over the bars, the foot, below the last row, and — in a contents search — over the status rows the frame draws
-    /// above the first hit and below the last one.
-    pub(crate) fn row_at_point(&self, y: u16) -> Option<usize> {
-        let list = self.slots.list;
-        if list.height == 0 || y < list.y || y >= list.bottom() {
-            return None;
-        }
-        if self.in_contents() {
-            // The hits are drawn from the third row of the list slot (two status rows sit above them), two rows a hit:
-            // the row drawn for hit `n` is `list.y + 2 + 2n`, and its matching line is the row under it.
-            let offset = usize::from(y - list.y).checked_sub(2)?;
-            let at = self.hit_scroll + offset / 2;
-            return (at < self.hits.len()).then_some(at);
-        }
-        let at = self.window.start + usize::from(y - list.y);
-        (at < self.seen()).then_some(at)
-    }
-}
-
-/// What the shown folder's children have changed: the changed files by name, and the child folders holding a change.
+/// The marks of the shown folder's children, from the change list: the changed files by name, and the child folders
+/// holding a change.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
     /// File name in the shown folder → its index in the change list.

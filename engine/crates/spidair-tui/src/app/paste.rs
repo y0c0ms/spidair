@@ -71,7 +71,7 @@ impl App {
     }
 
     /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice.
-    fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
+    pub(super) fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
         match clipboard_image::save(image) {
             Ok(path) => {
                 self.editor.insert_image(&path.display().to_string());

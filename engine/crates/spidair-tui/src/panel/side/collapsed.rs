@@ -1,7 +1,7 @@
 //! The collapsed side panel: an icon rail on the right edge.
 //!
-//! The rail is the divider column, the glyph cells and one badge cell: 3 columns in Nerd and unicode, 5 in ascii (whose
-//! glyphs are up to 3 wide), see [`width`]. The expand button (`«`, see [`icons::expand_glyph`]) is the FIRST item at
+//! The rail is the divider column, the glyph cells and one badge cell: 3 columns in Nerd and unicode, 4 in ascii (its
+//! `>>` and `<<` button is two cells wide), see [`width`]. The expand button (`«`, see [`icons::expand_glyph`]) is the FIRST item at
 //! the top of the rail, above the icons, as the expanded header's collapse button is at its own top-right; the tab icons
 //! are stacked one per row under it, in the current icon mode, and the current tab sits on the selected chip like in the
 //! header strip. The badges stay: the unseen dot (pulsing, still with low motion), the count (`+` from ten up), and a

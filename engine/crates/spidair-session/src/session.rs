@@ -1351,6 +1351,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use spidair_types::{AssistantMessage, ContentBlock, CustomMessage, ToolResultMessage, UserMessage};
 
     use super::*;
@@ -1667,6 +1668,133 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(texts, expected, "each entry once");
+    }
+
+    /// Three handles on one session file, each appending its own kind of entry at once: a message, a custom entry and a
+    /// compaction (what the compaction and the extensions write). Every entry of every writer is in the file once, every
+    /// id is unique, and the path reads back as one line.
+    #[test]
+    fn three_writers_of_three_kinds_keep_every_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("start")))
+            .unwrap();
+        let path = session.path().to_path_buf();
+        let per_writer: usize = 60;
+        let mut messages = session;
+        let mut customs = Session::open(&path).unwrap();
+        let mut compactions = Session::open(&path).unwrap();
+        let writers = [
+            std::thread::spawn(move || {
+                for i in 0..per_writer {
+                    messages
+                        .append_message(Message::User(UserMessage::new(format!("msg {i}"))))
+                        .unwrap();
+                }
+            }),
+            std::thread::spawn(move || {
+                for i in 0..per_writer {
+                    customs.append_custom("probe", Some(json!({"n": i}))).unwrap();
+                }
+            }),
+            std::thread::spawn(move || {
+                for i in 0..per_writer {
+                    compactions
+                        .append_compaction(NewCompaction {
+                            summary: format!("summary {i}"),
+                            first_kept_entry_id: None,
+                            tokens_before: i as u64,
+                            details: None,
+                            usage: None,
+                            from_hook: None,
+                        })
+                        .unwrap();
+                }
+            }),
+        ];
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(reopened.len(), 1 + 3 * per_writer);
+        assert_eq!(reopened.unknown_lines(), 0, "no line is a duplicate id or unreadable");
+        let path_entries = reopened.path_entries().unwrap();
+        assert_eq!(path_entries.len(), reopened.len(), "the path holds every entry");
+        for pair in path_entries.windows(2) {
+            assert_eq!(pair[1].parent_id(), Some(pair[0].id()), "the path is one line");
+        }
+        let of = |kind: &str| path_entries.iter().filter(|e| e.kind() == kind).count();
+        assert_eq!(of("message"), 1 + per_writer, "the messages, and the start");
+        assert_eq!(of("custom"), per_writer, "the custom entries");
+        assert_eq!(of("compaction"), per_writer, "the compactions");
+    }
+
+    /// A crash cut the write of the next entry at every byte of its line, and a second handle (a restart, a second pane)
+    /// then appends. Each cut leaves the complete entries readable and the torn bytes as one garbage line; the new entry
+    /// parents on the last complete one. A cut that keeps the whole entry but not its newline keeps the entry.
+    #[test]
+    fn a_torn_append_at_every_byte_hides_no_earlier_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.append_message(Message::User(UserMessage::new("one"))).unwrap();
+        session.append_message(Message::User(UserMessage::new("two"))).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+        let complete = fs::read(&path).unwrap();
+        // The bytes of the next append, taken from a copy of the file: the line `three` makes.
+        let scratch = tempfile::tempdir().unwrap();
+        let copy = scratch.path().join("copy.jsonl");
+        fs::write(&copy, &complete).unwrap();
+        Session::open(&copy)
+            .unwrap()
+            .append_message(Message::User(UserMessage::new("three")))
+            .unwrap();
+        let line = fs::read(&copy).unwrap()[complete.len()..].to_vec();
+        let texts = |session: &Session| -> Vec<String> {
+            session
+                .path_entries()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Message(MessageEntry {
+                        message: Message::User(user),
+                        ..
+                    }) => Some(user.content.text()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for cut in 1..line.len() {
+            let mut bytes = complete.clone();
+            bytes.extend_from_slice(&line[..cut]);
+            fs::write(&path, &bytes).unwrap();
+            let whole = cut == line.len() - 1;
+            let before = if whole {
+                vec!["one", "two", "three"]
+            } else {
+                vec!["one", "two"]
+            };
+            let mut second = Session::open(&path).unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
+            assert_eq!(texts(&second), before, "cut at {cut}: the complete entries read back");
+            second
+                .append_message(Message::User(UserMessage::new("four")))
+                .unwrap_or_else(|e| panic!("cut at {cut}: the append: {e}"));
+            let reopened = Session::open(&path).unwrap();
+            let mut expected: Vec<&str> = before.clone();
+            expected.push("four");
+            assert_eq!(
+                texts(&reopened),
+                expected,
+                "cut at {cut}: the append lands after the last complete entry"
+            );
+            assert!(!reopened.is_read_only(), "cut at {cut}: the file stays writable");
+            let after = fs::read(&path).unwrap();
+            assert!(
+                after.starts_with(&bytes),
+                "cut at {cut}: no byte of the file is removed"
+            );
+        }
     }
 
     /// A crash cut the last line. The session still opens and takes appends: the next append seals the torn bytes with

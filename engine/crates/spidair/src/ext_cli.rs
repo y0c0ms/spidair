@@ -186,7 +186,7 @@ pub(crate) fn read_root(path: &Path) -> Result<Map<String, Value>, String> {
 }
 
 /// Writes `value` to `path` through a temp file in the same directory, then renames it over `path`.
-fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -244,6 +244,10 @@ fn print_table(rows: &[[String; 5]]) {
 /// Enables (`on`) or disables an extension in the config, writes it when that changes something, and prints the
 /// state the extension has now.
 fn switch(id: &str, on: bool, user_manifests: &[&'static str]) -> Result<ExitCode, String> {
+    if crate::packs::KNOWN.contains(&id) {
+        println!("{}", crate::packs::switch(id, on)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     let setup = Setup::load(user_manifests)?;
     setup.known(id)?;
     let (root, mut config) = setup.config()?;
