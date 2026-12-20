@@ -3,6 +3,12 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// Ctrl+C as the `win32-input-mode` key record `ConPTY` reads (`ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`): virtual key C, scan code
+/// 46, character 3, left Ctrl held, then released. `ConPTY` turns it into a Ctrl+C key event of the console. On the Windows host
+/// check a raw 0x03 did not interrupt a job of a shell started by a process in a new process group (the CI test runner's
+/// symptom), while this record did, most runs.
+const WIN32_CTRL_C: &[u8] = b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_";
+
 /// The bytes `key` sends to the shell. `application_cursor` is the shell's DECCKM mode (its cursor keys are `ESC O x`).
 /// Empty for a key a terminal sends nothing for (a lock key, a bare modifier).
 #[must_use]
@@ -10,6 +16,7 @@ pub(super) fn encode(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
     let mods = key.modifiers;
     let param = modifier_param(mods);
     let bytes: Vec<u8> = match key.code {
+        KeyCode::Char('c' | 'C') if cfg!(windows) && mods.contains(KeyModifiers::CONTROL) => WIN32_CTRL_C.to_vec(),
         KeyCode::Char(c) if mods.contains(KeyModifiers::CONTROL) => {
             control_byte(c).map_or_else(|| c.to_string().into_bytes(), |byte| vec![byte])
         }
@@ -147,7 +154,9 @@ mod tests {
 
     #[test]
     fn control_letters_are_control_codes() {
-        assert_eq!(encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL), false), [0x03]);
+        // Windows sends ctrl+c as the console's key record (see `WIN32_CTRL_C`); elsewhere it is the raw byte.
+        let ctrl_c: &[u8] = if cfg!(windows) { WIN32_CTRL_C } else { &[0x03] };
+        assert_eq!(encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL), false), ctrl_c);
         assert_eq!(encode(key(KeyCode::Char('['), KeyModifiers::CONTROL), false), [0x1b]);
         assert_eq!(encode(key(KeyCode::Char('\\'), KeyModifiers::CONTROL), false), [0x1c]);
     }

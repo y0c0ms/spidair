@@ -30,8 +30,9 @@ impl App {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
-        // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open.
-        if self.keymap.action(key) == Some(Action::Clear) {
+        // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
+        // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
+        if self.keymap.action(key) == Some(Action::Clear) && !self.side.takes_quit_keys() {
             return self.clear_key(now);
         }
         // Whether the prompt has the keys before this press: an Esc another box or panel had is theirs, and the press
@@ -543,6 +544,12 @@ impl App {
         // main views cycle on alt+m.
         if self.keymap.action(key) == Some(Action::CycleMainView) {
             self.cycle_main_view();
+            return true;
+        }
+        // Ctrl+P opens the Files tab's search field from anywhere, the prompt and the edit pane included, unless a dialog
+        // is in front (a dialog keeps every key).
+        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL && self.dialogs.is_empty() {
+            self.open_files_search();
             return true;
         }
         // A side view with a box open (the Git tab's commit box) keeps every key, Esc and alt+0 included; the panel

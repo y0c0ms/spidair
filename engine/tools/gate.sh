@@ -297,6 +297,8 @@ export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
 step budgets  budgets
 if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
 step git-env  git_env
+step session-waits python3 tools/check_session_waits.py crates  # a session entry is matched by its JSON form (support::session)
+step session-waits-unit python3 -m unittest discover -s tools -p test_check_session_waits.py
 step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
 step install-test bash tools/test_install.sh

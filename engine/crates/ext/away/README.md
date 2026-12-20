@@ -80,8 +80,10 @@ the spidair engine's `ExtHost` (`crates/spidair/src/ext_host.rs`), which answers
 The engine restarts itself into a rebuilt binary with an `exec` (`crates/spidair/src/restart.rs`), so nothing in memory
 survives it. Away is one run across that: `PortedExt::carried_state` writes away on, `since`, the report's events and
 the watchdog/stall counters as JSON, the old engine puts it in the session entry `engine_restart_state` before the
-`exec`, and the new engine hands it back through `Extension::restore_carried` before its first event (only when the
-entry is that restart's: `SPIDAIR_RESTARTED` names the commit that wrote it). The report at the end then counts the
+`exec` (every restart writes one, away off included: `awayOff`, with the report the agent has not had yet), and the new
+engine hands it back through `Extension::restore_carried` before its first event. Only that restart's entry is read: the
+newest one of the session, when no `engine_restart` marker comes after it, and `SPIDAIR_RESTARTED` names the commit that
+wrote it. An older "on" state is never restored. The report at the end then counts the
 work of both engines. `Extension::note` brings the host's own events into the same report (`host: engine restarted …`,
 `host: restart failed: …`), and a failed hand-over also starts a turn, so an unattended run goes on instead of
 stopping.
