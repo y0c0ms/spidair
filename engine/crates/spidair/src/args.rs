@@ -99,6 +99,10 @@ pub(crate) struct Args {
     /// Open the session and exit: the write-ahead check a restart candidate runs (hidden; `restart_engine` starts it).
     #[arg(long, hide = true)]
     pub(crate) restart_preflight: bool,
+    /// The launcher's hand-over file, from `SPIDAIR_LAUNCHER_HANDOVER` (set by `lib.rs` at start, not a flag): where a
+    /// Windows restart is written (see `launcher`).
+    #[arg(skip)]
+    pub(crate) launcher_handover: Option<PathBuf>,
     /// Do not write a session file.
     #[arg(long, conflicts_with_all = ["resume", "session"])]
     pub(crate) no_session: bool,
