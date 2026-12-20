@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spidair_types::{Error, Result};
 
@@ -37,14 +37,21 @@ fn open_lock_file(path: &Path) -> Result<File> {
 /// another spidair is refused meanwhile, and a claim that is taking the file refuses this hold. Dropping it ends the hold.
 #[derive(Debug)]
 pub(crate) struct Hold {
-    /// Kept open: the shared lock lives as long as the handle.
-    _file: File,
+    /// The lock file, open while the hold lasts; its shared lock is released by `drop`, under the map's mutex.
+    file: File,
     path: PathBuf,
+}
+
+/// The map of this process's holds. Its mutex is also held while a hold's OS lock is taken or released, so a check that
+/// reads the map and then the OS lock sees a hold of this process in one of the two, never in neither.
+fn held_here() -> MutexGuard<'static, BTreeMap<PathBuf, usize>> {
+    HELD_HERE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        let mut held = HELD_HERE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = held_here();
+        let _ = self.file.unlock();
         if let Some(holds) = held.get_mut(&self.path) {
             *holds -= 1;
             if *holds == 0 {
@@ -57,11 +64,8 @@ impl Drop for Hold {
 /// Whether another process holds the session file `path` open: a claim on it is refused, and this process has no session
 /// open on it (its own holds are not another spidair's).
 pub(crate) fn held_by_another_process(path: &Path) -> Result<bool> {
-    let held_here = HELD_HERE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(path);
-    if held_here {
+    let held = held_here();
+    if held.contains_key(path) {
         return Ok(false);
     }
     Ok(claim(path)?.is_none())
@@ -69,15 +73,12 @@ pub(crate) fn held_by_another_process(path: &Path) -> Result<bool> {
 
 pub(crate) fn hold(path: &Path) -> Result<Hold> {
     let file = open_lock_file(path)?;
+    let mut held = held_here();
     match file.try_lock_shared() {
         Ok(()) => {
-            *HELD_HERE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(path.to_path_buf())
-                .or_insert(0) += 1;
+            *held.entry(path.to_path_buf()).or_insert(0) += 1;
             Ok(Hold {
-                _file: file,
+                file,
                 path: path.to_path_buf(),
             })
         }
@@ -115,6 +116,9 @@ pub fn remove_lock_file(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -146,6 +150,37 @@ mod tests {
         let second = hold(&path).expect("second");
         assert!(claim(&path).expect("claim").is_none());
         drop((first, second));
+    }
+
+    /// A hold of this process changes while another thread asks whether another process holds the file. The answer is
+    /// never "another process": between a hold's OS lock and its map entry, or between the map removal and the unlock, the
+    /// file is held by this process only and must still read as this process's own.
+    /// Takes and drops holds of `path` until `stop` is set. A claim of the checker may be taking the file for a moment, so
+    /// a hold that is refused is not an error here.
+    fn churn_holds(path: &Path, stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            drop(hold(path));
+        }
+    }
+
+    #[test]
+    fn a_hold_of_this_process_is_never_read_as_another_process_while_it_changes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s_1.jsonl");
+        fs::write(&path, "x").expect("session file");
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let (path, stop) = (path.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || churn_holds(&path, &stop))
+        };
+        for _ in 0..20_000 {
+            assert!(
+                !held_by_another_process(&path).expect("the check"),
+                "this process's own hold read as another process's"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().expect("the churn thread");
     }
 
     #[test]

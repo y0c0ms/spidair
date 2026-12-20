@@ -1,43 +1,40 @@
-//! The Files tab of the side panel: a browser of the whole filesystem, with the session's changed paths still marked.
+//! The Files tab of the side panel: a browser of the session's project, with the changed paths still marked.
 //!
-//! Body, top to bottom: the **path bar** (`p` chip and the folder, shortened from the left with `…`), the **search
-//! row** (`name` or `contents` chip, the query, and the sort chip), a rule, the **list**, and two hint rows at the
-//! foot (the visible range counter takes the first one while the list is scrolled).
+//! Body, top to bottom: the **roots row** (the folders the tab jumps to, numbered `1`–`9` in the order they are drawn,
+//! with a `…` button for the ones that do not fit and `+ pin` for the folder shown), the **breadcrumb** (every folder of
+//! the path is a button; `ctrl+l` turns it into a typed path), the **search field** (always there, with the `Names` and
+//! `Contents` buttons), the **filters** row (`changed only`, the sort), a rule, the **list**, the act row (`↵ open`,
+//! `@ attach`) and two hint rows at the foot.
 //!
-//! A row is `mark · name` — a folder as `▸ name/`, a file by its name, and a file the session changed by its changed
-//! path, cut from the left with `…` so the file name stays, with its `+N -M` counts at the right. The marks are
-//! [`crate::panel::changes`]'s, unchanged: `~` modified, `+` added, `-` deleted, `>` renamed, `?` untracked, `!`
-//! conflicted; a folder holding a changed file shows a dim `•`. The list still answers "what did the agent touch".
+//! The list shows the folder, unless the search field holds a query: then it shows the matches of the whole project
+//! (`Names`: fuzzy over every path, see [`crate::panel::files::fuzzy`]; `Contents`: the lines that contain the query,
+//! see [`crate::panel::files::search`]). The roots row, the breadcrumb and the search field are the same whatever the
+//! list shows.
 //!
-//! Keys (focused; `Esc` with no bar open is the panel's): `↑`/`↓` or `k`/`j` move, `g`/`G` go to the ends,
-//! `PageUp`/`PageDown` by a window, `Enter`/`l`/`→` goes into a folder or opens the file in the edit view (`←`, `h`
-//! and `Backspace` go up), `[`/`]` walk the folder history, `~` is home, `\` the root, `.` the session folder, `p`
-//! edits the path, `r` reads the folder again, `s` cycles the sort in place, `/` focuses the search bar. The wheel
-//! scrolls 3 rows.
+//! A row is `mark · glyph · name` — a folder as `▸ name/`, a file by its name, and a file the session changed with its
+//! git letter at the right edge. The marks are [`crate::panel::changes`]'s, unchanged.
 //!
-//! The path bar (`p`) takes a typed path — `~`, `/` and `.` included, `Tab` completes the name under the cursor,
-//! `Enter` goes, `Esc` cancels — and a path that is not there leaves the bar open with the error beside it.
+//! Keys (list focused): `↑`/`↓` or `k`/`j` move, `g`/`G` go to the ends, `PageUp`/`PageDown` by a window, `Enter`/`l`/`→`
+//! go into a folder or open the file in the edit view (`←`, `h` and `Backspace` go up), `e` opens the file as `Enter`
+//! does, `@` attaches the file to the prompt as `@path`, `[`/`]` walk the folder history, `/` or `ctrl+p` (from anywhere)
+//! focus the search field, `1`–`9` open a root, `+` pins the folder shown, `x` unpins the pinned root shown, `alt+←`/
+//! `alt+→` move a pinned root, `c` shows the changed paths only, `s` cycles the sort, `r` reads everything again,
+//! `ctrl+l` types a path, `~` is home, `\` the root, `.` the session folder. The wheel scrolls 3 rows.
 //!
-//! The search bar (`/`) matches names as it is typed: instant, local, case-insensitive. `Tab` (or a second word after
-//! a space) flips the chip to `contents`, which searches inside the files of the folder — the `rg` child when ripgrep
-//! is on `PATH`, else the in-process `ignore` + `grep-searcher` pair (see [`crate::panel::files::search`]). Results
-//! stream in as `path:line` rows with the matching line under them; `esc` cancels a running search, `esc` again keeps
-//! the first word and goes back to `name`, `esc` once more closes the bar. `Enter` on a result opens its file in the
-//! edit view at that line.
+//! While the search field has the focus it has every key: typed text is the query, `tab` flips `Names`/`Contents`,
+//! the arrows move through the results, `enter` opens the selected one, `esc` gives the keys back (the query stays).
 //!
-//! **Nothing here blocks the draw.** The folder read ([`crate::panel::files::walk::read`]), the name filter over a
-//! long list and every contents search run on `std::thread::spawn` and come back over `std::sync::mpsc` channels the
-//! view owns; [`SideView::render`] and [`SideView::on_key`] drain them first. Reading one folder with `fs::read_dir`
-//! on the caller's thread stays allowed, which is why the app's [`FilesView::refresh`] (the git scan) can stay
-//! synchronous.
+//! **Nothing here blocks the draw.** The folder read ([`crate::panel::files::walk::read`]), the project index
+//! ([`crate::panel::files::fuzzy::spawn`]) and every contents search run on threads and come back over channels the view
+//! owns; [`SideView::render`] and [`SideView::on_key`] drain them first.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -45,29 +42,29 @@ use serde_json::Value;
 use super::icons::ViewIcon;
 use super::{Badge, RenderCtx, SideView, ViewRequest};
 use crate::panel::changes::{self, Baseline, Change};
-use crate::panel::changes_local::{self, EditBaselines};
+use crate::panel::changes_local::EditBaselines;
+use crate::panel::files::bars::Hits;
 use crate::panel::files::render::{Edit, Marks, Slots, home_dir, short_path};
-use crate::panel::files::search;
-use crate::panel::files::walk;
+use crate::panel::files::{fuzzy, search, walk};
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
-use crate::text::slice_or_empty;
+use crate::settings::SaveKey;
 
+mod keys;
+mod mouse;
+mod path;
 mod query;
+pub mod roots;
 
-/// Rows the body needs for the path bar, the search row, a rule, one list row and the two hints.
-pub(crate) const MIN_ROWS: u16 = 6;
-/// A list this long filters on a thread; a shorter one filters where the key arrives, which is instant.
-const FILTER_INLINE: usize = 400;
 /// Messages one pump takes before it gives the frame back (the channels are the workers' to fill).
 const DRAIN_MAX: usize = 256;
 /// How often an undrawn view looks for a folder read in flight (see [`FilesView::next_deadline`]).
 const LOADING_POLL: Duration = Duration::from_millis(100);
-/// Columns between the chips of a row.
-pub(crate) const GAP: u16 = 1;
+/// How long a project index is trusted before the search field walks the project again.
+const INDEX_TTL: Duration = Duration::from_secs(30);
 
 /// Where the changed files come from: git (the session's baseline of the repository) or, outside a repository, the
-/// content the edit and write calls replaced (see [`changes_local`]).
+/// content the edit and write calls replaced (see `changes_local`).
 enum Source {
     Git(Baseline),
     Local(EditBaselines),
@@ -86,23 +83,45 @@ struct Read {
     error: Option<String>,
 }
 
-/// Which bar has the keys.
+/// Which field has the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
-    /// No bar: the list has them.
+    /// No field: the list has them.
     None,
-    /// The path bar (`p`).
+    /// The path field (`ctrl+l`).
     Path,
-    /// The search bar (`/`).
+    /// The search field.
     Search,
 }
 
-/// What the search bar matches.
+/// What the search field matches: the names and paths of the project, or the lines inside its files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Names, as it is typed: instant, local.
+    /// Paths, fuzzily, as they are typed: instant, from the project index.
     Name,
-    /// Inside the files of the folder: the streaming search.
+    /// Lines inside the files of the project: the streaming search.
+    Contents,
+}
+
+/// A list of roots the row could not show, or the worktrees, which the list then holds in place of the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Menu {
+    /// The worktrees of the repository.
+    Worktrees,
+    /// The roots that did not fit the roots row.
+    Overflow,
+}
+
+/// What the list shows, decided from the menu, the query and the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Showing {
+    /// The folder's entries.
+    Tree,
+    /// A menu of roots.
+    Menu,
+    /// The project paths the query matches.
+    Names,
+    /// The lines the query matches.
     Contents,
 }
 
@@ -117,21 +136,28 @@ enum Pick {
 }
 
 /// The Files view. See the [module docs](self).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent flags: follow the selection, changed only, a folder read in flight, an index read in flight"
+)]
 pub struct FilesView {
     /// The session's folder: what the git scan reads, and what a typed relative path is relative to.
     session: PathBuf,
-    /// The folder the change paths are relative to (the repository, else the session folder).
+    /// The project: the repository the session folder sits in, else the session folder. The change paths are relative
+    /// to it, and so are the project index and the contents search.
     pub(crate) root: PathBuf,
     source: Source,
     pub(crate) changes: Vec<Change>,
+    /// The changed paths by their relative path, to the index of the change: the search's filter and its marks.
+    pub(crate) changed: HashMap<String, usize>,
     /// The folder shown and the listing last read from it.
     pub(crate) dir: PathBuf,
     pub(crate) listing: walk::Listing,
     /// The folders the tree has expanded (absolute paths): the open set survives a reload and a walk out and back.
     pub(crate) open: HashSet<PathBuf>,
-    /// The icon set of the type glyphs (the app's icon mode).
+    /// The icon set of the glyphs (the app's icon mode).
     pub(crate) icons: IconMode,
-    /// The rows the search bar lets through (indices into the listing's rows), and what the filter holds.
+    /// The tree's rows (indices into the listing), after the changed-only filter.
     pub(crate) rows: Vec<usize>,
     pub(crate) marks: Marks,
     /// The selection and the first visible row; `follow` reveals the selection at the next render.
@@ -143,14 +169,26 @@ pub struct FilesView {
     pub(crate) page: usize,
     /// The body's row layout of the last render (the mouse maps into it).
     pub(crate) slots: Slots,
-    /// The clock of the last frame, and the view's creation: what the search's spinner counts from.
+    /// The click map of the bars the last render drew.
+    pub(crate) bars: Hits,
+    /// The clock of the last frame, and the view's creation: what the spinners count from.
     clock: Instant,
     pub(crate) epoch: Instant,
     pub(crate) focus: Focus,
-    /// The path bar's text, and the search bar's.
+    /// The path field's text, and the search field's.
     pub(crate) edit: Edit,
     pub(crate) query: Edit,
     pub(crate) mode: Mode,
+    /// Whether the list shows the changed paths only.
+    pub(crate) changed_only: bool,
+    /// The project's paths, read on a thread (see [`fuzzy`]), the matches of the query among them, best first, and
+    /// whether an index read is in flight.
+    pub(crate) index: fuzzy::Index,
+    pub(crate) found: Vec<fuzzy::Found>,
+    index_tx: Sender<fuzzy::Index>,
+    index_rx: Receiver<fuzzy::Index>,
+    pub(crate) index_busy: bool,
+    index_at: Option<Instant>,
     /// The contents search's rows and its own selection.
     pub(crate) hits: Vec<search::Hit>,
     pub(crate) hit_at: usize,
@@ -161,11 +199,10 @@ pub struct FilesView {
     at: usize,
     /// Why the last read or the last search failed, shown in the body.
     pub(crate) error: Option<String>,
-    /// The folder reads' channel and the ticket of the last one asked for, and the name filter of a long list.
+    /// The folder reads' channel and the ticket of the last one asked for.
     rx: Receiver<Read>,
     tx: Sender<Read>,
     list_gen: u64,
-    filter: Option<walk::Filter>,
     /// A folder read is in flight.
     loading: bool,
     /// The row of the last left press, which selected it: a second press on the same row opens it.
@@ -174,6 +211,22 @@ pub struct FilesView {
     edits: HashMap<String, PathBuf>,
     /// What the last key press asked the app to do (opening the edit view), taken once.
     request: Option<ViewRequest>,
+    /// The roots, in the order the row draws them, and the buttons they make.
+    pub(crate) roots: Vec<roots::Root>,
+    pub(crate) items: Vec<roots::Item>,
+    /// How many of the buttons the last frame drew (the rest are in the `…` menu).
+    pub(crate) visible_items: usize,
+    /// The root the view is in: the last one chosen, which the row lights.
+    pub(crate) lit: Option<PathBuf>,
+    /// The pinned folders, in the order the settings hold them.
+    pins: Vec<PathBuf>,
+    /// The home folder: the roots row's `home` button and the breadcrumb's `~`.
+    pub(crate) home: Option<PathBuf>,
+    filesystem: Vec<PathBuf>,
+    worktrees: Vec<PathBuf>,
+    extensions: Vec<roots::ExtensionRoot>,
+    /// The menu the list shows instead of the folder, while one is open.
+    pub(crate) menu: Option<Menu>,
 }
 
 impl FilesView {
@@ -193,18 +246,30 @@ impl FilesView {
 
     /// The view of `source`, starting in `session`.
     fn with(session: PathBuf, source: Source) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        // A git view's paths are relative to the repository the session sits in; a local one's to the session folder.
         let root = match source {
             Source::Local(_) => session.clone(),
             Source::Git(_) => repo_root(&session),
         };
-        let mut view = Self {
+        let mut view = Self::blank(session, source, root);
+        view.history.push(view.dir.clone());
+        view.rebuild_roots();
+        view.reload();
+        view
+    }
+
+    /// The view with no rows yet, browsing `session` of the project `root`.
+    fn blank(session: PathBuf, source: Source, root: PathBuf) -> Self {
+        let (tx, rx) = channel();
+        let (index_tx, index_rx) = channel();
+        Self {
+            worktrees: roots::worktrees(&root),
             root,
             dir: session.clone(),
+            lit: Some(session.clone()),
             session,
             source,
             changes: Vec::new(),
+            changed: HashMap::new(),
             listing: walk::Listing::default(),
             open: HashSet::new(),
             icons: IconMode::Unicode,
@@ -216,12 +281,20 @@ impl FilesView {
             window: walk::Window::of(0, 1, 0),
             page: 1,
             slots: Slots::default(),
+            bars: Hits::default(),
             clock: Instant::now(),
             epoch: Instant::now(),
             focus: Focus::None,
             edit: Edit::default(),
             query: Edit::default(),
             mode: Mode::Name,
+            changed_only: false,
+            index: fuzzy::Index::default(),
+            found: Vec::new(),
+            index_tx,
+            index_rx,
+            index_busy: false,
+            index_at: None,
             hits: Vec::new(),
             hit_at: 0,
             hit_scroll: 0,
@@ -232,15 +305,19 @@ impl FilesView {
             rx,
             tx,
             list_gen: 0,
-            filter: None,
             loading: false,
             pressed: None,
             edits: HashMap::new(),
             request: None,
-        };
-        view.history.push(view.dir.clone());
-        view.reload();
-        view
+            roots: Vec::new(),
+            items: Vec::new(),
+            visible_items: 0,
+            pins: Vec::new(),
+            home: home_dir(),
+            filesystem: roots::filesystem(),
+            extensions: Vec::new(),
+            menu: None,
+        }
     }
 
     /// Whether the view marks edit and write calls only (no git repository).
@@ -267,10 +344,35 @@ impl FilesView {
         }
     }
 
+    /// The pinned folders, in the order the settings hold them.
+    #[must_use]
+    pub fn pins(&self) -> &[PathBuf] {
+        &self.pins
+    }
+
+    /// Replaces the pinned folders (the settings' `files.pins` at start, and the pins of the session before a switch).
+    pub fn set_pins(&mut self, pins: Vec<PathBuf>) {
+        self.pins = pins;
+        self.rebuild_roots();
+    }
+
+    /// Replaces the roots extensions added (the plug buttons of the roots row).
+    pub fn set_extension_roots(&mut self, extensions: Vec<roots::ExtensionRoot>) {
+        self.extensions = extensions;
+        self.rebuild_roots();
+    }
+
     /// Replaces the change list, and so the marks. The selection stays on the same child when it is still listed.
     pub fn set_changes(&mut self, changes: Vec<Change>) {
+        self.changed = changes
+            .iter()
+            .enumerate()
+            .map(|(at, change)| (change.path.clone(), at))
+            .collect();
         self.changes = changes;
         self.rebuild_marks();
+        self.refind();
+        self.refilter();
     }
 
     /// Scans the repository again ([`changes::scan`] against the baseline) and reads the shown folder again. Returns
@@ -358,16 +460,16 @@ impl FilesView {
         &self.changes
     }
 
-    /// How many rows the list draws, the `..` row included (0 while a filter is in flight).
+    /// How many rows the list draws now (the tree's rows, the matches, or the lines of a contents search).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.seen()
     }
 
     /// Whether the list has no row to draw.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.seen() == 0
     }
 
     /// Reads the shown folder again on a thread. The answer is dropped when a newer read started in the meantime.
@@ -400,7 +502,7 @@ impl FilesView {
         });
     }
 
-    /// Shows `dir`: the start of a visit, so the selection and the filter go and the folder is read on a thread.
+    /// Shows `dir`: the start of a visit, so the selection goes and the folder is read on a thread.
     fn show(&mut self, dir: PathBuf) {
         self.dir = dir;
         self.selected = 0;
@@ -408,7 +510,7 @@ impl FilesView {
         self.follow = true;
         self.error = None;
         self.focus = Focus::None;
-        self.close_search();
+        self.menu = None;
         self.rows.clear();
         self.marks = Marks::default();
         self.reload();
@@ -484,7 +586,7 @@ impl FilesView {
         self.rows.get(at).copied()
     }
 
-    /// The row selected in the list.
+    /// The row selected in the tree.
     fn selected_row(&self) -> Option<walk::Row<'_>> {
         self.listing.row(self.row_at(self.selected)?)
     }
@@ -497,32 +599,61 @@ impl FilesView {
         }
     }
 
-    /// The rows the name query lets through. A long list filters on a thread; the rows it has stay until that answer
-    /// arrives, and a stale answer is dropped by its generation.
-    fn refilter(&mut self) {
-        let query = self.query.text.clone();
-        if !query.trim().is_empty() && self.listing.len() > FILTER_INLINE {
-            self.filter = Some(walk::Filter::start(&self.listing, &query));
-            return;
+    /// What the list shows now: the menu while one is open, the query's matches or lines when there is a query, else
+    /// the folder.
+    pub(crate) fn showing(&self) -> Showing {
+        if self.menu.is_some() {
+            Showing::Menu
+        } else if self.query.text.trim().is_empty() {
+            Showing::Tree
+        } else if self.mode == Mode::Contents {
+            Showing::Contents
+        } else {
+            Showing::Names
         }
-        self.filter = None;
-        self.apply_rows(self.listing.matching(&query));
     }
 
-    /// The rows the list shows now, with the selection kept as close as it can be.
-    fn apply_rows(&mut self, rows: Vec<usize>) {
-        self.rows = rows;
+    /// The tree's rows: every row of the folder, or with `changed only` the ones that carry a change (the way up stays).
+    fn refilter(&mut self) {
+        let all = self.listing.matching("");
+        self.rows = if self.changed_only {
+            all.into_iter().filter(|&row| self.is_marked(row)).collect()
+        } else {
+            all
+        };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.follow = true;
+    }
+
+    /// Whether the tree row `row` carries a change: a file the session changed, or a folder holding one.
+    fn is_marked(&self, row: usize) -> bool {
+        match self.listing.row(row) {
+            Some(walk::Row::Entry(entry)) if entry.dir => self.marks.dirs.contains(&entry.name),
+            Some(walk::Row::Entry(entry)) => self.marks.files.contains_key(&entry.name),
+            _ => true,
+        }
+    }
+
+    /// Matches the query again against the project index, when the list shows names. The matches replace the old ones
+    /// and the selection stays where it was, clamped.
+    pub(crate) fn refind(&mut self) {
+        if self.mode != Mode::Name {
+            self.found.clear();
+            return;
+        }
+        let changed_only = self.changed_only;
+        let changed = &self.changed;
+        self.found = fuzzy::rank(&self.query.text, &self.index.entries, |rel| {
+            !changed_only || changed.contains_key(rel)
+        });
+        self.selected = self.selected.min(self.found.len().saturating_sub(1));
     }
 
     /// Cycles the sort in place: the rows are re-ordered, the disk is not read again.
     fn cycle_sort(&mut self) {
         let keep = self.selected_path();
         self.listing.sort(self.listing.sort_mode().next());
-        self.filter = None;
-        let query = self.query.text.clone();
-        self.rows = self.listing.matching(&query);
+        self.refilter();
         self.reselect(keep);
     }
 
@@ -546,19 +677,21 @@ impl FilesView {
 
     /// Whether the body shows the contents search's results.
     pub(crate) fn in_contents(&self) -> bool {
-        self.mode == Mode::Contents && self.focus == Focus::Search
+        self.showing() == Showing::Contents
     }
 
-    /// How many rows the body can move over: the hits of a contents search, else the folder's rows.
+    /// How many rows the body can move over: the menu's roots, the matches, the hits of a contents search, or the
+    /// folder's rows.
     pub(crate) fn seen(&self) -> usize {
-        if self.in_contents() {
-            self.hits.len()
-        } else {
-            self.rows.len()
+        match self.showing() {
+            Showing::Tree => self.rows.len(),
+            Showing::Menu => self.menu_roots().len(),
+            Showing::Names => self.found.len(),
+            Showing::Contents => self.hits.len(),
         }
     }
 
-    /// Where the selection is: in the hits of a contents search, else in the folder's rows.
+    /// Where the selection is: in the hits of a contents search, else in the list's rows.
     fn index(&self) -> usize {
         if self.in_contents() { self.hit_at } else { self.selected }
     }
@@ -595,20 +728,51 @@ impl FilesView {
         true
     }
 
-    /// `Enter` on the selected row: toggles a folder, goes up on `..`, or opens the file in the edit view.
+    /// `Enter` on the selected row: a menu's root opens, a contents hit opens its file at the line, a match opens its
+    /// file or folder, and a tree row toggles a folder, goes up on `..`, or opens the file in the edit view.
     fn open(&mut self) -> bool {
-        if self.in_contents() {
-            return self.open_hit();
+        match self.showing() {
+            Showing::Menu => self.open_menu_row(),
+            Showing::Contents => self.open_hit(),
+            Showing::Names => self.open_found(),
+            Showing::Tree => match self.pick() {
+                Some(Pick::Up) => self.up(),
+                Some(Pick::Dir(path)) => self.toggle(path),
+                Some(Pick::File(path)) => {
+                    self.request = Some(ViewRequest::OpenEditView { path, line: None });
+                    true
+                }
+                None => false,
+            },
         }
-        match self.pick() {
-            Some(Pick::Up) => self.up(),
-            Some(Pick::Dir(path)) => self.toggle(path),
-            Some(Pick::File(path)) => {
-                self.request = Some(ViewRequest::OpenEditView { path, line: None });
-                true
-            }
+    }
+
+    /// `Enter` on a menu row: the root it names opens.
+    fn open_menu_row(&mut self) -> bool {
+        match self.menu_roots().get(self.selected).copied() {
+            Some(at) => self.open_root(at),
             None => false,
         }
+    }
+
+    /// `Enter` on a match: a file opens in the edit view (the search stays, so the next one can be opened); a folder
+    /// is gone to, and the search is cleared.
+    fn open_found(&mut self) -> bool {
+        let Some(found) = self.found.get(self.selected) else {
+            return false;
+        };
+        let Some(entry) = self.index.entries.get(found.at) else {
+            return false;
+        };
+        let path = self.root.join(&entry.rel);
+        if entry.dir {
+            self.focus = Focus::None;
+            self.query = Edit::default();
+            self.refind();
+            return self.go(path);
+        }
+        self.request = Some(ViewRequest::OpenEditView { path, line: None });
+        true
     }
 
     /// Toggles the folder `path` in place: opens it (its children are read on the next walk) or closes it. The open
@@ -621,7 +785,7 @@ impl FilesView {
         true
     }
 
-    /// `space` on the selected row: a folder folds open or closed, anything else is left to `enter`.
+    /// `space` on the selected row: a folder folds open or closed like `enter`, anything else is left to `enter`.
     fn fold(&mut self) -> bool {
         match self.pick() {
             Some(Pick::Dir(path)) => self.toggle(path),
@@ -653,129 +817,236 @@ impl FilesView {
     /// `Enter` on a contents result: the file it names, at the line it matched.
     fn open_hit(&mut self) -> bool {
         let (path, line) = match self.hits.get(self.hit_at) {
-            Some(hit) => (self.dir.join(&hit.path), hit.line),
+            Some(hit) => (self.root.join(&hit.path), hit.line),
             None => return false,
         };
         self.request = Some(ViewRequest::OpenEditView { path, line: Some(line) });
         true
     }
 
-    /// `p`: the path bar opens on the shown folder.
-    fn start_path(&mut self) {
+    /// `@`: the selected file goes into the prompt as `@path`, its absolute path.
+    fn attach(&mut self) -> bool {
+        let Some(path) = self.selected_file() else {
+            return false;
+        };
+        self.request = Some(ViewRequest::InsertPrompt(format!("@{}", path.display())));
+        true
+    }
+
+    /// The selected file (a tree row, or a match) as a path, `None` on a folder or a row that is no file.
+    fn selected_file(&self) -> Option<PathBuf> {
+        match self.showing() {
+            Showing::Tree => match self.pick()? {
+                Pick::File(path) => Some(path),
+                _ => None,
+            },
+            Showing::Names => {
+                let found = self.found.get(self.selected)?;
+                let entry = self.index.entries.get(found.at)?;
+                (!entry.dir).then(|| self.root.join(&entry.rel))
+            }
+            Showing::Menu | Showing::Contents => None,
+        }
+    }
+
+    /// The roots the open menu lists, as indices into the roots: the worktrees, or the roots that did not fit the row.
+    pub(crate) fn menu_roots(&self) -> Vec<usize> {
+        match self.menu {
+            None => Vec::new(),
+            Some(Menu::Worktrees) => self
+                .roots
+                .iter()
+                .enumerate()
+                .filter(|(_, root)| root.kind == roots::Kind::Worktree)
+                .map(|(at, _)| at)
+                .collect(),
+            Some(Menu::Overflow) => self
+                .items
+                .iter()
+                .skip(self.visible_items)
+                .flat_map(item_roots)
+                .collect(),
+        }
+    }
+
+    /// Chooses the button `item` of the roots row: a root opens its folder, the worktrees' button opens its menu.
+    fn choose(&mut self, item: usize) -> bool {
+        match self.items.get(item).cloned() {
+            Some(roots::Item::Root(at)) => self.open_root(at),
+            Some(roots::Item::Worktrees(_)) => self.open_menu(Menu::Worktrees),
+            None => false,
+        }
+    }
+
+    /// Opens the root `at`: its folder is shown and the row lights it. Any menu closes.
+    fn open_root(&mut self, at: usize) -> bool {
+        let Some(root) = self.roots.get(at) else {
+            return false;
+        };
+        let path = root.path.clone();
+        self.menu = None;
+        self.lit = Some(path.clone());
+        self.go(path)
+    }
+
+    /// Opens a menu on the list, with its first row selected.
+    fn open_menu(&mut self, menu: Menu) -> bool {
+        self.menu = Some(menu);
+        self.selected = 0;
+        self.scroll = 0;
+        self.follow = true;
+        self.pressed = None;
+        true
+    }
+
+    /// The roots row's buttons, as the row draws them now.
+    pub(crate) fn rebuild_roots(&mut self) {
+        let repo = (!self.root.as_os_str().is_empty() && self.root != self.session).then_some(self.root.as_path());
+        self.roots = roots::build(&roots::Sources {
+            session: &self.session,
+            repo,
+            worktrees: &self.worktrees,
+            home: self.home.as_deref(),
+            filesystem: &self.filesystem,
+            pins: &self.pins,
+            extensions: &self.extensions,
+        });
+        self.items = roots::items(&self.roots);
+    }
+
+    /// `+`, and the `+ pin` button: the folder shown joins the pinned folders, unless it is a root already.
+    fn pin_current(&mut self) -> bool {
+        let dir = self.dir.clone();
+        if !dir.is_dir() || self.roots.iter().any(|root| root.path == dir) {
+            return false;
+        }
+        self.pins.push(dir);
+        self.rebuild_roots();
+        self.save_pins();
+        true
+    }
+
+    /// `x` and a right click: unpins the pinned folder `path`, and the root it was lights the session instead.
+    fn unpin(&mut self, path: &Path) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|pin| pin.as_path() != path);
+        if self.pins.len() == before {
+            return false;
+        }
+        if self.lit.as_deref() == Some(path) {
+            self.lit = Some(self.session.clone());
+        }
+        self.rebuild_roots();
+        self.save_pins();
+        true
+    }
+
+    /// `alt+←` and `alt+→`: the lit pinned folder moves `delta` places in the pins.
+    fn move_pin(&mut self, delta: isize) -> bool {
+        let Some(at) = self.lit_pin() else {
+            return false;
+        };
+        let Some(to) = at.checked_add_signed(delta) else {
+            return false;
+        };
+        if to >= self.pins.len() {
+            return false;
+        }
+        self.pins.swap(at, to);
+        self.rebuild_roots();
+        self.save_pins();
+        true
+    }
+
+    /// The index in the pins of the root the view is in, when that root is a pinned folder.
+    fn lit_pin(&self) -> Option<usize> {
+        let lit = self.lit.as_deref()?;
+        self.pins.iter().position(|pin| pin.as_path() == lit)
+    }
+
+    /// Asks the app to save the pins in the settings (`files.pins`), in their order.
+    fn save_pins(&mut self) {
+        let value = Value::Array(
+            self.pins
+                .iter()
+                .map(|pin| Value::String(pin.to_string_lossy().into_owned()))
+                .collect(),
+        );
+        self.request = Some(ViewRequest::SaveSetting {
+            save: SaveKey::Setting {
+                path: crate::settings::pins::PINS_KEY
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+            },
+            value,
+        });
+    }
+
+    /// `c`: the list shows the changed paths only, or everything again.
+    fn toggle_changed(&mut self) -> bool {
+        self.changed_only = !self.changed_only;
+        self.refilter();
+        self.refind();
+        true
+    }
+
+    /// `r`: the roots, the worktrees and the project index are read again, and the folder with them.
+    fn reload_all(&mut self) -> bool {
+        self.worktrees = roots::worktrees(&self.root);
+        self.filesystem = roots::filesystem();
+        self.rebuild_roots();
+        self.index_at = None;
+        self.reload();
+        self.ensure_index();
+        true
+    }
+
+    /// Starts reading the project's paths on a thread, unless one is in flight or the index is still fresh.
+    pub(crate) fn ensure_index(&mut self) {
+        if self.index_busy || self.root.as_os_str().is_empty() {
+            return;
+        }
+        if self.index_at.is_some_and(|at| at.elapsed() < INDEX_TTL) {
+            return;
+        }
+        self.index_busy = true;
+        fuzzy::spawn(self.root.clone(), self.index_tx.clone());
+    }
+
+    /// Takes the project index when the thread sent it, and matches the query against it. True when it arrived.
+    fn pump_index(&mut self) -> bool {
+        let Ok(index) = self.index_rx.try_recv() else {
+            return false;
+        };
+        self.index = index;
+        self.index_busy = false;
+        self.index_at = Some(Instant::now());
+        self.refind();
+        true
+    }
+
+    /// `ctrl+l`: the breadcrumb becomes a path field, opened on the folder shown.
+    fn start_path(&mut self) -> bool {
         self.focus = Focus::Path;
         self.edit = Edit::new(short_path(&self.dir));
         self.error = None;
-        self.close_search();
         self.pressed = None;
-    }
-
-    /// A key in the path bar: typing, moving, completing, going.
-    fn path_key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Esc => self.focus = Focus::None,
-            KeyCode::Enter => return self.jump(),
-            KeyCode::Tab => self.complete(),
-            KeyCode::Backspace => {
-                self.edit.backspace();
-            }
-            KeyCode::Delete => {
-                self.edit.delete();
-            }
-            KeyCode::Left => {
-                self.edit.left();
-            }
-            KeyCode::Right => {
-                self.edit.right();
-            }
-            KeyCode::Home => self.edit.at = 0,
-            KeyCode::End => self.edit.at = self.edit.text.len(),
-            KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => self.edit.insert(c),
-            _ => return false,
-        }
-        self.error = None;
         true
     }
 
-    /// `Enter` in the path bar: goes to what was typed. A path that is not there keeps the bar open with the reason
-    /// beside it, so the typing is not lost.
-    fn jump(&mut self) -> bool {
-        let typed = self.edit.text.trim().to_owned();
-        let path = self.resolve(&typed).filter(|path| path.exists());
-        let Some(path) = path else {
-            self.error = Some(format!("no such path: {typed}"));
-            return true;
-        };
-        self.focus = Focus::None;
+    /// `/`, and `ctrl+p` from anywhere: the search field takes the keys, with the query it had.
+    pub fn focus_search(&mut self) {
+        self.focus = Focus::Search;
         self.error = None;
-        if path.is_dir() {
-            self.go(path);
-            return true;
-        }
-        self.request = Some(ViewRequest::OpenEditView { path, line: None });
-        true
+        self.pressed = None;
+        self.ensure_index();
+        self.refind();
     }
 
-    /// The path a typed one names: `~` is home, the rest is resolved against the session folder (absolute paths
-    /// stay as they are). Nothing is read from the disk.
-    fn resolve(&self, typed: &str) -> Option<PathBuf> {
-        let typed = typed.trim();
-        if typed.is_empty() {
-            return None;
-        }
-        if let Some(rest) = typed.strip_prefix('~') {
-            let home = home_dir()?;
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return Some(if rest.is_empty() { home } else { home.join(rest) });
-        }
-        Some(changes_local::resolve(&self.session, typed))
-    }
-
-    /// `Tab` in the path bar: the name under the cursor completes against the folder it names, to the longest common
-    /// prefix of its matches; a folder that is the only match completes with its `/`.
-    fn complete(&mut self) {
-        let head = slice_or_empty(&self.edit.text, ..self.edit.at);
-        let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
-        let Some(segment) = head.get(cut..) else { return };
-        if segment.is_empty() {
-            return;
-        }
-        let parent = slice_or_empty(head, ..cut);
-        let Some(folder) = self.resolve(parent) else { return };
-        let Ok(reader) = std::fs::read_dir(&folder) else { return };
-        let mut matches: Vec<(String, bool)> = reader
-            .filter_map(Result::ok)
-            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-            .filter(|(name, _)| name.to_lowercase().starts_with(&segment.to_lowercase()))
-            .map(|(name, path)| {
-                let dir = path.is_dir();
-                (name, dir)
-            })
-            .collect();
-        matches.sort();
-        let Some((first, only_dir)) = matches.first() else {
-            return;
-        };
-        let mut fill = first.clone();
-        for (name, _) in &matches[1..] {
-            let common = fill.chars().zip(name.chars()).take_while(|(a, b)| a == b).count();
-            fill = fill.chars().take(common).collect();
-        }
-        let keep = segment.chars().count();
-        if fill.chars().count() <= keep {
-            return;
-        }
-        let rest: String = fill.chars().skip(keep).collect();
-        for c in rest.chars() {
-            self.edit.insert(c);
-        }
-        if matches.len() == 1 && *only_dir {
-            self.edit.insert('/');
-        }
-    }
-
-    /// Advances the view to `now`, drawn or not: takes what the workers sent, so a listing that arrived with
-    /// the column collapsed ends the loading state (the rail's shimmer under the Files icon stayed until a click drew
-    /// the view). True when the loading state changed, so the rail is drawn again.
+    /// Advances the view to `now`, drawn or not: takes what the workers sent, so a listing that arrived with the column
+    /// collapsed ends the loading state (the rail's shimmer under the Files icon stayed until a click drew the view).
+    /// True when the loading state changed, so the rail is drawn again.
     pub fn tick(&mut self, now: Instant) -> bool {
         let was = self.loading;
         self.pump(now);
@@ -798,11 +1069,7 @@ impl FilesView {
                 self.apply_listing(read.path, *read.listing, read.error);
             }
         }
-        let ready = self.filter.as_mut().and_then(walk::Filter::take);
-        if let Some(rows) = ready {
-            self.filter = None;
-            self.apply_rows(rows);
-        }
+        self.pump_index();
         self.pump_search();
     }
 
@@ -829,6 +1096,14 @@ impl FilesView {
     }
 }
 
+/// The roots one button of the roots row stands for: the root itself, or the worktrees of a group.
+fn item_roots(item: &roots::Item) -> Vec<usize> {
+    match item {
+        roots::Item::Root(at) => vec![*at],
+        roots::Item::Worktrees(group) => group.clone(),
+    }
+}
+
 impl SideView for FilesView {
     fn id(&self) -> &'static str {
         "files"
@@ -842,7 +1117,7 @@ impl SideView for FilesView {
         ViewIcon::Files
     }
 
-    /// How much there is: the folder's entries, or the files and matches of a contents search.
+    /// How much there is: the folder's entries, or the matches and lines of a search.
     fn meta(&self) -> String {
         self.count_label()
     }
@@ -870,13 +1145,12 @@ impl SideView for FilesView {
         })
     }
 
-    /// Tab (and Shift+Tab) goes list → path → search → list; Shift+Tab the other way. The path bar and the search bar
-    /// keep Tab for their own use (completion, name or contents), so there Shift+Tab is the one that moves on.
-    fn cycle_pane(&mut self, forward: bool) -> bool {
-        match (self.focus, forward) {
-            (Focus::None, true) | (Focus::Search, false) => self.start_path(),
-            (Focus::Path, true) | (Focus::None, false) => self.start_search(),
-            (Focus::Search, true) | (Focus::Path, false) => self.focus = Focus::None,
+    /// Tab (and Shift+Tab) the list does not use moves the keys to the search field, and from there back to the list.
+    /// The search field keeps Tab for its own use (Names or Contents).
+    fn cycle_pane(&mut self, _forward: bool) -> bool {
+        match self.focus {
+            Focus::None => self.focus_search(),
+            Focus::Path | Focus::Search => self.focus = Focus::None,
         }
         true
     }
@@ -888,83 +1162,42 @@ impl SideView for FilesView {
             Focus::Search => return self.search_key(key),
             Focus::None => {}
         }
-        let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let letter = |c: char| plain && key.code == KeyCode::Char(c);
-        match key.code {
-            _ if key.code == KeyCode::Up || letter('k') => self.move_by(-1),
-            _ if key.code == KeyCode::Down || letter('j') => self.move_by(1),
-            _ if key.code == KeyCode::PageUp => self.page_by(-1),
-            _ if key.code == KeyCode::PageDown => self.page_by(1),
-            KeyCode::Char('g') if plain => self.select_row(0),
-            KeyCode::Char('G') if plain => self.select_row(self.seen().saturating_sub(1)),
-            KeyCode::Enter => return self.open(),
-            KeyCode::Char('l') | KeyCode::Right if plain => return self.open(),
-            // `space` folds a folder open or closed like `enter`, but never opens a file: only folders fold.
-            KeyCode::Char(' ') => return self.fold(),
-            // The moves stay the tab's own keys even where they cannot move any more: at the root there is nothing
-            // above, and at the start of the history nothing behind. `h` collapses an open folder first.
-            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace if plain => {
-                self.up_or_collapse();
-            }
-            KeyCode::Char('[') => {
-                self.back();
-            }
-            KeyCode::Char(']') => {
-                self.forward();
-            }
-            KeyCode::Char('~') => {
-                if let Some(home) = home_dir() {
-                    self.go(home);
-                }
-            }
-            KeyCode::Char('\\') => {
-                let root = self.dir.ancestors().last().map(Path::to_path_buf);
-                if let Some(root) = root.filter(|root| !root.as_os_str().is_empty()) {
-                    self.go(root);
-                }
-            }
-            KeyCode::Char('.') => {
-                let session = self.session.clone();
-                self.go(session);
-            }
-            KeyCode::Char('p') => self.start_path(),
-            KeyCode::Char('/') => self.start_search(),
-            KeyCode::Char('s') => self.cycle_sort(),
-            KeyCode::Char('r') => self.reload(),
-            _ => return false,
+        if self.menu.is_some() && self.menu_key(key) {
+            return true;
         }
-        true
+        self.list_key(key)
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
         self.pump(self.clock);
         let rows = isize::from(wheel.rows);
         match ev.kind {
-            MouseEventKind::ScrollUp => return self.wheel(-rows),
-            MouseEventKind::ScrollDown => return self.wheel(rows),
-            MouseEventKind::Down(MouseButton::Left) => {}
-            _ => return false,
+            MouseEventKind::ScrollUp => self.wheel(-rows),
+            MouseEventKind::ScrollDown => self.wheel(rows),
+            MouseEventKind::Down(MouseButton::Left) => self.click(ev.column, ev.row),
+            MouseEventKind::Down(MouseButton::Right) => self.unpin_at(ev.column, ev.row),
+            _ => false,
         }
-        let Some(at) = self.row_at_point(ev.row) else {
-            return false;
-        };
-        let again = self.pressed == Some(at) && self.index() == at;
-        self.select_row(at);
-        if again {
-            return self.open();
-        }
-        self.pressed = Some(at);
-        true
     }
 
     fn take_request(&mut self) -> Option<ViewRequest> {
         self.request.take()
     }
 
-    /// While a bar has the keys it keeps every one of them, `Esc` and `alt+0` included: the panel only acts on what
-    /// the bar did not use.
+    /// While a field has the keys it keeps every one of them, `Esc` and `alt+0` included: the panel only acts on what
+    /// the field did not use.
     fn modal(&self) -> bool {
         self.focus != Focus::None
+    }
+
+    /// `Esc` leaves an open menu (and the search field) before the panel gives its keys back.
+    fn takes_esc(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// The panel's focus left: the search field gives the keys up with it (its query stays).
+    fn lost_focus(&mut self) {
+        self.focus = Focus::None;
     }
 
     fn slash_filters(&self) -> bool {
@@ -981,970 +1214,4 @@ impl SideView for FilesView {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::time::{Duration, SystemTime};
-
-    use super::*;
-    use crate::panel::changes::ChangeKind;
-    use crate::panel::files::icons;
-    use crate::panel::files::render::{fit_left, sanitize};
-    use crate::theme::Theme;
-    use ratatui::style::{Color, Modifier};
-    use unicode_width::UnicodeWidthStr;
-
-    /// A temp folder with `files` (path, content) written under it; the folders are made as needed.
-    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for (path, content) in files {
-            let p = dir.path().join(path);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).expect("mkdir");
-            }
-            fs::write(p, content).expect("write");
-        }
-        dir
-    }
-
-    fn ch(path: &str, kind: ChangeKind, added: Option<u32>, removed: Option<u32>) -> Change {
-        Change {
-            path: path.into(),
-            kind,
-            added,
-            removed,
-        }
-    }
-
-    /// A view on `dir` whose folder is read here, not on a thread: the render and the keys drain no channel and every
-    /// assertion below is deterministic.
-    fn view_at(dir: &Path, changes: Vec<Change>) -> FilesView {
-        // A local view: its change paths are relative to the session folder itself, so the fixture means the same
-        // thing whatever repository the temp folder happens to sit in.
-        let mut view = FilesView::local(dir.to_path_buf(), EditBaselines::default());
-        view.set_icon_mode(IconMode::Nerd);
-        view.set_changes(changes);
-        read_here(&mut view);
-        view
-    }
-
-    /// Points the path bar at a fixed folder for a snapshot, and drops any folder read still in flight: a temp path
-    /// changes every run, and a late listing would put it back.
-    fn freeze(view: &mut FilesView, shown: &str) {
-        view.list_gen += 1;
-        view.dir = PathBuf::from(shown);
-    }
-
-    /// Applies a folder read synchronously (the walk the view would have done on its thread). The generation is bumped
-    /// too, so the read the view started itself (in `with`, in `go`) is stale and cannot replace what the test set up
-    /// with an `open` set of its own.
-    fn read_here(view: &mut FilesView) {
-        let dir = view.dir.clone();
-        let open = view.open.clone();
-        let listing = walk::read(&dir, view.listing.sort_mode(), dir.parent().is_some(), &open).expect("read");
-        view.apply_listing(dir, listing, None);
-        view.list_gen += 1;
-    }
-
-    fn render(view: &mut FilesView, w: u16, h: u16) -> Buffer {
-        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
-        let theme = Theme::default();
-        let cx = RenderCtx {
-            theme: &theme,
-            low_motion: true,
-            now: Instant::now(),
-            icons: IconMode::Unicode,
-        };
-        view.render(Rect::new(0, 0, w, h), &mut buf, &cx);
-        buf
-    }
-
-    fn row(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width)
-            .map(|x| buf.cell((x, y)).map_or(" ", |c| c.symbol()))
-            .collect::<String>()
-            .trim_end()
-            .to_owned()
-    }
-
-    fn screen(buf: &Buffer) -> String {
-        (0..buf.area.height).map(|y| row(buf, y)).collect::<Vec<_>>().join("\n")
-    }
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    #[test]
-    fn a_listing_that_lands_while_the_view_is_not_drawn_ends_the_loading_state() {
-        // The collapsed rail draws no view: the shimmer under the Files icon must stop on a tick, not on a click.
-        let dir = tree(&[("a.txt", "a")]);
-        let mut view = FilesView::local(dir.path().to_path_buf(), EditBaselines::default());
-        assert!(SideView::loading(&view), "the first read is in flight");
-        assert!(
-            view.next_deadline(Instant::now()).is_some(),
-            "a read in flight asks for a tick"
-        );
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut changed = false;
-        while SideView::loading(&view) && Instant::now() < until {
-            changed |= view.tick(Instant::now());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!SideView::loading(&view), "the listing landed without a render");
-        assert!(changed, "the tick reported the change, so the rail is drawn again");
-        assert_eq!(view.next_deadline(Instant::now()), None, "nothing in flight, no tick");
-    }
-
-    fn typed(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
-    }
-
-    /// The state of a contents search that found `hits`, still running with `files` files read.
-    fn searching(view: &mut FilesView, query: &str, files: usize, hits: Vec<search::Hit>) -> Sender<search::Msg> {
-        // The sender stays alive in the caller, so the render sees a running search and not a dead channel.
-        let (running, tx) = search::Running::stub(Some(files), false);
-        view.focus = Focus::Search;
-        view.mode = Mode::Contents;
-        view.query = Edit::new(query);
-        view.hits = hits;
-        view.live = Some(running);
-        tx
-    }
-
-    fn hit(path: &str, line: u32, text: &str) -> search::Hit {
-        search::Hit {
-            path: path.into(),
-            line,
-            text: text.into(),
-        }
-    }
-
-    #[test]
-    fn identity_meta_and_badge() {
-        let d = tree(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
-        let mut v = view_at(d.path(), vec![ch("a.txt", ChangeKind::Modified, Some(2), Some(1))]);
-        assert_eq!(v.id(), "files");
-        assert_eq!(v.title(), "Files");
-        assert_eq!(v.icon(), ViewIcon::Files);
-        assert_eq!(v.badge(), Badge::Dot, "a dot the panel shows only while unseen");
-        assert_eq!(v.count(), 1, "the changed files, which the app counts");
-        assert_eq!(v.meta(), "2 entries");
-        assert!(v.is_local(), "the fixture marks edit and write calls, not git");
-        assert!(!FilesView::new(d.path().to_path_buf(), Baseline::default()).is_local());
-        assert_eq!(v.changes().len(), 1);
-        assert!(!v.modal(), "no bar, so the panel's keys are the panel's");
-        assert_eq!(v.take_request(), None);
-    }
-
-    #[test]
-    fn the_kept_hooks_keep_their_meaning() {
-        let d = tree(&[("a.txt", "a\n")]);
-        let mut v = view_at(d.path(), vec![ch("a.txt", ChangeKind::Modified, Some(1), Some(0))]);
-        v.tool_started("c1", "edit", &serde_json::json!({"path": "a.txt"}));
-        assert_eq!(v.take_edited_path("c1"), Some(PathBuf::from("a.txt")));
-        assert_eq!(v.take_edited_path("c1"), None, "taken once");
-        v.tool_started("c2", "bash", &serde_json::json!({"path": "a.txt"}));
-        assert_eq!(v.take_edited_path("c2"), None, "only edit and write are kept");
-        v.set_baselines(EditBaselines::default());
-        // A local view rescans the files edit and write calls changed, and says whether the list moved: the fixture's
-        // change is not one of them, so the scan drops it and the next scans find nothing more.
-        assert_eq!(v.file_edited(Path::new("a.txt")), Ok(true));
-        assert_eq!(v.count(), 0);
-        assert_eq!(v.command_ended(), Ok(false));
-        assert_eq!(v.refresh(), Ok(false));
-        assert_eq!(v.dir(), d.path(), "and the folder stays");
-        // A git view outside a repository fails the scan, and keeps its list through the failure.
-        let mut missing = FilesView::new(PathBuf::from("/nonexistent/spidair-files-w2"), Baseline::default());
-        missing.set_changes(vec![ch("a.txt", ChangeKind::Modified, Some(1), Some(0))]);
-        assert!(missing.file_edited(Path::new("a.txt")).is_err());
-        assert!(missing.command_ended().is_err());
-        assert!(missing.refresh().is_err());
-        assert_eq!(missing.count(), 1, "a failed scan keeps the list");
-    }
-
-    #[test]
-    fn marks_follow_the_change_list_and_a_folder_holding_one_shows_a_dim_mark() {
-        let d = tree(&[
-            ("src/a.rs", "fn a() {}\n"),
-            ("README.md", "r\n"),
-            ("keep.txt", "k\n"),
-            ("img.png", ""),
-        ]);
-        let mut v = view_at(
-            d.path(),
-            vec![
-                ch("src/a.rs", ChangeKind::Modified, Some(12), Some(3)),
-                ch("README.md", ChangeKind::Added, Some(10), Some(0)),
-                ch("gone.rs", ChangeKind::Deleted, Some(0), Some(41)),
-            ],
-        );
-        let folder = icons::folder_glyph(IconMode::Nerd, false);
-        let chevron = icons::chevron(false, IconMode::Nerd);
-        let buf = render(&mut v, 44, 10);
-        assert_eq!(row(&buf, 3), "  ..");
-        assert!(
-            row(&buf, 4).starts_with(&format!("{chevron} {folder} src")),
-            "{:?}",
-            row(&buf, 4)
-        );
-        assert!(
-            row(&buf, 4).ends_with("●"),
-            "a folder holding a change: {:?}",
-            row(&buf, 4)
-        );
-        assert_eq!(
-            row(&buf, 5),
-            format!("  {} img.png", icons::glyph(icons::Kind::Image, IconMode::Nerd)),
-            "an unchanged file has no mark and no git letter"
-        );
-        let readme = row(&buf, 7);
-        assert!(
-            readme.starts_with(&format!(
-                "+ {} README.md",
-                icons::glyph(icons::Kind::Markdown, IconMode::Nerd)
-            )),
-            "{readme:?}"
-        );
-        assert!(readme.ends_with('A'), "{readme:?}");
-        // Inside the folder, the changed file keeps its name and its modified letter.
-        v.go(d.path().join("src"));
-        read_here(&mut v);
-        let buf = render(&mut v, 44, 10);
-        let changed = row(&buf, 4);
-        assert!(
-            changed.starts_with(&format!("~ {} a.rs", icons::glyph(icons::Kind::Rust, IconMode::Nerd))),
-            "{changed:?}"
-        );
-        assert!(changed.ends_with('M'), "{changed:?}");
-        // A change outside the shown folder marks nothing.
-        v.go(d.path());
-        read_here(&mut v);
-        v.set_changes(vec![ch("keep.txt", ChangeKind::Untracked, None, None)]);
-        let buf = render(&mut v, 44, 10);
-        let keep = row(&buf, 6);
-        assert!(
-            keep.starts_with(&format!(
-                "? {} keep.txt",
-                icons::glyph(icons::Kind::Plain, IconMode::Nerd)
-            )),
-            "{keep:?}"
-        );
-        assert!(keep.ends_with('U'), "untracked files carry the U letter: {keep:?}");
-    }
-
-    /// A visit starts on the first real entry, not on `..`, and `..` is not an entry: the header and the footer range
-    /// count the same 60 files.
-    #[test]
-    fn the_visit_starts_on_the_first_entry_and_the_count_leaves_up_out() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for i in 0..60 {
-            fs::write(dir.path().join(format!("f{i:02}.txt")), "").expect("write");
-        }
-        let mut v = view_at(dir.path(), vec![]);
-        assert_eq!(v.selected, 1, "row 0 is `..`; the cursor starts on f00");
-        assert!(matches!(v.pick(), Some(Pick::File(_))), "enter opens the first entry");
-        assert_eq!(v.meta(), "60 entries");
-        let buf = render(&mut v, 44, 14);
-        let text = screen(&buf);
-        assert!(
-            text.contains("1–") && text.contains("/ 60") && !text.contains("/ 61"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn the_path_bar_is_a_framed_field_with_the_caret_while_it_is_edited() {
-        let d = tree(&[("one/a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        assert!(v.on_key(typed('p')));
-        let buf = render(&mut v, 44, 8);
-        let bar = row(&buf, 0);
-        assert!(bar.contains('[') && bar.contains(']'), "framed: {bar:?}");
-        let caret_cell = (0..buf.area.width)
-            .find(|&x| buf[(x, 0)].modifier.contains(Modifier::REVERSED) || buf[(x, 0)].bg != Color::Reset);
-        assert!(caret_cell.is_some(), "a visible caret in the field: {bar:?}");
-    }
-
-    #[test]
-    fn a_path_that_does_not_exist_shows_the_reason_and_stays() {
-        let d = tree(&[("one/a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        assert!(v.on_key(typed('p')));
-        assert_eq!(v.focus, Focus::Path);
-        assert_eq!(v.edit.text, short_path(d.path()));
-        v.edit = Edit::new("nope");
-        assert!(v.on_key(key(KeyCode::Enter)));
-        assert_eq!(v.focus, Focus::Path, "the bar stays open");
-        assert_eq!(v.error.as_deref(), Some("no such path: nope"));
-        assert_eq!(v.dir, d.path(), "and the folder does not move");
-        let buf = render(&mut v, 44, 8);
-        assert!(screen(&buf).contains("no such path: nope"), "{}", screen(&buf));
-        assert!(v.on_key(key(KeyCode::Esc)), "esc cancels");
-        assert_eq!(v.focus, Focus::None);
-        assert_eq!(v.error, None);
-    }
-
-    #[test]
-    fn the_path_bar_goes_to_a_relative_home_and_session_path() {
-        let d = tree(&[("one/a.txt", ""), ("two/b.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        v.on_key(typed('p'));
-        v.edit = Edit::new("two");
-        assert!(v.on_key(key(KeyCode::Enter)));
-        assert_eq!(v.focus, Focus::None);
-        assert_eq!(
-            v.dir,
-            d.path().join("two"),
-            "a relative path is relative to the session"
-        );
-        assert!(v.on_key(typed('.')));
-        assert_eq!(v.dir, d.path(), "`.` is the session folder");
-        if let Some(home) = home_dir() {
-            assert!(v.on_key(typed('~')));
-            assert_eq!(v.dir, home, "`~` is home");
-        }
-        assert!(v.on_key(typed('\\')));
-        assert_eq!(v.dir.parent(), None, "`\\` is the root");
-    }
-
-    #[test]
-    fn tab_completes_the_name_under_the_cursor() {
-        let d = tree(&[("alpha.txt", ""), ("beta.txt", ""), ("sub/x.txt", "")]);
-        let root = d.path().display().to_string();
-        let mut v = view_at(d.path(), vec![]);
-        v.on_key(typed('p'));
-        v.edit = Edit::new(format!("{root}/al"));
-        assert!(v.on_key(key(KeyCode::Tab)));
-        assert_eq!(v.edit.text, format!("{root}/alpha.txt"), "the one match completes");
-        v.edit = Edit::new(format!("{root}/su"));
-        v.on_key(key(KeyCode::Tab));
-        assert_eq!(
-            v.edit.text,
-            format!("{root}/sub/"),
-            "a folder completes with its separator"
-        );
-        v.edit = Edit::new(format!("{root}/zz"));
-        v.on_key(key(KeyCode::Tab));
-        assert_eq!(v.edit.text, format!("{root}/zz"), "nothing matches: nothing changes");
-    }
-
-    /// Presses `c` and returns the folder the view is in afterwards.
-    fn press(v: &mut FilesView, c: char) -> PathBuf {
-        assert!(v.on_key(typed(c)), "`{c}` is the tab's key");
-        v.dir.clone()
-    }
-
-    #[test]
-    fn history_walks_back_and_forward() {
-        let d = tree(&[("one/a.txt", ""), ("two/b.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        assert!(v.go(d.path().join("one")));
-        assert!(v.go(d.path().join("two")));
-        assert!(!v.go(d.path().join("missing")), "not a folder: nothing moves");
-        assert_eq!(v.dir, d.path().join("two"));
-        assert_eq!(press(&mut v, '['), d.path().join("one"), "back");
-        assert_eq!(press(&mut v, '['), d.path(), "back to the start");
-        assert_eq!(press(&mut v, '['), d.path(), "the start keeps the key and stays");
-        assert_eq!(press(&mut v, ']'), d.path().join("one"), "forward");
-        assert_eq!(press(&mut v, ']'), d.path().join("two"));
-        // A new folder after going back drops the forward entries.
-        press(&mut v, '[');
-        v.go(d.path());
-        assert_eq!(v.history.len(), 3, "the forward entry is gone");
-        let before = v.at;
-        assert!(v.on_key(typed(']')), "the key is still the tab's");
-        assert_eq!(v.at, before, "and the history does not move");
-    }
-
-    #[test]
-    fn h_and_backspace_go_up_and_the_root_stops_them() {
-        let d = tree(&[("one/a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        v.go(d.path().join("one"));
-        assert!(v.on_key(typed('h')));
-        assert_eq!(v.dir, d.path());
-        assert!(v.on_key(key(KeyCode::Backspace)));
-        assert!(v.on_key(key(KeyCode::Left)));
-        assert!(v.on_key(typed('\\')));
-        assert!(v.on_key(typed('h')), "the root is the tab's key too");
-        assert_eq!(v.dir.parent(), None);
-    }
-
-    #[test]
-    fn enter_toggles_a_folder_and_opens_a_file_in_the_edit_view() {
-        let d = tree(&[("one/a.txt", ""), ("b.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        // Rows: `..`, `▸ one`, `b.txt`. The cursor starts on `one`; `enter` on the folder toggles it open in place.
-        assert!(v.on_key(key(KeyCode::Enter)));
-        assert!(v.open.contains(&d.path().join("one")));
-        read_here(&mut v);
-        assert_eq!(v.len(), 4, "`..`, `one`, its child `a.txt`, and `b.txt`");
-        // `l` toggles it closed again.
-        assert!(v.on_key(typed('l')));
-        assert!(!v.open.contains(&d.path().join("one")));
-        read_here(&mut v);
-        assert_eq!(v.len(), 3, "the child is hidden again");
-        // `space` folds a folder too, and leaves a file to `enter`.
-        assert!(v.on_key(typed(' ')));
-        assert!(v.open.contains(&d.path().join("one")));
-        // `enter` on the file still opens the edit pane.
-        v.on_key(key(KeyCode::Down));
-        v.on_key(key(KeyCode::Down));
-        assert!(v.on_key(key(KeyCode::Enter)));
-        assert_eq!(
-            v.take_request(),
-            Some(ViewRequest::OpenEditView {
-                path: d.path().join("b.txt"),
-                line: None
-            })
-        );
-    }
-
-    #[test]
-    fn h_collapses_an_open_folder_before_it_goes_up() {
-        let d = tree(&[("one/a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        // Rows: `..`, `one`. Open `one`, keep it selected, then `h` collapses it instead of going up.
-        v.on_key(key(KeyCode::Down));
-        assert!(v.on_key(key(KeyCode::Enter)));
-        read_here(&mut v);
-        assert!(v.open.contains(&d.path().join("one")));
-        assert!(v.on_key(typed('h')));
-        assert!(!v.open.contains(&d.path().join("one")));
-        assert_eq!(
-            v.dir,
-            d.path(),
-            "`h` stayed in place: the folder collapsed, it did not go up"
-        );
-        // Now the folder is closed, so `h` goes up to the parent.
-        assert!(v.on_key(typed('h')));
-        assert_ne!(v.dir, d.path());
-    }
-
-    #[test]
-    fn the_name_search_filters_as_it_is_typed() {
-        let d = tree(&[("alpha.txt", ""), ("beta.txt", ""), ("sub/x.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        assert!(v.on_key(typed('/')));
-        assert_eq!(v.focus, Focus::Search);
-        assert!(v.modal(), "the bar keeps every key, esc included");
-        assert_eq!(v.len(), 4, "`..`, the folder and two files");
-        for c in "BET".chars() {
-            v.on_key(typed(c));
-        }
-        assert_eq!(v.len(), 2, "the `..` row and beta.txt");
-        assert_eq!(v.mode, Mode::Name, "one word stays a name search");
-        let buf = render(&mut v, 44, 8);
-        assert!(screen(&buf).contains("name"), "{}", screen(&buf));
-        // Esc keeps the bar's first word back in name mode and the second closes it.
-        assert!(v.on_key(key(KeyCode::Esc)));
-        assert_eq!(v.focus, Focus::None);
-        assert_eq!(v.len(), 4, "closing the bar clears the filter");
-    }
-
-    #[test]
-    fn a_second_word_flips_to_contents_and_esc_cancels_the_search() {
-        let d = tree(&[("a.txt", "needs_approval\n")]);
-        let mut v = view_at(d.path(), vec![]);
-        v.on_key(typed('/'));
-        for c in "needs content".chars() {
-            v.on_key(typed(c));
-        }
-        assert_eq!(v.mode, Mode::Contents, "the second word searches inside");
-        assert_eq!(v.term(), "needs");
-        assert!(v.live.is_some(), "a search is running");
-        let _keep = searching(&mut v, "needs", 4, vec![hit("a.txt", 1, "needs_approval")]);
-        assert!(v.on_key(key(KeyCode::Esc)), "esc cancels a running search");
-        assert!(v.live.is_none());
-        assert_eq!(v.mode, Mode::Contents, "and stays in contents");
-        assert!(v.on_key(key(KeyCode::Esc)), "esc again goes back to names");
-        assert_eq!(v.mode, Mode::Name);
-        assert_eq!(v.query.text, "needs", "keeping the first word");
-        assert!(v.on_key(key(KeyCode::Esc)), "and the third closes the bar");
-        assert_eq!(v.focus, Focus::None);
-        assert_eq!(v.query.text, "");
-    }
-
-    #[test]
-    fn a_contents_result_opens_its_file_at_the_matching_line() {
-        let d = tree(&[("a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        let _keep = searching(
-            &mut v,
-            "hit",
-            3,
-            vec![hit("a.txt", 4, "a hit"), hit("b.txt", 42, "hit too")],
-        );
-        assert!(v.on_key(key(KeyCode::Down)));
-        assert_eq!(v.hit_at, 1);
-        assert!(v.on_key(key(KeyCode::Enter)));
-        assert_eq!(
-            v.take_request(),
-            Some(ViewRequest::OpenEditView {
-                path: d.path().join("b.txt"),
-                line: Some(42)
-            })
-        );
-    }
-
-    #[test]
-    fn the_empty_folder_keeps_its_row() {
-        let d = tree(&[]);
-        let mut v = view_at(d.path(), vec![]);
-        assert_eq!(v.len(), 0, "no rows, and no `..` row either");
-        assert!(v.is_empty());
-        assert_eq!(v.meta(), "0 entries");
-        let buf = render(&mut v, 44, 9);
-        assert!(screen(&buf).contains("(empty folder)"), "{}", screen(&buf));
-        assert!(!screen(&buf).contains(".."), "the state row is not the way up");
-    }
-
-    #[test]
-    fn a_long_folder_windows_and_counts_the_visible_range() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for i in 0..200 {
-            fs::write(dir.path().join(format!("f{i:03}.txt")), "").expect("write");
-        }
-        let mut v = view_at(dir.path(), vec![]);
-        v.selected = 120;
-        let buf = render(&mut v, 44, 14);
-        assert_eq!(v.window.start, 120 - 8, "the selection is revealed");
-        // The `..` row is not an entry: the range and the total count the 200 files (the header says 200 entries).
-        assert_eq!(v.window.counter_below(1), "112–120 / 200");
-        assert!(screen(&buf).contains("112–120 / 200"), "{}", screen(&buf));
-        let column: Vec<&str> = (3..12)
-            .filter_map(|y| buf.cell((43, y)).map(ratatui::buffer::Cell::symbol))
-            .collect();
-        assert_eq!(column.iter().filter(|s| **s == "█").count(), 1, "one thumb: {column:?}");
-        assert!(column.contains(&"░"), "and a track: {column:?}");
-        assert!(v.on_key(typed('G')));
-        assert_eq!(v.selected, 200);
-        assert!(v.on_key(typed('g')));
-        assert_eq!(v.selected, 0);
-    }
-
-    #[test]
-    fn the_wheel_moves_one_row_and_the_sort_cycles_in_place() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-            fs::write(dir.path().join(name), "x").expect("write");
-        }
-        let mut v = view_at(dir.path(), vec![]);
-        render(&mut v, 44, 12);
-        let area = Rect::new(0, 0, 44, 12);
-        let wheel = |kind| MouseEvent {
-            kind,
-            column: 1,
-            row: 5,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown), area, Wheel::default()));
-        assert_eq!(
-            v.selected, 2,
-            "one wheel event is one row: from the first file to the second, not three rows"
-        );
-        let rows = Wheel { lines: 1, rows: 3 };
-        assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown), area, rows));
-        assert_eq!(v.selected, 4, "the `panel.wheelRows` setting is the step");
-        assert!(v.on_key(typed('s')));
-        assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
-        assert_eq!(v.rows.len(), 5, "the sort re-ordered, it did not re-read");
-        assert!(v.on_key(typed('s')));
-        assert!(v.on_key(typed('s')));
-        assert_eq!(v.listing.sort_mode(), walk::Sort::Name);
-    }
-
-    #[test]
-    fn a_click_selects_and_a_second_click_opens() {
-        let d = tree(&[("one/a.txt", ""), ("b.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        render(&mut v, 44, 12);
-        let area = Rect::new(0, 0, 44, 12);
-        let at = |row| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 3,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        // Row 5 of the body is the third list row (`b.txt`): path, chips, rule, `..`, `▸ one/`, `b.txt`.
-        assert!(v.on_mouse(at(5), area, Wheel::default()));
-        assert_eq!(v.selected, 2);
-        assert_eq!(v.take_request(), None);
-        assert!(v.on_mouse(at(5), area, Wheel::default()));
-        assert_eq!(
-            v.take_request(),
-            Some(ViewRequest::OpenEditView {
-                path: d.path().join("b.txt"),
-                line: None
-            })
-        );
-    }
-
-    #[test]
-    fn a_click_on_a_contents_hit_selects_the_hit_that_is_drawn_there() {
-        let d = tree(&[("a.txt", "hit\n"), ("b.txt", "hit\n")]);
-        let mut v = view_at(d.path(), vec![]);
-        let _tx = searching(
-            &mut v,
-            "hit",
-            2,
-            vec![hit("a.txt", 3, "hit one"), hit("b.txt", 9, "hit two")],
-        );
-        // The frame the click lands on: the path bar, the chips, the rule, then the search's own rows.
-        render(&mut v, 44, 12);
-        let area = Rect::new(0, 0, 44, 12);
-        let at = |row| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 3,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        // The two status rows above the hits select nothing.
-        assert!(
-            !v.on_mouse(at(3), area, Wheel::default()),
-            "the counts row is not a hit"
-        );
-        assert!(!v.on_mouse(at(4), area, Wheel::default()), "nor the row under it");
-        assert_eq!(v.hit_at, 0, "the selection did not move");
-
-        // The first drawn hit is two rows under the status, and the row under it is its own line.
-        assert!(v.on_mouse(at(5), area, Wheel::default()));
-        assert_eq!(v.hit_at, 0, "the row the first hit is drawn on is the first hit");
-        assert!(v.on_mouse(at(7), area, Wheel::default()));
-        assert_eq!(v.hit_at, 1, "and the second one is the second");
-
-        // Past the last hit there is nothing to select.
-        assert!(
-            !v.on_mouse(at(9), area, Wheel::default()),
-            "an empty row under the hits is not a hit"
-        );
-        assert_eq!(v.hit_at, 1);
-
-        // A second click on the row of the selected hit opens that hit's file at its line.
-        assert!(v.on_mouse(at(7), area, Wheel::default()));
-        assert_eq!(
-            v.take_request(),
-            Some(ViewRequest::OpenEditView {
-                path: d.path().join("b.txt"),
-                line: Some(9)
-            })
-        );
-    }
-
-    #[test]
-    fn a_folder_read_is_sorted_again_only_when_the_sort_moved_meanwhile() {
-        let d = tree(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
-        // `a.txt` older than `b.txt`, so the mtime sort puts them in the order the name sort does not.
-        let old = fs::OpenOptions::new()
-            .write(true)
-            .open(d.path().join("a.txt"))
-            .expect("open");
-        old.set_modified(SystemTime::now() - Duration::from_mins(1))
-            .expect("set mtime");
-        let mut v = view_at(d.path(), vec![]);
-        let up = d.path().parent().is_some();
-        let open = v.open.clone();
-        let first = |v: &mut FilesView| row(&render(v, 44, 12), 4);
-        assert!(first(&mut v).contains("a.txt"), "the name sort puts `a.txt` first");
-
-        // The operator pressed `s` while the read was in flight: the read answered with the old order and the rows are
-        // sorted to the mode the tab holds now.
-        assert!(v.on_key(typed('s')));
-        assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
-        let stale = walk::read(d.path(), walk::Sort::Name, up, &open).expect("read");
-        assert_eq!(
-            stale.sort_mode(),
-            walk::Sort::Name,
-            "the read sorted with the mode it was given"
-        );
-        v.apply_listing(d.path().to_path_buf(), stale, None);
-        assert_eq!(
-            v.listing.sort_mode(),
-            walk::Sort::Mtime,
-            "the tab keeps the mode it shows"
-        );
-        assert!(first(&mut v).contains("b.txt"), "and the rows follow it");
-
-        // A read of the mode in force is already in that order and replaces the rows as it is.
-        let current = walk::read(d.path(), walk::Sort::Mtime, up, &open).expect("read");
-        v.apply_listing(d.path().to_path_buf(), current, None);
-        assert!(first(&mut v).contains("b.txt"));
-        assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
-    }
-
-    #[test]
-    fn slots_keep_the_bars_and_the_foot_and_give_the_list_up_first() {
-        let tall = Slots::of(Rect::new(0, 0, 40, 14));
-        assert_eq!((tall.path.y, tall.chips.y, tall.rule.y), (0, 1, 2));
-        assert_eq!((tall.list.y, tall.list.height), (3, 9));
-        assert_eq!((tall.foot[0].y, tall.foot[1].y), (12, 13));
-        let short = Slots::of(Rect::new(0, 0, 40, 4));
-        assert_eq!(short.list.height, 1);
-        assert_eq!(short.foot[0].height, 0, "no hints without the rows for them");
-        let tiny = Slots::of(Rect::new(0, 0, 40, 2));
-        assert_eq!(tiny.chips.height, 1);
-        assert_eq!(tiny.rule.height, 0);
-        assert_eq!(tiny.list.height, 0);
-    }
-
-    #[test]
-    fn fit_left_and_sanitize_keep_the_end_and_the_cursor() {
-        assert_eq!(fit_left("abcdef", 6), "abcdef");
-        assert_eq!(fit_left("abcdef", 4), "…def");
-        assert_eq!(fit_left("abc", 0), "");
-        assert_eq!(fit_left("ab中文", 4), "…文", "a wide character is never split");
-        let (text, at) = sanitize("a\tb\u{7}c", 2);
-        assert_eq!(text, "a    bc");
-        assert_eq!(at, 5, "the cursor follows the tab it widened");
-        let (text, at) = sanitize("abc", 9);
-        assert_eq!((text.as_str(), at), ("abc", 3), "a cursor past the end clamps");
-    }
-
-    #[test]
-    fn the_type_glyph_is_one_cell_and_the_name_starts_at_the_expected_column() {
-        let d = tree(&[("main.rs", "fn main() {}\n")]);
-        let mut v = view_at(d.path(), vec![]);
-        let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
-        assert_eq!(rust.width(), 1, "the type glyph is exactly one cell");
-        for cols in [44, 30] {
-            let buf = render(&mut v, cols, 8);
-            // The list starts at y=3; row 0 is `..`, row 1 is main.rs at y=4.
-            let y = 4;
-            // At depth 0 the name starts at column 4 (mark, space, glyph, space), never later.
-            assert_eq!(
-                buf.cell((4, y)).map(ratatui::buffer::Cell::symbol),
-                Some("m"),
-                "name at column 4 at {cols}"
-            );
-            assert_eq!(
-                buf.cell((2, y)).map(ratatui::buffer::Cell::symbol),
-                Some(rust),
-                "type glyph at column 2 at {cols}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_deep_tree_stops_indenting_at_30_columns_rather_than_losing_the_name() {
-        // Ten folders deep: two cells a level would be twenty, and the name would start at column 24 of 30.
-        let deep: String = (0..10).fold(String::new(), |mut path, i| {
-            path.push('d');
-            path.push(char::from(b'0' + u8::try_from(i).expect("0..10")));
-            path.push('/');
-            path
-        });
-        let d = tree(&[(format!("{deep}leaf.rs").as_str(), "fn main() {}\n")]);
-        let mut v = view_at(d.path(), vec![]);
-        let mut folder = d.path().to_path_buf();
-        for i in 0..10 {
-            folder = folder.join(format!("d{i}"));
-            v.open.insert(folder.clone());
-        }
-        read_here(&mut v);
-        assert_eq!(v.len(), 12, "`..`, ten folders and the file: nothing is dropped");
-
-        let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
-
-        // 44 columns: the indent is the full twenty cells (depth 10), the name starts at 24.
-        let wide = render(&mut v, 44, 19);
-        assert_eq!(wide.cell((22, 14)).map(ratatui::buffer::Cell::symbol), Some(rust));
-        assert_eq!(wide.cell((24, 14)).map(ratatui::buffer::Cell::symbol), Some("l"));
-
-        // 30 columns: the indent stops at 15 cells, so the glyph keeps its column and the name keeps ten.
-        let narrow = render(&mut v, 30, 19);
-        assert_eq!(
-            narrow.cell((17, 14)).map(ratatui::buffer::Cell::symbol),
-            Some(rust),
-            "the type glyph is still drawn at the cap"
-        );
-        assert_eq!(narrow.cell((19, 14)).map(ratatui::buffer::Cell::symbol), Some("l"));
-        assert!(row(&narrow, 14).contains("leaf.rs"), "{:?}", row(&narrow, 14));
-        // The last folder is one level up, and at the cap it lines up with its child: the indent stopped growing.
-        assert_eq!(
-            narrow.cell((17, 13)).map(ratatui::buffer::Cell::symbol),
-            Some(icons::folder_glyph(IconMode::Nerd, true)),
-            "depth 9 and depth 10 share the capped indent"
-        );
-    }
-
-    #[test]
-    fn a_long_name_is_cut_from_the_left_and_the_type_glyph_and_git_letter_stay() {
-        let d = tree(&[("a-very-long-file-name-that-does-not-fit.rs", "")]);
-        let mut v = view_at(
-            d.path(),
-            vec![ch(
-                "a-very-long-file-name-that-does-not-fit.rs",
-                ChangeKind::Modified,
-                Some(1),
-                Some(1),
-            )],
-        );
-        let buf = render(&mut v, 30, 8);
-        let y = 4;
-        let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
-        assert_eq!(
-            buf.cell((2, y)).map(ratatui::buffer::Cell::symbol),
-            Some(rust),
-            "the type glyph is never dropped"
-        );
-        assert_eq!(
-            buf.cell((29, y)).map(ratatui::buffer::Cell::symbol),
-            Some("M"),
-            "the git letter keeps its column"
-        );
-        // The name is cut from the left: it ends with the file name and starts with the ellipsis.
-        assert_eq!(
-            buf.cell((4, y)).map(ratatui::buffer::Cell::symbol),
-            Some("…"),
-            "cut from the left"
-        );
-    }
-
-    #[test]
-    fn a_narrow_row_gives_its_room_to_the_search_rather_than_printing_the_sort_over_it() {
-        let d = tree(&[("a.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        // 21 columns is narrower than the 30 the tab promises, and still the row stays readable.
-        let buf = render(&mut v, 21, 8);
-        let chips = row(&buf, 1);
-        assert!(chips.contains("search"), "{chips:?}");
-        assert!(!chips.contains("sort"), "the sort label waits for room: {chips:?}");
-        // At 30 columns both are there, the search before the sort.
-        let buf = render(&mut v, 30, 8);
-        let chips = row(&buf, 1);
-        let (search, sort) = (
-            chips.find("search").expect("the placeholder"),
-            chips.find("sort").expect("the sort label"),
-        );
-        assert!(search < sort, "{chips:?}");
-    }
-
-    #[test]
-    fn an_unknown_extension_gets_the_plain_file_glyph() {
-        let d = tree(&[("mystery.zzz", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        let buf = render(&mut v, 44, 8);
-        assert_eq!(
-            buf.cell((2, 4)).map(ratatui::buffer::Cell::symbol),
-            Some(icons::glyph(icons::Kind::Plain, IconMode::Nerd)),
-        );
-    }
-
-    #[test]
-    fn a_folders_open_state_survives_a_reload_and_a_walk() {
-        let d = tree(&[("src/a.txt", ""), ("docs/b.txt", "")]);
-        let mut v = view_at(d.path(), vec![]);
-        v.on_key(key(KeyCode::Down)); // `docs`
-        v.on_key(key(KeyCode::Down)); // `src`
-        assert!(v.on_key(key(KeyCode::Enter)));
-        read_here(&mut v);
-        assert_eq!(v.len(), 4, "`..`, `docs`, `src` and its child `a.txt`");
-        assert!(v.open.contains(&d.path().join("src")));
-        // `r` reloads the folder: the open set is the view's state and stays.
-        assert!(v.on_key(typed('r')));
-        read_here(&mut v);
-        assert_eq!(v.len(), 4, "the reload kept `src` open");
-        assert!(v.open.contains(&d.path().join("src")));
-        // Walk out and back: the open set survives the walk, not just the listing.
-        v.go(d.path().join("docs"));
-        read_here(&mut v);
-        assert_eq!(v.len(), 2, "`..`, `b.txt`");
-        v.go(d.path());
-        read_here(&mut v);
-        assert_eq!(v.len(), 4, "`src` is still open after walking out and back");
-        assert!(v.open.contains(&d.path().join("src")));
-    }
-
-    #[test]
-    fn snapshot_the_tree_at_44_and_30_columns() {
-        let d = tree(&[
-            ("src/main.rs", "fn main() {}\n"),
-            ("src/lib.go", "package main\n"),
-            ("src/app.ts", "export {}\n"),
-            ("src/button.jsx", "export default () => <button/>;\n"),
-            ("src/script.py", "print('hi')\n"),
-            ("docs/README.md", "# readme\n"),
-            ("Cargo.toml", "[package]\n"),
-            ("config.yaml", "a: 1\n"),
-            ("Dockerfile", "FROM scratch\n"),
-            ("schema.sql", "SELECT 1;\n"),
-            ("photo.png", ""),
-            ("LICENSE", "MIT\n"),
-        ]);
-        let mut v = view_at(d.path(), vec![ch("Cargo.toml", ChangeKind::Modified, Some(2), Some(2))]);
-        v.open.insert(d.path().join("src"));
-        read_here(&mut v);
-        v.selected = v.listing.row_of(&d.path().join("Cargo.toml")).expect("Cargo.toml");
-        freeze(&mut v, "/work/spidair-dev");
-        insta::assert_snapshot!("files_tree_44", screen(&render(&mut v, 44, 19)));
-        insta::assert_snapshot!("files_tree_30", screen(&render(&mut v, 30, 19)));
-    }
-
-    #[test]
-    fn snapshot_a_folder_with_marks_at_56_columns() {
-        let d = tree(&[
-            ("crates/spidair-tui/src/panel/side/files.rs", ""),
-            ("crates/spidair-tui/src/panel/git/mod.rs", ""),
-            ("themes/spidair-minimal.json", ""),
-            ("Cargo.toml", ""),
-            ("README.md", ""),
-        ]);
-        let mut v = view_at(
-            d.path(),
-            vec![
-                ch(
-                    "crates/spidair-tui/src/panel/side/files.rs",
-                    ChangeKind::Modified,
-                    Some(12),
-                    Some(3),
-                ),
-                ch(
-                    "crates/spidair-tui/src/panel/git/mod.rs",
-                    ChangeKind::Added,
-                    Some(86),
-                    None,
-                ),
-                ch("themes/spidair-minimal.json", ChangeKind::Modified, Some(2), Some(2)),
-                ch("Cargo.toml", ChangeKind::Modified, Some(2), Some(2)),
-            ],
-        );
-        // The selected row is the marked file at the top of the folder: a mark, its counts and the selection.
-        v.selected = 4;
-        freeze(&mut v, "/work/spidair-dev/engine");
-        insta::assert_snapshot!("files_marks_56", screen(&render(&mut v, 56, 12)));
-    }
-
-    #[test]
-    fn snapshot_an_empty_folder_at_40_columns() {
-        let d = tree(&[]);
-        let mut v = view_at(d.path(), vec![]);
-        freeze(&mut v, "/work/spidair-dev/engine/empty");
-        insta::assert_snapshot!("files_empty_40", screen(&render(&mut v, 40, 9)));
-    }
-
-    #[test]
-    fn snapshot_a_contents_search_at_56_columns() {
-        let d = tree(&[]);
-        let mut v = view_at(d.path(), vec![]);
-        let _keep = searching(
-            &mut v,
-            "needs_approval",
-            312,
-            vec![
-                hit(
-                    "src/app/approval.rs",
-                    118,
-                    "pub fn needs_approval(call: &ToolCall) -> bool {",
-                ),
-                hit(
-                    "src/app/approval.rs",
-                    204,
-                    "if needs_approval(call) && !self.allow_all {",
-                ),
-                hit("src/panel/git/act.rs", 61, "// push is a write gate on needs_approval"),
-            ],
-        );
-        freeze(&mut v, "/work/spidair-dev/engine");
-        insta::assert_snapshot!("files_contents_56", screen(&render(&mut v, 56, 15)));
-    }
-}
+mod tests;

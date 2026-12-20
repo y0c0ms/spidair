@@ -1085,7 +1085,11 @@ mod tests {
 
         // The new engine: a fresh host, away off, given what the old one wrote.
         let new = Arc::new(ExtHost::new(Arc::new(Allow), &[], Vec::new()));
-        assert_eq!(new.carried_state(), json!({}), "nothing to carry before the restore");
+        assert_eq!(
+            new.carried_state().get("away").and_then(|a| a.get("awayOff")),
+            Some(&json!(true)),
+            "away is off before the restore: the off state is what it carries"
+        );
         new.restore_state(&carried);
         let again = new.carried_state();
         assert_eq!(
