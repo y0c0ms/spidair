@@ -19,6 +19,7 @@ mod chaos_pty;
 mod cli;
 mod compaction_e2e;
 mod config_discovery;
+mod dep_updates;
 mod edit_pane_pty;
 mod exit_resume_hint_pty;
 mod ext_cli;

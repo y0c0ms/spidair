@@ -1,8 +1,8 @@
 //! The icons of the side panel's views: one single-colour line glyph per [`ViewIcon`], in the three [`IconMode`]s.
 //!
 //! Nerd Font glyphs ([`IconMode::Nerd`]) are the default look; the unicode set uses plain single-cell symbols that
-//! no terminal draws as colour emoji; ascii is for fonts without either. Nerd and unicode glyphs are one cell wide,
-//! ascii ones up to three.
+//! no terminal draws as colour emoji; ascii is for fonts without either. Every glyph is one cell wide; the ascii
+//! button (`>>`, `<<`) is two.
 
 use unicode_width::UnicodeWidthStr;
 

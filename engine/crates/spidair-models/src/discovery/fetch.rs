@@ -81,3 +81,38 @@ pub(super) async fn fetch(base_url: &str, key: Option<&Secret>, timeout: Duratio
     parse_models(&body)
         .ok_or_else(|| Error::provider(None, format!("GET {url}: the models response has no data array"), false))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// A cache record cut off at any byte (a crash in the middle of its write) is read as no cache, so discovery asks the
+    /// server again; the whole record is read back.
+    #[test]
+    fn a_cache_record_cut_at_any_byte_is_read_as_no_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let models: Vec<Found> = serde_json::from_value(json!([{
+            "id": "m1", "name": "M one", "reasoning": false, "input": ["text"],
+            "contextWindow": 1000, "maxTokens": 100
+        }]))
+        .unwrap();
+        write_cache(dir.path(), "p", "http://h", &models);
+        let file = cache_file(dir.path(), "p");
+        let whole = fs::read(&file).unwrap();
+        assert!(
+            read_cache(dir.path(), "p", "http://h").is_some(),
+            "the whole record is read"
+        );
+        for cut in 0..whole.len() {
+            fs::write(&file, &whole[..cut]).unwrap();
+            assert!(
+                read_cache(dir.path(), "p", "http://h").is_none(),
+                "a record cut at byte {cut} is read"
+            );
+        }
+    }
+}

@@ -378,11 +378,13 @@ fn read_output(
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        // The end of the previous read, for a cursor query that the read cut (see `feed`).
+        let mut carry = Vec::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    feed(&parser, &writer, &buf[..n]);
+                    feed(&parser, &writer, &buf[..n], &mut carry);
                     dirty.store(true, Ordering::Release);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -392,15 +394,17 @@ fn read_output(
     });
 }
 
-/// Feeds one chunk of the shell's output to `parser`, and answers the cursor-position query it holds, if any.
-fn feed(parser: &Mutex<vt100::Parser>, writer: &Mutex<Box<dyn Write + Send>>, chunk: &[u8]) {
+/// Feeds one chunk of the shell's output to `parser`, and answers a cursor-position query it holds, if any. A query cut by
+/// the end of the previous read is answered too: `carry` holds the last bytes of that read, and the shell waits for the answer.
+fn feed(parser: &Mutex<vt100::Parser>, writer: &Mutex<Box<dyn Write + Send>>, chunk: &[u8], carry: &mut Vec<u8>) {
     let answer = {
         let mut parser = lock(parser);
         parser.process(chunk);
-        chunk
-            .windows(CURSOR_QUERY.len())
-            .any(|window| window == CURSOR_QUERY)
-            .then(|| cursor_report(parser.screen()))
+        let joined = [carry.as_slice(), chunk].concat();
+        let asked = joined.windows(CURSOR_QUERY.len()).any(|window| window == CURSOR_QUERY);
+        carry.clear();
+        carry.extend_from_slice(&joined[joined.len().saturating_sub(CURSOR_QUERY.len() - 1)..]);
+        asked.then(|| cursor_report(parser.screen()))
     };
     if let Some(answer) = answer {
         write_all(writer, answer.as_bytes());

@@ -13,13 +13,14 @@ use ratatui::layout::Position;
 use serde_json::Value;
 
 use super::{App, AppCommand, Reply};
+use crate::clipboard_image::ClipboardImage;
 use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
-use crate::panel::side::ViewRequest;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
+use crate::panel::side::{ViewRequest, tab_file_type};
 use crate::panel::tabs::Current;
 use crate::settings::SaveKey;
 use crate::widgets::Level;
@@ -342,6 +343,31 @@ impl App {
         self.open_edit_view(None, None, now);
     }
 
+    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. With no
+    /// such tab, a notice names the extension pack that provides the file type.
+    fn open_tab_file(&mut self, path: &Path, now: Instant) {
+        let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
+            view.open_file(path);
+            view.id()
+        });
+        match (opened, tab_file_type(path)) {
+            (Some(id), _) => {
+                self.side.set_collapsed(false);
+                self.select_view(id);
+            }
+            (None, Some(kind)) => self.widgets.notify(
+                format!(
+                    "{} support is an extension: spidair ext install {}",
+                    kind.name, kind.pack
+                ),
+                Level::Info,
+                now,
+            ),
+            (None, None) => {}
+        }
+        self.dirty = true;
+    }
+
     /// Does what a side view asked for through [`SideView::take_request`](crate::panel::side::SideView::take_request):
     /// the things a view cannot do itself — open the pane, put text in the prompt, copy.
     pub(super) fn apply_view_request(&mut self, request: ViewRequest, now: Instant) {
@@ -361,9 +387,14 @@ impl App {
             ViewRequest::AnswerQuestion { id, answer } => self.send_command(AppCommand::AnswerQuestion { id, answer }),
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
             ViewRequest::SeenInbox { ids } => self.send_command(AppCommand::InboxSeen(ids)),
+            ViewRequest::OpenFile { path } => self.open_tab_file(&path, now),
+            ViewRequest::AttachImage { bytes, mime } => {
+                self.attach_clipboard_image(&ClipboardImage { bytes, mime }, now);
+            }
             ViewRequest::ReplyThread { id, label } => self.attach_reply(id, &label),
             ViewRequest::SaveSetting { save, value } => {
                 self.adopt_jobs_shell(&save, &value);
+                self.adopt_file_pins(&save, &value);
                 self.send_command(AppCommand::SaveSetting { save, value });
             }
             ViewRequest::PreviewTheme(name) => self.preview_theme(&name, now),
@@ -393,6 +424,21 @@ impl App {
         }
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_shell_program(program.to_owned());
+        }
+    }
+
+    /// A list of pinned folders saved (by the Files tab or the Settings tab) is the Files tab's list at once: its roots
+    /// row is drawn from it.
+    fn adopt_file_pins(&mut self, save: &SaveKey, value: &Value) {
+        let (SaveKey::Setting { path }, Some(items)) = (save, value.as_array()) else {
+            return;
+        };
+        if !path.iter().map(String::as_str).eq(crate::settings::pins::PINS_KEY) {
+            return;
+        }
+        let pins = items.iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.set_pins(pins);
         }
     }
 

@@ -14,6 +14,7 @@ use serde_json::Value;
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, user_texts};
+use crate::support::session::holds_entry;
 
 /// How long the restart (preflight, exec, the new engine's first frame) may take.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -120,7 +121,7 @@ fn a_restart_resumes_the_same_session_and_its_pane_file() {
     for (number, line) in text.lines().enumerate() {
         serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("session line {} is not JSON ({e})", number + 1));
     }
-    assert!(text.contains("\"engine_restart\""), "the restart entry is in the file");
+    assert!(holds_entry(&text, "engine_restart"), "the restart entry is in the file");
     let log = std::fs::read_to_string(h.agent.join("spidair.log")).unwrap_or_default();
     assert!(!log.contains("panicked"), "a panic in spidair.log:\n{log}");
     assert!(!term.raw().contains("panicked"), "a panic on the terminal");

@@ -21,7 +21,9 @@ use spidair_search::{PARALLEL_WARNING, Provider, WebSearchSettings};
 use spidair_tui::panel::side::jobs::shell_detect::{SystemHost, detected};
 use spidair_tui::paste_file::DEFAULT_MIN_LINES;
 use spidair_tui::prompt_frame::icons::IconMode;
-use spidair_tui::settings::{Button, Registry, RowKind, SaveKey, Section, SessionKey, SettingRow, Tone, number_value};
+use spidair_tui::settings::{
+    Button, Registry, RowKind, SaveKey, Section, SessionKey, SettingRow, Tone, number_value, pins,
+};
 use spidair_types::ThinkingLevel;
 
 use crate::cmd_io;
@@ -65,6 +67,7 @@ pub(crate) fn for_agent_dir(
     let mut rows = session_rows(&settings, session);
     rows.extend(appearance_rows(&settings, agent_dir, icons));
     rows.extend(registry().rows(&settings));
+    rows.extend(pins::with_pins(&[], &pins::pins_of(&settings)));
     rows.push(crate::jobs_shell::row(
         &SystemHost,
         &settings,

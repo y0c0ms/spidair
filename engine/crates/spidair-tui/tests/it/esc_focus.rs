@@ -391,7 +391,10 @@ fn tab_and_shift_tab_cycle_the_files_panes() {
     alt(&mut app, '3');
     assert!(screen(&mut app).contains("· Files · list"));
     press(&mut app, KeyCode::Tab, NONE);
-    assert!(screen(&mut app).contains("· Files · path"), "tab goes to the path bar");
+    assert!(
+        screen(&mut app).contains("· Files · search"),
+        "tab goes to the search field"
+    );
     press(&mut app, KeyCode::BackTab, NONE);
     assert!(
         screen(&mut app).contains("· Files · list"),
@@ -403,7 +406,10 @@ fn tab_and_shift_tab_cycle_the_files_panes() {
         "shift+tab from the list goes to the search bar"
     );
     press(&mut app, KeyCode::BackTab, NONE);
-    assert!(screen(&mut app).contains("· Files · path"));
+    assert!(
+        screen(&mut app).contains("· Files · list"),
+        "shift+tab from the search bar goes back to the list"
+    );
     assert!(app.side().focused(), "the column keeps the keys through its panes");
 }
 

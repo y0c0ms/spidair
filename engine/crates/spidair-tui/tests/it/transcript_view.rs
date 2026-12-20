@@ -7,6 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use serde_json::{Value, json};
+use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_tui::transcript::Transcript;
 use spidair_tui::{Component, Theme, Token};
 use spidair_types::{
@@ -268,6 +269,18 @@ fn the_call_header_is_a_glyph_the_name_and_the_command_in_the_box() {
     g.push(&start("g", "grep", json!({ "pattern": "x" })), now);
     g.push(&end("g", "grep", ToolOutput::text("")), now);
     assert_eq!(shown(&mut g, 80, 4), [" • grep  \"x\""]);
+}
+
+// A change of icon set lays out the calls already shown again: a finished call's mark changes with the set.
+#[test]
+fn a_mode_change_draws_a_finished_call_in_the_new_set() {
+    let mut t = Transcript::new();
+    let now = Instant::now();
+    t.push(&start("b", "bash", json!({ "command": "x" })), now);
+    t.push(&end("b", "bash", ToolOutput::text("done")), now);
+    assert!(screen(&mut t, 40, 4).contains("• bash"));
+    t.set_icon_mode(IconMode::Nerd);
+    assert!(screen(&mut t, 40, 4).contains("● bash"));
 }
 
 // Port of index.test.ts: "the glyph takes its colour from the state: dim while running, green when done, red on

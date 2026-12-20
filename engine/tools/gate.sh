@@ -7,6 +7,7 @@
 #                    workspace + all tests (one nextest run, with coverage), doc tests, deny, audit, machete, and the
 #                    side tabs' performance (tools/tab-perf.py gate)
 #   gate.sh nightly  full + cargo mutants on the core crates
+#   gate.sh race     the race tests alone at SPIDAIR_RACE_SCHEDULES (default 20000; the nightly job) and the stress tests
 # The gemini browser code is behind the spidair-search `gemini` feature (off by default). fast builds, lints and tests
 # the scope with `--features spidair/gemini`. The spidair-search build without gemini (clippy, check, test) runs in full
 # only (merge runs full), so a non-gemini break in a commit's scope is caught before merge, not at pre-commit.
@@ -24,7 +25,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then export SP
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 LEVEL=${1:-fast}
-case $LEVEL in fast|full|nightly) ;; *) echo "gate.sh: unknown level '$LEVEL' (fast | full | nightly)" >&2; exit 2;; esac
+case $LEVEL in fast|full|nightly|race) ;; *) echo "gate.sh: unknown level '$LEVEL' (fast | full | nightly | race)" >&2; exit 2;; esac
 step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
   if out=$("$@" 2>&1); then  # a step that skipped part of its check says so on its own line (SKIPPED: ...)
     skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
@@ -275,6 +276,11 @@ printf '%-12s %s\n' scope "$SCOPE"
 ci_jobs=0; [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ] && ci_jobs=1
 [ "$ci_jobs" = 0 ] || echo "ci-jobs     fmt, clippy, typos, deny, machete: run by ci.yml's own required jobs (GATE_CI=1)"
 
+if [ "$LEVEL" = race ]; then  # the race tests alone, at the nightly count: shuttle schedules (SPIDAIR_RACE_SCHEDULES, default 20000 here) and the real-thread stress tests of the same protocols (docs/engine/design/race-testing.md)
+  export SPIDAIR_RACE_SCHEDULES=${SPIDAIR_RACE_SCHEDULES:-20000}
+  step race cargo nextest run --workspace --locked --no-tests=fail -E 'test(/::race::/) | test(/concurrent_/) | test(/a_hold_of_this_process/)'
+  exit 0
+fi
 [ "$LEVEL" = fast ] || step changelog changelog  # first, so a missing line fails in seconds, not after the build
 if [ "$ci_jobs" = 0 ]; then
   step fmt      cargo fmt --all --check
@@ -297,12 +303,15 @@ export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
 step budgets  budgets
 if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
 step git-env  git_env
+step session-waits python3 tools/check_session_waits.py crates  # a session entry is matched by its JSON form (support::session)
+step session-waits-unit python3 -m unittest discover -s tools -p test_check_session_waits.py
 step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
 step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
 step install-test bash tools/test_install.sh
 step knowledge knowledge
 step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
 step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
+step dep-update-unit python3 -m unittest discover -v -s tools -p test_dep_update.py
 step decisions decisions
 knowledge_stale
 if [ "$LEVEL" = fast ]; then

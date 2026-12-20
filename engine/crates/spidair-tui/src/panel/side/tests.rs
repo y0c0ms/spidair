@@ -25,6 +25,17 @@ struct Fake {
     eats_mouse: bool,
     eats_keys: bool,
     help: &'static [KeyHelp],
+    /// What the view does with `Esc` (see [`SideView::modal`] and [`SideView::takes_esc`]).
+    esc: EscMode,
+}
+
+/// The `Esc` a [`Fake`] takes: the panel's own, every key (a box), or an inner focus of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EscMode {
+    #[default]
+    Panel,
+    Modal,
+    Inner,
 }
 
 impl Fake {
@@ -40,6 +51,7 @@ impl Fake {
             eats_mouse: true,
             eats_keys: true,
             help: &[],
+            esc: EscMode::Panel,
         }
     }
 }
@@ -78,6 +90,12 @@ impl SideView for Fake {
     }
     fn key_help(&self) -> &'static [KeyHelp] {
         self.help
+    }
+    fn modal(&self) -> bool {
+        self.esc == EscMode::Modal
+    }
+    fn takes_esc(&self) -> bool {
+        self.esc == EscMode::Inner
     }
     fn on_mouse(&mut self, _ev: MouseEvent, _area: Rect, _wheel: Wheel) -> bool {
         self.mouse += 1;
@@ -805,9 +823,66 @@ fn a_narrow_screen_takes_the_body_over_once_the_column_is_expanded() {
     assert!(p.takes_over(), "narrow again: the takeover again");
     assert!(p.handle_key(plain(KeyCode::Esc)), "Esc is the panel's");
     assert!(
-        p.collapsed() && p.shows_rail() && !p.focused(),
-        "Esc gives the chat back as the rail"
+        p.takes_over() && !p.collapsed() && !p.focused(),
+        "Esc gives the keys back and keeps the takeover on screen"
     );
+}
+
+/// The foot row of a takeover drawn over 48 columns.
+fn takeover_foot(p: &mut SidePanel) -> String {
+    let area = Rect::new(0, 0, 48, 10);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, &Theme::default(), Instant::now());
+    (0..48).map(|x| buf[(x, 9)].symbol()).collect()
+}
+
+#[test]
+fn a_takeover_without_the_keys_shows_esc_back_to_chat() {
+    let mut p = five();
+    p.set_narrow(true);
+    p.toggle_collapsed();
+    p.set_focused(false);
+    let foot = takeover_foot(&mut p);
+    assert!(foot.starts_with("esc back to chat"), "{foot:?}");
+}
+
+#[test]
+fn a_takeover_while_the_view_takes_esc_shows_the_views_own_hint() {
+    let mut p = five();
+    tweak(&mut p.views[0], |f| f.esc = EscMode::Inner);
+    p.set_narrow(true);
+    p.toggle_collapsed();
+    let foot = takeover_foot(&mut p);
+    assert!(foot.starts_with("esc closes it, esc again back to prompt"), "{foot:?}");
+}
+
+#[test]
+fn a_tab_with_key_rows_names_the_way_back_before_them() {
+    let mut p = five();
+    tweak(&mut p.views[0], |f| f.help = FAKE_KEYS);
+    let _ = rendered(&mut p);
+    p.set_focused(true);
+    let buf = rendered(&mut p);
+    let foot = panel_row(&buf, 9);
+    assert!(
+        foot.contains("esc back to prompt · j k"),
+        "the way back comes first: {foot:?}"
+    );
+}
+
+#[test]
+fn a_tab_that_keeps_every_key_names_no_way_back_to_the_prompt() {
+    let mut p = five();
+    tweak(&mut p.views[0], |f| {
+        f.help = FAKE_KEYS;
+        f.esc = EscMode::Modal;
+    });
+    let _ = rendered(&mut p);
+    p.set_focused(true);
+    let buf = rendered(&mut p);
+    let foot: String = (DIVIDER..DIVIDER + 30).map(|x| buf[(x, 9)].symbol()).collect();
+    assert!(!foot.contains("esc back to prompt"), "Esc is the view's here: {foot:?}");
+    assert!(foot.contains("j k"), "{foot:?}");
 }
 
 #[test]
@@ -1292,7 +1367,7 @@ fn the_foot_hint_names_the_focused_panes_keys_when_the_view_lists_them() {
     p.set_focused(true);
     let buf = rendered(&mut p);
     assert!(
-        panel_row(&buf, 9).contains("j k move · esc back · ? keys"),
+        panel_row(&buf, 9).contains("esc back to prompt · j k"),
         "{:?}",
         panel_row(&buf, 9)
     );

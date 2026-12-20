@@ -28,7 +28,7 @@ expression: "steady(&masked(&shown, dir.path()))"
                                                                  ║ │[ Cancel ]          [ Commit ] │
                                                                  ║ ╰───────────────────────────────╯
                                                                  ║ ─────────────────────────────────
-5 lines · 100% · ]c [c change · s stage · x discard · d diff only║ esc back · enter open · g graph …
+5 lines · 100% · ]c [c change · s stage · x discard · d diff only║ esc back to prompt · enter open …
 ╭─ keys: editor | no-model | /  | $0.000 ────────────────────────────────────────── esc to prompt ─╮
 │                                                                                                  │
 ╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯

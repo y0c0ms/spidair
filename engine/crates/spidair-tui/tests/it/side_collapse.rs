@@ -663,11 +663,18 @@ fn narrow_screens_show_the_rail_the_takeover_and_the_chat_back() {
         assert!(taken.contains("Diagrams"), "{w}x{h} the view is drawn:\n{taken}");
         assert_snapshot!(format!("narrow_{w}x{h}_taken"), taken);
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            app.side().takes_over() && !app.side().focused(),
+            "{w}x{h}: Esc gives the keys back only"
+        );
+        toggle(&mut app);
         assert!(app.side().collapsed() && !app.side().takes_over());
         let back = screen(&mut app, w, h);
         assert!(back.contains(CHAT), "{w}x{h} back to the chat");
-        assert_eq!(back, rail, "{w}x{h}: Esc leaves the screen as the rail had it");
-        assert_snapshot!(format!("narrow_{w}x{h}_back"), back);
+        assert!(
+            back.contains("Side panel hidden"),
+            "{w}x{h}: alt+\\ hides the column with its notice"
+        );
     }
 }
 
@@ -692,8 +699,14 @@ fn alt_backslash_takes_the_body_over_and_gives_it_back() {
     assert!(app.side().takes_over());
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(
+        app.side().takes_over() && !app.side().focused(),
+        "Esc gives the keys back and the takeover stays"
+    );
+    assert!(!screen(&mut app, 48, 30).contains(CHAT));
+    toggle(&mut app);
+    assert!(
         app.side().collapsed() && !app.side().takes_over(),
-        "Esc gives the chat back"
+        "alt+\\ gives the chat back"
     );
     assert!(screen(&mut app, 48, 30).contains(CHAT));
 }

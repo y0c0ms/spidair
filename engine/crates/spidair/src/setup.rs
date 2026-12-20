@@ -766,7 +766,9 @@ pub(crate) fn build_with(
         let shared = Arc::clone(shared);
         Arc::new(move |text: String| lock(&shared).record_question(text)) as InboxSink
     });
-    let command = composed_hook(cwd, false, approver, approval, inbox, checkpoints);
+    // A subagent child (spawn depth above 0) may not start a whole test suite (`test.unfiltered-suite`).
+    let child = crate::subagents::spawn_depth(env) > 0;
+    let command = composed_hook(cwd, child, approver, approval, inbox, checkpoints);
     let (guard, hook_tools) = wrap(Arc::clone(&command) as Arc<dyn ToolHook>)?;
     extra.extend(hook_tools);
     let settings = config.settings();
@@ -1245,6 +1247,32 @@ mod tests {
                 .before("bash", &json!({"command": "sed -i s/a/b/ f"}))
                 .is_ok()
         );
+    }
+
+    /// The agent `build` makes in an environment of `vars` (print mode, no session), and the temp dir it lives in.
+    fn built_in_env(vars: &[(&str, &str)]) -> (Built, tempfile::TempDir) {
+        use spidair::config::{AgentDir, Config, Env};
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("models.json"), MODELS_JSON).expect("models.json");
+        let env = Env::fixed(vars.iter().copied());
+        let config = Config::load(AgentDir::new(dir.path()), env.clone()).expect("config");
+        let args = Args::try_parse_from(["spidair", "--no-session", "--print", "hi"]).expect("args");
+        let built = build(&args, &config, dir.path(), Vec::new(), &env).expect("build");
+        (built, dir)
+    }
+
+    #[test]
+    fn a_subagent_child_is_blocked_from_a_whole_suite_run() {
+        let suite = json!({"command": "cargo test"});
+        let (child, _child_dir) = built_in_env(&[("SPIDAIR_SUBAGENT_DEPTH", "1")]);
+        let err = child
+            .wiring
+            .tool_hook
+            .before("bash", &suite)
+            .expect_err("a child at depth 1 may not start the whole suite");
+        assert!(err.contains("test.unfiltered-suite"), "{err}");
+        let (main, _main_dir) = built_in_env(&[]);
+        assert!(main.wiring.tool_hook.before("bash", &suite).is_ok());
     }
 
     /// The agent `build` makes for `profile` (None: unset) with the arguments `args`, and the temp dir it lives in.

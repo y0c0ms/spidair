@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -49,6 +50,19 @@ fn replace_file_with(
     }
 }
 
+/// Writes made in this process, for [`temp_beside`]'s names.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A temp file name beside `path` that no other write uses: the process id and a counter. Two writers of one file (two
+/// threads, or two processes) then never write one temp file, and a rename never moves the other's half-written one into
+/// place.
+pub fn temp_beside(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
 /// `ERROR_ACCESS_DENIED` (5) and `ERROR_SHARING_VIOLATION` (32): what a rename over a file another handle holds returns.
 fn is_busy(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 32))
@@ -57,9 +71,21 @@ fn is_busy(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn each_temp_name_beside_a_file_is_its_own() {
+        let path = Path::new("/work/state.json");
+        let first = temp_beside(path);
+        let second = temp_beside(path);
+        assert_ne!(first, second, "two writes of one file get two temp names");
+        assert_eq!(
+            first.parent(),
+            path.parent(),
+            "the temp file is in the file's directory"
+        );
+    }
 
     fn busy() -> io::Error {
         io::Error::from_raw_os_error(5)

@@ -24,6 +24,7 @@ mod local_state;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod malloc_tuning;
 pub mod mcp_tools;
+mod packs;
 pub mod panel_host;
 pub mod rewind;
 pub mod todo;
@@ -224,7 +225,7 @@ pub(crate) fn version_string() -> String {
 /// In print, line and rpc mode the extensions run after the default-on ones, in the order given, unless
 /// `nativeExtensions.disabled` names them (see [`ext_host::ExtHost`]).
 pub fn run_cli_with(extra: Vec<Box<dyn Extension>>, user_manifests: Vec<&'static str>) -> ExitCode {
-    run_cli_with_views(extra, user_manifests, no_side_views)
+    run_cli_with_views(extra, user_manifests, pack_side_views)
 }
 
 /// Where a binary's side-panel tabs come from: a function, called once on the UI thread at start. The `spidair` binary
@@ -243,6 +244,15 @@ pub fn run_cli_with_views(
 
 fn no_side_views() -> Vec<Box<dyn spidair_tui::panel::side::SideView>> {
     Vec::new()
+}
+
+/// The side tabs of the enabled packs (`spidair ext install <pack>`): the PDF tab when the `pdf` pack is on.
+fn pack_side_views() -> Vec<Box<dyn spidair_tui::panel::side::SideView>> {
+    let mut views = Vec::new();
+    if packs::enabled(ext_pdf::PACK) {
+        views.extend(ext_pdf::side_views());
+    }
+    views
 }
 
 /// Drops the compiled-in user extensions the registry marks `Incompatible` (its API requirement does not admit

@@ -401,6 +401,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     let shell_settings =
         cmd_io::read_settings(&config.dir().path().join("settings.json")).unwrap_or_else(|_| json!({}));
     let shell = crate::jobs_shell::startup(&shell_settings, env.get("SPIDAIR_SHELL").as_deref());
+    let pins: Vec<PathBuf> = spidair_tui::settings::pins::pins_of(&shell_settings)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
     if let Some(text) = spidair_tui::panel::side::jobs::shell_detect::missing_notice(&shell) {
         ui_tx.send(UiRequest::Notice { text }).ok();
     }
@@ -433,6 +437,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         move || {
             let app = ui_app(&keys_file, plan, link, icons, theme, &config, &cwd)
                 .with_session_cwd(cwd.clone())
+                .with_file_pins(pins.clone())
                 .with_jobs_shell(shell.program.clone())
                 .with_edit_baselines(baselines.clone())
                 .with_boot_animation(boot)

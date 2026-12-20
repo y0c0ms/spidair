@@ -1,0 +1,374 @@
+//! The roots row of the Files tab: the folders the tab jumps to, in the order they are drawn and numbered.
+//!
+//! The order is fixed: the session folder first, then the repository root (when it is not the session folder), the
+//! worktrees of the repository, the home folder, the filesystem root (on Windows one per drive detected at start),
+//! the pinned folders of the settings in the order the operator set, and the roots an extension adds. A folder that is
+//! not there is left out. A name two roots share gets its parent in front (`spidair/engine` next to
+//! `wt-midconvo/engine`). More than [`WORKTREE_GROUP_OVER`] worktrees are one [`Item::Worktrees`] button rather than
+//! one each.
+//!
+//! The model is pure: [`build`] and [`items`] take what the view read from the disk ([`Sources`]) and return the list,
+//! so the order, the labels and the grouping are tested without a terminal.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Worktrees above this many are grouped under one button.
+pub const WORKTREE_GROUP_OVER: usize = 3;
+
+/// What a root is, which picks its glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The session's folder.
+    Session,
+    /// The repository the session folder sits in, when that is not the session folder.
+    Repo,
+    /// A worktree of the repository.
+    Worktree,
+    /// The home folder.
+    Home,
+    /// A filesystem root: `/`, or a drive on Windows.
+    Filesystem,
+    /// A folder pinned in the settings (`files.pins`).
+    Pin,
+    /// A folder an extension added.
+    Extension,
+}
+
+/// One root: its kind, its folder and the label its button shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// What the root is.
+    pub kind: Kind,
+    /// The folder it opens.
+    pub path: PathBuf,
+    /// The text of its button, without the number and the glyph.
+    pub label: String,
+}
+
+/// A root an extension added: its label and its folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionRoot {
+    /// The button's text.
+    pub label: String,
+    /// The folder it opens.
+    pub path: PathBuf,
+}
+
+/// One button of the roots row, in the order it is drawn: a single root, or the worktrees grouped under one button
+/// (the indices are into the roots).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    /// A root's own button.
+    Root(usize),
+    /// The worktrees' button, which opens a menu of them.
+    Worktrees(Vec<usize>),
+}
+
+/// What the roots are built from: the folders the view has read.
+pub struct Sources<'a> {
+    /// The session's folder.
+    pub session: &'a Path,
+    /// The repository root, when the session folder sits in one.
+    pub repo: Option<&'a Path>,
+    /// The worktrees of the repository (see [`worktrees`]), the repository's own folder among them or not.
+    pub worktrees: &'a [PathBuf],
+    /// The home folder.
+    pub home: Option<&'a Path>,
+    /// The filesystem roots (see [`filesystem`]).
+    pub filesystem: &'a [PathBuf],
+    /// The pinned folders, in the order the operator set.
+    pub pins: &'a [PathBuf],
+    /// The roots extensions added.
+    pub extensions: &'a [ExtensionRoot],
+}
+
+/// The roots, in the on-screen order, each folder once (the first place it appears wins) and only the folders that
+/// exist, with the labels disambiguated.
+#[must_use]
+pub fn build(src: &Sources<'_>) -> Vec<Root> {
+    let mut roots = Vec::new();
+    add(&mut roots, Kind::Session, src.session, "session".to_owned());
+    if let Some(repo) = src.repo {
+        add(&mut roots, Kind::Repo, repo, folder_name(repo));
+    }
+    for worktree in src.worktrees {
+        add(&mut roots, Kind::Worktree, worktree, folder_name(worktree));
+    }
+    if let Some(home) = src.home {
+        add(&mut roots, Kind::Home, home, "home".to_owned());
+    }
+    for root in src.filesystem {
+        add(&mut roots, Kind::Filesystem, root, filesystem_label(root));
+    }
+    for pin in src.pins {
+        add(&mut roots, Kind::Pin, pin, folder_name(pin));
+    }
+    for extension in src.extensions {
+        add(&mut roots, Kind::Extension, &extension.path, extension.label.clone());
+    }
+    disambiguate(&mut roots);
+    roots
+}
+
+/// Appends a root for `path` when it is a folder that is not listed yet.
+fn add(roots: &mut Vec<Root>, kind: Kind, path: &Path, label: String) {
+    if !path.is_dir() || roots.iter().any(|root| root.path == path) {
+        return;
+    }
+    roots.push(Root {
+        kind,
+        path: path.to_path_buf(),
+        label,
+    });
+}
+
+/// The last component of `path` (its whole text when it has none).
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// The label of a filesystem root: `/`, or `C:` for `C:\`.
+pub(crate) fn filesystem_label(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Puts the parent folder in front of the label of a folder-named root whose name another root shares.
+fn disambiguate(roots: &mut [Root]) {
+    let labels: Vec<String> = roots.iter().map(|root| root.label.clone()).collect();
+    for root in roots.iter_mut().filter(|root| {
+        matches!(root.kind, Kind::Repo | Kind::Worktree | Kind::Pin)
+            && labels.iter().filter(|l| **l == root.label).count() > 1
+    }) {
+        if let Some(parent) = root.path.parent().and_then(Path::file_name) {
+            root.label = format!("{}/{}", parent.to_string_lossy(), root.label);
+        }
+    }
+}
+
+/// The buttons of `roots` in the order they are drawn: each root, except that the worktrees are one button when there
+/// are more than [`WORKTREE_GROUP_OVER`] of them.
+#[must_use]
+pub fn items(roots: &[Root]) -> Vec<Item> {
+    let worktrees: Vec<usize> = roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| root.kind == Kind::Worktree)
+        .map(|(at, _)| at)
+        .collect();
+    let grouped = worktrees.len() > WORKTREE_GROUP_OVER;
+    let mut items = Vec::with_capacity(roots.len());
+    let mut group_placed = false;
+    for (at, root) in roots.iter().enumerate() {
+        if grouped && root.kind == Kind::Worktree {
+            if !group_placed {
+                items.push(Item::Worktrees(worktrees.clone()));
+                group_placed = true;
+            }
+        } else {
+            items.push(Item::Root(at));
+        }
+    }
+    items
+}
+
+/// The worktrees of the repository at `repo`, from `git worktree list`. Empty outside a repository, or when git fails
+/// (no git on the machine is no error here: the row just has no worktrees).
+#[must_use]
+pub fn worktrees(repo: &Path) -> Vec<PathBuf> {
+    if repo.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The filesystem roots of this machine: `/`, or one drive for each letter that is there on Windows. Read once, when
+/// the view starts.
+#[must_use]
+pub fn filesystem() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        (b'A'..=b'Z')
+            .map(|letter| PathBuf::from(format!("{}:\\", char::from(letter))))
+            .filter(|drive| drive.is_dir())
+            .collect()
+    } else {
+        vec![PathBuf::from("/")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(root: &Path, rel: &str) -> PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(&path).expect("mkdir");
+        path
+    }
+
+    #[test]
+    fn the_roots_are_in_the_order_the_row_draws_them() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let session = dir(base, "work/spidair");
+        let repo = dir(base, "work/spidair-repo");
+        let worktree = dir(base, "wt/alpha");
+        let home = dir(base, "home");
+        let fs = dir(base, "fs");
+        let pin = dir(base, "pins/notes");
+        let ext = dir(base, "ext/dash");
+        let roots = build(&Sources {
+            session: &session,
+            repo: Some(repo.as_path()),
+            worktrees: std::slice::from_ref(&worktree),
+            home: Some(home.as_path()),
+            filesystem: std::slice::from_ref(&fs),
+            pins: std::slice::from_ref(&pin),
+            extensions: &[ExtensionRoot {
+                label: "dash".to_owned(),
+                path: ext,
+            }],
+        });
+        let kinds: Vec<Kind> = roots.iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Session,
+                Kind::Repo,
+                Kind::Worktree,
+                Kind::Home,
+                Kind::Filesystem,
+                Kind::Pin,
+                Kind::Extension
+            ]
+        );
+        assert_eq!(
+            roots[0].label, "session",
+            "session is always first and labelled `session`"
+        );
+        assert_eq!(roots[1].label, "spidair-repo");
+        assert_eq!(roots[3].label, "home");
+        assert_eq!(roots[6].label, "dash");
+    }
+
+    #[test]
+    fn a_missing_folder_is_left_out_and_a_repeated_one_is_listed_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session = dir(tmp.path(), "s");
+        let gone = tmp.path().join("gone");
+        let roots = build(&Sources {
+            session: &session,
+            repo: Some(session.as_path()),
+            worktrees: std::slice::from_ref(&gone),
+            home: None,
+            filesystem: &[],
+            pins: &[session.clone(), gone.clone()],
+            extensions: &[],
+        });
+        assert_eq!(
+            roots.len(),
+            1,
+            "the repository is the session folder, the worktree is missing, the pin repeats it"
+        );
+        assert_eq!(roots[0].kind, Kind::Session);
+    }
+
+    #[test]
+    fn two_roots_with_one_name_show_their_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session = dir(tmp.path(), "a");
+        let first = dir(tmp.path(), "spidair/engine");
+        let second = dir(tmp.path(), "wt-midconvo/engine");
+        let roots = build(&Sources {
+            session: &session,
+            repo: None,
+            worktrees: &[first, second],
+            home: None,
+            filesystem: &[],
+            pins: &[],
+            extensions: &[],
+        });
+        let labels: Vec<&str> = roots.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["session", "spidair/engine", "wt-midconvo/engine"]);
+    }
+
+    #[test]
+    fn worktrees_group_under_one_button_only_above_three() {
+        let root = |kind, label: &str| Root {
+            kind,
+            path: PathBuf::from(label),
+            label: label.to_owned(),
+        };
+        let three = vec![
+            root(Kind::Session, "s"),
+            root(Kind::Worktree, "w1"),
+            root(Kind::Worktree, "w2"),
+            root(Kind::Worktree, "w3"),
+        ];
+        assert_eq!(
+            items(&three),
+            [Item::Root(0), Item::Root(1), Item::Root(2), Item::Root(3)],
+            "three worktrees are three buttons"
+        );
+        let four = vec![
+            root(Kind::Session, "s"),
+            root(Kind::Home, "h"),
+            root(Kind::Worktree, "w1"),
+            root(Kind::Worktree, "w2"),
+            root(Kind::Worktree, "w3"),
+            root(Kind::Worktree, "w4"),
+            root(Kind::Pin, "p"),
+        ];
+        assert_eq!(
+            items(&four),
+            [
+                Item::Root(0),
+                Item::Root(1),
+                Item::Worktrees(vec![2, 3, 4, 5]),
+                Item::Root(6)
+            ],
+            "four and more: one group, placed where the first worktree was"
+        );
+    }
+
+    #[test]
+    fn a_filesystem_label_is_the_slash_or_the_drive() {
+        assert_eq!(filesystem_label(Path::new("/")), "/");
+        assert_eq!(filesystem_label(Path::new("C:\\")), "C:");
+        assert_eq!(filesystem_label(Path::new("D:/")), "D:");
+    }
+
+    #[test]
+    fn worktrees_outside_a_repository_are_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(worktrees(Path::new("")).is_empty(), "no folder, no git");
+        assert!(
+            worktrees(tmp.path()).is_empty(),
+            "a folder outside a repository has none"
+        );
+    }
+}

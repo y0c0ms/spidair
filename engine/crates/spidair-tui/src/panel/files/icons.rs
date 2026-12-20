@@ -230,6 +230,54 @@ pub const FILES: [Kind; 20] = [
     Kind::Folder,
 ];
 
+/// The glyphs of the Files tab's own chrome: the roots row, the search field, the path separator and the overflow.
+/// Each comes in the three tiers; the ascii one is ASCII only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chrome {
+    /// The session folder's root.
+    Session,
+    /// The repository root.
+    Repo,
+    /// A worktree (and the worktrees' group).
+    Worktree,
+    /// The home folder.
+    Home,
+    /// A filesystem root or drive.
+    Filesystem,
+    /// A pinned folder.
+    Pin,
+    /// A root an extension added: the plug.
+    Plug,
+    /// The `…` button of the roots row that holds the roots which do not fit.
+    Overflow,
+    /// The search field's mark.
+    Search,
+    /// The breadcrumb's separator.
+    Separator,
+}
+
+/// The glyph of `which` in the tier `mode`.
+#[must_use]
+pub fn chrome(which: Chrome, mode: IconMode) -> &'static str {
+    let (nerd, unicode, ascii) = match which {
+        Chrome::Session => ("\u{f120}", "●", "*"),
+        Chrome::Repo => ("\u{f1d3}", "⎇", "g"),
+        Chrome::Worktree => ("\u{e725}", "⑂", "w"),
+        Chrome::Home => ("\u{f015}", "⌂", "~"),
+        Chrome::Filesystem => ("\u{f0a0}", "⊞", "#"),
+        Chrome::Pin => ("\u{f08d}", "◆", "^"),
+        Chrome::Plug => ("\u{f1e6}", "⌁", "+"),
+        Chrome::Overflow => ("\u{f141}", "…", "..."),
+        Chrome::Search => ("\u{f002}", "⌕", "/"),
+        Chrome::Separator => ("\u{f105}", "›", ">"),
+    };
+    match mode {
+        IconMode::Nerd => nerd,
+        IconMode::Unicode => unicode,
+        IconMode::Ascii => ascii,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
