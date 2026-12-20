@@ -21,6 +21,7 @@ spidair-provider = { path = "../crates/spidair-provider" }
 spidair-config = { path = "../crates/spidair-config" }
 spidair-theme = { path = "../crates/spidair-theme" }
 spidair-tui = { path = "../crates/spidair-tui" }
+spidair-voice-io = { path = "../crates/spidair-voice-io" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [[bin]]
@@ -54,6 +55,13 @@ bench = false
 [[bin]]
 name = "config_settings"
 path = "fuzz_targets/config_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "voice_protocol"
+path = "fuzz_targets/voice_protocol.rs"
 test = false
 doc = false
 bench = false
