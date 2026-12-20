@@ -115,10 +115,10 @@ pub(crate) fn now_ms() -> u64 {
 
 /// Reads the state; a missing, unreadable or corrupt file is an empty state (corrupt is logged).
 pub(crate) fn load(path: &Path) -> State {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(text) = spidair_types::open_shared(path).and_then(std::io::read_to_string) else {
         return State::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    serde_json::from_str(&text).unwrap_or_else(|e| {
         log_line(&format!("ignoring corrupt {}: {e}", path.display()));
         State::default()
     })
@@ -135,9 +135,10 @@ fn write_atomic(path: &Path, state: &State) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-    // The pid keeps two processes from writing the same temp file.
+    // The write lock keeps two processes from renaming onto the state file at once.
+    let _lock = spidair_types::lock_for_write(path)?;
     let tmp = spidair_types::temp_beside(path);
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| spidair_types::replace_file(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -298,11 +299,13 @@ mod tests {
         let file = path(dir.path());
         save(&file, &State::default());
         save(&file, &State::default());
-        let names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
+        let mut names: Vec<String> = std::fs::read_dir(file.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, [FILE]);
+        names.sort();
+        // The write lock's file stays beside the state file (it is never renamed, so it can be held across the rename).
+        assert_eq!(names, [FILE.to_owned(), format!("{FILE}.wlock")]);
     }
 
     #[test]
@@ -333,8 +336,21 @@ mod tests {
         let write = |_: usize, _: usize| {
             write_atomic(&path, &State::default()).expect("a concurrent save");
         };
+        let read = || {
+            let text = spidair_types::open_shared(&path)
+                .and_then(std::io::read_to_string)
+                .unwrap_or_default();
+            if !text.is_empty() {
+                assert_eq!(
+                    serde_json::from_str::<State>(&text).expect("a whole state file"),
+                    State::default()
+                );
+            }
+        };
         std::thread::scope(|s| {
             let write = &write;
+            let read = &read;
+            s.spawn(move || (0..400).for_each(|_| read()));
             for t in 0..8 {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -16,6 +17,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
+use windows_sys::core::BOOL;
 
 /// Whether a process with `pid` is running. A process that exited but still has an open handle (one a parent forgot to
 /// close) opens fine and reports its exit code, so the exit code decides, not the open: only `STILL_ACTIVE` is alive. A
@@ -34,6 +36,24 @@ pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: `process` is a live handle opened with query rights, and `code` is a valid out pointer for the call.
     let read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) } != 0;
     read && code == STILL_ACTIVE.unsigned_abs()
+}
+
+/// The control handler [`set_console_event_hold`] installs: it answers every console control event (Ctrl+C, Ctrl+Break,
+/// close, logoff, shutdown) as handled. A handler routine, unlike an ignore (`SetConsoleCtrlHandler(NULL, TRUE)`), is not
+/// inherited by the processes this one starts, so their control events keep the default handling.
+extern "system" fn answer_handled(_event: u32) -> BOOL {
+    1
+}
+
+/// Installs ([`answer_handled`]) or removes the control handler. Errors are the OS's (no console, for one).
+pub(crate) fn set_console_event_hold(hold: bool) -> std::io::Result<()> {
+    // SAFETY: the handler is a plain function without pointer arguments; the call only registers or removes it.
+    let done = unsafe { SetConsoleCtrlHandler(Some(answer_handled), BOOL::from(hold)) } != 0;
+    if done {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// `CREATE_NO_WINDOW`: a `taskkill` started from a GUI or service must not flash a console.

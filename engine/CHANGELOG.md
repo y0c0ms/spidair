@@ -9,9 +9,19 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-20
+- windows: an interactive spidair runs under a launcher that owns the console; `/restart` ends the old engine before the new build starts, so only one engine process is left after a restart, and a Windows restart is refused when the engine was not started by the launcher, and a restart whose new build cannot start goes back to the previous build on the same session (engine/windows-launcher, #33)
 - release: version 0.2.11 (the changes since 0.2.10 below: the Files tab's roots and fuzzy search, the PDF view, Ctrl+C in the Jobs shell and the Windows PowerShell silence fix, the Windows console submit and test fixes, the tool spinner glyph, the weekly dependency updates, the race fixes; `/revert` is in 0.2.10 already) (release-0.2.11)
+- subagents: `subagent action=reply` returns at once, like an async spawn: the revived run's result arrives later as a message; `async: false` keeps the blocking reply (engine/subagent-reply-async)
+- windows: the config, models, favourites, search and sign-in files are read with delete sharing, so a save that replaces one is not refused while another spidair reads it; the save also retries a busy rename for about a second, with jitter (engine/windows-replace-retry)
+- ci: actions/cache v6.1.0 in the nightly workflow (deps/major-actions-cache-v6.1.0)
+- deps: signal-hook 0.4.6 (the run inbox's SIGWINCH wake) (deps/major-signal-hook-0.4.6)
 - glyphs: a running call draws its braille spinner in the nerd tier again: a conversation replaced in on a resume or restart (and a subagent run tab, the plan tab) drew the unicode half-block spinner (engine/tool-spinner-glyph)
 - tools: the weekly dependency updates (`engine/tools/dep-update`, a systemd --user timer): compatible updates merge with a change record, majors go to the Board as cards, dependabot keeps alerts only (tools/dep-updates)
+- voice: the voice core crate (spidair-voice): the voice state, the speed bounds 0.75 to 2.0, the voice settings with their checks (remote endpoints need the allow, both endpoints before voice starts), and push to talk unless the echo canceller is healthy; no device or speech yet (engine/voice-core)
+- voice: the voice helper's rig mode (P2, `--rig` only, no device): a WAV clip as the mic, null sinks, a simulated echo with an ERLE probe (20 dB pass), speech clients with clean refusal errors (engine/voice-p2-rig)
+- deps: rusqlite 0.44.0 (the omp importer's SQLite reader) (deps/major-rusqlite-0.44.0)
+- side panel: a hidden Agents or Jobs tab draws nothing (a subagent's run redrew 14.7 times a second behind it); Notes scans only while shown; the prompt's git read runs on a repository change (30 s fallback); Files and PDF caches free after 10 minutes hidden; diagram renders bounded at 8 MiB; `tools/tab-perf.py lazy` gates it (lazy-quiet)
+- voice: a question put by voice answers from a fixed set of words: yes, allow or allow once for an approval, only the class phrase ("confirm delete" and the rest) for a destructive command, and no within 30 s, or two misheard answers, denies; no voice line or speech yet, so nothing asks by voice (engine/voice-p8-answers)
 
 ## 2026-12-19
 - pdf: the PDF tab's highlights: `V` selects text lines, `a` puts the passage in the prompt with its page and line references (and its SyncTeX source lines when the PDF has a `.synctex.gz`), `n` keeps it in `<file>.notes.json`, `y` copies it; a changed PDF reloads at the same page and the highlights are found again by their text (phase 2 of #58; the note text and the ink follow in phase 3) (engine/pdf-view)

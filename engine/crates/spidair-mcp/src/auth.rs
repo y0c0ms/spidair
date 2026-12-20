@@ -4,7 +4,6 @@
 //! 401 retry (its `AuthClient`). This module supplies the token file ([`TokenStore`], a rmcp `CredentialStore`) and the
 //! two steps of `spidair mcp auth` ([`Login`]). Error text names files and states, never token or code values.
 
-use std::fs::File;
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -83,7 +82,7 @@ impl TokenStore {
 
     /// Reads the file. Refuses a file that other users can read: its tokens would be exposed.
     fn read(&self) -> Result<Option<StoredCredentials>, McpError> {
-        let mut file = match File::open(&self.path) {
+        let mut file = match spidair_types::open_shared(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(McpError::Auth(format!("open {}: {e}", self.path.display()))),
@@ -107,18 +106,24 @@ impl TokenStore {
         })
     }
 
-    /// Writes the file atomically: a private temp file, then a rename over the old one.
+    /// Writes the file atomically: a private temp file, then a rename over the old one. The temp file is closed before the
+    /// rename (Windows refuses a rename over a file another handle holds), and the write lock of the file is held across it.
     fn write(&self, creds: &StoredCredentials) -> Result<(), McpError> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| McpError::Auth(format!("create {}: {e}", dir.display())))?;
         let text = serde_json::to_string(creds).map_err(|_| McpError::Auth("cannot encode the token file".into()))?;
+        let _lock = spidair_types::lock_for_write(&self.path)
+            .map_err(|e| McpError::Auth(format!("lock {}: {e}", self.path.display())))?;
         let tmp = spidair_types::temp_beside(&self.path);
-        let mut file =
-            platform::create_private(&tmp).map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| McpError::Auth(format!("replace {}: {e}", self.path.display())))
+        {
+            let mut file =
+                platform::create_private(&tmp).map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
+        }
+        spidair_types::replace_file(&tmp, &self.path)
+            .map_err(|e| McpError::Auth(format!("replace {}: {e}", self.path.display())))
     }
 }
 
@@ -337,6 +342,15 @@ mod tests {
         assert_eq!(store.expires_at().expect("reads"), None);
     }
 
+    /// One read of the token file while writers replace it; a miss waits a millisecond.
+    fn read_or_wait(store: &TokenStore) -> Option<StoredCredentials> {
+        let got = store.read().ok().flatten();
+        if got.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        got
+    }
+
     #[test]
     fn concurrent_token_writes_all_land() {
         let dir = tempfile::tempdir().unwrap();
@@ -346,8 +360,16 @@ mod tests {
         let write = |_: usize, _: usize| {
             store.write(&creds).expect("a concurrent write");
         };
+        let read = || {
+            let back = (0..1000)
+                .find_map(|_| read_or_wait(&store))
+                .expect("the token file never read back");
+            assert_eq!(back.client_id, "c", "a whole token file");
+        };
         std::thread::scope(|s| {
             let write = &write;
+            let read = &read;
+            s.spawn(move || (0..400).for_each(|_| read()));
             for t in 0..8 {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }

@@ -433,6 +433,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             }
         });
     }
+    // A launcher's restart candidate is up: its session is open and its UI starts now. The launcher starts the previous build
+    // when this build exits non-zero before the file exists (see `launcher`).
+    if let Some(file) = args.launcher_handover.as_deref() {
+        std::fs::write(spidair_tui::app::ready_marker(file), b"").ok();
+    }
     let ui = App::run(
         move || {
             let app = ui_app(&keys_file, plan, link, icons, theme, &config, &cwd)
