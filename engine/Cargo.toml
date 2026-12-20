@@ -84,7 +84,7 @@ rat-text = { version = "3.1", default-features = false }
 # The TUI's unix event loop (spidair-tui app/run/inbox): one poll over the terminal input, a SIGWINCH self-pipe and a
 # waker. Both are already in the lock file through crossterm and tokio; no new packages.
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 unicode-width = "0.2.3"
 # browser view stream client (spidair-browser-view): localhost ws:// only, no TLS feature; reuses tungstenite 0.28 from the lock
 tokio-tungstenite = { version = "0.28.0", default-features = false }
@@ -161,7 +161,7 @@ toml = { version = "1.2", default-features = false, features = ["std", "serde", 
 semver = { version = "1.0.28", features = ["serde"] }
 
 # read-only open of omp's agent.db for /import-providers (MIT; bundled so Windows needs no system sqlite)
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 
 # crossterm 0.29.0 with one fix (vendor/crossterm.patch): the tty reader returned after the first parsed event and left the
 # rest of the input unread under edge-triggered polling, so a burst of input stalled until the next key.
