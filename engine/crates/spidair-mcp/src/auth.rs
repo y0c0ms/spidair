@@ -112,9 +112,7 @@ impl TokenStore {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| McpError::Auth(format!("create {}: {e}", dir.display())))?;
         let text = serde_json::to_string(creds).map_err(|_| McpError::Auth("cannot encode the token file".into()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        // An old temp file may have another mode; the new one must be 0600.
-        let _ = std::fs::remove_file(&tmp);
+        let tmp = spidair_types::temp_beside(&self.path);
         let mut file =
             platform::create_private(&tmp).map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
         file.write_all(text.as_bytes())
@@ -290,6 +288,8 @@ impl Login {
 
 #[cfg(test)]
 mod tests {
+    use rmcp::transport::auth::StoredCredentials;
+
     use super::{TokenStore, parse_callback, verify_state};
     use crate::McpError;
 
@@ -335,5 +335,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = TokenStore::new(dir.path(), "web").expect("store");
         assert_eq!(store.expires_at().expect("reads"), None);
+    }
+
+    #[test]
+    fn concurrent_token_writes_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path(), "srv").unwrap();
+        let creds: StoredCredentials =
+            serde_json::from_value(serde_json::json!({"client_id": "c", "token_response": null})).unwrap();
+        let write = |_: usize, _: usize| {
+            store.write(&creds).expect("a concurrent write");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

@@ -1,0 +1,1187 @@
+//! The Files tab's tests: the tree, the marks, the history and the bars' buttons, driven through the view's own keys and
+//! clicks, with the folder reads done here instead of on their threads so every assertion is deterministic.
+
+use std::fs;
+use std::time::{Duration, SystemTime};
+
+use crossterm::event::{KeyCode, KeyModifiers};
+
+use super::*;
+use crate::panel::changes::ChangeKind;
+use crate::panel::files::bars::{Target, fit};
+use crate::panel::files::icons;
+use crate::panel::files::render::{Edit, fit_left, sanitize};
+use crate::settings::SaveKey;
+use crate::theme::Theme;
+use ratatui::style::{Color, Modifier};
+use unicode_width::UnicodeWidthStr;
+
+/// A temp folder with `files` (path, content) written under it; the folders are made as needed.
+fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (path, content) in files {
+        let p = dir.path().join(path);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(p, content).expect("write");
+    }
+    dir
+}
+
+fn ch(path: &str, kind: ChangeKind, added: Option<u32>, removed: Option<u32>) -> Change {
+    Change {
+        path: path.into(),
+        kind,
+        added,
+        removed,
+    }
+}
+
+/// A view on `dir` whose folder is read here, not on a thread, with no home folder and the filesystem root `/` only,
+/// so the roots row is the same on every machine.
+fn view_at(dir: &Path, changes: Vec<Change>) -> FilesView {
+    // A local view: its change paths are relative to the session folder itself, so the fixture means the same
+    // thing whatever repository the temp folder happens to sit in.
+    let mut view = FilesView::local(dir.to_path_buf(), EditBaselines::default());
+    view.set_icon_mode(IconMode::Nerd);
+    view.home = None;
+    view.filesystem = vec![PathBuf::from("/")];
+    view.rebuild_roots();
+    view.set_changes(changes);
+    read_here(&mut view);
+    view
+}
+
+/// Points the view at a fixed folder for a snapshot, and drops any folder read still in flight: a temp path changes
+/// every run, and a late listing would put it back.
+fn freeze(view: &mut FilesView, shown: &str) {
+    view.list_gen += 1;
+    view.dir = PathBuf::from(shown);
+}
+
+/// Applies a folder read synchronously (the walk the view would have done on its thread). The generation is bumped
+/// too, so the read the view started itself is stale and cannot replace what the test set up.
+fn read_here(view: &mut FilesView) {
+    let dir = view.dir.clone();
+    let open = view.open.clone();
+    let listing = walk::read(&dir, view.listing.sort_mode(), dir.parent().is_some(), &open).expect("read");
+    view.apply_listing(dir, listing, None);
+    view.list_gen += 1;
+}
+
+/// Gives the view the project index of `dir`, built here, so the search never waits for its thread.
+fn indexed(view: &mut FilesView, dir: &Path) {
+    view.root = dir.to_path_buf();
+    view.index = fuzzy::build(dir);
+    view.index_at = Some(Instant::now());
+}
+
+fn render(view: &mut FilesView, w: u16, h: u16) -> Buffer {
+    let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+    let theme = Theme::default();
+    let cx = RenderCtx {
+        theme: &theme,
+        low_motion: true,
+        now: Instant::now(),
+        icons: IconMode::Unicode,
+    };
+    view.render(Rect::new(0, 0, w, h), &mut buf, &cx);
+    buf
+}
+
+fn row(buf: &Buffer, y: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf.cell((x, y)).map_or(" ", |c| c.symbol()))
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn screen(buf: &Buffer) -> String {
+    (0..buf.area.height).map(|y| row(buf, y)).collect::<Vec<_>>().join("\n")
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn typed(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn press_at(view: &mut FilesView, column: u16, row: u16) -> bool {
+    view.on_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row),
+        Rect::new(0, 0, 60, 16),
+        Wheel::default(),
+    )
+}
+
+/// The column the bars drew the first button of `target` at (the roots row, the breadcrumb or the act row).
+fn root_x(view: &FilesView, target: Target) -> u16 {
+    view.bars
+        .roots
+        .iter()
+        .find(|(_, _, t)| *t == target)
+        .map(|(from, _, _)| *from)
+        .expect("the button is drawn")
+}
+
+#[test]
+fn a_listing_that_lands_while_the_view_is_not_drawn_ends_the_loading_state() {
+    // The collapsed rail draws no view: the shimmer under the Files icon must stop on a tick, not on a click.
+    let dir = tree(&[("a.txt", "a")]);
+    let mut view = FilesView::local(dir.path().to_path_buf(), EditBaselines::default());
+    assert!(SideView::loading(&view), "the first read is in flight");
+    assert!(
+        view.next_deadline(Instant::now()).is_some(),
+        "a read in flight asks for a tick"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut changed = false;
+    while SideView::loading(&view) && Instant::now() < until {
+        changed |= view.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!SideView::loading(&view), "the listing landed without a render");
+    assert!(changed, "the tick reported the change, so the rail is drawn again");
+    assert_eq!(view.next_deadline(Instant::now()), None, "nothing in flight, no tick");
+}
+
+#[test]
+fn identity_meta_and_badge() {
+    let d = tree(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let mut v = view_at(d.path(), vec![ch("a.txt", ChangeKind::Modified, Some(2), Some(1))]);
+    assert_eq!(v.id(), "files");
+    assert_eq!(v.title(), "Files");
+    assert_eq!(v.icon(), ViewIcon::Files);
+    assert_eq!(v.badge(), Badge::Dot, "a dot the panel shows only while unseen");
+    assert_eq!(v.count(), 1, "the changed files, which the app counts");
+    assert_eq!(v.meta(), "2 entries");
+    assert!(v.is_local(), "the fixture marks edit and write calls, not git");
+    assert!(!FilesView::new(d.path().to_path_buf(), Baseline::default()).is_local());
+    assert_eq!(v.changes().len(), 1);
+    assert!(!v.modal(), "no field, so the panel's keys are the panel's");
+    assert_eq!(v.take_request(), None);
+}
+
+#[test]
+fn the_kept_hooks_keep_their_meaning() {
+    let d = tree(&[("a.txt", "a\n")]);
+    let mut v = view_at(d.path(), vec![ch("a.txt", ChangeKind::Modified, Some(1), Some(0))]);
+    v.tool_started("c1", "edit", &serde_json::json!({"path": "a.txt"}));
+    assert_eq!(v.take_edited_path("c1"), Some(PathBuf::from("a.txt")));
+    assert_eq!(v.take_edited_path("c1"), None, "taken once");
+    v.tool_started("c2", "bash", &serde_json::json!({"path": "a.txt"}));
+    assert_eq!(v.take_edited_path("c2"), None, "only edit and write are kept");
+    v.set_baselines(EditBaselines::default());
+    // A local view rescans the files edit and write calls changed, and says whether the list moved.
+    assert_eq!(v.file_edited(Path::new("a.txt")), Ok(true));
+    assert_eq!(v.count(), 0);
+    assert_eq!(v.command_ended(), Ok(false));
+    assert_eq!(v.refresh(), Ok(false));
+    assert_eq!(v.dir(), d.path(), "and the folder stays");
+    // A git view outside a repository fails the scan, and keeps its list through the failure.
+    let mut missing = FilesView::new(PathBuf::from("/nonexistent/spidair-files-w2"), Baseline::default());
+    missing.set_changes(vec![ch("a.txt", ChangeKind::Modified, Some(1), Some(0))]);
+    assert!(missing.file_edited(Path::new("a.txt")).is_err());
+    assert!(missing.command_ended().is_err());
+    assert!(missing.refresh().is_err());
+    assert_eq!(missing.count(), 1, "a failed scan keeps the list");
+}
+
+#[test]
+fn marks_follow_the_change_list_and_a_folder_holding_one_shows_a_dim_mark() {
+    let d = tree(&[
+        ("src/a.rs", "fn a() {}\n"),
+        ("README.md", "r\n"),
+        ("keep.txt", "k\n"),
+        ("img.png", ""),
+    ]);
+    let mut v = view_at(
+        d.path(),
+        vec![
+            ch("src/a.rs", ChangeKind::Modified, Some(12), Some(3)),
+            ch("README.md", ChangeKind::Added, Some(10), Some(0)),
+            ch("gone.rs", ChangeKind::Deleted, Some(0), Some(41)),
+        ],
+    );
+    let folder = icons::folder_glyph(IconMode::Nerd, false);
+    let chevron = icons::chevron(false, IconMode::Nerd);
+    // The list starts on row 5: the roots, the breadcrumb, the search field, the filters and the rule come first.
+    let buf = render(&mut v, 44, 14);
+    assert_eq!(row(&buf, 5), "  ..");
+    assert!(
+        row(&buf, 6).starts_with(&format!("{chevron} {folder} src")),
+        "{:?}",
+        row(&buf, 6)
+    );
+    assert!(
+        row(&buf, 6).ends_with('●'),
+        "a folder holding a change: {:?}",
+        row(&buf, 6)
+    );
+    assert_eq!(
+        row(&buf, 7),
+        format!("  {} img.png", icons::glyph(icons::Kind::Image, IconMode::Nerd)),
+        "an unchanged file has no mark and no git letter"
+    );
+    let readme = row(&buf, 9);
+    assert!(
+        readme.starts_with(&format!(
+            "+ {} README.md",
+            icons::glyph(icons::Kind::Markdown, IconMode::Nerd)
+        )),
+        "{readme:?}"
+    );
+    assert!(readme.ends_with('A'), "{readme:?}");
+    // Inside the folder, the changed file keeps its name and its modified letter.
+    v.go(d.path().join("src"));
+    read_here(&mut v);
+    let buf = render(&mut v, 44, 14);
+    let changed = row(&buf, 6);
+    assert!(
+        changed.starts_with(&format!("~ {} a.rs", icons::glyph(icons::Kind::Rust, IconMode::Nerd))),
+        "{changed:?}"
+    );
+    assert!(changed.ends_with('M'), "{changed:?}");
+    // A change outside the shown folder marks nothing.
+    v.go(d.path());
+    read_here(&mut v);
+    v.set_changes(vec![ch("keep.txt", ChangeKind::Untracked, None, None)]);
+    let buf = render(&mut v, 44, 14);
+    let keep = row(&buf, 8);
+    assert!(
+        keep.starts_with(&format!(
+            "? {} keep.txt",
+            icons::glyph(icons::Kind::Plain, IconMode::Nerd)
+        )),
+        "{keep:?}"
+    );
+    assert!(keep.ends_with('U'), "untracked files carry the U letter: {keep:?}");
+}
+
+/// A visit starts on the first real entry, not on `..`, and `..` is not an entry: the header and the footer range
+/// count the same 60 files.
+#[test]
+fn the_visit_starts_on_the_first_entry_and_the_count_leaves_up_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for i in 0..60 {
+        fs::write(dir.path().join(format!("f{i:02}.txt")), "").expect("write");
+    }
+    let mut v = view_at(dir.path(), vec![]);
+    assert_eq!(v.selected, 1, "row 0 is `..`; the cursor starts on f00");
+    assert!(matches!(v.pick(), Some(Pick::File(_))), "enter opens the first entry");
+    assert_eq!(v.meta(), "60 entries");
+    let buf = render(&mut v, 44, 16);
+    let text = screen(&buf);
+    assert!(
+        text.contains("1–") && text.contains("/ 60") && !text.contains("/ 61"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ctrl_l_types_a_path_in_the_breadcrumb_and_a_missing_one_keeps_the_field() {
+    let d = tree(&[("one/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    assert!(v.on_key(ctrl_l));
+    assert_eq!(v.focus, Focus::Path);
+    assert!(v.modal(), "the path field keeps every key");
+    let buf = render(&mut v, 44, 8);
+    assert!(
+        row(&buf, 1).contains('[') && row(&buf, 1).contains(']'),
+        "framed: {:?}",
+        row(&buf, 1)
+    );
+    v.edit = Edit::new("nope");
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(v.focus, Focus::Path, "the field stays open");
+    assert_eq!(v.error.as_deref(), Some("no such path: nope"));
+    assert_eq!(v.dir, d.path(), "and the folder does not move");
+    let buf = render(&mut v, 44, 8);
+    assert!(screen(&buf).contains("no such path: nope"), "{}", screen(&buf));
+    assert!(v.on_key(key(KeyCode::Esc)), "esc cancels");
+    assert_eq!(v.focus, Focus::None);
+    assert_eq!(v.error, None);
+}
+
+#[test]
+fn the_path_field_goes_to_a_relative_home_and_session_path() {
+    let d = tree(&[("one/a.txt", ""), ("two/b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    v.edit = Edit::new("two");
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(v.focus, Focus::None);
+    assert_eq!(
+        v.dir,
+        d.path().join("two"),
+        "a relative path is relative to the session"
+    );
+    assert!(v.on_key(typed('.')));
+    assert_eq!(v.dir, d.path(), "`.` is the session folder");
+    assert!(v.on_key(typed('\\')));
+    assert_eq!(v.dir.parent(), None, "`\\` is the root");
+}
+
+#[test]
+fn tab_completes_the_name_under_the_cursor() {
+    let d = tree(&[("alpha.txt", ""), ("beta.txt", ""), ("sub/x.txt", "")]);
+    let root = d.path().display().to_string();
+    let mut v = view_at(d.path(), vec![]);
+    v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+    v.edit = Edit::new(format!("{root}/al"));
+    assert!(v.on_key(key(KeyCode::Tab)));
+    assert_eq!(v.edit.text, format!("{root}/alpha.txt"), "the one match completes");
+    v.edit = Edit::new(format!("{root}/su"));
+    v.on_key(key(KeyCode::Tab));
+    assert_eq!(
+        v.edit.text,
+        format!("{root}/sub/"),
+        "a folder completes with its separator"
+    );
+    v.edit = Edit::new(format!("{root}/zz"));
+    v.on_key(key(KeyCode::Tab));
+    assert_eq!(v.edit.text, format!("{root}/zz"), "nothing matches: nothing changes");
+}
+
+/// Presses `c` and returns the folder the view is in afterwards.
+fn press(v: &mut FilesView, c: char) -> PathBuf {
+    assert!(v.on_key(typed(c)), "`{c}` is the tab's key");
+    v.dir.clone()
+}
+
+#[test]
+fn history_walks_back_and_forward() {
+    let d = tree(&[("one/a.txt", ""), ("two/b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.go(d.path().join("one")));
+    assert!(v.go(d.path().join("two")));
+    assert!(!v.go(d.path().join("missing")), "not a folder: nothing moves");
+    assert_eq!(v.dir, d.path().join("two"));
+    assert_eq!(press(&mut v, '['), d.path().join("one"), "back");
+    assert_eq!(press(&mut v, '['), d.path(), "back to the start");
+    assert_eq!(press(&mut v, '['), d.path(), "the start keeps the key and stays");
+    assert_eq!(press(&mut v, ']'), d.path().join("one"), "forward");
+    assert_eq!(press(&mut v, ']'), d.path().join("two"));
+    press(&mut v, '[');
+    v.go(d.path());
+    assert_eq!(v.history.len(), 3, "the forward entry is gone");
+}
+
+#[test]
+fn h_and_backspace_go_up_and_the_root_stops_them() {
+    let d = tree(&[("one/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.go(d.path().join("one"));
+    assert!(v.on_key(typed('h')));
+    assert_eq!(v.dir, d.path());
+    assert!(v.on_key(key(KeyCode::Backspace)));
+    assert!(v.on_key(key(KeyCode::Left)));
+    assert!(v.on_key(typed('\\')));
+    assert!(v.on_key(typed('h')), "the root is the tab's key too");
+    assert_eq!(v.dir.parent(), None);
+}
+
+#[test]
+fn enter_toggles_a_folder_and_opens_a_file_in_the_edit_view() {
+    let d = tree(&[("one/a.txt", ""), ("b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    // Rows: `..`, `▸ one`, `b.txt`. The cursor starts on `one`; `enter` on the folder toggles it open in place.
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert!(v.open.contains(&d.path().join("one")));
+    read_here(&mut v);
+    assert_eq!(v.len(), 4, "`..`, `one`, its child `a.txt`, and `b.txt`");
+    assert!(v.on_key(typed('l')));
+    assert!(!v.open.contains(&d.path().join("one")));
+    read_here(&mut v);
+    assert_eq!(v.len(), 3, "the child is hidden again");
+    assert!(v.on_key(typed(' ')));
+    assert!(v.open.contains(&d.path().join("one")));
+    v.on_key(key(KeyCode::Down));
+    v.on_key(key(KeyCode::Down));
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: d.path().join("b.txt"),
+            line: None
+        })
+    );
+}
+
+#[test]
+fn h_collapses_an_open_folder_before_it_goes_up() {
+    let d = tree(&[("one/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.on_key(key(KeyCode::Down));
+    assert!(v.on_key(key(KeyCode::Enter)));
+    read_here(&mut v);
+    assert!(v.open.contains(&d.path().join("one")));
+    assert!(v.on_key(typed('h')));
+    assert!(!v.open.contains(&d.path().join("one")));
+    assert_eq!(v.dir, d.path(), "`h` collapsed the folder, it did not go up");
+    assert!(v.on_key(typed('h')));
+    assert_ne!(v.dir, d.path());
+}
+
+#[test]
+fn slash_focuses_the_search_field_and_every_key_is_its_own_until_esc() {
+    let d = tree(&[("alpha.txt", ""), ("beta.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    indexed(&mut v, d.path());
+    assert!(v.on_key(typed('/')));
+    assert_eq!(v.focus, Focus::Search);
+    assert!(v.modal(), "the field keeps every key, esc included");
+    // `c` is the changed-only key of the list, but while the field has the keys it is typed text.
+    assert!(v.on_key(typed('c')));
+    assert!(!v.changed_only, "the field took the `c`");
+    assert_eq!(v.query.text, "c");
+    assert!(v.on_key(key(KeyCode::Esc)), "esc gives the keys back");
+    assert_eq!(v.focus, Focus::None);
+    assert_eq!(v.query.text, "c", "the query stays");
+    assert!(!v.modal());
+}
+
+#[test]
+fn the_search_is_fuzzy_over_the_whole_project_with_the_name_matches_first() {
+    let d = tree(&[
+        ("engine/src/app/approval.rs", ""),
+        ("engine/src/predicted_bust.rs", ""),
+        ("docs/approval-notes.md", ""),
+        ("engine/src/approval_bust/mod.rs", ""),
+    ]);
+    let mut v = view_at(d.path(), vec![]);
+    indexed(&mut v, d.path());
+    v.on_key(typed('/'));
+    for c in "approval".chars() {
+        v.on_key(typed(c));
+    }
+    assert_eq!(v.showing(), Showing::Names);
+    let paths: Vec<&str> = v.found.iter().map(|f| v.index.entries[f.at].rel.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "docs/approval-notes.md",
+            "engine/src/approval_bust",
+            "engine/src/app/approval.rs",
+            "engine/src/approval_bust/mod.rs"
+        ],
+        "the name matches first (the shorter path first), then the whole word inside a folder's name"
+    );
+    let buf = render(&mut v, 60, 12);
+    assert!(screen(&buf).contains("approval.rs"), "{}", screen(&buf));
+    assert!(
+        screen(&buf).contains("searches the project"),
+        "the counts say what was searched: {}",
+        screen(&buf)
+    );
+}
+
+#[test]
+fn tab_flips_the_search_between_names_and_contents_and_enter_opens_the_match() {
+    let d = tree(&[("notes/todo.md", "needs_approval here\n"), ("app.rs", "x\n")]);
+    let mut v = view_at(d.path(), vec![]);
+    indexed(&mut v, d.path());
+    v.focus_search();
+    v.on_key(typed('t'));
+    v.on_key(typed('o'));
+    assert_eq!(v.mode, Mode::Name);
+    assert!(v.on_key(key(KeyCode::Tab)));
+    assert_eq!(v.mode, Mode::Contents, "tab flips to contents");
+    assert_eq!(v.showing(), Showing::Contents);
+    assert!(v.live.is_some(), "a contents search runs over the project");
+    assert!(v.on_key(key(KeyCode::Tab)));
+    assert_eq!(v.mode, Mode::Name, "and back");
+    // Enter on the first match opens its file and gives the keys back.
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(v.focus, Focus::None, "the list has the keys again");
+    let opened = v.take_request();
+    assert!(matches!(opened, Some(ViewRequest::OpenEditView { .. })), "{opened:?}");
+}
+
+#[test]
+fn the_contents_search_hits_open_their_file_at_the_matching_line() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let _keep = searching(
+        &mut v,
+        "hit",
+        3,
+        vec![hit("a.txt", 4, "a hit"), hit("b.txt", 42, "hit too")],
+    );
+    assert!(v.on_key(key(KeyCode::Down)));
+    assert_eq!(v.hit_at, 1);
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: d.path().join("b.txt"),
+            line: Some(42)
+        })
+    );
+}
+
+/// The state of a contents search that found `hits`, still running with `files` files read.
+fn searching(view: &mut FilesView, query: &str, files: usize, hits: Vec<search::Hit>) -> Sender<search::Msg> {
+    // The sender stays alive in the caller, so the render sees a running search and not a dead channel.
+    let (running, tx) = search::Running::stub(Some(files), false);
+    view.focus = Focus::Search;
+    view.mode = Mode::Contents;
+    view.query = Edit::new(query);
+    view.hits = hits;
+    view.live = Some(running);
+    tx
+}
+
+fn hit(path: &str, line: u32, text: &str) -> search::Hit {
+    search::Hit {
+        path: path.into(),
+        line,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn the_changed_only_filter_keeps_the_marked_rows_of_the_tree_and_of_the_matches() {
+    let d = tree(&[("src/a.rs", ""), ("docs/readme.md", ""), ("keep.txt", "")]);
+    let mut v = view_at(d.path(), vec![ch("src/a.rs", ChangeKind::Modified, Some(1), Some(1))]);
+    assert_eq!(v.len(), 4, "`..`, docs, keep.txt and src");
+    assert!(v.on_key(typed('c')));
+    assert!(v.changed_only);
+    assert_eq!(v.len(), 2, "`..` and the folder holding the change");
+    indexed(&mut v, d.path());
+    v.focus_search();
+    for c in "a".chars() {
+        v.on_key(typed(c));
+    }
+    v.on_key(key(KeyCode::Esc));
+    let paths: Vec<&str> = v.found.iter().map(|f| v.index.entries[f.at].rel.as_str()).collect();
+    assert_eq!(paths, ["src/a.rs"], "only the changed match survives the filter");
+}
+
+#[test]
+fn the_pin_button_pins_the_folder_shown_and_asks_the_app_to_save_the_list() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.go(d.path().join("sub"));
+    read_here(&mut v);
+    assert!(v.on_key(typed('+')));
+    assert_eq!(v.pins(), [d.path().join("sub")], "the folder is a pin now");
+    assert!(
+        v.roots
+            .iter()
+            .any(|root| root.kind == roots::Kind::Pin && root.path == d.path().join("sub"))
+    );
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::SaveSetting {
+            save: SaveKey::Setting {
+                path: vec!["files".to_owned(), "pins".to_owned()]
+            },
+            value: serde_json::json!([d.path().join("sub").to_string_lossy()]),
+        })
+    );
+    assert!(
+        !v.on_key(typed('+')),
+        "a folder that is a root already is not pinned twice"
+    );
+}
+
+#[test]
+fn x_and_a_right_click_unpin_and_alt_arrows_move_the_lit_pin() {
+    let d = tree(&[("alpha/a.txt", ""), ("bravo/b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let alpha = d.path().join("alpha");
+    let bravo = d.path().join("bravo");
+    v.set_pins(vec![alpha.clone(), bravo.clone()]);
+    v.open_root(v.roots.iter().position(|r| r.path == alpha).expect("alpha is a root"));
+    let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
+    assert!(v.on_key(alt_right));
+    assert_eq!(v.pins(), [bravo.clone(), alpha], "alpha moved one place later");
+    assert!(v.on_key(typed('x')));
+    assert_eq!(v.pins(), std::slice::from_ref(&bravo), "x unpins the lit pin");
+    render(&mut v, 60, 12);
+    let right = mouse(MouseEventKind::Down(MouseButton::Right), root_x_of(&v, &bravo), 0);
+    assert!(v.on_mouse(right, Rect::new(0, 0, 60, 16), Wheel::default()));
+    assert!(v.pins().is_empty(), "a right press on the pinned button unpins it");
+}
+
+/// The column of the roots-row button that opens `path`, from the last frame's click map.
+fn root_x_of(view: &FilesView, path: &Path) -> u16 {
+    let at = view
+        .roots
+        .iter()
+        .position(|root| root.path == path)
+        .expect("the root is listed");
+    let item = view
+        .items
+        .iter()
+        .position(|item| *item == roots::Item::Root(at))
+        .expect("the root has a button");
+    view.bars
+        .roots
+        .iter()
+        .find(|(_, _, t)| *t == Target::Item(item))
+        .map(|(from, _, _)| *from)
+        .expect("the button is drawn")
+}
+
+#[test]
+fn a_digit_opens_its_root_and_the_row_lights_it() {
+    let d = tree(&[("notes/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![d.path().join("notes")]);
+    assert!(v.on_key(typed('3')), "the third button is the pinned folder");
+    assert_eq!(v.dir, d.path().join("notes"));
+    assert_eq!(v.lit.as_deref(), Some(d.path().join("notes").as_path()));
+    assert!(v.on_key(typed('1')));
+    assert_eq!(v.dir, d.path(), "1 is the session folder");
+    let buf = render(&mut v, 60, 12);
+    assert!(row(&buf, 0).contains("1 "), "{:?}", row(&buf, 0));
+}
+
+#[test]
+fn a_row_too_narrow_for_its_roots_puts_the_rest_behind_the_overflow_button() {
+    let d = tree(&[
+        ("alpha-folder-name/a.txt", ""),
+        ("bravo-folder-name/b.txt", ""),
+        ("charlie-folder-name/c.txt", ""),
+    ]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![
+        d.path().join("alpha-folder-name"),
+        d.path().join("bravo-folder-name"),
+        d.path().join("charlie-folder-name"),
+    ]);
+    render(&mut v, 44, 12);
+    assert!(v.visible_items < v.items.len(), "some roots do not fit in 44 columns");
+    let x = root_x(&v, Target::Overflow);
+    assert!(press_at(&mut v, x, 0), "the overflow button answers a click");
+    assert_eq!(v.menu, Some(Menu::Overflow));
+    let buf = render(&mut v, 44, 12);
+    assert!(screen(&buf).contains("charlie-folder-name"), "{}", screen(&buf));
+    assert!(v.on_key(key(KeyCode::Enter)), "enter opens the selected root");
+    assert_eq!(v.menu, None, "and the menu closes");
+    assert!(v.dir.ends_with("alpha-folder-name"), "{:?}", v.dir);
+}
+
+#[test]
+fn the_breadcrumb_folders_are_buttons() {
+    let d = tree(&[("one/two/a.txt", "")]);
+    let mut v = view_at(d.path().join("one/two").as_path(), vec![]);
+    let buf = render(&mut v, 60, 12);
+    assert!(row(&buf, 1).contains("two"), "{:?}", row(&buf, 1));
+    let target = d.path().join("one");
+    let x = v
+        .bars
+        .crumbs
+        .iter()
+        .find(|(_, _, path)| *path == target)
+        .map(|(from, _, _)| *from)
+        .expect("the folder `one` is a crumb");
+    assert!(press_at(&mut v, x, 1));
+    assert_eq!(v.dir, target, "a click on the crumb goes to its folder");
+}
+
+#[test]
+fn the_names_and_contents_buttons_and_the_search_field_take_a_click() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let buf = render(&mut v, 60, 12);
+    assert!(screen(&buf).contains(" Names "), "{}", screen(&buf));
+    let contents = v.bars.contents.0;
+    assert!(press_at(&mut v, contents, 2));
+    assert_eq!(v.mode, Mode::Contents, "the Contents button sets the mode");
+    assert_eq!(v.focus, Focus::Search, "and takes the keys");
+    v.on_key(key(KeyCode::Esc));
+    let names = v.bars.names.0;
+    assert!(press_at(&mut v, names, 2));
+    assert_eq!(v.mode, Mode::Name);
+    assert_eq!(v.focus, Focus::Search);
+}
+
+#[test]
+fn the_changed_toggle_and_the_sort_label_take_a_click() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    render(&mut v, 60, 12);
+    let at = v.bars.changed.0;
+    assert!(press_at(&mut v, at, 3));
+    assert!(v.changed_only, "the toggle is on");
+    render(&mut v, 60, 12);
+    let sort = v.bars.sort.0;
+    assert!(sort > 0, "the sort label is drawn at 60 columns");
+    assert!(press_at(&mut v, sort, 3));
+    assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime, "the sort label cycles");
+}
+
+#[test]
+fn attach_puts_the_selected_file_in_the_prompt_as_an_at_path() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(typed('@')));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::InsertPrompt(format!(
+            "@{}",
+            d.path().join("a.txt").display()
+        )))
+    );
+}
+
+#[test]
+fn a_click_selects_and_a_second_click_opens() {
+    let d = tree(&[("one/a.txt", ""), ("b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    render(&mut v, 44, 12);
+    // The list starts on row 5: `..`, `▸ one/`, `b.txt`. Row 7 is the third row.
+    assert!(press_at(&mut v, 3, 7));
+    assert_eq!(v.selected, 2);
+    assert_eq!(v.take_request(), None);
+    assert!(press_at(&mut v, 3, 7));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: d.path().join("b.txt"),
+            line: None
+        })
+    );
+}
+
+#[test]
+fn a_click_on_a_contents_hit_selects_the_hit_that_is_drawn_there() {
+    let d = tree(&[("a.txt", "hit\n"), ("b.txt", "hit\n")]);
+    let mut v = view_at(d.path(), vec![]);
+    let _tx = searching(
+        &mut v,
+        "hit",
+        2,
+        vec![hit("a.txt", 3, "hit one"), hit("b.txt", 9, "hit two")],
+    );
+    // The frame the click lands on: the four bars, the rule, then the search's own rows (two status rows, the hits).
+    render(&mut v, 44, 14);
+    // The two status rows above the hits select nothing.
+    assert!(!press_at(&mut v, 3, 5), "the counts row is not a hit");
+    assert!(!press_at(&mut v, 3, 6), "nor the row under it");
+    assert_eq!(v.hit_at, 0, "the selection did not move");
+    // The first drawn hit is two rows under the status, and the row under it is its own line.
+    assert!(press_at(&mut v, 3, 7));
+    assert_eq!(v.hit_at, 0, "the row the first hit is drawn on is the first hit");
+    assert!(press_at(&mut v, 3, 9));
+    assert_eq!(v.hit_at, 1, "and the second one is the second");
+    // A second click on the row of the selected hit opens that hit's file at its line.
+    assert!(press_at(&mut v, 3, 9));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: d.path().join("b.txt"),
+            line: Some(9)
+        })
+    );
+}
+
+#[test]
+fn a_folder_read_is_sorted_again_only_when_the_sort_moved_meanwhile() {
+    let d = tree(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    // `a.txt` older than `b.txt`, so the mtime sort puts them in the order the name sort does not.
+    let old = fs::OpenOptions::new()
+        .write(true)
+        .open(d.path().join("a.txt"))
+        .expect("open");
+    old.set_modified(SystemTime::now() - Duration::from_mins(1))
+        .expect("set mtime");
+    let mut v = view_at(d.path(), vec![]);
+    let up = d.path().parent().is_some();
+    let open = v.open.clone();
+    let first = |v: &mut FilesView| row(&render(v, 44, 12), 6);
+    assert!(first(&mut v).contains("a.txt"), "the name sort puts `a.txt` first");
+    assert!(v.on_key(typed('s')));
+    assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
+    let stale = walk::read(d.path(), walk::Sort::Name, up, &open).expect("read");
+    assert_eq!(
+        stale.sort_mode(),
+        walk::Sort::Name,
+        "the read sorted with the mode it was given"
+    );
+    v.apply_listing(d.path().to_path_buf(), stale, None);
+    assert_eq!(
+        v.listing.sort_mode(),
+        walk::Sort::Mtime,
+        "the tab keeps the mode it shows"
+    );
+    assert!(first(&mut v).contains("b.txt"), "and the rows follow it");
+}
+
+#[test]
+fn slots_keep_the_bars_and_the_foot_and_give_the_list_up_first() {
+    let tall = Slots::of(Rect::new(0, 0, 40, 16));
+    assert_eq!(
+        (tall.roots.y, tall.crumbs.y, tall.search.y, tall.filters.y),
+        (0, 1, 2, 3)
+    );
+    assert_eq!(tall.rule.y, 4);
+    assert_eq!((tall.list.y, tall.list.height), (5, 8));
+    assert_eq!(tall.act.y, 13);
+    assert_eq!((tall.foot[0].y, tall.foot[1].y), (14, 15));
+    let short = Slots::of(Rect::new(0, 0, 40, 7));
+    assert_eq!(short.list.height, 2, "no act row or foot without the rows for them");
+    assert_eq!(short.foot[0].height, 0);
+    let tiny = Slots::of(Rect::new(0, 0, 40, 3));
+    assert_eq!(tiny.filters.height, 0, "the filters row goes last of the bars");
+    assert_eq!(tiny.list.height, 0);
+}
+
+#[test]
+fn the_overflow_fit_counts_the_gaps_and_keeps_room_for_the_button() {
+    assert_eq!(fit(&[5, 5, 5], 12, 3), 1, "the second root would leave no room for `…`");
+    assert_eq!(
+        fit(&[5, 5], 11, 3),
+        2,
+        "two roots fit exactly, and nothing is left over"
+    );
+    assert_eq!(fit(&[9], 8, 3), 0, "a root too wide is left out");
+}
+
+#[test]
+fn fit_left_and_sanitize_keep_the_end_and_the_cursor() {
+    assert_eq!(fit_left("abcdef", 6), "abcdef");
+    assert_eq!(fit_left("abcdef", 4), "…def");
+    assert_eq!(fit_left("abc", 0), "");
+    assert_eq!(fit_left("ab中文", 4), "…文", "a wide character is never split");
+    let (text, at) = sanitize("a\tb\u{7}c", 2);
+    assert_eq!(text, "a    bc");
+    assert_eq!(at, 5, "the cursor follows the tab it widened");
+    let (text, at) = sanitize("abc", 9);
+    assert_eq!((text.as_str(), at), ("abc", 3), "a cursor past the end clamps");
+}
+
+#[test]
+fn the_empty_folder_keeps_its_row() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    assert_eq!(v.len(), 0, "no rows, and no `..` row either");
+    assert!(v.is_empty());
+    assert_eq!(v.meta(), "0 entries");
+    let buf = render(&mut v, 44, 10);
+    assert!(screen(&buf).contains("(empty folder)"), "{}", screen(&buf));
+    assert!(!screen(&buf).contains(".."), "the state row is not the way up");
+}
+
+#[test]
+fn a_long_folder_windows_and_counts_the_visible_range() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for i in 0..200 {
+        fs::write(dir.path().join(format!("f{i:03}.txt")), "").expect("write");
+    }
+    let mut v = view_at(dir.path(), vec![]);
+    v.selected = 120;
+    let buf = render(&mut v, 44, 16);
+    assert_eq!(v.window.start, 120 - 7, "the selection is revealed");
+    assert_eq!(v.window.counter_below(1), "113–120 / 200");
+    assert!(screen(&buf).contains("113–120 / 200"), "{}", screen(&buf));
+    assert!(v.on_key(typed('G')));
+    assert_eq!(v.selected, 200);
+    assert!(v.on_key(typed('g')));
+    assert_eq!(v.selected, 0);
+}
+
+#[test]
+fn the_wheel_moves_one_row_and_the_sort_cycles_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        fs::write(dir.path().join(name), "x").expect("write");
+    }
+    let mut v = view_at(dir.path(), vec![]);
+    render(&mut v, 44, 12);
+    let area = Rect::new(0, 0, 44, 12);
+    let wheel = |kind| mouse(kind, 1, 7);
+    assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown), area, Wheel::default()));
+    assert_eq!(
+        v.selected, 2,
+        "one wheel event is one row: from the first file to the second"
+    );
+    let rows = Wheel { lines: 1, rows: 3 };
+    assert!(v.on_mouse(wheel(MouseEventKind::ScrollDown), area, rows));
+    assert_eq!(v.selected, 4, "the `panel.wheelRows` setting is the step");
+    assert!(v.on_key(typed('s')));
+    assert_eq!(v.listing.sort_mode(), walk::Sort::Mtime);
+    assert_eq!(v.rows.len(), 5, "the sort re-ordered, it did not re-read");
+}
+
+#[test]
+fn the_type_glyph_is_one_cell_and_the_name_starts_at_the_expected_column() {
+    let d = tree(&[("main.rs", "fn main() {}\n")]);
+    let mut v = view_at(d.path(), vec![]);
+    let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
+    assert_eq!(rust.width(), 1, "the type glyph is exactly one cell");
+    for cols in [44, 30] {
+        let buf = render(&mut v, cols, 10);
+        // The list starts on row 5; row 5 is `..`, main.rs is row 6.
+        let y = 6;
+        assert_eq!(
+            buf.cell((4, y)).map(ratatui::buffer::Cell::symbol),
+            Some("m"),
+            "name at column 4 at {cols}"
+        );
+        assert_eq!(
+            buf.cell((2, y)).map(ratatui::buffer::Cell::symbol),
+            Some(rust),
+            "glyph at column 2 at {cols}"
+        );
+    }
+}
+
+#[test]
+fn a_deep_tree_stops_indenting_at_30_columns_rather_than_losing_the_name() {
+    // Ten folders deep: two cells a level would be twenty, and the name would start at column 24 of 30.
+    let deep: String = (0..10).fold(String::new(), |mut path, i| {
+        path.push('d');
+        path.push(char::from(b'0' + u8::try_from(i).expect("0..10")));
+        path.push('/');
+        path
+    });
+    let d = tree(&[(format!("{deep}leaf.rs").as_str(), "fn main() {}\n")]);
+    let mut v = view_at(d.path(), vec![]);
+    let mut folder = d.path().to_path_buf();
+    for i in 0..10 {
+        folder = folder.join(format!("d{i}"));
+        v.open.insert(folder.clone());
+    }
+    read_here(&mut v);
+    assert_eq!(v.len(), 12, "`..`, ten folders and the file: nothing is dropped");
+    let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
+    // The leaf is the last row: row 5 `..`, then ten folders, then the file on row 16.
+    let wide = render(&mut v, 44, 22);
+    assert_eq!(wide.cell((22, 16)).map(ratatui::buffer::Cell::symbol), Some(rust));
+    assert_eq!(wide.cell((24, 16)).map(ratatui::buffer::Cell::symbol), Some("l"));
+    let narrow = render(&mut v, 30, 22);
+    assert_eq!(
+        narrow.cell((17, 16)).map(ratatui::buffer::Cell::symbol),
+        Some(rust),
+        "the glyph keeps its column"
+    );
+    assert_eq!(narrow.cell((19, 16)).map(ratatui::buffer::Cell::symbol), Some("l"));
+    assert!(row(&narrow, 16).contains("leaf.rs"), "{:?}", row(&narrow, 16));
+}
+
+#[test]
+fn a_long_name_is_cut_from_the_left_and_the_type_glyph_and_git_letter_stay() {
+    let name = "a-very-long-file-name-that-does-not-fit.rs";
+    let d = tree(&[(name, "")]);
+    let mut v = view_at(d.path(), vec![ch(name, ChangeKind::Modified, Some(1), Some(1))]);
+    let buf = render(&mut v, 30, 8);
+    let y = 6;
+    let rust = icons::glyph(icons::Kind::Rust, IconMode::Nerd);
+    assert_eq!(
+        buf.cell((2, y)).map(ratatui::buffer::Cell::symbol),
+        Some(rust),
+        "the type glyph is never dropped"
+    );
+    assert_eq!(
+        buf.cell((29, y)).map(ratatui::buffer::Cell::symbol),
+        Some("M"),
+        "the git letter keeps its column"
+    );
+    assert_eq!(
+        buf.cell((4, y)).map(ratatui::buffer::Cell::symbol),
+        Some("…"),
+        "cut from the left"
+    );
+}
+
+#[test]
+fn an_unknown_extension_gets_the_plain_file_glyph() {
+    let d = tree(&[("mystery.zzz", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let buf = render(&mut v, 44, 8);
+    assert_eq!(
+        buf.cell((2, 6)).map(ratatui::buffer::Cell::symbol),
+        Some(icons::glyph(icons::Kind::Plain, IconMode::Nerd)),
+    );
+}
+
+#[test]
+fn a_folders_open_state_survives_a_reload_and_a_walk() {
+    let d = tree(&[("src/a.txt", ""), ("docs/b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.on_key(key(KeyCode::Down)); // `docs`
+    v.on_key(key(KeyCode::Down)); // `src`
+    assert!(v.on_key(key(KeyCode::Enter)));
+    read_here(&mut v);
+    assert_eq!(v.len(), 4, "`..`, `docs`, `src` and its child `a.txt`");
+    assert!(v.open.contains(&d.path().join("src")));
+    assert!(v.on_key(typed('r')));
+    read_here(&mut v);
+    assert_eq!(v.len(), 4, "the reload kept `src` open");
+    v.go(d.path().join("docs"));
+    read_here(&mut v);
+    assert_eq!(v.len(), 2, "`..`, `b.txt`");
+    v.go(d.path());
+    read_here(&mut v);
+    assert_eq!(v.len(), 4, "`src` is still open after walking out and back");
+}
+
+/// The fixture of the snapshots: a small project with one change, shown in a fixed folder.
+fn snapshot_view(icons: IconMode) -> FilesView {
+    let d = tree(&[
+        ("src/main.rs", "fn main() {}\n"),
+        ("src/lib.go", "package main\n"),
+        ("docs/README.md", "# readme\n"),
+        ("Cargo.toml", "[package]\n"),
+        ("config.yaml", "a: 1\n"),
+        ("photo.png", ""),
+    ]);
+    let mut v = view_at(d.path(), vec![ch("Cargo.toml", ChangeKind::Modified, Some(2), Some(2))]);
+    v.set_icon_mode(icons);
+    v.set_pins(vec![d.path().join("docs")]);
+    v.open.insert(d.path().join("src"));
+    read_here(&mut v);
+    v.selected = v.listing.row_of(&d.path().join("Cargo.toml")).expect("Cargo.toml");
+    freeze(&mut v, "/work/spidair-dev/engine");
+    v
+}
+
+#[test]
+fn snapshot_the_whole_body_in_the_nerd_tier_at_56_columns() {
+    let mut v = snapshot_view(IconMode::Nerd);
+    insta::assert_snapshot!("files_body_nerd_56", screen(&render(&mut v, 56, 16)));
+}
+
+#[test]
+fn snapshot_the_whole_body_in_the_unicode_tier_at_56_columns() {
+    let mut v = snapshot_view(IconMode::Unicode);
+    insta::assert_snapshot!("files_body_unicode_56", screen(&render(&mut v, 56, 16)));
+}
+
+#[test]
+fn snapshot_the_whole_body_in_the_ascii_tier_at_44_columns() {
+    let mut v = snapshot_view(IconMode::Ascii);
+    insta::assert_snapshot!("files_body_ascii_44", screen(&render(&mut v, 44, 16)));
+}
+
+#[test]
+fn snapshot_the_roots_row_at_30_columns_in_the_ascii_tier() {
+    let mut v = snapshot_view(IconMode::Ascii);
+    let buf = render(&mut v, 30, 6);
+    insta::assert_snapshot!("files_roots_ascii_30", row(&buf, 0));
+}
+
+#[test]
+fn snapshot_the_project_matches_at_44_columns() {
+    let d = tree(&[
+        ("engine/src/app/approval.rs", ""),
+        ("engine/src/predicted_bust.rs", ""),
+        ("docs/approval-notes.md", ""),
+    ]);
+    let mut v = view_at(
+        d.path(),
+        vec![ch("docs/approval-notes.md", ChangeKind::Added, Some(3), None)],
+    );
+    indexed(&mut v, d.path());
+    v.focus_search();
+    for c in "approval".chars() {
+        v.on_key(typed(c));
+    }
+    v.index_busy = false;
+    freeze(&mut v, "/work/spidair-dev/engine");
+    insta::assert_snapshot!("files_names_nerd_44", screen(&render(&mut v, 44, 14)));
+}
+
+#[test]
+fn snapshot_the_overflow_menu_at_44_columns() {
+    let mut v = snapshot_view(IconMode::Unicode);
+    v.menu = Some(Menu::Overflow);
+    insta::assert_snapshot!("files_menu_unicode_44", screen(&render(&mut v, 44, 10)));
+}
+
+#[test]
+fn snapshot_an_empty_folder_at_40_columns() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    freeze(&mut v, "/work/spidair-dev/engine/empty");
+    insta::assert_snapshot!("files_empty_40", screen(&render(&mut v, 40, 9)));
+}
+
+#[test]
+fn a_contents_search_draws_its_status_and_hits_at_56_columns() {
+    let d = tree(&[]);
+    let mut v = view_at(d.path(), vec![]);
+    let _keep = searching(
+        &mut v,
+        "needs_approval",
+        312,
+        vec![
+            hit(
+                "src/app/approval.rs",
+                118,
+                "pub fn needs_approval(call: &ToolCall) -> bool {",
+            ),
+            hit(
+                "src/app/approval.rs",
+                204,
+                "if needs_approval(call) && !self.allow_all {",
+            ),
+        ],
+    );
+    freeze(&mut v, "/work/spidair-dev/engine");
+    insta::assert_snapshot!("files_contents_56", screen(&render(&mut v, 56, 15)));
+}
+
+#[test]
+fn the_roots_row_keeps_the_pin_button_at_the_right_edge_whatever_the_width() {
+    let mut v = snapshot_view(IconMode::Unicode);
+    for width in [24, 40, 60] {
+        let buf = render(&mut v, width, 8);
+        assert!(
+            row(&buf, 0).trim_end().ends_with("+ pin"),
+            "{width}: {:?}",
+            row(&buf, 0)
+        );
+    }
+}
+
+#[test]
+fn a_path_wider_than_its_room_keeps_its_end_and_its_highlight() {
+    let d = tree(&[("engine/src/app/approval-with-a-long-name.rs", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    indexed(&mut v, d.path());
+    v.focus_search();
+    for c in "approval".chars() {
+        v.on_key(typed(c));
+    }
+    let buf = render(&mut v, 30, 10);
+    let line = row(&buf, 5);
+    assert!(line.ends_with("name.rs"), "the end of the path stays: {line:?}");
+    assert!(line.contains('…'), "{line:?}");
+    let colored = (0..30).any(|x| buf[(x, 5)].fg == Color::Reset || buf[(x, 5)].modifier.contains(Modifier::BOLD));
+    assert!(colored, "the match is drawn in the accent");
+}
+
+#[test]
+fn the_search_field_shows_its_placeholder_until_it_is_typed_in() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let buf = render(&mut v, 60, 12);
+    assert!(row(&buf, 2).contains("search the project"), "{:?}", row(&buf, 2));
+    v.focus_search();
+    v.on_key(typed('q'));
+    let buf = render(&mut v, 60, 12);
+    assert!(
+        row(&buf, 2).contains("[q"),
+        "the focused field is framed with the query: {:?}",
+        row(&buf, 2)
+    );
+}

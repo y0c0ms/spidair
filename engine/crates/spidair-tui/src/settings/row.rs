@@ -13,6 +13,9 @@ pub enum RowKind {
     Toggle,
     /// One of the strings, in cycle order.
     Choice(Vec<String>),
+    /// One pinned folder of the Files tab (see [`pins`](super::pins)): the value is its path. Left and right move it
+    /// along the list and enter removes it; the Settings tab saves the whole list, so the row has no save key.
+    Pin,
     /// A number in `min..=max`, changed by `step` with left and right.
     Number {
         /// Lowest accepted value, `None` for no lower bound.
@@ -137,7 +140,7 @@ pub enum Dir {
 pub fn next_value(row: &SettingRow, current: &Value, dir: Dir) -> Value {
     match &row.kind {
         RowKind::Toggle => Value::Bool(current != &Value::Bool(true)),
-        RowKind::Buttons(_) => current.clone(),
+        RowKind::Buttons(_) | RowKind::Pin => current.clone(),
         RowKind::Choice(list) => {
             if list.is_empty() {
                 return current.clone();

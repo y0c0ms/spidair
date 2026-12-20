@@ -14,9 +14,10 @@
 //! [`SidePanel::shows_rail`] is either. While the rail shows, [`SidePanel::width`] is [`SidePanel::rail_width`], the
 //! focus is gone, new unseen content marks the current view too (it is not visible) and the rail shows the dot, and
 //! the keys `alt+1`…`alt+9`, and `alt+0` expand the panel first, then act; `alt+-`/`alt+=` change the
-//! stored width and stay collapsed. The toggle key (`alt+\`) is the app's: it calls [`SidePanel::toggle_collapsed`].
+//! width (the app saves it) and stay collapsed. The toggle key (`alt+\`) is the app's: it calls [`SidePanel::toggle_collapsed`].
 //! On a narrow screen an expanded column the operator asked for takes the whole body over ([`SidePanel::takes_over`]):
-//! `Esc`, the header's `<<` and `alt+\` collapse it back to the rail, and no divider is drawn on it.
+//! `Esc` gives the keys back and the takeover stays; the header's collapse button and `alt+\` collapse it back to the
+//! rail, and no divider is drawn on it.
 //! Expanded, the header has a collapse button at its right edge; on the rail a click on an icon expands on that tab, a
 //! click on the expand button on the current tab, and the wheel does nothing. A click on a tab's glyph (the rail's icons
 //! too) hands the panel the keys, the tab already open included; only the collapse button and `alt+\` put it away.
@@ -57,7 +58,7 @@ pub mod todo;
 
 use std::any::Any;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -69,6 +70,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub use icons::ViewIcon;
 
+use crate::panel::image::{Caps, ImageMode};
 use crate::panel::motion;
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
@@ -142,6 +144,43 @@ pub enum SlashRoute {
     Filter,
     /// The view has no filter: the `/` goes to the prompt, which takes the focus.
     Prompt,
+}
+
+/// A file type a side tab opens (its extension and what the tab is called), with the extension pack that provides the
+/// tab. A file of this type opens in the tab that accepts it ([`SideView::accepts`]); without the pack the app says
+/// which pack to install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabFileType {
+    /// The file extension, lower case, without the dot.
+    pub ext: &'static str,
+    /// The name the notice gives the type (`PDF`).
+    pub name: &'static str,
+    /// The pack id `spidair ext install` takes (`pdf`).
+    pub pack: &'static str,
+}
+
+/// The file types side tabs open. Only the PDF pack opens one today.
+pub const TAB_FILE_TYPES: &[TabFileType] = &[TabFileType {
+    ext: "pdf",
+    name: "PDF",
+    pack: "pdf",
+}];
+
+/// The tab file type of `path` by its extension, `None` for a file the tabs do not open.
+#[must_use]
+pub fn tab_file_type(path: &Path) -> Option<TabFileType> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    TAB_FILE_TYPES.iter().copied().find(|t| t.ext == ext)
+}
+
+/// The request a file row's `enter` sends: a tab file type opens in its tab, any other file in the edit view.
+#[must_use]
+pub fn open_request(path: PathBuf) -> ViewRequest {
+    if tab_file_type(&path).is_some() {
+        ViewRequest::OpenFile { path }
+    } else {
+        ViewRequest::OpenEditView { path, line: None }
+    }
 }
 
 /// The badge of a view's icon.
@@ -298,6 +337,21 @@ pub enum ViewRequest {
         /// The milestones' inbox ids.
         ids: Vec<String>,
     },
+    /// Open the file `path` in the side tab that takes it (the Files tab's `enter` on a file another tab opens, such as a
+    /// PDF). The app selects the first view whose [`SideView::accepts`] says yes; when none does, it says which extension
+    /// the file needs.
+    OpenFile {
+        /// The file's absolute path.
+        path: PathBuf,
+    },
+    /// Attach an image to the prompt (a PDF view's Send page): the app saves it as a clipboard image and marks it in the
+    /// prompt.
+    AttachImage {
+        /// The encoded image.
+        bytes: Vec<u8>,
+        /// Its MIME type, such as `image/png`.
+        mime: String,
+    },
 }
 
 /// A box a view wants drawn centred over the whole screen (the Git tab's commit and push boxes). The app draws it
@@ -363,6 +417,26 @@ pub trait SideView: Any {
     fn take_request(&mut self) -> Option<ViewRequest> {
         None
     }
+    /// Whether the view takes the file `path`, which the Files tab opens with [`ViewRequest::OpenFile`]. An extension's
+    /// tab names its file types here. `false` by default.
+    fn accepts(&self, _path: &Path) -> bool {
+        false
+    }
+    /// Opens `path`, which [`SideView::accepts`] said yes to. Does nothing by default.
+    fn open_file(&mut self, _path: &Path) {}
+    /// Gives the view the terminal's image mode and capabilities for the images it draws. Does nothing by default.
+    fn set_image_caps(&mut self, _mode: ImageMode, _caps: Caps) {}
+    /// The kitty escapes the view queued while drawing, to write after the frame is flushed. `None` by default.
+    fn take_kitty_write(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Whether a sixel picture of the view moved or was removed, so the whole screen must be repainted once. `false` by
+    /// default.
+    fn take_full_repaint(&mut self) -> bool {
+        false
+    }
+    /// Removes the view's images from the terminal, for a view that is not drawn. Does nothing by default.
+    fn hide_images(&mut self) {}
     /// Pasted text while the panel is focused. Returns whether the view took it; `false` by default.
     fn on_paste(&mut self, _text: &str) -> bool {
         false
@@ -389,6 +463,11 @@ pub trait SideView: Any {
     /// Whether the view has the keys for `alt+1`..`alt+9` and `alt+0` (a focused terminal, which sends them to its program):
     /// the panel then changes no tab with them while the view has the focus. `false` by default.
     fn takes_alt_digits(&self) -> bool {
+        false
+    }
+    /// Whether the view has the keys for `ctrl+c` and `ctrl+d` (a focused terminal sends them to its program): the app's
+    /// Ctrl+C double press (quit) then does not run while the view has the focus. `false` by default.
+    fn takes_quit_keys(&self) -> bool {
         false
     }
     /// Whether a text field of the view has the keys (a filter row, a name being typed, a picker's query): a `/` is then
@@ -597,6 +676,17 @@ impl SidePanel {
         self.expand_on_ask();
         // Choosing a tab hands it the keys: its own letters (`n` in Notes, `/` in Files, `space` in Git) must reach
         // the view, not the prompt. Esc (or alt+0) gives them back — and the tab stays on screen, empty or not.
+        self.focused = true;
+        self.select_index(index)
+    }
+
+    /// Shows the view `id` and gives the column the keys, as `alt+N` does (the column expands if it was collapsed).
+    /// False when no view has that id.
+    pub fn focus_view(&mut self, id: &str) -> bool {
+        let Some(index) = self.views.iter().position(|v| v.id() == id) else {
+            return false;
+        };
+        self.expand_on_ask();
         self.focused = true;
         self.select_index(index)
     }
@@ -814,15 +904,15 @@ impl SidePanel {
     }
 
     /// Whether the column takes the whole body over: the screen is narrower than the panel needs (`set_narrow`), and
-    /// the operator asked for the column and has not collapsed it. The chat is not drawn then, the column has the keys
-    /// and `Esc`, the header's `<<` or `alt+\` gives the chat back. A narrow screen with nothing asked for keeps the
-    /// rail, and a screen wide enough never takes over.
+    /// the operator asked for the column and has not collapsed it. The chat is not drawn then, and the column has the keys
+    /// (`Esc` gives them back). Only the header's collapse button or `alt+\` gives the chat back. A narrow screen with
+    /// nothing asked for keeps the rail, and a screen wide enough never takes over.
     #[must_use]
     pub fn takes_over(&self) -> bool {
         self.shape.narrow && !self.shape.collapsed && self.shape.asked == Asked::Operator
     }
 
-    /// Columns of the rail in the current icon mode: 3 (Nerd, unicode) or 5 (ascii).
+    /// Columns of the rail in the current icon mode: 3 (Nerd, unicode) or 4 (ascii).
     #[must_use]
     pub fn rail_width(&self) -> u16 {
         collapsed::width(self.icons)
@@ -984,6 +1074,11 @@ impl SidePanel {
         self.views.iter_mut().find_map(|v| v.as_any_mut().downcast_mut::<T>())
     }
 
+    /// Every view, in tab order, for the calls each view takes (the image mode, the kitty escapes, the files it opens).
+    pub fn views_mut(&mut self) -> impl Iterator<Item = &mut dyn SideView> {
+        self.views.iter_mut().map(AsMut::as_mut)
+    }
+
     /// Handles a key. Returns whether the panel used it (the caller passes the rest on).
     ///
     /// While the current view is [`SideView::modal`] the panel is focused and the view gets every key first, `Esc` and
@@ -1015,9 +1110,10 @@ impl SidePanel {
                 return true;
             }
             // Esc is the panel's unless the view is using it for an inner focus (the browser's URL line): the first Esc
-            // leaves the field, the next hands the keys back to the prompt; a takeover's Esc gives back the chat.
+            // leaves the field, the next hands the keys back to the prompt. On a takeover it hands them back too, and the
+            // takeover stays on screen (its foot names the way back to the chat).
             if key.code == KeyCode::Esc && !self.view_takes_esc() {
-                self.leave_by_esc();
+                self.focused = false;
                 return true;
             }
             if self.view_key(key) {
@@ -1039,47 +1135,43 @@ impl SidePanel {
         false
     }
 
-    /// Esc with the keys: the column gives them back, or a takeover gives the chat back (collapsing it, as `<<` does).
-    fn leave_by_esc(&mut self) {
-        if self.takes_over() {
-            self.set_collapsed(true);
-        } else {
-            self.focused = false;
-        }
-    }
-
     /// Whether the `?` overlay is drawn: it belongs to the focused panel.
     fn help_open(&self) -> bool {
         self.focused && self.help
     }
 
-    /// The foot hint: who has the keys, and while the column has them, the focused pane's keys.
+    /// The foot hint: who has the keys. A takeover names the way back to the chat, whether or not the column has the keys;
+    /// a view that takes `Esc` gets its own inner hint instead, so its `Esc` reaches it first. The column with the keys
+    /// names its focused pane's keys.
     fn chrome_hint(&self, takeover: bool) -> String {
-        match (self.focused, takeover) {
-            (true, true) => HINT_TAKEN_OVER.to_owned(),
-            (true, false) => self.focused_hint(),
-            (false, _) => HINT.to_owned(),
+        match (takeover, self.focused) {
+            (true, _) if self.view_takes_esc() => HINT_INNER_ESC.to_owned(),
+            (true, _) => HINT_TAKEN_OVER.to_owned(),
+            (false, true) => self.focused_hint(),
+            (false, false) => HINT.to_owned(),
         }
     }
 
     /// The foot hint while the column has the keys: the focused pane's keys when the view lists them (see
-    /// [`SideView::key_help`]), else the panel's own.
+    /// [`SideView::key_help`]), else the panel's own. The keys come after `esc back to prompt`, which is the way out.
     fn focused_hint(&self) -> String {
         if self.view_takes_esc() {
             return HINT_INNER_ESC.to_owned();
         }
-        let keys = self.views.get(self.current).map_or(&[][..], |v| v.key_help());
+        let view = self.views.get(self.current);
+        let keys = view.map_or(&[][..], |v| v.key_help());
         if keys.is_empty() {
             return HINT_FOCUSED.to_owned();
         }
         let rows: Vec<String> = keys.iter().map(|k| format!("{} {}", k.key, k.action)).collect();
-        // A view that keeps every key (a shell has the keys) gets the `?` itself, so the list is not offered.
-        let help = if self.views.get(self.current).is_some_and(|v| v.modal()) {
-            ""
+        // A view that keeps every key (a box, a focused shell) takes `Esc` itself, so it names no way back to the prompt,
+        // and the `?` is not offered either: the view has that key.
+        let (back, help) = if view.is_some_and(|v| v.modal()) {
+            ("", "")
         } else {
-            " · ? keys"
+            ("esc back to prompt · ", " · ? keys")
         };
-        format!("{}{help}", rows.join(" · "))
+        format!("{back}{}{help}", rows.join(" · "))
     }
 
     /// The `?` overlay over `body`: the current tab's keys (its own list, else the panel's), with the key column
@@ -1152,6 +1244,11 @@ impl SidePanel {
     #[must_use]
     pub fn modal(&self) -> bool {
         self.focused && self.views.get(self.current).is_some_and(|v| v.modal())
+    }
+
+    /// Whether the focused view has the keys for `ctrl+c` and `ctrl+d` (see [`SideView::takes_quit_keys`]).
+    pub fn takes_quit_keys(&self) -> bool {
+        self.focused && self.views.get(self.current).is_some_and(|v| v.takes_quit_keys())
     }
 
     /// The current view's box ([`ViewOverlay`]) to draw over the whole screen; `None` while the rail shows (there is

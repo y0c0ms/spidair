@@ -7,6 +7,7 @@
 //! each key; the host applies the change or writes the save.
 
 mod page;
+pub mod pins;
 mod render;
 mod row;
 

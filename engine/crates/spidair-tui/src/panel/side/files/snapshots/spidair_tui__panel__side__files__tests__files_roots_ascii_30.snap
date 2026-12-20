@@ -1,0 +1,5 @@
+---
+source: crates/spidair-tui/src/panel/side/files/tests.rs
+expression: "row(&buf, 0)"
+---
+ 1 * session   ...      + pin

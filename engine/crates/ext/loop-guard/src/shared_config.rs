@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
@@ -110,10 +111,13 @@ pub fn save_config_value(namespace: &str, key: &str, value: Value, path: &Path) 
     write_atomic(path, &format!("{text}\n"))
 }
 
-/// `writeFileAtomic` of lib/atomic.mjs: a temp file beside the target, then a rename over it.
+/// `writeFileAtomic` of lib/atomic.mjs: a temp file beside the target, then a rename over it. The temp name is the process id
+/// and a counter, so two writers of one file (two threads here) never share a temp file.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path).inspect_err(|_| {
@@ -266,6 +270,23 @@ mod tests {
         assert!(result.is_err());
         let leftovers = fs::read_dir(&dir).expect("read dir").count();
         assert_eq!(leftovers, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_shared_config_all_land() {
+        let dir = env::temp_dir().join(format!("loop-guard-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.json");
+        let write = |t: usize, i: usize| {
+            write_atomic(&path, &format!("{t}-{i}")).expect("a concurrent write");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }

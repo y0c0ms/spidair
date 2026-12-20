@@ -572,10 +572,10 @@ fn the_git_tab_shows_one_mode_and_one_key_line_in_each() {
     assert!(back.contains("CHANGES ·"), "esc brings the changes back:\n{back}");
 }
 
-/// With the Git tab focused at 100 columns, the panel's foot names `enter open` and `g graph`: the keys the Git tab
-/// answers first are the ones a narrow foot still shows.
+/// With the Git tab focused at 100 columns, the panel's foot names the way back to the prompt, then `enter open`: the
+/// keys the Git tab answers first are the ones a narrow foot still shows (`g graph` needs a wider panel).
 #[test]
-fn the_focused_git_foot_names_enter_open_and_graph_at_100_columns() {
+fn the_focused_git_foot_names_the_way_back_and_enter_open_at_100_columns() {
     let dir = repo();
     let mut app = app_in(dir.path());
     changed(dir.path());
@@ -585,7 +585,7 @@ fn the_focused_git_foot_names_enter_open_and_graph_at_100_columns() {
     let shown = screen(&small(&mut app));
     let foot = shown.lines().find(|line| line.contains("esc back")).unwrap_or("");
     assert!(
-        foot.contains("enter open") && foot.contains("g graph"),
+        foot.contains("esc back to prompt") && foot.contains("enter open"),
         "the panel's foot:\n{shown}"
     );
 }

@@ -222,6 +222,17 @@ fn width_changes_are_handed_to_the_save_hook() {
 }
 
 #[test]
+fn alt_minus_and_equals_are_handed_to_the_save_hook_like_the_angle_keys() {
+    let now = Instant::now();
+    let (saved, save) = recorder();
+    let mut app = app_with_panel(now).with_rail_width(28, save);
+    draw(&mut app);
+    alt(&mut app, '=', now);
+    alt(&mut app, '-', now);
+    assert_eq!(*saved.lock().expect("lock"), vec![32, 28]);
+}
+
+#[test]
 fn a_width_given_at_start_is_drawn() {
     let now = Instant::now();
     let (_, save) = recorder();

@@ -142,45 +142,20 @@ fn double_escape_needs_an_empty_editor() {
 }
 
 #[test]
-fn ctrl_p_and_shift_ctrl_p_switch_to_the_next_and_previous_model() {
+fn ctrl_p_and_shift_ctrl_p_no_longer_switch_the_model() {
     let now = Instant::now();
     let mut app = app_with_models(&["a", "b", "c"], now);
-    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), Some(set_model("b")));
-    assert_eq!(
-        press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now),
-        Some(set_model("c"))
-    );
-    // Wrapping both ways.
-    app.handle_ui(
-        UiRequest::SetCommandData(Box::new(CommandData {
-            models: vec![model("a"), model("b"), model("c")],
-            current_model: Some(model("c")),
-            ..CommandData::default()
-        })),
-        now,
-    );
-    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), Some(set_model("a")));
-    // The host reports the switch (`SetCommandData`) before the next press, as it does after a `SetModel`.
-    app.handle_ui(
-        UiRequest::SetCommandData(Box::new(CommandData {
-            models: vec![model("a"), model("b"), model("c")],
-            current_model: Some(model("a")),
-            ..CommandData::default()
-        })),
-        now,
-    );
-    assert_eq!(
-        press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now),
-        Some(set_model("c"))
-    );
+    // Ctrl+P opens the Files tab's search (no command for the host); Ctrl+Shift+P is unbound. Models change on /model and Ctrl+L.
+    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), None);
+    assert_eq!(press(&mut app, KeyCode::Char('P'), CTRL | SHIFT, now), None);
 }
 
 #[test]
-fn cycling_with_one_model_says_so_and_sends_nothing() {
+fn ctrl_p_with_one_model_sends_nothing_and_says_nothing() {
     let now = Instant::now();
     let mut app = app_with_models(&["only"], now);
     assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL, now), None);
-    assert!(screen(&mut app, 80, 12).contains("Only one model available"));
+    assert!(!screen(&mut app, 80, 12).contains("Only one model available"));
 }
 
 #[test]

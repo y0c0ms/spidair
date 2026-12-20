@@ -53,6 +53,13 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'package(spidair-tui) & test(/^panel::side::jobs::shell::tests::/)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The Jobs shell's Ctrl+C tests (app/jobs_shell_tests.rs) start the same shell and wait for its answers, several times each (a
+# double Ctrl+C and Ctrl+D test waits for four shell starts): the same limit. The gate's run of 4574 tests timed the double test
+# out at 60 s (2026-12-19).
+[[profile.default.overrides]]
+filter = 'package(spidair-tui) & test(/^app::jobs_shell_tests::/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Every other test: a hang fails at 60 s instead of holding the run forever (2026-12-06: mutation testing showed mutants
 # that only "fail" by hanging, and a hang in a gate run has no default limit). Overrides are matched in order, so the
 # slower suites listed above and below keep their longer limits.

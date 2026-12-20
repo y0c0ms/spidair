@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 use spidair_types::ids::new_entry_id_unique;
@@ -99,7 +99,7 @@ pub(crate) fn migrate_file(path: &Path, version: u64) -> Result<()> {
 /// Replaces the file at `path` with `out` through a temp file that is synced first: a write that fails or is cut short
 /// leaves the file as it was, never a partial one.
 fn replace_whole(path: &Path, out: &[u8]) -> Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
+    let temp = spidair_types::temp_beside(path);
     let written = File::create(&temp).and_then(|mut file| {
         file.write_all(out)?;
         file.sync_all()
@@ -164,7 +164,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_migration_writes_a_whole_file_or_none() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
         let header = json!({"type": "session", "id": "s", "version": 2});
@@ -172,14 +174,18 @@ mod tests {
             "message": {"role": "user", "content": "a", "timestamp": 1}});
         let original = format!("{header}\n{message}\n");
         fs::write(&path, &original).unwrap();
-        // The temp file a migration writes is a directory here: its write fails before the original is touched.
-        let temp = PathBuf::from(format!("{}.tmp", path.display()));
-        fs::create_dir(&temp).unwrap();
+        // The temp file is written beside the session: in a directory that cannot take a new file, the write fails before
+        // the original is touched.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
         assert!(migrate_file(&path, 2).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), original, "the original is intact");
-        fs::remove_dir(&temp).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         migrate_file(&path, 2).unwrap();
-        assert!(!temp.exists(), "no temp file is left behind");
+        let temps = fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(temps, 0, "no temp file is left behind");
         let migrated = fs::read_to_string(&path).unwrap();
         assert!(
             migrated.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()),
@@ -200,5 +206,20 @@ mod tests {
         assert_eq!(entries[0]["version"], json!(CURRENT_VERSION));
         assert_eq!(entries[1]["message"]["role"], "hookMessage", "a label is not a message");
         assert_eq!(entries[2]["message"]["role"], "custom");
+    }
+
+    #[test]
+    fn concurrent_replacements_of_one_session_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let write = |t: usize, i: usize| {
+            replace_whole(&path, format!("{t}-{i}\n").as_bytes()).expect("a concurrent replace");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

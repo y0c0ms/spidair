@@ -5,7 +5,7 @@
 //! list (Node `cycle.mjs`).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -84,9 +84,7 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
+    let tmp = spidair_types::temp_beside(path);
     let written = create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -221,5 +219,20 @@ mod unreadable_tests {
             load(dir.path()).is_err(),
             "an unreadable file is reported, not taken as empty"
         );
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_favorites_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("favorites.json");
+        let write = |t: usize, i: usize| {
+            write_private(&path, &format!("{t}-{i}")).expect("a concurrent write");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }

@@ -227,10 +227,14 @@ impl App {
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_shell_cwd(cwd.clone());
         }
-        let view = match changes::capture(&cwd) {
+        let mut view = match changes::capture(&cwd) {
             Ok(baseline) => FilesView::new(cwd.clone(), baseline),
             Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
         };
+        // The pinned folders are the settings', not the session's: a session switch keeps the list the Files tab has.
+        if let Some(pins) = self.side.view::<FilesView>().map(|files| files.pins().to_vec()) {
+            view.set_pins(pins);
+        }
         // The mode was chosen before this view existed: its glyphs follow the strip's, not their own default.
         let icons = self.side.icon_mode();
         if let Some(files) = self.side.view_mut::<FilesView>() {
@@ -283,6 +287,31 @@ impl App {
         }
         self.edit_baselines = baselines;
         self
+    }
+
+    /// Gives the Files tab the folders pinned in the settings (`files.pins`, read at start). Its roots row lists them
+    /// after the session's own roots.
+    #[must_use]
+    pub fn with_file_pins(mut self, pins: Vec<PathBuf>) -> Self {
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.set_pins(pins);
+        }
+        self
+    }
+
+    /// Opens the Files tab's search field from anywhere (`ctrl+p`, the prompt and the edit pane included): the column
+    /// shows the tab, takes the keys, and the field has them. The edit pane gives up the keys, as a click on the tab does.
+    pub(super) fn open_files_search(&mut self) {
+        let before = self.side.current_id();
+        if !self.side.focus_view("files") {
+            return;
+        }
+        self.edit.blur();
+        self.after_view_change(before);
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.focus_search();
+        }
+        self.save_side_layout();
     }
 
     /// The side panel: its views, the one shown, the focus and the width.
@@ -687,6 +716,9 @@ impl App {
         if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
             diagrams.set_images(mode, caps);
         }
+        for view in self.side.views_mut() {
+            view.set_image_caps(mode, caps);
+        }
         if let Some(git) = self.side.view_mut::<GitView>() {
             git.set_graph_images(mode, caps, self.panel.git_graph);
         }
@@ -710,7 +742,11 @@ impl App {
             .side
             .view_mut::<GitView>()
             .is_some_and(GitView::take_graph_full_repaint);
-        diagrams || git
+        let mut other = false;
+        for view in self.side.views_mut() {
+            other |= view.take_full_repaint();
+        }
+        diagrams || git || other
     }
 
     /// The escapes that place the Git graph's picture, queued while drawing (see [`GitView::take_graph_image_write`]).
@@ -732,6 +768,12 @@ impl App {
         }
         if !git_drawn && let Some(git) = self.side.view_mut::<GitView>() {
             git.hide_graph_image();
+        }
+        let current = self.shown_tab();
+        for view in self.side.views_mut() {
+            if Some(view.id()) != current {
+                view.hide_images();
+            }
         }
     }
 
@@ -770,6 +812,8 @@ impl App {
         // another tab) ends the loading shimmer under its rail icon without a click.
         let files = self.side.view_mut::<FilesView>().is_some_and(|f| f.tick(now));
         let panel = self.side.tick(now);
+        // A view's background result (a PDF page, its text) leaves its request for the app here, as after a key.
+        self.drain_view_request(now);
         [
             ("diagrams", opened),
             ("agents", agents),
@@ -920,7 +964,7 @@ impl App {
             self.drain_view_request(now);
             return outcome;
         }
-        if let Some(outcome) = self.view_drag_mouse(m, on_column) {
+        if let Some(outcome) = self.view_drag_mouse(m, on_column, now) {
             return outcome;
         }
         match m.kind {
@@ -980,8 +1024,15 @@ impl App {
 
     /// A press a view takes as a drag (the Jobs tab's shell divider) starts it: its moves and its release go to the view
     /// wherever the pointer is, as the width drag's do. `None` for every other event.
-    fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool) -> Option<SideMouse> {
+    fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool, now: Instant) -> Option<SideMouse> {
         match m.kind {
+            // A right press in the body is the view's: the Files tab unpins the pinned root under it.
+            MouseEventKind::Down(MouseButton::Right) if on_column => {
+                let before = self.side.current_id();
+                self.side.handle_mouse(m);
+                self.after_view_change(before);
+                self.drain_view_request(now);
+            }
             MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
                 self.side.handle_mouse(m);
                 self.side_drag = DividerDrag::Body;

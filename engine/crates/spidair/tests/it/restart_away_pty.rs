@@ -18,6 +18,7 @@ use serde_json::json;
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::interactive_pty::{Harness, MODEL, binary};
+use crate::support::session::holds_entry;
 
 /// How long any step of the restart may take (preflight, exec, the new engine's first frame).
 const WAIT: Duration = Duration::from_secs(30);
@@ -216,9 +217,9 @@ fn an_away_run_restarts_the_engine_and_keeps_working() {
     // One session, not a fork: the restart resumed it.
     let session = only_session(&h);
     let written = std::fs::read_to_string(&session).unwrap();
-    assert!(written.contains("\"engine_restart\""), "{written}");
+    assert!(holds_entry(&written, "engine_restart"), "{written}");
     assert!(
-        written.contains("\"engine_restart_state\""),
+        holds_entry(&written, "engine_restart_state"),
         "the state the hand-over carried is in the session:\n{written}"
     );
     assert!(written.contains("restart scheduled"), "{written}");

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Map, Value};
 use spidair_types::{Error, InputModality, ModelCost, ModelDefinition, ModelsConfig, ProviderConfig, Result, Secret};
@@ -75,9 +75,7 @@ pub fn save_saved(value: &SavedLlamaSwap, path: &Path) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
+    let tmp = spidair_types::temp_beside(path);
     let written = platform::create_private(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -149,5 +147,24 @@ mod unreadable_tests {
         ] {
             assert!(text.contains(field), "{field} missing from {text}");
         }
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_llama_swap_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.json");
+        let write = |t: usize, i: usize| {
+            let value = SavedLlamaSwap {
+                base_url: format!("http://h{t}"),
+                models: vec![format!("m{i}")],
+            };
+            save_saved(&value, &path).expect("a concurrent save");
+        };
+        std::thread::scope(|s| {
+            let write = &write;
+            for t in 0..8 {
+                s.spawn(move || (0..50).for_each(|i| write(t, i)));
+            }
+        });
     }
 }
