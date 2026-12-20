@@ -10,8 +10,12 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 
 ## 2026-12-20
 - release: version 0.2.11 (the changes since 0.2.10 below: the Files tab's roots and fuzzy search, the PDF view, Ctrl+C in the Jobs shell and the Windows PowerShell silence fix, the Windows console submit and test fixes, the tool spinner glyph, the weekly dependency updates, the race fixes; `/revert` is in 0.2.10 already) (release-0.2.11)
+- subagents: `subagent action=reply` returns at once, like an async spawn: the revived run's result arrives later as a message; `async: false` keeps the blocking reply (engine/subagent-reply-async)
 - glyphs: a running call draws its braille spinner in the nerd tier again: a conversation replaced in on a resume or restart (and a subagent run tab, the plan tab) drew the unicode half-block spinner (engine/tool-spinner-glyph)
 - tools: the weekly dependency updates (`engine/tools/dep-update`, a systemd --user timer): compatible updates merge with a change record, majors go to the Board as cards, dependabot keeps alerts only (tools/dep-updates)
+- side panel: a hidden Agents or Jobs tab draws nothing (a subagent's run redrew 14.7 times a second behind it); Notes scans only while shown; the prompt's git read runs on a repository change (30 s fallback); Files and PDF caches free after 10 minutes hidden; diagram renders bounded at 8 MiB; `tools/tab-perf.py lazy` gates it (lazy-quiet)
+- voice: the voice core crate (spidair-voice): the voice state, the speed bounds 0.75 to 2.0, the voice settings with their checks (remote endpoints need the allow, both endpoints before voice starts), and push to talk unless the echo canceller is healthy; no device or speech yet (engine/voice-core)
+- voice: the voice helper's rig mode (P2, `--rig` only, no device): a WAV clip as the mic, null sinks, a simulated echo with an ERLE probe (20 dB pass), speech clients with clean refusal errors (engine/voice-p2-rig)
 
 ## 2026-12-19
 - pdf: the PDF tab's highlights: `V` selects text lines, `a` puts the passage in the prompt with its page and line references (and its SyncTeX source lines when the PDF has a `.synctex.gz`), `n` keeps it in `<file>.notes.json`, `y` copies it; a changed PDF reloads at the same page and the highlights are found again by their text (phase 2 of #58; the note text and the ink follow in phase 3) (engine/pdf-view)
