@@ -339,8 +339,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
     };
     controls.refresh_commands();
     // A restart that just happened says so and writes its session entry; an agent-requested one continues the run
-    // once the relay is subscribed (below), so no event of the continuation is lost.
-    let restart_continuation = crate::restart::after_restart(session.as_ref(), &ui_tx);
+    // once the relay is subscribed (below), so no event of the continuation is lost. The messages the old engine's
+    // queues held are put back in the agent's queues and sent with that continuation or in a run of their own.
+    let restart_start = crate::restart::after_restart(session.as_ref(), &ui_tx);
+    let restart_queued = restart_start.as_ref().is_some_and(|start| !start.queued.is_empty());
     // The start fills the models.dev catalogue itself when there was nothing to read (see `wants_models_dev_fetch`):
     // one fetch, off the UI thread, the same path Ctrl+R takes, its answer arriving as `UiRequest::ModelsRefreshed`.
     // The first frame does not wait for it, a dead endpoint is one quiet footer line, and nothing retries it.
@@ -386,10 +388,18 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
         ui_tx.clone(),
         stop_runs_rx,
     ));
+    if let Some(start) = &restart_start {
+        agent.requeue(start.queued.steering.clone(), start.queued.follow_up.clone());
+    }
     inbox_host::start(&controls);
     let commands = tokio::spawn(apply_commands(controls, cmd_rx));
-    if let Some(text) = restart_continuation {
-        cmd_tx.send(AppCommand::Continuation(text)).ok();
+    if let Some(start) = restart_start {
+        if let Some(text) = start.continuation {
+            cmd_tx.send(AppCommand::Continuation(text)).ok();
+        }
+        if restart_queued {
+            cmd_tx.send(AppCommand::StartQueued).ok();
+        }
     }
     let (stop_asks_tx, stop_asks_rx) = oneshot::channel();
     tokio::spawn(approval_forward::forward_asks(ask_rx, ui_tx.clone(), stop_asks_rx));
@@ -432,6 +442,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
                 ui_tx.send(UiRequest::Stop).ok();
             }
         });
+    }
+    // A launcher's restart candidate is up: its session is open and its UI starts now. The launcher starts the previous build
+    // when this build exits non-zero before the file exists (see `launcher`).
+    if let Some(file) = args.launcher_handover.as_deref() {
+        std::fs::write(spidair_tui::app::ready_marker(file), b"").ok();
     }
     let ui = App::run(
         move || {
@@ -502,7 +517,11 @@ fn ui_app(
     cwd: &Path,
 ) -> App {
     let themes = config.dir().path().join(spidair_tui::theme::USER_THEMES_DIR);
-    let app = App::new(theme).with_themes_dir(themes).with_plan_mode(plan, link);
+    let restart_draft = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_ENV);
+    let app = App::new(theme)
+        .with_themes_dir(themes)
+        .with_plan_mode(plan, link)
+        .with_restart_draft(restart_draft);
     let mut app = crate::paste_file_host::apply(app, config, cwd);
     app.set_icon_mode(icons);
     app.set_keybindings(Keymap::load(keys_file), Instant::now());
@@ -1142,13 +1161,18 @@ impl Controls {
         self.ui.send(UiRequest::SetCommandData(Box::new(data))).ok();
     }
 
-    /// `/compact`: the conversation is compacted now; the footer's context size is unknown until the next answer.
-    /// `true` when it was compacted.
+    /// `/compact`: the conversation is compacted now, and the footer shows the compacted context's estimate at once. `true`
+    /// when it was compacted. Every compaction the operator starts goes through here (`/compact`, the cache-idle and
+    /// predicted-bust questions, the loop host).
     async fn compact(&self) -> bool {
         self.settle().await;
         match self.agent.compact().await {
             Ok(outcome) => {
-                self.footer(|f| f.context_used = None);
+                let messages = self.agent.messages();
+                self.footer(|f| {
+                    f.set_context(&messages);
+                    follow_context_edit(f, self.session.as_ref());
+                });
                 self.notify(format!("Compacted from {} tokens", outcome.tokens_before), Level::Info);
                 true
             }
@@ -1190,14 +1214,29 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Prompt(text) => {
             // A prompt typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`).
             loop_host::typed_prompt(controls, &text);
-            controls.agent.start(controls.prompt_message(&text, true));
+            // Stopped for a restart: nothing it is given starts a run, so the text is shown to be typed again.
+            if controls.agent.is_stopped() {
+                controls.notify(
+                    format!("not sent, the engine is stopping for a restart: {text}"),
+                    Level::Warning,
+                );
+            } else {
+                controls.agent.start(controls.prompt_message(&text, true));
+            }
         }
         // A continuation is the restart's message, not the operator's (away mode and a running command ignore it), but it
         // starts a run the same way.
         AppCommand::FollowUp(text) | AppCommand::Continuation(text) => {
             controls.agent.start(controls.prompt_message(&text, true));
         }
-        AppCommand::Steer(text) => controls.agent.steer(controls.prompt_message(&text, false)),
+        // The messages a restart carried are already in the agent's queues; a run with the next batch starts here,
+        // unless the continuation's run (or another) is already active.
+        AppCommand::StartQueued => {
+            controls.agent.start_queued();
+        }
+        // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
+        // queued to an idle agent would wait for the next event.
+        AppCommand::Steer(text) => controls.agent.steer_or_start(controls.prompt_message(&text, false)),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
@@ -1229,10 +1268,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let controls = controls.clone();
             tokio::spawn(async move { reply_run(&controls, &id, &text).await });
         }
-        AppCommand::AnswerQuestion { .. }
-        | AppCommand::InboxDone(_)
-        | AppCommand::InboxSeen(_)
-        | AppCommand::ReplyThread { .. } => inbox_host::command(controls, command),
+        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) => inbox_host::command(controls, command),
         AppCommand::Reload => cmd_session::reload(&controls.ui),
         AppCommand::SessionInfo => cmd_session::session_info(&controls.ui, controls.session.as_ref()),
         AppCommand::Login(provider) => cmd_login::login(&controls.ui, &provider, controls.on_login()),
@@ -1433,6 +1469,7 @@ mod tests {
         StreamRequest,
     };
     use spidair_usage::UsageService;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Semaphore, mpsc};
 
     use super::*;
@@ -1462,6 +1499,58 @@ mod tests {
                 tx.send(done).await.ok();
             });
             rx
+        }
+    }
+
+    /// The first request waits for `gate` and fails with an error; later requests answer "ok" at once.
+    struct FailsOnce {
+        gate: Arc<Semaphore>,
+        started: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for FailsOnce {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.started.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let gate = self.gate.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                Self::answer(first, gate, tx).await;
+            });
+            rx
+        }
+    }
+
+    impl FailsOnce {
+        async fn answer(first: bool, gate: Arc<Semaphore>, tx: mpsc::Sender<AssistantEvent>) {
+            let message = if first {
+                gate.acquire().await.unwrap().forget();
+                AssistantMessage {
+                    stop_reason: StopReason::Error,
+                    error_message: Some("overloaded".into()),
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    stop_reason: StopReason::Stop,
+                    ..AssistantMessage::default()
+                }
+            };
+            let event = if first {
+                AssistantEvent::Error {
+                    reason: StopReason::Error,
+                    message: Box::new(message),
+                    retryable: false,
+                }
+            } else {
+                AssistantEvent::Done {
+                    reason: StopReason::Stop,
+                    message: Box::new(message),
+                }
+            };
+            tx.send(event).await.ok();
         }
     }
 
@@ -3357,7 +3446,77 @@ mod tests {
             notices(&drain(&mut ui)),
             [("Compacted from 1234 tokens".to_owned(), Level::Info)]
         );
-        assert_eq!(controls.state.lock().unwrap().footer.context_used, None);
+        assert_eq!(
+            controls.state.lock().unwrap().footer.context_used,
+            Some(0),
+            "no messages are left"
+        );
+    }
+
+    /// A compaction that keeps a summary and one short user message, and reports 360 000 tokens before.
+    struct Shrinker;
+
+    impl spidair_agent::Compaction for Shrinker {
+        fn threshold(&self, _model: &Model) -> Option<u64> {
+            None
+        }
+
+        fn compact<'a>(
+            &'a self,
+            _messages: &'a [Message],
+            _cancel: CancelToken,
+        ) -> BoxFuture<'a, Result<spidair_agent::CompactOutcome>> {
+            Box::pin(async {
+                Ok(spidair_agent::CompactOutcome {
+                    messages: vec![
+                        Message::User(UserMessage::new("summary")),
+                        Message::User(UserMessage::new("tail")),
+                    ],
+                    summary: "summary".into(),
+                    tokens_before: 360_000,
+                    first_kept_entry_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_shows_the_compacted_context_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
+        let mut cfg = AgentConfig::new(Arc::new(idle_provider()), model("p", "a", true));
+        cfg.compaction = Some(Arc::new(Shrinker));
+        controls.agent = Agent::new(cfg);
+        let before = AssistantMessage {
+            usage: spidair_types::Usage {
+                input: 360_000,
+                total_tokens: 360_000,
+                ..spidair_types::Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        controls
+            .state
+            .lock()
+            .unwrap()
+            .footer
+            .add_event(&AgentEvent::MessageEnd {
+                message: Box::new(Message::Assistant(before)),
+            });
+        assert_eq!(controls.state.lock().unwrap().footer.context_used, Some(360_000));
+
+        assert!(apply(&controls, AppCommand::Compact).await);
+        // "summary" and "tail" are 2 and 1 estimated tokens: the footer's last frame shows the compacted context.
+        let footer = drain(&mut ui)
+            .into_iter()
+            .filter_map(|r| match r {
+                UiRequest::SetFooterData(f) => Some(f),
+                _ => None,
+            })
+            .last()
+            .expect("the footer was sent");
+        assert_eq!(footer.context_used, Some(3));
+        assert_eq!(controls.state.lock().unwrap().footer.context_used, Some(3));
     }
 
     #[tokio::test]
@@ -4406,5 +4565,279 @@ mod tests {
             assert_eq!(narrow_offered, narrow_accepted, "agent list {list:?}");
             assert_eq!(narrow_accepted, expected, "agent list {list:?}");
         }
+    }
+
+    /// Keeps a job's completer alive until the job is cancelled: its result sender must stay open for the job to run.
+    async fn hold_until_cancelled(done: spidair_types::JobCompleter) {
+        done.cancel.cancelled().await;
+    }
+
+    /// A tool that starts a background job: the job is never finished here, it runs until it is cancelled.
+    struct StartsJob;
+
+    impl Tool for StartsJob {
+        fn definition(&self) -> spidair_types::ToolDef {
+            spidair_types::ToolDef {
+                name: "start_job".into(),
+                description: "Starts a background job.".into(),
+                parameters: json!({"type": "object"}),
+                ..Default::default()
+            }
+        }
+
+        fn execute(
+            &self,
+            _id: String,
+            _args: Value,
+            _ctx: spidair_types::ToolContext,
+        ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
+            Box::pin(async move {
+                let (job, done) = spidair_types::Job::new("sleeping");
+                tokio::spawn(hold_until_cancelled(done));
+                Ok(spidair_types::ToolOutcome::Pending(job))
+            })
+        }
+    }
+
+    /// Asks for `start_job` in its first request and answers "ok" in the rest; each request's messages go to `requests`.
+    struct JobThenAnswer {
+        requests: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for JobThenAnswer {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.requests.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let message = if first {
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(spidair_types::ToolCall::new(
+                        "c1",
+                        "start_job",
+                        json!({}),
+                    ))],
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    ..AssistantMessage::default()
+                }
+            };
+            let reason = if first { StopReason::ToolUse } else { StopReason::Stop };
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                tx.send(AssistantEvent::Done {
+                    reason,
+                    message: Box::new(message),
+                })
+                .await
+                .ok();
+            });
+            rx
+        }
+    }
+
+    /// The operator's message typed after the run has ended reaches the agent as the next prompt at once. The app
+    /// still shows the run as running (its `agent_end` has not reached it), so the message is sent as a steer. Before
+    /// the fix a steer to the idle agent waited in the queue for the next event: no request came.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once() {
+        let (started, mut requests) = unbounded_channel();
+        let provider = Gated {
+            gate: Arc::new(Semaphore::new(1000)),
+            started,
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(provider), Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        agent.wait_idle().await;
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// The same with a background job of the session still running: the run ends with a plain answer, the job goes on,
+    /// and the message typed then is sent at once. Before the fix nothing sent it until the job's result.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once_while_a_job_runs() {
+        let (requests_tx, mut requests) = unbounded_channel();
+        let provider = JobThenAnswer {
+            requests: requests_tx,
+            asked: AtomicBool::new(false),
+        };
+        let mut cfg = AgentConfig::new(Arc::new(provider), Model::default());
+        cfg.tools = vec![Arc::new(StartsJob)];
+        let agent = Agent::new(cfg);
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("start".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["start"]);
+        // The job's receipt is the tool's answer; the model's "ok" ends the run.
+        next_request(&mut requests).await;
+        agent.wait_idle().await;
+        assert!(
+            agent
+                .jobs()
+                .iter()
+                .any(|j| j.status == spidair_agent::JobStatus::Running),
+            "the job still runs when the run has ended"
+        );
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// Messages queued during a run reach the agent in the order they were typed, whatever their kind: A typed as a
+    /// follow-up, then B as a steer, reach the model as A then B. Before the fix the steer came first and A at the run's
+    /// end.
+    #[tokio::test]
+    async fn queued_messages_reach_the_agent_in_the_order_typed() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: gate.clone(),
+                started,
+            }),
+            Model::default(),
+        ));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::FollowUp("A".into())).await);
+        assert!(apply(&controls, AppCommand::Steer("B".into())).await);
+        gate.add_permits(10);
+        let texts = next_request(&mut requests).await;
+        let at = |t: &str| texts.iter().position(|x| x == t);
+        assert!(
+            at("A").is_some() && at("A") < at("B"),
+            "typed A then B, the model got {texts:?}"
+        );
+        agent.wait_idle().await;
+    }
+
+    /// A steer queued during a run that fails on an error reaches the agent as the next prompt without another
+    /// command or event; the error stays in the conversation.
+    #[tokio::test]
+    async fn a_steer_queued_during_a_failed_run_reaches_the_agent_without_another_command() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = FailsOnce {
+            gate: gate.clone(),
+            started,
+            asked: AtomicBool::new(false),
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(provider), Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::Steer("queued before the error".into())).await);
+        gate.add_permits(1);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("queued before the error"),
+            "{texts:?}"
+        );
+        gate.add_permits(1);
+        agent.wait_idle().await;
+        assert!(
+            agent.messages().iter().any(|m| matches!(
+                m,
+                Message::Assistant(a) if a.stop_reason == StopReason::Error
+            )),
+            "the error stays in the conversation"
+        );
+    }
+
+    /// A message queued before a restart is carried through the session and reaches the new engine's agent as a
+    /// prompt right after it resumes; a steer and a follow-up keep their order.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_queued_before_a_restart_is_delivered_after_it() {
+        use clap::Parser as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate-spidair");
+        std::fs::write(&candidate, "#!/bin/sh\necho 'spidair 0.2.0 (cafe)'\n").unwrap();
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::restart::remember_exe();
+
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        session.flush_pending().unwrap();
+        let shared: SharedSession = Arc::new(Mutex::new(session));
+        let old_agent = idle_agent(Model::default());
+        let args = Args::try_parse_from(["spidair"]).unwrap();
+        let handle = Arc::new(crate::restart::Handle::default());
+        handle.attach(
+            &args,
+            old_agent.clone(),
+            Registry::new(dir.path().join("runs")),
+            Arc::clone(&shared),
+        );
+        old_agent.steer(UserMessage::new("queued before the restart"));
+        old_agent.follow_up(UserMessage::new("queued follow-up"));
+        handle
+            .request(
+                Some(candidate.to_str().unwrap()),
+                None,
+                false,
+                crate::restart::Who::Operator,
+            )
+            .unwrap();
+        let (ui, mut ui_rx) = unbounded_channel();
+        let approver = Approver::new(dir.path(), spidair_approve::Mode::Write);
+        let host = ExtHost::new(Arc::new(PassAll), &[], Vec::new());
+        assert!(crate::restart::hand_over(&handle, &ui, Some(&shared), &approver, &host));
+        assert!(
+            matches!(ui_rx.recv().await, Some(UiRequest::Handover(_))),
+            "the hand-over starts the new build"
+        );
+        assert_eq!(
+            old_agent.clear_queues(),
+            (Vec::new(), Vec::new()),
+            "the old engine's queue went into the carried state"
+        );
+        let commit = crate::build_identity::build_commit().to_owned();
+        let report = crate::restart::Report {
+            from: commit.clone(),
+            to: commit,
+            from_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            preflight_secs: 0.0,
+            reason: None,
+            agent: false,
+        };
+        let start = crate::restart::after_restart_from(Some(&shared), &ui, &report);
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let new_agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: gate.clone(),
+                started,
+            }),
+            Model::default(),
+        ));
+        let (new_controls, _new_ui) = controls(new_agent.clone(), Vec::new());
+        new_agent.requeue(start.queued.steering, start.queued.follow_up);
+        assert!(apply(&new_controls, AppCommand::StartQueued).await);
+        let first = next_request(&mut requests).await;
+        assert_eq!(
+            first.last().map(String::as_str),
+            Some("queued before the restart"),
+            "{first:?}"
+        );
+        gate.add_permits(1);
+        let second = next_request(&mut requests).await;
+        assert_eq!(
+            second.last().map(String::as_str),
+            Some("queued follow-up"),
+            "{second:?}"
+        );
+        gate.add_permits(1);
+        new_agent.wait_idle().await;
     }
 }

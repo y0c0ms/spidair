@@ -14,8 +14,14 @@ mod browser_tab_tests;
 mod dialogs;
 mod draw;
 mod edit;
+#[cfg(test)]
+mod files_pin_tests;
+#[cfg(test)]
+mod files_search_tests;
 mod find;
 mod focus;
+#[cfg(test)]
+mod git_tab_tests;
 #[cfg(test)]
 mod glyph_tier_tests;
 mod inbox;
@@ -66,7 +72,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use self::approval::{ApprovalId, approval_bridge};
 use self::dialogs::Reply;
-pub use self::messages::{AppCommand, Handover, UiRequest};
+pub use self::messages::{
+    AppCommand, HANDOVER_EXIT_CODE, Handover, LAUNCHER_HANDOVER_ENV, RESTART_DRAFT_ENV, UiRequest, ready_marker,
+};
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
@@ -144,10 +152,8 @@ pub struct App {
     /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
     draw_clock: Option<Instant>,
     dialogs: VecDeque<(Dialog, Reply)>,
-    /// Commands the app itself raised outside a key press (the Inbox tab's seen marks): the run loop sends them.
+    /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
-    /// The reply chip in the prompt: the thread the next message joins (see [`inbox::ReplyChip`]).
-    reply: Option<inbox::ReplyChip>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
@@ -248,6 +254,8 @@ pub struct App {
     /// Set by a restart check (see [`UiRequest::RestartCheck`]) and taken by the UI loop: `true` stops reading the
     /// terminal keys, `false` reads them again.
     input_pause: Option<bool>,
+    /// The prompt's draft the restart that started this build carried (see [`RESTART_DRAFT_ENV`]), shown once at the start.
+    restart_draft: Option<String>,
 }
 
 impl App {
@@ -270,7 +278,6 @@ impl App {
             draw_clock: None,
             dialogs: VecDeque::new(),
             outbox: Vec::new(),
-            reply: None,
             overlay: None,
             overlay_fade: overlay::OverlayFade::default(),
             running: false,
@@ -325,6 +332,7 @@ impl App {
             find_area: Rect::default(),
             handover: None,
             input_pause: None,
+            restart_draft: None,
         }
     }
 
@@ -438,6 +446,14 @@ impl App {
     /// The prompt editor (to load or save its history).
     pub fn editor_mut(&mut self) -> &mut Editor {
         &mut self.editor
+    }
+
+    /// The prompt starts with `draft`: the text a restart carried into this build (see [`RESTART_DRAFT_ENV`]). Empty means
+    /// none.
+    #[must_use]
+    pub fn with_restart_draft(mut self, draft: Option<String>) -> Self {
+        self.restart_draft = draft.filter(|draft| !draft.is_empty());
+        self
     }
 
     /// The folder the user's themes are in: the Settings tab's Theme row lists and previews them from there.

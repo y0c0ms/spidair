@@ -33,8 +33,8 @@ pub enum ViewIcon {
     Logs,
     /// Everything running in the session: background jobs and subagent runs (the Jobs tab).
     Jobs,
-    /// What the agent asked, answered and reported: answers, questions and progress (the Inbox tab).
-    Inbox,
+    /// The cards of the repository by state, and the session's open questions (the Board tab).
+    Board,
     /// Health of a set of servers, such as a cluster's nodes and alerts (an extension tab).
     Server,
     /// The settings of the harness and of the session (the Settings tab, always the last one).
@@ -101,7 +101,7 @@ pub const ALL: [ViewIcon; 14] = [
     ViewIcon::Usage,
     ViewIcon::Logs,
     ViewIcon::Jobs,
-    ViewIcon::Inbox,
+    ViewIcon::Board,
     ViewIcon::Server,
     ViewIcon::Settings,
 ];
@@ -123,7 +123,7 @@ fn nerd(icon: ViewIcon) -> &'static str {
         ViewIcon::Usage => "\u{F0128}",    // nf-md-chart_bar
         ViewIcon::Logs => "\u{F021A}",     // nf-md-text_box
         ViewIcon::Jobs => "\u{F018D}",     // nf-md-console
-        ViewIcon::Inbox => "\u{F01EE}",    // nf-md-email
+        ViewIcon::Board => "\u{F0A1D}",    // nf-md-view_dashboard
         ViewIcon::Server => "\u{F048B}",   // nf-md-server
         ViewIcon::Settings => "\u{F0493}", // nf-md-cog
     }
@@ -144,7 +144,7 @@ fn initial(icon: ViewIcon) -> &'static str {
         ViewIcon::Usage => "U",
         ViewIcon::Logs => "L",
         ViewIcon::Jobs => "J",
-        ViewIcon::Inbox => "I",
+        ViewIcon::Board => "K",
         ViewIcon::Server => "S",
         // Settings takes C: Server has the S.
         ViewIcon::Settings => "C",
