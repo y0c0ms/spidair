@@ -2,9 +2,9 @@
 //! read through a terminal parser (`vt100`), so the tests see what a user sees: the footer, the streamed reply, the
 //! tool card, the abort label. Keys are bytes written to the pty; the mock records the requests the agent sends.
 //!
-//! Unix only (pseudo-terminals). Each test has its own temp dirs; the child's environment has no credentials of the
+//! Unix (pseudo-terminals) and Windows (`ConPTY`). Each test has its own temp dirs; the child's environment has no credentials of the
 //! operator: the mock's models.json carries a dummy key, as the other e2e tests do.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
 use crate::support::IsolateState;
@@ -26,14 +26,16 @@ pub(crate) const COLS: u16 = 120;
 pub(crate) const ROWS: u16 = 36;
 /// How long any single step may take before the test fails.
 pub(crate) const WAIT: Duration = Duration::from_secs(15);
+/// The gap between typed text and the Enter that submits it (longer than a Windows console's paste window).
+pub(crate) const ENTER_GAP: Duration = Duration::from_millis(150);
 /// How often the screen is read while waiting.
-const POLL: Duration = Duration::from_millis(20);
+pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// The built-in Anthropic model the footer shows.
 pub(crate) const MODEL: &str = "claude-sonnet-4-5";
 /// A second model of the same provider, refused for subagents by [`Harness::refuse_one_model`].
 const REFUSED: &str = "claude-haiku-4-5";
 /// The branch of the temp repository the footer shows.
-const BRANCH: &str = "pty-test";
+pub(crate) const BRANCH: &str = "pty-test";
 /// Not a secret: the mock does not check it.
 const DUMMY_KEY: &str = "mock-key-not-a-secret";
 pub(crate) const ESC: &[u8] = b"\x1b";
@@ -72,7 +74,7 @@ impl Harness {
         for dir in [&home, &agent, &cwd] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let cwd = cwd.canonicalize().unwrap();
+        let cwd = canonical(&cwd);
         let models = json!({"providers": {"anthropic": {"baseUrl": mock.base_url(), "apiKey": DUMMY_KEY,
             "modelOverrides": {MODEL: {"subagent": true}}}}});
         std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
@@ -230,8 +232,18 @@ pub(crate) fn spawn_program(
     cmd.cwd(cwd);
     cmd.env("HOME", home);
     cmd.isolate_state(home);
+    if cfg!(windows) {
+        // The engine's home is the profile and the app data dirs on Windows (as `windows_conpty` sets them).
+        for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            cmd.env(var, home);
+        }
+    }
     cmd.env("SPIDAIR_AGENT_DIR", agent);
     cmd.env("TERM", "xterm-256color");
+    if cfg!(windows) {
+        // The engine's input trace (the key records it read) goes to spidair.log, which a failing wait shows.
+        cmd.env("SPIDAIR_INPUT_TRACE", "1");
+    }
     // The boot animation is for people at a terminal; these tests script the first screen.
     cmd.env("SPIDAIR_BOOT", "0");
     for var in [
@@ -276,12 +288,23 @@ pub(crate) fn spawn_program(
         master: pair.master,
         screen,
         raw,
+        log: agent.join("spidair.log"),
     }
 }
 
 /// The built `spidair` binary the pty tests run (nextest's copy, else cargo's).
 pub(crate) fn binary() -> String {
     std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned())
+}
+
+/// The canonical form of `dir`. On Windows `canonicalize` gives the verbatim form (`\\?\C:\...`), which the engine does not
+/// print, so a test that looks for its working dir on the screen gets the plain form.
+fn canonical(dir: &Path) -> PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    match canonical.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+        Some(plain) if cfg!(windows) => PathBuf::from(plain),
+        _ => canonical,
+    }
 }
 
 /// `git init` on [`BRANCH`] with one commit (an unborn branch has no name to show). The git environment of the test
@@ -321,9 +344,16 @@ pub(crate) struct Term {
     /// Every byte the app wrote, in order (the screen parser drops what it does not draw: an OSC 52 copy, the
     /// keyboard flags), so a test can read a sequence the screen does not show.
     raw: Arc<Mutex<Vec<u8>>>,
+    /// The engine's log in its agent dir (`spidair.log`): a failing wait shows it, with the input the engine read.
+    log: PathBuf,
 }
 
 impl Term {
+    /// The engine's log so far (empty before it writes one).
+    pub(crate) fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
     pub(crate) fn screen(&self) -> String {
         let parser = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
         parser.screen().contents()
@@ -387,6 +417,9 @@ impl Term {
     /// Types `text` and presses Enter.
     pub(crate) fn type_line(&mut self, text: &str) {
         self.send(text.as_bytes());
+        // Enter comes after the text has been read: sent with it, a Windows console reads both as one paste (its paste window
+        // is 100 ms), and the line is not submitted.
+        thread::sleep(ENTER_GAP);
         self.send(ENTER);
     }
 
@@ -418,7 +451,8 @@ impl Term {
             }
             assert!(
                 Instant::now() < deadline,
-                "{text:?} not on the screen within {WAIT:?}:\n{screen}"
+                "{text:?} not on the screen within {WAIT:?}:\n{screen}\nspidair.log:\n{}",
+                self.log_text()
             );
             thread::sleep(POLL);
         }

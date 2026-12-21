@@ -1,0 +1,365 @@
+//! The helper's wire format (design 4.2): one JSON object per line. Commands come from the TUI on stdin, events go to the
+//! TUI on stdout. The tag key is `cmd` for commands and `ev` for events (the design does not name it).
+//! P2: the types, the encode and decode functions. `rig_suspend` is a rig-only command (a device lost mid-playback).
+
+use serde::{Deserialize, Serialize};
+
+/// The `open` command. The rig-only fields are read only when the helper runs with `--rig`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Open {
+    /// Capture device, or null for the default.
+    pub device_in: Option<String>,
+    /// Playback device, or null for the default.
+    pub device_out: Option<String>,
+    /// `open_mic` or `push_to_talk`.
+    pub mode: String,
+    /// Silence that ends an utterance (default 1000).
+    pub silence_ms: u32,
+    /// Rig only: the WAV file read as the capture input (VM-170).
+    pub mic_file: Option<String>,
+    /// Rig only: the name of the null sink that playback goes to (VM-171).
+    pub sink: Option<String>,
+    /// Rig only: how the reference reaches the canceller. `aux` is linked (the spike's AUX0/AUX1 on a pro-audio
+    /// device); `stereo` is the unlinked case of the spike (FL/FR, no link, silent reference; F1, VM-173).
+    pub reference_map: Option<String>,
+    /// Rig only: start the reference sink SUSPENDED, as the spike's sink went (F2).
+    pub rig_suspend_sink: Option<bool>,
+    /// Rig only: the folder where `play` finds `<pcm_ref>.pcm` (raw s16 little-endian, 24 kHz).
+    pub rig_pcm_dir: Option<String>,
+    /// The speech-to-text endpoint (`voice.sttUrl`, design 13). Checked by a connection at open: a refused connection is
+    /// an `error` of kind `stt_down` (F13). Nothing is sent to it.
+    pub stt_url: Option<String>,
+    /// The text-to-speech endpoint (`voice.ttsUrl`). Checked by a connection at open: a refused connection is an `error`
+    /// of kind `tts_down` (F12). Nothing is sent to it.
+    pub tts_url: Option<String>,
+}
+
+/// A command from the TUI to the helper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// Start capture and playback.
+    Open(Open),
+    /// Play the reference probe through the canceller and report ERLE.
+    Probe {
+        /// Length of the probe tone in milliseconds (1500 in the design).
+        tone_ms: u32,
+    },
+    /// Play one sentence of generation `gen` (the wire field is `gen`). `u64::MAX` is not a generation: it is refused
+    /// with an error of kind `reserved_generation`.
+    Play {
+        /// The generation id (`gen` on the wire).
+        #[serde(rename = "gen")]
+        generation: u64,
+        /// The stream id of the PCM (s16, 24 kHz).
+        pcm_ref: String,
+    },
+    /// Stop generation `gen` and drop its queue. `u64::MAX` is not a generation: it is refused with an error of kind
+    /// `reserved_generation`, and nothing is dropped.
+    Stop {
+        /// The generation id (`gen` on the wire).
+        #[serde(rename = "gen")]
+        generation: u64,
+    },
+    /// Half-duplex gate on or off.
+    Gate {
+        /// Whether the gate is on.
+        on: bool,
+    },
+    /// Push-to-talk key state.
+    Ptt {
+        /// Whether the key is down.
+        down: bool,
+    },
+    /// Mic muted (no frames forwarded).
+    Mute {
+        /// Whether the mic is muted.
+        on: bool,
+    },
+    /// Rig only: the reference sink is lost now (SUSPENDED). Playing sentences stop with `device_lost` (the race tests).
+    RigSuspend,
+    /// Unload the canceller, release the devices and exit.
+    Close,
+}
+
+/// An event from the helper to the TUI. Never carries transcript text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum Event {
+    /// After `open`, and again after each probe (only a probe changes the canceller state): the canceller state and the
+    /// reference state.
+    Ready {
+        /// `ok` (the last probe reached 20 dB), `missing` (no probe has run) or `failed` (the last probe did not).
+        aec: String,
+        /// The reference sink state (`running` when healthy).
+        reference_state: String,
+    },
+    /// The ERLE check.
+    ProbeResult {
+        /// The echo return loss enhancement in dB (pass at 20 or more).
+        erle_db: f64,
+        /// The reference sink state at the probe.
+        reference_state: String,
+    },
+    /// Voiced audio, at least 150 ms sustained.
+    SpeechStart {
+        /// Time of the start, in milliseconds from `open`.
+        t_ms: u64,
+    },
+    /// End of an utterance; `t_ms` is the decision time.
+    SpeechEnd {
+        /// Decision time in milliseconds from `open`.
+        t_ms: u64,
+        /// Milliseconds of voiced audio in the utterance.
+        voiced_ms: u64,
+        /// Milliseconds of the utterance with its trailing silence removed.
+        audio_ms: u64,
+    },
+    /// 250 ms of voiced audio that does not match the agent's recent speech.
+    BargeConfirm {
+        /// Decision time in milliseconds from `open`.
+        t_ms: u64,
+        /// Onset of the voiced audio in milliseconds from `open`.
+        onset_ms: u64,
+        /// How the echo was handled (`aec` for the canceller path).
+        echo_mode: String,
+    },
+    /// Playback of a generation finished or stopped (the wire field is `gen`).
+    Played {
+        /// The generation id (`gen` on the wire).
+        #[serde(rename = "gen")]
+        generation: u64,
+        /// Time of the end in milliseconds from `open`.
+        t_ms: u64,
+        /// `done`, `stopped` or `device_lost`.
+        reason: String,
+    },
+    /// A device changed: `lost`, `fallback` or `restored`.
+    Device {
+        /// The change: `lost`, `fallback` or `restored`.
+        event: String,
+        /// The device name.
+        name: String,
+    },
+    /// A fault of the helper itself (no transcript text).
+    Error {
+        /// The fault class.
+        kind: String,
+        /// A short detail (no transcript text).
+        detail: String,
+    },
+}
+
+/// Encodes one command as a JSON line, with its trailing newline.
+#[must_use]
+pub fn command_line(command: &Command) -> String {
+    line_of(command)
+}
+
+/// Encodes one event as a JSON line, with its trailing newline.
+#[must_use]
+pub fn event_line(event: &Event) -> String {
+    line_of(event)
+}
+
+fn line_of<T: Serialize>(value: &T) -> String {
+    let mut line = serde_json::to_string(value).unwrap_or_else(|_| String::from("{}"));
+    line.push('\n');
+    line
+}
+
+/// Decodes one command line (without its newline).
+///
+/// # Errors
+/// When the line is not a known command. The error names the problem, never the content.
+pub fn decode_command(line: &str) -> Result<Command, String> {
+    serde_json::from_str(line.trim_end()).map_err(|e| format!("protocol: {e}"))
+}
+
+/// Decodes one event line (without its newline).
+///
+/// # Errors
+/// When the line is not a known event.
+pub fn decode_event(line: &str) -> Result<Event, String> {
+    serde_json::from_str(line.trim_end()).map_err(|e| format!("protocol: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// The JSON object of an encoded line; Null when the line does not parse (the assertion then names the field).
+    fn parse(line: &str) -> Value {
+        serde_json::from_str(line.trim_end()).unwrap_or(Value::Null)
+    }
+
+    fn open_with_rig_fields() -> Open {
+        Open {
+            device_in: None,
+            device_out: None,
+            mode: "open_mic".into(),
+            silence_ms: 1000,
+            mic_file: Some("/tmp/clip.wav".into()),
+            sink: Some("voice_rig_sink".into()),
+            reference_map: None,
+            rig_suspend_sink: None,
+            rig_pcm_dir: None,
+            stt_url: None,
+            tts_url: None,
+        }
+    }
+
+    #[test]
+    fn protocol_open_encodes_design_fields() {
+        let v = parse(&command_line(&Command::Open(open_with_rig_fields())));
+        assert_eq!(v["cmd"], json!("open"), "open must carry cmd=open");
+        assert_eq!(v["device_in"], Value::Null, "device_in is null for the default");
+        assert_eq!(v["device_out"], Value::Null, "device_out is null for the default");
+        assert_eq!(v["mode"], json!("open_mic"));
+        assert_eq!(v["silence_ms"], json!(1000));
+        assert_eq!(v["mic_file"], json!("/tmp/clip.wav"));
+        assert_eq!(v["sink"], json!("voice_rig_sink"));
+    }
+
+    #[test]
+    fn protocol_probe_play_stop_encode_design_fields() {
+        let probe = parse(&command_line(&Command::Probe { tone_ms: 1500 }));
+        assert_eq!(probe["cmd"], json!("probe"));
+        assert_eq!(probe["tone_ms"], json!(1500));
+        let play = parse(&command_line(&Command::Play {
+            generation: 3,
+            pcm_ref: "s3".into(),
+        }));
+        assert_eq!(play["cmd"], json!("play"));
+        assert_eq!(play["gen"], json!(3));
+        assert_eq!(play["pcm_ref"], json!("s3"));
+        let stop = parse(&command_line(&Command::Stop { generation: 3 }));
+        assert_eq!(stop["cmd"], json!("stop"));
+        assert_eq!(stop["gen"], json!(3));
+    }
+
+    #[test]
+    fn protocol_gate_ptt_mute_close_encode_design_fields() {
+        let gate = parse(&command_line(&Command::Gate { on: true }));
+        assert_eq!(gate["cmd"], json!("gate"));
+        assert_eq!(gate["on"], json!(true));
+        let ptt = parse(&command_line(&Command::Ptt { down: true }));
+        assert_eq!(ptt["cmd"], json!("ptt"));
+        assert_eq!(ptt["down"], json!(true));
+        let mute = parse(&command_line(&Command::Mute { on: false }));
+        assert_eq!(mute["cmd"], json!("mute"));
+        assert_eq!(mute["on"], json!(false));
+        let close = parse(&command_line(&Command::Close));
+        assert_eq!(close["cmd"], json!("close"));
+    }
+
+    #[test]
+    fn protocol_lines_are_one_json_object_per_line() {
+        let commands = [
+            Command::Open(open_with_rig_fields()),
+            Command::Probe { tone_ms: 1500 },
+            Command::Play {
+                generation: 1,
+                pcm_ref: "s1".into(),
+            },
+            Command::Stop { generation: 1 },
+            Command::Gate { on: true },
+            Command::Ptt { down: false },
+            Command::Mute { on: true },
+            Command::Close,
+        ];
+        for command in &commands {
+            let line = command_line(command);
+            assert!(line.ends_with('\n'), "a JSON line ends with a newline: {line:?}");
+            assert_eq!(line.matches('\n').count(), 1, "exactly one newline per line: {line:?}");
+            assert!(parse(&line).is_object(), "each line is one JSON object: {line:?}");
+        }
+    }
+
+    #[test]
+    fn protocol_ready_and_probe_result_decode() {
+        let ready = decode_event(r#"{"ev":"ready","aec":"ok","reference_state":"running"}"#);
+        assert_eq!(
+            ready,
+            Ok(Event::Ready {
+                aec: "ok".into(),
+                reference_state: "running".into()
+            })
+        );
+        let probe = decode_event(r#"{"ev":"probe_result","erle_db":27.5,"reference_state":"running"}"#);
+        assert_eq!(
+            probe,
+            Ok(Event::ProbeResult {
+                erle_db: 27.5,
+                reference_state: "running".into()
+            })
+        );
+    }
+
+    #[test]
+    fn protocol_speech_and_barge_events_decode() {
+        let start = decode_event(r#"{"ev":"speech_start","t_ms":412}"#);
+        assert_eq!(start, Ok(Event::SpeechStart { t_ms: 412 }));
+        let end = decode_event(r#"{"ev":"speech_end","t_ms":2700,"voiced_ms":1200,"audio_ms":1250}"#);
+        assert_eq!(
+            end,
+            Ok(Event::SpeechEnd {
+                t_ms: 2700,
+                voiced_ms: 1200,
+                audio_ms: 1250
+            })
+        );
+        let barge = decode_event(r#"{"ev":"barge_confirm","t_ms":900,"onset_ms":650,"echo_mode":"aec"}"#);
+        assert_eq!(
+            barge,
+            Ok(Event::BargeConfirm {
+                t_ms: 900,
+                onset_ms: 650,
+                echo_mode: "aec".into()
+            })
+        );
+    }
+
+    #[test]
+    fn protocol_played_device_error_events_decode() {
+        let played = decode_event(r#"{"ev":"played","gen":3,"t_ms":5000,"reason":"done"}"#);
+        assert_eq!(
+            played,
+            Ok(Event::Played {
+                generation: 3,
+                t_ms: 5000,
+                reason: "done".into()
+            })
+        );
+        let device = decode_event(r#"{"ev":"device","event":"lost","name":"default"}"#);
+        assert_eq!(
+            device,
+            Ok(Event::Device {
+                event: "lost".into(),
+                name: "default".into()
+            })
+        );
+        let error = decode_event(r#"{"ev":"error","kind":"device","detail":"no sink"}"#);
+        assert_eq!(
+            error,
+            Ok(Event::Error {
+                kind: "device".into(),
+                detail: "no sink".into()
+            })
+        );
+    }
+
+    #[test]
+    fn protocol_decode_rejects_unknown_event() {
+        assert_eq!(
+            decode_event(r#"{"ev":"speech_start","t_ms":1}"#),
+            Ok(Event::SpeechStart { t_ms: 1 }),
+            "a known event decodes first"
+        );
+        assert!(
+            decode_event(r#"{"ev":"laugh","t_ms":1}"#).is_err(),
+            "an unknown event is refused"
+        );
+    }
+}

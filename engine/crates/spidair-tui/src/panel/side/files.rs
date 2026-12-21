@@ -22,7 +22,10 @@
 //! `ctrl+l` types a path, `~` is home, `\` the root, `.` the session folder. The wheel scrolls 3 rows.
 //!
 //! While the search field has the focus it has every key: typed text is the query, `tab` flips `Names`/`Contents`,
-//! the arrows move through the results, `enter` opens the selected one, `esc` gives the keys back (the query stays).
+//! the arrows move through the results, `enter` opens the selected one (a result still on its way — the project index
+//! read or the streamed search has not answered — is opened when it arrives), `esc` gives the keys back (the query
+//! stays). A paste fills the query; a line end at its end opens the selected result, so a Windows console that reads
+//! a typed line and its Enter as one paste does what the keys do.
 //!
 //! **Nothing here blocks the draw.** The folder read ([`crate::panel::files::walk::read`]), the project index
 //! ([`crate::panel::files::fuzzy::spawn`]) and every contents search run on threads and come back over channels the view
@@ -62,6 +65,9 @@ const DRAIN_MAX: usize = 256;
 const LOADING_POLL: Duration = Duration::from_millis(100);
 /// How long a project index is trusted before the search field walks the project again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long the view may stay hidden before its project index is dropped: the index is the largest thing the view keeps,
+/// and the next search walks the project again (see [`FilesView::tick`]).
+const INDEX_HIDDEN_TTL: Duration = Duration::from_mins(10);
 
 /// Where the changed files come from: git (the session's baseline of the repository) or, outside a repository, the
 /// content the edit and write calls replaced (see `changes_local`).
@@ -138,7 +144,7 @@ enum Pick {
 /// The Files view. See the [module docs](self).
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent flags: follow the selection, changed only, a folder read in flight, an index read in flight"
+    reason = "independent flags: follow the selection, changed only, a folder read in flight, an index read in flight, an Enter waiting for the search's results"
 )]
 pub struct FilesView {
     /// The session's folder: what the git scan reads, and what a typed relative path is relative to.
@@ -164,6 +170,8 @@ pub struct FilesView {
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
     pub(crate) follow: bool,
+    /// An `Enter` on the search results while they were still on their way (see [`FilesView::open`]).
+    pub(crate) open_pending: bool,
     /// The window of the last render, and how many rows it showed.
     pub(crate) window: walk::Window,
     pub(crate) page: usize,
@@ -189,6 +197,8 @@ pub struct FilesView {
     index_rx: Receiver<fuzzy::Index>,
     pub(crate) index_busy: bool,
     index_at: Option<Instant>,
+    /// When the view was last seen hidden, while it is hidden (see [`INDEX_HIDDEN_TTL`]).
+    hidden_since: Option<Instant>,
     /// The contents search's rows and its own selection.
     pub(crate) hits: Vec<search::Hit>,
     pub(crate) hit_at: usize,
@@ -278,6 +288,7 @@ impl FilesView {
             selected: 0,
             scroll: 0,
             follow: true,
+            open_pending: false,
             window: walk::Window::of(0, 1, 0),
             page: 1,
             slots: Slots::default(),
@@ -295,6 +306,7 @@ impl FilesView {
             index_rx,
             index_busy: false,
             index_at: None,
+            hidden_since: None,
             hits: Vec::new(),
             hit_at: 0,
             hit_scroll: 0,
@@ -508,6 +520,7 @@ impl FilesView {
         self.selected = 0;
         self.scroll = 0;
         self.follow = true;
+        self.open_pending = false;
         self.error = None;
         self.focus = Focus::None;
         self.menu = None;
@@ -729,9 +742,12 @@ impl FilesView {
     }
 
     /// `Enter` on the selected row: a menu's root opens, a contents hit opens its file at the line, a match opens its
-    /// file or folder, and a tree row toggles a folder, goes up on `..`, or opens the file in the edit view.
+    /// file or folder, and a tree row toggles a folder, goes up on `..`, or opens the file in the edit view. When the
+    /// list shows search results that are still being worked out (the project index read for `Names`, the streamed
+    /// search for `Contents`), there is nothing to open yet: the `Enter` is kept and the selected result is opened as
+    /// soon as it arrives (`open_pending`).
     fn open(&mut self) -> bool {
-        match self.showing() {
+        let opened = match self.showing() {
             Showing::Menu => self.open_menu_row(),
             Showing::Contents => self.open_hit(),
             Showing::Names => self.open_found(),
@@ -744,6 +760,47 @@ impl FilesView {
                 }
                 None => false,
             },
+        };
+        self.open_pending =
+            !opened && matches!(self.showing(), Showing::Names | Showing::Contents) && self.results_waiting();
+        opened
+    }
+
+    /// Whether the search's results are still on their way: the project index is being read (`Names`) or the streamed
+    /// search is running (`Contents`).
+    fn results_waiting(&self) -> bool {
+        match self.showing() {
+            Showing::Names => self.index_busy,
+            Showing::Contents => self.live.as_ref().is_some_and(search::Running::running),
+            Showing::Tree | Showing::Menu => false,
+        }
+    }
+
+    /// An `Enter` remembered while the search's results were still coming: opens the selected result now that they are
+    /// in (giving the list the keys if the field had them), or forgets it when the search has answered without one.
+    fn flush_open(&mut self) {
+        if !self.open_pending {
+            return;
+        }
+        match self.showing() {
+            Showing::Names if self.found.is_empty() => {
+                if !self.index_busy {
+                    self.open_pending = false;
+                }
+            }
+            Showing::Contents if self.hits.is_empty() => {
+                if !self.results_waiting() {
+                    self.open_pending = false;
+                }
+            }
+            Showing::Names | Showing::Contents => {
+                let opened = self.open();
+                self.open_pending = false;
+                if opened && self.focus == Focus::Search {
+                    self.focus = Focus::None;
+                }
+            }
+            Showing::Tree | Showing::Menu => self.open_pending = false,
         }
     }
 
@@ -1023,11 +1080,13 @@ impl FilesView {
         self.index_busy = false;
         self.index_at = Some(Instant::now());
         self.refind();
+        self.flush_open();
         true
     }
 
     /// `ctrl+l`: the breadcrumb becomes a path field, opened on the folder shown.
     fn start_path(&mut self) -> bool {
+        self.open_pending = false;
         self.focus = Focus::Path;
         self.edit = Edit::new(short_path(&self.dir));
         self.error = None;
@@ -1046,17 +1105,37 @@ impl FilesView {
 
     /// Advances the view to `now`, drawn or not: takes what the workers sent, so a listing that arrived with the column
     /// collapsed ends the loading state (the rail's shimmer under the Files icon stayed until a click drew the view).
-    /// True when the loading state changed, so the rail is drawn again.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    /// True when the loading state changed, so the rail is drawn again. `shown` says whether the column draws the view
+    /// now; a view hidden for [`INDEX_HIDDEN_TTL`] drops its project index.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
         let was = self.loading;
         self.pump(now);
+        self.drop_index_when_hidden(now, shown);
         was != self.loading
     }
 
-    /// When the view next needs a [`FilesView::tick`]: soon while a folder read is in flight, `None` otherwise.
+    /// Drops the project index once the view has been hidden for [`INDEX_HIDDEN_TTL`]. A shown view forgets the time it
+    /// was hidden at.
+    fn drop_index_when_hidden(&mut self, now: Instant, shown: bool) {
+        if shown {
+            self.hidden_since = None;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= INDEX_HIDDEN_TTL && !self.index.entries.is_empty() {
+            self.index = fuzzy::Index::default();
+            self.index_at = None;
+        }
+    }
+
+    /// When the view next needs a [`FilesView::tick`]: soon while a folder read is in flight, and when a hidden view's
+    /// index is due to be dropped; `None` otherwise.
     #[must_use]
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.loading.then(|| now + LOADING_POLL)
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        let loading = self.loading.then(|| now + LOADING_POLL);
+        let dropped = (!shown && !self.index.entries.is_empty())
+            .then(|| (self.hidden_since.unwrap_or(now) + INDEX_HIDDEN_TTL).max(now));
+        [loading, dropped].into_iter().flatten().min()
     }
 
     /// Takes what the workers sent since the last frame. Called first by [`SideView::render`] and
@@ -1197,7 +1276,17 @@ impl SideView for FilesView {
 
     /// The panel's focus left: the search field gives the keys up with it (its query stays).
     fn lost_focus(&mut self) {
+        self.open_pending = false;
         self.focus = Focus::None;
+    }
+
+    /// A paste while the search field has the keys: the text goes into the query, and a line end at its end is the
+    /// `Enter` that opens the selected result (see [`FilesView::paste_search`]).
+    fn on_paste(&mut self, text: &str) -> bool {
+        if self.focus != Focus::Search {
+            return false;
+        }
+        self.paste_search(text)
     }
 
     fn slash_filters(&self) -> bool {

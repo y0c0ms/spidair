@@ -1210,7 +1210,8 @@ impl Session {
 /// torn one. Where the file system refuses hard links (FAT, some network mounts), the file is created under its name and
 /// synced instead, which a cut can leave torn: that is the fallback only. A file already at `path` is an error.
 pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = temp_path(path);
+    // Each writer has its own temp name: a shared one let a writer hard-link another's bytes under the name and return Ok.
+    let temp = spidair_types::temp_beside(path);
     let _ = fs::remove_file(&temp);
     // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
     // with access denied) is an error, never a file made under the name.
@@ -2755,5 +2756,69 @@ mod tests {
         let before = calls;
         report_load(1);
         assert_eq!(seen.borrow().0, before, "no observer is set after the call");
+    }
+
+    /// Writes `bytes` to a new `path` with the unlocked shape: one temp name for every writer, removed and rewritten by each.
+    fn unlocked_write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let temp = temp_path(path);
+        let _ = fs::remove_file(&temp);
+        fs::write(&temp, bytes)?;
+        let linked = fs::hard_link(&temp, path);
+        let _ = fs::remove_file(&temp);
+        linked
+    }
+
+    /// One of the racing writers of `first_writes_race`: its own bytes, written after the barrier.
+    fn write_as_writer(
+        write: fn(&Path, &[u8]) -> std::io::Result<()>,
+        path: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+    ) -> (usize, std::io::Result<()>) {
+        let bytes = format!("writer {i}\n").into_bytes();
+        barrier.wait();
+        (i, write(path, &bytes))
+    }
+
+    /// Four threads create one new file at once, each with its own bytes, `rounds` times. Every round must have one Ok
+    /// writer, and the file must hold exactly the bytes of that writer. Returns the first round that breaks that.
+    fn first_writes_race(write: fn(&Path, &[u8]) -> std::io::Result<()>, rounds: usize) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..rounds {
+            let path = dir.path().join(format!("round{round}.jsonl"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut writers = Vec::new();
+            for i in 0..4 {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                writers.push(std::thread::spawn(move || write_as_writer(write, &path, i, &barrier)));
+            }
+            let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+            let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| *i).collect();
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            if winners.len() != 1 || held != format!("writer {}\n", winners[0]) {
+                return Some(format!("round {round}: winners {winners:?}, file holds {held:?}"));
+            }
+        }
+        None
+    }
+
+    /// Four threads that create one new session file at once: one of them creates it, the others are refused, and the
+    /// file holds the bytes of the one that was created.
+    #[test]
+    fn four_first_writes_of_one_session_path_keep_the_winners_bytes() {
+        assert_eq!(first_writes_race(write_new_file, 200), None);
+    }
+
+    /// The unlocked shape (one temp name for every writer) is found by the same race: a writer returns Ok with another
+    /// writer's bytes under its name.
+    #[test]
+    #[should_panic(expected = "the race found the unlocked shape")]
+    fn the_unlocked_temp_name_of_first_writes_is_found_by_the_race() {
+        let found = first_writes_race(unlocked_write_new_file, 200);
+        assert!(
+            found.is_none(),
+            "the race found the unlocked shape: {}",
+            found.unwrap_or_default()
+        );
     }
 }

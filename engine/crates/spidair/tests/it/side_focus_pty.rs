@@ -7,7 +7,7 @@
 //!
 //! No provider is available in a test, so the session is made to exist with the Anthropic mock (one finished turn) and
 //! everything after that is raw bytes: `/edit`, clicks, drags and keys, as the operator does them.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -94,7 +94,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
 }
 
 /// `(column, row)` of the first screen cell holding `glyph`.
-fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
+pub(crate) fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
     for (row, line) in screen.lines().enumerate() {
         if let Some(byte) = line.find(glyph) {
             let column = line[..byte].chars().count();
@@ -157,7 +157,7 @@ fn right_of(screen: &str, column: u16) -> String {
         .join("\n")
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args([
             "-c",
@@ -178,7 +178,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 }
 
 /// The Browser tab is opt-in (`panel.browserTab`, off by default): these tests click it, so the agent dir turns it on.
-fn browser_tab_on(h: &Harness) {
+pub(crate) fn browser_tab_on(h: &Harness) {
     let settings =
         serde_json::json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "panel": {"browserTab": true}});
     std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();

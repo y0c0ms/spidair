@@ -127,3 +127,57 @@ fn a_saved_tab_that_no_view_has_is_not_shown() {
     let app = App::new(Theme::default()).with_side_layout(false, Some("gone".to_owned()), Box::new(|_, _| {}));
     assert_eq!(app.side.current_id(), Some("agents"));
 }
+
+/// A view that opens `.pdf` files and records the image mode and capabilities it is given (the PDF pack's view).
+struct PdfLike {
+    got: std::sync::Arc<std::sync::Mutex<Option<(crate::panel::image::ImageMode, crate::panel::image::Caps)>>>,
+}
+
+impl SideView for PdfLike {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+    fn title(&self) -> &'static str {
+        "PDF"
+    }
+    fn icon(&self) -> ViewIcon {
+        ViewIcon::Server
+    }
+    fn accepts(&self, path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|e| e == "pdf")
+    }
+    fn set_image_caps(&mut self, mode: crate::panel::image::ImageMode, caps: crate::panel::image::Caps) {
+        *self.got.lock().unwrap() = Some((mode, caps));
+    }
+    fn render(&mut self, _area: ratatui::layout::Rect, _buf: &mut ratatui::buffer::Buffer, _cx: &RenderCtx<'_>) {}
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn a_file_opened_in_an_extension_tab_gets_the_terminals_image_caps() {
+    // Before: the probe's capabilities reached only Diagrams, the Git graph and the browser, so the PDF pack's view kept
+    // its blank default and drew every page as the `[image]` placeholder.
+    let caps = crate::panel::image::Caps {
+        kitty: true,
+        sixel: false,
+        color: true,
+        truecolor: true,
+    };
+    let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut app = App::new(Theme::default()).with_browser_caps(caps);
+    app.side.register(Box::new(PdfLike { got: got.clone() }));
+    *got.lock().unwrap() = None;
+    app.open_tab_file(std::path::Path::new("/tmp/report.pdf"), Instant::now());
+    let (mode, given) = got
+        .lock()
+        .unwrap()
+        .expect("the view was given capabilities when its file opened");
+    assert_eq!(given, caps);
+    assert_ne!(mode, crate::panel::image::ImageMode::Off);
+    assert_eq!(app.side.current_id(), Some("pdf"));
+}
