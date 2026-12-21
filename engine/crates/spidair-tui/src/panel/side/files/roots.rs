@@ -2,9 +2,10 @@
 //!
 //! The order is fixed: the session folder first, then the repository root (when it is not the session folder), the
 //! worktrees of the repository, the home folder, the filesystem root (on Windows one per drive detected at start),
-//! the pinned folders of the settings in the order the operator set, and the roots an extension adds. A folder that is
-//! not there is left out. A name two roots share gets its parent in front (`spidair/engine` next to
-//! `wt-midconvo/engine`). More than [`WORKTREE_GROUP_OVER`] worktrees are one [`Item::Worktrees`] button rather than
+//! the pinned folders of the settings in the order the operator set, the roots an extension adds, and last the view
+//! root (the folder Shift+Enter set, see the Files tab). A folder that is not there is left out. A pinned folder is
+//! listed even when another root already shows its folder (the pin is what the operator asked for). A name two roots
+//! share gets its parent in front (`spidair/engine` next to `wt-midconvo/engine`). More than [`WORKTREE_GROUP_OVER`] worktrees are one [`Item::Worktrees`] button rather than
 //! one each.
 //!
 //! The model is pure: [`build`] and [`items`] take what the view read from the disk ([`Sources`]) and return the list,
@@ -33,6 +34,8 @@ pub enum Kind {
     Pin,
     /// A folder an extension added.
     Extension,
+    /// The view root: the folder Shift+Enter made the root of the Files tab's view (not a pin).
+    View,
 }
 
 /// One root: its kind, its folder and the label its button shows.
@@ -81,6 +84,8 @@ pub struct Sources<'a> {
     pub pins: &'a [PathBuf],
     /// The roots extensions added.
     pub extensions: &'a [ExtensionRoot],
+    /// The view root, when Shift+Enter set one.
+    pub view: Option<&'a Path>,
 }
 
 /// The roots, in the on-screen order, each folder once (the first place it appears wins) and only the folders that
@@ -107,13 +112,18 @@ pub fn build(src: &Sources<'_>) -> Vec<Root> {
     for extension in src.extensions {
         add(&mut roots, Kind::Extension, &extension.path, extension.label.clone());
     }
+    if let Some(view) = src.view {
+        add(&mut roots, Kind::View, view, folder_name(view));
+    }
     disambiguate(&mut roots);
     roots
 }
 
-/// Appends a root for `path` when it is a folder that is not listed yet.
+/// Appends a root for `path` when it is a folder that is not listed yet. A pin is listed unless another pin has the
+/// folder; any other root is left out when a root already has it.
 fn add(roots: &mut Vec<Root>, kind: Kind, path: &Path, label: String) {
-    if !path.is_dir() || roots.iter().any(|root| root.path == path) {
+    let listed = |root: &&Root| root.path == path && (kind != Kind::Pin || root.kind == Kind::Pin);
+    if !path.is_dir() || roots.iter().any(|root| listed(&root)) {
         return;
     }
     roots.push(Root {
@@ -146,8 +156,20 @@ pub(crate) fn filesystem_label(path: &Path) -> String {
 fn disambiguate(roots: &mut [Root]) {
     let labels: Vec<String> = roots.iter().map(|root| root.label.clone()).collect();
     for root in roots.iter_mut().filter(|root| {
-        matches!(root.kind, Kind::Repo | Kind::Worktree | Kind::Pin)
+        matches!(root.kind, Kind::Repo | Kind::Worktree | Kind::Pin | Kind::View)
             && labels.iter().filter(|l| **l == root.label).count() > 1
+    }) {
+        if let Some(parent) = root.path.parent().and_then(Path::file_name) {
+            root.label = format!("{}/{}", parent.to_string_lossy(), root.label);
+        }
+    }
+    // Every other root kind sharing a name gets its parent in front by the same rule (second pass so a name two roots
+    // share never hides one of them).
+    for root in roots.iter_mut().filter(|root| {
+        matches!(
+            root.kind,
+            Kind::Session | Kind::Home | Kind::Filesystem | Kind::Extension
+        ) && labels.iter().filter(|l| **l == root.label).count() > 1
     }) {
         if let Some(parent) = root.path.parent().and_then(Path::file_name) {
             root.label = format!("{}/{}", parent.to_string_lossy(), root.label);
@@ -252,6 +274,7 @@ mod tests {
                 label: "dash".to_owned(),
                 path: ext,
             }],
+            view: None,
         });
         let kinds: Vec<Kind> = roots.iter().map(|r| r.kind).collect();
         assert_eq!(
@@ -288,13 +311,33 @@ mod tests {
             filesystem: &[],
             pins: &[session.clone(), gone.clone()],
             extensions: &[],
+            view: None,
         });
         assert_eq!(
-            roots.len(),
-            1,
-            "the repository is the session folder, the worktree is missing, the pin repeats it"
+            roots.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [Kind::Session, Kind::Pin],
+            "the repository is the session folder (listed once), the worktree is missing, the pin of the session folder is listed"
         );
-        assert_eq!(roots[0].kind, Kind::Session);
+    }
+
+    #[test]
+    fn a_pin_of_a_folder_another_root_shows_is_listed_and_a_view_root_comes_last() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session = dir(tmp.path(), "s");
+        let other = dir(tmp.path(), "o");
+        let roots = build(&Sources {
+            session: &session,
+            repo: None,
+            worktrees: &[],
+            home: None,
+            filesystem: &[],
+            pins: std::slice::from_ref(&session),
+            extensions: &[],
+            view: Some(other.as_path()),
+        });
+        let kinds: Vec<Kind> = roots.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [Kind::Session, Kind::Pin, Kind::View]);
+        assert_eq!(roots[2].label, "o");
     }
 
     #[test]
@@ -311,6 +354,7 @@ mod tests {
             filesystem: &[],
             pins: &[],
             extensions: &[],
+            view: None,
         });
         let labels: Vec<&str> = roots.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["session", "spidair/engine", "wt-midconvo/engine"]);

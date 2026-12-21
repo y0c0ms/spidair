@@ -76,7 +76,7 @@ impl FilesView {
     /// A press on the act row: `↵ open` opens the selected row, `@ attach` attaches the selected file.
     fn click_act(&mut self, x: u16) -> bool {
         match self.bars.act_at(x) {
-            Some(Act::Open) => self.open(),
+            Some(Act::Open) => self.open() || self.open_pending,
             Some(Act::Attach) => self.attach(),
             None => false,
         }

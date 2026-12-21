@@ -30,7 +30,7 @@ const ROOT_OR_HOME: &str = "rm.recursive-force-root-or-home";
 /// A secret rule refuses the attempts of one call below this count, and asks from it on.
 const SECRET_ASKS_FROM: u32 = 3;
 
-/// Files a question nobody can answer (away mode) into the session's Inbox. A failure to file is logged; the call is
+/// Files a question nobody can answer (away mode) into the session's inbox (the Board's Needs you). A failure to file is logged; the call is
 /// refused either way.
 pub type InboxSink = Arc<dyn Fn(String) -> spidair_types::Result<()> + Send + Sync>;
 

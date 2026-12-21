@@ -158,6 +158,17 @@ pub fn from_file(path: &Path) -> Settings {
 }
 
 impl Settings {
+    /// The `subagents` namespace of the checkout's `config/spidair.config.json`: what a release install uses when there is
+    /// no config file above its binary and no user file (`~/.local/lib/spidair` has no `config/`). Flat mode, a depth
+    /// limit of 3 and 100 runs at once; the rest is the default. `shipped_settings_are_the_checkouts` reads the file.
+    pub fn shipped() -> Settings {
+        Settings {
+            max_depth: 3,
+            max_active_runs: 100,
+            ..Settings::default()
+        }
+    }
+
     /// Which subagent tools a process at spawn depth `depth` offers, as `(subagent, contact_supervisor)`: `subagent`
     /// below the depth limit (a process at the limit cannot spawn), `contact_supervisor` in any child.
     pub fn offered(&self, depth: u32) -> (bool, bool) {
@@ -332,6 +343,18 @@ impl Budget {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `Settings::shipped` is the checkout's `subagents` namespace (the file the engine reads there), so a release install
+    /// runs what a checkout runs. Skipped where the repository is not beside the engine.
+    #[test]
+    fn shipped_settings_are_the_checkouts() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/spidair.config.json");
+        if !file.is_file() {
+            return;
+        }
+        let namespace = from_file(&file);
+        assert_eq!(Settings::shipped(), namespace);
+    }
 
     #[test]
     fn from_json_reads_good_values() {

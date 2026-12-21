@@ -53,6 +53,8 @@ jobs:
           workspaces: engine
       - name: gate.sh race (SPIDAIR_RACE_SCHEDULES 20000)
         working-directory: engine
+        env:
+          SPIDAIR_RACE_SCHEDULES: "20000"
         run: tools/gate.sh race
 
   gate-full:
@@ -166,7 +168,7 @@ jobs:
         with:
           workspaces: engine/fuzz
       # The corpus grows from night to night: the newest saved corpus of this target is restored, the run's corpus is saved.
-      - uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
