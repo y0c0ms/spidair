@@ -1,8 +1,9 @@
 ---
 source: crates/spidair-tui/tests/it/app.rs
+assertion_line: 94
 expression: "screen(&mut app, 100, 30)"
 ---
-                                                                      ░║  D Diagrams  A  D  F  +6 »
+                                                                      ░║  D D…  100%  A  D  F  +6 »
  ╭─ • bash  $ cargo nextest run ─────────────────────────────────────╮░║ ───────────────────────────
  │ Started job job-1: cargo nextest run                              │░║ [image: image/png, 70 B] ·
  ╰───────────────────────────────────────────────────────────────────╯░║

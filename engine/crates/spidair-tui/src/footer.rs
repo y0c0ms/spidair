@@ -940,6 +940,25 @@ mod tests {
     }
 
     #[test]
+    fn a_compacted_context_counts_from_its_estimate_not_the_usage_before() {
+        let mut d = FooterData::default();
+        d.add_event(&end(usage(360_000, 0, 0.0)));
+        assert_eq!(d.context_used, Some(360_000));
+        // The compaction's summary and the kept tail carry no usage: the whole context is estimated.
+        d.set_context(&[user("summary"), user("tail")]);
+        d.set_context_edited(true);
+        assert_eq!(d.context_used, Some(3), "7 and 4 characters: 2 and 1 tokens");
+        assert!(d.add_event(&AgentEvent::MessageEnd {
+            message: Box::new(user("prompt"))
+        }));
+        assert_eq!(
+            d.context_used,
+            Some(5),
+            "the prompt's 2 tokens add to the estimate, not to the 360k usage"
+        );
+    }
+
+    #[test]
     fn without_usage_the_context_is_the_whole_estimate_with_the_system_merged() {
         let mut d = FooterData::default();
         d.set_context(&[system("abcd", json!({})), user("abcde")]);

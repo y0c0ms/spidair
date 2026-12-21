@@ -25,9 +25,7 @@ use crate::child::{Child, command_for};
 use crate::model::{
     AgentDef, ChildEvent, Error, Report, Result, RunId, RunNode, RunStatus, Segment, WorktreeInfo, child_model,
 };
-use crate::settings::{
-    BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RESTARTED_ENV, RUN_ENV, Settings, SlotRequest,
-};
+use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RUN_ENV, Settings, SlotRequest};
 use crate::tree::{Registry, Scope};
 use crate::worktree;
 
@@ -277,7 +275,8 @@ pub struct Runner {
     top_level: bool,
     /// The working directory of this process, which is its session's (see [`Scope::cwd`]).
     cwd: PathBuf,
-    /// Whether this engine is a restart over its predecessor (see `RESTARTED_ENV`): its predecessor's runs are adopted.
+    /// Whether this engine is a restart over its predecessor (see [`crate::settings::restarted`]): its predecessor's runs are
+    /// adopted.
     restarted: bool,
     child_hook: Option<ChildHook>,
     inbox: Mutex<Option<InboxSink>>,
@@ -331,7 +330,7 @@ impl Runner {
             timeout,
             top_level: parent.is_none(),
             cwd,
-            restarted: std::env::var_os(RESTARTED_ENV).is_some(),
+            restarted: crate::settings::restarted(),
             parent,
             child_hook,
             inbox: Mutex::new(None),
@@ -1144,13 +1143,14 @@ impl Runner {
 /// writing a session the new engine resumes. The runs end without a status here (they are marked `ended` first, so a
 /// child's exit writes nothing): the new engine reports each one interrupted as it adopts its record (see
 /// [`Registry::adopt_after_restart`]).
-pub fn kill_children_for_restart() {
+pub fn kill_children_for_restart() -> usize {
     let runners: Vec<Arc<Runner>> = LIVE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .filter_map(Weak::upgrade)
         .collect();
+    let mut killed = 0;
     for runner in runners {
         let runs: Vec<Arc<Run>> = runner.lock().values().cloned().collect();
         for run in runs {
@@ -1161,9 +1161,11 @@ pub fn kill_children_for_restart() {
             };
             if let Some(child) = child {
                 child.kill_now();
+                killed += 1;
             }
         }
     }
+    killed
 }
 
 /// Stops every run of every runner of this process, the way the top-level process does when it exits: no child

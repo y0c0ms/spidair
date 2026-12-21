@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 978
 expression: shown
 ---
            ⠘⣇    ⢸⡇    ⣸⠃             s p i d a i r                                              ║«
@@ -10,7 +11,7 @@ expression: shown
      ⢈⡏▀▀▀▗▞▀▜██▜▌▌▛██▀▀▚▖▀▀▀⢹⡁       /hotkeys  ·  ctrl+p model  ·  esc interrupt  ·  alt+\ pane ║N
      ⢸⠁⢀⡇ ⣼ ▟▄▟▙▜██▛▟▙▟▄ ⣧ ⢸⡀⠈⡇                                                                  ║T
      ⣿ ⢸⡁▗▄▀▜ ▄▛▟██▙▜▄ ▀▀▟▖⢈⡇ ⣿       ─ Usage  no cache · /usage ─────────────────────────────── ║J
-     ⢸⡀⠈▟▀▚⣀▐▟▟▛▀▀▀▀█▙▙▌⣀▞▀▙⠁⢀⡇       no provider connected                                      ║I
+     ⢸⡀⠈▟▀▚⣀▐▟▟▛▀▀▀▀█▙▙▌⣀▞▀▙⠁⢀⡇       no provider connected                                      ║K
      ⢈⣇⡤⢿⡊⠉▚▛▐▟▙▌▌▌▌█▙▌▜▞⠉⢑⡿⢤⣸⡁                                                                  ║C
    ⠔⠚⠉⠙⣆ ⠹▖▟▀▐▌█▌▌▌▌█▌▌▀▙▗⠏ ⣰⠋⠉⠓⠢                                                                ║
        ⠈⢧⡠▟▘⢤⡀▞▜▀██▀▀▚⢀⡤▝▙⢄⡼⠁                                                                    ║

@@ -184,14 +184,6 @@ impl App {
         follow_up: bool,
         now: Instant,
     ) -> Option<AppCommand> {
-        // The reply chip's thread takes the message: the host links it and sends the text with the question.
-        if let Some(chip) = self.reply.take() {
-            self.sync_reply_chip();
-            return Some(AppCommand::ReplyThread {
-                thread: chip.thread,
-                text,
-            });
-        }
         let cfg = &self.paste_file;
         let skip = !cfg.enabled || commands::is_command_line(&text);
         let blocks = if skip {

@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/overlay_frame.rs
+assertion_line: 74
 expression: "screen(&mut app, 80, 24)"
 ---
  · job job-1 started: cargo nextest run                                        ░
