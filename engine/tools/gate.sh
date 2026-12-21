@@ -321,6 +321,7 @@ if [ "$LEVEL" = fast ]; then
   step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
   step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
   step cache_replay cargo nextest run -p spidair-agent --test it cache_replay:: --locked
+  step lazy-idle python3 tools/tab-perf.py lazy --fast  # the idle rail: wakeups and redraws (docs/engine/design/lazy-quiet.md)
   exit 0
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the
@@ -335,4 +336,5 @@ if [ "$ci_jobs" = 0 ]; then step machete  cargo machete; fi
 # Side tabs: the render bench (best of 3, release) and the idle pty check; budgets in tools/budgets.toml [perf].
 step tab-perf python3 tools/tab-perf.py gate
 [ "$LEVEL" = full ] && exit 0
+step lazy python3 tools/tab-perf.py lazy  # nightly: the idle RSS and the hidden-while-working windows
 step mutants  mutants

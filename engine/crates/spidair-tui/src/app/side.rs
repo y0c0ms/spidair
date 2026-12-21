@@ -800,17 +800,33 @@ impl App {
             self.open_tab("diagrams");
             opened = true;
         }
-        let agents = self.side.view_mut::<AgentsView>().is_some_and(|a| a.tick(now));
-        let jobs = self.side.view_mut::<JobsView>().is_some_and(|j| j.tick(now));
+        let agents_shown = self.view_shown("agents");
+        let jobs_shown = self.view_shown("jobs");
+        let agents = self
+            .side
+            .view_mut::<AgentsView>()
+            .is_some_and(|a| a.tick(now, agents_shown));
+        let jobs = self
+            .side
+            .view_mut::<JobsView>()
+            .is_some_and(|j| j.tick(now, jobs_shown));
         let shown = self.shown_tab();
         let views = self.side.tick_views(now, shown);
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
-        let notes = self.side.view_mut::<NotesView>().is_some_and(|n| n.tick(now));
+        let notes_shown = self.view_shown("notes");
+        let files_shown = self.view_shown("files");
+        let notes = self
+            .side
+            .view_mut::<NotesView>()
+            .is_some_and(|n| n.tick(now, notes_shown));
         // Files takes its workers' results here too, so a listing that lands while the column is collapsed (or on
         // another tab) ends the loading shimmer under its rail icon without a click.
-        let files = self.side.view_mut::<FilesView>().is_some_and(|f| f.tick(now));
+        let files = self
+            .side
+            .view_mut::<FilesView>()
+            .is_some_and(|f| f.tick(now, files_shown));
         let panel = self.side.tick(now);
         // A view's background result (a PDF page, its text) leaves its request for the app here, as after a key.
         self.drain_view_request(now);
@@ -855,15 +871,27 @@ impl App {
                 ("files", None),
             ];
         }
-        let agents = self.side.view::<AgentsView>().and_then(|a| a.next_deadline(now));
-        let jobs = self.side.view::<JobsView>().and_then(|j| j.next_deadline(now));
+        let agents = self
+            .side
+            .view::<AgentsView>()
+            .and_then(|a| a.next_deadline(now, self.view_shown("agents")));
+        let jobs = self
+            .side
+            .view::<JobsView>()
+            .and_then(|j| j.next_deadline(now, self.view_shown("jobs")));
         let views = self.side.views_deadline(now, self.shown_tab());
         let git = self
             .side
             .view::<GitView>()
             .and_then(|g| g.next_deadline(now, self.view_shown("git")));
-        let notes = self.side.view::<NotesView>().and_then(|n| n.next_deadline(now));
-        let files = self.side.view::<FilesView>().and_then(|f| f.next_deadline(now));
+        let notes = self
+            .side
+            .view::<NotesView>()
+            .and_then(|n| n.next_deadline(now, self.view_shown("notes")));
+        let files = self
+            .side
+            .view::<FilesView>()
+            .and_then(|f| f.next_deadline(now, self.view_shown("files")));
         [
             ("agents", agents),
             ("jobs", jobs),
@@ -1036,6 +1064,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
                 self.side.handle_mouse(m);
                 self.side_drag = DividerDrag::Body;
+                self.give_body_keys(now);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
                 self.side.handle_mouse(m);
@@ -1059,6 +1088,12 @@ impl App {
             ..m
         };
         self.side.handle_mouse(click);
+        self.give_body_keys(now);
+    }
+
+    /// The column takes the keys after a press in its body (a click, or a press the view grabs, see
+    /// [`SideView::grabs_press`]), as a click on its header does. A view's open box keeps every key, so nothing is given.
+    fn give_body_keys(&mut self, now: Instant) {
         if !self.side.modal() {
             self.side.set_focused(true);
             self.edit.blur();

@@ -24,8 +24,7 @@ fn archive_smoke_runs_the_conpty_and_console_tests_on_the_windows_zip() {
         "the ConPTY step must run only for the Windows zip:\n{step}"
     );
     assert!(
-        // 0.2.11 leaves out one restart test (docs/engine/changes/2026-12-20-release-0.2.11-win-smoke.md); the rest stays.
-        step.contains("-E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/))"),
+        step.contains("-E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/))'"),
         "the ConPTY step must select the windows_conpty and windows_console tests:\n{step}"
     );
     assert!(

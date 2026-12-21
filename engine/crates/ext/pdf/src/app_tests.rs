@@ -1,0 +1,244 @@
+//! The PDF tab through the app: mouse events and the frame's kitty writes, as the UI loop delivers them
+//! ([`App::handle_terminal`] and [`App::draw`]). The tab is registered with [`App::with_side_views`] and selected by the
+//! saved layout. Its pages are a PNG the view draws (no helper runs: see `PdfView::open_test_document`), and its images
+//! use the kitty plan.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use spidair_tui::app::App;
+use spidair_tui::panel::image::{Caps, ImageMode};
+use spidair_tui::panel::side::SideView;
+use spidair_tui::theme::Theme;
+use tempfile::TempDir;
+
+use crate::highlight;
+use crate::toolbar::Mode;
+use crate::view::PdfView;
+
+const WIDTH: u16 = 240;
+const HEIGHT: u16 = 40;
+/// Long enough for the column's slide to end.
+const SETTLE: Duration = Duration::from_secs(10);
+/// How long a page picture may take to decode on its worker thread.
+const DECODE_WAIT: Duration = Duration::from_secs(10);
+
+/// A small PNG for each page.
+fn picture() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(64, 80, image::Rgb([250, 250, 248]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("a PNG");
+    out.into_inner()
+}
+
+/// An app with the PDF tab selected and expanded, on a two-page `thesis.pdf` in `dir`. The terminal takes kitty graphics.
+fn app_with_pdf(dir: &TempDir) -> App {
+    let caps = Caps {
+        kitty: true,
+        sixel: false,
+        color: true,
+        truecolor: true,
+    };
+    let mut view = PdfView::new();
+    view.set_image_caps(ImageMode::On, caps);
+    view.open_test_document(&dir.path().join("thesis.pdf"), 2, picture());
+    let mut app = App::new(Theme::default())
+        .with_side_layout(false, Some("pdf".into()), Box::new(|_, _| {}))
+        .with_side_views(vec![Box::new(view)]);
+    // A restored expanded column is held as the rail on the empty welcome screen; the operator's own toggle (alt+\\,
+    // twice: collapse, then expand) opens it for them.
+    let now = Instant::now();
+    for _ in 0..2 {
+        let alt_backslash = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT);
+        assert_eq!(app.handle_terminal(Event::Key(alt_backslash), now), None);
+    }
+    // The tab switch slides the column in; the slide ends before the test looks at the toolbar's cells.
+    app.tick(now + SETTLE);
+    app
+}
+
+/// Draws the app into the terminal and returns its cells' symbols, row by row.
+fn draw(app: &mut App) -> Vec<Vec<String>> {
+    let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("test terminal");
+    term.draw(|frame| app.draw(frame)).expect("draw");
+    let buf = term.backend().buffer();
+    (0..HEIGHT)
+        .map(|y| (0..WIDTH).map(|x| buf[(x, y)].symbol().to_owned()).collect())
+        .collect()
+}
+
+/// The cell `(column, row)` where `needle` starts on the screen, `None` when it is not there. A cell holds one symbol,
+/// so the needle starts at a cell whose symbols, joined, begin with it.
+fn find(rows: &[Vec<String>], needle: &str) -> Option<(u16, u16)> {
+    rows.iter().enumerate().find_map(|(y, cells)| {
+        let column = (0..cells.len()).find(|&x| cells[x..].concat().starts_with(needle))?;
+        Some((u16::try_from(column).ok()?, u16::try_from(y).ok()?))
+    })
+}
+
+/// The row of the toolbar: the one with the mode labels on it.
+fn toolbar_row(rows: &[Vec<String>]) -> u16 {
+    let dump: Vec<String> = rows.iter().map(|r| r.concat()).collect();
+    find(rows, "Highlight")
+        .unwrap_or_else(|| panic!("DUMP\n{}", dump.join("\n")))
+        .1
+}
+
+/// The cell of a mode's label on the toolbar row.
+fn segment(rows: &[Vec<String>], label: &str) -> (u16, u16) {
+    let y = toolbar_row(rows);
+    let (x, _) = find(&rows[usize::from(y)..=usize::from(y)], label).expect("the mode's segment on the toolbar");
+    (x, y)
+}
+
+/// Sends one mouse event through the app, as the UI loop does, and checks it asks for no command.
+fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
+    let ev = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(app.handle_terminal(Event::Mouse(ev), Instant::now()), None);
+}
+
+/// A click (a press and a release on one cell).
+fn click(app: &mut App, cell: (u16, u16)) {
+    mouse(app, MouseEventKind::Down(MouseButton::Left), cell);
+    mouse(app, MouseEventKind::Up(MouseButton::Left), cell);
+}
+
+/// The mode of the PDF tab.
+fn mode(app: &App) -> Mode {
+    app.side().view::<PdfView>().expect("the PDF tab").mode()
+}
+
+/// Draws until the frame writes a kitty placement, and returns the kitty writes of that frame.
+fn kitty_placements(app: &mut App) -> Vec<u8> {
+    let start = Instant::now();
+    loop {
+        draw(app);
+        if let Some(bytes) = app.take_kitty_write()
+            && String::from_utf8_lossy(&bytes).contains("a=p,")
+        {
+            return bytes;
+        }
+        assert!(start.elapsed() < DECODE_WAIT, "a page placement within the decode wait");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The 1-based rows of the kitty placements in `bytes`: each placement is written at the cursor position its escape
+/// `ESC [ row ; col H` names, between `ESC 7` and `ESC 8`.
+fn placement_rows(bytes: &[u8]) -> Vec<u16> {
+    let text = String::from_utf8_lossy(bytes);
+    text.split("\x1b7")
+        .filter(|chunk| chunk.contains("a=p,"))
+        .map(|chunk| {
+            let at = chunk.find("\x1b[").expect("a cursor position before the placement");
+            let rest = &chunk[at + 2..];
+            let row = rest.split(';').next().expect("a row");
+            row.parse().expect("a numeric row")
+        })
+        .collect()
+}
+
+#[test]
+fn a_drag_in_pen_mode_with_the_mouse_draws_a_stroke() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf(&dir);
+    let rows = draw(&mut app);
+    click(&mut app, segment(&rows, "Pen"));
+    assert_eq!(mode(&app), Mode::Pen);
+    // The page's first rows: a press, a drag across them and the release.
+    let rows = draw(&mut app);
+    let y = toolbar_row(&rows) + 2;
+    let (x, _) = segment(&rows, "Pen");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), (x + 6, y + 1));
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), (x + 6, y + 1));
+    let saved = highlight::load(&dir.path().join("thesis.pdf")).expect("the sidecar reads");
+    assert_eq!(saved.ink.len(), 1, "the drag is one stroke on the page");
+    assert!(saved.ink[0].points.len() >= 2, "the drag keeps its points");
+}
+
+#[test]
+fn a_click_on_each_toolbar_segment_selects_its_mode_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf(&dir);
+    for (label, expected) in [
+        ("Erase", Mode::Erase),
+        ("Highlight", Mode::Highlight),
+        ("Scroll", Mode::Scroll),
+        ("Pen", Mode::Pen),
+    ] {
+        let rows = draw(&mut app);
+        click(&mut app, segment(&rows, label));
+        assert_eq!(mode(&app), expected, "a click on {label}");
+    }
+}
+
+#[test]
+fn a_press_on_a_toolbar_segment_that_moves_before_the_release_still_selects_it() {
+    // The side column's body press is a text selection unless the view takes it: a release on the same cell is then a
+    // click, but a move to the next cell before the release makes the press a selection and the mode never changes.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf(&dir);
+    let rows = draw(&mut app);
+    let (x, y) = segment(&rows, "Erase");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), (x + 1, y));
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), (x + 1, y));
+    assert_eq!(mode(&app), Mode::Erase, "the press on Erase selects it");
+}
+
+#[test]
+fn a_click_on_the_pen_mark_opens_the_picker_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf(&dir);
+    let rows = draw(&mut app);
+    click(&mut app, segment(&rows, "Erase"));
+    let rows = draw(&mut app);
+    let mark = find(&rows, "px").expect("the pen mark shows the width");
+    click(&mut app, mark);
+    assert_eq!(mode(&app), Mode::Pen, "the mark selects the pen");
+    let rows = draw(&mut app);
+    assert!(
+        find(&rows, "colours").is_some(),
+        "the picker is drawn after one click on the mark"
+    );
+}
+
+#[test]
+fn with_the_picker_open_no_page_placement_covers_its_rows() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut app = app_with_pdf(&dir);
+    let rows = draw(&mut app);
+    click(&mut app, segment(&rows, "Pen"));
+    // The page's picture is on the terminal before the picker opens; the writes of the frames before it are not the
+    // picker's, so they are taken away.
+    kitty_placements(&mut app);
+    let rows = draw(&mut app);
+    let mark = find(&rows, "px").expect("the pen mark");
+    app.take_kitty_write();
+    click(&mut app, mark);
+    let bytes = kitty_placements(&mut app);
+    let rows = draw(&mut app);
+    let (_, picker_top) = find(&rows, "colours").expect("the picker is drawn");
+    let picker_bottom = picker_top + 3;
+    let covered: Vec<u16> = placement_rows(&bytes)
+        .into_iter()
+        .filter(|row| *row <= picker_bottom)
+        .collect();
+    assert!(
+        covered.is_empty(),
+        "no placement starts on the picker's rows (1-based {}..={}): {covered:?}",
+        picker_top + 1,
+        picker_bottom
+    );
+}
