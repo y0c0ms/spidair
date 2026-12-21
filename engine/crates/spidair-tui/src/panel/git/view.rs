@@ -268,6 +268,7 @@ impl GitView {
     /// picker's click target.
     fn draw_chip(&self, rect: Rect, canvas: &mut Canvas<'_>) {
         let Some(status) = &self.status else {
+            self.draw_pending(rect, canvas);
             return;
         };
         let theme = canvas.theme;
@@ -291,6 +292,18 @@ impl GitView {
                 theme.fg(Token::Dim),
             );
         }
+    }
+
+    /// The branch line before a status has landed: `reading…` while the read runs, or the failure of the read in red. A
+    /// tab with no status never draws an empty line.
+    fn draw_pending(&self, rect: Rect, canvas: &mut Canvas<'_>) {
+        let (text, token) = match &self.error {
+            Some(error) => (format!("git failed: {}", one_line(error)), Token::Error),
+            None => ("reading…".to_owned(), Token::Dim),
+        };
+        canvas
+            .buf
+            .set_stringn(rect.x, rect.y, &text, usize::from(rect.width), canvas.theme.fg(token));
     }
 
     /// The filter row: what was typed, with a cursor cell at the end.

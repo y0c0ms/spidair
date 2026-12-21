@@ -33,6 +33,7 @@ spidair-agent.workspace = true
 spidair-lazy.workspace = true
 spidair-tools.workspace = true
 spidair-session.workspace = true
+spidair-voice.workspace = true
 spidair-proctree.workspace = true
 spidair-provider.workspace = true
 spidair-rpc.workspace = true

@@ -66,12 +66,19 @@ pub(crate) fn engine_script_with_preflight(version: &str, commit: &str, prefligh
 
 /// A `.tar.gz` holding one file (the engine) at the archive root.
 pub(crate) fn tar_gz(name: &str, body: &[u8]) -> Vec<u8> {
+    tar_gz_files(&[(name, body)])
+}
+
+/// A `.tar.gz` holding the given files at the archive root (the engine, and the PDF helper when a test adds it).
+pub(crate) fn tar_gz_files(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(body.len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    builder.append_data(&mut header, name, body).expect("tar entry");
+    for (name, body) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *body).expect("tar entry");
+    }
     let tar = builder.into_inner().expect("tar");
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&tar).expect("gzip");

@@ -2,12 +2,13 @@
 //! [`App::run`](crate::app::App::run)'s `out` channel), [`UiRequest`] (what the host asks of the UI) and [`Handover`] (the hand-over to
 //! another build of the engine). The app re-exports them, so `crate::app::AppCommand` and its siblings stay.
 
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ratatui::text::Line;
-use serde_json::Value;
+use serde_json::{Value, json};
 use spidair_ask::AskRequest;
 use spidair_subagents::RunNode;
 use spidair_todo::TodoState;
@@ -297,6 +298,13 @@ pub enum UiRequest {
         /// The approval that timed out (see [`ApprovalId`]).
         id: ApprovalId,
     },
+    /// The `open_view` tool (VM-67): shows the side view `name` names. The reply is the text the model reads.
+    OpenView {
+        /// The view name the model gave.
+        name: String,
+        /// The answer: what was opened, or the names of the views when the name is unknown.
+        reply: oneshot::Sender<String>,
+    },
     /// `ui.select(title, items)`: the index of the chosen item.
     Select {
         /// Title line.
@@ -494,6 +502,24 @@ pub enum UiRequest {
 /// that text (see [`Handover::with_draft`]).
 pub(super) const RESTART_DRAFT_ENV: &str = "SPIDAIR_RESTART_DRAFT";
 
+/// The environment variable the Windows launcher gives its engine: the hand-over file. An engine that hands over writes
+/// its restart there and exits with [`HANDOVER_EXIT_CODE`]. The engine takes it out of its own environment at start (see
+/// `spidair_proctree::take_env`), so its children never see it; an older build ignores it and runs as a plain engine.
+pub const LAUNCHER_HANDOVER_ENV: &str = "SPIDAIR_LAUNCHER_HANDOVER";
+
+/// The file an engine creates once it is up as a launcher's restart candidate (its session is open and its UI starts).
+/// The launcher starts the previous build when the candidate exits non-zero before this file exists.
+#[must_use]
+pub fn ready_marker(handover: &Path) -> PathBuf {
+    let mut name = handover.as_os_str().to_owned();
+    name.push(".ready");
+    PathBuf::from(name)
+}
+
+/// The exit code of an engine that hands over on Windows: the launcher that started it (see the spidair crate's launcher)
+/// starts the candidate that the hand-over file names, and no other exit of the engine uses this code.
+pub const HANDOVER_EXIT_CODE: u8 = 75;
+
 /// The engine's hand-over to another build of itself: what to run, and the environment it starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handover {
@@ -504,6 +530,9 @@ pub struct Handover {
     /// Variables set or removed (`None`) in its environment; everything else is inherited, the MALLOC_* tuning
     /// included.
     pub env: Vec<(OsString, Option<OsString>)>,
+    /// Windows: the launcher's hand-over file (see [`Handover::save`]). The hand-over is written there and the engine
+    /// exits, instead of starting the program; `None` when the engine has no launcher.
+    pub launcher_file: Option<PathBuf>,
 }
 
 impl Handover {
@@ -516,6 +545,73 @@ impl Handover {
         self.env.push((OsString::from(RESTART_DRAFT_ENV), value));
         self
     }
+    /// Writes the hand-over to `path` as JSON, for the Windows launcher to start the candidate from. A value that is not
+    /// Unicode cannot be written (the JSON holds text): the error names it, and nothing is written.
+    ///
+    /// # Errors
+    /// A value is not Unicode, or the file cannot be written.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let program = text_of(self.program.as_os_str(), "the program")?;
+        let args = self
+            .args
+            .iter()
+            .map(|arg| text_of(arg, "an argument").map(str::to_owned))
+            .collect::<io::Result<Vec<String>>>()?;
+        let env = self
+            .env
+            .iter()
+            .map(|(key, value)| {
+                let value = value
+                    .as_deref()
+                    .map(|value| text_of(value, "a variable's value").map(str::to_owned))
+                    .transpose()?;
+                Ok(json!([text_of(key, "a variable's name")?, value]))
+            })
+            .collect::<io::Result<Vec<Value>>>()?;
+        std::fs::write(path, json!({"program": program, "args": args, "env": env}).to_string())
+    }
+
+    /// Reads a hand-over that [`Handover::save`] wrote.
+    ///
+    /// # Errors
+    /// The file cannot be read, or it is not a hand-over file.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("the hand-over file: {what}"));
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(path)?).map_err(|e| invalid(&e.to_string()))?;
+        let program = value["program"].as_str().ok_or_else(|| invalid("no program"))?;
+        let args = value["args"]
+            .as_array()
+            .ok_or_else(|| invalid("no args"))?
+            .iter()
+            .map(|arg| {
+                arg.as_str()
+                    .map(OsString::from)
+                    .ok_or_else(|| invalid("an argument is not text"))
+            })
+            .collect::<io::Result<Vec<OsString>>>()?;
+        let env = value["env"]
+            .as_array()
+            .ok_or_else(|| invalid("no env"))?
+            .iter()
+            .map(|entry| {
+                let key = entry[0].as_str().ok_or_else(|| invalid("a variable has no name"))?;
+                let value = match &entry[1] {
+                    Value::Null => None,
+                    Value::String(value) => Some(OsString::from(value)),
+                    _ => return Err(invalid("a variable's value is not text")),
+                };
+                Ok((OsString::from(key), value))
+            })
+            .collect::<io::Result<Vec<(OsString, Option<OsString>)>>>()?;
+        Ok(Self {
+            program: PathBuf::from(program),
+            args,
+            env,
+            launcher_file: None,
+        })
+    }
+
     /// The command that starts the candidate.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
@@ -527,5 +623,50 @@ impl Handover {
             };
         }
         command
+    }
+}
+
+/// The text of an OS string for the hand-over file.
+fn text_of<'a>(value: &'a OsStr, what: &str) -> io::Result<&'a str> {
+    value.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the hand-over cannot be saved: {what} is not Unicode"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_over_file_round_trips_and_refuses_text_that_is_not_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("handover.json");
+        let handover = Handover {
+            program: PathBuf::from("versions/0.2.12/spidair.exe"),
+            args: vec![OsString::from("--session"), OsString::from("s.jsonl")],
+            env: vec![
+                (OsString::from("SPIDAIR_RESTART_REASON"), None),
+                (OsString::from("SPIDAIR_RESTART_TO"), Some(OsString::from("abc123"))),
+            ],
+            launcher_file: None,
+        };
+        handover.save(&file).unwrap();
+        assert_eq!(Handover::load(&file).unwrap(), handover);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let not_text = Handover {
+                program: PathBuf::from("spidair"),
+                args: vec![OsString::from_vec(vec![0xff])],
+                env: Vec::new(),
+                launcher_file: None,
+            };
+            let error = not_text.save(&file).unwrap_err();
+            assert!(error.to_string().contains("an argument is not Unicode"), "{error}");
+        }
     }
 }

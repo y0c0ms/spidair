@@ -14,8 +14,8 @@
 //!   them;
 //! - the hand-over: the request waits for the end of the turn (the tool's result is saved first), then the session is
 //!   flushed and the UI thread restores the terminal and `exec`s the candidate with this session, the same arguments
-//!   and the restart variables ([`restart_env`]). Windows has no `exec`; there the candidate runs as a child and the
-//!   old engine is a thin parent (see `spidair_tui::app::term::Term::hand_over`);
+//!   and the restart variables ([`restart_env`]). Windows has no `exec`: the engine writes the hand-over to its
+//!   launcher's file and exits, and the launcher starts the candidate on the same console (see `launcher`);
 //! - the new engine: [`after_restart`] writes the `engine_restart` session entry, shows the line and, when the agent
 //!   asked, starts the continuation run with the reason.
 //!
@@ -206,11 +206,13 @@ impl Default for Handle {
     }
 }
 
-/// The live engine's session (the shared handle an in-process switch replaces the contents of) and the arguments of
-/// this run that a resume keeps (see [`launch_args`]).
+/// The live engine's session (the shared handle an in-process switch replaces the contents of), the arguments of
+/// this run that a resume keeps (see [`launch_args`]), and on Windows the launcher's hand-over file (see `launcher`).
 struct Resume {
     session: SharedSession,
     launch: Vec<OsString>,
+    /// The launcher's hand-over file (`--launcher-handover`), where a Windows hand-over is written.
+    launcher_file: Option<PathBuf>,
 }
 
 /// What a restart resumes: the session file the running engine writes, its model and thinking level now, and the
@@ -241,6 +243,7 @@ impl Handle {
             .set(Resume {
                 session,
                 launch: launch_args(args),
+                launcher_file: args.launcher_handover.clone(),
             })
             .ok();
         self.agent.set(agent).ok();
@@ -260,6 +263,11 @@ impl Handle {
             .resume
             .get()
             .ok_or("restart refused: this run has no session file to resume (--no-session)")?;
+        // Windows: the engine hands over through its launcher's file, so an engine started without a launcher cannot restart.
+        #[cfg(windows)]
+        if resume.launcher_file.is_none() {
+            return Err("restart refused: this engine was not started by the spidair launcher".to_owned());
+        }
         let agent = self
             .agent
             .get()
@@ -624,6 +632,12 @@ pub(crate) fn hand_over(
         return false;
     };
     let cfg = agent.config();
+    let handover = Handover {
+        program: pending.candidate,
+        args: pending.resumed.args.clone(),
+        env: restart_env(&pending.meta, Some(approver)),
+        launcher_file: resume.launcher_file.clone(),
+    };
     match resume_of(resume, &cfg.model.provider, &cfg.model.id, cfg.thinking) {
         Ok(now) if now == pending.resumed => {}
         Ok(_) => {
@@ -678,11 +692,6 @@ pub(crate) fn hand_over(
     if let Some(session) = session {
         lock(session).release_hold();
     }
-    let handover = Handover {
-        program: pending.candidate,
-        args: pending.resumed.args.clone(),
-        env: restart_env(&pending.meta, Some(approver)),
-    };
     // The new engine execs over this process: the subagent runs' children go first, so none writes the session it resumes.
     spidair_subagents::runner::kill_children_for_restart();
     ui.send(UiRequest::Handover(handover)).ok();
@@ -1089,6 +1098,7 @@ mod tests {
         let resume = Resume {
             session: Arc::clone(&shared),
             launch: launch_args(&args(&["--model", "haiku", "--thinking", "off", "--tools", "read"])),
+            launcher_file: None,
         };
         let at_start = resume_of(&resume, "anthropic", "opus", ThinkingLevel::High).unwrap();
         assert_eq!(
@@ -1133,6 +1143,7 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(fresh)),
             launch: Vec::new(),
+            launcher_file: None,
         };
         let resumed = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap();
         assert_eq!(resumed.session, path);
@@ -1151,6 +1162,7 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(session)),
             launch: Vec::new(),
+            launcher_file: None,
         };
         let error = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap_err();
         assert!(error.contains("does not exist"), "{error}");

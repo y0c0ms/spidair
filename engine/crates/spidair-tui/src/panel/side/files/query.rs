@@ -1,7 +1,9 @@
 //! The Files tab's search field: what it types, what the two buttons do, and what `enter`, the arrows and `esc` do with
 //! the results. While the field has the focus it has every key: typed text is the query and nothing reaches the prompt.
 //! `tab` flips `Names` (the project's paths, fuzzily, from the index) and `Contents` (the lines inside its files, the
-//! streaming search), and `esc` gives the keys back to the list — the query and its results stay.
+//! streaming search), and `esc` gives the keys back to the list — the query and its results stay. Pasted text fills the
+//! query; a line end at the end of the paste is the `enter` that opens the selected result, so a Windows console that
+//! reads a typed line and its Enter as one paste does what the keys do.
 //!
 //! The field's state is the view's ([`FilesView::query`], [`FilesView::mode`], [`FilesView::live`]); this module owns the
 //! keys, the mode rules, the start and stop of a contents search, and the pump that takes what the worker streamed.
@@ -16,7 +18,10 @@ impl FilesView {
     /// field does not use (the panel's).
     pub(super) fn search_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            KeyCode::Esc => self.focus = Focus::None,
+            KeyCode::Esc => {
+                self.open_pending = false;
+                self.focus = Focus::None;
+            }
             KeyCode::Tab => self.flip_mode(),
             KeyCode::Enter => {
                 if self.open() {
@@ -55,6 +60,28 @@ impl FilesView {
         true
     }
 
+    /// Pasted text in the search field: the text goes into the query (the line ends of a block become spaces) and a
+    /// line end at its end is the `Enter` that opens the selected result. False for an empty paste, which the app
+    /// reads as a clipboard image.
+    pub(super) fn paste_search(&mut self, text: &str) -> bool {
+        let text = text.replace("\r\n", "\n");
+        let (body, enter) = match text.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (text.as_str(), false),
+        };
+        if body.is_empty() && !enter {
+            return false;
+        }
+        for c in body.chars() {
+            self.query.insert(if c == '\n' || c == '\r' { ' ' } else { c });
+        }
+        self.query_changed();
+        if enter && self.open() {
+            self.focus = Focus::None;
+        }
+        true
+    }
+
     /// `tab`: the field flips between the names and the contents.
     fn flip_mode(&mut self) {
         let next = match self.mode {
@@ -69,6 +96,7 @@ impl FilesView {
         self.mode = mode;
         self.selected = 0;
         self.follow = true;
+        self.open_pending = false;
         match mode {
             Mode::Name => {
                 self.stop_search();
@@ -84,6 +112,7 @@ impl FilesView {
         self.hit_at = 0;
         self.hit_scroll = 0;
         self.follow = true;
+        self.open_pending = false;
         match self.mode {
             Mode::Name => self.refind(),
             Mode::Contents => self.start_contents(),
@@ -122,5 +151,6 @@ impl FilesView {
         if let Some(err) = streamed.error {
             self.error = Some(err);
         }
+        self.flush_open();
     }
 }
