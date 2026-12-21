@@ -54,17 +54,31 @@ pub(super) fn place(id: u32, cols: u16, rows: u16) -> String {
     format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},C=1,q=2\x1b\\")
 }
 
-/// Displays rows `top..top + rows` of image `id`, a picture of `full_rows` rows of `cell` pixels, over `cols x rows`
-/// cells: the source rectangle is cut from the picture (`x`, `y`, `w`, `h` in pixels), so the terminal shows only those
-/// rows. The whole picture is [`place`], byte for byte.
-pub(super) fn place_window(id: u32, cols: u16, rows: u16, top: u16, cell: (u16, u16), full_rows: u16) -> String {
-    if top == 0 && rows == full_rows {
+/// Displays columns `left..left + cols` and rows `top..top + rows` of image `id`, a picture of `full_cols x full_rows`
+/// cells of `cell` pixels, over `cols x rows` cells: the source rectangle is cut from the picture (`x`, `y`, `w`, `h` in
+/// pixels), so the terminal shows only that window. The whole picture is [`place`], byte for byte.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the image size, the window and the cell are each a pair"
+)]
+pub(super) fn place_window(
+    id: u32,
+    cols: u16,
+    rows: u16,
+    left: u16,
+    top: u16,
+    cell: (u16, u16),
+    full_cols: u16,
+    full_rows: u16,
+) -> String {
+    if left == 0 && top == 0 && cols == full_cols && rows == full_rows {
         return place(id, cols, rows);
     }
     let (cell_w, cell_h) = (u32::from(cell.0), u32::from(cell.1));
+    let x = u32::from(left) * cell_w;
     let y = u32::from(top) * cell_h;
     let (w, h) = (u32::from(cols) * cell_w, u32::from(rows) * cell_h);
-    format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},x=0,y={y},w={w},h={h},C=1,q=2\x1b\\")
+    format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},x={x},y={y},w={w},h={h},C=1,q=2\x1b\\")
 }
 
 /// Frees image `id` and its placements.
@@ -197,11 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn window_placement_cuts_the_source_rows() {
-        assert_eq!(place_window(3, 12, 6, 0, (10, 20), 6), place(3, 12, 6));
+    fn window_placement_cuts_the_source_rows_and_columns() {
+        assert_eq!(place_window(3, 12, 6, 0, 0, (10, 20), 12, 6), place(3, 12, 6));
         assert_eq!(
-            place_window(3, 12, 3, 2, (10, 20), 9),
+            place_window(3, 12, 3, 0, 2, (10, 20), 12, 9),
             "\x1b_Ga=p,i=3,p=1,c=12,r=3,x=0,y=40,w=120,h=60,C=1,q=2\x1b\\"
+        );
+        assert_eq!(
+            place_window(3, 8, 3, 2, 1, (10, 20), 12, 9),
+            "\x1b_Ga=p,i=3,p=1,c=8,r=3,x=20,y=20,w=80,h=60,C=1,q=2\x1b\\"
         );
     }
 

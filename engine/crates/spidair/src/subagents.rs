@@ -1,8 +1,8 @@
 //! The subagent tools of this process, offered in every mode: `subagent` below the depth limit (a process at the limit
 //! cannot spawn) and `contact_supervisor` in any child. The settings are the `subagents` namespace of the config file
 //! that `discovery::locate` finds (`SPIDAIR_CONFIG`, else `config/spidair.config.json` above the binary), else the user
-//! file `~/.config/spidair/config.json`; the agent definitions come from the agent dirs, the scan dirs of
-//! `settings.json`, and the project dir.
+//! file `~/.config/spidair/config.json`, else the checkout's values (`Settings::shipped`); the agent definitions come
+//! from the agent dirs, the scan dirs of `settings.json`, the project dir, and the built-ins (the team agents among them).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,7 +65,12 @@ fn config_settings_found(env: &Env, exe: Option<&Path>) -> (Settings, Option<Pat
     if env_config.is_some() || discovery::locate(None, exe).is_some() {
         return discovery::settings_found(env_config.as_deref(), exe);
     }
+    // No config file above the binary (a release install under `~/.local/lib/spidair`): the user's file when there is
+    // one, else the checkout's own values, so a release install runs the subagents a checkout runs.
     let user = config_path(env);
+    if !user.is_file() {
+        return (Settings::shipped(), None);
+    }
     let settings = from_file(&user);
     let searched = (settings != Settings::default()).then_some(user);
     (settings, searched)

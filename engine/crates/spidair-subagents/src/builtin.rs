@@ -54,6 +54,15 @@ const DELEGATE: &str = include_str!("../builtin-agents/delegate.md");
 const NO_EXTERNAL_CLI: &str =
     "runner.type external-cli: the engine has no Claude Code, Codex or Cursor CLI adapter, so the agent cannot run";
 
+/// The engine's own team agents (`config/agents`, the manager, lead and worker of a swarm). A checkout reads them from its
+/// `config/agents` scan dir; a release install has no `config/` above it, so they are compiled in too. The same text
+/// (`team_agents_match_the_repo` fails while the two differ).
+pub const TEAM: &[(&str, &str)] = &[
+    ("spidair-lead", include_str!("../team-agents/spidair-lead.md")),
+    ("spidair-manager", include_str!("../team-agents/spidair-manager.md")),
+    ("spidair-worker", include_str!("../team-agents/spidair-worker.md")),
+];
+
 /// The vendored definitions this engine does not offer: the agent name and why.
 pub const NOT_OFFERED: &[(&str, &str)] = &[
     ("claude-code", NO_EXTERNAL_CLI),
@@ -84,12 +93,12 @@ pub const IGNORED_KEYS: &[(&str, &str)] = &[
     ("async", "a call says async; an agent's default is not read"),
 ];
 
-/// The vendored definitions the engine offers: sorted by name, without the ones that declare a `runner:` (the
-/// [`NOT_OFFERED`] external-CLI agents), and one error per file that fails to parse.
+/// The vendored definitions the engine offers (the package's and the [`TEAM`] agents): sorted by name, without the ones
+/// that declare a `runner:` (the [`NOT_OFFERED`] external-CLI agents), and one error per file that fails to parse.
 pub fn definitions() -> (Vec<AgentDef>, Vec<Error>) {
     let mut defs = BTreeMap::new();
     let mut errors = Vec::new();
-    for (_, text) in FILES {
+    for (_, text) in FILES.iter().chain(TEAM) {
         match parse(text, None) {
             Ok(def) if def.runner.is_none() => {
                 defs.insert(def.name.clone(), def);
@@ -138,6 +147,34 @@ mod tests {
             .collect()
     }
 
+    /// The team agents are the repository's `config/agents` files, byte for byte (line endings aside). Skipped where the
+    /// repository is not beside the engine (cargo-mutants copies `engine/` only).
+    #[test]
+    fn team_agents_match_the_repo() {
+        let repo = std::env::current_dir().unwrap().join("../../../config/agents");
+        if !repo.is_dir() {
+            return;
+        }
+        let repo = markdown(&repo);
+        for (name, text) in TEAM {
+            assert_eq!(
+                repo.get(*name).map(String::as_str),
+                Some(text.replace("\r\n", "\n").as_str()),
+                "team-agents/{name}.md differs from config/agents/{name}.md: copy it over"
+            );
+        }
+    }
+
+    #[test]
+    fn the_team_agents_are_offered_with_the_package_agents() {
+        let (defs, errors) = definitions();
+        assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        for (name, _) in TEAM {
+            assert!(names.contains(name), "{name} is offered: {names:?}");
+        }
+    }
+
     /// Drift between the vendored copies and the Node harness's package: a vendored file must be byte for byte the
     /// package's, and every built-in the package ships must be vendored. Skipped where the worktree has no
     /// `node_modules` link; `the_vendored_files_parse` still holds the vendored set together.
@@ -176,11 +213,14 @@ mod tests {
                 "researcher",
                 "reviewer",
                 "scout",
+                "spidair-lead",
+                "spidair-manager",
+                "spidair-worker",
                 "worker"
             ]
         );
         // A built-in must never fail to load, offered or not.
-        for (name, text) in FILES {
+        for (name, text) in FILES.iter().chain(TEAM) {
             let def = parse(text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(&def.name, name, "{name}: the file's name is its file stem");
             assert!(!def.prompt.is_empty(), "{name}: no prompt");
