@@ -145,7 +145,7 @@ fn files_fixture(now: Instant) -> FilesView {
     let mut view = FilesView::new(PathBuf::new(), Baseline::default());
     assert!(view.go(&root), "the folder opens");
     settle(|| {
-        view.tick(now);
+        view.tick(now, true);
         !view.loading() && !view.is_empty()
     });
     view
@@ -194,7 +194,7 @@ fn notes_fixture(now: Instant) -> NotesView {
     view.set_icon_mode(IconMode::Unicode);
     view.set_dir(dir);
     settle(|| {
-        view.tick(now);
+        view.tick(now, true);
         view.count() == 500
     });
     view
