@@ -12,7 +12,7 @@ use crate::panel::files::bars::{Target, fit};
 use crate::panel::files::icons;
 use crate::panel::files::render::{Edit, fit_left, sanitize};
 use crate::settings::SaveKey;
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
@@ -144,18 +144,22 @@ fn a_listing_that_lands_while_the_view_is_not_drawn_ends_the_loading_state() {
     let mut view = FilesView::local(dir.path().to_path_buf(), EditBaselines::default());
     assert!(SideView::loading(&view), "the first read is in flight");
     assert!(
-        view.next_deadline(Instant::now()).is_some(),
+        view.next_deadline(Instant::now(), true).is_some(),
         "a read in flight asks for a tick"
     );
     let until = Instant::now() + Duration::from_secs(10);
     let mut changed = false;
     while SideView::loading(&view) && Instant::now() < until {
-        changed |= view.tick(Instant::now());
+        changed |= view.tick(Instant::now(), true);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!SideView::loading(&view), "the listing landed without a render");
     assert!(changed, "the tick reported the change, so the rail is drawn again");
-    assert_eq!(view.next_deadline(Instant::now()), None, "nothing in flight, no tick");
+    assert_eq!(
+        view.next_deadline(Instant::now(), true),
+        None,
+        "nothing in flight, no tick"
+    );
 }
 
 #[test]
@@ -352,6 +356,16 @@ fn tab_completes_the_name_under_the_cursor() {
         format!("{root}/sub/"),
         "a folder completes with its separator"
     );
+    v.edit = Edit::new(format!("{root}/sub"));
+    v.on_key(key(KeyCode::Tab));
+    assert_eq!(
+        v.edit.text,
+        format!("{root}/sub/"),
+        "a folder whose full name is already typed still gets its separator"
+    );
+    v.edit = Edit::new(format!("{root}/alpha.txt"));
+    v.on_key(key(KeyCode::Tab));
+    assert_eq!(v.edit.text, format!("{root}/alpha.txt"), "a file gets no separator");
     v.edit = Edit::new(format!("{root}/zz"));
     v.on_key(key(KeyCode::Tab));
     assert_eq!(v.edit.text, format!("{root}/zz"), "nothing matches: nothing changes");
@@ -595,9 +609,10 @@ fn the_pin_button_pins_the_folder_shown_and_asks_the_app_to_save_the_list() {
         })
     );
     assert!(
-        !v.on_key(typed('+')),
-        "a folder that is a root already is not pinned twice"
+        v.on_key(typed('+')),
+        "a folder that is pinned already is not pinned twice, and the foot says so"
     );
+    assert_eq!(v.pins().len(), 1);
 }
 
 #[test]
@@ -978,7 +993,7 @@ fn a_deep_tree_stops_indenting_at_30_columns_rather_than_losing_the_name() {
 }
 
 #[test]
-fn a_long_name_is_cut_from_the_left_and_the_type_glyph_and_git_letter_stay() {
+fn a_long_name_is_cut_on_the_right_and_the_type_glyph_and_git_letter_stay() {
     let name = "a-very-long-file-name-that-does-not-fit.rs";
     let d = tree(&[(name, "")]);
     let mut v = view_at(d.path(), vec![ch(name, ChangeKind::Modified, Some(1), Some(1))]);
@@ -996,9 +1011,19 @@ fn a_long_name_is_cut_from_the_left_and_the_type_glyph_and_git_letter_stay() {
         "the git letter keeps its column"
     );
     assert_eq!(
+        buf.cell((28, y)).map(ratatui::buffer::Cell::symbol),
+        Some(" "),
+        "a one-cell gutter keeps the name off the git letter"
+    );
+    assert_eq!(
         buf.cell((4, y)).map(ratatui::buffer::Cell::symbol),
+        Some("a"),
+        "cut on the right: the name keeps its start"
+    );
+    assert_eq!(
+        buf.cell((27, y)).map(ratatui::buffer::Cell::symbol),
         Some("…"),
-        "cut from the left"
+        "cut on the right: the ellipsis is at the end"
     );
 }
 
@@ -1183,5 +1208,630 @@ fn the_search_field_shows_its_placeholder_until_it_is_typed_in() {
         row(&buf, 2).contains("[q"),
         "the focused field is framed with the query: {:?}",
         row(&buf, 2)
+    );
+}
+
+#[test]
+fn a_fresh_tab_pins_the_folder_shown_by_a_click_on_pin() {
+    // The tab just opened shows the session folder, which is the first root already: the pin must still happen.
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    render(&mut v, 60, 12);
+    let pin_x = root_x(&v, Target::Pin);
+    assert!(press_at(&mut v, pin_x, 0), "the `+ pin` button answers a click");
+    assert_eq!(v.pins(), [d.path().to_path_buf()], "the session folder is pinned");
+    let buf = render(&mut v, 60, 12);
+    assert!(
+        v.roots
+            .iter()
+            .any(|root| root.kind == roots::Kind::Pin && root.path == d.path()),
+        "the pin is a root entry at once"
+    );
+    let label = v
+        .roots
+        .iter()
+        .find(|r| r.kind == roots::Kind::Pin)
+        .expect("the pin")
+        .label
+        .clone();
+    assert!(
+        row(&buf, 0).contains(&label),
+        "the pin button shows its folder: {:?}",
+        row(&buf, 0)
+    );
+}
+
+#[test]
+fn a_fresh_tab_pins_the_folder_shown_by_the_plus_key() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(typed('+')), "`+` pins from the list");
+    assert_eq!(v.pins(), [d.path().to_path_buf()]);
+}
+
+#[test]
+fn alt_p_pins_from_the_search_field_where_plus_is_text() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.go(d.path().join("sub"));
+    read_here(&mut v);
+    assert!(v.on_key(typed('/')));
+    assert!(v.on_key(typed('+')));
+    assert_eq!(v.query.text, "+", "in the search field `+` is text");
+    assert_eq!(v.pins(), &[] as &[PathBuf]);
+    assert!(
+        v.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+        "alt+p pins from the field"
+    );
+    assert_eq!(v.pins(), [d.path().join("sub")]);
+    assert_eq!(v.focus, Focus::Search, "the field keeps the keys");
+}
+
+#[test]
+fn a_folder_pinned_twice_is_not_pinned_twice_and_says_so() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(typed('+')));
+    render(&mut v, 60, 12);
+    assert!(
+        v.on_key(typed('+')),
+        "already pinned: the press is answered with the notice"
+    );
+    assert_eq!(v.pins().len(), 1);
+    assert!(screen(&render(&mut v, 60, 12)).contains("already pinned · x unpins"));
+}
+
+#[test]
+fn a_click_on_pin_for_a_pinned_folder_says_already_pinned_and_adds_nothing() {
+    let d = tree(&[("notes/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![d.path().to_path_buf()]);
+    let theme = Theme::default();
+    render(&mut v, 60, 12);
+    let pin = root_x(&v, Target::Pin);
+    assert!(press_at(&mut v, pin, 0), "the `+ pin` button answers a click");
+    assert_eq!(v.pins(), [d.path().to_path_buf()], "no duplicate pin");
+    let buf = render(&mut v, 60, 12);
+    assert!(screen(&buf).contains("already pinned · x unpins"), "{}", screen(&buf));
+    assert_eq!(
+        buf[(pin + 1, 0)].fg,
+        theme.color(Token::Dim),
+        "`+ pin` is dim while the folder is pinned"
+    );
+    assert!(v.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)));
+    assert_eq!(v.pins().len(), 1, "alt+p adds nothing either");
+    assert!(screen(&render(&mut v, 60, 12)).contains("already pinned"));
+    assert!(v.on_key(key(KeyCode::Down)));
+    assert!(
+        !screen(&render(&mut v, 60, 12)).contains("already pinned"),
+        "the next key clears the notice"
+    );
+}
+
+/// Gives the view the project index of `dir` as the search covers it (a view root's folder), without moving the project.
+fn index_of(view: &mut FilesView, dir: &Path) {
+    view.index = fuzzy::build(dir);
+    view.index_at = Some(Instant::now());
+}
+
+/// Moves the selection onto the tree row named `name`.
+fn select_named(view: &mut FilesView, name: &str) {
+    let at = (0..view.rows.len())
+        .find(|&at| matches!(view.listing.row(view.rows[at]), Some(walk::Row::Entry(entry)) if entry.name == name))
+        .expect("the row is listed");
+    view.selected = at;
+}
+
+#[test]
+fn shift_enter_on_a_folder_makes_it_the_view_root_and_enter_only_opens_it() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let sub = d.path().join("sub");
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(key(KeyCode::Enter)));
+    assert!(v.open.contains(&sub), "enter toggles the folder in the tree");
+    assert_eq!(v.view_root, None, "and sets no root");
+    let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    assert!(v.on_key(shift_enter));
+    assert_eq!(v.view_root.as_deref(), Some(sub.as_path()));
+    assert_eq!(v.dir, sub, "the view goes to the root");
+    assert_eq!(v.lit.as_deref(), Some(sub.as_path()), "the row lights it");
+    let buf = render(&mut v, 60, 12);
+    assert!(
+        v.roots.iter().any(|r| r.kind == roots::Kind::View && r.path == sub),
+        "the roots row lists it as a view root"
+    );
+    assert!(!v.pins().contains(&sub), "it is not a pin");
+    assert!(row(&buf, 0).contains("sub"), "the row shows it: {:?}", row(&buf, 0));
+    assert_eq!(
+        v.bars.crumbs.first().map(|c| c.2.clone()),
+        Some(sub),
+        "the breadcrumb starts at it"
+    );
+}
+
+#[test]
+fn alt_enter_sets_the_view_root_for_a_terminal_that_sends_plain_enter_for_shift_enter() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    assert_eq!(v.view_root.as_deref(), Some(d.path().join("sub").as_path()));
+}
+
+#[test]
+fn a_file_under_shift_enter_opens_it_as_enter_does() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    assert!(v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+    assert_eq!(v.view_root, None);
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: d.path().join("a.txt"),
+            line: None
+        })
+    );
+}
+
+#[test]
+fn dot_clears_the_view_root_and_goes_back_to_the_session_folder() {
+    let d = tree(&[("sub/x.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    assert!(v.view_root.is_some());
+    assert!(v.on_key(typed('.')));
+    assert_eq!(v.view_root, None);
+    assert_eq!(v.dir, d.path(), "the session folder");
+    assert_eq!(v.lit.as_deref(), Some(d.path()));
+    render(&mut v, 60, 12);
+    assert!(
+        !v.roots.iter().any(|r| r.kind == roots::Kind::View),
+        "the view root's entry goes with it"
+    );
+}
+
+#[test]
+fn the_name_search_covers_only_the_view_root() {
+    let d = tree(&[("a/x.rs", ""), ("sub/y.rs", "")]);
+    let sub = d.path().join("sub");
+    let mut v = view_at(d.path(), vec![]);
+    indexed(&mut v, d.path());
+    select_named(&mut v, "sub");
+    v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    index_of(&mut v, &sub);
+    v.on_key(typed('/'));
+    for c in "rs".chars() {
+        v.on_key(typed(c));
+    }
+    let paths: Vec<&str> = v.found.iter().map(|f| v.index.entries[f.at].rel.as_str()).collect();
+    assert_eq!(paths, ["y.rs"], "only the view root's files match, relative to it");
+    v.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: sub.join("y.rs"),
+            line: None
+        }),
+        "the match opens at its path under the view root"
+    );
+}
+
+#[test]
+fn the_contents_search_covers_only_the_view_root() {
+    let d = tree(&[("a/x.txt", "needle here\n"), ("sub/y.txt", "needle there\n")]);
+    let sub = d.path().join("sub");
+    let mut v = view_at(d.path(), vec![]);
+    select_named(&mut v, "sub");
+    v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    v.on_key(typed('/'));
+    v.on_key(key(KeyCode::Tab));
+    assert_eq!(v.mode, Mode::Contents);
+    for c in "needle".chars() {
+        v.on_key(typed(c));
+    }
+    for _ in 0..500 {
+        v.pump_search();
+        if v.hits.len() == 1 && v.live.as_ref().is_some_and(|live| !live.running()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let paths: Vec<&str> = v.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["y.txt"], "the contents search reads only the view root");
+    v.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        v.take_request(),
+        Some(ViewRequest::OpenEditView {
+            path: sub.join("y.txt"),
+            line: Some(1)
+        })
+    );
+}
+
+#[test]
+fn a_changed_only_name_search_under_the_view_root_keeps_the_changed_files_of_it() {
+    let d = tree(&[("sub/x.rs", ""), ("sub/z.rs", "")]);
+    let sub = d.path().join("sub");
+    let mut v = view_at(d.path(), vec![ch("sub/x.rs", ChangeKind::Modified, Some(1), Some(1))]);
+    select_named(&mut v, "sub");
+    v.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    index_of(&mut v, &sub);
+    v.on_key(typed('c'));
+    assert!(v.changed_only, "`c` in the list");
+    v.on_key(typed('/'));
+    for c in "rs".chars() {
+        v.on_key(typed(c));
+    }
+    let paths: Vec<&str> = v.found.iter().map(|f| v.index.entries[f.at].rel.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["x.rs"],
+        "the change list is the project's: x.rs under the view root is the changed one"
+    );
+}
+
+/// A view hidden for ten minutes drops its project index (the largest thing it keeps); a shown one keeps it, and the
+/// next search walks the project again. The deadline of the drop is the one wake a hidden view asks for.
+#[test]
+fn a_view_hidden_for_ten_minutes_drops_its_project_index() {
+    let dir = tree(&[("a.txt", "x")]);
+    let mut view = view_at(dir.path(), Vec::new());
+    let t0 = Instant::now();
+    view.index.entries = vec![fuzzy::Entry::new("a.txt".to_owned(), false)];
+    view.tick(t0, false);
+    view.tick(t0 + Duration::from_mins(9), false);
+    assert_eq!(view.index.entries.len(), 1, "hidden for nine minutes: the index stays");
+    assert_eq!(view.next_deadline(t0, false), Some(t0 + Duration::from_mins(10)));
+    view.tick(t0 + Duration::from_mins(10), false);
+    assert!(
+        view.index.entries.is_empty(),
+        "hidden for ten minutes: the index is dropped"
+    );
+    assert_eq!(view.next_deadline(t0 + Duration::from_mins(10), false), None);
+    view.index.entries = vec![fuzzy::Entry::new("a.txt".to_owned(), false)];
+    view.tick(t0 + Duration::from_mins(11), true);
+    view.tick(t0 + Duration::from_mins(30), true);
+    assert_eq!(view.index.entries.len(), 1, "shown: the index is kept");
+}
+
+#[test]
+fn roots_sharing_a_name_get_their_parent_for_every_kind() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = tmp.path().join("session");
+    let repo = tmp.path().join("repo/engine");
+    let extension = tmp.path().join("ext/engine");
+    for dir in [&session, &repo, &extension] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let mut view = FilesView::local(session, EditBaselines::default());
+    view.root = repo;
+    view.home = None;
+    view.filesystem = Vec::new();
+    view.pins = Vec::new();
+    view.extensions = vec![roots::ExtensionRoot {
+        label: "engine".to_owned(),
+        path: extension,
+    }];
+    view.rebuild_roots();
+    let labels: Vec<&str> = view.roots.iter().map(|root| root.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["session", "repo/engine", "ext/engine"],
+        "an extension root sharing a name gets its parent too"
+    );
+}
+
+#[test]
+fn marks_and_the_changed_only_filter_match_rows_by_path_not_by_name() {
+    let d = tree(&[
+        ("root-changed.txt", "changed\n"),
+        ("keep.txt", "keep\n"),
+        ("sub/root-changed.txt", "unchanged same name\n"),
+        ("sub/deep/deep-changed.txt", "changed deeper\n"),
+    ]);
+    let mut v = view_at(
+        d.path(),
+        vec![
+            ch("root-changed.txt", ChangeKind::Modified, Some(1), Some(0)),
+            ch("sub/deep/deep-changed.txt", ChangeKind::Modified, Some(2), Some(0)),
+        ],
+    );
+    for folder in ["sub", "sub/deep"] {
+        v.open.insert(d.path().join(folder));
+    }
+    read_here(&mut v);
+    let buf = render(&mut v, 44, 16);
+    let lines: Vec<String> = screen(&buf).lines().map(str::to_owned).collect();
+    let same_name: Vec<&String> = lines.iter().filter(|line| line.contains("root-changed.txt")).collect();
+    assert_eq!(same_name.len(), 2, "{lines:#?}");
+    let top = same_name
+        .iter()
+        .find(|line| line.starts_with("~ "))
+        .copied()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        top.ends_with('M'),
+        "the changed top-level file has its mark and letter: {lines:#?}"
+    );
+    let deeper = same_name
+        .iter()
+        .find(|line| !line.starts_with("~ "))
+        .copied()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !deeper.contains('~') && !deeper.ends_with('M'),
+        "the unchanged same-named file under sub has no mark or letter: {deeper:?}"
+    );
+    let deep = lines
+        .iter()
+        .find(|line| line.contains("deep-changed.txt"))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        deep.starts_with("    ~ ") && deep.ends_with('M'),
+        "the changed file under open folders carries its mark and letter: {deep:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("deep") && line.ends_with('●')),
+        "a folder under an open folder holding a change shows the dim dot: {lines:#?}"
+    );
+    assert!(v.on_key(typed('c')), "changed only on");
+    let shown = screen(&render(&mut v, 44, 16));
+    assert!(!shown.contains("keep.txt"), "the unchanged file is hidden: {shown}");
+    assert!(
+        shown.contains("deep-changed.txt"),
+        "a changed file under an open folder stays: {shown}"
+    );
+    assert_eq!(
+        shown.matches("root-changed.txt").count(),
+        1,
+        "only the changed one of the two same-named files stays: {shown}"
+    );
+}
+
+#[test]
+fn replacing_the_change_list_keeps_the_selected_child() {
+    let d = tree(&[("a.txt", ""), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let mut v = view_at(
+        d.path(),
+        vec![
+            ch("a.txt", ChangeKind::Modified, Some(1), Some(0)),
+            ch("b.txt", ChangeKind::Modified, Some(1), Some(0)),
+            ch("c.txt", ChangeKind::Modified, Some(1), Some(0)),
+        ],
+    );
+    assert!(v.on_key(typed('c')), "changed only on");
+    // Rows: `..`, a.txt, b.txt, c.txt: select b.txt.
+    select_named(&mut v, "b.txt");
+    assert_eq!(v.selected_path(), Some(d.path().join("b.txt")));
+    v.set_changes(vec![
+        ch("b.txt", ChangeKind::Modified, Some(1), Some(0)),
+        ch("c.txt", ChangeKind::Modified, Some(1), Some(0)),
+    ]);
+    assert_eq!(
+        v.selected_path(),
+        Some(d.path().join("b.txt")),
+        "the selection stays on b.txt when a.txt leaves the changed-only list"
+    );
+}
+
+/// The text of the search field on screen row 2: the cells between its frame's start and the gap before `Names`.
+fn search_field(buf: &Buffer, v: &FilesView) -> String {
+    let end = v.bars.names.0.saturating_sub(1);
+    (2..end)
+        .map(|x| buf[(x, 2)].symbol().to_owned())
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+#[test]
+fn attach_is_offered_only_where_a_file_is_selected() {
+    let d = tree(&[("main.rs", "fn main() {}\n"), ("src/lib.rs", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let folder = v.listing.row_of(&d.path().join("src")).expect("src");
+    let file = v.listing.row_of(&d.path().join("main.rs")).expect("main.rs");
+    v.selected = file;
+    let buf = render(&mut v, 40, 16);
+    assert!(
+        row(&buf, v.slots.act.y).contains("@ attach"),
+        "{:?}",
+        row(&buf, v.slots.act.y)
+    );
+    v.selected = folder;
+    let buf = render(&mut v, 40, 16);
+    let act = row(&buf, v.slots.act.y);
+    assert!(
+        act.contains("open") && !act.contains("@ attach"),
+        "a folder takes no attach: {act:?}"
+    );
+    let _keep = searching(&mut v, "main", 2, vec![hit("main.rs", 1, "fn main() {}")]);
+    let buf = render(&mut v, 40, 16);
+    let act = row(&buf, v.slots.act.y);
+    assert!(
+        act.contains("open") && !act.contains("@ attach"),
+        "a contents hit takes no attach: {act:?}"
+    );
+}
+
+#[test]
+fn the_roots_buttons_sit_on_a_button_surface() {
+    let d = tree(&[("notes/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![d.path().join("notes")]);
+    let buf = render(&mut v, 60, 12);
+    let surface = Theme::default().color(Token::TabStripBg);
+    // The first chip is the session folder, which is lit; the second one is a plain button.
+    let (chip, _, _) = v.bars.roots[1];
+    assert_eq!(buf[(chip, 0)].bg, surface, "an unlit chip has the button surface");
+    let pin = root_x(&v, Target::Pin);
+    assert_eq!(buf[(pin, 0)].bg, surface, "`+ pin` has the button surface");
+}
+
+#[test]
+fn the_overflow_button_sits_right_before_the_pin_button() {
+    let d = tree(&[
+        ("alpha-folder-name/a.txt", ""),
+        ("bravo-folder-name/b.txt", ""),
+        ("charlie-folder-name/c.txt", ""),
+    ]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![
+        d.path().join("alpha-folder-name"),
+        d.path().join("bravo-folder-name"),
+        d.path().join("charlie-folder-name"),
+    ]);
+    render(&mut v, 44, 12);
+    assert!(v.visible_items < v.items.len(), "some roots do not fit in 44 columns");
+    let overflow = root_x(&v, Target::Overflow);
+    let (_, overflow_end, _) = *v
+        .bars
+        .roots
+        .iter()
+        .find(|(_, _, t)| *t == Target::Overflow)
+        .expect("the overflow button");
+    let pin = root_x(&v, Target::Pin);
+    assert_eq!(overflow_end + 1, pin, "one blank cell between `…` and `+ pin`");
+    assert!(overflow < pin, "the overflow button comes before the pin");
+}
+
+#[test]
+fn a_fresh_tab_pin_button_is_normal_and_pins_the_session_folder() {
+    let d = tree(&[("notes/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let theme = Theme::default();
+    let buf = render(&mut v, 60, 12);
+    let pin = root_x(&v, Target::Pin);
+    assert_eq!(
+        buf[(pin + 1, 0)].fg,
+        theme.color(Token::Text),
+        "the session folder is pinnable"
+    );
+    assert!(press_at(&mut v, pin, 0));
+    assert_eq!(v.pins(), [d.path().to_path_buf()], "the session folder is pinned");
+    let buf = render(&mut v, 60, 12);
+    assert_eq!(
+        buf[(pin + 1, 0)].fg,
+        theme.color(Token::Dim),
+        "it is pinned now, so `+ pin` is dim"
+    );
+}
+
+#[test]
+fn the_pin_button_is_dim_only_while_the_shown_folder_is_pinned() {
+    let d = tree(&[("notes/a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    let theme = Theme::default();
+    v.set_pins(vec![d.path().join("notes")]);
+    let buf = render(&mut v, 60, 12);
+    let pin = root_x(&v, Target::Pin);
+    assert_eq!(
+        buf[(pin + 1, 0)].fg,
+        theme.color(Token::Text),
+        "the session folder is a root, not a pin: it is pinnable"
+    );
+    freeze(&mut v, d.path().join("notes").to_str().expect("utf-8 path"));
+    let buf = render(&mut v, 60, 12);
+    assert_eq!(
+        buf[(pin + 1, 0)].fg,
+        theme.color(Token::Dim),
+        "the shown folder is pinned"
+    );
+}
+
+#[test]
+fn a_menu_label_too_wide_for_the_menu_ends_with_an_ellipsis() {
+    let d = tree(&[("alpha-folder-name/a.txt", ""), ("bravo-folder-name/b.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_pins(vec![
+        d.path().join("alpha-folder-name"),
+        d.path().join("bravo-folder-name"),
+    ]);
+    render(&mut v, 44, 12);
+    v.menu = Some(Menu::Overflow);
+    let buf = render(&mut v, 16, 12);
+    let lines: Vec<String> = (0..12)
+        .map(|y| row(&buf, y))
+        .filter(|l| l.contains("folder-"))
+        .collect();
+    assert!(!lines.is_empty(), "the menu lists the pinned folders: {}", screen(&buf));
+    for line in lines {
+        assert!(line.ends_with('…'), "the cut label ends with an ellipsis: {line:?}");
+    }
+}
+
+#[test]
+fn the_search_placeholder_is_a_whole_word_or_ends_with_an_ellipsis() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    // 30 columns leave the field eight cells: the whole word `search` fits, `search t` does not.
+    let buf = render(&mut v, 30, 12);
+    assert_eq!(search_field(&buf, &v), "search", "{:?}", row(&buf, 2));
+}
+
+#[test]
+fn an_unfocused_query_longer_than_its_field_ends_with_an_ellipsis() {
+    let d = tree(&[("a.txt", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.query = Edit::new("approval-with-a-very-long-query");
+    let buf = render(&mut v, 30, 12);
+    assert_eq!(search_field(&buf, &v), "approval…", "{:?}", row(&buf, 2));
+}
+
+#[test]
+fn the_breadcrumb_separators_are_one_cell() {
+    let d = tree(&[("one/two/a.txt", "")]);
+    let mut v = view_at(d.path().join("one/two").as_path(), vec![]);
+    render(&mut v, 60, 12);
+    let crumbs = v.bars.crumbs.clone();
+    assert!(crumbs.len() >= 3, "the path has folders: {crumbs:?}");
+    for pair in crumbs.windows(2) {
+        assert_eq!(
+            pair[1].0 - pair[0].1,
+            1,
+            "one cell between {:?} and {:?}",
+            pair[0].2,
+            pair[1].2
+        );
+    }
+}
+
+#[test]
+fn a_long_last_crumb_ends_with_an_ellipsis() {
+    let name = "a-very-long-folder-name-that-does-not-fit-in-the-breadcrumb-row";
+    let d = tree(&[(format!("{name}/a.txt").as_str(), "")]);
+    let mut v = view_at(d.path().join(name).as_path(), vec![]);
+    let buf = render(&mut v, 40, 12);
+    let crumbs = row(&buf, 1);
+    assert!(
+        crumbs.ends_with('…'),
+        "the cut last folder ends with an ellipsis: {crumbs:?}"
+    );
+}
+
+#[test]
+fn the_unicode_and_ascii_tiers_draw_folders_and_files_with_their_own_glyphs() {
+    let d = tree(&[("src/x.rs", ""), ("main.rs", "")]);
+    let mut v = view_at(d.path(), vec![]);
+    v.set_icon_mode(IconMode::Unicode);
+    let buf = render(&mut v, 40, 12);
+    // The list's first row is `..`; `src` and `main.rs` follow it.
+    let top = v.slots.list.y + 1;
+    assert_eq!(buf[(2, top)].symbol(), "▄", "the folder row: {:?}", row(&buf, top));
+    assert_eq!(
+        buf[(2, top + 1)].symbol(),
+        "¶",
+        "the file row: {:?}",
+        row(&buf, top + 1)
+    );
+    v.set_icon_mode(IconMode::Ascii);
+    let buf = render(&mut v, 40, 12);
+    assert_eq!(buf[(2, top)].symbol(), "d", "the folder row: {:?}", row(&buf, top));
+    assert_eq!(
+        buf[(2, top + 1)].symbol(),
+        ".",
+        "the file row: {:?}",
+        row(&buf, top + 1)
     );
 }

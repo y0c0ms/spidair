@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use hayro::hayro_syntax::Pdf;
 
 use crate::export::export;
+use crate::geometry::page_lines;
 use crate::render::{page_sizes, render_window};
 use crate::text::page_text;
 use crate::wire::{Envelope, InkStroke, Reply, Request, parse_request};
@@ -88,10 +89,11 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
             w,
             h,
             ink,
+            marks,
             ..
         } => {
             let strokes: Vec<InkStroke> = ink.iter().filter(|s| s.page == *page).cloned().collect();
-            match render_window(&current.pdf, *page, *scale, [*x, *y, *w, *h], &strokes) {
+            match render_window(&current.pdf, *page, *scale, [*x, *y, *w, *h], &strokes, marks) {
                 Ok(png) => Reply {
                     id: env.id,
                     ok: true,
@@ -118,6 +120,7 @@ fn answer(env: &Envelope, opened: &mut Option<Opened>) -> Reply {
                 id: env.id,
                 ok: true,
                 text: Some(text),
+                lines: page_lines(&current.pdf, *page).ok(),
                 ..Reply::default()
             },
             Err(e) => Reply::failed(env.id, e),

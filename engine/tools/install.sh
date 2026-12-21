@@ -9,6 +9,7 @@
 #
 # Layout (docs/engine/UPDATE.md):
 #   ~/.local/lib/spidair/versions/<version>/spidair   the real binaries (a dev build: versions/<version>-<commit>/)
+#   ~/.local/lib/spidair/versions/<version>/spidair-pdf the PDF helper, when the archive or build directory has one
 #   ~/.local/lib/spidair/current -> versions/<version> the active one (swapped by rename)
 #   ~/.local/lib/spidair/previous -> versions/<version> the rollback target, kept for `spidair update --rollback`
 #   ~/.local/bin/spidair -> ../lib/spidair/current/spidair
@@ -76,7 +77,9 @@ place() {
   case "$source" in
     *.tar.gz) tar -xzf "$source" -C "$staging" ;;
     *.zip) python3 -m zipfile -e "$source" "$staging" ;;
-    *) cp "$source" "$staging/spidair" ;;
+    *) cp "$source" "$staging/spidair"
+       # A build's directory holds the PDF helper beside the binary (cargo build -p spidair-pdf): it goes along.
+       if [ -f "$(dirname "$source")/spidair-pdf" ]; then cp "$(dirname "$source")/spidair-pdf" "$staging/spidair-pdf"; fi ;;
   esac
   # The archive holds `spidair` at its root (release.yml builds it so); a directory build is found too.
   local candidate
@@ -116,6 +119,7 @@ place() {
     echo "installed spidair $dirname (previous: ${old:-none})"
   fi
   echo "  $lib/versions/$dirname/spidair"
+  if [ -f "$lib/versions/$dirname/spidair-pdf" ]; then echo "  $lib/versions/$dirname/spidair-pdf"; fi
   echo "  $bin/spidair -> current"
   case ":$PATH:" in
     *":$bin:"*) ;;
