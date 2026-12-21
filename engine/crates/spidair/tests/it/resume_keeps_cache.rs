@@ -10,8 +10,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
+use spidair_types::COMPACTION_SUMMARY_PREFIX;
 
 use crate::support::resume::{Env, RpcStep, load_web};
+use crate::support::session::holds_entry;
 
 #[tokio::test]
 async fn a_resumed_session_keeps_the_bundle_it_loaded_in_place() {
@@ -71,6 +73,123 @@ async fn a_resume_after_a_compaction_keeps_the_bundle_in_place() {
         9,
         "the load and its reply; four turns; two after the compaction; the resumed run"
     );
+}
+
+/// A manual compaction writes its summary entry into the session, and a new process resuming that session sends the
+/// summary as the start of its context, without the early prompt the compaction dropped.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one compaction-then-resume scenario, in order")]
+async fn a_compaction_then_a_resume_keeps_the_summary_in_the_context() {
+    const FACT: &str = "PANGOLIN-7731";
+    let first = format!("Remember this for later: the release codename is {FACT}.");
+    // The interactive cut keeps a tail of 22,000 estimated tokens; four fillers of about 6,750 tokens each make the
+    // early exchange fall out of the kept tail.
+    let large = "lorem ipsum dolor sit amet ".repeat(1000);
+    let env = Env::new(vec![
+        Reply::Text(format!("Noted: the codename is {FACT}.")),
+        Reply::Text("one".into()),
+        Reply::Text("two".into()),
+        Reply::Text("three".into()),
+        Reply::Text("four".into()),
+        Reply::Text(format!("The codename is {FACT}.")),
+    ])
+    .await;
+    let session = env.path("session.jsonl");
+    let mock = &env.mock;
+    env.rpc(
+        &session,
+        vec![
+            RpcStep::Prompt(first.clone()),
+            RpcStep::Prompt(large.clone()),
+            RpcStep::Prompt(large.clone()),
+            RpcStep::Prompt(large.clone()),
+            RpcStep::Prompt(large.clone()),
+            RpcStep::Compact,
+        ],
+        |index| {
+            if index == 5 {
+                mock.expect_bust("compaction");
+            }
+        },
+    )
+    .await;
+
+    let after_compaction = std::fs::read_to_string(&session).unwrap();
+    assert!(
+        holds_entry(&after_compaction, "compaction"),
+        "the manual compaction appended a compaction entry:\n{after_compaction}"
+    );
+    let entries: Vec<Value> = after_compaction
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let compaction = entries
+        .iter()
+        .find(|entry| entry["type"] == "compaction")
+        .expect("a compaction entry");
+    let summary = compaction["summary"].as_str().expect("summary text");
+    assert!(summary.contains(FACT), "the summary keeps the early fact: {summary}");
+    assert!(
+        compaction["firstKeptEntryId"].as_str().is_some(),
+        "the compaction names its first kept entry: {compaction}"
+    );
+
+    // A new process on the same session: its first request starts from the summary, not from the dropped exchange.
+    env.print_run(&session, "What is the release codename?").await;
+    let requests = env.mock.requests();
+    assert_eq!(
+        requests.len(),
+        6,
+        "five prompts before the compaction and the resumed prompt"
+    );
+    let resumed = &requests[5];
+    let texts = request_message_texts(resumed);
+    assert!(
+        texts
+            .first()
+            .is_some_and(|text| text.contains(COMPACTION_SUMMARY_PREFIX.trim_end())),
+        "the resumed request starts with the compaction summary: {texts:#?}"
+    );
+    assert!(
+        texts[0].contains(FACT),
+        "the summary reaches the resumed request: {:.300}",
+        texts[0]
+    );
+    assert!(
+        !texts.iter().any(|text| text == &first),
+        "the early prompt the compaction dropped is not sent again: {texts:#?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "What is the release codename?"),
+        "the resumed prompt is sent: {texts:#?}"
+    );
+    let after_resume = std::fs::read_to_string(&session).unwrap();
+    assert!(
+        holds_entry(&after_resume, "compaction"),
+        "the compaction entry stays after the resume"
+    );
+    assert!(
+        after_resume.contains("What is the release codename?"),
+        "the resumed prompt was saved to the session"
+    );
+}
+
+/// The text of each message of a request body (a string content or the text blocks of a content array).
+fn request_message_texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|message| match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        })
+        .collect()
 }
 
 /// The script's reply that loads `bundle` through `enable_tools`, then answers.

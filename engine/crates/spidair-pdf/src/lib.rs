@@ -5,6 +5,7 @@
 pub mod export;
 #[cfg(test)]
 mod fixture;
+pub mod geometry;
 pub mod render;
 pub mod serve;
 pub mod text;

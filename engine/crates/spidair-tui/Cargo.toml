@@ -70,6 +70,8 @@ nix = { workspace = true, features = ["signal"] }
 # The Windows clipboard's image (clipboard_image/windows.rs). clipboard-win makes the Win32 clipboard calls, so this crate
 # keeps forbidding unsafe. BSL-1.0 (deny.toml allows it).
 clipboard-win = "5.5"
+# The Jobs tab's shell detection reads whether a WSL distribution is registered (the Lxss key of HKCU).
+winreg = "0.10"
 
 # The render bench's counting allocator (perf_tests.rs): only the `tab-bench` build has it, never the ordinary tests.
 [features]

@@ -14,6 +14,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spidair_approve::Mode;
+use spidair_brief::brief_enabled;
 use spidair_extmgr::{
     DeclaredKind, DeclaredRow, ExtConfig, ExtState, builtin_manifests, declared_rows, discover_user, resolve,
 };
@@ -420,14 +421,16 @@ fn view(settings: &Value) -> Vec<SettingRow> {
 }
 
 /// Whether the workspace brief is sent. Unset, `spidair_brief::brief_enabled` turns it on for interactive (and subagent
-/// and rpc) runs and off for headless ones, which is what Node's print run does on the wire.
+/// and rpc) runs and off for headless ones, which is what Node's print run does on the wire. The row shows the value
+/// an interactive run uses, so a first toggle saves the opposite of what the row shows.
 fn prompt(settings: &Value) -> Vec<SettingRow> {
+    let saved = lookup(settings, &["workspaceBrief", "enabled"]).and_then(Value::as_bool);
     vec![row(
         "Prompt",
         &["workspaceBrief", "enabled"],
         "Workspace brief",
         RowKind::Toggle,
-        toggle(settings, &["workspaceBrief", "enabled"], false),
+        json!(brief_enabled(Some(crate::profile::INTERACTIVE), saved)),
         "Sends the workspace brief with each prompt. Unset: on in interactive, off in headless (print/benchmark) runs.",
     )]
 }
@@ -573,6 +576,8 @@ fn cache(settings: &Value) -> Vec<SettingRow> {
 
 #[cfg(test)]
 mod tests {
+    use spidair_tui::settings::{Dir, next_value};
+
     use super::*;
 
     fn rows_of(settings: &Value) -> Vec<SettingRow> {
@@ -628,7 +633,11 @@ mod tests {
             ]
         );
         assert_eq!(find(&rows, "tui.bootAnimation").value, json!(true));
-        assert_eq!(find(&rows, "workspaceBrief.enabled").value, json!(false));
+        assert_eq!(
+            find(&rows, "workspaceBrief.enabled").value,
+            json!(true),
+            "unset: the brief is sent to an interactive run, so the row shows on"
+        );
         assert_eq!(find(&rows, "panel.maxWidthPct").value, json!(60));
         assert_eq!(find(&rows, "panel.images").value, json!("auto"));
         assert_eq!(find(&rows, "panel.autoOpenBrowser").value, json!(true));
@@ -710,6 +719,26 @@ mod tests {
         assert_eq!(find(&rows, "panel.images").value, json!("off"));
         assert_eq!(find(&rows, "web-search.duckduckgo").value, json!(true));
         assert_eq!(find(&rows, "web-search.searxng").value, json!(false));
+    }
+
+    #[test]
+    fn the_workspace_brief_row_shows_the_value_an_interactive_run_uses() {
+        let brief = |settings: &Value| {
+            let rows = rows_of(settings);
+            let row = find(&rows, "workspaceBrief.enabled").clone();
+            (row.value.clone(), row)
+        };
+        let (unset, row) = brief(&json!({}));
+        assert_eq!(unset, json!(true), "the brief is sent for an unset key");
+        let (off, _) = brief(&json!({"workspaceBrief": {"enabled": false}}));
+        assert_eq!(off, json!(false));
+        let (on, _) = brief(&json!({"workspaceBrief": {"enabled": true}}));
+        assert_eq!(on, json!(true));
+        assert_eq!(
+            next_value(&row, &unset, Dir::Enter),
+            json!(false),
+            "the first toggle of an unset key saves false, what the row showed is turned off"
+        );
     }
 
     #[test]
