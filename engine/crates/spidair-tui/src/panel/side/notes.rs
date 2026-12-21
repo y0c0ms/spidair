@@ -284,22 +284,22 @@ impl NotesView {
         self.store.load();
     }
 
-    /// Advances the view to `now` (the replies of the background jobs, the next scan). True when the screen must be
-    /// drawn again.
-    pub fn tick(&mut self, now: Instant) -> bool {
-        let mut redraw = self.store.tick(now);
+    /// Advances the view to `now` (the replies of the background jobs and, while shown, the next scan). True when the
+    /// screen must be drawn again; a hidden view draws nothing, so a change it reads then is drawn when it is shown.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
+        let mut redraw = self.store.tick(now, shown);
         if let Some(notice) = self.store.take_notice() {
             self.notice = Some(notice);
             redraw = true;
         }
         let before = self.selected;
         self.reconcile();
-        redraw || (self.selected != before)
+        shown && (redraw || (self.selected != before))
     }
 
-    /// When the view next wants a tick at `now`: the next scan while the tab has a folder.
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.store.next_deadline(now)
+    /// When the view next wants a tick at `now`: the next scan while the tab is shown and has a folder.
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        self.store.next_deadline(now, shown)
     }
 
     /// How many notes the tab holds.

@@ -248,6 +248,8 @@ pub enum Chrome {
     Pin,
     /// A root an extension added: the plug.
     Plug,
+    /// The view root Shift+Enter set: the eye.
+    View,
     /// The `…` button of the roots row that holds the roots which do not fit.
     Overflow,
     /// The search field's mark.
@@ -267,6 +269,7 @@ pub fn chrome(which: Chrome, mode: IconMode) -> &'static str {
         Chrome::Filesystem => ("\u{f0a0}", "⊞", "#"),
         Chrome::Pin => ("\u{f08d}", "◆", "^"),
         Chrome::Plug => ("\u{f1e6}", "⌁", "+"),
+        Chrome::View => ("\u{f06e}", "◎", "o"),
         Chrome::Overflow => ("\u{f141}", "…", "..."),
         Chrome::Search => ("\u{f002}", "⌕", "/"),
         Chrome::Separator => ("\u{f105}", "›", ">"),
