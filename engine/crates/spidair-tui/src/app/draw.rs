@@ -33,10 +33,33 @@ impl App {
         self.editor
             .set_border_token(if elsewhere { Token::Muted } else { Token::Border });
         let footer = self.prompt_footer();
-        let borders = self.prompt.borders(&footer, scrolled_up, area.width);
+        let borders = self.prompt.borders(&footer, scrolled_up, self.prompt_width(area.width));
         self.editor.set_frame(Some(self.prompt.editor_frame(borders)));
         self.footer.set_native(self.editor.hides_footer());
         self.editor.set_max_rows((area.height * 3 / 10).max(5));
+    }
+
+    /// The columns the prompt's editor and frame get of `width`: the round button's columns are taken off them while the
+    /// round button is shown (voice on, VM-48), so the text never runs under the button and the frame's right border stays
+    /// visible. With voice off the prompt takes the full width, so the footer keeps the model name.
+    pub(super) fn prompt_width(&self, width: u16) -> u16 {
+        if self.round_button_shown() {
+            width.saturating_sub(crate::voice::render::BUTTON_WIDTH)
+        } else {
+            width
+        }
+    }
+
+    /// Whether the prompt line is shown: the editor is the prompt area (no dialog, or one that takes the editor). The
+    /// round button is on the prompt line only then (VM-48).
+    pub(super) fn prompt_line_shown(&self) -> bool {
+        self.dialogs.front().is_none_or(|(dialog, _)| dialog.uses_editor())
+    }
+
+    /// Whether the round button is drawn: the prompt line is shown and voice is on. With voice off nothing of voice is
+    /// drawn on the prompt line.
+    pub(super) fn round_button_shown(&self) -> bool {
+        self.prompt_line_shown() && self.voice.strip.is_on()
     }
 
     /// The instant a frame is painted at: the wall clock, or the one a test fixed (see [`App::fix_draw_clock`]).
@@ -45,6 +68,10 @@ impl App {
     }
 
     /// Lays out and paints the whole screen into `frame`, places the cursor, and clears the dirty flag.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over the screen's rows; the voice panel adds its own row split"
+    )]
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         self.sync_plan();
         self.dirty = false;
@@ -59,9 +86,10 @@ impl App {
         };
         // Space goes to the input first, then the command list, the footer, the chrome around the editor, the header;
         // the transcript gets the rest.
-        let input = take(match self.dialogs.front_mut() {
+        let prompt_width = self.prompt_width(width);
+        let input_rows = take(match self.dialogs.front_mut() {
             Some((dialog, _)) if !dialog.uses_editor() => dialog.height(width),
-            _ => self.editor.height(width),
+            _ => self.editor.height(prompt_width),
         });
         // The command list stays out of the way of a dialog.
         let completion_want = if self.dialogs.is_empty() {
@@ -70,6 +98,7 @@ impl App {
             0
         };
         let completion = take(completion_want);
+        let voice = take(self.voice_height());
         let footer = take(self.footer.height(width));
         let above = take(self.widgets.height_above(main_width));
         let below = take(self.widgets.height_below(width));
@@ -80,7 +109,10 @@ impl App {
         let in_main_column = |r: Rect| Rect::new(r.x, r.y, main_width, r.height);
         let above = in_main_column(rows.next(above));
         let completion = rows.next(completion);
-        let (input, below, footer) = (rows.next(input), rows.next(below), rows.next(footer));
+        let voice_panel = in_main_column(rows.next(voice));
+        let (prompt, below, footer) = (rows.next(input_rows), rows.next(below), rows.next(footer));
+        // The editor keeps the columns the round button takes at the prompt line's right end (while the panel shows).
+        let input = Rect::new(prompt.x, prompt.y, prompt_width, prompt.height);
         let (main, side_column) = split_side(body, side, self.side.takes_over());
         // The tab strip is the main area's own top row (the side column keeps its full height): it shows once a second
         // main view has ever been opened in the session, and then never hides, so the layout does not jump.
@@ -124,6 +156,16 @@ impl App {
         self.footer.render(footer, buf, theme);
         self.input_area = input;
         let cursor = Self::paint_input(&mut self.dialogs, &mut self.editor, input, buf, theme);
+        let now = self.paint_now();
+        let round = self.round_button_shown();
+        Self::paint_voice(
+            &mut self.voice,
+            (voice_panel, prompt),
+            buf,
+            theme,
+            now,
+            (round, self.glyph_tier),
+        );
         // The input is painted last of the panes, so a text selection over the prompt is highlighted after it.
         self.paint_prompt_selection(buf);
         // The overlay goes over the whole frame; the cursor stays hidden under it. A side view's box (the Git tab's

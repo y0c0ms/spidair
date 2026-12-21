@@ -1,20 +1,23 @@
 //! The side panel's tab strip as the operator drives it in a real `spidair` in a pty: every header icon takes one left
 //! click (SGR 1006 press and release) and shows its tab; every `alt+N` key shows its tab; and the overflow count `+N` of
 //! a narrow column is a click that shows the nearest hidden tab, while the collapse button still collapses.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "test helpers: a failure should fail the test loudly"
 )]
 
+#[cfg(unix)]
 use std::time::Duration;
 
 use spidair_tui::panel::side::ViewIcon;
 use spidair_tui::panel::side::icons;
 use spidair_tui::prompt_frame::icons::IconMode;
 
-use crate::side_focus_pty::{click, divider, ruler, session_at, tab_cell};
+#[cfg(unix)]
+use crate::side_focus_pty::{click, session_at, tab_cell};
+use crate::side_focus_pty::{divider, ruler};
 
 /// The tabs in strip order, with the title the header shows for each. The first nine have an `alt+N` key; the Browser
 /// tab (opt-in, on in these sessions) is the ninth.
@@ -48,7 +51,7 @@ fn header_cells(screen: &str) -> Vec<char> {
 
 /// Whether the header shows `title` as the current tab: its icon, a space and the name (at this width the strip shows
 /// icons only, so the name is the left part's).
-fn shows_tab(screen: &str, icon: ViewIcon, title: &str) -> bool {
+pub(crate) fn shows_tab(screen: &str, icon: ViewIcon, title: &str) -> bool {
     let header: String = header_cells(screen).into_iter().collect();
     MODES
         .into_iter()
@@ -72,6 +75,7 @@ fn collapse_column(screen: &str) -> u16 {
 
 /// Every header icon takes one left click, and the click shows its tab. At 200 columns the column is wide enough for
 /// all nine strip cells, so every icon has its own cell on the header row.
+#[cfg(unix)]
 #[test]
 fn each_header_icon_takes_one_left_click_and_its_tab_shows() {
     let (_h, mut term) = session_at(Some(200));
@@ -91,6 +95,7 @@ fn each_header_icon_takes_one_left_click_and_its_tab_shows() {
 }
 
 /// Each tab's `alt+N` key shows the tab, as its icon's click does.
+#[cfg(unix)]
 #[test]
 fn each_tab_key_alt_n_shows_its_tab() {
     let (_h, mut term) = session_at(Some(200));
@@ -112,6 +117,7 @@ fn each_tab_key_alt_n_shows_its_tab() {
 /// At 100 columns the column holds fewer cells than there are tabs. The session has the Files tab on show, so the strip
 /// shows the tabs up to it and a trailing `+N` count; a click on the count shows the nearest hidden tab after it (Git).
 /// The collapse button at the header's right still collapses the column.
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_overflow_count_shows_the_nearest_hidden_tab() {
     let (_h, mut term) = session_at(Some(100));
@@ -146,6 +152,7 @@ fn a_click_on_the_overflow_count_shows_the_nearest_hidden_tab() {
 /// Alt+N shows the Agents or the Git tab with the keys, even with the file view open in the main area (the session's
 /// `/edit`); Esc gives the keys back, and typed text then lands in the prompt (issue 40, Agents and Git). Tab with a file
 /// view open moves between the column and the file, so it is not sent here (the state tests cover Tab).
+#[cfg(unix)]
 #[test]
 fn esc_from_agents_and_git_returns_the_keys_and_typing_lands_in_the_prompt() {
     for (digit, title) in [(b'1', "Agents"), (b'4', "Git")] {

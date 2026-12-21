@@ -27,6 +27,7 @@ mod detail;
 mod gate;
 mod mode;
 mod risk;
+pub mod voice;
 
 pub use bash::is_read_only;
 pub use decide::{Answer, AskRequest, Decision, Grants, Key, decide, key, no_bridge};

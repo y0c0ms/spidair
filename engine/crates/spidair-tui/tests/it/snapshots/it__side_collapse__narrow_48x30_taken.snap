@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 664
 expression: taken
 ---
  2·D Diagrams      A2 D  F  G  N  T  J2 I  C  »
