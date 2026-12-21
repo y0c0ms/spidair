@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-║  D Diagrams  1/2                            Diagrams    »
+║  D Diagrams  1/2 · 100%                     Diagrams    »
 ║ ──────────────────────────────────────────────────────────
 ║     ╭─Engine─────────────────────╮
 ║     │                            │
@@ -13,6 +13,6 @@ expression: screen(&rows)
 ║     │          │                 │  │
 ║     │          │                 │  │
 ║     │          │                 │  │
-║ ←/→ other diagrams · enter full screen
+║ ←/→ other diagrams
 ║ ──────────────────────────────────────────────────────────
 ║ alt+0 settings · alt+1-9 tabs · alt+\ hide

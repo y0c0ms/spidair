@@ -30,6 +30,9 @@ pub const OPEN_ELSEWHERE_MESSAGE: &str = "This session is open in another pane o
 pub const DETACHED_MESSAGE: &str =
     "the session file was deleted or locked by another program; this session is no longer being saved";
 
+/// The error of a write after the session was handed over to a new build (see [`Session::release_hold`]).
+const HANDED_OVER_MESSAGE: &str = "the session was handed over to a new engine; this one writes nothing more to it";
+
 /// The entries [`Session::load`] has parsed on the calling thread so far. A test reads the difference over one
 /// operation: the entries that operation reads from the file.
 pub fn entries_loaded_on_this_thread() -> u64 {
@@ -170,6 +173,8 @@ pub struct Session {
     hold: Option<lock::Hold>,
     /// A write to the file failed (it was deleted or locked by another program): nothing more is written to it.
     detached: bool,
+    /// The hand-over of a restart gave the file to the new build (see `release_hold`): this handle writes nothing more.
+    handed_over: bool,
     /// Another process held the file when this one opened it (see `is_open_elsewhere`).
     open_elsewhere: bool,
     /// The identity of the file this handle indexed (see `same_file`). An append that finds another identity under the name
@@ -369,6 +374,7 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: None,
             detached: false,
+            handed_over: false,
             open_elsewhere: false,
             file_id: None,
         })
@@ -439,6 +445,7 @@ impl Session {
             inbox: InboxTracker::default(),
             hold: Some(hold),
             detached: false,
+            handed_over: false,
             open_elsewhere,
             file_id,
         };
@@ -774,6 +781,9 @@ impl Session {
         if self.detached {
             return Err(Error::Session(DETACHED_MESSAGE.into()));
         }
+        if self.handed_over {
+            return Err(Error::Session(HANDED_OVER_MESSAGE.into()));
+        }
         if !self.on_disk {
             let (id, parent_id, timestamp) = self.ids();
             return self.write_pending(&make(id, parent_id, timestamp));
@@ -814,10 +824,11 @@ impl Session {
         Ok(id)
     }
 
-    /// Whether a failed write has ended the saving of this session: its file was deleted or locked by another program.
-    /// Nothing more is written to it; the conversation it holds is still in memory.
+    /// Whether the saving of this session has ended: a failed write (its file was deleted or locked by another program),
+    /// or a hand-over gave the file to the new build (see [`Session::release_hold`]). Nothing more is written to it; the
+    /// conversation it holds is still in memory.
     pub fn is_detached(&self) -> bool {
-        self.detached
+        self.detached || self.handed_over
     }
 
     /// True when another spidair process held the file when this one opened it. Both write to it; a host says so once
@@ -826,22 +837,13 @@ impl Session {
         self.open_elsewhere
     }
 
-    /// Gives up the shared hold on the file: another spidair's open of it is then not open elsewhere, and a claim on it is
-    /// granted. A hand-over does this before the new build starts (it opens the file itself; the old process waits as its
-    /// parent and writes nothing more). A hand-over that fails is undone with [`Session::take_hold`].
+    /// Hands the file over to the new build: this handle gives up the shared hold (another spidair's open of it is then not
+    /// open elsewhere, and a claim on it is granted) and writes nothing more, so no append of this process can land after
+    /// the new build's. A hand-over does this once the old engine has stopped its work and before the new build starts (it
+    /// opens the file itself).
     pub fn release_hold(&mut self) {
         self.hold = None;
-    }
-
-    /// Takes the shared hold again after [`Session::release_hold`], when the hand-over did not start the new build.
-    ///
-    /// # Errors
-    /// The file is being deleted or rewritten by another spidair (see `lock::hold`).
-    pub fn take_hold(&mut self) -> Result<()> {
-        if self.hold.is_none() {
-            self.hold = Some(lock::hold(&self.path)?);
-        }
-        Ok(())
+        self.handed_over = true;
     }
 
     /// Keeps `entry` pending (its file is created with the first user or assistant message) and makes it the leaf.
@@ -940,6 +942,9 @@ impl Session {
 
     /// Creates the file with the pending lines.
     pub(crate) fn flush(&mut self) -> Result<()> {
+        if self.handed_over {
+            return Err(Error::Session(HANDED_OVER_MESSAGE.into()));
+        }
         let hold = lock::hold(&self.path)?;
         write_new_file(&self.path, &self.pending).map_err(|e| {
             Error::Session(format!(
@@ -1210,7 +1215,8 @@ impl Session {
 /// torn one. Where the file system refuses hard links (FAT, some network mounts), the file is created under its name and
 /// synced instead, which a cut can leave torn: that is the fallback only. A file already at `path` is an error.
 pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = temp_path(path);
+    // Each writer has its own temp name: a shared one let a writer hard-link another's bytes under the name and return Ok.
+    let temp = spidair_types::temp_beside(path);
     let _ = fs::remove_file(&temp);
     // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
     // with access denied) is an error, never a file made under the name.
@@ -1351,6 +1357,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::json;
     use spidair_types::{AssistantMessage, ContentBlock, CustomMessage, ToolResultMessage, UserMessage};
 
@@ -2173,18 +2181,31 @@ mod tests {
         );
     }
 
+    /// The hand-over's cut-over (#33): after `release_hold` no append of this handle reaches the file, the file is
+    /// claimable, and the session counts as no longer saved.
     #[test]
-    fn a_released_hold_leaves_the_session_claimable_until_it_is_taken_again() {
+    fn a_handed_over_session_writes_nothing_more() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("handed.jsonl");
+        let path = dir.path().join("cut.jsonl");
         let mut session = Session::create_at(&path, dir.path()).unwrap();
         session
-            .append_message(Message::User(UserMessage::new("first")))
+            .append_message(Message::User(UserMessage::new("before")))
             .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
         session.release_hold();
+        assert!(session.is_detached(), "a handed-over session is no longer saved");
+        assert!(
+            session
+                .append_message(Message::User(UserMessage::new("after")))
+                .is_err()
+        );
+        assert!(session.append_custom("engine_restart", None).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "the file is the same after the cut-over"
+        );
         assert!(lock::claim(&path).unwrap().is_some(), "released: a claim is granted");
-        session.take_hold().unwrap();
-        assert!(lock::claim(&path).unwrap().is_none(), "taken again: a claim is refused");
     }
 
     #[test]
@@ -2755,5 +2776,99 @@ mod tests {
         let before = calls;
         report_load(1);
         assert_eq!(seen.borrow().0, before, "no observer is set after the call");
+    }
+
+    /// `write_new_file` for `first_writes_race`: the real code has no pause, so the seam is not waited on.
+    fn write_new_file_without_seam(path: &Path, bytes: &[u8], _seam: &std::sync::Barrier) -> std::io::Result<()> {
+        write_new_file(path, bytes)
+    }
+
+    #[cfg(unix)]
+    /// Writes `bytes` to a new `path` with the unlocked shape: one temp name for every writer, removed and rewritten by each.
+    /// It waits at `seam` after its write, so the writers all write before any of them links. It waits a second time before
+    /// its link: the last writer to arrive at the first wait would otherwise be released first and link its own bytes.
+    fn unlocked_write_new_file(path: &Path, bytes: &[u8], seam: &std::sync::Barrier) -> std::io::Result<()> {
+        let temp = temp_path(path);
+        let _ = fs::remove_file(&temp);
+        let written = fs::write(&temp, bytes);
+        seam.wait();
+        seam.wait();
+        written?;
+        let linked = fs::hard_link(&temp, path);
+        let _ = fs::remove_file(&temp);
+        linked
+    }
+
+    /// One of the racing writers of `first_writes_race`: its own bytes, written after the barrier.
+    fn write_as_writer(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        path: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> (usize, std::io::Result<()>) {
+        let bytes = format!("writer {i}\n").into_bytes();
+        barrier.wait();
+        (i, write(path, &bytes, seam))
+    }
+
+    /// The four writers of one `first_writes_race` round, started together on `path`.
+    fn spawn_first_writers(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        path: &Path,
+    ) -> Vec<std::thread::JoinHandle<(usize, std::io::Result<()>)>> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        (0..4)
+            .map(|i| {
+                let (path, barrier, seam) = (path.to_path_buf(), barrier.clone(), seam.clone());
+                std::thread::spawn(move || write_as_writer(write, &path, i, &barrier, &seam))
+            })
+            .collect()
+    }
+
+    /// Four threads create one new file at once, each with its own bytes, `rounds` times. Every round must have one Ok
+    /// writer, and the file must hold exactly the bytes of that writer. The writers share a `seam` barrier, which a shape
+    /// may wait on between its write and its link. Returns the first round that breaks that.
+    fn first_writes_race(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        rounds: usize,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..rounds {
+            let path = dir.path().join(format!("round{round}.jsonl"));
+            let results: Vec<_> = spawn_first_writers(write, &path)
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect();
+            let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| *i).collect();
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            if winners.len() != 1 || held != format!("writer {}\n", winners[0]) {
+                return Some(format!("round {round}: winners {winners:?}, file holds {held:?}"));
+            }
+        }
+        None
+    }
+
+    /// Four threads that create one new session file at once: one of them creates it, the others are refused, and the
+    /// file holds the bytes of the one that was created.
+    #[test]
+    fn four_first_writes_of_one_session_path_keep_the_winners_bytes() {
+        assert_eq!(first_writes_race(write_new_file_without_seam, 200), None);
+    }
+
+    /// The unlocked shape (one temp name for every writer) is found by the same race: a writer returns Ok with another
+    /// writer's bytes under its name.
+    // The naive shape fails by ENOENT on the second rename, a Unix behaviour; Windows renames differently, so the proof runs on Unix only (the real-code race test runs everywhere).
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "the race found the unlocked shape")]
+    fn the_unlocked_temp_name_of_first_writes_is_found_by_the_race() {
+        let found = first_writes_race(unlocked_write_new_file, 200);
+        assert!(
+            found.is_none(),
+            "the race found the unlocked shape: {}",
+            found.unwrap_or_default()
+        );
     }
 }

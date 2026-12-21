@@ -29,6 +29,7 @@ spidair-skills.workspace = true
 spidair-models.workspace = true
 spidair-sesync.workspace = true
 spidair-types.workspace = true
+spidair-image.workspace = true
 spidair-agent.workspace = true
 spidair-lazy.workspace = true
 spidair-tools.workspace = true

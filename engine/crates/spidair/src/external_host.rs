@@ -33,7 +33,7 @@ pub(crate) async fn register_external(config: &mut Config, env: &Env) {
 fn may_ask(terminal: bool, env: &Env) -> bool {
     terminal
         && env.get("SPIDAIR_SUBAGENT_DEPTH").is_none_or(|d| d.trim() == "0")
-        && crate::restart::report_from(|key| env.get(key)).is_none()
+        && crate::restart::report_from(|key| env.get(key).or_else(|| crate::restart::start_value(key))).is_none()
 }
 
 /// The registered external providers `/login` may offer: all but those known to have no sign-in.
