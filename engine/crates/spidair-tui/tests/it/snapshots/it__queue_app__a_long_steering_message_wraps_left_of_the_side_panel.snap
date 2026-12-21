@@ -23,6 +23,6 @@ expression: "screen(&mut app, 100, 24)"
  steering steering steering steering steering steering steering
  steering steering steering steering steering steering steering…
  ↳ Alt+Up to edit all queued messages · esc esc to interrupt the agent…
-╭─ no-model | /  | $0.000 ─────────────────────────────────────────────────────────────────────────╮
-│                                                                                                  │
-╰─ ▀ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯
+╭─ no-model | /  | $0.000 ──────────────────────────────────────────────────────────────────────╮
+│                                                                                               │ ◯
+╰─ ▀ 0s | ↑ 0 | ↓ 0 | ~ - | » - ────────────────────────────────────────────────────────────────╯

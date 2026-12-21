@@ -1,0 +1,343 @@
+//! Rig mode (P2; VM-170, VM-171, VM-173, F1, F2): recorded input, null sinks and the simulated echo path. No device is
+//! opened. The main loop reads commands (a thread reads stdin) and mic frames (a thread paces the WAV at real time), and
+//! answers with events on stdout, one JSON object per line (design 4.2).
+
+mod mic;
+mod session;
+
+use crate::clients::{Endpoint, reachable, stt_event, tts_event};
+use crate::protocol::{Command, Event, Open, decode_command, event_line};
+use session::Session;
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+/// The exit code when stdin cannot be read as UTF-8 text (or cannot be read): the helper stops with an error (finding 4).
+const EXIT_STDIN: i32 = 1;
+/// How long the main loop waits for a message before it checks the mic watchdog.
+const POLL: Duration = Duration::from_millis(100);
+/// No frame for this long while a clip is open: the source is stalled (an error, never silence). One second is 31 frames
+/// missed; the open utterance is closed at the stall, so a stall of a longer source ends its speech before the source ends.
+const STALL: Duration = Duration::from_secs(1);
+
+/// What the reader threads send to the main loop.
+#[derive(Debug)]
+pub(crate) enum Msg {
+    /// A command from stdin.
+    Cmd(Command),
+    /// A stdin line that is not a command (the detail names the problem).
+    BadLine(String),
+    /// stdin ended: the helper closes.
+    StdinEnd,
+    /// A stdin line is not UTF-8 text, or stdin cannot be read: the helper stops with an error.
+    StdinError,
+    /// One capture frame of 512 samples (from the mic clip, or silence once the clip ended).
+    Frame(Vec<i16>),
+    /// A speech-to-text request answered (from its own thread).
+    Stt(crate::transcribe::Done),
+    /// The mic clip cannot be read (the detail names why).
+    MicFault(String),
+}
+
+/// Writes one event to stdout as a JSON line.
+pub(crate) fn emit(event: &Event) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(event_line(event).as_bytes());
+    let _ = out.flush();
+}
+
+/// Runs the helper with its arguments and returns the exit code. P2 has no device backend: `--rig` is required.
+#[must_use]
+pub fn run(args: &[String]) -> i32 {
+    if !args.iter().any(|a| a == "--rig") {
+        emit(&Event::Error {
+            kind: "not_built".into(),
+            detail: "P2 builds the rig only: start with --rig (device capture is P3)".into(),
+        });
+        return 2;
+    }
+    let (tx, rx) = mpsc::channel();
+    spawn_stdin(tx.clone());
+    let mut helper = Helper {
+        tx,
+        session: None,
+        last_frame: Instant::now(),
+        stalled: false,
+        exit_code: 0,
+    };
+    helper.serve(&rx)
+}
+
+fn spawn_stdin(tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else {
+                let _ = tx.send(Msg::StdinError);
+                return;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let msg = match decode_command(&line) {
+                Ok(command) => Msg::Cmd(command),
+                Err(detail) => Msg::BadLine(detail),
+            };
+            if tx.send(msg).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Msg::StdinEnd);
+    });
+}
+
+/// The speech services named in `open` are checked by a connection (nothing is sent). A refused one is an `error` of kind
+/// `stt_down` or `tts_down` (F12, F13), with no text in it.
+fn check_services(open: &Open) {
+    if let Some(url) = open.stt_url.as_deref()
+        && let Err(error) = Endpoint::parse(url).and_then(|endpoint| reachable(&endpoint))
+    {
+        emit(&stt_event(&error));
+    }
+    if let Some(url) = open.tts_url.as_deref()
+        && let Err(error) = Endpoint::parse(url).and_then(|endpoint| reachable(&endpoint))
+    {
+        emit(&tts_event(&error));
+    }
+}
+
+/// Whether the main loop goes on.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Go,
+    Stop,
+}
+
+struct Helper {
+    tx: Sender<Msg>,
+    session: Option<Session>,
+    last_frame: Instant,
+    stalled: bool,
+    /// The exit code the helper returns: 0, or `EXIT_STDIN` when stdin failed.
+    exit_code: i32,
+}
+
+impl Helper {
+    /// The main loop: runs until stdin ends, `close` or a stdin error; returns the exit code.
+    fn serve(&mut self, rx: &Receiver<Msg>) -> i32 {
+        loop {
+            let flow = match rx.recv_timeout(POLL) {
+                Ok(msg) => self.handle(msg),
+                Err(RecvTimeoutError::Timeout) => Flow::Go,
+                Err(RecvTimeoutError::Disconnected) => Flow::Stop,
+            };
+            if flow == Flow::Stop {
+                break;
+            }
+            self.check_stall();
+        }
+        if let Some(session) = self.session.take() {
+            session.close();
+        }
+        self.exit_code
+    }
+
+    fn handle(&mut self, msg: Msg) -> Flow {
+        match msg {
+            Msg::Cmd(command) => return self.command(command),
+            Msg::Frame(frame) => {
+                self.last_frame = Instant::now();
+                self.stalled = false;
+                if let Some(session) = self.session.as_mut() {
+                    session.frame(&frame);
+                }
+            }
+            Msg::Stt(done) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.stt_done(done);
+                }
+            }
+            Msg::MicFault(detail) => {
+                emit(&Event::Error {
+                    kind: "mic_file".into(),
+                    detail,
+                });
+                if let Some(session) = self.session.as_mut() {
+                    session.mic_fault();
+                }
+            }
+            Msg::BadLine(detail) => emit(&Event::Error {
+                kind: "protocol".into(),
+                detail,
+            }),
+            Msg::StdinEnd => return Flow::Stop,
+            Msg::StdinError => {
+                emit(&Event::Error {
+                    kind: "stdin_error".into(),
+                    detail: "stdin is not UTF-8 text, or cannot be read".into(),
+                });
+                self.exit_code = EXIT_STDIN;
+                return Flow::Stop;
+            }
+        }
+        Flow::Go
+    }
+
+    fn command(&mut self, command: Command) -> Flow {
+        match command {
+            Command::Open(open) => self.open(&open),
+            Command::Close => return Flow::Stop,
+            other => match self.session.as_mut() {
+                Some(session) => session.command(other),
+                None => emit(&Event::Error {
+                    kind: "not_open".into(),
+                    detail: "the command needs an open helper".into(),
+                }),
+            },
+        }
+        Flow::Go
+    }
+
+    fn open(&mut self, open: &Open) {
+        if self.session.is_some() {
+            emit(&Event::Error {
+                kind: "already_open".into(),
+                detail: "the helper is open; close it first".into(),
+            });
+            return;
+        }
+        self.last_frame = Instant::now();
+        self.stalled = false;
+        check_services(open);
+        self.session = Some(Session::open(open, self.tx.clone()));
+    }
+
+    /// The mic watchdog: a clip that delivers no frame for `STALL` is a stalled source, reported once until frames resume.
+    /// The open utterance is closed at the stall (its `speech_end` comes now, not when the source ends).
+    fn check_stall(&mut self) {
+        if let Some(event) = self.stall_event(Instant::now()) {
+            emit(&event);
+        }
+    }
+
+    /// The `source_stalled` event, when the open clip has delivered no frame for longer than `STALL` at `now`. The clock is
+    /// a parameter so a test can drive the watchdog without waiting.
+    fn stall_event(&mut self, now: Instant) -> Option<Event> {
+        let live = self.session.as_ref().is_some_and(Session::mic_live);
+        if live && !self.stalled && now.saturating_duration_since(self.last_frame) > STALL {
+            self.stalled = true;
+            if let Some(session) = self.session.as_mut() {
+                session.source_stalled();
+            }
+            return Some(Event::Error {
+                kind: "source_stalled".into(),
+                detail: "no capture frames for 1 s".into(),
+            });
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Helper, Msg, STALL};
+    use crate::dsp::FRAME;
+    use crate::protocol::Event;
+    use crate::rig::session::Session;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// The stall of a source that stops sending frames (P2 race, VM-170). The helper process's FIFO version is
+    /// `tests/rig/race.rs` (unix only, mkfifo); this one drives the same watchdog through the main loop's channel, so it
+    /// runs on every OS. The source sends one second of frames and then stops sending: no frame is invented.
+    #[test]
+    fn p2_race_source_stalled_emits_error_not_silence() {
+        let (tx, rx) = mpsc::channel();
+        let mut helper = Helper {
+            tx: tx.clone(),
+            session: Some(Session::for_test_live()),
+            last_frame: Instant::now(),
+            stalled: false,
+            exit_code: 0,
+        };
+        for _ in 0..31 {
+            tx.send(Msg::Frame(vec![0; FRAME])).expect("the channel is open");
+        }
+        while let Ok(msg) = rx.try_recv() {
+            let _ = helper.handle(msg);
+        }
+        let heard = helper.last_frame;
+        let timeline = helper.session.as_ref().map(Session::timeline);
+        assert_eq!(timeline, Some(31 * 512), "one second of frames reached the session");
+
+        assert_eq!(
+            helper.stall_event(heard + Duration::from_millis(900)),
+            None,
+            "inside the 1 s window the source is not stalled"
+        );
+        assert_eq!(
+            helper.stall_event(heard + STALL + Duration::from_millis(100)),
+            Some(Event::Error {
+                kind: "source_stalled".into(),
+                detail: "no capture frames for 1 s".into(),
+            }),
+            "a source that stops sending is reported as source_stalled, not as silence"
+        );
+        assert_eq!(
+            helper.stall_event(heard + STALL + Duration::from_secs(5)),
+            None,
+            "the stall is reported once until frames resume"
+        );
+        assert_eq!(
+            helper.session.as_ref().map(Session::timeline),
+            timeline,
+            "the stall invents no frame: the sink's timeline does not advance"
+        );
+
+        let _ = tx.send(Msg::Frame(vec![0; FRAME]));
+        if let Ok(msg) = rx.try_recv() {
+            let _ = helper.handle(msg);
+        }
+        let resumed = helper.last_frame;
+        assert_eq!(
+            helper.stall_event(resumed + Duration::from_millis(500)),
+            None,
+            "frames resumed: the next stall is 1 s after them"
+        );
+    }
+
+    /// VM-192: with voice off the helper holds no session (so no device is open) and loads no speech model; the watchdog
+    /// and the frame clock change nothing. The control: an open loads the model once, so the counter does measure a load.
+    #[test]
+    fn vm192_silero_not_loaded_when_off() {
+        let (tx, _rx) = mpsc::channel();
+        let mut helper = Helper {
+            tx,
+            session: None,
+            last_frame: Instant::now(),
+            stalled: false,
+            exit_code: 0,
+        };
+        for _ in 0..50 {
+            helper.check_stall();
+        }
+        assert!(
+            helper.session.is_none(),
+            "VM-190: voice off holds no session, so no device is open"
+        );
+        assert_eq!(
+            crate::silero::loads_on_this_thread(),
+            0,
+            "VM-192: the Silero model is not loaded while voice is off"
+        );
+        let open = crate::protocol::decode_command(
+            r#"{"cmd":"open","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":1000}"#,
+        )
+        .expect("a valid open command");
+        let _ = helper.handle(Msg::Cmd(open));
+        assert_eq!(
+            crate::silero::loads_on_this_thread(),
+            1,
+            "control: an open loads the model once"
+        );
+    }
+}

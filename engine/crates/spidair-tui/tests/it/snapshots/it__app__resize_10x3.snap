@@ -2,6 +2,6 @@
 source: crates/spidair-tui/tests/it/app.rs
 expression: "screen(&mut app, 10, 3)"
 ---
-╭─ clau… ╮
-│        │
-╰─ @ 7s ─╯
+╭─ c… ╮
+│     │ ◯
+╰─────╯

@@ -27,6 +27,15 @@ pub(crate) fn binary_name() -> &'static str {
     if cfg!(windows) { "spidair.exe" } else { "spidair" }
 }
 
+/// The file name of the PDF helper (`spidair-pdf`) on this platform: the release archive holds it next to the engine.
+pub(crate) fn helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-pdf.exe"
+    } else {
+        "spidair-pdf"
+    }
+}
+
 /// The install under a home directory: `<home>/.local/lib/spidair` with the binaries in `<home>/.local/bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
