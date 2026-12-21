@@ -44,7 +44,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
     let current = spidair_update::running_version();
     println!("spidair {}", crate::build_identity::version_string());
     if args.rollback {
-        require_managed(layout)?;
+        require_managed(layout, &config)?;
         let (from, to) = rollback(layout)?;
         println!("rolled back from spidair {from} to {to}");
         println!("restart spidair to run {to}");
@@ -52,7 +52,7 @@ fn run_inner(args: &UpdateArgs, config: UpdateConfig, layout: &Layout) -> Result
     }
     // A checkout's binary is told how to get a release install before any network request.
     if !args.check {
-        require_managed(layout)?;
+        require_managed(layout, &config)?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -95,39 +95,24 @@ fn settings_update() -> Result<serde_json::Value, UpdateError> {
 }
 
 /// A checkout's binary is not a release install: it says how to get one instead of replacing itself.
-fn require_managed(layout: &Layout) -> Result<(), UpdateError> {
+fn require_managed(layout: &Layout, config: &UpdateConfig) -> Result<(), UpdateError> {
     let exe = std::env::current_exe().map_err(UpdateError::Io)?;
     if layout.is_managed(&exe) {
         return Ok(());
     }
-    Err(UpdateError::Refused(format!(
+    Err(UpdateError::Refused(dev_build_text(&exe, layout, config)))
+}
+
+/// The refusal of a development build. The installer is named by its URL at this version's tag (the public copy), never
+/// by a path: a path would be the one of the machine that built the binary (CI's workspace, on the release).
+fn dev_build_text(exe: &Path, layout: &Layout, config: &UpdateConfig) -> String {
+    format!(
         "this spidair is a development build ({}), and /update only replaces a release install under {}.\n\
-         Run {} once, then use the installed spidair.",
+         Run the installer once ({}), then use the installed spidair.",
         exe.display(),
         layout.root().display(),
-        install_script()
-    )))
-}
-
-/// `engine/tools/install.sh` of the checkout this binary was built from (a dev build is the only path that asks).
-fn install_script() -> String {
-    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    normalize(&engine.join("tools").join("install.sh"))
-        .display()
-        .to_string()
-}
-
-fn normalize(path: &Path) -> std::path::PathBuf {
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+        config.install_script_url(&spidair_update::running_version())
+    )
 }
 
 /// The release and its notes: `latest` is the newest stable one; `target` is the version `--to` named (which can be
@@ -212,7 +197,7 @@ async fn run_tui(
     let client = ReleaseClient::new(config)?;
     match action {
         "rollback" => {
-            if !managed_here(ui, layout)? {
+            if !managed_here(ui, layout, client.config())? {
                 return Ok(());
             }
             let (from, to) = rollback(layout)?;
@@ -224,7 +209,7 @@ async fn run_tui(
             Ok(())
         }
         "" | "check" => {
-            if action.is_empty() && !managed_here(ui, layout)? {
+            if action.is_empty() && !managed_here(ui, layout, client.config())? {
                 return Ok(());
             }
             let found = check(&client, &current).await?;
@@ -294,20 +279,13 @@ async fn show_available(
 }
 
 /// Whether this binary is a release install; a checkout's binary is told how to get one and the command stops there.
-fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout) -> Result<bool, UpdateError> {
-    if layout.is_managed(&std::env::current_exe().map_err(UpdateError::Io)?) {
+fn managed_here(ui: &UnboundedSender<UiRequest>, layout: &Layout, config: &UpdateConfig) -> Result<bool, UpdateError> {
+    let exe = std::env::current_exe().map_err(UpdateError::Io)?;
+    if layout.is_managed(&exe) {
         return Ok(true);
     }
-    notify(ui, &dev_build_message(layout), Level::Error);
+    notify(ui, &dev_build_text(&exe, layout, config), Level::Error);
     Ok(false)
-}
-
-fn dev_build_message(layout: &Layout) -> String {
-    format!(
-        "this spidair is a development build; /update replaces a release install under {}. Run {} once, then use the installed spidair",
-        layout.root().display(),
-        install_script()
-    )
 }
 
 fn notify(ui: &UnboundedSender<UiRequest>, text: &str, level: Level) {
@@ -325,13 +303,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_install_script_of_a_checkout_is_named_without_dot_dots() {
-        let script = install_script();
-        assert!(
-            Path::new(&script).ends_with(Path::new("engine/tools/install.sh")),
-            "{script}"
+    fn the_refusal_names_the_installer_by_its_url_at_this_version_not_a_build_path() {
+        let layout = Layout::for_home(Path::new("/home/user"));
+        let text = dev_build_text(
+            Path::new("/repo/engine/target/release/spidair"),
+            &layout,
+            &UpdateConfig::github(),
         );
-        assert!(!script.contains(".."), "{script}");
+        let url = format!(
+            "https://github.com/y0c0ms/spidair/blob/v{}/engine/tools/install.sh",
+            spidair_update::RUNNING_VERSION
+        );
+        assert!(text.contains(&url), "{text}");
+        assert!(
+            text.contains("development build") && text.contains("then use the installed spidair"),
+            "{text}"
+        );
+        // The path of the machine that built this binary is never named (CI's workspace, on a release build).
+        assert!(!text.contains(env!("CARGO_MANIFEST_DIR")), "{text}");
     }
 
     #[test]

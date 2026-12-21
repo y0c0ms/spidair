@@ -10,7 +10,7 @@ expression: "screen(&mut app, 50, 20)"
    spidair-tools: still stubs                 ░║N
                                               ░║T
  The logo is a single pixel. All 42 tests     ░║J•
- passed in the background job:                ░║I
+ passed in the background job:                ░║K
                                               ░║C
    cargo nextest run                          ░║
    # Summary: 42 tests run: 42 passed         ░║

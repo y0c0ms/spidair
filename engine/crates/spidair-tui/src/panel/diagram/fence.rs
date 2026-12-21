@@ -73,9 +73,13 @@ fn opening(line: &str) -> Option<(char, usize, String)> {
     (marker != '`' || !slice_or_empty(trimmed, len..).contains('`')).then_some((marker, len, info))
 }
 
-/// A line that closes a fence opened with `marker` repeated `len` times: the same marker, at least `len` times, and
-/// nothing else but spaces.
+/// A line that closes a fence opened with `marker` repeated `len` times: up to three leading spaces, the same marker
+/// at least `len` times, and nothing else but spaces (no tabs).
 fn closes(line: &str, marker: char, len: usize) -> bool {
-    let text = line.trim();
-    text.chars().count() >= len && text.chars().all(|c| c == marker)
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let run = trimmed.chars().take_while(|c| *c == marker).count();
+    run >= len && slice_or_empty(trimmed, run..).chars().all(|c| c == ' ')
 }

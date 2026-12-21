@@ -4,6 +4,10 @@
 //! The swap is `symlink` to a temporary name in the same directory, then `rename` over `current`: on Unix a reader
 //! sees either the old version or the new one, never a missing or half-made link. The version directory the link names
 //! was fully written and preflighted before the swap, so a failed install never leaves `current` pointing at it.
+//!
+//! On Windows the links are directory junctions (`mklink /J`): a directory symlink needs Developer Mode or admin
+//! (`WinError` 1314), a junction needs neither. Windows cannot rename over a junction, so the swap removes the old one
+//! first (see [`replace`]).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,6 +29,15 @@ pub(crate) const KEEP: usize = 3;
 /// The file name of the engine binary on this platform.
 pub(crate) fn binary_name() -> &'static str {
     if cfg!(windows) { "spidair.exe" } else { "spidair" }
+}
+
+/// The file name of the PDF helper (`spidair-pdf`) on this platform: the release archive holds it next to the engine.
+pub(crate) fn helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-pdf.exe"
+    } else {
+        "spidair-pdf"
+    }
 }
 
 /// The install under a home directory: `<home>/.local/lib/spidair` with the binaries in `<home>/.local/bin`.
@@ -284,10 +297,16 @@ fn read_version_link(link: &Path) -> Result<Option<Version>> {
             .and_then(|name| name.to_str())
             .and_then(|name| Version::parse(name).ok())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // Not a symlink (EINVAL on Unix): this is not a versioned install.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
+        // Not a link: this is not a versioned install.
+        Err(e) if not_a_link(&e) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether `error` from `read_link` says the path is not a link: EINVAL on Unix, `ERROR_NOT_A_REPARSE_POINT` (4390) on
+/// Windows.
+fn not_a_link(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidInput || (cfg!(windows) && error.raw_os_error() == Some(4390))
 }
 
 /// Points `link` at `target` through a temporary link and a rename.
@@ -300,9 +319,10 @@ fn repoint(link: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Renames `temp` over `link`. On Unix the rename replaces the old link atomically; Windows refuses to rename over an
-/// existing file, so the old link is removed first (the window is one unlink, and no Windows release is published
-/// yet: see `docs/engine/UPDATE.md`).
+/// Renames `temp` over `link`. On Unix the rename replaces the old link atomically. Windows refuses to rename over an
+/// existing link, so the old one is removed first: the window between the two is one `RemoveDirectory`. A crash inside
+/// it leaves no `current` (and the new junction under its temporary name); running `engine/tools/install.sh` again
+/// points `current` at the version (`docs/engine/UPDATE.md`, "Windows").
 fn replace(temp: &Path, link: &Path) -> Result<()> {
     #[cfg(windows)]
     if link.symlink_metadata().is_ok() {
@@ -325,12 +345,12 @@ fn remove_link_entry(link: &Path) -> std::io::Result<()> {
     fs::remove_file(link)
 }
 
-/// Windows deletes a directory symlink only with `RemoveDirectory`: `remove_file` refuses it with "Access is denied".
-/// A real directory at the link's place is not a link, so it is still refused (as on Unix), not removed.
+/// Windows deletes a directory link (a junction or a directory symlink) only with `RemoveDirectory`, which removes the
+/// link and not what it points to; `remove_file` refuses it with "Access is denied". A real directory at the link's
+/// place is not a link, so `read_link` refuses it and it is still refused (as on Unix), not removed.
 #[cfg(windows)]
 fn remove_link_entry(link: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::FileTypeExt as _;
-    if fs::symlink_metadata(link)?.file_type().is_symlink_dir() {
+    if fs::read_link(link).is_ok() {
         fs::remove_dir(link)
     } else {
         fs::remove_file(link)
@@ -343,11 +363,30 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
     Ok(())
 }
 
+/// On Windows the link is a directory junction: `mklink /J` needs no privilege, where a directory symlink needs Developer
+/// Mode or admin (`WinError` 1314). A junction stores an absolute target, so a relative one is joined to the link's
+/// directory. `mklink` is a `cmd` builtin; the crate forbids `unsafe`, so there is no `DeviceIoControl` call.
 #[cfg(windows)]
 fn symlink(target: &Path, link: &Path) -> Result<()> {
-    // A directory symlink needs Developer Mode (or admin) on Windows; the layout targets a link, not a copy.
-    std::os::windows::fs::symlink_dir(target, link)?;
-    Ok(())
+    use std::os::windows::process::CommandExt as _;
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        link.parent().unwrap_or_else(|| Path::new(".")).join(target)
+    };
+    let output = std::process::Command::new("cmd")
+        .raw_arg(format!("/C mklink /J \"{}\" \"{}\"", link.display(), target.display()))
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = format!(
+        "mklink /J {} failed: {}{}",
+        link.display(),
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Err(std::io::Error::other(message).into())
 }
 
 #[cfg(test)]
@@ -399,6 +438,7 @@ mod tests {
         assert_eq!(layout.previous().unwrap(), Some(version("0.1.0")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_swap_is_a_relative_link_rename() {
         let home = tempfile::tempdir().unwrap();
@@ -584,5 +624,68 @@ mod tests {
         fs::write(layout.binary(&version("0.2.0")), b"new").unwrap();
         assert!(layout.swap_to(&version("0.2.0")).is_err());
         assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
+    }
+
+    /// Windows: `current` and `previous` are directory junctions. Creating, reading and swapping them needs no privilege
+    /// (a directory symlink needs Developer Mode or admin: `WinError` 1314), so these run natively on the Windows test
+    /// machine (`wintest spidair-update`, filtered to `junctions::`).
+    #[cfg(windows)]
+    mod junctions {
+        use super::*;
+
+        #[test]
+        fn a_swap_makes_a_junction_that_names_and_reaches_its_version() {
+            let home = tempfile::tempdir().unwrap();
+            let layout = with_versions(home.path(), &["0.1.0"]);
+            assert!(layout.current_link().is_dir());
+            let target = fs::read_link(layout.current_link()).unwrap();
+            assert_eq!(
+                target.file_name(),
+                Some(std::ffi::OsStr::new("0.1.0")),
+                "{}",
+                target.display()
+            );
+            assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
+            assert!(layout.current_link().join(binary_name()).is_file());
+        }
+
+        #[test]
+        fn a_swap_replaces_both_junctions_and_keeps_the_version_folders() {
+            let home = tempfile::tempdir().unwrap();
+            let layout = with_versions(home.path(), &["0.1.0", "0.2.0"]);
+            assert_eq!(layout.current().unwrap(), Some(version("0.2.0")));
+            assert_eq!(layout.previous().unwrap(), Some(version("0.1.0")));
+            assert_eq!(layout.rollback().unwrap(), (version("0.2.0"), version("0.1.0")));
+            assert_eq!(layout.current().unwrap(), Some(version("0.1.0")));
+            assert_eq!(layout.previous().unwrap(), Some(version("0.2.0")));
+            // Removing a junction removes the link and not the folder it points to: both binaries still run.
+            assert!(layout.binary(&version("0.1.0")).is_file());
+            assert!(layout.binary(&version("0.2.0")).is_file());
+            let names: Vec<String> = fs::read_dir(layout.root())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names.len(),
+                3,
+                "current, previous and versions, no temporary junction: {names:?}"
+            );
+        }
+
+        #[test]
+        fn a_real_directory_where_current_belongs_is_refused_and_kept() {
+            let home = tempfile::tempdir().unwrap();
+            let layout = Layout::for_home(home.path());
+            fs::create_dir_all(layout.current_link()).unwrap();
+            fs::write(layout.current_link().join("keep.txt"), b"not a link").unwrap();
+            fs::create_dir_all(layout.version_dir(&version("0.2.0"))).unwrap();
+            fs::write(layout.binary(&version("0.2.0")), b"new").unwrap();
+            assert_eq!(layout.current().unwrap(), None, "a directory is not a version link");
+            assert!(layout.swap_to(&version("0.2.0")).is_err());
+            assert!(
+                layout.current_link().join("keep.txt").is_file(),
+                "the directory is not removed"
+            );
+        }
     }
 }

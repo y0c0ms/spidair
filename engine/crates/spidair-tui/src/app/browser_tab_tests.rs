@@ -47,7 +47,7 @@ fn the_browser_tab_is_not_a_default_tab() {
     assert_eq!(
         app.side_view_ids(),
         [
-            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings"
+            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings"
         ],
         "the default tabs, in order, without the Browser tab"
     );
