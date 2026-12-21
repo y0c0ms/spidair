@@ -250,15 +250,16 @@ impl Store {
         self.start(Some(Op::Delete(path)))
     }
 
-    /// Advances the store to `now`: applies the replies that arrived and rescans the folder when it is due. True
+    /// Advances the store to `now`: applies the replies that arrived and, while the tab is shown (`shown`), rescans the
+    /// folder when it is due. A hidden store reads no folder; its next scan is due at once when it is shown again. True
     /// when the list changed and the screen must be drawn again.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
         let redraw = self.drain();
         if self.dir.is_none() {
             return redraw;
         }
         let due = self.next_check.unwrap_or(now);
-        if now >= due && !self.busy {
+        if shown && now >= due && !self.busy {
             self.next_check = Some(now + POLL);
             self.start(None);
         }
@@ -266,9 +267,12 @@ impl Store {
     }
 
     /// When the store next needs a tick at `now`: the next scan, or the next look at the channel while a job is in
-    /// flight. `None` without a folder.
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+    /// flight. `None` without a folder, and while the tab is hidden (no scan is due then).
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
         self.dir.as_ref()?;
+        if !shown {
+            return None;
+        }
         if self.busy {
             return Some(now + BUSY_POLL);
         }

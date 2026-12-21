@@ -18,6 +18,7 @@ use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
+use crate::panel::image::{ImageMode, detect};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
@@ -343,17 +344,34 @@ impl App {
         self.open_edit_view(None, None, now);
     }
 
-    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. With no
-    /// such tab, a notice names the extension pack that provides the file type.
-    fn open_tab_file(&mut self, path: &Path, now: Instant) {
+    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. A view
+    /// hosted by another tab (the PDF view, hosted by Diagrams) has no tab: its host lists the file and is selected. With
+    /// no such tab, a notice names the extension pack that provides the file type.
+    pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
         let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
             view.open_file(path);
-            view.id()
+            (view.id(), view.host())
         });
         match (opened, tab_file_type(path)) {
-            (Some(id), _) => {
+            (Some((id, host)), _) => {
+                // The view draws the file's pages as images: it needs the terminal's capabilities and the `panel.images`
+                // mode, which the probe gives only to the views it knows (Diagrams, Git graph, browser). Without them the
+                // view keeps its blank default and every page draws as the `[image]` placeholder.
+                if self.panel.images != ImageMode::Off {
+                    let caps = self.browser_caps.unwrap_or_else(detect);
+                    self.set_image_caps(caps);
+                }
                 self.side.set_collapsed(false);
-                self.select_view(id);
+                match host {
+                    Some(host) => {
+                        let label = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        self.side.show_in_host(id, &label);
+                        self.select_view(host);
+                    }
+                    None => self.select_view(id),
+                }
             }
             (None, Some(kind)) => self.widgets.notify(
                 format!(
