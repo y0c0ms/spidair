@@ -187,14 +187,11 @@ jobs:
         run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
       # The Windows console and ConPTY tests (windows_console.rs, windows_conpty.rs, Windows only) against the unpacked zip:
       # the paste fix of 0.2.8 is proven in the binary the release ships, not only in the build of the tag.
-      # 0.2.11 only (operator, 2026-12-20): `keys_typed_across_a_restart_are_one_prompt_in_the_new_engine` failed three runs in a
-      # row on the stable tag's runner after passing on rc.1 (same commit): keys typed during a Windows /restart. The Windows
-      # launcher (#33, engine/windows-launcher) rebuilds that hand-over; this exclusion is removed when it merges.
       - name: ConPTY and console tests against the unpacked archive binary (windows)
         if: matrix.archive == 'windows'
         working-directory: engine
         shell: bash
-        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/)) & !test(=windows_console::keys_typed_across_a_restart_are_one_prompt_in_the_new_engine)' --no-fail-fast
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/))' --no-fail-fast
 
   checksums:
     name: SHA384SUMS
