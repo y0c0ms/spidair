@@ -58,6 +58,7 @@ spidair-import = { path = "crates/spidair-import" }
 spidair-proctree = { path = "crates/spidair-proctree" }
 spidair-http = { path = "crates/spidair-http" }
 spidair-update = { path = "crates/spidair-update" }
+spidair-voice = { path = "crates/spidair-voice" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 tracing = "0.1.44"
@@ -73,6 +74,8 @@ stats_alloc = "0.1.10"
 shuttle = "0.9.12"
 # Property tests (dev only, spidair-testkit::hostile): PROPTEST_CASES raises the default 64 cases per property.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+# Interleavings of the voice question state (dev only, spidair-voice, feature `loom`): every thread order is run.
+loom = "0.7"
 # content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
 sha2 = "0.11"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "string"] }

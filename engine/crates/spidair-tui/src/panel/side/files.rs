@@ -62,6 +62,9 @@ const DRAIN_MAX: usize = 256;
 const LOADING_POLL: Duration = Duration::from_millis(100);
 /// How long a project index is trusted before the search field walks the project again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long the view may stay hidden before its project index is dropped: the index is the largest thing the view keeps,
+/// and the next search walks the project again (see [`FilesView::tick`]).
+const INDEX_HIDDEN_TTL: Duration = Duration::from_mins(10);
 
 /// Where the changed files come from: git (the session's baseline of the repository) or, outside a repository, the
 /// content the edit and write calls replaced (see `changes_local`).
@@ -189,6 +192,8 @@ pub struct FilesView {
     index_rx: Receiver<fuzzy::Index>,
     pub(crate) index_busy: bool,
     index_at: Option<Instant>,
+    /// When the view was last seen hidden, while it is hidden (see [`INDEX_HIDDEN_TTL`]).
+    hidden_since: Option<Instant>,
     /// The contents search's rows and its own selection.
     pub(crate) hits: Vec<search::Hit>,
     pub(crate) hit_at: usize,
@@ -295,6 +300,7 @@ impl FilesView {
             index_rx,
             index_busy: false,
             index_at: None,
+            hidden_since: None,
             hits: Vec::new(),
             hit_at: 0,
             hit_scroll: 0,
@@ -1046,17 +1052,37 @@ impl FilesView {
 
     /// Advances the view to `now`, drawn or not: takes what the workers sent, so a listing that arrived with the column
     /// collapsed ends the loading state (the rail's shimmer under the Files icon stayed until a click drew the view).
-    /// True when the loading state changed, so the rail is drawn again.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    /// True when the loading state changed, so the rail is drawn again. `shown` says whether the column draws the view
+    /// now; a view hidden for [`INDEX_HIDDEN_TTL`] drops its project index.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
         let was = self.loading;
         self.pump(now);
+        self.drop_index_when_hidden(now, shown);
         was != self.loading
     }
 
-    /// When the view next needs a [`FilesView::tick`]: soon while a folder read is in flight, `None` otherwise.
+    /// Drops the project index once the view has been hidden for [`INDEX_HIDDEN_TTL`]. A shown view forgets the time it
+    /// was hidden at.
+    fn drop_index_when_hidden(&mut self, now: Instant, shown: bool) {
+        if shown {
+            self.hidden_since = None;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= INDEX_HIDDEN_TTL && !self.index.entries.is_empty() {
+            self.index = fuzzy::Index::default();
+            self.index_at = None;
+        }
+    }
+
+    /// When the view next needs a [`FilesView::tick`]: soon while a folder read is in flight, and when a hidden view's
+    /// index is due to be dropped; `None` otherwise.
     #[must_use]
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.loading.then(|| now + LOADING_POLL)
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        let loading = self.loading.then(|| now + LOADING_POLL);
+        let dropped = (!shown && !self.index.entries.is_empty())
+            .then(|| (self.hidden_since.unwrap_or(now) + INDEX_HIDDEN_TTL).max(now));
+        [loading, dropped].into_iter().flatten().min()
     }
 
     /// Takes what the workers sent since the last frame. Called first by [`SideView::render`] and
