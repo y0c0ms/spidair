@@ -172,7 +172,7 @@ impl App {
         match req {
             UiRequest::SetWidget { key, lines, placement } => self.widgets.set_widget(&key, lines, placement),
             UiRequest::SetRuns(runs) => self.set_runs(&runs, now),
-            UiRequest::SetInbox(items) => self.set_inbox(items, now),
+            UiRequest::SetInbox(items) => self.set_inbox(&items),
             UiRequest::SetStatus { key, text: Some(text) } => {
                 self.footer.data.statuses.insert(key, text);
             }

@@ -3,8 +3,8 @@ source: crates/spidair-tui/src/panel/side/files/tests.rs
 expression: "screen(&render(&mut v, 44, 10))"
 ---
  1 ● session   2 ⊞ /   3 ◆ docs       + pin
-/ › work › spidair-dev › engine
-⌕ search the project  ( /  Names   Contents
+/›work›spidair-dev›engine
+⌕ search the project       Names   Contents
 [ ] changed only                  sort: name
 ────────────────────────────────────────────
 

@@ -3,7 +3,7 @@ source: crates/spidair-tui/src/panel/side/files/tests.rs
 expression: "screen(&render(&mut v, 56, 15))"
 ---
  1  session   2  /                              + pin
-/  work  spidair-dev  engine
+/workspidair-devengine
  [needs_approval                   ]  Names   Contents
 [ ] changed only                              sort: name
 ────────────────────────────────────────────────────────
@@ -14,6 +14,6 @@ src/app/approval.rs:118
 src/app/approval.rs:204
   if needs_approval(call) && !self.allow_all {
 
- ↵ open   @ attach
+ ↵ open
 typing searches the project · tab names or contents · ↑…
-enter opens · esc gives the keys back (the query stays)
+enter opens · shift+enter sets the root · alt+p pins · …
