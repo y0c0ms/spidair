@@ -27,7 +27,200 @@ pub fn check(body: &Value) -> Result<(), String> {
     }
     check_system_turns(turns)?;
     check_tool_pairs(turns)?;
+    check_images(turns)?;
+    check_blocks(turns)?;
     check_breakpoints(body)
+}
+
+/// The most bytes of text one tool result may carry. The API publishes no per-block limit; the mock assumes this one (the
+/// engine's own tool output cap is 50 KiB, so a result this large only comes from a history written some other way).
+const MAX_TOOL_RESULT_BYTES: usize = 1_048_576;
+/// The marker a thinking signature carries when the API would not accept it (a signature made for another conversation).
+const FORGED_SIGNATURE: &str = "forged-";
+/// A control character the API does not accept in text (the corpus's unknown rejection that names its block).
+const UNKNOWN_CONTROL: char = '\u{7}';
+/// A control character that makes the API refuse the request without naming a block (the corpus's unknown rejection).
+const UNNAMED_CONTROL: char = '\u{1}';
+/// Plain text (no control character) that makes the API refuse the request without naming a block: the corpus's unnamed
+/// refusal that the sanitize pass cannot strip.
+const UNNAMED_MARKER: &str = "@@unnamed-poison@@";
+/// Plain text that makes the API refuse the request and name its block: the corpus's named refusal that a located repair
+/// cannot fix when the text sits in more than one turn.
+const NAMED_MARKER: &str = "@@named-poison@@";
+
+/// The rules on the blocks of every turn: text, images, thinking signatures and tool results. Each names the path of the
+/// block, as the API does, except the refusal without a path.
+fn check_blocks(turns: &[Value]) -> Result<(), String> {
+    for (i, turn) in turns.iter().enumerate() {
+        for (j, block) in turn["content"].as_array().into_iter().flatten().enumerate() {
+            check_block(&format!("messages.{i}.content.{j}"), block)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_block(path: &str, block: &Value) -> Result<(), String> {
+    match block["type"].as_str() {
+        Some("text") => check_text(path, block["text"].as_str().unwrap_or_default()),
+        Some("image") => check_image(path, block),
+        Some("thinking") => match block["signature"].as_str() {
+            Some(signature) if signature.starts_with(FORGED_SIGNATURE) => {
+                Err(format!("{path}.signature: Invalid `signature` in `thinking` block"))
+            }
+            _ => Ok(()),
+        },
+        Some("tool_result") => check_tool_result(path, block),
+        _ => Ok(()),
+    }
+}
+
+/// The text of one block: not empty, not only whitespace, and without the control characters of the corpus.
+fn check_text(path: &str, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err(format!("{path}.text: text content blocks must be non-empty"));
+    }
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{path}.text: text content blocks must contain non-whitespace text"
+        ));
+    }
+    if text.contains(NAMED_MARKER) {
+        return Err(format!("{path}.text: the text holds a poison the API does not accept"));
+    }
+    if text.contains(UNNAMED_CONTROL) || text.contains(UNNAMED_MARKER) {
+        return Err("invalid_request_error: the request could not be processed".into());
+    }
+    if text.contains(UNKNOWN_CONTROL) {
+        return Err(format!(
+            "{path}.text: the text holds a control character the API does not accept"
+        ));
+    }
+    Ok(())
+}
+
+/// An image: its data is base64, its media type is one the API takes and matches the data, and a PNG is complete (ends
+/// with its `IEND` chunk). The size limits are [`check_images`]'s.
+fn check_image(path: &str, block: &Value) -> Result<(), String> {
+    const IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+    let source = &block["source"];
+    let declared = source["media_type"].as_str().unwrap_or_default();
+    if !matches!(declared, "image/jpeg" | "image/png" | "image/gif" | "image/webp") {
+        return Err(format!(
+            "{path}.image.source.media_type: Invalid media type. We only support image/jpeg, image/png, image/gif, and image/webp."
+        ));
+    }
+    let Some(bytes) = source["data"].as_str().and_then(spidair_image::from_base64) else {
+        return Err(format!("{path}.image.source.base64.data: Invalid base64 image data"));
+    };
+    let Some(actual) = sniff(&bytes) else {
+        return Ok(());
+    };
+    if actual != declared {
+        return Err(format!(
+            "{path}.image.source: The image was specified using a media_type of {declared}, but the image appears to be a {actual} image"
+        ));
+    }
+    if actual == "image/png" && !bytes.ends_with(&IEND) {
+        return Err(format!("{path}.image.source.base64.data: Could not process image"));
+    }
+    Ok(())
+}
+
+/// The media type the bytes of an image are (by their first bytes), when they are one of the four the API takes.
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// A tool result: its blocks are checked as blocks, and its text is at most [`MAX_TOOL_RESULT_BYTES`].
+fn check_tool_result(path: &str, block: &Value) -> Result<(), String> {
+    let inner: Vec<&Value> = match &block["content"] {
+        Value::Array(blocks) => blocks.iter().collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    let mut bytes = 0;
+    for (k, b) in inner.iter().enumerate() {
+        check_block(&format!("{path}.content.{k}"), b)?;
+        bytes += b["text"].as_str().map_or(0, str::len);
+        bytes += b.as_str().map_or(0, str::len);
+    }
+    if bytes > MAX_TOOL_RESULT_BYTES {
+        return Err(format!(
+            "{path}.content: tool result content exceeds the size limit of {MAX_TOOL_RESULT_BYTES} bytes: {bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// The most images one request may carry before the side limit drops from 8000 to 2000 pixels.
+const MANY_IMAGES: usize = 20;
+/// The longest side of an image, in a request of any size.
+const MAX_IMAGE_SIDE: u32 = 8000;
+/// The longest side of an image in a request with more than [`MANY_IMAGES`] images.
+const MANY_IMAGE_SIDE: u32 = 2000;
+/// The base64 data of one image, in bytes.
+const MAX_IMAGE_BASE64: usize = 5_000_000;
+
+/// Every image of the request (in a user turn or a tool result) is within the side and byte limits, the side limit being
+/// the smaller one when the request has more than [`MANY_IMAGES`] images. An image whose header does not read is not
+/// checked, as the API does not check what it cannot read either.
+fn check_images(turns: &[Value]) -> Result<(), String> {
+    let mut images = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        for (j, block) in turn["content"].as_array().into_iter().flatten().enumerate() {
+            collect_images(&format!("messages.{i}.content.{j}"), block, &mut images);
+        }
+    }
+    let many = images.len() > MANY_IMAGES;
+    for (path, data) in images {
+        if data.len() > MAX_IMAGE_BASE64 {
+            return Err(format!(
+                "{path}.image.source.base64.data: image exceeds 5 MB maximum: {} bytes",
+                data.len()
+            ));
+        }
+        let Some((w, h)) = spidair_image::from_base64(data).and_then(|bytes| spidair_image::dimensions(&bytes)) else {
+            continue;
+        };
+        if w.max(h) > MAX_IMAGE_SIDE {
+            return Err(format!(
+                "{path}.image.source.base64.data: At least one of the image dimensions exceed max allowed size: {MAX_IMAGE_SIDE} pixels"
+            ));
+        }
+        if many && w.max(h) > MANY_IMAGE_SIDE {
+            return Err(format!(
+                "{path}.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests: {MANY_IMAGE_SIDE} pixels"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The base64 data of the image blocks in `block`: the block itself, or the blocks of a tool result, with their paths.
+fn collect_images<'a>(path: &str, block: &'a Value, out: &mut Vec<(String, &'a str)>) {
+    match block["type"].as_str() {
+        Some("image") => {
+            if let Some(data) = block["source"]["data"].as_str() {
+                out.push((path.to_owned(), data));
+            }
+        }
+        Some("tool_result") => {
+            for (k, inner) in block["content"].as_array().into_iter().flatten().enumerate() {
+                collect_images(&format!("{path}.content.{k}"), inner, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The role, the content and the block types of one turn.
@@ -458,5 +651,79 @@ mod tests {
             {"role": "user", "content": [{"type": "redacted_thinking", "data": "d"}]},
         ]));
         assert!(check(&in_user).unwrap_err().contains("only allowed in assistant"));
+    }
+
+    /// A PNG's bytes: its signature and its `IEND` chunk, nothing between (the rules read no more than that).
+    fn png_bytes() -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend([0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+        bytes
+    }
+
+    fn image_turn(media_type: &str, data: &str) -> Value {
+        json!({"role": "user", "content": [{"type": "image", "source": {
+            "type": "base64", "media_type": media_type, "data": data}}]})
+    }
+
+    #[test]
+    fn an_image_must_be_base64_of_its_own_media_type_and_a_complete_png() {
+        let good = spidair_image::to_base64(&png_bytes());
+        assert!(check(&body(json!([image_turn("image/png", &good)]))).is_ok());
+        let err = |turn: Value| check(&body(json!([turn]))).unwrap_err();
+        assert!(err(image_turn("image/png", "not base64 !!")).contains("Invalid base64 image data"));
+        assert!(err(image_turn("image/bmp", &good)).contains("Invalid media type"));
+        assert!(err(image_turn("image/jpeg", &good)).contains("specified using a media_type of image/jpeg"));
+        let corrupt = spidair_image::to_base64(b"\x89PNG\r\n\x1a\nnot a png at all");
+        assert!(err(image_turn("image/png", &corrupt)).contains("Could not process image"));
+    }
+
+    #[test]
+    fn a_text_block_is_not_empty_or_only_whitespace_and_a_forged_signature_is_refused() {
+        let text = |t: &str| json!({"role": "assistant", "content": [{"type": "text", "text": t}]});
+        assert!(check(&body(json!([{"role": "user", "content": "hi"}, text("ok")]))).is_ok());
+        assert!(
+            check(&body(json!([{"role": "user", "content": "hi"}, text("")])))
+                .unwrap_err()
+                .contains("non-empty")
+        );
+        assert!(
+            check(&body(json!([{"role": "user", "content": "hi"}, text("  \n")])))
+                .unwrap_err()
+                .contains("non-whitespace")
+        );
+        let thinking = json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "t", "signature": "forged-abc"},
+            {"type": "text", "text": "ok"}]});
+        assert!(
+            check(&body(json!([{"role": "user", "content": "hi"}, thinking])))
+                .unwrap_err()
+                .contains("Invalid `signature`")
+        );
+    }
+
+    #[test]
+    fn a_tool_result_over_the_size_limit_is_refused_and_names_its_block() {
+        let big = "x".repeat(MAX_TOOL_RESULT_BYTES + 1);
+        let turns = json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": big}]},
+        ]);
+        let err = check(&body(turns)).unwrap_err();
+        assert!(
+            err.starts_with("messages.2.content.0.content: tool result content exceeds"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_unknown_rejections_of_the_corpus_name_a_block_or_nothing() {
+        let turn = |t: &str| json!([{"role": "user", "content": [{"type": "text", "text": t}]}]);
+        let named = check(&body(turn("a\u{7}b"))).unwrap_err();
+        assert!(named.starts_with("messages.0.content.0.text:"), "{named}");
+        let unnamed = check(&body(turn("a\u{1}b"))).unwrap_err();
+        assert!(!unnamed.contains("messages."), "no index in {unnamed}");
+        let marked = check(&body(turn("see @@unnamed-poison@@ here"))).unwrap_err();
+        assert!(!marked.contains("messages."), "no index in {marked}");
     }
 }

@@ -8,12 +8,12 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
-use spidair_types::{Error, Extra, Message, Model, Result, ThinkingLevel, UserContent, log_line};
+use spidair_types::{ContentBlock, Error, Extra, Message, Model, Result, ThinkingLevel, UserContent, log_line};
 
-use crate::context::{Context, ModelRef, current_system_message, iso_ms, project};
+use crate::context::{Context, ModelRef, current_system_message, iso_ms, project, project_sourced};
 use crate::entry::{
     BranchSummaryEntry, CURRENT_VERSION, CompactionEntry, CustomEntry, CustomMessageEntry, Entry, MessageEntry,
-    ModelChangeEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
+    ModelChangeEntry, RepairEntry, SessionHeader, SessionInfoEntry, ThinkingLevelChangeEntry,
 };
 use crate::inbox::InboxTracker;
 use crate::index::{self, Kind, Line, Record};
@@ -1174,6 +1174,19 @@ impl Session {
                 _ => {}
             }
         }
+        let entries = self.context_entries(branch, from);
+        Ok(Context {
+            messages: project(&entries),
+            thinking_level,
+            model,
+        })
+    }
+
+    /// The entries of the context of `branch` (the active path from path position `from`, see [`Session::context_of`]):
+    /// the messages from the last compaction on, the kept entries before it, and the rest. A kept system turn is not
+    /// context.
+    fn context_entries<'a>(&self, branch: &'a [Entry], from: usize) -> Vec<&'a Entry> {
+        let path = self.path_indices();
         // The positions on the path of the entries in the context: all of them, or from the last compaction on (the
         // compaction, then the kept entries before it, then the rest).
         let (positions, kept_before): (Vec<usize>, usize) = match self.last_compaction(&path) {
@@ -1197,10 +1210,48 @@ impl Session {
             let in_kept = (2..=kept_before + 1).contains(&i);
             !(in_kept && matches!(e, Entry::Message(m) if matches!(m.message, Message::System(_))))
         });
-        Ok(Context {
-            messages: project(&entries),
-            thinking_level,
-            model,
+        entries
+    }
+
+    /// The entries that hold the messages at `indices` of the context, for the repairs and the compaction the agent records:
+    /// the entry of each message when it is a message entry or a custom message (one message each). `None` for any other
+    /// message, or an index past the context. The context is projected once for all of them.
+    pub fn repair_targets(&self, indices: &[usize]) -> Result<Vec<Option<String>>> {
+        let from = self.context_start();
+        let branch = self.path_from(from)?;
+        let entries = self.context_entries(&branch, from);
+        let holders: HashMap<&str, &Entry> = entries.iter().map(|e| (e.id(), *e)).collect();
+        let sourced = project_sourced(&entries);
+        Ok(indices
+            .iter()
+            .map(|&index| {
+                let (id, at, _) = sourced.get(index)?;
+                let holder = holders.get(id)?;
+                (*at == 0 && matches!(holder, Entry::Message(_) | Entry::CustomMessage(_))).then(|| (*id).to_owned())
+            })
+            .collect())
+    }
+
+    /// Records that block `block` of the message of `target_id` was refused and is `replacement` from now on (see
+    /// [`RepairEntry`]). Returns the entry's id.
+    pub fn append_repair(
+        &mut self,
+        target_id: &str,
+        block: Option<usize>,
+        replacement: ContentBlock,
+        reason: &str,
+    ) -> Result<String> {
+        self.append(|id, parent_id, timestamp| {
+            Entry::Repair(RepairEntry {
+                id,
+                parent_id,
+                timestamp,
+                target_id: target_id.to_owned(),
+                block,
+                replacement,
+                reason: reason.to_owned(),
+                extra: Extra::new(),
+            })
         })
     }
 }
@@ -1210,7 +1261,8 @@ impl Session {
 /// torn one. Where the file system refuses hard links (FAT, some network mounts), the file is created under its name and
 /// synced instead, which a cut can leave torn: that is the fallback only. A file already at `path` is an error.
 pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = temp_path(path);
+    // Each writer has its own temp name: a shared one let a writer hard-link another's bytes under the name and return Ok.
+    let temp = spidair_types::temp_beside(path);
     let _ = fs::remove_file(&temp);
     // Only a refused link takes the fallback: a temp file that cannot be written (Windows refuses a directory in its way
     // with access denied) is an error, never a file made under the name.
@@ -2755,5 +2807,99 @@ mod tests {
         let before = calls;
         report_load(1);
         assert_eq!(seen.borrow().0, before, "no observer is set after the call");
+    }
+
+    /// `write_new_file` for `first_writes_race`: the real code has no pause, so the seam is not waited on.
+    fn write_new_file_without_seam(path: &Path, bytes: &[u8], _seam: &std::sync::Barrier) -> std::io::Result<()> {
+        write_new_file(path, bytes)
+    }
+
+    #[cfg(unix)]
+    /// Writes `bytes` to a new `path` with the unlocked shape: one temp name for every writer, removed and rewritten by each.
+    /// It waits at `seam` after its write, so the writers all write before any of them links. It waits a second time before
+    /// its link: the last writer to arrive at the first wait would otherwise be released first and link its own bytes.
+    fn unlocked_write_new_file(path: &Path, bytes: &[u8], seam: &std::sync::Barrier) -> std::io::Result<()> {
+        let temp = temp_path(path);
+        let _ = fs::remove_file(&temp);
+        let written = fs::write(&temp, bytes);
+        seam.wait();
+        seam.wait();
+        written?;
+        let linked = fs::hard_link(&temp, path);
+        let _ = fs::remove_file(&temp);
+        linked
+    }
+
+    /// One of the racing writers of `first_writes_race`: its own bytes, written after the barrier.
+    fn write_as_writer(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        path: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> (usize, std::io::Result<()>) {
+        let bytes = format!("writer {i}\n").into_bytes();
+        barrier.wait();
+        (i, write(path, &bytes, seam))
+    }
+
+    /// The four writers of one `first_writes_race` round, started together on `path`.
+    fn spawn_first_writers(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        path: &Path,
+    ) -> Vec<std::thread::JoinHandle<(usize, std::io::Result<()>)>> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        (0..4)
+            .map(|i| {
+                let (path, barrier, seam) = (path.to_path_buf(), barrier.clone(), seam.clone());
+                std::thread::spawn(move || write_as_writer(write, &path, i, &barrier, &seam))
+            })
+            .collect()
+    }
+
+    /// Four threads create one new file at once, each with its own bytes, `rounds` times. Every round must have one Ok
+    /// writer, and the file must hold exactly the bytes of that writer. The writers share a `seam` barrier, which a shape
+    /// may wait on between its write and its link. Returns the first round that breaks that.
+    fn first_writes_race(
+        write: fn(&Path, &[u8], &std::sync::Barrier) -> std::io::Result<()>,
+        rounds: usize,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..rounds {
+            let path = dir.path().join(format!("round{round}.jsonl"));
+            let results: Vec<_> = spawn_first_writers(write, &path)
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect();
+            let winners: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| *i).collect();
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            if winners.len() != 1 || held != format!("writer {}\n", winners[0]) {
+                return Some(format!("round {round}: winners {winners:?}, file holds {held:?}"));
+            }
+        }
+        None
+    }
+
+    /// Four threads that create one new session file at once: one of them creates it, the others are refused, and the
+    /// file holds the bytes of the one that was created.
+    #[test]
+    fn four_first_writes_of_one_session_path_keep_the_winners_bytes() {
+        assert_eq!(first_writes_race(write_new_file_without_seam, 200), None);
+    }
+
+    /// The unlocked shape (one temp name for every writer) is found by the same race: a writer returns Ok with another
+    /// writer's bytes under its name.
+    // The naive shape fails by ENOENT on the second rename, a Unix behaviour; Windows renames differently, so the proof runs on Unix only (the real-code race test runs everywhere).
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "the race found the unlocked shape")]
+    fn the_unlocked_temp_name_of_first_writes_is_found_by_the_race() {
+        let found = first_writes_race(unlocked_write_new_file, 200);
+        assert!(
+            found.is_none(),
+            "the race found the unlocked shape: {}",
+            found.unwrap_or_default()
+        );
     }
 }

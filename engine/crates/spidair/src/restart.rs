@@ -14,8 +14,8 @@
 //!   them;
 //! - the hand-over: the request waits for the end of the turn (the tool's result is saved first), then the session is
 //!   flushed and the UI thread restores the terminal and `exec`s the candidate with this session, the same arguments
-//!   and the restart variables ([`restart_env`]). Windows has no `exec`; there the candidate runs as a child and the
-//!   old engine is a thin parent (see `spidair_tui::app::term::Term::hand_over`);
+//!   and the restart variables ([`restart_env`]). Windows has no `exec`: the engine writes the hand-over to its
+//!   launcher's file and exits, and the launcher starts the candidate on the same console (see `launcher`);
 //! - the new engine: [`after_restart`] writes the `engine_restart` session entry, shows the line and, when the agent
 //!   asked, starts the continuation run with the reason.
 //!
@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spidair_agent::{Agent, JobInfo, JobStatus};
 use spidair_approve::Approver;
@@ -36,7 +37,7 @@ use spidair_subagents::model::RunNode;
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::{Handover, UiRequest};
 use spidair_tui::widgets::Level;
-use spidair_types::{BoxFuture, Result, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
+use spidair_types::{BoxFuture, Message, Result, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
@@ -186,6 +187,31 @@ pub(crate) struct Report {
     pub(crate) agent: bool,
 }
 
+/// The messages the engine's queues held when it handed the session over: the steering queue and the follow-up
+/// queue, in their order, written into the carried state entry so the new engine sends them again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CarriedQueues {
+    #[serde(default)]
+    pub(crate) steering: Vec<Message>,
+    #[serde(default)]
+    pub(crate) follow_up: Vec<Message>,
+}
+
+impl CarriedQueues {
+    /// Whether the old engine had no queued message to carry.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.steering.is_empty() && self.follow_up.is_empty()
+    }
+}
+
+/// What the new engine starts with after a restart that just happened: the agent's continuation when the model asked
+/// for the restart, and the messages the old engine had queued at the hand-over.
+pub(crate) struct RestartStart {
+    pub(crate) continuation: Option<String>,
+    pub(crate) queued: CarriedQueues,
+}
+
 /// The accepted restart of one session: the session to resume, the command line to resume it with, the agent and runs
 /// the refusal reads, and the request waiting for the end of the turn.
 pub(crate) struct Handle {
@@ -206,11 +232,13 @@ impl Default for Handle {
     }
 }
 
-/// The live engine's session (the shared handle an in-process switch replaces the contents of) and the arguments of
-/// this run that a resume keeps (see [`launch_args`]).
+/// The live engine's session (the shared handle an in-process switch replaces the contents of), the arguments of
+/// this run that a resume keeps (see [`launch_args`]), and on Windows the launcher's hand-over file (see `launcher`).
 struct Resume {
     session: SharedSession,
     launch: Vec<OsString>,
+    /// The launcher's hand-over file (`--launcher-handover`), where a Windows hand-over is written.
+    launcher_file: Option<PathBuf>,
 }
 
 /// What a restart resumes: the session file the running engine writes, its model and thinking level now, and the
@@ -226,7 +254,7 @@ struct Resumed {
 
 /// What the tool reports back to the model.
 #[derive(Debug)]
-struct Accepted {
+pub(crate) struct Accepted {
     candidate: PathBuf,
     resumed: Resumed,
     meta: Meta,
@@ -241,6 +269,7 @@ impl Handle {
             .set(Resume {
                 session,
                 launch: launch_args(args),
+                launcher_file: args.launcher_handover.clone(),
             })
             .ok();
         self.agent.set(agent).ok();
@@ -249,7 +278,7 @@ impl Handle {
 
     /// Checks, preflights and records a restart; the caller hands it over when the turn ends. Blocking: the caller
     /// runs it off the async workers.
-    fn request(
+    pub(crate) fn request(
         &self,
         path: Option<&str>,
         reason: Option<&str>,
@@ -260,6 +289,11 @@ impl Handle {
             .resume
             .get()
             .ok_or("restart refused: this run has no session file to resume (--no-session)")?;
+        // Windows: the engine hands over through its launcher's file, so an engine started without a launcher cannot restart.
+        #[cfg(windows)]
+        if resume.launcher_file.is_none() {
+            return Err("restart refused: this engine was not started by the spidair launcher".to_owned());
+        }
         let agent = self
             .agent
             .get()
@@ -601,6 +635,42 @@ fn already_running_text() -> String {
     )
 }
 
+/// Writes the carried state entry before the hand-over: the extensions' state and the messages the queues held, under
+/// the commit that wrote them. The new engine restores the extensions' state only when its `SPIDAIR_RESTARTED` is that
+/// commit and no restart marker follows it (see `carried_state_of`), so a state an earlier restart left in the session
+/// is never picked up. On failure the taken queues are put back and the error text is returned for the notice.
+fn write_carried(
+    session: &SharedSession,
+    from: &str,
+    host: &ExtHost,
+    agent: &Agent,
+) -> std::result::Result<(), String> {
+    let carried = host.carried_state();
+    let (steering, follow_up) = agent.take_queued_messages();
+    let queued = CarriedQueues { steering, follow_up };
+    let mut data = json!({"from": from, "extensions": carried});
+    if !queued.is_empty() {
+        match serde_json::to_value(&queued) {
+            Ok(value) => data["queued"] = value,
+            Err(e) => {
+                agent.requeue(queued.steering, queued.follow_up);
+                return Err(format!(
+                    "restart cancelled: the queued messages could not be saved ({e}); the engine keeps running with \
+                     this session"
+                ));
+            }
+        }
+    }
+    if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
+        agent.requeue(queued.steering, queued.follow_up);
+        return Err(format!(
+            "restart cancelled: the restart's state could not be saved ({e}); the engine keeps running with this \
+             session"
+        ));
+    }
+    Ok(())
+}
+
 /// Hands a waiting request over: the session is flushed first (a new session's first lines may still be pending), then
 /// the extensions' state is written into it, then the UI thread restores the terminal and starts the candidate.
 /// Answers whether a hand-over was asked for (false when no request waits, or when it had to be cancelled), so the
@@ -624,6 +694,12 @@ pub(crate) fn hand_over(
         return false;
     };
     let cfg = agent.config();
+    let handover = Handover {
+        program: pending.candidate,
+        args: pending.resumed.args.clone(),
+        env: restart_env(&pending.meta, Some(approver)),
+        launcher_file: resume.launcher_file.clone(),
+    };
     match resume_of(resume, &cfg.model.provider, &cfg.model.id, cfg.thinking) {
         Ok(now) if now == pending.resumed => {}
         Ok(_) => {
@@ -634,6 +710,7 @@ pub(crate) fn hand_over(
                 level: Level::Error,
             })
             .ok();
+            agent.start_queued();
             return false;
         }
         Err(text) => {
@@ -642,6 +719,7 @@ pub(crate) fn hand_over(
                 level: Level::Error,
             })
             .ok();
+            agent.start_queued();
             return false;
         }
     }
@@ -652,23 +730,16 @@ pub(crate) fn hand_over(
                 level: Level::Error,
             })
             .ok();
+            agent.start_queued();
             return false;
         }
-        // The extensions' own state, under the commit that wrote it, on every hand-over (an object of the extensions that
-        // have state; away always has one, its off state included). The new engine restores it only when its
-        // `SPIDAIR_RESTARTED` is that commit and no restart marker follows it (see `carried_state_of`), so a state an
-        // earlier restart left in the session is never picked up.
-        let carried = host.carried_state();
-        let data = json!({"from": pending.meta.from, "extensions": carried});
-        if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
+        if let Err(text) = write_carried(session, &pending.meta.from, host, agent) {
             ui.send(UiRequest::Notify {
-                text: format!(
-                    "restart cancelled: the extensions' state could not be saved ({e}); the engine keeps running \
-                     with this session"
-                ),
+                text,
                 level: Level::Error,
             })
             .ok();
+            agent.start_queued();
             return false;
         }
     }
@@ -678,11 +749,6 @@ pub(crate) fn hand_over(
     if let Some(session) = session {
         lock(session).release_hold();
     }
-    let handover = Handover {
-        program: pending.candidate,
-        args: pending.resumed.args.clone(),
-        env: restart_env(&pending.meta, Some(approver)),
-    };
     // The new engine execs over this process: the subagent runs' children go first, so none writes the session it resumes.
     spidair_subagents::runner::kill_children_for_restart();
     ui.send(UiRequest::Handover(handover)).ok();
@@ -721,7 +787,7 @@ pub(crate) fn restart_event(report: &Report) -> String {
 /// `SPIDAIR_RESTARTED`. The marker of this restart is written by the new engine after this read, so the newest marker is
 /// the one of the restart before: a state older than it was restored by that restart's engine, and a state of another
 /// commit is not this restart's. Anything else restores nothing.
-fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
+fn carried_data_of<'a>(entries: &'a [Entry], from: &str) -> Option<&'a Value> {
     let newest = entries.iter().rev().find_map(|entry| match entry {
         Entry::Custom(custom) if custom.custom_type == CARRIED_ENTRY || custom.custom_type == ENTRY_TYPE => {
             Some(custom)
@@ -732,9 +798,20 @@ fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
         return None;
     }
     let data = newest.data.as_ref()?;
-    (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from))
-        .then(|| data.get("extensions").cloned())
-        .flatten()
+    (data.get(CARRIED_FROM).and_then(Value::as_str) == Some(from)).then_some(data)
+}
+
+fn carried_state_of(entries: &[Entry], from: &str) -> Option<Value> {
+    carried_data_of(entries, from)?.get("extensions").cloned()
+}
+
+/// The queues the hand-over of this restart carried, from the session entries; empty when none were carried or the
+/// entry is not this restart's.
+fn carried_queue_of(entries: &[Entry], from: &str) -> CarriedQueues {
+    carried_data_of(entries, from)
+        .and_then(|data| data.get("queued"))
+        .and_then(|queued| serde_json::from_value(queued.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Refuses a restart while things run: one line per running job and subagent run.
@@ -852,9 +929,25 @@ pub(crate) fn line(report: &Report) -> String {
 /// The new engine's start: the session entry and the line on screen. Answers the continuation the agent's request
 /// deserves (`None` for an operator restart): the caller starts that run once the relay is subscribed, so no event of
 /// it is lost.
-pub(crate) fn after_restart(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) -> Option<String> {
+pub(crate) fn after_restart(session: Option<&SharedSession>, ui: &UnboundedSender<UiRequest>) -> Option<RestartStart> {
     let report = report()?;
-    let text = line(&report);
+    Some(after_restart_from(session, ui, &report))
+}
+
+/// [`after_restart`] with the report given (tests), writing the marker, saying the line and reading back what the
+/// hand-over carried: the agent's continuation (when it asked) and the queues' messages (in order).
+pub(crate) fn after_restart_from(
+    session: Option<&SharedSession>,
+    ui: &UnboundedSender<UiRequest>,
+    report: &Report,
+) -> RestartStart {
+    let text = line(report);
+    let queued = session
+        .and_then(|shared| {
+            let entries = lock(shared).path_entries().ok()?;
+            Some(carried_queue_of(&entries, &report.from))
+        })
+        .unwrap_or_default();
     if let Some(session) = session {
         let details = json!({
             "from": report.from,
@@ -876,7 +969,10 @@ pub(crate) fn after_restart(session: Option<&SharedSession>, ui: &UnboundedSende
         level: Level::Info,
     })
     .ok();
-    report.agent.then(|| continuation(&text, &report))
+    RestartStart {
+        continuation: report.agent.then(|| continuation(&text, report)),
+        queued,
+    }
 }
 
 /// The continuation message: the model asked for the restart, so the new engine resumes the run itself.
@@ -1089,6 +1185,7 @@ mod tests {
         let resume = Resume {
             session: Arc::clone(&shared),
             launch: launch_args(&args(&["--model", "haiku", "--thinking", "off", "--tools", "read"])),
+            launcher_file: None,
         };
         let at_start = resume_of(&resume, "anthropic", "opus", ThinkingLevel::High).unwrap();
         assert_eq!(
@@ -1133,6 +1230,7 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(fresh)),
             launch: Vec::new(),
+            launcher_file: None,
         };
         let resumed = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap();
         assert_eq!(resumed.session, path);
@@ -1151,6 +1249,7 @@ mod tests {
         let resume = Resume {
             session: Arc::new(Mutex::new(session)),
             launch: Vec::new(),
+            launcher_file: None,
         };
         let error = resume_of(&resume, "anthropic", "opus", ThinkingLevel::Off).unwrap_err();
         assert!(error.contains("does not exist"), "{error}");

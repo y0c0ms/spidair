@@ -21,6 +21,7 @@ mod expiry;
 pub mod external;
 mod google;
 mod http;
+mod images;
 mod native_tools;
 mod openai;
 mod overflow;
@@ -39,7 +40,8 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use spidair_types::{BoxFuture, Error, Model, Provider, Result, Secret};
+use spidair_types::{AssistantEvent, BoxFuture, CancelToken, Error, Model, Provider, Result, Secret, StreamRequest};
+use tokio::sync::mpsc;
 
 pub use cache::{
     BustCause, BustNotifier, CacheBust, CacheOptions, bills_input, format_usd, model_switch_warning, rewrite_cost,
@@ -172,10 +174,7 @@ pub(crate) fn is_opencode(model: &Model) -> bool {
 /// The headers of a request to `OpenCode` ([`is_opencode`]): `x-opencode-client: spidair`, the product's own name
 /// (pi-ai's attribution header names Pi the same way; never another client's name), and `x-opencode-session` when
 /// the request has a session id. Empty for every other provider.
-pub(crate) fn opencode_headers<'a>(
-    model: &Model,
-    req: &'a spidair_types::StreamRequest,
-) -> Vec<(&'static str, &'a str)> {
+pub(crate) fn opencode_headers<'a>(model: &Model, req: &'a StreamRequest) -> Vec<(&'static str, &'a str)> {
     if !is_opencode(model) {
         return Vec::new();
     }
@@ -251,6 +250,20 @@ pub fn request_settings(model: &Model, system_prompt: &str) -> Option<String> {
 /// conversation; a `tracing` warning is emitted too). The stats also hold the previous request of the session to
 /// compare with, so a provider built for another model with the same stats compares with it.
 pub fn provider_with_cache(model: &Model, auth: Auth, cache: CacheOptions) -> Result<Arc<dyn Provider>> {
+    provider_unfitted(model, auth, cache).map(|provider| Arc::new(ImageFitted(provider)) as Arc<dyn Provider>)
+}
+
+/// A provider whose requests carry their images within the limits of their API (see [`images`]).
+struct ImageFitted(Arc<dyn Provider>);
+
+impl Provider for ImageFitted {
+    fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+        self.0.stream(images::fit_request(req), cancel)
+    }
+}
+
+/// [`provider_with_cache`] without the image limits.
+fn provider_unfitted(model: &Model, auth: Auth, cache: CacheOptions) -> Result<Arc<dyn Provider>> {
     if model.api == external::EXTERNAL_API {
         return external::get(&model.provider)
             .map(|p| Arc::new(p) as Arc<dyn Provider>)

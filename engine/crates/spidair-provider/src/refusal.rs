@@ -4,6 +4,8 @@
 
 use std::sync::OnceLock;
 
+use spidair_types::Refusal;
+
 /// How much of the body the line carries (the start: the messages the rule is about are the first ones).
 const BODY_CHARS: usize = 8000;
 /// How much of the API's error text the line carries.
@@ -26,6 +28,62 @@ pub(crate) fn record(line: &str) {
 /// Sets where the refusal lines go (the host's `spidair.log`, redacted). The first call wins.
 pub fn set_refusal_log_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
     LOG_HOOK.set(Box::new(hook)).ok();
+}
+
+/// Where an element of a body message came from: a block of a request message, or a tool result (whose output is the
+/// result itself; `nested` maps the elements of its content to the result's blocks, `None` for a placeholder the body adds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A block (`block`) of the request message `message`.
+    Block { message: usize, block: usize },
+    /// The output of the tool result `message`.
+    Result { message: usize, nested: Vec<Option<usize>> },
+}
+
+/// The location of the content a body element was made from, for each body message (see [`Origin`]); `None` for an element
+/// the request did not make (a tool change, an effort marker, a synthetic result).
+pub(crate) type Origins = Vec<Vec<Option<Origin>>>;
+
+/// The request message and block a refusal names, when the API's error text names a body element that has an origin:
+/// `messages.N.content.M` names the element M of body message N, `messages.N.content.M.content.K` the K-th element of a
+/// tool result's output. `None` when the text names no such element (a turn-order or a body-level refusal).
+pub(crate) fn locate(origins: &Origins, error: &str) -> Option<Refusal> {
+    let (message, content, nested) = error_path(error)?;
+    let origin = origins.get(message)?.get(content)?.as_ref()?;
+    match (origin, nested) {
+        (Origin::Block { message, block }, _) => Some(Refusal {
+            message: *message,
+            block: Some(*block),
+        }),
+        (Origin::Result { message, .. }, None) => Some(Refusal {
+            message: *message,
+            block: None,
+        }),
+        (Origin::Result { message, nested }, Some(k)) => Some(Refusal {
+            message: *message,
+            block: Some((*nested.get(k)?)?),
+        }),
+    }
+}
+
+/// The path the API's error text names first: `(message, content element, nested element)`, from `messages.N.content.M`
+/// and an optional `.content.K` after it. `None` when the text names no content element.
+fn error_path(error: &str) -> Option<(usize, usize, Option<usize>)> {
+    let rest = &error[error.find("messages.")? + "messages.".len()..];
+    let path: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect();
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.get(1) != Some(&"content") {
+        return None;
+    }
+    let message = parts.first()?.parse().ok()?;
+    let content = parts.get(2)?.parse().ok()?;
+    let nested = (parts.get(3) == Some(&"content"))
+        .then(|| parts.get(4).and_then(|k| k.parse().ok()))
+        .flatten();
+    Some((message, content, nested))
 }
 
 /// Logs a request the API refused with `status` and `error` (the response's body text), sent as `body`.
@@ -107,6 +165,50 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("request refused (400): bad request | roles: ")),
             "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn the_error_path_names_a_body_element_and_its_origin() {
+        let origins: Origins = vec![
+            vec![None],
+            vec![
+                Some(Origin::Block { message: 4, block: 0 }),
+                Some(Origin::Block { message: 4, block: 2 }),
+            ],
+            vec![Some(Origin::Result {
+                message: 7,
+                nested: vec![None, Some(1)],
+            })],
+        ];
+        let at = |error: &str| locate(&origins, error);
+        assert_eq!(
+            at("messages.1.content.1.image.source.base64.data: too big"),
+            Some(Refusal {
+                message: 4,
+                block: Some(2)
+            })
+        );
+        assert_eq!(
+            at("messages.2.content.0.content.1.source: refused"),
+            Some(Refusal {
+                message: 7,
+                block: Some(1)
+            })
+        );
+        assert_eq!(at("messages.2.content.0.content.0: a placeholder"), None);
+        assert_eq!(
+            at("messages.2.content.0: the whole result"),
+            Some(Refusal {
+                message: 7,
+                block: None
+            })
+        );
+        assert_eq!(at("messages.5.content.0: no origin"), None);
+        assert_eq!(
+            at("messages.1: role 'system' must follow"),
+            None,
+            "a turn-order refusal names no element"
         );
     }
 
