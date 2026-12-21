@@ -324,7 +324,7 @@ fn text_block(info: &WelcomeInfo, pad: &str) -> Vec<Line> {
         vec![
             seg("/hotkeys", Token::Muted),
             dim(sep.clone()),
-            seg("ctrl+p model", Token::Muted),
+            seg("ctrl+l model", Token::Muted),
             dim(sep.clone()),
             seg("esc interrupt", Token::Muted),
             dim(sep.clone()),
@@ -342,7 +342,7 @@ fn plural(n: usize, word: &str) -> String {
 /// The one-line header shown below [`WELCOME_MIN_COLS`] (`headerLine` of format.ts): the hints drop from the right
 /// until the line fits.
 fn header_line(version: &str, width: usize) -> Line {
-    let hints = ["/hotkeys", "ctrl+p model", "esc interrupt", "alt+\\ panel"];
+    let hints = ["/hotkeys", "ctrl+l model", "esc interrupt", "alt+\\ panel"];
     let head = vec![bold("spidair", Token::Accent), dim(format!(" v{version}"))];
     for n in (0..=hints.len()).rev() {
         let mut line = head.clone();

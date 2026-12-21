@@ -1,6 +1,7 @@
 //! The Diagrams view of the side panel: one list, newest first, of what the session showed in it: the mermaid diagrams
 //! it opened and the images the transcript shows (tool results and assistant messages), one shown at a time, each
-//! with its own scroll.
+//! with its own scroll. The view also hosts the PDF view ([`SideView::host`]): an open PDF is an entry labelled with its
+//! file name, and the panel draws the PDF view in this tab while that entry is shown.
 //!
 //! The view owns a [`Viewer`] for the diagrams and keeps the images itself, in the order they were opened. The view
 //! draws only its body (the rows, no border): the header shows the title `Diagrams` and the meta `n/m`, the position
@@ -10,11 +11,11 @@
 //! (`ScrollLeft`/`ScrollRight`) and `Shift`+wheel scroll four columns. A chart wider than the body is cut at the right;
 //! the offsets are clamped to its size and kept per diagram. When columns are hidden the foot row ends in `◂` (hidden
 //! on the left) and/or `▸` (hidden on the right), kept visible when the hint is cut, and the hint then names the scroll
-//! keys. An image is fitted to the body's width, so it has no horizontal scroll (its hint says `fit to width`).
-//! An image is drawn with the terminal's image protocol (kitty, or half blocks, per [`Caps`] and the `panel.images`
-//! mode) in the body; with the mode off, or for a type that is not PNG or JPEG, its text label is shown instead, so the
-//! entry is still listed. An image is drawn at its natural width and scrolls like the chart does: the same keys and
-//! wheel move its window, and it scrolls until it has left the body (a kitty image scrolled out is deleted from the
+//! keys. An image is drawn with the terminal's image protocol (kitty, or half blocks, per [`Caps`] and the
+//! `panel.images` mode) in the body; with the mode off, or for a type that is not PNG or JPEG, its text label is shown
+//! instead, so the entry is still listed. An image is scaled by its zoom level (100 % fits the body's width) and scrolls
+//! like the chart does: the same keys and wheel move its window, `Shift+←`/`Shift+→` (or `h`/`l`) pan it sideways when
+//! zoomed wider than the body, and it scrolls until it has left the body (a kitty image scrolled out is deleted from the
 //! terminal; a sixel picture that moved triggers a full repaint of the screen). The app opens diagrams with
 //! [`DiagramsView::open`] and selects one from a click on a transcript placeholder with [`DiagramsView::select`]; it
 //! adds images with [`DiagramsView::show_image`].
@@ -39,6 +40,7 @@ use crate::keys::{self, PanelAction, PanelContext};
 use crate::panel::image::{Caps, Format, ImageMode, ImageView, Plan, open_in_system_viewer, write_temp_file};
 use crate::panel::viewer::{self, DiagramId, Viewer, ViewerConfig};
 use crate::panel::wheel::Wheel;
+use crate::panel::zoom::{self, ZoomChange};
 use crate::text;
 use crate::theme::Token;
 use crate::transcript::image_label;
@@ -50,12 +52,14 @@ const MORE_LEFT: &str = "◂";
 const MORE_RIGHT: &str = "▸";
 /// Shown in the body when nothing has been opened.
 const NONE_TEXT: &str = "no diagrams yet · a mermaid fence in an answer opens here";
-/// The dim line at the foot of the body, under the chart (the mock's `.hint` of the Diagrams tab).
-const HINT_PLAIN: &str = "←/→ other diagrams · enter full screen";
+/// The dim line at the foot of the body, under the chart.
+const HINT_PLAIN: &str = "←/→ other diagrams";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
-const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll · enter full screen";
-/// The dim line at the foot of an image's body: the step keys (an image has no full screen).
-const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · fit to width";
+const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll";
+/// The dim line at the foot of an image's body: the step keys and zoom (an image has no full screen).
+const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · +/- zoom";
+/// The same line for an image wider than the body: it names the horizontal pan keys too.
+const IMAGE_PAN_HINT: &str = "←/→ other diagrams · shift+←/→ h/l pan · o opens it";
 /// The foot of an image the terminal cannot draw: `o` opens it in the system viewer.
 const TEXT_IMAGE_HINT: &str = "←/→ other diagrams · o opens it in the system viewer";
 /// What the first row says after an image's label when the terminal cannot draw it.
@@ -63,13 +67,16 @@ const NO_IMAGES_TEXT: &str = "this terminal shows no images";
 /// The same, when the `panel.images` setting is off.
 const IMAGES_OFF_TEXT: &str = "images are off";
 
-/// The entry the list shows: a diagram by its cache id, an image by its key (a hash of its base64 data).
+/// The entry the list shows: a diagram by its cache id, an image by its key (a hash of its base64 data), a hosted view
+/// by its id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
     /// A mermaid diagram.
     Diagram(DiagramId),
     /// An image.
     Image(u64),
+    /// A view this tab hosts (the PDF view); the panel draws it.
+    Hosted(&'static str),
 }
 
 /// The text after an image's label when the terminal cannot draw it: the setting, or the terminal.
@@ -92,6 +99,8 @@ fn drawing_text(lines: usize) -> String {
 struct Image {
     key: u64,
     label: String,
+    /// The image's zoom level, an index into [`zoom::STEPS`].
+    zoom: usize,
     view: ImageView,
     source: Option<(Arc<[u8]>, Format)>,
 }
@@ -100,6 +109,11 @@ struct Image {
 enum Entry {
     Diagram(DiagramId),
     Image(Box<Image>),
+    /// A hosted view, listed by the file it shows.
+    Hosted {
+        id: &'static str,
+        label: String,
+    },
 }
 
 impl Entry {
@@ -107,6 +121,7 @@ impl Entry {
         match self {
             Self::Diagram(id) => Shown::Diagram(*id),
             Self::Image(image) => Shown::Image(image.key),
+            Self::Hosted { id, .. } => Shown::Hosted(id),
         }
     }
 }
@@ -223,6 +238,7 @@ impl DiagramsView {
         self.entries.push(Entry::Image(Box::new(Image {
             key,
             label: image_label(image),
+            zoom: zoom::DEFAULT_STEP,
             view,
             source,
         })));
@@ -329,6 +345,32 @@ impl DiagramsView {
         self.current = Some(next);
     }
 
+    /// Zooms the shown item by `change`. A diagram is laid out again at the new level (see [`Viewer::zoom`]), an image
+    /// rescales through [`ImageView::set_zoom`]. The hosted PDF handles its own zoom through the same level table; the
+    /// keys are the tab's either way.
+    fn zoom(&mut self, change: ZoomChange) {
+        match self.shown() {
+            Some(Shown::Diagram(_)) => {
+                self.viewer.zoom(change);
+            }
+            Some(Shown::Image(_)) => {
+                if let Some(Entry::Image(image)) = self.current.and_then(|i| self.entries.get_mut(i)) {
+                    Self::zoom_image(image, change);
+                }
+            }
+            Some(Shown::Hosted(_)) | None => {}
+        }
+    }
+
+    /// Moves the shown image's zoom by `change` in the shared level table.
+    fn zoom_image(image: &mut Image, change: ZoomChange) {
+        let next = zoom::next(image.zoom, change);
+        if next != image.zoom {
+            image.zoom = next;
+            image.view.set_zoom(zoom::percent(next));
+        }
+    }
+
     /// Steps one entry along the newest-first order, wrapping at both ends: `older` goes to the next older entry.
     fn step(&mut self, older: bool) {
         let n = self.entries.len();
@@ -340,7 +382,7 @@ impl DiagramsView {
     }
 
     /// The scroll keys and the wheel: `diagram` moves the viewer while a diagram is shown, `image` moves the shown
-    /// image's window. Nothing is scrolled before anything was opened.
+    /// image's window. Nothing is scrolled before anything was opened, or while a hosted view is shown.
     fn scroll(&mut self, diagram: impl FnOnce(&mut Viewer), image: impl FnOnce(&mut ImageView)) {
         match self.shown() {
             Some(Shown::Diagram(_)) => diagram(&mut self.viewer),
@@ -349,7 +391,7 @@ impl DiagramsView {
                     image(&mut shown.view);
                 }
             }
-            None => {}
+            Some(Shown::Hosted(_)) | None => {}
         }
     }
 }
@@ -359,6 +401,21 @@ fn key_of(data: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     data.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The MIME type of an image file the Diagrams view shows (PNG or JPEG, by extension), `None` for any other file.
+fn image_file_mime(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
+/// Whether `path` is an image file the Diagrams view shows (PNG or JPEG): the Files tab opens it there.
+#[must_use]
+pub fn is_image_file(path: &Path) -> bool {
+    image_file_mime(path).is_some()
 }
 
 impl Default for DiagramsView {
@@ -404,9 +461,36 @@ impl SideView for DiagramsView {
         ViewIcon::Diagram
     }
 
+    fn accepts(&self, path: &Path) -> bool {
+        is_image_file(path)
+    }
+
+    /// Lists the image file as an image entry, shown at once. A file that cannot be read is not listed.
+    fn open_file(&mut self, path: &Path) {
+        let Some(mime_type) = image_file_mime(path) else {
+            return;
+        };
+        if let Ok(bytes) = std::fs::read(path) {
+            self.show_image(&ImageContent {
+                data: STANDARD.encode(bytes),
+                mime_type: mime_type.to_owned(),
+            });
+        }
+    }
+
     fn meta(&self) -> String {
         match self.current {
-            Some(i) => format!("{}/{}", self.entries.len() - i, self.entries.len()),
+            Some(i) => {
+                let position = format!("{}/{}", self.entries.len() - i, self.entries.len());
+                match self.entries.get(i) {
+                    // The open PDF is named by its file, so the selector says which entry is shown.
+                    Some(Entry::Hosted { label, .. }) => format!("{label} {position}"),
+                    // A diagram or image shows its zoom level (100% or the level it was zoomed to).
+                    Some(Entry::Diagram(_)) => format!("{position} · {}", zoom::label(self.viewer.zoom_step())),
+                    Some(Entry::Image(image)) => format!("{position} · {}", zoom::label(image.zoom)),
+                    _ => position,
+                }
+            }
             None => String::new(),
         }
     }
@@ -421,7 +505,7 @@ impl SideView for DiagramsView {
     fn wanted_width(&self, _total: u16) -> Option<u16> {
         match self.shown()? {
             Shown::Diagram(_) => self.viewer.diagram().map(|d| d.width.saturating_add(DIVIDER_COLS)),
-            Shown::Image(_) => None,
+            Shown::Image(_) | Shown::Hosted(_) => None,
         }
     }
 
@@ -448,6 +532,8 @@ impl SideView for DiagramsView {
                 foot_with_markers(area, buf, cx.theme, hint, self.viewer.hidden_cols());
             }
             Some(Shown::Image(_)) => self.render_image(area, buf, cx),
+            // The panel draws the hosted view in this tab (see `SideView::hosted_shown`), so nothing is drawn here.
+            Some(Shown::Hosted(_)) => {}
             _ => {
                 // Cut with the column's ellipsis, as every other hint row is.
                 let none = Line::styled(NONE_TEXT, cx.theme.fg(Token::Dim));
@@ -461,6 +547,10 @@ impl SideView for DiagramsView {
         if keys::panel_action(key, PanelContext::Diagrams) == Some(PanelAction::OpenImage) {
             return self.open_image();
         }
+        if let Some(change) = zoom::from_key(key) {
+            self.zoom(change);
+            return true;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let plain = !key
             .modifiers
@@ -471,7 +561,7 @@ impl SideView for DiagramsView {
             _ => None,
         };
         if let Some(cols) = sideways {
-            self.scroll(|v| v.scroll_cols(cols), |_| {});
+            self.scroll(|v| v.scroll_cols(cols), |i| i.scroll_cols(cols));
             return true;
         }
         match key.code {
@@ -489,16 +579,20 @@ impl SideView for DiagramsView {
     }
 
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
+        if let Some(change) = zoom::from_wheel(ev) {
+            self.zoom(change);
+            return true;
+        }
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollUp if ev.kind == MouseEventKind::ScrollLeft || shift => {
-                self.scroll(|v| v.scroll_cols(-SCROLL_COLS), |_| {});
+                self.scroll(|v| v.scroll_cols(-SCROLL_COLS), |i| i.scroll_cols(-SCROLL_COLS));
                 true
             }
             MouseEventKind::ScrollRight | MouseEventKind::ScrollDown
                 if ev.kind == MouseEventKind::ScrollRight || shift =>
             {
-                self.scroll(|v| v.scroll_cols(SCROLL_COLS), |_| {});
+                self.scroll(|v| v.scroll_cols(SCROLL_COLS), |i| i.scroll_cols(SCROLL_COLS));
                 true
             }
             MouseEventKind::ScrollUp => {
@@ -521,6 +615,29 @@ impl SideView for DiagramsView {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn hosted_shown(&self) -> Option<&'static str> {
+        match self.shown() {
+            Some(Shown::Hosted(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn show_hosted(&mut self, hosted: &'static str, label: &str) {
+        // The view's one file: a PDF opened again replaces its entry's label, and the entry keeps its place.
+        let entry = Entry::Hosted {
+            id: hosted,
+            label: label.to_owned(),
+        };
+        let pos = if let Some(pos) = self.position(Shown::Hosted(hosted)) {
+            self.entries[pos] = entry;
+            pos
+        } else {
+            self.entries.push(entry);
+            self.entries.len() - 1
+        };
+        self.move_to(pos);
     }
 }
 
@@ -562,7 +679,13 @@ impl DiagramsView {
             foot(area, buf, cx.theme, TEXT_IMAGE_HINT);
         } else {
             image.view.render(body, buf);
-            foot(area, buf, cx.theme, &format!("{} · {IMAGE_HINT}", image.label));
+            let hidden = image.view.hidden_cols();
+            let hint = if hidden.0 || hidden.1 {
+                IMAGE_PAN_HINT
+            } else {
+                IMAGE_HINT
+            };
+            foot_with_markers(area, buf, cx.theme, &format!("{} · {hint}", image.label), hidden);
         }
     }
 }
@@ -654,8 +777,11 @@ mod tests {
             let mut p = panel();
             view(&mut p).open(id_of(FLOW));
             let rows = draw(&mut p, total);
-            assert!(rows[0].contains("Diagr"), "{total}: {rows:#?}");
-            assert_eq!(view(&mut p).meta(), "1/1");
+            assert!(
+                rows[0].contains("100%"),
+                "{total}: the level stays in the header: {rows:#?}"
+            );
+            assert_eq!(view(&mut p).meta(), "1/1 · 100%");
             assert!(rows.iter().any(|r| r.contains("Start")), "{total}: {rows:#?}");
             assert!(!rows.iter().any(|r| r.contains("no diagra")), "{total}: {rows:#?}");
         }
@@ -699,12 +825,12 @@ mod tests {
             "Right goes to the older one"
         );
         assert_eq!(scroll_of(&mut p), 2, "TALL keeps its scroll");
-        assert_eq!(view(&mut p).meta(), "2/2");
+        assert_eq!(view(&mut p).meta(), "2/2 · 100%");
 
         assert!(view(&mut p).on_key(key(KeyCode::Left)));
         assert_eq!(view(&mut p).viewer_mut().current_id(), Some(id_of(FLOW)));
         assert_eq!(scroll_of(&mut p), 0);
-        assert_eq!(view(&mut p).meta(), "1/2");
+        assert_eq!(view(&mut p).meta(), "1/2 · 100%");
     }
 
     #[test]
@@ -905,18 +1031,19 @@ mod tests {
         let mut v = DiagramsView::default();
         v.open(id_of(FLOW));
         let theme = Theme::default();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 4));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 4));
         let cx = RenderCtx {
             theme: &theme,
             low_motion: true,
             now: Instant::now(),
             icons: crate::prompt_frame::icons::IconMode::Unicode,
         };
-        v.render(Rect::new(0, 0, 20, 4), &mut buf, &cx);
+        v.render(Rect::new(0, 0, 12, 4), &mut buf, &cx);
         let last = row_text(&buf, 3);
-        assert!(last.starts_with("←/→ other"), "{last:?}");
-        assert!(last.trim_end().ends_with('…'), "{last:?}");
-        assert!(!last.contains("screen"), "the cut hint drops its end: {last:?}");
+        let hint = last.trim_end().trim_end_matches('▸').trim_end_matches('◂').trim_end();
+        assert!(hint.starts_with("←/→ other"), "{last:?}");
+        assert!(hint.ends_with('…'), "{last:?}");
+        assert!(!last.contains("diagrams"), "the cut hint drops its end: {last:?}");
     }
 
     #[test]

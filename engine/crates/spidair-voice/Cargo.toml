@@ -1,0 +1,22 @@
+[package]
+name = "spidair-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The race tests of the question state run under loom (`cargo test -p spidair-voice --features loom --test loom_question`).
+loom = ["dep:loom"]
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+loom = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

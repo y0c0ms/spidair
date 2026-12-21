@@ -809,20 +809,23 @@ mod tests {
         source
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_import_cut_short_leaves_no_file_under_the_session_name() {
+        use std::os::unix::fs::PermissionsExt;
+
         let agent = tempfile::tempdir().expect("agent dir");
         let folder = agent.path().join("work");
         let source = write_journal(agent.path(), &folder, JOURNAL);
         let dir = default_session_dir(agent.path(), &folder);
         fs::create_dir_all(&dir).expect("sessions dir");
         let target = dir.join("2026-11-20T10-00-00-000Z_c-1.jsonl");
-        // The import's temp file cannot be made, so the write stops before the link: what a cut before the link leaves.
-        let temp = PathBuf::from(format!("{}.tmp", target.display()));
-        fs::create_dir(&temp).expect("a directory in the way of the temp file");
+        // The directory refuses new files, so the temp file cannot be made and the write stops before the link: what a cut
+        // before the link leaves.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("read-only directory");
         let error = import(agent.path(), agent.path(), &source, "journal").expect_err("cut short");
         assert!(!target.exists(), "no file under the session's name: {error}");
-        fs::remove_dir(&temp).expect("the way is clear");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("writable again");
         let imported = import(agent.path(), agent.path(), &source, "journal").expect("imported");
         assert_eq!(imported.path, target);
         assert_eq!(Session::open(&target).expect("opens").len(), 2);
