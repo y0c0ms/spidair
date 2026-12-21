@@ -18,6 +18,7 @@ mod log_hook;
 mod message;
 mod model;
 mod provider;
+mod repair;
 mod replace;
 mod startup_notice;
 mod startup_trace;
@@ -43,6 +44,10 @@ pub use model::{
     subagent_may_run, supported_thinking_levels,
 };
 pub use provider::{CancelToken, Provider, StreamRequest, ToolAnchor, ToolLoad, ToolLoads};
+pub use repair::{
+    LOCAL_SUMMARY, NOTE_MARK, REFUSAL_KEY, REFUSED_PROMPT_KEY, Refusal, RepairSpec, block_of, is_content_refusal,
+    is_note, note, replace_block,
+};
 pub use replace::{WriteLock, lock_for_write, open_shared, replace_file, temp_beside};
 pub use startup_notice::{startup_notice, take_startup_notices};
 pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first};

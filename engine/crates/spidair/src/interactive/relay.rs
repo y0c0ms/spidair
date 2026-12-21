@@ -66,8 +66,12 @@ impl Relay {
     /// Saves, counts and shows one event, then the extensions see it.
     pub(super) fn relay(&mut self, event: AgentEvent) {
         // The footer follows the run's end first: its context and usage are the session's as the run left them.
-        if matches!(event, AgentEvent::AgentEnd { .. }) {
-            self.run_ended();
+        match &event {
+            AgentEvent::AgentEnd { .. } => self.run_ended(),
+            // A compaction inside the run (the overflow retry, the threshold check after a response) replaced the
+            // messages: the footer shows the compacted context now, as `Controls::compact` leaves it.
+            AgentEvent::Compacted => self.controls.refresh_context(),
+            _ => {}
         }
         let controls = &self.controls;
         if let Some(session) = controls.session.as_ref()

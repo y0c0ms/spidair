@@ -1,8 +1,9 @@
 ---
 source: crates/spidair-tui/tests/it/edit_view.rs
+assertion_line: 682
 expression: redacted
 ---
-                                                                                         ║  5·N Notes      A1 D  F  G  N  T  J1 I  C  »
+                                                                                         ║  5·N Notes      A1 D  F  G  N  T  J1 K  C  »
  the conversation beside the notes                                                       ║ ─────────────────────────────────────────────
                                                                                          ║ <the notes file>
                                                                                          ║ ─────────────────────────────────────────────

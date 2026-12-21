@@ -124,6 +124,10 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },
+    /// The agent compacted its conversation during a run (the overflow retry, or the threshold check after a response).
+    /// The conversation is already the compacted one when this is heard, so a listener that shows the context reads
+    /// the agent's messages then.
+    Compacted,
     /// What is queued for the run (Pi's `queue_update`): the texts of the steering and follow-up messages, in queue
     /// order. Sent whenever a message is queued or leaves a queue.
     QueueUpdate {
@@ -131,6 +135,20 @@ pub enum AgentEvent {
         steering: Vec<String>,
         /// Follow-up messages waiting for the run to end.
         follow_up: Vec<String>,
+    },
+    /// Blocks the provider refused are replaced by notes (see the `repair` module). The indices are the messages' in the
+    /// conversation the agent sends; the host records the repairs in the session, so every later build applies them.
+    SessionRepairs {
+        /// The repairs, in order.
+        repairs: Vec<crate::repair::RepairSpec>,
+    },
+    /// The conversation from message `first_kept` on is kept and everything before it is replaced by `summary` (a local
+    /// summary, made without a model call). The host records it as a compaction, so every later build starts there.
+    SessionCompaction {
+        /// Index of the first message kept after the summary.
+        first_kept: usize,
+        /// The summary text.
+        summary: String,
     },
 }
 

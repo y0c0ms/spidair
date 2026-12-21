@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 821
 expression: "region(&buf, column_x(&app, 120))"
 ---
 ║«
@@ -10,7 +11,7 @@ expression: "region(&buf, column_x(&app, 120))"
 ║N
 ║T
 ║J1
-║I
+║K
 ║C
 ║
 ║

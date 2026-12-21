@@ -172,7 +172,7 @@ impl App {
         match req {
             UiRequest::SetWidget { key, lines, placement } => self.widgets.set_widget(&key, lines, placement),
             UiRequest::SetRuns(runs) => self.set_runs(&runs, now),
-            UiRequest::SetInbox(items) => self.set_inbox(items, now),
+            UiRequest::SetInbox(items) => self.set_inbox(&items),
             UiRequest::SetStatus { key, text: Some(text) } => {
                 self.footer.data.statuses.insert(key, text);
             }
@@ -245,6 +245,10 @@ impl App {
     }
 
     /// Applies an extension UI request that arrived at `now`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per UI request, each one call; the open_view arm (VM-67) is the newest"
+    )]
     pub fn handle_ui(&mut self, req: UiRequest, now: Instant) {
         // Every request changes what is shown (a notice, a dialog): paint it now, not at the next key.
         self.dirty = true;
@@ -288,6 +292,10 @@ impl App {
             // The approval's deadline passed: its dialog goes, the call was already denied by the bridge.
             UiRequest::ApproveExpired { id } => self.approve_expired(id, now),
             UiRequest::RestartCheck { text } => self.set_restart_check(text),
+            UiRequest::OpenView { name, reply } => {
+                let answer = self.open_view_named(&name);
+                let _ = reply.send(answer);
+            }
             // The status and widget side of the request: its own method keeps `handle_ui` inside its line budget.
             widget @ (UiRequest::SetWidget { .. }
             | UiRequest::SetRuns(_)

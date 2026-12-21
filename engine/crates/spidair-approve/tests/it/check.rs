@@ -385,3 +385,32 @@ async fn grants_travel_with_the_session_across_a_hand_over() {
             .is_err()
     );
 }
+
+/// VM-87: a subagent child has no question channel. Its mutating call is refused with the no-question message, and no
+/// question reaches the parent. The parent's channel is live first (its own call is asked once), so the child's refusal
+/// is measured against a channel that works: if the child's call reached it, the count would move.
+#[tokio::test]
+async fn vm87_a_child_mutating_call_is_refused_and_the_parent_is_not_asked() {
+    let app = Approver::new("/w", Mode::Ask);
+    let parent = Fake::new(Answer::AllowOnce);
+    run(&app, bash("rm -rf build"), Some(parent.as_ref()))
+        .await
+        .expect("the parent's own call is answered AllowOnce");
+    assert_eq!(
+        parent.asked(),
+        1,
+        "the parent's channel is wired: its call is asked once"
+    );
+    let refused = run(&app, bash("rm -rf build"), None)
+        .await
+        .expect_err("a child's mutating call is refused");
+    assert!(
+        refused.contains("nobody can answer here"),
+        "the refusal says no one can answer: {refused}"
+    );
+    assert_eq!(
+        parent.asked(),
+        1,
+        "the child's call does not reach the parent's channel"
+    );
+}

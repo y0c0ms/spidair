@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 stats_alloc = { workspace = true, optional = true }
 spidair-types.workspace = true
+spidair-image.workspace = true
 spidair-anim.workspace = true
 spidair-text.workspace = true
 spidair-ask.workspace = true
