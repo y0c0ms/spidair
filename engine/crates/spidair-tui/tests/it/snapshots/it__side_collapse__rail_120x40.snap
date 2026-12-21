@@ -39,6 +39,5 @@ expression: "region(&buf, column_x(&app, w))"
 ║
 ║
 
-──╮
-  │
-──╯
+
+ ◯

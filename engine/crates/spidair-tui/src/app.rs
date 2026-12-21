@@ -42,6 +42,7 @@ mod settings_tests;
 mod side;
 mod slash;
 mod term;
+mod voice;
 #[cfg(test)]
 mod welcome_tests;
 #[cfg(test)]
@@ -66,7 +67,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use self::approval::{ApprovalId, approval_bridge};
 use self::dialogs::Reply;
-pub use self::messages::{AppCommand, Handover, UiRequest};
+pub use self::messages::{AppCommand, HANDOVER_EXIT_CODE, Handover, LAUNCHER_HANDOVER_ENV, UiRequest, ready_marker};
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
@@ -150,6 +151,8 @@ pub struct App {
     reply: Option<inbox::ReplyChip>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
+    /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
+    voice: voice::VoiceUi,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
     running: bool,
@@ -272,6 +275,7 @@ impl App {
             outbox: Vec::new(),
             reply: None,
             overlay: None,
+            voice: voice::VoiceUi::default(),
             overlay_fade: overlay::OverlayFade::default(),
             running: false,
             working: None,
@@ -708,6 +712,10 @@ impl App {
             self.dirty = true;
             return self.finish_dialog(now);
         }
+        if self.voice_mouse(m, now) {
+            self.dirty = true;
+            return None;
+        }
         if self.hint_click(m) {
             self.dirty = true;
             return None;
@@ -834,6 +842,7 @@ impl App {
             ("first-frame", self.first_frame.next_deadline()),
             ("browser", browser),
             ("viewport", self.viewport.next_deadline()),
+            ("voice", self.voice_deadline(now)),
         ]
         .into_iter()
         .chain(side)

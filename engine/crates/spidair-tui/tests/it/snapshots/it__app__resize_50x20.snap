@@ -19,6 +19,6 @@ expression: "screen(&mut app, 50, 20)"
  See the design notes                         █║
  (https://example.com/docs/engine/LEAN-CORE.m █║
  d) for the plan.                             █║
-╭─ claude-demo | / ~/src/spidair | $0.000 ───────╮
-│                                                │
-╰─ @ 7s | ↑ 0 | ↓ 0 | ~ - | » - ─────────────────╯
+╭─ claude-demo | / ~/src/spidair | $0.000 ────╮
+│                                             │ ◯
+╰─ @ 7s | ↑ 0 | ↓ 0 | ~ - | » - ──────────────╯
