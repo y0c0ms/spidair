@@ -2,7 +2,7 @@
 source: crates/spidair-tui/tests/it/settings_tab.rs
 expression: text_of(&lines)
 ---
- 9·C Settings                  A  D  F  G  N  T  J  I  C  »
+ 9·C Settings                  A  D  F  G  N  T  J  K  C  »
 ────────────────────────────────────────────────────────────
 Session · this session only
  Model

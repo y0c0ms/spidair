@@ -100,6 +100,7 @@ pub(crate) fn chrome_of(kind: Kind) -> Chrome {
         Kind::Filesystem => Chrome::Filesystem,
         Kind::Pin => Chrome::Pin,
         Kind::Extension => Chrome::Plug,
+        Kind::View => Chrome::View,
     }
 }
 
@@ -253,10 +254,16 @@ impl FilesView {
         if dir.as_os_str().is_empty() {
             return Vec::new();
         }
+        // The view root starts the path when the folder is in it; otherwise the home folder does.
+        let view = self.view_root.clone().filter(|view| dir.starts_with(view));
         let home = self.home.clone().filter(|home| dir.starts_with(home));
+        let start = view.or_else(|| home.clone());
         let mut folders: Vec<&Path> = dir.ancestors().collect();
         folders.reverse();
-        let mut folders = match home.as_deref().and_then(|home| folders.iter().position(|f| *f == home)) {
+        let mut folders = match start
+            .as_deref()
+            .and_then(|start| folders.iter().position(|f| *f == start))
+        {
             Some(at) => folders.split_off(at),
             None => folders,
         };
@@ -298,7 +305,7 @@ impl FilesView {
             let width = usize::from(cells(error)).min(room / 2);
             if width > 0 {
                 let at = area.right().saturating_sub(u16::try_from(width).unwrap_or(0));
-                let shown = super::render::fit_left(error, width);
+                let shown = super::render::fit_right(error, width);
                 buf.set_stringn(at, area.y, &shown, width, cx.theme.fg(Token::Error));
             }
         }

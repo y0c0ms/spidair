@@ -473,6 +473,166 @@ async fn cache_replay_a_level_change_keeps_the_thinking_fields_and_the_prefix() 
         "no request busts the cache: {:#?}",
         replay.busts.lock().unwrap()
     );
+    // The operator's hard rule: the request after the change (and every request after that) reads at least the whole
+    // cache of the one before it, apart from the new turn.
+    let cache = replay.mock.cache_usage();
+    for (i, pair) in cache.windows(2).enumerate() {
+        let (previous_read, previous_write) = pair[0];
+        let (read, _) = pair[1];
+        assert!(
+            read >= previous_read + previous_write,
+            "request {} read {read} cached tokens, less than the previous request's cacheRead + cacheWrite = {}",
+            i + 2,
+            previous_read + previous_write
+        );
+    }
+}
+
+/// The conversation after a switch and a switch back. Both switches are allowed busts, the history is kept across
+/// them, and each same-model follow-up reads the whole cache of the previous request (`cacheRead >= previous
+/// cacheRead + cacheWrite`, the operator's hard rule).
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_switch_and_a_switch_back_keep_the_conversation_and_the_cache() {
+    let mut replay = Replay::start().await;
+    let large = large();
+    let mut seen = plain_turn(
+        &mut replay,
+        "first turn on the first model",
+        "hello first",
+        "first answer",
+        false,
+        0,
+    )
+    .await;
+    seen = plain_turn(
+        &mut replay,
+        "fill the history before the switch",
+        &large,
+        "filled",
+        false,
+        seen,
+    )
+    .await;
+    switch_to(&mut replay, OTHER_MODEL);
+    seen = plain_turn(
+        &mut replay,
+        "first turn on the other model",
+        "hello other",
+        "other answer",
+        true,
+        seen,
+    )
+    .await;
+    seen = plain_turn(
+        &mut replay,
+        "second turn on the other model",
+        "still other",
+        "other again",
+        false,
+        seen,
+    )
+    .await;
+    assert_last_request_reads_the_previous_cache(&replay.mock, "after the switch to the other model");
+    switch_to(&mut replay, MODEL);
+    seen = plain_turn(
+        &mut replay,
+        "first turn back on the first model",
+        "hello back",
+        "back answer",
+        true,
+        seen,
+    )
+    .await;
+    plain_turn(
+        &mut replay,
+        "second turn back on the first model",
+        "still back",
+        "back again",
+        false,
+        seen,
+    )
+    .await;
+    assert_last_request_reads_the_previous_cache(&replay.mock, "after the switch back");
+    assert_switch_back_kept_the_conversation(&replay);
+}
+
+/// One prompt answered by a text reply through the replay's real provider and capture server.
+async fn plain_turn(
+    replay: &mut Replay,
+    label: &'static str,
+    text: &str,
+    answer: &str,
+    expect_bust: bool,
+    seen: usize,
+) -> usize {
+    replay
+        .prompt(label, user(text), vec![Reply::Text(answer.into())], expect_bust, seen)
+        .await
+}
+
+/// Switches the replay to the model `id`: a declared bust, as the app's model switch is.
+fn switch_to(replay: &mut Replay, id: &'static str) {
+    replay.mock.expect_bust("model switch");
+    replay.model_id = id;
+    replay.agent.set_model(native_model(id, &replay.mock.base_url()));
+}
+
+/// Asserts the request timeline of the switch-and-back session: both models appear in order, the conversation is
+/// kept across both switches, and only the two switches busted the cache.
+fn assert_switch_back_kept_the_conversation(replay: &Replay) {
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let bodies = replay.mock.requests();
+    let models: Vec<&str> = bodies
+        .iter()
+        .map(|body| body["model"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        models,
+        [MODEL, MODEL, OTHER_MODEL, OTHER_MODEL, MODEL, MODEL],
+        "the requests switch to the other model and back"
+    );
+    let after_switch = bodies[2].to_string();
+    assert!(
+        after_switch.contains("hello first") && after_switch.contains("first answer"),
+        "the conversation reaches the other model: {after_switch}"
+    );
+    let after_switch_back = bodies[4].to_string();
+    for kept in [
+        "hello first",
+        "first answer",
+        "hello other",
+        "other answer",
+        "hello back",
+    ] {
+        assert!(
+            after_switch_back.contains(kept),
+            "the conversation after the switch back lost {kept:?}: {after_switch_back}"
+        );
+    }
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        replay.busts.lock().unwrap().len() == 2,
+        "only the two switches busted the cache: {:#?}",
+        replay.busts.lock().unwrap()
+    );
+}
+
+/// Asserts the operator's cache rule for the last request of `mock`: its `cacheRead` is at least the previous
+/// request's `cacheRead + cacheWrite`.
+fn assert_last_request_reads_the_previous_cache(mock: &MockAnthropic, when: &str) {
+    let cache = mock.cache_usage();
+    assert!(cache.len() >= 2, "{when}: at least two requests: {cache:?}");
+    let (previous_read, previous_write) = cache[cache.len() - 2];
+    let (read, _) = cache[cache.len() - 1];
+    assert!(
+        read >= previous_read + previous_write,
+        "{when}: cacheRead {read} < previous cacheRead {previous_read} + cacheWrite {previous_write}"
+    );
 }
 
 /// The session of the marker test: a model that takes mid-conversation effort, two turns at medium, then a change to high
