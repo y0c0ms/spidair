@@ -1,17 +1,19 @@
-//! A one-page PDF for the tests: a US Letter page with "Hello" in Helvetica, written with lopdf.
+//! One-page PDFs for the tests: a US Letter page with the given content stream, Helvetica as /F1, written with lopdf.
 
 use std::path::Path;
 
 use lopdf::{Document, Object, Stream, dictionary};
 
-/// Writes the fixture PDF to `path`.
+/// Writes the fixture PDF to `path`: a page with "Hello" in Helvetica.
 pub(crate) fn write_hello(path: &Path) -> Result<(), String> {
+    write_pdf(path, b"BT /F1 24 Tf 72 700 Td (Hello) Tj ET")
+}
+
+/// Writes a one-page US Letter PDF to `path` whose content stream is `content`.
+pub(crate) fn write_pdf(path: &Path, content: &[u8]) -> Result<(), String> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
-    let content_id = doc.add_object(Stream::new(
-        dictionary! {},
-        b"BT /F1 24 Tf 72 700 Td (Hello) Tj ET".to_vec(),
-    ));
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",

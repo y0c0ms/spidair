@@ -10,6 +10,10 @@
 //! file staged and modified again is in both, each with its own counts, and an untracked file sits only under
 //! UNTRACKED. A group header always keeps its row (`STAGED (0) nothing staged`), so the list does not jump.
 //!
+//! The branch line is never blank: before the first status lands it reads `reading…`, a failed read reads
+//! `git failed: <error>` (red), and outside a repository the tab names the folder instead. A read thread that panics
+//! answers with its panic as the error ([`guarded_read`]), so the tab never waits on a read that will not land.
+//!
 //! The rows and the drawing are in `view.rs`, on the same view; this file keeps the state, the keys, the read and write
 //! plumbing and the side panel's hooks. Reads run on their own thread (`status::read` then `branches::read`), writes on
 //! another one at a time
@@ -65,6 +69,7 @@ pub(crate) mod status;
 mod tests;
 mod view;
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -509,7 +514,9 @@ impl GitView {
         let list_open = self.repo_list_open;
         let tx = self.read_tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(read_all(&sources, picked.as_deref(), scan_due, list_open, &query));
+            let _ = tx.send(guarded_read(|| {
+                read_all(&sources, picked.as_deref(), scan_due, list_open, &query)
+            }));
         });
     }
 
@@ -709,6 +716,19 @@ impl GitView {
         self.start_read();
         self.status.is_none()
     }
+}
+
+/// Runs a read on its thread and answers it, even when it panics: `reading` clears only when a result lands, so a thread
+/// that died without one would leave the tab reading for good. The panic becomes the read's error, which the tab shows.
+fn guarded_read(read: impl FnOnce() -> ReadResult) -> ReadResult {
+    panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        Err(format!("the git read panicked: {message}"))
+    })
 }
 
 /// Reads everything the tab shows, in the order the calls need: the status names the repository the branches and the

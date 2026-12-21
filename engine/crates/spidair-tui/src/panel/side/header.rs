@@ -8,7 +8,9 @@
 //! are dim. A loading view's slot gets a shimmering underline, a dot badge pulses (see [`motion::pulse_bright`]), a
 //! count shows its number (`+` from ten up). The left part gives way first: the meta keeps whole words only (a tag is
 //! dropped rather than cut), then the name is cut with an ellipsis; the strip keeps its slots as long as [`MIN_LEFT`]
-//! columns remain for the left part, and counts the rest below.
+//! columns remain for the left part, and counts the rest below. A trailing zoom level (`100%`) in the meta is kept
+//! before the other text: when the whole meta does not fit, the `alt+N` number is skipped, the name is cut and the
+//! other meta dropped so the level stays on screen.
 //!
 //! Nothing is dropped in silence: when the tabs do not all fit, the last drawn slot becomes a dim `+N` (`+4` for ten
 //! views in six slots) — same width, and not a click target. And while the column has the keys the left part prefixes
@@ -242,8 +244,26 @@ pub(super) fn draw(area: Rect, buf: &mut Buffer, header: &Header<'_>, look: Look
 /// Columns the current tab's number takes (`1·`).
 const NUM_COLS: u16 = 2;
 
+/// Splits a trailing zoom level (`100%`) from the rest of the meta: `1/2 · 100%` is `("1/2", Some("100%"))`.
+fn split_zoom(meta: &str) -> (&str, Option<&str>) {
+    let Some((rest, last)) = meta.rsplit_once(" · ") else {
+        return if is_zoom(meta) { ("", Some(meta)) } else { (meta, None) };
+    };
+    if is_zoom(last) {
+        (rest, Some(last))
+    } else {
+        (meta, None)
+    }
+}
+
+/// Whether `tag` is a zoom level: digits followed by `%`.
+fn is_zoom(tag: &str) -> bool {
+    tag.len() >= 2 && tag.ends_with('%') && tag.as_bytes()[..tag.len() - 1].iter().all(u8::is_ascii_digit)
+}
+
 /// The left part: the tab's number (while the column has the keys), the icon, the name and the meta, cut to the columns
-/// before the strip.
+/// before the strip. When the meta ends in a zoom level and the whole meta does not fit, the level is kept: the number
+/// is skipped and the name is shortened with an ellipsis before the level is dropped.
 fn left(area: Rect, strip_x: u16, header: &Header<'_>, look: Look<'_>, buf: &mut Buffer) {
     let (mode, theme) = (look.mode, look.theme);
     let x0 = area.x + 1;
@@ -253,11 +273,20 @@ fn left(area: Rect, strip_x: u16, header: &Header<'_>, look: Look<'_>, buf: &mut
     let text = theme.fg(Token::Text);
     let mut x = x0;
     let icon_cols = usize::from(cw) + 1;
+    let (_, zoom) = split_zoom(header.meta);
+    let full_meta_fits =
+        header.meta.is_empty() || header.title.width() + 2 + header.meta.width() <= avail.saturating_sub(icon_cols);
+    let keep_zoom = zoom.is_some() && !full_meta_fits;
     // The number is worth the columns only while the name still fits whole: the name says which tab this is, the
     // number is a nicety, so a column too narrow for both keeps the name. Only the first nine tabs have an `alt+N` key,
-    // so a later tab shows no number.
-    let numbered =
-        header.keys && header.selected < 9 && avail >= icon_cols + usize::from(NUM_COLS) + header.title.width();
+    // so a later tab shows no number. While a zoom level is kept, the number also gives way to it.
+    let numbered = !keep_zoom
+        && header.keys
+        && header.selected < 9
+        && avail >= icon_cols + usize::from(NUM_COLS) + header.title.width()
+        && (zoom.is_none()
+            || header.title.width() + 2 + header.meta.width()
+                <= avail.saturating_sub(icon_cols + usize::from(NUM_COLS)));
     let number = if numbered {
         let n = format!("{}·", header.selected.saturating_add(1));
         buf.set_stringn(x, area.y, &n, usize::from(NUM_COLS), theme.fg(Token::Dim));
@@ -272,8 +301,25 @@ fn left(area: Rect, strip_x: u16, header: &Header<'_>, look: Look<'_>, buf: &mut
     buf.set_stringn(x, area.y, glyph, usize::from(cw), text);
     x += cw + 1;
     let room = avail - icon_cols - number;
-    let name = fit(header.title, room);
     let title = if header.keys { theme.fg(Token::Accent) } else { text };
+    if let Some(zoom) = zoom.filter(|_| keep_zoom) {
+        let zoom_w = zoom.width();
+        let sep = if room > zoom_w + 1 {
+            2
+        } else {
+            usize::from(room > zoom_w)
+        };
+        let title_room = room.saturating_sub(sep + zoom_w);
+        let name = fit(header.title, title_room);
+        buf.set_stringn(x, area.y, &name, title_room, title.add_modifier(Modifier::BOLD));
+        let used = name.width();
+        let after = if used > 0 { sep } else { 0 };
+        let zoom_x = x.saturating_add(u16::try_from(used + after).unwrap_or(u16::MAX));
+        let zoom_room = room.saturating_sub(used + after);
+        buf.set_stringn(zoom_x, area.y, zoom, zoom_room, theme.fg(Token::Dim));
+        return;
+    }
+    let name = fit(header.title, room);
     buf.set_stringn(x, area.y, &name, room, title.add_modifier(Modifier::BOLD));
     let used = name.width();
     x += u16::try_from(used).unwrap_or(0);

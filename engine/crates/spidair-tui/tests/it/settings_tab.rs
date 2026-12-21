@@ -236,7 +236,7 @@ fn settings_is_the_last_side_tab_after_the_built_in_ones() {
     assert_eq!(
         app.side().view_ids(),
         [
-            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings"
+            "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings"
         ]
     );
 }

@@ -190,8 +190,6 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ReplyRun { .. }
         | AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
-        | AppCommand::InboxSeen(_)
-        | AppCommand::ReplyThread { .. }
         | AppCommand::OpenSettingsTab
         | AppCommand::OpenEditView { .. } => notify(ui, "the demo does not have this command yet"),
     }
