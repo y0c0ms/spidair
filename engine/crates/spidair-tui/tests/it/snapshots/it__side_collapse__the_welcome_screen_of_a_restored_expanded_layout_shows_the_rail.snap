@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 978
 expression: shown
 ---
            ⠘⣇    ⢸⡇    ⣸⠃             s p i d a i r                                              ║«

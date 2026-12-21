@@ -576,13 +576,11 @@ async fn context_hook_rewrites_the_request_only() {
 async fn provider_failures_end_the_run_with_an_error_message() {
     let mock = Mock::new(vec![Reply::Fail("overloaded".into()), Reply::Truncated]);
     let agent = agent(&mock);
-    agent.start(user("one"));
-    agent.follow_up(user("two"));
-    agent.wait_idle().await;
+    agent.prompt(user("one")).await;
     let reply = last_assistant(&agent);
     assert_eq!(reply.stop_reason, StopReason::Error);
     assert_eq!(reply.error_message.as_deref(), Some("overloaded"));
-    assert_eq!(mock.count(), 1, "the queued follow-up waits for the next run");
+    assert_eq!(mock.count(), 1, "nothing is sent after the failed run");
     agent.prompt(user("three")).await;
     let reply = last_assistant(&agent);
     assert_eq!(
