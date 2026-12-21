@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/edit_view.rs
+assertion_line: 514
 expression: "steady(&masked(&shown, dir.path()))"
 ---
  A Agent F a.txt ×                                               ║  4·G Git     A1 D  F  G  N  +4 »

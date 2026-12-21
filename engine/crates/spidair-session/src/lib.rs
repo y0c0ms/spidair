@@ -31,6 +31,7 @@ mod session_id;
 mod stats;
 mod swarm;
 mod tree;
+mod voice_entry;
 
 pub use context::{Context, ModelRef, messages_of_path};
 pub use entry::{
@@ -51,3 +52,4 @@ pub use session::{
 pub use session_id::new_session_id;
 pub use stats::SessionStats;
 pub use tree::UserEntry;
+pub use voice_entry::{VOICE_MARKER, is_spoken, spoken_prompt};

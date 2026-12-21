@@ -115,10 +115,10 @@ fn loaded(notes: &[(&str, &str)]) -> (tempfile::TempDir, NotesView, PathBuf) {
 /// Ticks the view until no background job is in flight (a busy store asks for a tick 25 ms out).
 fn settle(view: &mut NotesView) {
     for _ in 0..800 {
-        view.tick(Instant::now());
+        view.tick(Instant::now(), true);
         let now = Instant::now();
         let busy = view
-            .next_deadline(now)
+            .next_deadline(now, true)
             .is_some_and(|at| at < now + Duration::from_millis(150));
         if !busy {
             return;
@@ -556,7 +556,7 @@ fn a_missing_folder_reads_and_writes_nothing() {
     let mut view = NotesView::new();
     view.home = None;
     assert_eq!(view.count(), 0);
-    assert_eq!(view.next_deadline(Instant::now()), None);
+    assert_eq!(view.next_deadline(Instant::now(), true), None);
     assert!(!view.on_key(key(KeyCode::Enter)), "nothing to open");
     assert_eq!(view.take_request(), None);
     let buf = render(&mut view, 20, 6);

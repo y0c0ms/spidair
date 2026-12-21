@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/overlay_frame.rs
+assertion_line: 67
 expression: "screen(&mut app, 120, 40)"
 ---
                                                                                                                        ░

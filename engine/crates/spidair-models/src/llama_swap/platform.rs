@@ -31,8 +31,13 @@ pub(super) fn process_argvs() -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The longest the PowerShell listing may take. A WMI query can stall on a busy machine (a CI runner took over 60 s,
+/// 2026-12-20); past this the listing is killed and the scan sees no processes, as for any failed listing.
+#[cfg(windows)]
+const PROCESS_LISTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Argument vectors of the running processes: every command line listed by PowerShell (`Win32_Process`). A failed
-/// spawn, a non-zero exit or unreadable output gives an empty list.
+/// spawn, a non-zero exit, unreadable output or a listing slower than `PROCESS_LISTING_LIMIT` gives an empty list.
 #[cfg(windows)]
 pub(super) fn process_argvs() -> Vec<Vec<String>> {
     use std::os::windows::process::CommandExt;
@@ -44,13 +49,53 @@ pub(super) fn process_argvs() -> Vec<Vec<String>> {
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", PROCESS_LISTING_SCRIPT])
         .creation_flags(CREATE_NO_WINDOW);
-    let Ok(output) = command.output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+    match stdout_within(command, PROCESS_LISTING_LIMIT) {
+        Some(bytes) => std::str::from_utf8(&bytes).map_or_else(|_| Vec::new(), parse_command_line_listing),
+        None => Vec::new(),
     }
-    std::str::from_utf8(&output.stdout).map_or_else(|_| Vec::new(), parse_command_line_listing)
+}
+
+/// Runs `command` and returns its stdout when it exits successfully within `limit`; past the limit the child is
+/// killed. A failed spawn, a non-zero exit or the limit gives `None`. Stdout is read on its own thread, so a full pipe
+/// cannot block the child while the wait polls.
+#[cfg(any(windows, test))]
+pub(super) fn stdout_within(mut command: std::process::Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // Past the limit the reader is not waited for: a grandchild (PowerShell's or the shell's own children) can hold the
+    // pipe open long after the child is killed, and joining would wait for it. The detached thread ends at the pipe's EOF.
+    status.filter(std::process::ExitStatus::success)?;
+    reader.join().ok()
 }
 
 /// Argument vectors of the running processes: not read on this system.
@@ -281,5 +326,44 @@ mod trailing_backslash_tests {
             split_command_line("a\\\"b c"),
             vec!["a\"b".to_string(), "c".to_string()]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod limit_tests {
+    use super::stdout_within;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_listing_that_stalls_is_killed_at_the_limit() {
+        let mut command = Command::new("sh");
+        // `sleep 30; :` keeps the shell alive with `sleep` as its child holding the pipe, as a stalled PowerShell's
+        // children would; a bare `sleep 30` lets dash exec it, which hid the bug.
+        command.args(["-c", "sleep 30; :"]);
+        let start = Instant::now();
+        assert_eq!(stdout_within(command, Duration::from_millis(300)), None);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the stalled child was not waited out: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_listing_within_the_limit_returns_its_output() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '[\"a\"]'"]);
+        assert_eq!(
+            stdout_within(command, Duration::from_secs(10)).as_deref(),
+            Some(&b"[\"a\"]"[..])
+        );
+    }
+
+    #[test]
+    fn a_failed_listing_gives_nothing() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo partial; exit 3"]);
+        assert_eq!(stdout_within(command, Duration::from_secs(10)), None);
     }
 }

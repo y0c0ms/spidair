@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 543
 expression: "region(&buf, 70 - app.side().rail_width())"
 ---
 ║«

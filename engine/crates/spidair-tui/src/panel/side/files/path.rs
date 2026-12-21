@@ -105,9 +105,6 @@ impl FilesView {
             fill = fill.chars().take(common).collect();
         }
         let keep = segment.chars().count();
-        if fill.chars().count() <= keep {
-            return;
-        }
         let rest: String = fill.chars().skip(keep).collect();
         for c in rest.chars() {
             self.edit.insert(c);

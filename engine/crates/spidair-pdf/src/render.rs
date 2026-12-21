@@ -24,14 +24,16 @@ pub fn page_sizes(pdf: &Pdf) -> Vec<PageSize> {
 }
 
 /// Draws the window `x, y, w, h` (in pixels) of page `index` (from 0) scaled to `scale` pixels per point, on white, with
-/// `ink` (the strokes of that page) drawn over it, and encodes it as PNG. Refuses a window over [`MAX_SIDE`] or
-/// [`MAX_PIXELS`] before drawing it, so one request cannot take the memory of the whole helper.
+/// `ink` (the strokes of that page) and `marks` (the highlighted boxes of that page) drawn over it, and encodes it as PNG.
+/// Refuses a window over [`MAX_SIDE`] or [`MAX_PIXELS`] before drawing it, so one request cannot take the memory of the
+/// whole helper.
 pub fn render_window(
     pdf: &Pdf,
     index: u32,
     scale: f32,
     window: [u32; 4],
     ink: &[InkStroke],
+    marks: &[[f32; 4]],
 ) -> Result<Vec<u8>, String> {
     let [x, y, w, h] = window;
     if w == 0 || h == 0 {
@@ -74,26 +76,62 @@ pub fn render_window(
         },
     );
     let png = pixmap.into_png().map_err(|e| format!("cannot encode the page: {e}"))?;
-    if ink.is_empty() {
+    if ink.is_empty() && marks.is_empty() {
         return Ok(png);
     }
-    draw_ink(&png, [x, y], scale, ink)
+    draw_overlay(&png, [x, y], scale, ink, marks)
 }
 
-/// Draws `strokes` over the PNG of a window whose top-left corner is `origin` (pixels of the scaled page) at `scale`
-/// pixels per point, and encodes the result as PNG again.
-fn draw_ink(png: &[u8], origin: [u32; 2], scale: f32, strokes: &[InkStroke]) -> Result<Vec<u8>, String> {
+/// The colour a highlighted box is laid over the page with, and how much of it (a translucent yellow).
+const MARK: [f32; 3] = [255.0, 214.0, 0.0];
+const MARK_ALPHA: f32 = 0.4;
+
+/// Draws `marks` and then `strokes` over the PNG of a window whose top-left corner is `origin` (pixels of the scaled page)
+/// at `scale` pixels per point, and encodes the result as PNG again.
+fn draw_overlay(
+    png: &[u8],
+    origin: [u32; 2],
+    scale: f32,
+    strokes: &[InkStroke],
+    marks: &[[f32; 4]],
+) -> Result<Vec<u8>, String> {
     let mut image = image::load_from_memory_with_format(png, ImageFormat::Png)
-        .map_err(|e| format!("cannot draw the ink: {e}"))?
+        .map_err(|e| format!("cannot draw the overlay: {e}"))?
         .to_rgba8();
+    for bbox in marks {
+        paint_mark(&mut image, origin, scale, *bbox);
+    }
     for stroke in strokes {
         paint_stroke(&mut image, origin, scale, stroke);
     }
     let mut out = std::io::Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(image)
         .write_to(&mut out, ImageFormat::Png)
-        .map_err(|e| format!("cannot encode the ink: {e}"))?;
+        .map_err(|e| format!("cannot encode the overlay: {e}"))?;
     Ok(out.into_inner())
+}
+
+/// Lays the translucent mark over the pixels of `bbox` (page points, top-left origin), clipped to the image.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "pixel arithmetic: the box is clipped to the image before its pixels are indexed"
+)]
+fn paint_mark(image: &mut RgbaImage, origin: [u32; 2], scale: f32, bbox: [f32; 4]) {
+    let (img_w, img_h) = image.dimensions();
+    let x_lo = (bbox[0] * scale - origin[0] as f32).floor().max(0.0) as u32;
+    let y_lo = (bbox[1] * scale - origin[1] as f32).floor().max(0.0) as u32;
+    let x_hi = ((bbox[2] * scale - origin[0] as f32).ceil().max(0.0) as u32).min(img_w);
+    let y_hi = ((bbox[3] * scale - origin[1] as f32).ceil().max(0.0) as u32).min(img_h);
+    for py in y_lo..y_hi {
+        for px in x_lo..x_hi {
+            let pixel = image.get_pixel_mut(px, py);
+            for (channel, mark) in pixel.0.iter_mut().take(3).zip(MARK) {
+                *channel = (f32::from(*channel) * (1.0 - MARK_ALPHA) + mark * MARK_ALPHA) as u8;
+            }
+        }
+    }
 }
 
 /// Paints one stroke: a disc of its width at every point, and along every segment between two points.
@@ -192,7 +230,7 @@ mod tests {
     fn a_window_of_a_page_is_drawn_at_its_pixel_size() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let pdf = open_hello(&dir);
-        let png = render_window(&pdf, 0, 1.0, [0, 0, 300, 400], &[]).expect("the window draws");
+        let png = render_window(&pdf, 0, 1.0, [0, 0, 300, 400], &[], &[]).expect("the window draws");
         assert_eq!(png_size(&png), (300, 400));
     }
 
@@ -200,7 +238,7 @@ mod tests {
     fn a_window_past_the_page_is_a_refusal_not_a_crash() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let pdf = open_hello(&dir);
-        let err = render_window(&pdf, 3, 1.0, [0, 0, 10, 10], &[]).expect_err("page 4 of one");
+        let err = render_window(&pdf, 3, 1.0, [0, 0, 10, 10], &[], &[]).expect_err("page 4 of one");
         assert!(err.contains("no page 4"), "{err}");
     }
 
@@ -208,7 +246,7 @@ mod tests {
     fn a_window_over_the_pixel_budget_is_refused_before_it_is_drawn() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let pdf = open_hello(&dir);
-        let err = render_window(&pdf, 0, 1.0, [0, 0, 5000, 5000], &[]).expect_err("25 Mpx is over the budget");
+        let err = render_window(&pdf, 0, 1.0, [0, 0, 5000, 5000], &[], &[]).expect_err("25 Mpx is over the budget");
         assert!(err.contains("too big"), "{err}");
     }
 
@@ -223,7 +261,7 @@ mod tests {
             color: [221, 51, 51],
             width: 10.0,
         };
-        let png = render_window(&pdf, 0, 1.0, [0, 0, 300, 200], std::slice::from_ref(&stroke)).expect("drawn");
+        let png = render_window(&pdf, 0, 1.0, [0, 0, 300, 200], std::slice::from_ref(&stroke), &[]).expect("drawn");
         let image = image::load_from_memory(&png).expect("a PNG").to_rgba8();
         assert_eq!(
             image.get_pixel(150, 100).0,
@@ -234,6 +272,27 @@ mod tests {
             image.get_pixel(150, 20).0,
             [255, 255, 255, 255],
             "away from it the page is white"
+        );
+    }
+
+    #[test]
+    fn a_marked_box_is_laid_over_the_page_and_the_rest_is_not() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let pdf = open_hello(&dir);
+        // A box above the fixture's text (its line is at 75 to 95 from the top): blank page under it.
+        let mark = [20.0, 20.0, 120.0, 40.0];
+        let png = render_window(&pdf, 0, 1.0, [0, 0, 300, 120], &[], &[mark]).expect("drawn");
+        let image = image::load_from_memory(&png).expect("a PNG").to_rgba8();
+        let [r, g, b, _] = image.get_pixel(60, 30).0;
+        assert!(
+            r > 240 && g > 200 && b < 200,
+            "inside the mark the page is yellow: {:?}",
+            [r, g, b]
+        );
+        assert_eq!(
+            image.get_pixel(200, 30).0,
+            [255, 255, 255, 255],
+            "outside it the page is white"
         );
     }
 }

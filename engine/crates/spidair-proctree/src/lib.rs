@@ -35,6 +35,48 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
 #[cfg(windows)]
 pub use win::pid_alive;
 
+/// Reads the environment variable `key` and removes it from this process's environment, so the children this process
+/// starts do not inherit it. Call it at the start of `main`, before any thread exists: removing a variable races with
+/// another thread's read of the environment.
+#[expect(
+    unsafe_code,
+    reason = "remove_var is unsafe in edition 2024; the caller calls this before any thread starts (see the doc)"
+)]
+pub fn take_env(key: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(key);
+    if value.is_some() {
+        // SAFETY: the caller is the single-threaded start of the process (see the doc above).
+        unsafe { std::env::remove_var(key) };
+    }
+    value
+}
+
+/// Keeps this process running through the console's control events (Ctrl+C, Ctrl+Break, close, logoff, shutdown) while the
+/// guard lives. The console still delivers each event to every process on it, so a child this process started gets it
+/// and handles it as usual; only this process ignores it. Used by the Windows launcher, which waits for its engine.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ConsoleEventHold;
+
+#[cfg(windows)]
+impl ConsoleEventHold {
+    /// Takes the hold. Errors when the process has no console to take it on.
+    ///
+    /// # Errors
+    /// `SetConsoleCtrlHandler` fails.
+    pub fn take() -> std::io::Result<Self> {
+        win::set_console_event_hold(true)?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleEventHold {
+    fn drop(&mut self) {
+        let _ = win::set_console_event_hold(false);
+    }
+}
+
 /// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
 /// on Linux, `ps` on other Unix. Call it while `pid` lives: a process whose parent has exited is no longer found through
 /// it. On Windows it is `pid` alone, since [`kill`] reaches the live tree there with `taskkill /T`.

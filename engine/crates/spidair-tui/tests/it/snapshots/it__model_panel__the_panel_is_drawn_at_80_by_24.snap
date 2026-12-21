@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/model_panel.rs
+assertion_line: 332
 expression: "screen(&mut app, 80, 24)"
 ---
 

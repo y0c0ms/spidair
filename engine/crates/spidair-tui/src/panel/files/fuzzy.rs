@@ -42,6 +42,8 @@ impl Entry {
 /// Every path under a project root, as the name search reads them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Index {
+    /// The folder the walk started from: the paths are relative to it, and the search is only for this folder.
+    pub root: PathBuf,
     /// The paths, in the order the walk found them.
     pub entries: Vec<Entry>,
     /// Whether the walk stopped at [`INDEX_CAP`] (some paths are not searched).
@@ -51,7 +53,10 @@ pub struct Index {
 /// Walks `root` into an index. The walk reads the whole tree, so it belongs on a thread (see [`spawn`]).
 #[must_use]
 pub fn build(root: &Path) -> Index {
-    let mut index = Index::default();
+    let mut index = Index {
+        root: root.to_path_buf(),
+        ..Index::default()
+    };
     let walk = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
