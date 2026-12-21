@@ -9,7 +9,9 @@ use insta::assert_snapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use spidair_tui::Theme;
-use spidair_tui::panel::diagram::{Diagram, DiagramStore, Kind, PROMPT_HINT, fits, placeholder, render};
+use spidair_tui::panel::diagram::{
+    Diagram, DiagramStore, Kind, PROMPT_HINT, fits, newest_mermaid, placeholder, render,
+};
 use spidair_tui::panel::side::diagrams::DiagramsView;
 use spidair_tui::panel::side::{SidePanel, SideView};
 use spidair_tui::panel::wheel::Wheel;
@@ -708,5 +710,51 @@ fn markers_show_only_when_columns_are_hidden() {
     assert!(
         !fit.contains('◂') && !fit.contains('▸') && !fit.contains("h/l"),
         "{fit:?}"
+    );
+}
+
+#[test]
+fn the_diagram_hint_names_only_keys_the_tab_takes() {
+    let mut p = tab(false);
+    open(&mut p, "syn-06-flowchart-td-decision.mmd");
+    let rows = draw(&mut p, 100, 14);
+    let hint = hint_row(&rows);
+    assert!(hint.contains("←/→ other diagrams"), "{hint:?}");
+    assert!(
+        !hint.contains("full screen") && !hint.contains("enter"),
+        "the tab has no full screen: {hint:?}"
+    );
+    let mut wide = tab(false);
+    open_wide(&mut wide);
+    let rows = draw(&mut wide, 100, 14);
+    let hint = hint_row(&rows);
+    assert!(hint.contains("h/l scroll"), "{hint:?}");
+    assert!(
+        !hint.contains("full screen") && !hint.contains("enter"),
+        "the wide hint names no missing full screen either: {hint:?}"
+    );
+}
+
+#[test]
+fn a_closing_fence_line_takes_up_to_three_spaces_and_no_tab() {
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n\t```\n"),
+        None,
+        "a tab is not indentation, so the fence stays open"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n    ```\n"),
+        None,
+        "four spaces is not a closing fence line"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n```\t\n"),
+        None,
+        "only spaces may follow the closing fence"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n   ```   \n").as_deref(),
+        Some("flowchart TD\n"),
+        "three spaces before and spaces after are a closing fence"
     );
 }

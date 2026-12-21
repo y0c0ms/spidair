@@ -18,10 +18,10 @@ fn temp() -> (tempfile::TempDir, PathBuf) {
 /// next scan a second out).
 fn settle(store: &mut Store) {
     for _ in 0..800 {
-        store.tick(Instant::now());
+        store.tick(Instant::now(), true);
         let now = Instant::now();
         let busy = store
-            .next_deadline(now)
+            .next_deadline(now, true)
             .is_some_and(|at| at < now + Duration::from_millis(150));
         if !busy {
             return;
@@ -34,7 +34,7 @@ fn settle(store: &mut Store) {
 /// Ticks until `done` holds; a scan that finds a change is a second away.
 fn wait_for(store: &mut Store, done: impl Fn(&Store) -> bool) {
     for _ in 0..800 {
-        store.tick(Instant::now());
+        store.tick(Instant::now(), true);
         if done(store) {
             settle(store);
             return;
@@ -260,13 +260,30 @@ fn only_markdown_files_that_are_not_dot_files_are_notes() {
     assert_eq!(store.notes()[0].title, "One");
 }
 
+/// A hidden store reads no folder: a note written while it is hidden is read once the tab is shown, not before.
+#[test]
+fn a_hidden_store_does_not_rescan_its_folder() {
+    let (_dir, notes) = temp();
+    write_note(&notes, "first.md", "# First\n", None);
+    let mut store = loaded(&notes);
+    write_note(&notes, "second.md", "# Second\n", None);
+    let later = Instant::now() + Duration::from_secs(3);
+    for _ in 0..50 {
+        store.tick(later, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(store.count(), 1, "hidden: the new note is not read");
+    assert_eq!(store.next_deadline(later, false), None, "hidden: no scan is due");
+    wait_for(&mut store, |s| s.count() == 2);
+}
+
 #[test]
 fn the_store_works_without_a_folder() {
     let mut store = Store::new();
     assert_eq!(store.dir(), None);
-    assert_eq!(store.next_deadline(Instant::now()), None, "nothing to poll");
+    assert_eq!(store.next_deadline(Instant::now(), true), None, "nothing to poll");
     store.load();
-    assert!(!store.tick(Instant::now()), "and nothing to read");
+    assert!(!store.tick(Instant::now(), true), "and nothing to read");
     assert_eq!(store.count(), 0);
     assert!(!store.create("anything"), "no folder, no write");
 }
@@ -288,13 +305,13 @@ fn a_scan_that_finds_the_same_notes_is_not_a_change() {
 
 /// Ticks `store` at `now` until no job is in flight; true when any tick asked for a draw.
 fn drawn_until_quiet(store: &mut Store, now: Instant) -> bool {
-    let mut drawn = store.tick(now);
+    let mut drawn = store.tick(now, true);
     for _ in 0..800 {
         std::thread::sleep(Duration::from_millis(2));
-        drawn |= store.tick(Instant::now());
+        drawn |= store.tick(Instant::now(), true);
         let at = Instant::now();
         if store
-            .next_deadline(at)
+            .next_deadline(at, true)
             .is_none_or(|due| due >= at + Duration::from_millis(150))
         {
             return drawn;

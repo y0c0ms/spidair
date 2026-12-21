@@ -8,6 +8,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::keys::root_chord;
 use super::{FilesView, Focus, Mode};
 use crate::panel::files::search;
 
@@ -19,7 +20,12 @@ impl FilesView {
             KeyCode::Esc => self.focus = Focus::None,
             KeyCode::Tab => self.flip_mode(),
             KeyCode::Enter => {
-                if self.open() {
+                let opened = if root_chord(key) {
+                    self.open_as(true)
+                } else {
+                    self.open()
+                };
+                if opened {
                     self.focus = Focus::None;
                 }
                 return true;
@@ -92,17 +98,18 @@ impl FilesView {
 
     /// Starts the contents search of the query over the project, cancelling the one before (its `rg` child is killed,
     /// its walk flagged) and dropping the hits it had. An empty query starts nothing.
-    fn start_contents(&mut self) {
+    pub(super) fn start_contents(&mut self) {
         self.stop_search();
         self.hits.clear();
         self.hit_at = 0;
         self.hit_scroll = 0;
         self.error = None;
         let term = self.query.text.trim().to_owned();
-        if term.is_empty() || self.root.as_os_str().is_empty() || !self.root.is_dir() {
+        let scope = self.scope().to_path_buf();
+        if term.is_empty() || scope.as_os_str().is_empty() || !scope.is_dir() {
             return;
         }
-        self.live = Some(search::Running::start(&self.root, &term));
+        self.live = Some(search::Running::start(&scope, &term));
     }
 
     /// Stops the search under way and forgets it; the hits found so far stay.

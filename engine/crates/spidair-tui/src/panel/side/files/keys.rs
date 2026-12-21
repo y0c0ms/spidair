@@ -15,6 +15,12 @@ fn plain(key: KeyEvent) -> bool {
     key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
 }
 
+/// `shift+enter`, or `alt+enter` (what a terminal without the keyboard protocol sends for it): `enter` that makes a
+/// folder the view root (see [`FilesView::open_as`]).
+pub(super) fn root_chord(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter && (key.modifiers == KeyModifiers::SHIFT || key.modifiers == KeyModifiers::ALT)
+}
+
 impl FilesView {
     /// A key while a menu is open: the moves, `enter` opens the row, `esc` closes the menu, a digit chooses a root.
     /// False for any other key, which the list then takes.
@@ -32,6 +38,9 @@ impl FilesView {
 
     /// A key in the list: the moves and the opens, then the places, then the keys that act on the view.
     pub(super) fn list_key(&mut self, key: KeyEvent) -> bool {
+        if root_chord(key) {
+            return self.open_as(true);
+        }
         self.move_key(key) || self.place_key(key) || self.file_key(key)
     }
 
@@ -79,10 +88,7 @@ impl FilesView {
             }
             KeyCode::Char('~') => return home_dir().is_some_and(|home| self.go(home)),
             KeyCode::Char('\\') => return self.go_filesystem_root(),
-            KeyCode::Char('.') => {
-                let session = self.session.clone();
-                return self.go(session);
-            }
+            KeyCode::Char('.') => return self.go_session(),
             KeyCode::Char(c @ '1'..='9') => return self.choose_digit(c),
             _ => return false,
         }

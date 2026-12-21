@@ -50,11 +50,11 @@ const MORE_LEFT: &str = "◂";
 const MORE_RIGHT: &str = "▸";
 /// Shown in the body when nothing has been opened.
 const NONE_TEXT: &str = "no diagrams yet · a mermaid fence in an answer opens here";
-/// The dim line at the foot of the body, under the chart (the mock's `.hint` of the Diagrams tab).
-const HINT_PLAIN: &str = "←/→ other diagrams · enter full screen";
+/// The dim line at the foot of the body, under the chart.
+const HINT_PLAIN: &str = "←/→ other diagrams";
 /// The same line for a chart wider than the body: it names the horizontal scroll keys too.
-const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll · enter full screen";
-/// The dim line at the foot of an image's body: the step keys (an image has no full screen).
+const HINT: &str = "←/→ other diagrams · shift+←/→ h/l scroll";
+/// The dim line at the foot of an image's body: the step keys and `o`.
 const IMAGE_HINT: &str = "←/→ other diagrams · o opens it · fit to width";
 /// The foot of an image the terminal cannot draw: `o` opens it in the system viewer.
 const TEXT_IMAGE_HINT: &str = "←/→ other diagrams · o opens it in the system viewer";
@@ -905,18 +905,19 @@ mod tests {
         let mut v = DiagramsView::default();
         v.open(id_of(FLOW));
         let theme = Theme::default();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 4));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 4));
         let cx = RenderCtx {
             theme: &theme,
             low_motion: true,
             now: Instant::now(),
             icons: crate::prompt_frame::icons::IconMode::Unicode,
         };
-        v.render(Rect::new(0, 0, 20, 4), &mut buf, &cx);
+        v.render(Rect::new(0, 0, 12, 4), &mut buf, &cx);
         let last = row_text(&buf, 3);
-        assert!(last.starts_with("←/→ other"), "{last:?}");
-        assert!(last.trim_end().ends_with('…'), "{last:?}");
-        assert!(!last.contains("screen"), "the cut hint drops its end: {last:?}");
+        let hint = last.trim_end().trim_end_matches('▸').trim_end_matches('◂').trim_end();
+        assert!(hint.starts_with("←/→ other"), "{last:?}");
+        assert!(hint.ends_with('…'), "{last:?}");
+        assert!(!last.contains("diagrams"), "the cut hint drops its end: {last:?}");
     }
 
     #[test]

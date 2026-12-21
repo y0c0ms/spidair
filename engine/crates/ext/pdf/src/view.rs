@@ -46,6 +46,9 @@ const MAX_SEND_HEIGHT_PX: u32 = 8000;
 const MAX_COUNT_DIGITS: usize = 5;
 /// How long a page that is still being drawn waits before the screen is drawn again.
 const REDRAW: Duration = Duration::from_millis(16);
+/// How long the tab may stay hidden before its page images are freed. The pages render again when it is shown; the
+/// document stays open (see [`PdfView::tick_shown`]).
+const FREE_HIDDEN_AFTER: Duration = Duration::from_mins(10);
 /// How often the open file is checked for a change (live reload).
 const CHECK_EVERY: Duration = Duration::from_millis(1000);
 /// The key line in highlight mode with nothing selected.
@@ -122,6 +125,9 @@ struct PageKey {
     ink: u64,
 }
 
+/// The rows the pen picker takes at the top of the page area: the colours, the hex line and the width.
+const PICKER_ROWS: u16 = 3;
+
 /// The state of the PDF tab. See the [module docs](self).
 pub struct PdfView {
     title: String,
@@ -148,6 +154,8 @@ pub struct PdfView {
     images: BTreeMap<usize, (PageKey, ImageView)>,
     /// The keys of the renders asked for and not yet back, by page.
     asked: BTreeMap<usize, PageKey>,
+    /// When the tab was last seen hidden, while it is hidden (see [`FREE_HIDDEN_AFTER`]).
+    hidden_since: Option<Instant>,
     /// Kitty escapes for images that left the screen, to write with the next frame.
     kitty_out: Vec<u8>,
     images_mode: ImageMode,
@@ -189,6 +197,9 @@ pub struct PdfView {
     notice: Option<String>,
     /// Where the pen mark of the toolbar was drawn on the last draw (a click there opens the picker).
     pen_mark: Option<Rect>,
+    /// The PNG every page draws in the app-level tests, which run no helper (see [`PdfView::open_test_document`]).
+    #[cfg(test)]
+    test_picture: Option<Vec<u8>>,
 }
 
 impl Default for PdfView {
@@ -218,6 +229,7 @@ impl PdfView {
             count: String::new(),
             images: BTreeMap::new(),
             asked: BTreeMap::new(),
+            hidden_since: None,
             kitty_out: Vec::new(),
             images_mode: ImageMode::Auto,
             caps: Caps::default(),
@@ -241,6 +253,8 @@ impl PdfView {
             hex_entry: None,
             notice: None,
             pen_mark: None,
+            #[cfg(test)]
+            test_picture: None,
         }
     }
 
@@ -323,19 +337,7 @@ impl PdfView {
                 Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the PDF has no pages".into())),
                 Err(e) => self.error = Some(e),
             },
-            Tag::Page(key) if key.generation == self.generation => {
-                if self.asked.get(&key.page) == Some(&key) {
-                    self.asked.remove(&key.page);
-                }
-                match done.reply.map(|r| (r.ok, r.png, r.error)) {
-                    Ok((true, Some(png), _)) => match STANDARD.decode(png) {
-                        Ok(bytes) => self.install(key, bytes),
-                        Err(e) => self.error = Some(format!("the page did not decode: {e}")),
-                    },
-                    Ok((_, _, error)) => self.error = Some(error.unwrap_or_else(|| "the page did not render".into())),
-                    Err(e) => self.error = Some(e),
-                }
-            }
+            Tag::Page(key) if key.generation == self.generation => self.page_done(key, done.reply),
             Tag::Send(generation) if generation == self.generation => {
                 match done.reply.map(|r| (r.ok, r.png, r.error)) {
                     Ok((true, Some(png), _)) => match STANDARD.decode(png) {
@@ -356,7 +358,8 @@ impl PdfView {
                     ok: true,
                     text: Some(text),
                     ..
-                }) => self.request = Some(ViewRequest::InsertPrompt(text)),
+                }) if !text.trim().is_empty() => self.request = Some(ViewRequest::InsertPrompt(text)),
+                Ok(Reply { ok: true, .. }) => self.error = Some("the page has no text".into()),
                 Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the page has no text".into())),
                 Err(e) => self.error = Some(e),
             },
@@ -364,6 +367,23 @@ impl PdfView {
             Tag::Export(generation) if generation == self.generation => self.export_done(done.reply),
             // A result for a file that is no longer open.
             _ => {}
+        }
+    }
+
+    /// A render of the page came back. Only the render asked for last is kept: one for a key that is no longer asked
+    /// (the page was drawn at another zoom, width or ink since) is stale, and is dropped, not drawn.
+    fn page_done(&mut self, key: PageKey, reply: Result<Reply, String>) {
+        if self.asked.get(&key.page) != Some(&key) {
+            return;
+        }
+        self.asked.remove(&key.page);
+        match reply.map(|r| (r.ok, r.png, r.error)) {
+            Ok((true, Some(png), _)) => match STANDARD.decode(png) {
+                Ok(bytes) => self.install(key, bytes),
+                Err(e) => self.error = Some(format!("the page did not decode: {e}")),
+            },
+            Ok((_, _, error)) => self.error = Some(error.unwrap_or_else(|| "the page did not render".into())),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -425,6 +445,21 @@ impl PdfView {
         view.hide();
         if let Some(bytes) = view.take_pending_write() {
             self.kitty_out.extend_from_slice(&bytes);
+        }
+    }
+
+    /// Frees the page images once the tab has been hidden for [`FREE_HIDDEN_AFTER`]: the terminal's copies go and the
+    /// renders asked for are forgotten, so the visible pages render again when the tab is shown. The document and its
+    /// page sizes stay. A shown tab forgets the time it was hidden at.
+    fn free_when_hidden(&mut self, now: Instant, shown: bool) {
+        if shown {
+            self.hidden_since = None;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= FREE_HIDDEN_AFTER && !self.images.is_empty() {
+            self.retire_all();
+            self.asked.clear();
         }
     }
 
@@ -659,18 +694,27 @@ impl PdfView {
             self.request_lines(page);
         }
         let shown = layout.visible(self.top, u32::from(page_area.height));
+        #[cfg(test)]
+        self.install_test_picture(&shown, cols, cell);
         self.request_pages(&layout, &shown, cols, cell);
+        let picker = self.picker_rect(page_area);
         for s in &shown {
-            let y = page_area.y + u16::try_from(s.screen_row).unwrap_or(u16::MAX);
+            let screen_row = u16::try_from(s.screen_row).unwrap_or(u16::MAX);
             let rows = u16::try_from(s.rows).unwrap_or(0);
-            let rect = Rect::new(page_area.x, y, cols, rows);
+            // The picker is drawn over the top rows of the page area, and a kitty or sixel picture is drawn over the
+            // cells, so the picture starts below the rows the picker covers: its cells there are the picker's.
+            let covered = picker
+                .map_or(0, |rect| rect.height.saturating_sub(screen_row))
+                .min(rows);
+            let rect = Rect::new(page_area.x, page_area.y + screen_row + covered, cols, rows - covered);
+            let offset = s.offset + u32::from(covered);
             let key = self.key_for(s.page, cols, cell);
             match self.images.get_mut(&s.page) {
                 Some((drawn, view)) if *drawn == key => {
-                    view.set_top(u16::try_from(s.offset).unwrap_or(u16::MAX));
+                    view.set_top(u16::try_from(offset).unwrap_or(u16::MAX));
                     view.render(rect, buf);
                 }
-                _ => {
+                _ if rect.height > 0 => {
                     buf.set_stringn(
                         rect.x,
                         rect.y,
@@ -679,10 +723,11 @@ impl PdfView {
                         theme.fg(Token::Dim),
                     );
                 }
+                _ => {}
             }
         }
         self.drop_offscreen_images(&shown);
-        if self.picker_open && self.mode == Mode::Pen {
+        if picker.is_some() {
             self.draw_picker(page_area, buf, theme, tier);
         }
     }
@@ -1085,9 +1130,8 @@ impl PdfView {
             }
             return Some(true);
         }
-        if !self.picker_open {
-            return None;
-        }
+        // The colours and the width are the pen's keys in pen mode, picker open or not (the hint line says so). `x` and
+        // `c` are the picker's only: with it closed `x` exports and `c` opens it (see `on_char`).
         match key.code {
             KeyCode::Char(c @ '1'..='8') => {
                 let index = c
@@ -1105,11 +1149,11 @@ impl PdfView {
                 self.pen.change_width(-1);
                 Some(true)
             }
-            KeyCode::Char('x') => {
+            KeyCode::Char('x') if self.picker_open => {
                 self.hex_entry = Some(String::new());
                 Some(true)
             }
-            KeyCode::Char('c') => {
+            KeyCode::Char('c') if self.picker_open => {
                 self.picker_open = false;
                 Some(true)
             }
@@ -1147,8 +1191,16 @@ impl PdfView {
         self.pen_mark = Some(Rect::new(x, area.y, width, 1));
     }
 
+    /// The rows the open picker is drawn over, at the top of `page_area`: `None` when no picker is drawn (closed, not in
+    /// pen mode, or the area is too small for it).
+    fn picker_rect(&self, page_area: Rect) -> Option<Rect> {
+        let drawn =
+            self.picker_open && self.mode == Mode::Pen && page_area.height >= PICKER_ROWS && page_area.width >= 12;
+        drawn.then(|| Rect::new(page_area.x, page_area.y, page_area.width, PICKER_ROWS))
+    }
+
     /// The picker: the eight colours (the chosen one underlined), the custom colour, and the width with a preview. It is
-    /// drawn over the top rows of the page area.
+    /// drawn over the top rows of the page area (see [`PdfView::picker_rect`]).
     fn draw_picker(
         &self,
         page_area: Rect,
@@ -1156,9 +1208,6 @@ impl PdfView {
         theme: &Theme,
         tier: spidair_tui::prompt_frame::icons::IconMode,
     ) {
-        if page_area.height < 3 || page_area.width < 12 {
-            return;
-        }
         let left = page_area.x + 1;
         let top_row = page_area.y;
         let mut col = left;
@@ -1265,6 +1314,30 @@ impl PdfView {
     }
 }
 
+#[cfg(test)]
+impl PdfView {
+    /// Opens a document of `pages` letter pages without a helper, for the app-level tests: each page draws `picture`
+    /// (a PNG) at the first draw that shows it, as a helper's render would.
+    pub(crate) fn open_test_document(&mut self, path: &Path, pages: usize, picture: Vec<u8>) {
+        self.path = Some(path.to_path_buf());
+        self.pages = vec![PageSize { w: 612.0, h: 792.0 }; pages];
+        self.test_picture = Some(picture);
+    }
+
+    /// Puts the test picture on the pages the frame shows, for the key the frame draws them at.
+    fn install_test_picture(&mut self, shown: &[layout::Shown], cols: u16, cell: (u16, u16)) {
+        let Some(picture) = self.test_picture.clone() else {
+            return;
+        };
+        for s in shown {
+            let key = self.key_for(s.page, cols, cell);
+            if self.images.get(&s.page).is_none_or(|(drawn, _)| *drawn != key) {
+                self.install(key, picture.clone());
+            }
+        }
+    }
+}
+
 /// Whether the cell `column`, `row` is inside `rect`.
 fn cell_in(rect: Rect, column: u16, row: u16) -> bool {
     rect.height > 0
@@ -1352,11 +1425,15 @@ impl SideView for PdfView {
             changed = true;
         }
         changed |= self.check_file(now);
+        self.free_when_hidden(now, shown);
         changed || (shown && self.decoding())
     }
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
-        (shown && self.decoding()).then(|| now + REDRAW)
+        let decoding = (shown && self.decoding()).then(|| now + REDRAW);
+        let freed = (!shown && !self.images.is_empty())
+            .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
+        [decoding, freed].into_iter().flatten().min()
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
@@ -1397,6 +1474,17 @@ impl SideView for PdfView {
         true
     }
 
+    fn grabs_press(&self, ev: MouseEvent, area: Rect) -> bool {
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
+            return false;
+        }
+        // The toolbar row (its segments and the pen mark), and the page area while a pen or the eraser is the mode: a
+        // press there is the view's, and its moves and release come to the view too (see `on_mouse`).
+        let toolbar = Rect::new(area.x, area.y, area.width, 1.min(area.height));
+        cell_in(toolbar, ev.column, ev.row)
+            || (matches!(self.mode, Mode::Pen | Mode::Erase) && cell_in(Self::page_area(area), ev.column, ev.row))
+    }
+
     fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
         let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
         match ev.kind {
@@ -1404,6 +1492,12 @@ impl SideView for PdfView {
                 if self.pen_mark.is_some_and(|mark| cell_in(mark, ev.column, ev.row)) {
                     self.set_mode(Mode::Pen);
                     self.picker_open = !self.picker_open;
+                    return true;
+                }
+                if self
+                    .picker_rect(Self::page_area(self.body))
+                    .is_some_and(|rect| cell_in(rect, ev.column, ev.row))
+                {
                     return true;
                 }
                 if matches!(self.mode, Mode::Pen | Mode::Erase) && self.pen_down(ev.column, ev.row) {
@@ -1687,6 +1781,31 @@ mod tests {
         let mut view = PdfView::new();
         let rows = draw(&mut view, 50, 6);
         assert!(rows[1].contains("open a PDF from the Files tab"), "{:?}", rows[1]);
+    }
+
+    /// A hidden tab frees its page images after ten minutes and keeps its document; a shown tab keeps them.
+    #[test]
+    fn a_hidden_pdf_tab_frees_its_page_images_after_ten_minutes() {
+        let mut view = with_pages(3);
+        let t0 = Instant::now();
+        let page = PageKey {
+            generation: 0,
+            page: 0,
+            zoom: 100,
+            pan: 0,
+            cols: 80,
+            ink: 0,
+        };
+        let image = view.new_view();
+        view.images.insert(0, (page, image));
+        view.tick_shown(t0, false);
+        view.tick_shown(t0 + Duration::from_mins(9), false);
+        assert_eq!(view.images.len(), 1, "hidden for nine minutes: the page stays");
+        assert_eq!(view.deadline_shown(t0, false), Some(t0 + Duration::from_mins(10)));
+        view.tick_shown(t0 + Duration::from_mins(10), false);
+        assert!(view.images.is_empty(), "hidden for ten minutes: the page is freed");
+        assert_eq!(view.pages.len(), 3, "the document stays open");
+        assert_eq!(view.deadline_shown(t0 + Duration::from_mins(10), false), None);
     }
 }
 
@@ -1976,6 +2095,49 @@ mod coverage_tests {
     }
 
     #[test]
+    fn a_render_for_a_key_no_longer_asked_is_dropped() {
+        let mut view = with_pages();
+        view.generation = 1;
+        let stale = view.key_for(0, 38, cell_px());
+        // The page was asked for again at another zoom: the old render must not be drawn.
+        view.zoom = 150;
+        let current = view.key_for(0, 38, cell_px());
+        view.asked.insert(0, current);
+        view.finish(Done {
+            tag: Tag::Page(stale),
+            reply: Ok(Reply {
+                id: 1,
+                ok: true,
+                png: Some("aGVsbG8=".into()),
+                ..Reply::default()
+            }),
+        });
+        assert!(!view.images.contains_key(&0), "the stale render is not installed");
+        assert_eq!(
+            view.asked.get(&0),
+            Some(&current),
+            "the asked render is still waited for"
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_text_says_so_and_sends_nothing_to_the_prompt() {
+        let mut view = with_pages();
+        view.generation = 2;
+        view.finish(Done {
+            tag: Tag::Text(2),
+            reply: Ok(Reply {
+                id: 1,
+                ok: true,
+                text: Some("  \n".into()),
+                ..Reply::default()
+            }),
+        });
+        assert_eq!(view.take_request(), None, "an empty text is not sent");
+        assert_eq!(view.error(), Some("the page has no text"));
+    }
+
+    #[test]
     fn a_finished_text_job_puts_the_page_text_in_the_prompt() {
         let mut view = with_pages();
         view.generation = 2;
@@ -1998,8 +2160,10 @@ mod coverage_tests {
     fn a_failed_job_says_why_in_the_hint_row() {
         let mut view = with_pages();
         view.generation = 1;
+        let key = view.key_for(0, 38, cell_px());
+        view.asked.insert(0, key);
         view.finish(Done {
-            tag: Tag::Page(view.key_for(0, 38, cell_px())),
+            tag: Tag::Page(key),
             reply: Ok(Reply::failed(1, "no page 9")),
         });
         assert_eq!(view.error(), Some("no page 9"));
@@ -2013,8 +2177,9 @@ mod coverage_tests {
             reply: Ok(Reply::failed(1, "no text")),
         });
         assert_eq!(view.error(), Some("no text"));
+        view.asked.insert(0, key);
         view.finish(Done {
-            tag: Tag::Page(view.key_for(0, 38, cell_px())),
+            tag: Tag::Page(key),
             reply: Ok(Reply {
                 id: 1,
                 ok: true,
@@ -2229,6 +2394,40 @@ mod pen_tests {
         drag_a_stroke(&mut view);
         assert!(view.on_key(typed('u')));
         assert_eq!(view.ink, Vec::new());
+    }
+
+    #[test]
+    fn the_colour_and_width_keys_work_in_pen_mode_with_the_picker_closed() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut view = view_in(&dir);
+        assert!(view.on_key(typed('p')));
+        assert!(!view.picker_open);
+        assert!(view.on_key(typed('5')));
+        assert_eq!(view.pen.colour, Colour::Default(4));
+        assert!(view.on_key(typed('-')));
+        assert_eq!(view.pen.width_px, 2);
+        assert!(view.on_key(typed('+')));
+        assert!(view.on_key(typed('=')));
+        assert_eq!(view.pen.width_px, 4);
+        assert!(!view.picker_open, "the keys did not open the picker");
+    }
+
+    #[test]
+    fn x_exports_with_the_picker_closed_and_types_a_colour_with_it_open() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut view = view_in(&dir);
+        assert!(view.on_key(typed('p')));
+        assert!(view.on_key(typed('c')));
+        assert!(view.on_key(typed('x')));
+        assert_eq!(
+            view.hex_entry.as_deref(),
+            Some(""),
+            "x with the picker open types a colour"
+        );
+        view.hex_entry = None;
+        view.picker_open = false;
+        assert!(view.on_key(typed('x')), "x with the picker closed is the export key");
+        assert_eq!(view.hex_entry, None, "the export does not type a colour");
     }
 
     #[test]
