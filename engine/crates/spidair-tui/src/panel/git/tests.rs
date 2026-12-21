@@ -1076,3 +1076,37 @@ fn the_help_lists_the_keys_of_the_focused_pane_only() {
     );
     assert!(!message.iter().any(|k| k.key == "space"), "{message:?}");
 }
+
+/// Before the first read lands the branch line says so: a blank line reads as a broken tab.
+#[test]
+fn the_branch_line_says_reading_until_the_first_read_lands() {
+    let dir = repo();
+    let mut view = GitView::new();
+    view.set_sources(session_only(dir.path().to_path_buf()));
+    view.refresh();
+    let text = screen(&render_at(&mut view, 60, 6));
+    assert!(text.contains("reading…"), "the pending branch line:\n{text}");
+    settle(&mut view);
+    let text = screen(&render_at(&mut view, 60, 6));
+    assert!(text.contains("· main"), "the branch line once read:\n{text}");
+}
+
+/// A read that failed (no status yet) names the failure in the branch line, not only in the foot.
+#[test]
+fn a_failed_read_says_git_failed_in_the_branch_line() {
+    let mut view = GitView::new();
+    view.error = Some("fatal: detected dubious ownership".to_owned());
+    let text = screen(&render_at(&mut view, 80, 6));
+    assert!(
+        text.contains("git failed: fatal: detected dubious ownership"),
+        "the failure in the branch line:\n{text}"
+    );
+}
+
+/// A read thread that panics still answers: its panic is the read's error, so `reading` clears and the tab says why.
+/// Before this, a panic left the flag set for good and the tab drew nothing.
+#[test]
+fn a_read_that_panics_answers_with_its_panic_as_the_error() {
+    let answer = guarded_read(|| panic!("read blew up"));
+    assert_eq!(answer.err().as_deref(), Some("the git read panicked: read blew up"));
+}

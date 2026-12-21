@@ -18,6 +18,7 @@ use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
+use crate::panel::image::{ImageMode, detect};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
@@ -345,13 +346,20 @@ impl App {
 
     /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. With no
     /// such tab, a notice names the extension pack that provides the file type.
-    fn open_tab_file(&mut self, path: &Path, now: Instant) {
+    pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
         let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
             view.open_file(path);
             view.id()
         });
         match (opened, tab_file_type(path)) {
             (Some(id), _) => {
+                // The view draws the file's pages as images: it needs the terminal's capabilities and the `panel.images`
+                // mode, which the probe gives only to the views it knows (Diagrams, Git graph, browser). Without them the
+                // view keeps its blank default and every page draws as the `[image]` placeholder.
+                if self.panel.images != ImageMode::Off {
+                    let caps = self.browser_caps.unwrap_or_else(detect);
+                    self.set_image_caps(caps);
+                }
                 self.side.set_collapsed(false);
                 self.select_view(id);
             }

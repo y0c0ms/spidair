@@ -262,3 +262,74 @@ async fn esc_keeps_the_queued_steer_when_the_run_cannot_stop() {
     let (steering, _) = agent.clear_queues();
     assert_eq!(steering, ["try again"], "the queued steer is still queued");
 }
+
+/// The operator's texts of a request, in the order the model gets them.
+fn user_texts(req: &spidair_types::StreamRequest) -> Vec<String> {
+    req.messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(u) => Some(u.content.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A steer queued while the model writes its final answer is sent as the next prompt when the run ends with that answer:
+/// nothing but the run's own end is needed for it.
+#[tokio::test]
+async fn a_steer_queued_during_the_final_answer_is_sent_when_the_run_ends() {
+    let release = Arc::new(Notify::new());
+    let mock = Mock::new(vec![
+        Reply::Gate(Arc::clone(&release), Box::new(text("answer"))),
+        text("second"),
+    ]);
+    let agent = agent(&mock);
+    agent.start(UserMessage::new("hi"));
+    while mock.count() < 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    agent.steer(UserMessage::new("late"));
+    release.notify_one();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2, "the queued steer is the run's next request");
+    assert_eq!(user_texts(&mock.request(1)).last().map(String::as_str), Some("late"));
+    assert!(agent.clear_queues().0.is_empty(), "nothing left queued");
+}
+
+/// A steer sent to an idle agent (the run ended after the app last heard so) starts a run with it: it is not held in
+/// the queue for the next event. Checked before the fix by sending it with `steer` instead: no request, the steer held.
+#[tokio::test]
+async fn a_steer_sent_to_an_idle_agent_starts_a_run() {
+    let mock = Mock::new(vec![text("answer")]);
+    let agent = agent(&mock);
+    agent.steer_or_start(UserMessage::new("typed after the end"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 1, "the message is sent at once as a prompt");
+    assert_eq!(user_texts(&mock.request(0)), ["typed after the end"]);
+    assert!(agent.clear_queues().0.is_empty(), "nothing held back");
+}
+
+/// Messages queued during a tool call reach the model in the order they were typed, whatever their kind: a follow-up
+/// (which waits for the run's end) typed before a steer goes first, the steer does not overtake it.
+#[tokio::test]
+async fn queued_messages_are_delivered_in_the_order_typed() {
+    let gate = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))]), text("answered")]);
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
+    agent.start(UserMessage::new("hi"));
+    entered.notified().await;
+    agent.follow_up(UserMessage::new("A"));
+    agent.steer(UserMessage::new("B"));
+    gate.notify_one();
+    agent.wait_idle().await;
+    let texts = user_texts(&mock.request(1));
+    let at = |t: &str| texts.iter().position(|x| x == t).expect("delivered");
+    assert!(at("A") < at("B"), "typed A then B, delivered {texts:?}");
+}

@@ -3,6 +3,8 @@
 //! the first PDF. The pack is off by default: `spidair ext install pdf` turns it on. Without it a `.pdf` opens nothing,
 //! and the Files tab says what to install.
 
+#[cfg(test)]
+mod app_tests;
 pub mod highlight;
 pub mod ink;
 pub mod layout;

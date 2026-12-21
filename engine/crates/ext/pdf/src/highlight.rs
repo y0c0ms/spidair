@@ -131,9 +131,12 @@ pub fn load(pdf: &Path) -> Result<Notes, String> {
 pub fn save(pdf: &Path, notes: &Notes) -> Result<(), String> {
     let path = sidecar_path(pdf);
     let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = spidair_types::temp_beside(&path);
     fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -233,5 +236,63 @@ mod tests {
         fs::write(sidecar_path(&pdf), "{ not json").expect("written");
         let err = load(&pdf).expect_err("a broken sidecar is refused");
         assert!(err.contains("thesis.pdf.notes.json"), "{err}");
+    }
+
+    /// One saver of `concurrent_saves`: 50 saves of one highlight each, from writer `i`.
+    fn save_rounds(save_notes: fn(&Path, &Notes) -> Result<(), String>, pdf: &Path, i: usize) -> Result<(), String> {
+        for round in 0..50 {
+            let notes = Notes {
+                highlights: vec![Highlight {
+                    page: i,
+                    first: round,
+                    last: round,
+                    quote: format!("writer {i} round {round}"),
+                    note: None,
+                }],
+                ..Notes::default()
+            };
+            save_notes(pdf, &notes)?;
+        }
+        Ok(())
+    }
+
+    /// Four threads save their notes to one PDF at once, 50 rounds each, with `save_notes` as the saver. Returns the first
+    /// save that failed, or the error of the sidecar left behind.
+    fn concurrent_saves(save_notes: fn(&Path, &Notes) -> Result<(), String>) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("thesis.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let mut writers = Vec::new();
+        for i in 0..4 {
+            let pdf = pdf.clone();
+            writers.push(std::thread::spawn(move || save_rounds(save_notes, &pdf, i)));
+        }
+        for writer in writers {
+            writer.join().unwrap()?;
+        }
+        let loaded = load(&pdf)?;
+        assert_eq!(loaded.highlights.len(), 1, "one set of notes, not a mix");
+        Ok(())
+    }
+
+    /// Four savers of one PDF's notes at once: every save succeeds, and the sidecar reads back whole.
+    #[test]
+    fn concurrent_saves_of_one_pdf_all_succeed_and_leave_one_whole_file() {
+        assert_eq!(concurrent_saves(save), Ok(()));
+    }
+
+    /// The fixed temp name `json.tmp` (every saver renames the file another one wrote) is found by the same race.
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_fixed_temp_name_of_the_notes_is_found_by_the_race() {
+        fn fixed_name_save(pdf: &Path, notes: &Notes) -> Result<(), String> {
+            let path = sidecar_path(pdf);
+            let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("json.tmp");
+            fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        }
+        let found = concurrent_saves(fixed_name_save);
+        assert_eq!(found, Ok(()), "the race found the fixed temp name");
     }
 }
