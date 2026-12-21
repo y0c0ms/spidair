@@ -124,6 +124,10 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },
+    /// The agent compacted its conversation during a run (the overflow retry, or the threshold check after a response).
+    /// The conversation is already the compacted one when this is heard, so a listener that shows the context reads
+    /// the agent's messages then.
+    Compacted,
     /// What is queued for the run (Pi's `queue_update`): the texts of the steering and follow-up messages, in queue
     /// order. Sent whenever a message is queued or leaves a queue.
     QueueUpdate {

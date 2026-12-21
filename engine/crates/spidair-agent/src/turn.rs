@@ -149,13 +149,16 @@ async fn next_turn_messages(
 }
 
 /// Ends the run after a response that errored or was aborted: its `turn_end` event, then the settle, then `agent_end`.
-/// Returns the usage limit the response hit, if any (see `usage_wait`).
+/// An error end starts the next run at once with the messages queued meanwhile (the error stays in the conversation);
+/// an aborted run leaves them queued for the host's abort (`Agent::abort_and_send_queued`). Returns the usage limit
+/// the response hit, if any (see `usage_wait`); `None` when queued messages took over the next run.
 async fn end_failed_turn(
     agent: &Agent,
     message: AssistantMessage,
     added: &[Message],
     cancel: &CancelToken,
 ) -> Option<String> {
+    let error = message.stop_reason == StopReason::Error;
     let limit = agent.with(|st| usage_wait::limit_of(st, &message));
     agent.with(|st| {
         st.emit(&AgentEvent::TurnEnd {
@@ -164,8 +167,12 @@ async fn end_failed_turn(
         });
     });
     agent.settle_events(cancel).await;
-    agent.with(|st| agent.end_run(st, added));
-    limit
+    let resume_queued = error && !cancel.is_cancelled();
+    let resumed = agent.with(|st| {
+        agent.end_run(st, added);
+        resume_queued && agent.start_queued_in(st)
+    });
+    if resumed { None } else { limit }
 }
 
 /// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be

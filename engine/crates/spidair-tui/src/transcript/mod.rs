@@ -212,6 +212,7 @@ impl Transcript {
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::MessageStart { .. }
             | AgentEvent::QueueUpdate { .. }
+            | AgentEvent::Compacted
             // A job's output line is for the Jobs tab, not the transcript.
             | AgentEvent::JobProgress { .. }
             | AgentEvent::JobPid { .. } => {}

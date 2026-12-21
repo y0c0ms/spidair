@@ -14,13 +14,16 @@ use std::time::Duration;
 
 use spidair_subagents::model::RunStatus;
 use spidair_subagents::runner::{LaunchRequest, Runner};
-use spidair_subagents::settings::{RESTARTED_ENV, Settings};
+use spidair_subagents::settings::Settings;
 use spidair_testkit::mock_anthropic::Reply;
 
 use crate::rpc_subagent_e2e::{Env, TIMEOUT, WRAPPER};
 
 /// Which part of the parent the helper process plays: `start`, `exec` (after the restart) or `crash`.
 const ROLE: &str = "SPIDAIR_HUNT_PARENT_ROLE";
+/// The restart variable a restart's engine is started with: the engine takes it at start and tells the subagents (see
+/// `spidair_subagents::settings::mark_restarted`); this helper does the same when it is set.
+const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
 /// The test's root dir (its `agent`, `cwd` and `runs` dirs).
 const ROOT: &str = "SPIDAIR_HUNT_ROOT";
 /// The helper's name, as libtest filters it.
@@ -93,6 +96,9 @@ async fn parent_process() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
+    if std::env::var_os(RESTARTED_ENV).is_some() {
+        spidair_subagents::settings::mark_restarted();
+    }
     let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
     let runner = engine_at(&root);
     match role.as_str() {

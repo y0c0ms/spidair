@@ -91,9 +91,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
     use spidair_subagents::{RunNode, RunStatus};
     use spidair_types::{AgentEvent, ToolOutput};
 
@@ -230,5 +231,51 @@ mod tests {
         assert!(!app.side.is_unseen("jobs"));
         app.set_runs(&[run("run-a", RunStatus::Failed)], now);
         assert!(app.side.is_unseen("jobs"));
+    }
+
+    /// The next deadline the side panel reports for `name` at `at`.
+    fn side_deadline(app: &App, at: Instant, name: &str) -> Option<Instant> {
+        app.side_deadlines(at)
+            .into_iter()
+            .find(|(id, _)| *id == name)
+            .and_then(|(_, when)| when)
+    }
+
+    #[test]
+    fn a_hidden_agents_tab_with_a_running_run_asks_for_no_redraw() {
+        let now = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.side_area = Rect::new(0, 0, 60, 30);
+        app.side.select("git");
+        app.set_runs(&[run("run-a", RunStatus::Running)], now);
+        let later = now + Duration::from_millis(1500);
+        assert!(
+            !app.tick_side(later)[1].1,
+            "hidden agents: the spinner and the elapsed time draw nothing"
+        );
+        assert_eq!(side_deadline(&app, later, "agents"), None, "hidden agents: no wake");
+        app.side.select("agents");
+        assert!(app.tick_side(later)[1].1, "shown agents: its clock moves");
+        assert!(
+            side_deadline(&app, later, "agents").is_some(),
+            "shown agents: it wakes for its next frame"
+        );
+    }
+
+    #[test]
+    fn a_hidden_jobs_tab_with_a_running_run_asks_for_no_redraw() {
+        let now = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.side_area = Rect::new(0, 0, 60, 30);
+        app.side.select("git");
+        app.set_runs(&[run("run-a", RunStatus::Running)], now);
+        let later = now + Duration::from_millis(1500);
+        assert!(!app.tick_side(later)[2].1, "hidden jobs: no once-a-second refresh");
+        assert_eq!(side_deadline(&app, later, "jobs"), None, "hidden jobs: no wake");
+        app.side.select("jobs");
+        assert!(
+            app.tick_side(later)[2].1,
+            "shown jobs: the elapsed times are drawn again"
+        );
     }
 }

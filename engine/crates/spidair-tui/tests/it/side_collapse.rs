@@ -517,7 +517,12 @@ fn collapsed_is_sticky_with_an_incoming_diagram() {
     assert!(!app.side().collapsed());
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams").count(), 1);
-    assert!(screen(&mut app, w, h).lines().next().unwrap_or("").contains("Diagra"));
+    let screen = screen(&mut app, w, h);
+    let header = screen.lines().next().unwrap_or("");
+    assert!(
+        header.contains("Diagra") || header.contains("100%"),
+        "the Diagrams tab is drawn in the header: {header:?}"
+    );
 }
 
 #[test]

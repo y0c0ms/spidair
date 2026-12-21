@@ -27,7 +27,69 @@ pub fn check(body: &Value) -> Result<(), String> {
     }
     check_system_turns(turns)?;
     check_tool_pairs(turns)?;
+    check_images(turns)?;
     check_breakpoints(body)
+}
+
+/// The most images one request may carry before the side limit drops from 8000 to 2000 pixels.
+const MANY_IMAGES: usize = 20;
+/// The longest side of an image, in a request of any size.
+const MAX_IMAGE_SIDE: u32 = 8000;
+/// The longest side of an image in a request with more than [`MANY_IMAGES`] images.
+const MANY_IMAGE_SIDE: u32 = 2000;
+/// The base64 data of one image, in bytes.
+const MAX_IMAGE_BASE64: usize = 5_000_000;
+
+/// Every image of the request (in a user turn or a tool result) is within the side and byte limits, the side limit being
+/// the smaller one when the request has more than [`MANY_IMAGES`] images. An image whose header does not read is not
+/// checked, as the API does not check what it cannot read either.
+fn check_images(turns: &[Value]) -> Result<(), String> {
+    let mut images = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        for (j, block) in turn["content"].as_array().into_iter().flatten().enumerate() {
+            collect_images(&format!("messages.{i}.content.{j}"), block, &mut images);
+        }
+    }
+    let many = images.len() > MANY_IMAGES;
+    for (path, data) in images {
+        if data.len() > MAX_IMAGE_BASE64 {
+            return Err(format!(
+                "{path}.image.source.base64.data: image exceeds 5 MB maximum: {} bytes",
+                data.len()
+            ));
+        }
+        let Some((w, h)) = spidair_image::from_base64(data).and_then(|bytes| spidair_image::dimensions(&bytes)) else {
+            continue;
+        };
+        if w.max(h) > MAX_IMAGE_SIDE {
+            return Err(format!(
+                "{path}.image.source.base64.data: At least one of the image dimensions exceed max allowed size: {MAX_IMAGE_SIDE} pixels"
+            ));
+        }
+        if many && w.max(h) > MANY_IMAGE_SIDE {
+            return Err(format!(
+                "{path}.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests: {MANY_IMAGE_SIDE} pixels"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The base64 data of the image blocks in `block`: the block itself, or the blocks of a tool result, with their paths.
+fn collect_images<'a>(path: &str, block: &'a Value, out: &mut Vec<(String, &'a str)>) {
+    match block["type"].as_str() {
+        Some("image") => {
+            if let Some(data) = block["source"]["data"].as_str() {
+                out.push((path.to_owned(), data));
+            }
+        }
+        Some("tool_result") => {
+            for (k, inner) in block["content"].as_array().into_iter().flatten().enumerate() {
+                collect_images(&format!("{path}.content.{k}"), inner, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The role, the content and the block types of one turn.
