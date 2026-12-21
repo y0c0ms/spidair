@@ -189,8 +189,7 @@ pub(crate) fn read_root(path: &Path) -> Result<Map<String, Value>, String> {
 pub(crate) fn write_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = spidair_types::temp_beside(path);
     let mut text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     text.push('\n');
     let written = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path));
@@ -362,4 +361,75 @@ fn finding_line(finding: &Finding) -> String {
     };
     let extension = finding.extension.as_deref().unwrap_or("-");
     format!("{level}: {extension}: {}", finding.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// One of the writers of `racing_writes`: 200 rounds, each after the barrier. Returns its failed writes.
+    fn racing_writer(
+        write: fn(&Path, &Value, &std::sync::Barrier) -> Result<(), String>,
+        path: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> Vec<String> {
+        (0..200)
+            .filter_map(|round| {
+                barrier.wait();
+                write(path, &json!({"writer": i, "round": round}), seam).err()
+            })
+            .collect()
+    }
+
+    /// Four threads write one settings file, 200 rounds each, all four in step (a barrier per round). The writes share a `seam`
+    /// barrier, which a write may wait on between its temp write and its rename. Returns the errors of the writes that failed.
+    fn racing_writes(write: fn(&Path, &Value, &std::sync::Barrier) -> Result<(), String>) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut writers = Vec::new();
+        for i in 0..4 {
+            let (path, barrier, seam) = (path.clone(), barrier.clone(), seam.clone());
+            writers.push(std::thread::spawn(move || {
+                racing_writer(write, &path, i, &barrier, &seam)
+            }));
+        }
+        writers.into_iter().flat_map(|w| w.join().expect("writer")).collect()
+    }
+
+    /// `write_atomic` for `racing_writes`: the real code has no pause, so the seam is not waited on.
+    fn write_atomic_without_seam(path: &Path, value: &Value, _seam: &std::sync::Barrier) -> Result<(), String> {
+        write_atomic(path, value)
+    }
+
+    /// The settings write of several threads at once: every write succeeds.
+    #[test]
+    fn concurrent_settings_writes_all_succeed() {
+        let errors = racing_writes(write_atomic_without_seam);
+        assert!(errors.is_empty(), "settings writes failed: {errors:?}");
+    }
+
+    /// The fixed-per-process temp name (`.<name>.<pid>.tmp`, one name for every thread of the process) is found by the
+    /// same race: a write fails when another thread renamed the temp file it was about to rename. The write pauses at the
+    /// seam between its temp write and its rename, so all four write before any renames.
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_per_process_temp_name_of_settings_is_found_by_the_race() {
+        fn per_process_write(path: &Path, value: &Value, seam: &std::sync::Barrier) -> Result<(), String> {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+            let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+            let written = fs::write(&tmp, text).map_err(|e| e.to_string());
+            seam.wait();
+            written?;
+            fs::rename(&tmp, path).map_err(|e| e.to_string())
+        }
+        let errors = racing_writes(per_process_write);
+        assert!(errors.is_empty(), "the race found the fixed temp name: {errors:?}");
+    }
 }

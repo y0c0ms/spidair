@@ -63,6 +63,10 @@ impl App {
         if self.toggle_focus_key(key) {
             return None;
         }
+        // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
+        if self.voice_key(key, now) {
+            return None;
+        }
         self.handle_app_key(key, now, prompt_owns)
     }
 
