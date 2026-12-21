@@ -57,15 +57,17 @@ impl AgentsView {
         self.runs.set_icon_mode(mode);
     }
 
-    /// Advances the view to `now`; true when it looks different (see [`RunPanel::tick`]).
-    pub fn tick(&mut self, now: Instant) -> bool {
-        self.runs.tick(now)
+    /// Advances the view to `now` while the column draws it (`shown`). A hidden view keeps its runs and its state; the
+    /// spinner and the elapsed times are brought up to date when it is shown again. True when the screen must be drawn.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
+        shown && self.runs.tick(now)
     }
 
-    /// When the view next changes by itself; `None` while nothing moves (see [`RunPanel::next_deadline`]).
+    /// When the view next changes by itself while it is shown (see [`RunPanel::next_deadline`]). `None` while it is
+    /// hidden, since nothing of it is drawn then.
     #[must_use]
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.runs.next_deadline(now)
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        if shown { self.runs.next_deadline(now) } else { None }
     }
 
     /// True when there are no runs at all.
@@ -582,10 +584,10 @@ mod tests {
         let mut view = AgentsView::new();
         let now = Instant::now();
         view.set_runs(&three(), now);
-        assert!(view.next_deadline(now).is_some(), "running runs tick");
+        assert!(view.next_deadline(now, true).is_some(), "running runs tick");
         let done = vec![node("run-z", "build", RunStatus::Done, 0, Vec::new())];
         view.set_runs(&done, now + Duration::from_secs(1));
         assert!(!view.is_empty());
-        let _ = view.tick(now + Duration::from_secs(2));
+        let _ = view.tick(now + Duration::from_secs(2), true);
     }
 }

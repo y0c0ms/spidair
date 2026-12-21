@@ -32,6 +32,7 @@ mod spark;
 pub mod tabs;
 pub mod viewer;
 pub mod wheel;
+pub mod zoom;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

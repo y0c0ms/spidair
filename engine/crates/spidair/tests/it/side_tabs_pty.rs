@@ -26,7 +26,7 @@ const TABS: [(ViewIcon, &str); 9] = [
     (ViewIcon::Notes, "Notes"),
     (ViewIcon::Todo, "Todo"),
     (ViewIcon::Jobs, "Jobs"),
-    (ViewIcon::Inbox, "Inbox"),
+    (ViewIcon::Board, "Board"),
     (ViewIcon::Browser, "Browser"),
 ];
 

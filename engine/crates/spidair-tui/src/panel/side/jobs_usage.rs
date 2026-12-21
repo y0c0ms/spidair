@@ -61,9 +61,13 @@ impl Cadence {
 /// The Jobs tab's usage readings: the targets it wants read, and the latest readings the thread sent back.
 #[derive(Default)]
 pub(super) struct UsageWatch {
-    /// The targets last set, so an unchanged set is not sent again.
+    /// The targets the rows need, last set by [`UsageWatch::set_targets`].
     set: Vec<Target>,
-    /// The thread's inbox of target sets; `None` until the first running row has a process (and on other platforms).
+    /// Whether the Jobs tab is on screen. The thread reads only while it is: hidden, the sampler is given no targets.
+    active: bool,
+    /// The targets last given to the thread, so an unchanged set is not sent again.
+    sent: Vec<Target>,
+    /// The thread's inbox of target sets; `None` until the first target is sent (and on other platforms).
     targets: Option<Sender<Vec<Target>>>,
     /// The thread's outbox of readings.
     readings: Option<Receiver<Vec<(String, Usage)>>>,
@@ -72,20 +76,36 @@ pub(super) struct UsageWatch {
 }
 
 impl UsageWatch {
-    /// Sets the rows to read: each row's id and root process id. An unchanged set is not sent again.
+    /// Sets the rows to read: each row's id and root process id.
     pub(super) fn set_targets(&mut self, mut targets: Vec<Target>) {
         targets.sort();
-        if targets == self.set {
+        self.set = targets;
+        self.send();
+    }
+
+    /// Turns the reading on (the Jobs tab is shown) or off (it is hidden): hidden, the thread is given no targets and
+    /// takes no reading. The readings already taken stay in [`UsageWatch::usage`].
+    pub(super) fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.send();
+        }
+    }
+
+    /// Gives the thread the targets it should read now: the rows when active, none when not. An unchanged set is not sent.
+    fn send(&mut self) {
+        let wanted = if self.active { self.set.clone() } else { Vec::new() };
+        if wanted == self.sent {
             return;
         }
-        if self.targets.is_none() && !targets.is_empty() {
+        if self.targets.is_none() && !wanted.is_empty() {
             self.start();
         }
         if let Some(inbox) = &self.targets {
             // A thread that ended (its readings were dropped) leaves the readings empty: nothing shows.
-            let _ = inbox.send(targets.clone());
+            let _ = inbox.send(wanted.clone());
         }
-        self.set = targets;
+        self.sent = wanted;
     }
 
     /// Takes the readings the thread sent since the last call. Returns true when there were any.
@@ -281,6 +301,17 @@ mod tests {
         assert_eq!(watch.set, first);
         watch.set_targets(Vec::new());
         assert_eq!(watch.set, []);
+    }
+
+    #[test]
+    fn a_hidden_tab_gives_the_sampler_no_targets_and_showing_it_gives_them_back() {
+        let mut watch = UsageWatch::default();
+        watch.set_targets(vec![("job-a".to_owned(), 7)]);
+        assert!(watch.sent.is_empty(), "hidden: nothing is read");
+        watch.set_active(true);
+        assert_eq!(watch.sent, [("job-a".to_owned(), 7)]);
+        watch.set_active(false);
+        assert!(watch.sent.is_empty(), "hidden again: the sampler stops");
     }
 
     #[test]
