@@ -1,7 +1,7 @@
 //! The side panel's tab strip as the operator drives it in a real `spidair` in a pty: every header icon takes one left
 //! click (SGR 1006 press and release) and shows its tab; every `alt+N` key shows its tab; and the overflow count `+N` of
 //! a narrow column is a click that shows the nearest hidden tab, while the collapse button still collapses.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -48,7 +48,7 @@ fn header_cells(screen: &str) -> Vec<char> {
 
 /// Whether the header shows `title` as the current tab: its icon, a space and the name (at this width the strip shows
 /// icons only, so the name is the left part's).
-fn shows_tab(screen: &str, icon: ViewIcon, title: &str) -> bool {
+pub(crate) fn shows_tab(screen: &str, icon: ViewIcon, title: &str) -> bool {
     let header: String = header_cells(screen).into_iter().collect();
     MODES
         .into_iter()

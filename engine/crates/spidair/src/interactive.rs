@@ -433,6 +433,11 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>, side_views:
             }
         });
     }
+    // A launcher's restart candidate is up: its session is open and its UI starts now. The launcher starts the previous build
+    // when this build exits non-zero before the file exists (see `launcher`).
+    if let Some(file) = args.launcher_handover.as_deref() {
+        std::fs::write(spidair_tui::app::ready_marker(file), b"").ok();
+    }
     let ui = App::run(
         move || {
             let app = ui_app(&keys_file, plan, link, icons, theme, &config, &cwd)
@@ -1197,7 +1202,9 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::FollowUp(text) | AppCommand::Continuation(text) => {
             controls.agent.start(controls.prompt_message(&text, true));
         }
-        AppCommand::Steer(text) => controls.agent.steer(controls.prompt_message(&text, false)),
+        // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
+        // queued to an idle agent would wait for the next event.
+        AppCommand::Steer(text) => controls.agent.steer_or_start(controls.prompt_message(&text, false)),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
@@ -1433,6 +1440,7 @@ mod tests {
         StreamRequest,
     };
     use spidair_usage::UsageService;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Semaphore, mpsc};
 
     use super::*;
@@ -4406,5 +4414,157 @@ mod tests {
             assert_eq!(narrow_offered, narrow_accepted, "agent list {list:?}");
             assert_eq!(narrow_accepted, expected, "agent list {list:?}");
         }
+    }
+
+    /// Keeps a job's completer alive until the job is cancelled: its result sender must stay open for the job to run.
+    async fn hold_until_cancelled(done: spidair_types::JobCompleter) {
+        done.cancel.cancelled().await;
+    }
+
+    /// A tool that starts a background job: the job is never finished here, it runs until it is cancelled.
+    struct StartsJob;
+
+    impl Tool for StartsJob {
+        fn definition(&self) -> spidair_types::ToolDef {
+            spidair_types::ToolDef {
+                name: "start_job".into(),
+                description: "Starts a background job.".into(),
+                parameters: json!({"type": "object"}),
+                ..Default::default()
+            }
+        }
+
+        fn execute(
+            &self,
+            _id: String,
+            _args: Value,
+            _ctx: spidair_types::ToolContext,
+        ) -> BoxFuture<'_, Result<spidair_types::ToolOutcome>> {
+            Box::pin(async move {
+                let (job, done) = spidair_types::Job::new("sleeping");
+                tokio::spawn(hold_until_cancelled(done));
+                Ok(spidair_types::ToolOutcome::Pending(job))
+            })
+        }
+    }
+
+    /// Asks for `start_job` in its first request and answers "ok" in the rest; each request's messages go to `requests`.
+    struct JobThenAnswer {
+        requests: UnboundedSender<Vec<Message>>,
+        asked: AtomicBool,
+    }
+
+    impl Provider for JobThenAnswer {
+        fn stream(&self, req: StreamRequest, _cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            self.requests.send(req.messages).ok();
+            let first = !self.asked.swap(true, Ordering::SeqCst);
+            let message = if first {
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(spidair_types::ToolCall::new(
+                        "c1",
+                        "start_job",
+                        json!({}),
+                    ))],
+                    ..AssistantMessage::default()
+                }
+            } else {
+                AssistantMessage {
+                    content: vec![ContentBlock::text("ok")],
+                    ..AssistantMessage::default()
+                }
+            };
+            let reason = if first { StopReason::ToolUse } else { StopReason::Stop };
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                tx.send(AssistantEvent::Done {
+                    reason,
+                    message: Box::new(message),
+                })
+                .await
+                .ok();
+            });
+            rx
+        }
+    }
+
+    /// The operator's message typed after the run has ended reaches the agent as the next prompt at once. The app
+    /// still shows the run as running (its `agent_end` has not reached it), so the message is sent as a steer. Before
+    /// the fix a steer to the idle agent waited in the queue for the next event: no request came.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once() {
+        let (started, mut requests) = unbounded_channel();
+        let provider = Gated {
+            gate: Arc::new(Semaphore::new(1000)),
+            started,
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(provider), Model::default()));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        agent.wait_idle().await;
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// The same with a background job of the session still running: the run ends with a plain answer, the job goes on,
+    /// and the message typed then is sent at once. Before the fix nothing sent it until the job's result.
+    #[tokio::test]
+    async fn a_message_typed_after_the_run_ended_is_sent_at_once_while_a_job_runs() {
+        let (requests_tx, mut requests) = unbounded_channel();
+        let provider = JobThenAnswer {
+            requests: requests_tx,
+            asked: AtomicBool::new(false),
+        };
+        let mut cfg = AgentConfig::new(Arc::new(provider), Model::default());
+        cfg.tools = vec![Arc::new(StartsJob)];
+        let agent = Agent::new(cfg);
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("start".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["start"]);
+        // The job's receipt is the tool's answer; the model's "ok" ends the run.
+        next_request(&mut requests).await;
+        agent.wait_idle().await;
+        assert!(
+            agent
+                .jobs()
+                .iter()
+                .any(|j| j.status == spidair_agent::JobStatus::Running),
+            "the job still runs when the run has ended"
+        );
+        assert!(apply(&controls, AppCommand::Steer("typed late".into())).await);
+        let texts = next_request(&mut requests).await;
+        assert_eq!(texts.last().map(String::as_str), Some("typed late"), "{texts:?}");
+        agent.wait_idle().await;
+    }
+
+    /// Messages queued during a run reach the agent in the order they were typed, whatever their kind: A typed as a
+    /// follow-up, then B as a steer, reach the model as A then B. Before the fix the steer came first and A at the run's
+    /// end.
+    #[tokio::test]
+    async fn queued_messages_reach_the_agent_in_the_order_typed() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let agent = Agent::new(AgentConfig::new(
+            Arc::new(Gated {
+                gate: gate.clone(),
+                started,
+            }),
+            Model::default(),
+        ));
+        let (controls, _ui) = controls(agent.clone(), Vec::new());
+        assert!(apply(&controls, AppCommand::Prompt("first".into())).await);
+        assert_eq!(next_request(&mut requests).await, ["first"]);
+        assert!(apply(&controls, AppCommand::FollowUp("A".into())).await);
+        assert!(apply(&controls, AppCommand::Steer("B".into())).await);
+        gate.add_permits(10);
+        let texts = next_request(&mut requests).await;
+        let at = |t: &str| texts.iter().position(|x| x == t);
+        assert!(
+            at("A").is_some() && at("A") < at("B"),
+            "typed A then B, the model got {texts:?}"
+        );
+        agent.wait_idle().await;
     }
 }
