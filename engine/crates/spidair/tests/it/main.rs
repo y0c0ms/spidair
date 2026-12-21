@@ -36,6 +36,7 @@ mod ext_user;
 mod external_provider_e2e;
 mod find_bar_pty;
 mod footer_context;
+mod git_tab_pty;
 mod golden_path;
 mod headless_compaction_e2e;
 mod hostile_startup_pty;

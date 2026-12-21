@@ -105,7 +105,7 @@ fn update(agent_dir: &Path, set: impl FnOnce(&mut Map<String, Value>)) -> io::Re
     let mut text = serde_json::to_string_pretty(&Value::Object(prefs)).map_err(io::Error::other)?;
     text.push('\n');
     // Written beside the file and renamed over it, so a crash leaves the old file whole.
-    let tmp = agent_dir.join(format!("{FILE}.tmp"));
+    let tmp = spidair_types::temp_beside(&path);
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
@@ -235,5 +235,55 @@ mod tests {
                 tab: None
             }
         );
+    }
+
+    /// One of the writers of `racing_width_writes`: 200 rounds, each after the barrier. Returns its failed writes.
+    fn racing_width_writer(
+        write: fn(&Path, u16) -> io::Result<()>,
+        path: &Path,
+        i: u16,
+        barrier: &std::sync::Barrier,
+    ) -> Vec<String> {
+        (0..200u16)
+            .filter_map(|round| {
+                barrier.wait();
+                write(path, 20 + i * 10 + round % 5).err().map(|e| e.to_string())
+            })
+            .collect()
+    }
+
+    /// Four threads write the rail width of one agent directory, 200 rounds each, all four in step (a barrier per round). Returns the writes that failed.
+    fn racing_width_writes(write: fn(&Path, u16) -> io::Result<()>) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut writers = Vec::new();
+        for i in 0..4u16 {
+            let (path, barrier) = (dir.path().to_path_buf(), barrier.clone());
+            writers.push(std::thread::spawn(move || {
+                racing_width_writer(write, &path, i, &barrier)
+            }));
+        }
+        writers.into_iter().flat_map(|w| w.join().expect("writer")).collect()
+    }
+
+    /// The rail width written by several threads at once: every write succeeds.
+    #[test]
+    fn concurrent_rail_width_writes_all_succeed() {
+        let errors = racing_width_writes(write);
+        assert!(errors.is_empty(), "rail width writes failed: {errors:?}");
+    }
+
+    /// The fixed temp name of the prefs file is found by the same race: a write fails when another thread renamed the
+    /// temp file it was about to rename.
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_fixed_temp_name_of_the_prefs_is_found_by_the_race() {
+        fn fixed_name_write(agent_dir: &Path, pct: u16) -> io::Result<()> {
+            let tmp = agent_dir.join(format!("{FILE}.tmp"));
+            std::fs::write(&tmp, format!("{{\"{KEY}\": {pct}}}"))?;
+            std::fs::rename(tmp, agent_dir.join(FILE))
+        }
+        let errors = racing_width_writes(fixed_name_write);
+        assert!(errors.is_empty(), "the race found the fixed temp name: {errors:?}");
     }
 }

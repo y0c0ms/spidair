@@ -29,6 +29,7 @@ pub mod panel_host;
 pub mod rewind;
 pub mod todo;
 pub mod tools;
+pub mod voice_answer;
 pub mod welcome_recent;
 
 mod app;
@@ -107,6 +108,8 @@ mod footer_data;
 mod google_oauth;
 mod interactive;
 mod jobs_shell;
+#[cfg(windows)]
+mod launcher;
 #[expect(
     clippy::print_stderr,
     clippy::print_stdout,
@@ -155,6 +158,7 @@ mod usage_tool;
 mod wiring;
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -349,7 +353,11 @@ where
     };
     // The binary this process was started from, before a rebuild can replace it (a restart resumes it by path).
     restart::remember_exe();
-    let mut args = Args::parse_from(args);
+    let process_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // The launcher's variable is taken before anything else runs, so no child of this engine inherits it.
+    let launcher_handover = spidair_proctree::take_env(spidair_tui::app::LAUNCHER_HANDOVER_ENV).map(PathBuf::from);
+    let mut args = Args::parse_from(process_args.iter().cloned());
+    args.launcher_handover = launcher_handover;
     if let Some(args::Command::Ext { cmd }) = &args.command {
         return ext_cli::run(cmd, &compiled.manifests);
     }
@@ -376,6 +384,12 @@ where
     }
     if let Err(e) = args.check() {
         e.exit();
+    }
+    // Windows: an interactive engine runs under a launcher that owns the console (see `launcher`); the launcher starts this
+    // binary again with the hand-over file, and that engine goes on below.
+    #[cfg(windows)]
+    if launcher::wanted(&args) {
+        launcher::run(&process_args);
     }
     // The profile is resolved once here (--profile, SPIDAIR_PROFILE, else interactive) and read by every mode through the config.
     profile::settle(&mut args, &config::Env::process());

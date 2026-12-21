@@ -90,6 +90,17 @@ impl State {
         next
     }
 
+    /// Queues a steer (see [`Agent::steer`]). Queued follow-ups are moved to the steering queue first: the queue is
+    /// delivered in the order it was typed (steering before follow-ups), so a steer must not overtake a follow-up typed
+    /// before it.
+    pub(crate) fn queue_steer(&mut self, message: Message) {
+        usage_wait::on_input(self);
+        let earlier = std::mem::take(&mut self.follow_up);
+        self.steering.extend(earlier);
+        self.steering.push_back(message);
+        self.emit_queues();
+    }
+
     /// Tells subscribers what is queued (Pi's `queue_update`): the texts of both queues, in queue order. Only user
     /// messages have text here. Also sets the steering-waiting flag of the running tool calls.
     pub(crate) fn emit_queues(&mut self) {
@@ -331,10 +342,21 @@ impl Agent {
     /// Queues `message` for the next request after the current tool batch (Pi's `steer`). Only queues: it never
     /// starts a run. A run started later drains the queue at its start.
     pub fn steer(&self, message: impl Into<Message>) {
+        self.lock().queue_steer(message.into());
+    }
+
+    /// Sends `message` as a steer while a run is active, else starts a run with it (as [`Agent::start`] does). The check
+    /// and the queueing share one lock: a run that ends meanwhile cannot leave the message queued with nothing to drain
+    /// it, which is what a steer sent to an idle agent would do (see [`Agent::steer`]).
+    pub fn steer_or_start(&self, message: impl Into<Message>) {
+        let message = message.into();
         let mut st = self.lock();
-        usage_wait::on_input(&mut st);
-        st.steering.push_back(message.into());
-        st.emit_queues();
+        if st.run.is_some() {
+            st.queue_steer(message);
+        } else {
+            drop(st);
+            self.start(message);
+        }
     }
 
     /// Adds `message` to the next request the agent sends anyway: the next turn of the active run, else the next run's

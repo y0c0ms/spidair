@@ -52,6 +52,9 @@ pub enum Request {
         /// The pen strokes of this page, drawn over the page (none for a plain render).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ink: Vec<InkStroke>,
+        /// The highlighted boxes of this page (page points, `[x0, top, x1, bottom]`), laid over it in translucent yellow.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<[f32; 4]>,
     },
     /// The text of one page.
     Text {
@@ -96,6 +99,15 @@ pub struct AnnotNote {
     pub text: String,
 }
 
+/// One text line of a page: its text, and its box in page points from the top-left corner (`[x0, top, x1, bottom]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextLine {
+    /// The line's text, words separated by single spaces.
+    pub text: String,
+    /// The box: left, top, right and bottom in page points.
+    pub bbox: [f32; 4],
+}
+
 /// A page's size in points (1/72 inch).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PageSize {
@@ -127,6 +139,10 @@ pub struct Reply {
     /// `text`: the page's text. `export`: how many annotations were written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// `text`: the page's lines with their boxes, in reading order. Absent when the helper could not read the boxes (the
+    /// text above is still there); a helper that predates the boxes does not send the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<TextLine>>,
 }
 
 impl Reply {
@@ -167,6 +183,7 @@ mod tests {
                 w: 300,
                 h: 400,
                 ink: Vec::new(),
+                marks: Vec::new(),
             }
         );
     }
@@ -186,6 +203,31 @@ mod tests {
     fn an_unknown_op_is_a_parse_error_that_names_the_line() {
         let err = parse_request(r#"{"id":1,"op":"explode"}"#).expect_err("an unknown op is refused");
         assert!(err.starts_with("bad request:"), "{err}");
+    }
+
+    #[test]
+    fn a_text_reply_without_lines_is_what_an_older_helper_sends() {
+        // The extension reads an older helper's text reply: no `lines`, the text still there.
+        let old: Reply = serde_json::from_str(r#"{"id":4,"ok":true,"text":"Hello"}"#).expect("an old text reply");
+        assert_eq!(old.text.as_deref(), Some("Hello"));
+        assert_eq!(old.lines, None, "the boxes are optional");
+    }
+
+    #[test]
+    fn a_text_reply_carries_its_lines_with_their_boxes() {
+        let line = TextLine {
+            text: "Hello".into(),
+            bbox: [72.0, 80.0, 126.0, 92.0],
+        };
+        let reply = Reply {
+            id: 5,
+            ok: true,
+            text: Some("Hello".into()),
+            lines: Some(vec![line.clone()]),
+            ..Reply::default()
+        };
+        let back: Reply = serde_json::from_str(&serde_json::to_string(&reply).expect("serialises")).expect("parses");
+        assert_eq!(back.lines, Some(vec![line]));
     }
 
     #[test]
