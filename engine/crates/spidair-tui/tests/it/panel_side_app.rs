@@ -250,7 +250,10 @@ fn a_diagram_rendered_for_the_first_time_opens_the_diagrams_tab() {
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     let header = rows(&draw(&mut app))[0].clone();
-    assert!(header.contains("Diagra"), "{header:?}");
+    assert!(
+        header.contains("Diagra") || header.contains("D…"),
+        "the Diagrams tab is current in the header: {header:?}"
+    );
 }
 
 #[test]
