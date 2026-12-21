@@ -20,7 +20,9 @@ spidair-text = { path = "../crates/spidair-text" }
 spidair-provider = { path = "../crates/spidair-provider" }
 spidair-config = { path = "../crates/spidair-config" }
 spidair-theme = { path = "../crates/spidair-theme" }
+spidair-voice = { path = "../crates/spidair-voice" }
 spidair-tui = { path = "../crates/spidair-tui" }
+spidair-voice-io = { path = "../crates/spidair-voice-io" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [[bin]]
@@ -58,5 +60,26 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "voice_protocol"
+path = "fuzz_targets/voice_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "voice_answer"
+path = "fuzz_targets/voice_answer.rs"
+test = false
+doc = false
+bench = false
+
 [patch.crates-io]
 crossterm = { path = "../vendor/crossterm" }
+
+[[bin]]
+name = "voice_stt_answer"
+path = "fuzz_targets/voice_stt_answer.rs"
+test = false
+doc = false
+bench = false
