@@ -123,6 +123,52 @@ impl Env {
     }
 }
 
+/// #72: the restart variables a restart's engine was started with never reach its children. A print run started with all
+/// of them carries on as an ordinary start: its bash command sees none of them, so a spidair the command starts (or any
+/// child) cannot take itself for the restart and continue another session's run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bash_command_of_a_restart_engine_sees_no_restart_variable() {
+    let env = Env::new(|_| {
+        vec![
+            Reply::ToolUse {
+                id: "toolu_env_1".into(),
+                name: "bash".into(),
+                input: json!({"command": "env | grep SPIDAIR_RESTART; echo end"}),
+                then_text: "Checked.".into(),
+            },
+            Reply::Text("done".into()),
+        ]
+    })
+    .await;
+    let (status, _, stderr) = env
+        .print(
+            &["hi"],
+            &[
+                ("SPIDAIR_RESTARTED", "a7fd557c"),
+                ("SPIDAIR_RESTART_TO", "b8ce668d"),
+                ("SPIDAIR_RESTART_AGENT", "1"),
+                ("SPIDAIR_RESTART_REASON", "the reason of another session"),
+                ("SPIDAIR_RESTART_PREFLIGHT", "1.0"),
+                ("SPIDAIR_RESTART_DRAFT", "a draft of another session"),
+            ],
+        )
+        .await;
+    assert!(status.success(), "{stderr}");
+    let requests = env.model.requests();
+    let (output, is_error) = tool_result(&requests[1], "toolu_env_1");
+    assert!(!is_error, "{output}");
+    assert!(output.contains("end"), "the command ran: {output}");
+    assert!(
+        !output.contains("SPIDAIR_RESTART"),
+        "no restart variable reaches a child of the engine: {output}"
+    );
+    assert_eq!(
+        all_text(&requests[0]).matches("another session").count(),
+        0,
+        "the reason of another session is not the run's instructions"
+    );
+}
+
 /// The tool names offered in the first request.
 fn tool_names(request: &Value) -> Vec<String> {
     request["tools"]

@@ -114,8 +114,8 @@ struct Args {
     task: Option<String>,
     tasks: Option<Vec<Step>>,
     chain: Option<Vec<Step>>,
-    #[serde(rename = "async", default)]
-    background: bool,
+    #[serde(rename = "async")]
+    background: Option<bool>,
     cwd: Option<PathBuf>,
     model: Option<String>,
     unlisted_model: Option<String>,
@@ -465,7 +465,8 @@ impl SubagentTool {
         if modes.iter().filter(|m| **m).count() != 1 {
             return done_err(USAGE);
         }
-        let background = args.background;
+        // A reply returns at once unless `async` is false: its result arrives as a job message, as an async spawn's does.
+        let background = args.background.unwrap_or(matches!(args.action, Some(Action::Reply)));
         let mut plan = match self.plan(args, &ctx).await {
             Ok(plan) => plan,
             Err(outcome) => return outcome,
@@ -911,7 +912,7 @@ impl Tool for SubagentTool {
                 "Delegate work to subagents: separate spidair processes with their own context. Give one task, \
                  parallel tasks or a chain; async=true returns at once and the result arrives later as a message. \
                  Every spawn names its model and thinking level. action controls runs (list, status, reply, steer, \
-                 interrupt, stop); reply revives a finished run from its session.\n\nAgents:\n{}",
+                 interrupt, stop); reply revives a finished run from its session and returns at once unless async=false.\n\nAgents:\n{}",
                 self.agent_list(false)
             ),
             parameters: json!({
@@ -921,7 +922,7 @@ impl Tool for SubagentTool {
                     "task": {"type": "string", "description": "Task for a single run"},
                     "tasks": {"type": "array", "items": step, "description": "Tasks run in parallel"},
                     "chain": {"type": "array", "items": link, "description": "Steps run in order"},
-                    "async": {"type": "boolean", "default": false, "description": "Return at once; result arrives later"},
+                    "async": {"type": "boolean", "description": "Return at once; the result arrives later as a message. Default: true for reply, false otherwise"},
                     "cwd": {"type": "string", "description": "Working directory (default: the session's)"},
                     "model": model,
                     "unlisted_model": unlisted,
@@ -2426,7 +2427,7 @@ mod tests {
         assert!(text(&out).contains("asks: which one?"));
         let out = done(
             &tool,
-            json!({"action": "reply", "id": id, "message": "left"}),
+            json!({"action": "reply", "id": id, "message": "left", "async": false}),
             ctx(dir.path()),
         )
         .await;
@@ -2460,12 +2461,47 @@ mod tests {
         let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
         let out = done(
             &tool,
-            json!({"action": "reply", "id": id, "message": "again"}),
+            json!({"action": "reply", "id": id, "message": "again", "async": false}),
             ctx(dir.path()),
         )
         .await;
         assert!(!out.is_error, "{}", text(&out));
         assert!(text(&out).contains("done: again"), "{}", text(&out));
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_waiting_run_returns_at_once_and_its_result_arrives_as_a_job_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        let out = done(
+            &tool,
+            json!({"model": "a/m", "thinking": "off", "task": "ask"}),
+            ctx(dir.path()),
+        )
+        .await;
+        let id = waiting_id(&out);
+        // The revived child keeps working: the reply's call must return before the child ends.
+        let reply = json!({"action": "reply", "id": id, "message": "slow"});
+        let returned = tokio::time::timeout(
+            Duration::from_secs(1),
+            tool.execute("c1".into(), reply, ctx(dir.path())),
+        )
+        .await
+        .expect("the reply returned at once, not when the revived child ends")
+        .unwrap();
+        let ToolOutcome::Pending(job) = returned else {
+            panic!("expected Pending")
+        };
+        let mut rx = r.registry().subscribe();
+        let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        // Its result is the job's: it arrives when the run ends (here, when the operator interrupts it).
+        let out = done(&tool, json!({"action": "interrupt", "id": id}), ctx(dir.path())).await;
+        assert_eq!(text(&out), format!("Interrupted {id}."));
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+        r.stop_all().await;
     }
 
     /// The `action=list` text of a tool whose runner sits at spawn depth `depth`.
@@ -2677,7 +2713,7 @@ mod tests {
         assert!(refused.is_error, "{}", text(&refused));
 
         // The reply revives the lead with the new allocation: its report comes back.
-        let reply = json!({"action": "reply", "id": id, "message": "granted"});
+        let reply = json!({"action": "reply", "id": id, "message": "granted", "async": false});
         let resumed = done(&tool, reply, ctx(dir.path())).await;
         assert!(!resumed.is_error, "{}", text(&resumed));
         assert!(text(&resumed).contains("done: granted"), "{}", text(&resumed));
@@ -2816,10 +2852,14 @@ mod tests {
         let cancel = c.cancel.clone();
         let mut rx = r.registry().subscribe();
         let reply_id = id.clone();
-        let task =
-            tokio::spawn(
-                async move { done(&tool, json!({"action": "reply", "id": reply_id, "message": "slow"}), c).await },
-            );
+        let task = tokio::spawn(async move {
+            done(
+                &tool,
+                json!({"action": "reply", "id": reply_id, "message": "slow", "async": false}),
+                c,
+            )
+            .await
+        });
         let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
         cancel.cancel();
@@ -2835,7 +2875,7 @@ mod tests {
         let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
-            json!({"action": "reply", "id": id, "message": "again"}),
+            json!({"action": "reply", "id": id, "message": "again", "async": false}),
             ctx(dir.path()),
         )
         .await;
