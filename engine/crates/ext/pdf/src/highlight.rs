@@ -1,5 +1,6 @@
-//! Highlights of the PDF tab: a run of text lines of one page, picked with the keyboard (`V` anchors, `j`/`k` extend), with the
-//! references the agent gets (`p2.t14–t16`), the text they quote, and an optional note. The quoted text is the anchor: when
+//! Highlights of the PDF tab: text lines of one page, picked with the keyboard (`V` anchors, `j`/`k` extend) or with the mouse
+//! (a drag over the lines' boxes), with the references the agent gets (`p2.t14–t16`), the text they quote, and an optional
+//! note. The quoted text is the anchor: when
 //! the file changes, a highlight is found again by its quote ([`reanchor`]).
 //!
 //! Pages and lines are numbered from 1 in the references, as `TermPDF`'s layout pack numbers them: `p2` is the second page,
@@ -14,15 +15,15 @@ use spidair_pdf::wire::InkStroke;
 /// The most of a quote the agent gets, in characters; a longer one is cut with an ellipsis.
 pub const QUOTE_CHARS: usize = 300;
 
-/// One highlight: the lines `first..=last` (0-based) of page `page` (0-based), the text they quote and an optional note.
+/// One highlight: the lines of page `page` (0-based) that `lines` names (0-based, ascending), the text they quote and an
+/// optional note. The lines are a run when the keyboard picked them, or any set the mouse's drag covered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "HighlightFile")]
 pub struct Highlight {
     /// The page, from 0.
     pub page: usize,
-    /// The first line on the page, from 0.
-    pub first: usize,
-    /// The last line on the page, from 0 (equal to `first` for one line).
-    pub last: usize,
+    /// The lines on the page, from 0, ascending.
+    pub lines: Vec<usize>,
     /// The quoted text, lines joined by spaces.
     pub quote: String,
     /// The note, when one was made (empty until the note text is typed).
@@ -30,14 +31,62 @@ pub struct Highlight {
     pub note: Option<String>,
 }
 
-/// The reference of a line range: `p2.t14` for one line, `p2.t14–t16` for more (page first, then the lines).
-#[must_use]
-pub fn range_ref(page: usize, first: usize, last: usize) -> String {
-    if first == last {
-        format!("p{}.t{}", page + 1, first + 1)
-    } else {
-        format!("p{}.t{}–t{}", page + 1, first + 1, last + 1)
+/// A highlight as the sidecar wrote it: the keyboard's run as `first` and `last` (before mouse selections), or the `lines`.
+#[derive(Deserialize)]
+struct HighlightFile {
+    page: usize,
+    #[serde(default)]
+    first: Option<usize>,
+    #[serde(default)]
+    last: Option<usize>,
+    #[serde(default)]
+    lines: Option<Vec<usize>>,
+    quote: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+impl From<HighlightFile> for Highlight {
+    fn from(file: HighlightFile) -> Self {
+        let lines = match (file.lines, file.first, file.last) {
+            (Some(lines), _, _) => lines,
+            (None, Some(first), Some(last)) => (first..=last.max(first)).collect(),
+            (None, _, _) => Vec::new(),
+        };
+        Self {
+            page: file.page,
+            lines,
+            quote: file.quote,
+            note: file.note,
+        }
     }
+}
+
+/// The reference of a set of lines: `p2.t14` for one line, `p2.t14–t16` for a run, `p2.t2–t3, t5` for runs with gaps
+/// (page first, then the lines). Empty for no lines.
+#[must_use]
+pub fn lines_ref(page: usize, lines: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &line in lines {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == line => *last = line,
+            _ => runs.push((line, line)),
+        }
+    }
+    if runs.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = runs
+        .iter()
+        .map(|&(first, last)| {
+            if first == last {
+                format!("t{}", first + 1)
+            } else {
+                format!("t{}–t{}", first + 1, last + 1)
+            }
+        })
+        .collect();
+    format!("p{}.{}", page + 1, parts.join(", "))
 }
 
 /// The normalized form a quote and a line are compared in: words separated by one space, lower case.
@@ -46,11 +95,15 @@ pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// The quote of lines `first..=last` of `lines`, joined by spaces. Lines out of range are left out.
+/// The quote of the lines `picked` of `lines`, joined by spaces. Lines out of range are left out.
 #[must_use]
-pub fn quote(lines: &[String], first: usize, last: usize) -> String {
-    let end = last.saturating_add(1).min(lines.len());
-    lines.get(first..end).map_or_else(String::new, |part| part.join(" "))
+pub fn quote(lines: &[String], picked: &[usize]) -> String {
+    picked
+        .iter()
+        .filter_map(|&line| lines.get(line))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Finds `quote` in the page's `lines` again, as the (first, last) line indexes that hold it, `None` when it is not on the
@@ -79,7 +132,7 @@ pub fn reanchor(lines: &[String], quote: &str) -> Option<(usize, usize)> {
 /// `SyncTeX` source reference (`main.tex:212–218`) when the PDF has one; without it the bracket names only the PDF.
 #[must_use]
 pub fn ask_text(file: &str, highlight: &Highlight, source: Option<&str>) -> String {
-    let range = range_ref(highlight.page, highlight.first, highlight.last);
+    let range = lines_ref(highlight.page, &highlight.lines);
     let page = highlight.page + 1;
     let head = match source {
         Some(src) => format!("[{file} p{page} {range} → {src}]"),
@@ -131,9 +184,12 @@ pub fn load(pdf: &Path) -> Result<Notes, String> {
 pub fn save(pdf: &Path, notes: &Notes) -> Result<(), String> {
     let path = sidecar_path(pdf);
     let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = spidair_types::temp_beside(&path);
     fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -145,16 +201,30 @@ mod tests {
     }
 
     #[test]
-    fn a_range_names_its_page_and_its_lines_from_one() {
-        assert_eq!(range_ref(1, 13, 13), "p2.t14");
-        assert_eq!(range_ref(1, 13, 15), "p2.t14–t16");
+    fn a_reference_names_its_page_and_its_lines_from_one() {
+        assert_eq!(lines_ref(1, &[13]), "p2.t14");
+        assert_eq!(lines_ref(1, &[13, 14, 15]), "p2.t14–t16");
+        assert_eq!(lines_ref(1, &[1, 2, 4]), "p2.t2–t3, t5", "runs with a gap are listed");
+        assert_eq!(lines_ref(1, &[]), "");
     }
 
     #[test]
-    fn a_quote_joins_its_lines_and_ignores_lines_past_the_page() {
+    fn a_quote_joins_its_picked_lines_and_ignores_lines_past_the_page() {
         let page = lines(&["one", "two", "three"]);
-        assert_eq!(quote(&page, 1, 2), "two three");
-        assert_eq!(quote(&page, 1, 9), "two three");
+        assert_eq!(quote(&page, &[1, 2]), "two three");
+        assert_eq!(quote(&page, &[0, 2]), "one three", "a set need not be a run");
+        assert_eq!(quote(&page, &[1, 9]), "two");
+    }
+
+    #[test]
+    fn a_sidecar_from_before_mouse_selections_reads_its_first_and_last_line_as_lines() {
+        let old = r#"{"highlights":[{"page":1,"first":13,"last":15,"quote":"q"}]}"#;
+        let notes: Notes = serde_json::from_str(old).expect("the old sidecar reads");
+        assert_eq!(notes.highlights[0].lines, vec![13, 14, 15]);
+        assert_eq!(notes.highlights[0].quote, "q");
+        let new = r#"{"highlights":[{"page":0,"lines":[2,4],"quote":"q"}]}"#;
+        let notes: Notes = serde_json::from_str(new).expect("the new sidecar reads");
+        assert_eq!(notes.highlights[0].lines, vec![2, 4]);
     }
 
     #[test]
@@ -173,8 +243,7 @@ mod tests {
     fn the_text_the_agent_gets_names_the_pdf_page_range_and_source() {
         let h = Highlight {
             page: 1,
-            first: 13,
-            last: 15,
+            lines: vec![13, 14, 15],
             quote: "Energy per request falls".into(),
             note: None,
         };
@@ -192,8 +261,7 @@ mod tests {
     fn a_long_quote_is_cut_with_an_ellipsis() {
         let h = Highlight {
             page: 0,
-            first: 0,
-            last: 0,
+            lines: vec![0],
             quote: "x".repeat(QUOTE_CHARS + 5),
             note: None,
         };
@@ -210,8 +278,7 @@ mod tests {
         let notes = Notes {
             highlights: vec![Highlight {
                 page: 0,
-                first: 2,
-                last: 2,
+                lines: vec![2],
                 quote: "q".into(),
                 note: Some(String::new()),
             }],
@@ -233,5 +300,88 @@ mod tests {
         fs::write(sidecar_path(&pdf), "{ not json").expect("written");
         let err = load(&pdf).expect_err("a broken sidecar is refused");
         assert!(err.contains("thesis.pdf.notes.json"), "{err}");
+    }
+
+    /// One saver of `concurrent_saves`: 50 saves of one highlight each, from writer `i`.
+    fn save_rounds(
+        save_notes: fn(&Path, &Notes, &std::sync::Barrier) -> Result<(), String>,
+        pdf: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> Result<(), String> {
+        let mut first = Ok(());
+        for round in 0..50 {
+            barrier.wait();
+            let notes = Notes {
+                highlights: vec![Highlight {
+                    page: i,
+                    lines: vec![round],
+                    quote: format!("writer {i} round {round}"),
+                    note: None,
+                }],
+                ..Notes::default()
+            };
+            let saved = save_notes(pdf, &notes, seam);
+            if first.is_ok() {
+                first = saved;
+            }
+        }
+        first
+    }
+
+    /// Four threads save their notes to one PDF at once, 50 rounds each (all four in step), with `save_notes` as the saver. The
+    /// saver's `seam` is a barrier of the four threads, for a saver that pauses between its write and its rename. Returns the
+    /// first save that failed, or the error of the sidecar left behind.
+    fn concurrent_saves(
+        save_notes: fn(&Path, &Notes, &std::sync::Barrier) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("thesis.pdf");
+        fs::write(&pdf, b"%PDF").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut writers = Vec::new();
+        for i in 0..4 {
+            let (pdf, barrier, seam) = (pdf.clone(), barrier.clone(), seam.clone());
+            writers.push(std::thread::spawn(move || {
+                save_rounds(save_notes, &pdf, i, &barrier, &seam)
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap()?;
+        }
+        let loaded = load(&pdf)?;
+        assert_eq!(loaded.highlights.len(), 1, "one set of notes, not a mix");
+        Ok(())
+    }
+
+    /// `save` for `concurrent_saves`: the real code has no pause, so the seam is not waited on.
+    fn save_without_seam(pdf: &Path, notes: &Notes, _seam: &std::sync::Barrier) -> Result<(), String> {
+        save(pdf, notes)
+    }
+
+    /// Four savers of one PDF's notes at once: every save succeeds, and the sidecar reads back whole.
+    #[test]
+    fn concurrent_saves_of_one_pdf_all_succeed_and_leave_one_whole_file() {
+        assert_eq!(concurrent_saves(save_without_seam), Ok(()));
+    }
+
+    /// The fixed temp name `json.tmp` (every saver renames the file another one wrote) is found by the same race. The saver
+    /// pauses between its write and its rename (the seam), so all four write before any renames.
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_fixed_temp_name_of_the_notes_is_found_by_the_race() {
+        fn fixed_name_save(pdf: &Path, notes: &Notes, seam: &std::sync::Barrier) -> Result<(), String> {
+            let path = sidecar_path(pdf);
+            let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("json.tmp");
+            let written = fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+            seam.wait();
+            written?;
+            fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        }
+        let found = concurrent_saves(fixed_name_save);
+        assert_eq!(found, Ok(()), "the race found the fixed temp name");
     }
 }

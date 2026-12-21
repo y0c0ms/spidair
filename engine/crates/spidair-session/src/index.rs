@@ -681,6 +681,93 @@ mod tests {
         assert_eq!(saved.covered, 0);
     }
 
+    /// 50 saves of one session's index from one thread (see `concurrent_index_saves_of_one_session_all_succeed`).
+    fn save_rounds(path: &Path, header: &SessionHeader, barrier: &std::sync::Barrier) -> std::io::Result<()> {
+        let mut first = Ok(());
+        for _ in 0..50 {
+            barrier.wait();
+            let saved = save(path, header, &[], 0, 0, 0);
+            if first.is_ok() {
+                first = saved;
+            }
+        }
+        first
+    }
+
+    /// 50 writes of the index file by the fixed-name shape from writer `i`, each renamed over the index. The shape pauses at
+    /// `seam` between its write and its rename, so the four writers all write before any renames.
+    fn fixed_temp_saves(
+        path: &Path,
+        i: usize,
+        barrier: &std::sync::Barrier,
+        seam: &std::sync::Barrier,
+    ) -> std::io::Result<()> {
+        let target = index_path(path);
+        let mut tmp = target.clone().into_os_string();
+        tmp.push(".tmp");
+        let mut first = Ok(());
+        for round in 0..50 {
+            barrier.wait();
+            let written = fs::write(&tmp, format!("writer {i} round {round}"));
+            seam.wait();
+            let saved = written.and_then(|()| replace_file(Path::new(&tmp), &target));
+            if first.is_ok() {
+                first = saved;
+            }
+        }
+        first
+    }
+
+    /// Four threads save the index of one session at once, 50 times each. Every save must succeed: a temp name that two
+    /// saves share lets one rename move the other's file away, and the second save then fails.
+    #[test]
+    fn concurrent_index_saves_of_one_session_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
+        let header: SessionHeader = serde_json::from_value(json!({
+            "type": "session", "id": "s1", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/work"
+        }))
+        .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut savers = Vec::new();
+        for _ in 0..4 {
+            let (path, header, barrier) = (path.clone(), header.clone(), barrier.clone());
+            savers.push(std::thread::spawn(move || save_rounds(&path, &header, &barrier)));
+        }
+        for saver in savers {
+            saver.join().unwrap().expect("every save succeeds");
+        }
+        let saved: IndexFile = serde_json::from_slice(&fs::read(index_path(&path)).unwrap()).unwrap();
+        assert_eq!(saved.covered, 0);
+    }
+
+    /// The fixed temp name of the index (one name for every saver) is found by the same race: a save fails when another
+    /// saver renamed the temp file it was about to rename.
+    #[test]
+    #[should_panic(expected = "the race found the fixed temp name")]
+    fn the_fixed_temp_name_of_the_index_is_found_by_the_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        File::create(&path).unwrap().set_len(INDEX_MIN_BYTES).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let seam = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut savers = Vec::new();
+        for i in 0..4 {
+            let (path, barrier, seam) = (path.clone(), barrier.clone(), seam.clone());
+            savers.push(std::thread::spawn(move || fixed_temp_saves(&path, i, &barrier, &seam)));
+        }
+        let failures = savers
+            .into_iter()
+            .map(|s| s.join().unwrap())
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(
+            failures, 0,
+            "the race found the fixed temp name: {failures} saves failed"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn an_index_another_handle_holds_open_is_still_replaced() {
