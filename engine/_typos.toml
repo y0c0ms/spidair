@@ -4,3 +4,5 @@ extend-exclude = ["Cargo.lock", "target", "vendor/**", "mutants.out*", "tools/sc
 [default.extend-words]
 ratatui = "ratatui"
 FO = "FO"  # tasklist's output-format switch (/FO CSV), in the Windows process lookup
+formant = "formant"  # a vowel formant (the synthetic speech of the voice rig, synth.rs; not a typo of "format")
+Formant = "Formant"

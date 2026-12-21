@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/side_collapse.rs
+assertion_line: 658
 expression: rail
 ---
                                              ║«

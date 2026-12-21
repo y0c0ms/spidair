@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/app.rs
+assertion_line: 147
 expression: "screen(&mut app, 50, 20)"
 ---
                                               ░║«

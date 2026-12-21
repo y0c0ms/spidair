@@ -32,6 +32,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::diagram::{self, Diagram, DiagramStore, Kind};
 use super::settings::PanelSettings;
+use super::zoom::{self, ZoomChange};
 use crate::theme::{Theme, Token};
 
 /// Columns the border takes (one on each side).
@@ -117,39 +118,73 @@ pub struct Stats {
     pub hits: u32,
 }
 
+/// The bytes of rendered diagrams the cache keeps (their rows and titles). Past this, the least recently used rendered
+/// diagram is dropped; its source is kept, so it renders again when it is read. A session's diagrams are small, but a
+/// long one with many fences grew this map without end before (2026-12-20 audit, finding 8).
+const RENDERED_BUDGET: usize = 8 * 1024 * 1024;
+
 struct Entry {
     source: String,
+    /// The rendered diagram: `None` when the source does not render, or when the cache dropped it (see `DiagramCache`).
     diagram: Option<Diagram>,
-    /// Why `source` did not render (set exactly when `diagram` is `None`).
+    /// Why `source` did not render (set exactly when the source does not render).
     error: Option<String>,
     stats: Stats,
+    /// The cache's clock at the last lookup of the entry: the least recently used rendered diagram is dropped first.
+    used: u64,
 }
 
-/// Rendered diagrams by id. A source whose render fails is cached as `None`, so it is not tried again either.
-#[derive(Default)]
+/// Rendered diagrams by id. A source whose render fails is cached as a failure, so it is not tried again either.
 struct DiagramCache {
     entries: HashMap<DiagramId, Entry>,
     /// Ids whose source rendered successfully for the first time, not yet taken by [`take_new`].
     new: Vec<DiagramId>,
+    /// Bytes of rendered diagrams to keep; [`RENDERED_BUDGET`] outside the tests.
+    budget: usize,
+    /// Counts the lookups; an entry's `used` is its last value.
+    clock: u64,
+}
+
+impl Default for DiagramCache {
+    fn default() -> Self {
+        Self::with_budget(RENDERED_BUDGET)
+    }
 }
 
 impl DiagramCache {
+    fn with_budget(budget: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            new: Vec::new(),
+            budget,
+            clock: 0,
+        }
+    }
+
+    fn tick_clock(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
     /// The id of `source`, rendering it on the first lookup. A successful render queues the id for [`take_new`];
     /// a failed one does not.
     fn touch(&mut self, source: &str) -> DiagramId {
         let id = id_of(source);
+        let used = self.tick_clock();
         let cached = self.entries.get(&id).is_some_and(|e| e.source == source);
         if cached {
             if let Some(e) = self.entries.get_mut(&id) {
                 e.stats.hits += 1;
+                e.used = used;
             }
         } else {
             // A new source, or a hash collision with another one: render this one.
-            let entry = fresh(source);
+            let entry = fresh(source, used);
             if entry.diagram.is_some() {
                 self.new.push(id);
             }
             self.entries.insert(id, entry);
+            self.enforce_budget(id);
         }
         id
     }
@@ -157,22 +192,79 @@ impl DiagramCache {
     /// The id and diagram of `source`, rendering it on the first lookup. `None` when it does not render.
     fn lookup(&mut self, source: &str) -> Option<(DiagramId, Diagram)> {
         let id = self.touch(source);
-        let diagram = self.entries[&id].diagram.clone()?;
+        let diagram = self.rendered(id)?;
         Some((id, diagram))
     }
 
     /// The diagram of `id`; a source that does not render gives the panel's error view of it.
-    fn get(&self, id: DiagramId) -> Option<Diagram> {
+    fn get(&mut self, id: DiagramId) -> Option<Diagram> {
         let e = self.entries.get(&id)?;
-        e.diagram.clone().or_else(|| e.error.as_deref().map(diagram::failure))
+        if let Some(reason) = e.error.as_deref() {
+            return Some(diagram::failure(reason));
+        }
+        self.rendered(id)
+    }
+
+    /// The rendered diagram of a source that renders, rendering it again when the budget dropped it.
+    fn rendered(&mut self, id: DiagramId) -> Option<Diagram> {
+        let used = self.tick_clock();
+        let e = self.entries.get_mut(&id)?;
+        e.used = used;
+        if e.diagram.is_none() && e.error.is_none() {
+            e.diagram = diagram::render(&e.source);
+            if e.diagram.is_none() {
+                e.error = Some(diagram::error(&e.source));
+            }
+            if e.diagram.is_some() {
+                self.enforce_budget(id);
+            }
+        }
+        self.entries.get(&id)?.diagram.clone()
+    }
+
+    /// Drops the least recently used rendered diagrams, but not `keep`, until the rendered bytes fit the budget.
+    fn enforce_budget(&mut self, keep: DiagramId) {
+        loop {
+            let total: usize = self
+                .entries
+                .values()
+                .filter_map(|e| e.diagram.as_ref())
+                .map(diagram_bytes)
+                .sum();
+            if total <= self.budget {
+                return;
+            }
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(id, e)| **id != keep && e.diagram.is_some())
+                .min_by_key(|(_, e)| e.used)
+                .map(|(id, _)| *id);
+            let Some(victim) = victim else {
+                return;
+            };
+            if let Some(e) = self.entries.get_mut(&victim) {
+                e.diagram = None;
+            }
+        }
     }
 
     fn stats(&self, id: DiagramId) -> Option<Stats> {
         self.entries.get(&id).map(|e| e.stats)
     }
+
+    /// The source the diagram `id` was rendered from.
+    fn source(&self, id: DiagramId) -> Option<String> {
+        self.entries.get(&id).map(|e| e.source.clone())
+    }
 }
 
-fn fresh(source: &str) -> Entry {
+/// The bytes a rendered diagram keeps: its title and its rows.
+fn diagram_bytes(d: &Diagram) -> usize {
+    d.title.len() + d.lines.iter().map(String::len).sum::<usize>()
+}
+
+fn fresh(source: &str, used: u64) -> Entry {
     let diagram = diagram::render(source);
     let error = diagram.is_none().then(|| diagram::error(source));
     Entry {
@@ -180,6 +272,7 @@ fn fresh(source: &str) -> Entry {
         diagram,
         error,
         stats: Stats { renders: 1, hits: 0 },
+        used,
     }
 }
 
@@ -241,6 +334,8 @@ pub struct Viewer {
     scrolls: Vec<usize>,
     /// Columns scrolled off the left of each diagram, same order as `ids`: each keeps its own position.
     hscrolls: Vec<usize>,
+    /// The zoom level of each diagram (an index into [`zoom::STEPS`]), same order as `ids`: each keeps its own level.
+    zooms: Vec<usize>,
     /// Rows the last render showed.
     height: usize,
     /// Columns the last render showed.
@@ -258,6 +353,7 @@ impl Viewer {
             current: 0,
             scrolls: Vec::new(),
             hscrolls: Vec::new(),
+            zooms: Vec::new(),
             height: 0,
             cols: 0,
         }
@@ -305,6 +401,32 @@ impl Viewer {
         (at > 0, at < self.max_hscroll())
     }
 
+    /// The zoom level of the shown diagram, as an index into [`zoom::STEPS`].
+    pub fn zoom_step(&self) -> usize {
+        self.zooms.get(self.current).copied().unwrap_or(zoom::DEFAULT_STEP)
+    }
+
+    /// Zooms the shown diagram by `change`: its chart is laid out again at the new level (see
+    /// [`diagram::render_zoomed`]). False when the level does not change, or the chart does not render at it.
+    pub fn zoom(&mut self, change: ZoomChange) -> bool {
+        let (Some(id), Some(&step)) = (self.current_id(), self.zooms.get(self.current)) else {
+            return false;
+        };
+        let next = zoom::next(step, change);
+        if next == step {
+            return false;
+        }
+        let Some(source) = with_cache(|cache| cache.source(id)) else {
+            return false;
+        };
+        let Some(d) = diagram::render_zoomed(&source, zoom::percent(next)) else {
+            return false;
+        };
+        self.store.replace_current(d);
+        self.zooms[self.current] = next;
+        true
+    }
+
     /// Opens the viewer on diagram `id`, from the cache. A diagram opened before is shown again without a second
     /// entry, at the scroll it was left at; a new one starts at row 0, column 0. Unknown ids do nothing.
     pub fn show(&mut self, id: DiagramId) {
@@ -315,6 +437,7 @@ impl Viewer {
             self.ids.push(id);
             self.scrolls.push(0);
             self.hscrolls.push(0);
+            self.zooms.push(zoom::DEFAULT_STEP);
             self.current = self.ids.len() - 1;
         } else {
             return;
@@ -518,4 +641,37 @@ fn slice_cols(row: &str, start: usize, width: usize) -> String {
         col = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(n: usize) -> String {
+        format!("flowchart LR\n  A{n}[node {n}] --> B{n}[node {n} end]")
+    }
+
+    /// The rendered diagrams stay inside the budget: the least recently used are dropped, and a dropped one renders
+    /// again, the same, when it is read.
+    #[test]
+    fn rendered_diagrams_stay_inside_the_budget_and_render_again_when_read() {
+        let mut cache = DiagramCache::with_budget(600);
+        let sources: Vec<String> = (0..12).map(flow).collect();
+        let ids: Vec<DiagramId> = sources
+            .iter()
+            .map(|source| cache.lookup(source).expect("a flowchart renders").0)
+            .collect();
+        let kept: usize = cache
+            .entries
+            .values()
+            .filter_map(|e| e.diagram.as_ref())
+            .map(diagram_bytes)
+            .sum();
+        assert!(kept <= 600, "{kept} bytes of rendered diagrams kept");
+        assert!(cache.entries.values().any(|e| e.diagram.is_none()), "some were dropped");
+        let again = cache.get(ids[0]).expect("a dropped diagram renders again");
+        let expected = diagram::render(&sources[0]).expect("renders");
+        assert_eq!(again.lines, expected.lines);
+        assert_eq!(again.title, expected.title);
+    }
 }

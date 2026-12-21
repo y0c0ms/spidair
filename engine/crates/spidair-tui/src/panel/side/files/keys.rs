@@ -47,8 +47,8 @@ impl FilesView {
             KeyCode::Char('j') if plain => self.move_by(1),
             KeyCode::Char('g') if plain => self.select_row(0),
             KeyCode::Char('G') if plain => self.select_row(self.seen().saturating_sub(1)),
-            KeyCode::Enter => return self.open(),
-            KeyCode::Right | KeyCode::Char('l') if plain => return self.open(),
+            KeyCode::Enter => return self.open() || self.open_pending,
+            KeyCode::Right | KeyCode::Char('l') if plain => return self.open() || self.open_pending,
             KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') if plain => {
                 self.up_or_collapse();
             }
