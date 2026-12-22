@@ -190,9 +190,12 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ReplyRun { .. }
         | AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
-        | AppCommand::InboxSeen(_)
-        | AppCommand::ReplyThread { .. }
+        | AppCommand::StartQueued
         | AppCommand::OpenSettingsTab
+        | AppCommand::McpData
+        | AppCommand::McpSetEnabled { .. }
+        | AppCommand::McpReconnect(_)
+        | AppCommand::McpSignIn(_)
         | AppCommand::OpenEditView { .. } => notify(ui, "the demo does not have this command yet"),
     }
     true

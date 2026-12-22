@@ -35,6 +35,89 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
 #[cfg(windows)]
 pub use win::pid_alive;
 
+/// Reads the environment variable `key` and removes it from this process's environment, so the children this process
+/// starts do not inherit it. Call it at the start of `main`, before any thread exists: removing a variable races with
+/// another thread's read of the environment.
+#[expect(
+    unsafe_code,
+    reason = "remove_var is unsafe in edition 2024; the caller calls this before any thread starts (see the doc)"
+)]
+pub fn take_env(key: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(key);
+    if value.is_some() {
+        // SAFETY: the caller is the single-threaded start of the process (see the doc above).
+        unsafe { std::env::remove_var(key) };
+    }
+    value
+}
+
+/// Reads every variable whose name starts with `prefix` and removes it from this process's environment (see
+/// [`take_env`]): the children this process starts do not inherit them. Names that are not Unicode are left alone. Call
+/// it at the start of `main`, before any thread exists.
+pub fn take_env_prefix(prefix: &str) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    // `vars_os` iterates a snapshot of the environment, so removing a variable in the loop does not skip any.
+    let mut taken = Vec::new();
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str().filter(|name| name.starts_with(prefix)) else {
+            continue;
+        };
+        let name = name.to_owned();
+        if let Some(value) = take_env(&name) {
+            taken.push((key, value));
+        }
+    }
+    taken
+}
+
+/// The names of this process's threads (`None` where they are not listed): Linux reads `/proc/self/task`. Used for the
+/// hand-over's log, so a report can say which threads an engine left running.
+#[cfg(target_os = "linux")]
+pub fn thread_names() -> Option<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir("/proc/self/task")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// The names of this process's threads (`None` where they are not listed).
+#[cfg(not(target_os = "linux"))]
+pub fn thread_names() -> Option<Vec<String>> {
+    None
+}
+
+/// Keeps this process running through the console's control events (Ctrl+C, Ctrl+Break, close, logoff, shutdown) while the
+/// guard lives. The console still delivers each event to every process on it, so a child this process started gets it
+/// and handles it as usual; only this process ignores it. Used by the Windows launcher, which waits for its engine.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ConsoleEventHold;
+
+#[cfg(windows)]
+impl ConsoleEventHold {
+    /// Takes the hold. Errors when the process has no console to take it on.
+    ///
+    /// # Errors
+    /// `SetConsoleCtrlHandler` fails.
+    pub fn take() -> std::io::Result<Self> {
+        win::set_console_event_hold(true)?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleEventHold {
+    fn drop(&mut self) {
+        let _ = win::set_console_event_hold(false);
+    }
+}
+
 /// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
 /// on Linux, `ps` on other Unix. Call it while `pid` lives: a process whose parent has exited is no longer found through
 /// it. On Windows it is `pid` alone, since [`kill`] reaches the live tree there with `taskkill /T`.
@@ -137,6 +220,44 @@ pub fn kill(_pids: &[u32]) {}
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    /// The variables of a prefix are taken out of this process (and returned with their values), the others stay, and a
+    /// child started after the take sees none of them. The names carry this test's process id, so no other test reads them.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "a test sets variables of its own, under names no other test reads"
+    )]
+    fn take_env_prefix_removes_the_prefixed_variables_and_no_child_sees_them() {
+        let prefix = format!("SPIDAIR_TAKE_TEST_{}_", std::process::id());
+        let other = format!("SPIDAIR_TAKE_OTHER_{}", std::process::id());
+        // SAFETY: no other test of this binary reads or sets these names.
+        unsafe {
+            std::env::set_var(format!("{prefix}ONE"), "1");
+            std::env::set_var(format!("{prefix}TWO"), "2");
+            std::env::set_var(&other, "kept");
+        }
+        let mut taken = take_env_prefix(&prefix);
+        taken.sort();
+        assert_eq!(
+            taken,
+            vec![
+                (format!("{prefix}ONE").into(), "1".into()),
+                (format!("{prefix}TWO").into(), "2".into()),
+            ]
+        );
+        assert!(
+            std::env::var_os(format!("{prefix}ONE")).is_none(),
+            "removed from this process"
+        );
+        assert_eq!(std::env::var(&other).as_deref(), Ok("kept"), "another name is kept");
+        let child = std::process::Command::new("sh").args(["-c", "env"]).output().unwrap();
+        let env = String::from_utf8_lossy(&child.stdout);
+        assert!(!env.contains(&prefix), "a child sees none of them: {env}");
+        assert!(env.contains(&other), "a child keeps the other name");
+        assert!(take_env_prefix(&prefix).is_empty(), "taken once: nothing is left");
+    }
 
     /// Whether `pid` is a live process (a zombie has ended, so it does not count).
     #[cfg(target_os = "linux")]

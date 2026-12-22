@@ -7,7 +7,7 @@
 //!
 //! No provider is available in a test, so the session is made to exist with the Anthropic mock (one finished turn) and
 //! everything after that is raw bytes: `/edit`, clicks, drags and keys, as the operator does them.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -60,6 +60,11 @@ fn row_cells(screen: &str, row: u16) -> Vec<char> {
         .collect()
 }
 
+/// The divider's glyph: the double line of the rounded tier or the heavy line of the unicode tiers (see the glyph tiers).
+fn is_divider(c: char) -> bool {
+    matches!(c, '║' | '┃')
+}
+
 /// `(row, column)` of the side column's divider: the header row it draws is the first row with exactly one `║`.
 pub(crate) fn divider(screen: &str) -> (u16, u16) {
     // The divider is a vertical line: the column holding `║` on the most rows. Counting per line breaks once the main
@@ -68,7 +73,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
     let mut per_column: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for line in &lines {
         for (column, c) in line.iter().enumerate() {
-            if *c == '║' {
+            if is_divider(*c) {
                 *per_column.entry(column).or_default() += 1;
             }
         }
@@ -85,7 +90,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
         );
     let row = lines
         .iter()
-        .position(|line| line.get(column) == Some(&'║'))
+        .position(|line| line.get(column).is_some_and(|c| is_divider(*c)))
         .expect("the divider's first row");
     (
         u16::try_from(row).expect("a row"),
@@ -94,7 +99,7 @@ pub(crate) fn divider(screen: &str) -> (u16, u16) {
 }
 
 /// `(column, row)` of the first screen cell holding `glyph`.
-fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
+pub(crate) fn glyph_cell(screen: &str, glyph: &str) -> Option<(u16, u16)> {
     for (row, line) in screen.lines().enumerate() {
         if let Some(byte) = line.find(glyph) {
             let column = line[..byte].chars().count();
@@ -157,7 +162,7 @@ fn right_of(screen: &str, column: u16) -> String {
         .join("\n")
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args([
             "-c",
@@ -178,7 +183,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 }
 
 /// The Browser tab is opt-in (`panel.browserTab`, off by default): these tests click it, so the agent dir turns it on.
-fn browser_tab_on(h: &Harness) {
+pub(crate) fn browser_tab_on(h: &Harness) {
     let settings =
         serde_json::json!({"defaultProvider": "anthropic", "defaultModel": MODEL, "panel": {"browserTab": true}});
     std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
@@ -215,6 +220,7 @@ pub(crate) fn session_at(cols: Option<u16>) -> (Harness, Term) {
     (h, term)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_files_tab_takes_the_keys_and_the_search_row_gets_them() {
     let (_h, mut term) = session();
@@ -254,6 +260,7 @@ fn a_click_on_the_files_tab_takes_the_keys_and_the_search_row_gets_them() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     let (_h, mut term) = session_at(Some(200));
@@ -287,6 +294,7 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_a_file_open() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     let (_h, mut term) = session_at(Some(200));
@@ -323,6 +331,7 @@ fn a_click_on_the_browser_tab_takes_the_keys_with_no_file_open() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_rail_expand_button_opens_the_column_on_the_current_tab() {
     // A first start with nothing to show: the saved layout puts the panel on its icon rail (see `rail_prefs`), so the
@@ -367,6 +376,7 @@ fn the_rail_expand_button_opens_the_column_on_the_current_tab() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
     let (_h, mut term) = session();
@@ -394,9 +404,8 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
             })
             .unwrap_or_else(|| panic!("the pane's rule stops at the new divider {after}:\n{}", ruler(&screen)));
         let cells = row_cells(&screen, rule_row);
-        assert_eq!(
-            cells[usize::from(after)],
-            '║',
+        assert!(
+            is_divider(cells[usize::from(after)]),
             "the divider is at {after}:\n{}",
             ruler(&screen)
         );
@@ -411,7 +420,7 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
         let title = row_cells(&screen, rule_row - 1);
         let status_end = title
             .iter()
-            .position(|c| *c == '║')
+            .position(|c| is_divider(*c))
             .expect("the divider on the title row");
         let text: String = title[..status_end].iter().collect();
         assert!(
@@ -440,6 +449,7 @@ fn a_divider_drag_leaves_the_edit_pane_left_of_the_new_divider_at_two_widths() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_divider_drag_resizes_the_files_view() {
     let (_h, mut term) = session();
@@ -482,6 +492,7 @@ fn a_divider_drag_resizes_the_files_view() {
     term.quit();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rail_icon_opens_the_column_and_the_divider_then_resizes_that_view() {
     // A first start with nothing to show: the panel is on its icon rail. Clicking the Browser icon opens the column on

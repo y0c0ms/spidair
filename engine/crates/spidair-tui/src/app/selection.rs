@@ -25,7 +25,7 @@ use crate::panel::tabs;
 use crate::widgets::Level;
 
 /// Box-drawing characters of the rules and frames a table or a divider is drawn with.
-const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═║";
+const FRAME_CHARS: &str = "─┌┐└┘├┤┬┴┼═┃";
 
 /// Which pane a selection lies in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

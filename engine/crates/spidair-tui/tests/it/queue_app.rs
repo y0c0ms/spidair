@@ -174,10 +174,10 @@ fn row_text(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-/// The side panel's divider: the first column of the divider (`║`) in the top row.
+/// The side panel's divider: the first column of the divider (`┃`) in the top row.
 fn divider_x(buf: &Buffer) -> u16 {
     (0..buf.area.width)
-        .find(|&x| buf[(x, 0)].symbol() == "║")
+        .find(|&x| buf[(x, 0)].symbol() == "┃")
         .unwrap_or_else(|| panic!("the side panel divider"))
 }
 

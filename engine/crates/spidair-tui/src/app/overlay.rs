@@ -12,6 +12,7 @@ use ratatui::style::Color;
 
 use crate::component::Component;
 use crate::overlay::{Overlay, Panel, PanelOutcome};
+use crate::prompt_frame::icons::Glyphs;
 use crate::theme::Theme;
 
 /// The time between two redraws of the open fade.
@@ -113,6 +114,22 @@ impl App {
         self.resume_requests();
     }
 
+    /// The host's answer to the `/mcp` panel: its rows and the notice of its last action. Other panels (or no panel)
+    /// ignore it.
+    pub(super) fn set_mcp(&mut self, data: crate::overlay::mcp::McpData) {
+        if let Some(Overlay::Mcp(panel)) = self.overlay.as_mut() {
+            panel.set_data(data);
+            self.dirty = true;
+        }
+    }
+
+    /// The host's answer to a `/import-providers` step: the open panel takes it. Other panels ignore it.
+    pub(super) fn set_import(&mut self, update: crate::overlay::import::ImportUpdate) {
+        if let Some(Overlay::Import(panel)) = self.overlay.as_mut() {
+            panel.update(update);
+        }
+    }
+
     /// The tab of the open `/resume` panel; `None` when another panel (or none) is open. For tests.
     #[doc(hidden)]
     #[must_use]
@@ -177,10 +194,12 @@ impl App {
 
     /// Paints the open overlay over `area` (the whole frame) and says whether one was open. The overlay is passed on
     /// its own so the caller can hold the theme and the buffer. `fade` is the open fade's step: the surface is blended
-    /// from the chat colour. No drop shadow: a terminal can only darken whole cells, which reads as a bar, not a shadow.
+    /// from the chat colour. `glyphs` is the prompt's set (the overlay's edge bar). No drop shadow: a terminal can only
+    /// darken whole cells, which reads as a bar, not a shadow.
     pub(super) fn paint_overlay(
         overlay: &mut Option<Overlay>,
         fade: u8,
+        glyphs: &Glyphs,
         area: Rect,
         buf: &mut Buffer,
         theme: &Theme,
@@ -192,7 +211,7 @@ impl App {
         let rect = crate::overlay::frame_rect(overlay, area);
         let chat = chat_colour(buf, rect.x, rect.y);
         let surface = surface.map(|s| fade_surface(chat, s, fade));
-        crate::overlay::draw(overlay, area, buf, theme, surface);
+        crate::overlay::draw(overlay, area, buf, theme, surface, glyphs);
         true
     }
 

@@ -275,7 +275,7 @@ fn shows_title_version_and_hotkeys() {
         assert!(s.contains("s p i d a i r"), "title missing:\n{s}");
         assert!(s.contains(&format!("v{}", data.info.version)), "version missing:\n{s}");
         assert!(s.contains("/hotkeys"), "hotkeys missing:\n{s}");
-        assert!(s.contains("ctrl+p model"), "ctrl+p hint missing:\n{s}");
+        assert!(s.contains("ctrl+l model"), "ctrl+l hint missing:\n{s}");
         assert!(s.contains("esc interrupt"), "esc hint missing:\n{s}");
     }
 }

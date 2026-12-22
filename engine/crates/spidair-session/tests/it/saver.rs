@@ -194,6 +194,65 @@ async fn saved_is_answered_once_the_events_queued_before_it_are_written() {
     saver.finish().await.unwrap();
 }
 
+/// A refused new prompt and its response are dropped: the context of the session and of a resumed one leave them out. The
+/// file keeps the entries, and the next prompt is written after them as the leaf.
+#[tokio::test]
+async fn a_dropped_refused_prompt_is_out_of_the_context_and_out_of_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let shared = Arc::new(Mutex::new(session));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(shared.clone()));
+    tx.send(user("earlier")).unwrap();
+    tx.send(assistant("earlier answer")).unwrap();
+    tx.send(user("refused prompt")).unwrap();
+    tx.send(assistant("refused answer")).unwrap();
+    tx.send(AgentEvent::SessionDrop { first: 2 }).unwrap();
+    tx.send(user("edited prompt")).unwrap();
+    saver.finish().await.unwrap();
+
+    let path = files(dir.path()).remove(0);
+    let texts = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect()
+    };
+    let live = shared.lock().unwrap().build_context().unwrap();
+    assert_eq!(texts(&live.messages), ["earlier", "edited prompt"], "the live context");
+    let resumed = Session::open(&path).unwrap().build_context().unwrap();
+    assert_eq!(
+        texts(&resumed.messages),
+        ["earlier", "edited prompt"],
+        "a resumed context"
+    );
+    assert_eq!(
+        kinds(&path).iter().filter(|k| *k == "message").count(),
+        5,
+        "the file keeps the refused entries"
+    );
+}
+
+#[tokio::test]
+async fn a_drop_of_entries_that_are_not_whole_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let saver = Saver::start(rx, Some(Arc::new(Mutex::new(session))));
+    tx.send(user("only")).unwrap();
+    tx.send(AgentEvent::SessionDrop { first: 4 }).unwrap();
+    saver.finish().await.unwrap();
+
+    assert_eq!(
+        kinds(&files(dir.path()).remove(0)),
+        ["message"],
+        "no drop is written past the context"
+    );
+}
+
 #[tokio::test]
 async fn a_custom_message_is_written_as_a_custom_message_entry() {
     let dir = tempfile::tempdir().unwrap();

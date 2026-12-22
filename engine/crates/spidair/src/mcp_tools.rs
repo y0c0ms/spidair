@@ -115,11 +115,13 @@ pub fn own_bundles(path: &Path, cache_dir: &Path, auth_dir: &Path) -> Vec<McpBun
 }
 
 /// The tools of the bundles, loaded with `refresh = false`, so a server starts only when its cache is missing or
-/// stale. The bundles load concurrently; a bundle that fails is a startup notice.
+/// stale. The bundles load concurrently; a bundle that fails is a startup notice. A disabled server is skipped: it
+/// starts nothing and offers no tool.
 pub async fn load_all(list: &[McpBundle]) -> Vec<Arc<dyn Tool>> {
     // A stale cache costs one server start per bundle, so they start together.
     let tasks: Vec<_> = list
         .iter()
+        .filter(|bundle| bundle.server().enabled())
         .cloned()
         .map(|bundle| tokio::spawn(async move { (bundle.name().to_owned(), bundle.load(false).await) }))
         .collect();

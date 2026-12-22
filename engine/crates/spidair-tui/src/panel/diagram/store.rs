@@ -42,6 +42,13 @@ impl DiagramStore {
         }
     }
 
+    /// Replaces the current diagram with `d` (the same diagram at another zoom level).
+    pub fn replace_current(&mut self, d: Diagram) {
+        if let Some(slot) = self.diagrams.get_mut(self.current) {
+            *slot = d;
+        }
+    }
+
     /// Remove the current diagram; the one before it becomes current (the first one when it was first).
     pub fn close(&mut self) {
         if self.current < self.diagrams.len() {

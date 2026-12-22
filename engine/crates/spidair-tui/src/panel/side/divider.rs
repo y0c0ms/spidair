@@ -12,12 +12,12 @@ use crate::theme::{Theme, Token};
 /// The columns the divider takes: the panel's left columns (a press or drag on either one grabs it).
 pub(crate) const DIVIDER_COLS: u16 = 2;
 
-/// The glyphs of the divider's columns, left and right: a double line (`║`) in the left one and a blank in the right
+/// The glyphs of the divider's columns, left and right: a heavy line (`┃`) in the left one and a blank in the right
 /// one. Both columns stay grab zones. Ascii: a bar and a blank.
 fn divider_glyphs(icons: IconMode) -> [&'static str; 2] {
     match icons {
         IconMode::Ascii => ["|", " "],
-        IconMode::Nerd | IconMode::Unicode => ["║", " "],
+        IconMode::Nerd | IconMode::Unicode => ["┃", " "],
     }
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn divider_at(col: u16, area: Rect) -> bool {
 }
 
 impl SidePanel {
-    /// Draws the divider over the panel's left columns: the double line in the focus colour, or in the accent colour while
+    /// Draws the divider over the panel's left columns: the heavy line in the focus colour, or in the accent colour while
     /// a drag moves it. The rail keeps one column (its icons start right after the divider).
     pub(super) fn draw_divider(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         let divider = if self.focused {

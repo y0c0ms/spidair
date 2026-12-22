@@ -39,6 +39,7 @@ mod divider;
 pub(crate) use divider::{DIVIDER_COLS, divider_at};
 
 pub mod agents;
+pub mod board;
 pub mod browser;
 mod collapsed;
 pub mod diagrams;
@@ -46,7 +47,6 @@ pub mod files;
 pub mod git;
 mod header;
 pub mod icons;
-pub mod inbox;
 pub mod jobs;
 mod jobs_usage;
 mod mouse;
@@ -173,10 +173,11 @@ pub fn tab_file_type(path: &Path) -> Option<TabFileType> {
     TAB_FILE_TYPES.iter().copied().find(|t| t.ext == ext)
 }
 
-/// The request a file row's `enter` sends: a tab file type opens in its tab, any other file in the edit view.
+/// The request a file row's `enter` sends: a tab file type or an image opens in its tab (the PDF view, the Diagrams
+/// view), any other file in the edit view.
 #[must_use]
 pub fn open_request(path: PathBuf) -> ViewRequest {
-    if tab_file_type(&path).is_some() {
+    if tab_file_type(&path).is_some() || diagrams::is_image_file(&path) {
         ViewRequest::OpenFile { path }
     } else {
         ViewRequest::OpenEditView { path, line: None }
@@ -285,7 +286,8 @@ pub enum ViewRequest {
         /// The run's task label.
         label: String,
     },
-    /// Give the keys back to the prompt (the Jobs tab's shell, on `ctrl+\`): the panel is unfocused.
+    /// Give the keys back to the prompt (the Jobs tab's shell, on `ctrl+\`; the Files search's `esc` when `ctrl+p` opened
+    /// it from the prompt): the panel is unfocused.
     GivePromptKeys,
     /// Ask the operator to confirm cancelling background job `id` (the Jobs tab's `x`); a yes sends the cancel.
     StopJob {
@@ -311,7 +313,7 @@ pub enum ViewRequest {
         /// The run's title, for the input box.
         title: String,
     },
-    /// Send the operator's answer `answer` to question `id` (the Inbox tab's `enter` on an option, or the text written
+    /// Send the operator's answer `answer` to question `id` (the Board's details: the option picked, or the text written
     /// with `e`). The answer goes to the session and to the agent as the operator's message.
     AnswerQuestion {
         /// The question's inbox id.
@@ -319,26 +321,13 @@ pub enum ViewRequest {
         /// The option picked, or the text written.
         answer: String,
     },
-    /// Mark inbox item `id` done (the Inbox tab's `d`): a thread or a question leaves the lists until `f`.
+    /// Mark inbox item `id` done (the Board's `d` on a question): the question leaves Needs you.
     DoneInbox {
         /// The thread's or question's inbox id.
         id: String,
     },
-    /// Attach thread `id` to the prompt as a reply (the Inbox tab's `enter` on a thread): the prompt shows a chip with
-    /// `label`, the question the thread was about.
-    ReplyThread {
-        /// The thread's inbox id.
-        id: String,
-        /// The question the chip shows.
-        label: String,
-    },
-    /// Mark these progress milestones seen: the Progress list is on show (the Inbox tab).
-    SeenInbox {
-        /// The milestones' inbox ids.
-        ids: Vec<String>,
-    },
     /// Open the file `path` in the side tab that takes it (the Files tab's `enter` on a file another tab opens, such as a
-    /// PDF). The app selects the first view whose [`SideView::accepts`] says yes; when none does, it says which extension
+    /// PDF or an image). The app selects the first view whose [`SideView::accepts`] says yes; when none does, it says which extension
     /// the file needs.
     OpenFile {
         /// The file's absolute path.
@@ -374,6 +363,11 @@ pub trait SideView: Any {
     /// Short text after the name in the header (`"2/3 running"`). Empty by default.
     fn meta(&self) -> String {
         String::new()
+    }
+    /// For a hosted view: its zoom level label (`"100%"`), appended to the host tab's meta in the header. `None` by
+    /// default.
+    fn zoom_label(&self) -> Option<String> {
+        None
     }
     /// The icon's badge. [`Badge::None`] by default.
     fn badge(&self) -> Badge {
@@ -424,6 +418,20 @@ pub trait SideView: Any {
     }
     /// Opens `path`, which [`SideView::accepts`] said yes to. Does nothing by default.
     fn open_file(&mut self, _path: &Path) {}
+    /// The tab this view is hosted by, for a view with no tab of its own (the PDF view, hosted by the Diagrams tab). A
+    /// hosted view gets no icon in the strip; [`SidePanel::register`] gives it to the panel's hosted list. `None` by
+    /// default.
+    fn host(&self) -> Option<&'static str> {
+        None
+    }
+    /// For a host tab: the id of the hosted view its selected entry shows, `None` when the entry is the tab's own. The
+    /// panel then draws that hosted view in the tab and gives it the keys and mouse events first. `None` by default.
+    fn hosted_shown(&self) -> Option<&'static str> {
+        None
+    }
+    /// For a host tab: lists the hosted view `hosted` as an entry labelled `label` (the file it opened) and shows that
+    /// entry. Does nothing by default.
+    fn show_hosted(&mut self, _hosted: &'static str, _label: &str) {}
     /// Gives the view the terminal's image mode and capabilities for the images it draws. Does nothing by default.
     fn set_image_caps(&mut self, _mode: ImageMode, _caps: Caps) {}
     /// The kitty escapes the view queued while drawing, to write after the frame is flushed. `None` by default.
@@ -499,11 +507,6 @@ pub trait SideView: Any {
     fn slash_filters(&self) -> bool {
         false
     }
-    /// Whether a `/` while the view's list has the keys is the view's own key (the Inbox's answers search): it goes to
-    /// the view whatever word follows, as a slash command name would otherwise send it to the prompt. `false` by default.
-    fn takes_slash(&self) -> bool {
-        false
-    }
     /// The box to draw over the whole screen, while the view has one. `None` by default.
     fn overlay(&mut self) -> Option<&mut dyn ViewOverlay> {
         None
@@ -544,6 +547,9 @@ pub enum MouseOutcome {
 )]
 pub struct SidePanel {
     views: Vec<Box<dyn SideView>>,
+    /// The views hosted by another tab (see [`SideView::host`]). They have no tab of their own: the host draws them while
+    /// its selected entry shows them. Not in [`SidePanel::view_ids`], not in the strip.
+    hosted: Vec<Box<dyn SideView>>,
     current: usize,
     focused: bool,
     width_pct: u16,
@@ -697,6 +703,7 @@ impl SidePanel {
     pub fn new(views: Vec<Box<dyn SideView>>, low_motion: bool) -> Self {
         Self {
             views,
+            hosted: Vec::new(),
             current: 0,
             focused: false,
             width_pct: DEFAULT_WIDTH_PCT,
@@ -725,13 +732,21 @@ impl SidePanel {
     /// header reach it. Returns `None` and leaves the panel as it is when a view with the same [`SideView::id`] is
     /// already there (ids must be unique: the unseen set and [`SidePanel::select`] go by id).
     ///
+    /// A view that [`SideView::host`] names a tab is hosted by it: it has no tab, goes to the hosted list, and the index
+    /// returned is its host's. A host that is not registered refuses it (`None`).
+    ///
     /// The built-in Todo tab is not registered here: the host builds it in `side_panel()` (`app/side.rs`) with the
     /// other five views. Nothing calls `register` in the app today, because Node has no side-tab registration API
     /// (no `registerTab`, `registerView`, `registerPanel`, `sideTab`, `addTab` or `panelTab` in `extensions/`, `lib/`
     /// or `bin/`). It is the hook for a future extension bridge. The unit tests in `panel/side/tests.rs` cover it.
     pub fn register(&mut self, view: Box<dyn SideView>) -> Option<usize> {
-        if self.views.iter().any(|v| v.id() == view.id()) {
+        if self.views.iter().chain(&self.hosted).any(|v| v.id() == view.id()) {
             return None;
+        }
+        if let Some(host) = view.host() {
+            let index = self.views.iter().position(|v| v.id() == host)?;
+            self.hosted.push(view);
+            return Some(index);
         }
         let id = view.id();
         let index = if view.stays_last() {
@@ -756,6 +771,55 @@ impl SidePanel {
             self.go_at(index, Instant::now());
         }
         Some(index)
+    }
+
+    /// The id of the hosted view the current view's selected entry shows (see [`SideView::hosted_shown`]).
+    fn hosted_shown_id(&self) -> Option<&'static str> {
+        self.views.get(self.current)?.hosted_shown()
+    }
+
+    /// The index in `hosted` of the hosted view the current view shows.
+    fn hosted_index(&self) -> Option<usize> {
+        let id = self.hosted_shown_id()?;
+        self.hosted.iter().position(|v| v.id() == id)
+    }
+
+    /// The view on show: the hosted view its host shows, else the current view. `None` without views.
+    fn active(&self) -> Option<&dyn SideView> {
+        match self.hosted_index() {
+            Some(i) => self.hosted.get(i).map(AsRef::as_ref),
+            None => self.views.get(self.current).map(AsRef::as_ref),
+        }
+    }
+
+    /// The view on show, mutably (see [`SidePanel::active`]).
+    fn active_mut(&mut self) -> Option<&mut dyn SideView> {
+        match self.hosted_index() {
+            Some(i) => self.hosted.get_mut(i).map(AsMut::as_mut),
+            None => self.views.get_mut(self.current).map(AsMut::as_mut),
+        }
+    }
+
+    /// The id of the view on show (see [`SidePanel::active`]): the current view, or the hosted view its tab shows.
+    #[must_use]
+    pub fn active_id(&self) -> Option<&'static str> {
+        self.active().map(SideView::id)
+    }
+
+    /// Tells the host of hosted view `hosted` that the view opened `label`: the host lists it as an entry and shows it
+    /// (see [`SideView::show_hosted`]). Returns whether `hosted` is a hosted view with a host on the panel.
+    pub fn show_in_host(&mut self, hosted: &str, label: &str) -> bool {
+        let Some(view) = self.hosted.iter().find(|v| v.id() == hosted) else {
+            return false;
+        };
+        let (id, Some(host)) = (view.id(), view.host()) else {
+            return false;
+        };
+        let Some(index) = self.views.iter().position(|v| v.id() == host) else {
+            return false;
+        };
+        self.views[index].show_hosted(id, label);
+        true
     }
 
     /// Selects the view with `id`, or, when no view has that id yet, remembers it: the view that registers with the id
@@ -934,15 +998,15 @@ impl SidePanel {
     #[must_use]
     /// Whether the current view wants `Esc` for its own inner focus (see [`SideView::takes_esc`]).
     pub fn view_takes_esc(&self) -> bool {
-        self.views.get(self.current).is_some_and(|v| v.takes_esc())
+        self.active().is_some_and(SideView::takes_esc)
     }
 
     /// Where a `/` typed while the panel has the keys goes: into a text field of the view, to the view's filter, or to
     /// the prompt (see [`SlashRoute`]).
     #[must_use]
     pub fn slash_route(&self) -> SlashRoute {
-        match self.views.get(self.current) {
-            Some(v) if v.takes_text() || v.takes_slash() => SlashRoute::View,
+        match self.active() {
+            Some(v) if v.takes_text() => SlashRoute::View,
             Some(v) if v.slash_filters() => SlashRoute::Filter,
             _ => SlashRoute::Prompt,
         }
@@ -951,7 +1015,7 @@ impl SidePanel {
     /// The inner pane of the current view that has the keys (see [`SideView::pane`]), `None` for a one-pane view.
     #[must_use]
     pub fn current_pane(&self) -> Option<&'static str> {
-        self.views.get(self.current).and_then(|v| v.pane())
+        self.active().and_then(SideView::pane)
     }
 
     /// The title of the current view (`Git`), `None` with no view.
@@ -978,7 +1042,7 @@ impl SidePanel {
 
     /// The current view is told the panel lost the keys (see [`SideView::lost_focus`]).
     fn lose_focus(&mut self) {
-        if let Some(view) = self.views.get_mut(self.current) {
+        if let Some(view) = self.active_mut() {
             view.lost_focus();
         }
     }
@@ -991,10 +1055,7 @@ impl SidePanel {
         };
         !self.shows_rail()
             && layout.body.contains(Position::new(ev.column, ev.row))
-            && self
-                .views
-                .get(self.current)
-                .is_some_and(|view| view.grabs_press(ev, layout.body))
+            && self.active().is_some_and(|view| view.grabs_press(ev, layout.body))
     }
 
     /// Whether the operator asked for the column (a tab key, `alt+0`, `alt+\` or a click in it) and has not collapsed it
@@ -1066,17 +1127,24 @@ impl SidePanel {
     /// The first view of type `T`, if there is one.
     #[must_use]
     pub fn view<T: Any>(&self) -> Option<&T> {
-        self.views.iter().find_map(|v| v.as_any().downcast_ref::<T>())
+        self.views
+            .iter()
+            .chain(&self.hosted)
+            .find_map(|v| v.as_any().downcast_ref::<T>())
     }
 
     /// The first view of type `T`, mutably, if there is one.
     pub fn view_mut<T: Any>(&mut self) -> Option<&mut T> {
-        self.views.iter_mut().find_map(|v| v.as_any_mut().downcast_mut::<T>())
+        self.views
+            .iter_mut()
+            .chain(self.hosted.iter_mut())
+            .find_map(|v| v.as_any_mut().downcast_mut::<T>())
     }
 
-    /// Every view, in tab order, for the calls each view takes (the image mode, the kitty escapes, the files it opens).
+    /// Every view, in tab order and then the hosted ones, for the calls each view takes (the image mode, the kitty
+    /// escapes, the files it opens).
     pub fn views_mut(&mut self) -> impl Iterator<Item = &mut dyn SideView> {
-        self.views.iter_mut().map(AsMut::as_mut)
+        self.views.iter_mut().chain(self.hosted.iter_mut()).map(AsMut::as_mut)
     }
 
     /// Handles a key. Returns whether the panel used it (the caller passes the rest on).
@@ -1096,7 +1164,7 @@ impl SidePanel {
         // that changes tabs or gives the keys back. A view that takes the alt digits (a focused terminal) keeps them.
         let view_takes_digits = self.focused
             && matches!(key.code, KeyCode::Char('0'..='9'))
-            && self.views.get(self.current).is_some_and(|v| v.takes_alt_digits());
+            && self.active().is_some_and(SideView::takes_alt_digits);
         if key.modifiers.contains(KeyModifiers::ALT)
             && !view_takes_digits
             && let Some(used) = self.chrome_key(key.code)
@@ -1121,7 +1189,7 @@ impl SidePanel {
             }
             // Tab and Shift+Tab the view did not use move the keys between its inner panes (see `SideView::cycle_pane`).
             if let Some(forward) = pane_direction(key)
-                && self.views.get_mut(self.current).is_some_and(|v| v.cycle_pane(forward))
+                && self.active_mut().is_some_and(|v| v.cycle_pane(forward))
             {
                 return true;
             }
@@ -1158,7 +1226,7 @@ impl SidePanel {
         if self.view_takes_esc() {
             return HINT_INNER_ESC.to_owned();
         }
-        let view = self.views.get(self.current);
+        let view = self.active();
         let keys = view.map_or(&[][..], |v| v.key_help());
         if keys.is_empty() {
             return HINT_FOCUSED.to_owned();
@@ -1166,7 +1234,7 @@ impl SidePanel {
         let rows: Vec<String> = keys.iter().map(|k| format!("{} {}", k.key, k.action)).collect();
         // A view that keeps every key (a box, a focused shell) takes `Esc` itself, so it names no way back to the prompt,
         // and the `?` is not offered either: the view has that key.
-        let (back, help) = if view.is_some_and(|v| v.modal()) {
+        let (back, help) = if view.is_some_and(SideView::modal) {
             ("", "")
         } else {
             ("esc back to prompt · ", " · ? keys")
@@ -1177,7 +1245,7 @@ impl SidePanel {
     /// The `?` overlay over `body`: the current tab's keys (its own list, else the panel's), with the key column
     /// aligned, and how to close it on the last row.
     fn draw_help(&self, body: Rect, buf: &mut Buffer, theme: &Theme) {
-        let Some(view) = self.views.get(self.current) else {
+        let Some(view) = self.active() else {
             return;
         };
         let keys = match view.key_help() {
@@ -1217,8 +1285,14 @@ impl SidePanel {
         foot_row(body, body.bottom() - 1, buf, theme, "esc or ? closes", Token::Dim);
     }
 
-    /// Hands a key to the current view.
+    /// Hands a key to the view on show; a hosted view's key it does not use goes on to its host (the Diagrams tab's
+    /// entry keys, `←`/`→`, still switch the entries while the PDF view is shown).
     fn view_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(i) = self.hosted_index()
+            && self.hosted[i].on_key(key)
+        {
+            return true;
+        }
         match self.views.get_mut(self.current) {
             Some(v) => v.on_key(key),
             None => false,
@@ -1228,12 +1302,12 @@ impl SidePanel {
     /// The request the current view left for the app ([`ViewRequest`]), taken once; `None` when it left none or there
     /// is no view. The app calls this after every key it handed to the panel.
     pub fn take_request(&mut self) -> Option<ViewRequest> {
-        self.views.get_mut(self.current)?.take_request()
+        self.active_mut()?.take_request()
     }
 
     /// Pasted text, to the current view. Returns whether it took the text (`false` when it does not take pastes).
     pub fn paste(&mut self, text: &str) -> bool {
-        match self.views.get_mut(self.current) {
+        match self.active_mut() {
             Some(v) => v.on_paste(text),
             None => false,
         }
@@ -1243,12 +1317,12 @@ impl SidePanel {
     /// [`SideView::modal`] says so.
     #[must_use]
     pub fn modal(&self) -> bool {
-        self.focused && self.views.get(self.current).is_some_and(|v| v.modal())
+        self.focused && self.active().is_some_and(SideView::modal)
     }
 
     /// Whether the focused view has the keys for `ctrl+c` and `ctrl+d` (see [`SideView::takes_quit_keys`]).
     pub fn takes_quit_keys(&self) -> bool {
-        self.focused && self.views.get(self.current).is_some_and(|v| v.takes_quit_keys())
+        self.focused && self.active().is_some_and(SideView::takes_quit_keys)
     }
 
     /// The current view's box ([`ViewOverlay`]) to draw over the whole screen; `None` while the rail shows (there is
@@ -1257,7 +1331,7 @@ impl SidePanel {
         if self.shows_rail() {
             return None;
         }
-        self.views.get_mut(self.current)?.overlay()
+        self.active_mut()?.overlay()
     }
 
     /// Whether a takeover has the body, and tells the current view whether the foot draws its keys: the column has the
@@ -1267,7 +1341,7 @@ impl SidePanel {
         // The foot names the inner `Esc` instead of the keys while the view takes `Esc` (see `focused_hint`): then the
         // view draws its own key line.
         let foot_keys = self.focused && !takeover && !self.view_takes_esc();
-        if let Some(view) = self.views.get_mut(self.current) {
+        if let Some(view) = self.active_mut() {
             view.set_foot_keys(foot_keys);
         }
         takeover
@@ -1312,30 +1386,12 @@ impl SidePanel {
         } else {
             Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
         };
-        let mut button = Rect::default();
         if chrome {
             draw_chrome(inner, buf, theme, &self.chrome_hint(takeover), self.focused);
         }
 
         let names: Vec<String> = self.views.iter().map(|v| v.title().to_owned()).collect();
-        let hits = match self.views.get(self.current) {
-            Some(v) => {
-                let meta = v.meta();
-                let hdr = Header {
-                    title: v.title(),
-                    meta: &meta,
-                    icon: v.icon(),
-                    slots: &slots,
-                    selected: self.current,
-                    keys: self.focused,
-                    names: &names,
-                };
-                let drawn = header::draw(header_row, buf, &hdr, look);
-                button = drawn.button;
-                drawn.slots
-            }
-            None => Vec::new(),
-        };
+        let (button, hits) = self.draw_header(header_row, buf, look, &slots, &names);
         self.hits = hits;
         self.layout = Some(Layout {
             area,
@@ -1357,7 +1413,7 @@ impl SidePanel {
         };
         match self.slide {
             Some(s) if s.from < self.views.len() => self.render_slide(s, body, buf, &cx),
-            _ => self.views[self.current].render(body, buf, &cx),
+            _ => self.render_active(body, buf, &cx),
         }
         if self.help_open() {
             self.draw_help(body, buf, theme);
@@ -1365,6 +1421,34 @@ impl SidePanel {
     }
 
     /// Draws the rail into `area` and records its hits.
+    /// Draws the panel header row: the current view's icon, name and meta (with a hosted view's zoom level appended),
+    /// and the strip of tabs. Returns the collapse button's rect and the strip's hit rectangles.
+    fn draw_header(
+        &self,
+        header_row: Rect,
+        buf: &mut Buffer,
+        look: Look<'_>,
+        slots: &[Slot],
+        names: &[String],
+    ) -> (Rect, Vec<(usize, Rect)>) {
+        let Some(view) = self.views.get(self.current) else {
+            return (Rect::default(), Vec::new());
+        };
+        let hosted_zoom = self.hosted_index().and_then(|i| self.hosted[i].zoom_label());
+        let meta = with_zoom(view.meta(), hosted_zoom.as_deref());
+        let hdr = Header {
+            title: view.title(),
+            meta: &meta,
+            icon: view.icon(),
+            slots,
+            selected: self.current,
+            keys: self.focused,
+            names,
+        };
+        let drawn = header::draw(header_row, buf, &hdr, look);
+        (drawn.button, drawn.slots)
+    }
+
     fn render_rail(&mut self, area: Rect, buf: &mut Buffer, slots: &[Slot], look: Look<'_>) {
         let main: Vec<collapsed::MainSlot> = self
             .main
@@ -1392,6 +1476,13 @@ impl SidePanel {
         self.hits = hits.icons;
     }
 
+    /// Draws the view on show into `area`: the hosted view its tab shows, else the current view.
+    fn render_active(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+        if let Some(view) = self.active_mut() {
+            view.render(area, buf, cx);
+        }
+    }
+
     /// Draws both views of a switch in flight. The new view moves from [`motion::slide_start`] columns toward its side
     /// to rest; the old one follows the same path, that many columns behind.
     fn render_slide(&mut self, s: Slide, body: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
@@ -1403,7 +1494,9 @@ impl SidePanel {
         self.views[s.from].render(body, &mut scratch, cx);
         blit(&scratch, body, buf, old);
         let mut scratch = Buffer::empty(body);
-        self.views[self.current].render(body, &mut scratch, cx);
+        if let Some(view) = self.active_mut() {
+            view.render(body, &mut scratch, cx);
+        }
         blit(&scratch, body, buf, rest);
     }
 
@@ -1439,11 +1532,16 @@ impl SidePanel {
         Some(end.map_or(next, |e| e.min(next)))
     }
 
-    /// Ticks every view's own timers ([`SideView::tick_shown`]). `shown` is the tab the column draws now, if any.
+    /// Ticks every view's own timers ([`SideView::tick_shown`]). `shown` is the tab the column draws now, if any. A hosted
+    /// view is shown when its host is and its entry is selected.
     pub fn tick_views(&mut self, now: Instant, shown: Option<&str>) -> bool {
+        let on_show = self.hosted_shown_id();
         let mut moved = false;
         for view in &mut self.views {
             moved |= view.tick_shown(now, shown == Some(view.id()));
+        }
+        for view in &mut self.hosted {
+            moved |= view.tick_shown(now, hosted_draws(view.as_ref(), shown, on_show));
         }
         moved
     }
@@ -1451,10 +1549,16 @@ impl SidePanel {
     /// The earliest of the views' own deadlines (see [`SideView::deadline_shown`]).
     #[must_use]
     pub fn views_deadline(&self, now: Instant, shown: Option<&str>) -> Option<Instant> {
-        self.views
+        let on_show = self.hosted_shown_id();
+        let strip = self
+            .views
             .iter()
-            .filter_map(|view| view.deadline_shown(now, shown == Some(view.id())))
-            .min()
+            .filter_map(|view| view.deadline_shown(now, shown == Some(view.id())));
+        let hosted = self
+            .hosted
+            .iter()
+            .filter_map(|view| view.deadline_shown(now, hosted_draws(view.as_ref(), shown, on_show)));
+        strip.chain(hosted).min()
     }
 
     /// Whether view `id` has unseen content (its tab carries the dot while it is not current).
@@ -1561,6 +1665,11 @@ impl SidePanel {
     }
 }
 
+/// Whether hosted view `view` is drawn now: its host is the tab on show and its entry is the one `on_show` names.
+fn hosted_draws(view: &dyn SideView, shown: Option<&str>, on_show: Option<&str>) -> bool {
+    shown.is_some() && view.host() == shown && on_show == Some(view.id())
+}
+
 /// The direction a Tab or Shift+Tab key moves the keys between a view's panes: `Some(true)` forward, `Some(false)`
 /// back, `None` for any other key.
 fn pane_direction(key: KeyEvent) -> Option<bool> {
@@ -1604,6 +1713,15 @@ pub fn foot(area: Rect, buf: &mut Buffer, theme: &Theme, rows: &[&str]) {
 /// The rule under the header, the rule above the foot and the key hint `hint`, in the column `inner` (divider
 /// excluded). The hint follows the focus: a column that has the keys says how to give them back, one that has not says
 /// how to take them.
+/// `meta` with a hosted view's zoom level appended (`1/2 · 125%`, or the level alone when `meta` is empty).
+fn with_zoom(meta: String, zoom: Option<&str>) -> String {
+    match zoom {
+        Some(zoom) if meta.is_empty() => zoom.to_owned(),
+        Some(zoom) => format!("{meta} · {zoom}"),
+        None => meta,
+    }
+}
+
 fn draw_chrome(inner: Rect, buf: &mut Buffer, theme: &Theme, hint: &str, focused: bool) {
     let rule_token = if focused {
         Token::BorderAccent

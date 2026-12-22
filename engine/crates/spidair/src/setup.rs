@@ -484,6 +484,31 @@ pub(crate) fn cache_options(
     }
 }
 
+/// A resumed session whose history starts with a local summary (step 4 of the self-heal ladder) sends its tools again on its
+/// first request, which the process that made the summary did not send. The bust is predicted, so it is announced before that
+/// request, like any predicted bust: the session was unusable before, so no question is asked.
+fn announce_local_summary(notify: &BustNotifier, context: &Context) {
+    // A compaction keeps the system state before its summary, so the summary is not always the first message.
+    let summarised = context.messages.iter().any(
+        |m| matches!(m, spidair_types::Message::CompactionSummary(c) if c.summary == spidair_types::LOCAL_SUMMARY),
+    );
+    if !summarised {
+        return;
+    }
+    let chars: usize = context
+        .messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map_or(0, |s| s.len()))
+        .sum();
+    notify(
+        &format!(
+            "Prompt cache will be busted: the session was summarised locally, so its first request sends its tools again (about {} tokens will be reprocessed).",
+            chars / 4
+        ),
+        BustCause::PrefixChange,
+    );
+}
+
 /// The bust notifier of a run: every bust is appended to `spidair.log` as `cache bust: <warning text>` (the warning
 /// names the cause), then shown through `notify` when there is one. The log keeps the bust where no warning is shown.
 fn logged_bust(notify: Option<BustNotifier>, log: impl Fn(&str) + Send + Sync + 'static) -> BustNotifier {
@@ -843,6 +868,9 @@ pub(crate) fn build_with(
     // The stats are shared with the compactions below: a compaction forgets the previous request (see `cache_notice`).
     let cache = links.cache_stats.clone();
     let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
+    if let Some(context) = resumed.as_ref() {
+        announce_local_summary(&logged_bust(links.bust.clone(), crate::ext_host::log_line), context);
+    }
     let provider = build_provider_with(
         &resolved.model,
         resolved.auth.as_ref(),

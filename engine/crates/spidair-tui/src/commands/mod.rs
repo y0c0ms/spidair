@@ -24,6 +24,7 @@ mod inline;
 mod login;
 mod logout;
 mod loop_mode;
+mod mcp;
 mod model;
 mod new;
 mod plan;
@@ -63,6 +64,7 @@ pub const TABLE: &[Command] = &[
     export::COMMAND,
     import::COMMAND,
     import_providers::COMMAND,
+    mcp::COMMAND,
     share::COMMAND,
     bug::COMMAND,
     copy::COMMAND,
