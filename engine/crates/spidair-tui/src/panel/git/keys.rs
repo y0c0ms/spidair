@@ -193,12 +193,14 @@ impl GitView {
         }
     }
 
-    /// `l`/`enter` on a remote group row: expands or collapses it.
+    /// `l`/`enter` on a remote group row: expands or collapses that remote.
     pub(super) fn toggle_remote(&mut self) -> bool {
-        if !matches!(self.current(), Some(Row::Origin { .. })) {
+        let Some(Row::Origin { remote }) = self.current() else {
             return false;
+        };
+        if !self.remote_open.remove(&remote) {
+            self.remote_open.insert(remote);
         }
-        self.remote_open = !self.remote_open;
         true
     }
 

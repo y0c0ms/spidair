@@ -87,6 +87,7 @@ impl RpcHost {
                 cwd,
                 skills::current_root(env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &Arc::new(spidair_skills::Control::open(config.dir().path())),
             ),
             brief_root: Mutex::new(brief.then(|| cwd.to_path_buf())),
             brief_cwd: brief.then(|| cwd.to_path_buf()),

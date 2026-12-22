@@ -8,7 +8,7 @@
     reason = "test code: a failed setup should panic with its message"
 )]
 
-use std::io;
+use std::io::{self, Cursor};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -309,4 +309,58 @@ fn a_png_copied_in_explorer_is_attached_from_the_real_clipboard() {
     let path = pasted_path(&command, "");
     std::fs::remove_file(path).ok();
     std::fs::remove_file(file).ok();
+}
+
+/// A PNG of `w x h` pixels, one colour.
+fn wide_png(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([200, 80, 40])))
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode");
+    out
+}
+
+#[test]
+fn a_3000_by_1000_png_pasted_is_stored_at_2000_by_667_and_its_marker_says_so() {
+    let big = ClipboardImage {
+        bytes: wide_png(3000, 1000),
+        mime: "image/png".into(),
+    };
+    let mut app = app(Holds(Contents::Image(big.clone())));
+    let now = Instant::now();
+    assert_eq!(ctrl_v(&mut app, now), None, "the paste is the app's: nothing is sent");
+    let shown = screen(&mut app);
+    assert!(shown.contains("[image #1: image/png,"), "{shown}");
+    assert!(shown.contains("scaled 3000x1000 → 2000x667]"), "{shown}");
+    let AppCommand::Prompt(text) = enter(&mut app, now).expect("Enter sends the prompt") else {
+        panic!("a prompt was sent")
+    };
+    let path = PathBuf::from(text.trim());
+    let stored = std::fs::read(&path).expect("the image file exists");
+    assert_eq!(
+        spidair_image::dimensions(&stored),
+        Some((2000, 667)),
+        "the stored file is the scaled image"
+    );
+    assert_ne!(stored, big.bytes);
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn an_image_within_the_limits_pasted_is_stored_as_it_was() {
+    let small = ClipboardImage {
+        bytes: wide_png(640, 480),
+        mime: "image/png".into(),
+    };
+    let mut app = app(Holds(Contents::Image(small.clone())));
+    let now = Instant::now();
+    ctrl_v(&mut app, now);
+    let shown = screen(&mut app);
+    assert!(shown.contains("[image #1]"), "no note for an unscaled image: {shown}");
+    let AppCommand::Prompt(text) = enter(&mut app, now).expect("Enter sends the prompt") else {
+        panic!("a prompt was sent")
+    };
+    let path = PathBuf::from(text.trim());
+    assert_eq!(std::fs::read(&path).expect("the image file exists"), small.bytes);
+    std::fs::remove_file(path).ok();
 }

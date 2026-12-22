@@ -197,7 +197,7 @@ fn draw(app: &mut App, width: u16, height: u16) -> Vec<String> {
 fn panel_rows_have(screen: &[String], text: &str) -> bool {
     screen
         .iter()
-        .any(|r| r.split_once('║').is_some_and(|(_, panel)| panel.contains(text)))
+        .any(|r| r.split_once('┃').is_some_and(|(_, panel)| panel.contains(text)))
 }
 
 #[test]

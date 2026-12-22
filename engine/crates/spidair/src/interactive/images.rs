@@ -7,6 +7,7 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use spidair_image::Fit;
 use spidair_types::{ContentBlock, UserMessage};
 
 /// The largest image file sent with a prompt (a larger one is left as its path).
@@ -36,7 +37,8 @@ pub(crate) fn message(text: String, images: Vec<ContentBlock>) -> UserMessage {
 }
 
 /// The bytes and type of the image file at `path`: an absolute path to a file of at most [`MAX_IMAGE_BYTES`] whose first
-/// bytes are a PNG, JPEG, GIF or WebP signature. `None` for anything else.
+/// bytes are a PNG, JPEG, GIF or WebP signature. An image over the attach limits is scaled (PNG and JPEG); one that cannot
+/// be scaled is `None`, and its path stays in the text.
 fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     if !path.is_absolute() || !path.is_file() {
         return None;
@@ -46,22 +48,12 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     }
     let mut head = [0u8; 12];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    let mime = signature(&head)?;
-    Some((std::fs::read(path).ok()?, mime))
-}
-
-/// The image type of a file's first bytes.
-fn signature(head: &[u8; 12]) -> Option<&'static str> {
-    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
+    let mime = spidair_image::kind(&head)?.mime();
+    let bytes = std::fs::read(path).ok()?;
+    match spidair_image::fit(&bytes, spidair_image::ATTACH) {
+        Fit::Unchanged => Some((bytes, mime)),
+        Fit::Scaled(scaled) => Some((scaled.bytes, scaled.kind.mime())),
+        Fit::Unscalable => None,
     }
 }
 

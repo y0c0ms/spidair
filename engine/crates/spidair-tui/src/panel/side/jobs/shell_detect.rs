@@ -26,6 +26,9 @@ pub trait Host {
     fn read(&self, path: &str) -> Option<String>;
     /// The paths of the folders directly inside `dir`, `None` or an empty list when it cannot be read.
     fn subdirs(&self, dir: &str) -> Vec<String>;
+    /// Whether a WSL distribution is registered for the user (the `Lxss` key of the registry has entries). Always false
+    /// off Windows.
+    fn wsl_installed(&self) -> bool;
 }
 
 /// The host of this process: its environment and its file system.
@@ -58,6 +61,18 @@ impl Host for SystemHost {
             .map(|path| path.to_string_lossy().into_owned())
             .collect()
     }
+
+    #[cfg(windows)]
+    fn wsl_installed(&self) -> bool {
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+            .is_ok_and(|lxss| lxss.enum_keys().next().is_some())
+    }
+
+    #[cfg(not(windows))]
+    fn wsl_installed(&self) -> bool {
+        false
+    }
 }
 
 /// The shells this machine has, and the one detection picks.
@@ -78,6 +93,24 @@ pub fn detected() -> &'static Detected {
 /// The detection on `host`: the default and the choices of its platform.
 pub fn detect(host: &dyn Host) -> Detected {
     if host.windows() { windows(host) } else { unix(host) }
+}
+
+/// The name the Shell row shows for `program`: the Windows shells by their programs (`PowerShell 7`, `Windows PowerShell`,
+/// `cmd`, `Git Bash`, `WSL`), any other by its file name without `.exe`.
+pub fn shell_name(program: &str) -> String {
+    let file = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    match file.as_str() {
+        "pwsh.exe" => "PowerShell 7".to_owned(),
+        "powershell.exe" => "Windows PowerShell".to_owned(),
+        "cmd.exe" => "cmd".to_owned(),
+        "bash.exe" => "Git Bash".to_owned(),
+        "wsl.exe" => "WSL".to_owned(),
+        _ => file.strip_suffix(".exe").unwrap_or(&file).to_owned(),
+    }
 }
 
 /// Where the program the shell starts with comes from.
@@ -198,10 +231,9 @@ fn windows(host: &dyn Host) -> Detected {
             join(host, &root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
         )
         .or_else(|| find_on_path(host, "powershell.exe")),
-        existing(host, join(host, &program_files, "Git\\bin\\bash.exe"))
-            .or_else(|| find_on_path(host, "git.exe").and_then(|git| git_bash_of(host, &git))),
+        existing(host, join(host, &program_files, "Git\\bin\\bash.exe")).or_else(|| git_bash(host)),
         existing(host, join(host, &root, "System32\\cmd.exe")).or_else(|| find_on_path(host, "cmd.exe")),
-        existing(host, join(host, &root, "System32\\wsl.exe")),
+        existing(host, join(host, &root, "System32\\wsl.exe")).filter(|_| host.wsl_installed()),
     ];
     let mut choices: Vec<String> = Vec::new();
     for path in candidates.into_iter().flatten() {
@@ -308,10 +340,33 @@ fn find_on_path(host: &dyn Host, name: &str) -> Option<String> {
         .find(|path| host.is_file(path))
 }
 
-/// Git Bash of the Git install that `git` (a `…\Git\cmd\git.exe` file) belongs to: its `bin\bash.exe`.
-fn git_bash_of(host: &dyn Host, git: &str) -> Option<String> {
-    let install = parent(parent(git)?)?;
-    existing(host, join(host, install, "bin\\bash.exe"))
+/// Git Bash of a Git for Windows install: the `bin\bash.exe` of the install that holds a `git.exe` on PATH, else the
+/// per-user install in `%LOCALAPPDATA%\Programs\Git`.
+fn git_bash(host: &dyn Host) -> Option<String> {
+    let from_path = host
+        .var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|dir| !dir.is_empty())
+        .filter(|dir| host.is_file(&join(host, dir, "git.exe")))
+        .find_map(|dir| git_bash_above(host, dir));
+    from_path.or_else(|| {
+        let local = host.var("LOCALAPPDATA")?;
+        existing(host, join(host, &local, "Programs\\Git\\bin\\bash.exe"))
+    })
+}
+
+/// The `bin\bash.exe` of the folder `dir` (where a `git.exe` is) or of one of its three ancestors: `Git\cmd`, `Git\bin`
+/// and `Git\mingw64\bin` all lead to the install's `Git` folder.
+fn git_bash_above(host: &dyn Host, dir: &str) -> Option<String> {
+    let mut folder = dir;
+    for _ in 0..4 {
+        if let Some(bash) = existing(host, join(host, folder, "bin\\bash.exe")) {
+            return Some(bash);
+        }
+        folder = parent(folder)?;
+    }
+    None
 }
 
 /// The folder above `path` (`…\cmd` for `…\cmd\git.exe`), `None` at the top.

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 spidair-types.workspace = true
 spidair-provider.workspace = true
+spidair-image.workspace = true
 spidair-lazy.workspace = true
 time.workspace = true
 serde_json.workspace = true
@@ -20,4 +21,6 @@ tokio = { workspace = true, features = ["rt", "macros", "time"] }
 [dev-dependencies]
 time = { workspace = true, features = ["formatting"] }
 spidair-testkit.workspace = true
+ext-voice = { path = "../ext/voice" }
+spidair-voice = { path = "../spidair-voice" }
 tokio = { workspace = true, features = ["test-util", "macros", "net", "rt-multi-thread", "sync"] }

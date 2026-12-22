@@ -85,8 +85,11 @@ pub(super) fn model_item(input: &FrameInput, g: &Glyphs, name_max: Option<usize>
     )];
     if let Some(level) = &input.thinking {
         let i = LEVELS.iter().position(|l| l == level).unwrap_or(0);
-        segs.push(seg(" ", Token::Text, false));
-        segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
+        // A tier with no level glyph (unicode) prints the level's name alone.
+        if !g.thinking_level[i].is_empty() {
+            segs.push(seg(" ", Token::Text, false));
+            segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
+        }
         segs.push(seg(format!(" {level}"), Token::Dim, false));
     }
     item(0, segs)

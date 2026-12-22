@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/resume_panel.rs
+assertion_line: 198
 expression: "screen_at(&mut app, 44)"
 ---
 

@@ -2,7 +2,7 @@
 //! footer's run, reaches the extensions and then the app. The loop also runs the 1 s feed (footer values and the Todo
 //! tab, see `feed.rs`) and answers `sync` requests with the events queued so far.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use spidair::rewind::Rewind;
 use spidair_agent::AgentEvents;
@@ -14,7 +14,7 @@ use spidair_usage::UsageService;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::{Controls, FEED_PERIOD, lock_state, loop_host};
+use super::{Controls, FEED_PERIOD, Shared, lock_state, loop_host};
 use crate::compact_host::lock;
 use crate::setup::{save_event, session_detached};
 use crate::wiring::BudgetLink;
@@ -66,8 +66,12 @@ impl Relay {
     /// Saves, counts and shows one event, then the extensions see it.
     pub(super) fn relay(&mut self, event: AgentEvent) {
         // The footer follows the run's end first: its context and usage are the session's as the run left them.
-        if matches!(event, AgentEvent::AgentEnd { .. }) {
-            self.run_ended();
+        match &event {
+            AgentEvent::AgentEnd { .. } => self.run_ended(),
+            // A compaction inside the run (the overflow retry, the threshold check after a response) replaced the
+            // messages: the footer shows the compacted context now, as `Controls::compact` leaves it.
+            AgentEvent::Compacted => self.controls.refresh_context(),
+            _ => {}
         }
         let controls = &self.controls;
         if let Some(session) = controls.session.as_ref()
@@ -136,8 +140,21 @@ impl Relay {
         if matches!(event, AgentEvent::TurnEnd { .. } | AgentEvent::AgentEnd { .. }) {
             controls.ui.send(UiRequest::SetBudget(self.budget.line())).ok();
         }
+        note_app_run(&controls.state, &event);
+        super::voice_host::agent_event(controls, &event);
         self.app.send(event).ok();
     }
+}
+
+/// Records the run event the app is sent next: its running flag follows `AgentStart` and `AgentEnd` (see the `Prompt` arm
+/// of `apply`), so a prompt that meets a busy agent can say what the app last saw.
+fn note_app_run(state: &Mutex<Shared>, event: &AgentEvent) {
+    let app_run = match event {
+        AgentEvent::AgentStart => "AgentStart",
+        AgentEvent::AgentEnd { .. } => "AgentEnd",
+        _ => return,
+    };
+    lock_state(state).app_run = app_run;
 }
 
 /// Relays the agent's events until `stop` fires, then those still queued. The agent's subscribers outlive its

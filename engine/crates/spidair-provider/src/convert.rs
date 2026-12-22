@@ -153,6 +153,36 @@ fn orphan_result_as_user(r: ToolResultMessage) -> Prepared {
     Prepared::User(blocks, false)
 }
 
+/// Whether an assistant message was made by `model` itself (not imported, the same provider, API and model): only then are
+/// its thinking blocks and signatures sent back.
+fn same_model(a: &AssistantMessage, model: &Model) -> bool {
+    !a.is_imported() && a.provider == model.provider && a.api == model.api && a.model == model.id
+}
+
+/// Whether a block of an assistant message is sent: a thinking block only from the same model, and only when it has
+/// something to send back (see [`transform_assistant`]).
+fn keeps_block(same: bool, block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Thinking(t) => {
+            same && (t.redacted == Some(true) || t.thinking_signature.is_some() || !t.thinking.trim().is_empty())
+        }
+        _ => true,
+    }
+}
+
+/// The indices, in `a`'s content, of the blocks the request sends: the ones [`transform_assistant`] keeps. The provider maps
+/// a block of its body back to the request's message with them.
+#[must_use]
+pub(crate) fn kept_blocks(a: &AssistantMessage, model: &Model) -> Vec<usize> {
+    let same = same_model(a, model);
+    a.content
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| keeps_block(same, b))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn transform_assistant(
     a: &AssistantMessage,
     model: &Model,
@@ -160,14 +190,9 @@ fn transform_assistant(
     ids: &mut HashMap<String, String>,
 ) -> AssistantMessage {
     // An imported message is never the same model: its signatures were made for another conversation (`IMPORTED_FROM`).
-    let same = !a.is_imported() && a.provider == model.provider && a.api == model.api && a.model == model.id;
+    let same = same_model(a, model);
     let mut a = a.clone();
-    a.content.retain(|b| match b {
-        ContentBlock::Thinking(t) => {
-            same && (t.redacted == Some(true) || t.thinking_signature.is_some() || !t.thinking.trim().is_empty())
-        }
-        _ => true,
-    });
+    a.content.retain(|b| keeps_block(same, b));
     if same {
         return a;
     }

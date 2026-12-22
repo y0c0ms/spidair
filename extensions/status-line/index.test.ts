@@ -299,7 +299,7 @@ test("the one-line fallback is used outside the TUI: one line, no frame, the sam
   const line = s.footerText(120).split("\n");
   assert.equal(line.length, 1);
   assert.ok(!line[0].includes("╭"), line[0]);
-  assert.ok(line[0].includes("claude-opus ▓ high"), line[0]);
+  assert.ok(line[0].includes("claude-opus high"), line[0]);
   assert.ok(line[0].includes("↑ 0"), line[0]);
 });
 
