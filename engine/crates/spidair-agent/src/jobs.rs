@@ -70,6 +70,9 @@ pub(crate) struct JobEntry {
     pub(crate) info: JobInfo,
     pub(crate) cancel: CancelToken,
     result: watch::Sender<Option<ToolOutput>>,
+    /// `true` once the job's tool has stopped: its result came, or it was cancelled and its tool ended (see [`register`]).
+    /// `Agent::halt` waits for it, so a cancelled job's process is gone before the engine hands over.
+    pub(crate) ended: watch::Receiver<bool>,
     /// `job wait` calls waiting now: they take the result, so it is not delivered again.
     waiters: usize,
     /// The model cancelled it through the `job` tool: no delivery.
@@ -95,6 +98,7 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
         status: JobStatus::Running,
         logs,
     };
+    let (ended_tx, ended_rx) = watch::channel(false);
     agent.with(|st| {
         st.emit(&AgentEvent::JobStarted {
             job_id: id.clone(),
@@ -106,6 +110,7 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
             info,
             cancel: cancel.clone(),
             result: watch::Sender::new(None),
+            ended: ended_rx,
             waiters: 0,
             claimed: false,
         });
@@ -132,9 +137,10 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
     let watcher = agent.clone();
     let job_id = id.clone();
     tokio::spawn(async move {
+        let mut result = result;
         let out = tokio::select! {
             biased;
-            r = result => r.ok(),
+            r = &mut result => r.ok(),
             () = cancel.cancelled() => None,
         };
         // A cancelled tool may drop its completer instead of answering.
@@ -144,6 +150,11 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
             None => (ToolOutput::error("job ended without a result"), false),
         };
         finish(&watcher, &mut watcher.lock(), &job_id, out, cancelled);
+        // A cancelled tool stops its process and then answers or drops its completer: the job has ended at that point.
+        if cancelled {
+            let _ = (&mut result).await;
+        }
+        ended_tx.send_replace(true);
     });
     ToolOutput::text(format!(
         "{receipt}\n[background job {id}: the result arrives as a message; use the `job` tool to wait, check or cancel]"

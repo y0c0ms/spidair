@@ -1,0 +1,14 @@
+---
+source: crates/spidair-tui/src/voice/tests.rs
+expression: shown
+---
+
+
+
+ ● Thinking...
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ agent · thinking  00:42                      [mute mic] [stop speaking] [1x] │
+│ why are the staging pods restarting every few minutes · Working…             │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

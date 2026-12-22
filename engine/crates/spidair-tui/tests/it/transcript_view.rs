@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use serde_json::{Value, json};
-use spidair_tui::prompt_frame::icons::IconMode;
+use spidair_tui::prompt_frame::icons::{IconMode, glyphs};
 use spidair_tui::transcript::Transcript;
 use spidair_tui::{Component, Theme, Token};
 use spidair_types::{
@@ -112,10 +112,11 @@ fn thinking(text: &str) -> ContentBlock {
 /// The colour of the glyph in the row that holds `needle`: the first `•` or spinner cell after the box corner.
 fn glyph_color(buf: &Buffer, row_has: &str) -> Option<Color> {
     let area = buf.area;
+    let spinner = glyphs(IconMode::Unicode).spinner;
     let row = (0..area.height).find(|&y| text_row(buf, y).contains(row_has))?;
     (0..area.width).find_map(|x| {
         let cell = &buf[(x, row)];
-        (cell.symbol() == "•" || "▀▐▄▌".contains(cell.symbol())).then_some(cell.fg)
+        (cell.symbol() == "•" || spinner.contains(&cell.symbol())).then_some(cell.fg)
     })
 }
 
@@ -476,7 +477,7 @@ fn a_running_bash_card_shows_its_budget_bar_and_time_on_its_bottom_border() {
     assert_eq!(
         out.last().map(String::as_str),
         Some(&*format!(
-            " ╰─ █░░░░░░░░░ 12s / 9m40s · esc esc to interrupt · ctrl+o to expand {}╯",
+            " ╰─ ━───────── 12s / 9m40s · esc esc to interrupt · ctrl+o to expand {}╯",
             "─".repeat(20)
         )),
         "{out:?}"
@@ -520,7 +521,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     assert!(
         narrow
             .last()
-            .is_some_and(|l| l.starts_with(" ╰─ █░░░░░░░░░ 12s · esc esc to inte")),
+            .is_some_and(|l| l.starts_with(" ╰─ ━───────── 12s · esc esc to inte")),
         "{narrow:?}"
     );
 
@@ -560,7 +561,7 @@ fn a_running_card_is_a_closed_box_with_its_live_state_at_80_and_40_columns() {
     let done = shown(&mut timed, 40, 8);
     assert!(
         done.last()
-            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('█') && !l.contains("running")),
+            .is_some_and(|l| l.starts_with(" ╰─") && !l.contains('━') && !l.contains("running")),
         "{done:?}"
     );
 }

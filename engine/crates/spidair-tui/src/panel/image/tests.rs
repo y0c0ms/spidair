@@ -71,6 +71,8 @@ fn half_block_job(bytes: Vec<u8>, cols: u16, rows: u16) -> Job {
         plan: Plan::HalfBlock,
         cols,
         rows,
+        left: 0,
+        visible_cols: 0,
         cell: (8, 16),
         id: 1,
         top: 0,
@@ -129,7 +131,17 @@ fn a_known_4x4_picture_is_4_by_2_cells_with_its_pixels() {
 
     let area = Rect::new(0, 0, 4, 2);
     let mut buf = Buffer::empty(area);
-    halfblock::draw_window(&cells, 4, 0, area, &mut buf, true);
+    halfblock::draw_window(
+        &halfblock::Window {
+            cells: &cells,
+            cols: 4,
+            top: 0,
+            left: 0,
+        },
+        area,
+        &mut buf,
+        true,
+    );
     for row in 0..2u16 {
         for x in 0..4u32 {
             let cell = &buf[(u16::try_from(x).unwrap_or(0), row)];
@@ -149,7 +161,17 @@ fn without_truecolor_the_same_cells_take_palette_indices() {
     };
     let area = Rect::new(0, 0, 4, 2);
     let mut buf = Buffer::empty(area);
-    halfblock::draw_window(&cells, 4, 0, area, &mut buf, false);
+    halfblock::draw_window(
+        &halfblock::Window {
+            cells: &cells,
+            cols: 4,
+            top: 0,
+            left: 0,
+        },
+        area,
+        &mut buf,
+        false,
+    );
     // Pixel (0, 0) is [0, 0, 128]: its nearest palette colour is the cube's (0, 0, 135), index 18.
     assert_eq!(buf[(0, 0)].fg, Color::Indexed(18));
 }

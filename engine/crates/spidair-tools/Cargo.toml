@@ -20,6 +20,7 @@ serde_json.workspace = true
 similar.workspace = true
 spidair-proctree.workspace = true
 spidair-types.workspace = true
+spidair-image.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 unicode-normalization.workspace = true
 
@@ -27,5 +28,6 @@ unicode-normalization.workspace = true
 nix = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+image.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

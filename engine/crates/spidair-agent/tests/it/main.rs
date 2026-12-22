@@ -15,6 +15,7 @@ mod lifecycle;
 mod overflow_retry;
 mod provider_overflow;
 mod queue;
+mod refused_prompt;
 mod settle;
 mod stop_after_turn;
 mod thinking_level;

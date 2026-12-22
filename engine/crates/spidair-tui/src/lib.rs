@@ -35,6 +35,7 @@ pub mod source;
 pub mod text;
 pub mod todo_widget;
 pub mod transcript;
+pub mod voice;
 pub mod widgets;
 
 pub use component::{Component, Handled};

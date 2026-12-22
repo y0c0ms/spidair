@@ -4,3 +4,4 @@
 mod check;
 mod classify;
 mod config;
+mod voice;

@@ -14,8 +14,14 @@ mod browser_tab_tests;
 mod dialogs;
 mod draw;
 mod edit;
+#[cfg(test)]
+mod files_pin_tests;
+#[cfg(test)]
+mod files_search_tests;
 mod find;
 mod focus;
+#[cfg(test)]
+mod git_tab_tests;
 #[cfg(test)]
 mod glyph_tier_tests;
 mod inbox;
@@ -24,6 +30,8 @@ mod jobs;
 #[cfg(test)]
 mod jobs_shell_tests;
 mod main_views;
+#[cfg(test)]
+mod mcp_tests;
 mod messages;
 mod notes;
 mod overlay;
@@ -32,6 +40,8 @@ mod plan;
 mod plan_tab;
 mod prompt;
 mod queue;
+#[cfg(test)]
+mod refused_prompt_tests;
 mod resize;
 mod run;
 mod run_keys;
@@ -42,6 +52,10 @@ mod settings_tests;
 mod side;
 mod slash;
 mod term;
+pub mod view_names;
+#[cfg(test)]
+mod view_names_tests;
+mod voice;
 #[cfg(test)]
 mod welcome_tests;
 #[cfg(test)]
@@ -61,12 +75,14 @@ use serde_json::Value;
 use spidair_anim::FRAME_CAP;
 use spidair_plan::PlanMode;
 use spidair_todo::{TOOL_NAME, TodoState};
-use spidair_types::{AgentEvent, Message};
+use spidair_types::{AgentEvent, Message, REFUSED_PROMPT_KEY};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use self::approval::{ApprovalId, approval_bridge};
 use self::dialogs::Reply;
-pub use self::messages::{AppCommand, Handover, UiRequest};
+pub use self::messages::{
+    AppCommand, HANDOVER_EXIT_CODE, Handover, LAUNCHER_HANDOVER_ENV, RESTART_DRAFT_ENV, UiRequest, ready_marker,
+};
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
@@ -103,7 +119,7 @@ use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
 use crate::paste_file::PasteFileConfig;
 use crate::prompt_frame::icons::IconMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 use crate::transcript::Transcript;
 use crate::widgets::{Level, Widgets};
 use run_tab::RunTranscript;
@@ -137,6 +153,8 @@ pub struct App {
     /// The glyph tier the welcome and the boot animation draw with: the icon mode's (see [`App::set_icon_mode`]).
     glyph_tier: GlyphTier,
     editor: Editor,
+    /// The text of the last prompt the run took: a refused prompt goes back to the editor (see `App::handle_agent`).
+    submitted_prompt: Option<String>,
     widgets: Widgets,
     footer: Footer,
     /// The prompt frame's values: run timer, tokens, timing, git status (see [`prompt`]).
@@ -144,12 +162,12 @@ pub struct App {
     /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
     draw_clock: Option<Instant>,
     dialogs: VecDeque<(Dialog, Reply)>,
-    /// Commands the app itself raised outside a key press (the Inbox tab's seen marks): the run loop sends them.
+    /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
-    /// The reply chip in the prompt: the thread the next message joins (see [`inbox::ReplyChip`]).
-    reply: Option<inbox::ReplyChip>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
+    /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
+    voice: voice::VoiceUi,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
     running: bool,
@@ -248,6 +266,8 @@ pub struct App {
     /// Set by a restart check (see [`UiRequest::RestartCheck`]) and taken by the UI loop: `true` stops reading the
     /// terminal keys, `false` reads them again.
     input_pause: Option<bool>,
+    /// The prompt's draft the restart that started this build carried (see [`RESTART_DRAFT_ENV`]), shown once at the start.
+    restart_draft: Option<String>,
 }
 
 impl App {
@@ -265,13 +285,14 @@ impl App {
             boot: None,
             glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
+            submitted_prompt: None,
             footer: Footer::new(FooterData::default()),
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
             dialogs: VecDeque::new(),
             outbox: Vec::new(),
-            reply: None,
             overlay: None,
+            voice: voice::VoiceUi::default(),
             overlay_fade: overlay::OverlayFade::default(),
             running: false,
             working: None,
@@ -325,6 +346,7 @@ impl App {
             find_area: Rect::default(),
             handover: None,
             input_pause: None,
+            restart_draft: None,
         }
     }
 
@@ -440,10 +462,26 @@ impl App {
         &mut self.editor
     }
 
+    /// The prompt starts with `draft`: the text a restart carried into this build (see [`RESTART_DRAFT_ENV`]). Empty means
+    /// none.
+    #[must_use]
+    pub fn with_restart_draft(mut self, draft: Option<String>) -> Self {
+        self.restart_draft = draft.filter(|draft| !draft.is_empty());
+        self
+    }
+
     /// The folder the user's themes are in: the Settings tab's Theme row lists and previews them from there.
     #[must_use]
     pub fn with_themes_dir(mut self, dir: PathBuf) -> Self {
         self.themes_dir = Some(dir);
+        self
+    }
+
+    /// Whether the voice endpoints are set. With them, the mic shows on a prompt line of at least
+    /// `OFF_BUTTON_MIN_WIDTH` columns while voice is off; without them, nothing of voice shows with voice off.
+    #[must_use]
+    pub fn with_voice_configured(mut self, configured: bool) -> Self {
+        self.voice.configured = configured;
         self
     }
 
@@ -562,9 +600,41 @@ impl App {
                 _ => {}
             }
         }
+        match ev {
+            AgentEvent::MessageEnd { message } => {
+                if let Message::User(user) = message.as_ref() {
+                    self.submitted_prompt = Some(user.content.text());
+                }
+            }
+            // A refused new prompt ends its turn with the refusal (its response was streamed with the provider's message).
+            AgentEvent::TurnEnd { message, .. } => {
+                if let Message::Assistant(msg) = message.as_ref()
+                    && msg.extra.contains_key(REFUSED_PROMPT_KEY)
+                {
+                    self.restore_refused_prompt(msg.error_message.as_deref().unwrap_or_default(), now);
+                }
+            }
+            _ => {}
+        }
         self.transcript.push(ev, now);
         self.show_drawing();
         self.dirty = true;
+    }
+
+    /// The provider refused the new prompt and nothing was changed: the refusal is shown, and the prompt goes back to the
+    /// editor as a draft, before any text the user has typed since, so no text is lost.
+    fn restore_refused_prompt(&mut self, refusal: &str, now: Instant) {
+        self.transcript.push_note(refusal, Token::Muted, now);
+        let Some(prompt) = self.submitted_prompt.take() else {
+            return;
+        };
+        let typed = self.editor.text();
+        let draft = if typed.is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n\n{typed}")
+        };
+        self.editor.set_text(&draft);
     }
 
     /// Applies the events of a session's history that the host read from its file (a resume, an opened session).
@@ -708,6 +778,10 @@ impl App {
             self.dirty = true;
             return self.finish_dialog(now);
         }
+        if self.voice_mouse(m, now) {
+            self.dirty = true;
+            return self.take_voice_command().map(AppCommand::Voice);
+        }
         if self.hint_click(m) {
             self.dirty = true;
             return None;
@@ -834,6 +908,7 @@ impl App {
             ("first-frame", self.first_frame.next_deadline()),
             ("browser", browser),
             ("viewport", self.viewport.next_deadline()),
+            ("voice", self.voice_deadline(now)),
         ]
         .into_iter()
         .chain(side)

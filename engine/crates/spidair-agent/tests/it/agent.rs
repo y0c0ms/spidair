@@ -535,6 +535,112 @@ async fn shutdown_cancels_and_records_jobs() {
     assert_eq!(mock.count(), count, "no run after shutdown");
 }
 
+/// The hand-over's stop (`Agent::halt`): a job whose tool takes time to stop (its process ends after the cancel) has
+/// stopped when `halt` returns, and nothing starts after it: not a prompt typed meanwhile, not a queued message, not the
+/// job's own result.
+#[tokio::test]
+async fn halt_waits_for_the_cancelled_job_to_stop_and_no_turn_starts_after_it() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "slow_bg", json!({}))]), text("never")]);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(SlowStop(Arc::clone(&stopped)))];
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.prompt(user("go")).await;
+    let id = agent.jobs()[0].id.clone();
+    drain(&mut rx);
+    let count = mock.count();
+    let messages = agent.messages().len();
+
+    agent.halt(std::time::Duration::from_secs(5)).await;
+
+    assert!(
+        stopped.load(std::sync::atomic::Ordering::SeqCst),
+        "the job's tool stopped before halt returned"
+    );
+    assert_eq!(agent.jobs()[0].status, JobStatus::Cancelled, "job {id}");
+    assert!(agent.is_idle());
+    agent.start(user("typed after the halt"));
+    agent.follow_up(user("queued after the halt"));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(mock.count(), count, "no request after the halt");
+    assert!(agent.is_idle(), "no run after the halt");
+    assert_eq!(
+        agent.messages().len(),
+        messages + 1,
+        "only the cancelled job's result was recorded after the halt"
+    );
+}
+
+/// A tool that asks its run to end after this batch (what the restart tool does) and queues a follow-up while it runs.
+struct EndsTheRun(Arc<std::sync::OnceLock<Agent>>);
+
+impl Tool for EndsTheRun {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "ends_the_run".into(),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let agent = self.0.get().cloned();
+        Box::pin(async move {
+            let agent = agent.ok_or_else(|| Error::Config("the agent is set before its first run".into()))?;
+            agent.stop_after_turn();
+            agent.follow_up(user("queued while the restart turn runs"));
+            Ok(ToolOutcome::Done(ToolOutput::text("ending")))
+        })
+    }
+}
+
+/// The follow-up queued while a restart's turn runs is not sent to the model: the run ends after its batch, and the
+/// follow-up stays queued for the hand-over to carry (`take_queued_messages`), so the new engine sends it.
+#[tokio::test]
+async fn a_follow_up_queued_during_the_restart_turn_stays_queued_for_the_hand_over() {
+    let mock = Mock::new(vec![
+        calls(vec![call("r1", "ends_the_run", json!({}))]),
+        text("never sent"),
+    ]);
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(EndsTheRun(Arc::clone(&slot)))];
+    let agent = Agent::new(cfg);
+    slot.set(agent.clone()).ok();
+    agent.prompt(user("go")).await;
+    assert_eq!(mock.count(), 1, "the run ends after its batch: no second request");
+    assert!(agent.is_idle());
+    let (steering, follow_up) = agent.take_queued_messages();
+    assert_eq!(steering, [] as [Message; 0]);
+    assert_eq!(follow_up.len(), 1, "the follow-up waits for the hand-over");
+}
+
+/// A tool whose job, once cancelled, takes 200 ms to stop (its process ends) before it drops its completer.
+struct SlowStop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Tool for SlowStop {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "slow_bg".into(),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let stopped = Arc::clone(&self.0);
+        Box::pin(async move {
+            let (job, done) = Job::new("slow to stop".to_owned());
+            tokio::spawn(async move {
+                done.cancel.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(done);
+            });
+            Ok(ToolOutcome::Pending(job))
+        })
+    }
+}
+
 struct KeepLast;
 
 impl ContextHook for KeepLast {
@@ -576,13 +682,11 @@ async fn context_hook_rewrites_the_request_only() {
 async fn provider_failures_end_the_run_with_an_error_message() {
     let mock = Mock::new(vec![Reply::Fail("overloaded".into()), Reply::Truncated]);
     let agent = agent(&mock);
-    agent.start(user("one"));
-    agent.follow_up(user("two"));
-    agent.wait_idle().await;
+    agent.prompt(user("one")).await;
     let reply = last_assistant(&agent);
     assert_eq!(reply.stop_reason, StopReason::Error);
     assert_eq!(reply.error_message.as_deref(), Some("overloaded"));
-    assert_eq!(mock.count(), 1, "the queued follow-up waits for the next run");
+    assert_eq!(mock.count(), 1, "nothing is sent after the failed run");
     agent.prompt(user("three")).await;
     let reply = last_assistant(&agent);
     assert_eq!(

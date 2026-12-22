@@ -196,6 +196,9 @@ pub struct Settings {
     /// The `paste-file` block, raw: `spidair_tui::paste_file::PasteFileConfig::from_json` reads it. Null when absent.
     #[serde(rename = "paste-file")]
     pub paste_file: serde_json::Value,
+    /// The `voice` block, raw: the endpoints (`sttUrl`, `ttsUrl`) decide whether the prompt line shows the mic with voice
+    /// off (`spidair/src/settings_voice.rs`, `configured`). Null when absent.
+    pub voice: serde_json::Value,
     /// The `/loop` block (`loop.mode`, `loop.conditionTimeoutMs`), raw: `spidair_loop::Settings::from_json` reads it.
     /// Null when absent.
     #[serde(rename = "loop", default)]

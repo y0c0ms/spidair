@@ -13,6 +13,9 @@ pub enum RowKind {
     Toggle,
     /// One of the strings, in cycle order.
     Choice(Vec<String>),
+    /// One of the values, in cycle order, each shown by its name: the pairs are `(value, name)`. The value is saved and
+    /// the name is what the row shows (the Shell row: a program's path is the value, `Git Bash` its name).
+    NamedChoice(Vec<(String, String)>),
     /// One pinned folder of the Files tab (see [`pins`](super::pins)): the value is its path. Left and right move it
     /// along the list and enter removes it; the Settings tab saves the whole list, so the row has no save key.
     Pin,
@@ -99,6 +102,17 @@ pub enum SessionKey {
 // the rows sit in `Overlay`, `CommandData` and `AppCommand`, which are `Eq`.
 impl Eq for RowKind {}
 
+impl RowKind {
+    /// The values of a choice row in cycle order (none for the other kinds).
+    fn choice_values(&self) -> Vec<&str> {
+        match self {
+            Self::Choice(list) => list.iter().map(String::as_str).collect(),
+            Self::NamedChoice(list) => list.iter().map(|(value, _)| value.as_str()).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// One row of the settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingRow {
@@ -141,18 +155,20 @@ pub fn next_value(row: &SettingRow, current: &Value, dir: Dir) -> Value {
     match &row.kind {
         RowKind::Toggle => Value::Bool(current != &Value::Bool(true)),
         RowKind::Buttons(_) | RowKind::Pin => current.clone(),
-        RowKind::Choice(list) => {
+        RowKind::Choice(_) | RowKind::NamedChoice(_) => {
+            let list = row.kind.choice_values();
             if list.is_empty() {
                 return current.clone();
             }
-            let at = list.iter().position(|item| item == &text_of(current)).unwrap_or(0);
+            let text = text_of(current);
+            let at = list.iter().position(|item| *item == text).unwrap_or(0);
             let len = list.len();
             let to = if dir == Dir::Back {
                 (at + len - 1) % len
             } else {
                 (at + 1) % len
             };
-            Value::String(list[to].clone())
+            Value::String(list[to].to_owned())
         }
         RowKind::Number { min, max, step } => {
             let value = current.as_f64().or(*min).unwrap_or(0.0);
@@ -194,11 +210,15 @@ pub fn parse_number(row: &SettingRow, raw: &str) -> Option<f64> {
     Some(value)
 }
 
-/// The text of a value on the page: `on` or `off` for a toggle, the string itself, a whole float without `.0`, or the
-/// JSON text of the rest.
+/// The text of a value on the page: `on` or `off` for a toggle, the name of a named choice's value, the string itself, a
+/// whole float without `.0`, or the JSON text of the rest.
 pub fn value_text(row: &SettingRow, value: &Value) -> String {
-    match row.kind {
+    match &row.kind {
         RowKind::Toggle => (if value == &Value::Bool(true) { "on" } else { "off" }).to_owned(),
+        RowKind::NamedChoice(list) => list
+            .iter()
+            .find(|(item, _)| value.as_str() == Some(item.as_str()))
+            .map_or_else(|| text_of(value), |(_, name)| name.clone()),
         _ if value.is_f64() => value
             .as_f64()
             .map_or_else(|| text_of(value), |n| number_value(n).to_string()),

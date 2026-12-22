@@ -9,7 +9,7 @@ use crate::theme::Theme;
 /// enables it. An extension's tab is not here: it is benched by its own crate. The guard below checks this list against
 /// the views the app registers.
 pub(crate) const BENCH_TABS: [&str; 9] = [
-    "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "inbox", "settings",
+    "agents", "diagrams", "files", "git", "notes", "todo", "jobs", "board", "settings",
 ];
 
 /// Every registered side view has a bench fixture, and no fixture is left for a view that is gone.
