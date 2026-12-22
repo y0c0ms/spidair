@@ -599,3 +599,55 @@ fn a_note_reaches_every_extension_and_its_effects_are_queued() {
         }]
     );
 }
+
+/// A command extension that records each command it is called with, under its own name.
+struct NamedCommander {
+    name: &'static str,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Extension for NamedCommander {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn handles(&self, _name: EventName) -> bool {
+        false
+    }
+
+    fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+        Value::Null
+    }
+
+    fn command(&mut self, name: &str, args: &str, _cx: &mut Cx<'_>) -> Option<Value> {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(format!("{}:{name}:{args}", self.name));
+        }
+        Some(json!({ "owner": self.name }))
+    }
+}
+
+#[test]
+fn command_of_calls_only_the_owner_of_a_phrase() {
+    // spec: VM-69 (a matched extension phrase calls its own extension's command); EXT.md section 8 (command dispatch)
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = Registry::new();
+    registry.register(Box::new(NamedCommander {
+        name: "ext.a",
+        seen: Arc::clone(&seen),
+    }));
+    registry.register(Box::new(NamedCommander {
+        name: "ext.b",
+        seen: Arc::clone(&seen),
+    }));
+
+    let answer = registry.command_of("ext.b", "preview", "fast");
+
+    assert_eq!(answer, Some(json!({ "owner": "ext.b" })));
+    assert_eq!(
+        seen.lock().map(|entries| entries.clone()).unwrap_or_default(),
+        vec!["ext.b:preview:fast".to_string()],
+        "the other extension is not called"
+    );
+    assert_eq!(registry.command_of("ext.missing", "preview", ""), None);
+}

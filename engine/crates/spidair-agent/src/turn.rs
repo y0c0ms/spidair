@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::effort;
+use crate::heal;
 use crate::hook::ToolHook;
 use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
@@ -51,6 +52,7 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
     let mut added: Vec<Message> = Vec::new();
     let mut pending = initial;
     let mut turn = 0;
+    let mut healing = heal::Healing::default();
     loop {
         turn += 1;
         enter_turn(&agent, &mut pending, &mut added);
@@ -62,12 +64,13 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         first_request_barrier(&agent, turn).await;
         let message = stream_response(&agent, &cancel, turn).await;
         added.push(Message::Assistant(message.clone()));
-        if message.stop_reason == StopReason::Error
-            && let Some(notice) = overflow_retry(&agent, &message, &cancel).await
-        {
-            pending = vec![notice];
-            continue;
-        }
+        let message = match recover(&agent, message, &mut healing, &cancel).await {
+            Recovery::Retry(notice) => {
+                pending = vec![notice];
+                continue;
+            }
+            Recovery::Stop(message) => keep_error(&mut added, message),
+        };
         if message.stop_reason != StopReason::Error {
             agent.with(|st| st.overflow_retried = false);
         }
@@ -99,6 +102,39 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
             return None;
         }
         pending = next_turn_messages(&agent, &added, &cancel, calls.is_empty()).await?;
+    }
+}
+
+/// The response a run stops at, as the run reports it: the messages it added keep the same response, with its error.
+fn keep_error(added: &mut [Message], message: AssistantMessage) -> AssistantMessage {
+    if let Some(Message::Assistant(last)) = added.last_mut() {
+        *last = message.clone();
+    }
+    message
+}
+
+/// What a failed response leads to: a retry after this notice, or the response as it stands.
+enum Recovery {
+    Retry(Message),
+    Stop(AssistantMessage),
+}
+
+/// The recovery of a failed response: the compact-and-retry of an overflow ([`overflow_retry`]), else the repair of a refused
+/// request ([`heal::after_refusal`]).
+async fn recover(
+    agent: &Agent,
+    message: AssistantMessage,
+    healing: &mut heal::Healing,
+    cancel: &CancelToken,
+) -> Recovery {
+    if message.stop_reason == StopReason::Error
+        && let Some(notice) = overflow_retry(agent, &message, cancel).await
+    {
+        return Recovery::Retry(notice);
+    }
+    match heal::after_refusal(agent, message, healing) {
+        heal::Next::Retry(notice) => Recovery::Retry(notice),
+        heal::Next::Stop(message) => Recovery::Stop(message),
     }
 }
 
@@ -149,13 +185,16 @@ async fn next_turn_messages(
 }
 
 /// Ends the run after a response that errored or was aborted: its `turn_end` event, then the settle, then `agent_end`.
-/// Returns the usage limit the response hit, if any (see `usage_wait`).
+/// An error end starts the next run at once with the messages queued meanwhile (the error stays in the conversation);
+/// an aborted run leaves them queued for the host's abort (`Agent::abort_and_send_queued`). Returns the usage limit
+/// the response hit, if any (see `usage_wait`); `None` when queued messages took over the next run.
 async fn end_failed_turn(
     agent: &Agent,
     message: AssistantMessage,
     added: &[Message],
     cancel: &CancelToken,
 ) -> Option<String> {
+    let error = message.stop_reason == StopReason::Error;
     let limit = agent.with(|st| usage_wait::limit_of(st, &message));
     agent.with(|st| {
         st.emit(&AgentEvent::TurnEnd {
@@ -164,8 +203,12 @@ async fn end_failed_turn(
         });
     });
     agent.settle_events(cancel).await;
-    agent.with(|st| agent.end_run(st, added));
-    limit
+    let resume_queued = error && !cancel.is_cancelled();
+    let resumed = agent.with(|st| {
+        agent.end_run(st, added);
+        resume_queued && agent.start_queued_in(st)
+    });
+    if resumed { None } else { limit }
 }
 
 /// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be

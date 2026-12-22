@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response};
-use spidair_types::{AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, StopReason, Usage};
+use spidair_types::{
+    AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, Model, Refusal, StopReason, Usage,
+};
 use tokio::sync::mpsc;
 
 use crate::BearerToken;
@@ -95,6 +97,8 @@ pub(crate) struct HttpRequest {
     pub(crate) on_reject: Option<OnReject>,
     /// The bearer token the `authorization` header carries: a 401 renews it, and the request is sent once more.
     pub(crate) bearer: Option<BearerToken>,
+    /// Where each body message's elements came from, when the provider can say (see `refusal::locate`); empty otherwise.
+    pub(crate) origins: crate::refusal::Origins,
 }
 
 impl HttpRequest {
@@ -128,6 +132,7 @@ impl HttpRequest {
             cache: None,
             on_reject: None,
             bearer: None,
+            origins: Vec::new(),
         })
     }
 }
@@ -221,6 +226,8 @@ struct Fail {
     retryable: bool,
     retry_after: Option<Duration>,
     aborted: bool,
+    /// Where the provider refused the request, when the API's error names an element of its body.
+    refusal: Option<Refusal>,
 }
 
 impl Fail {
@@ -230,6 +237,7 @@ impl Fail {
             retryable,
             retry_after: None,
             aborted: false,
+            refusal: None,
         }
     }
 
@@ -344,6 +352,9 @@ pub(crate) async fn run<H: Handler + Clone>(
             };
             let mut message = cx.acc.message().clone();
             message.stop_reason = reason;
+            if let Some(refusal) = &fail.refusal {
+                message.set_refusal(refusal);
+            }
             message.error_message = Some(fail.message);
             AssistantEvent::Error {
                 reason,
@@ -455,12 +466,13 @@ async fn send(
             },
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(resp),
             Ok(Ok(resp)) => {
-                let (status, body, fail) = http_failure(resp).await;
+                let (status, body, mut fail) = http_failure(resp).await;
                 if status == 401 && renew_after_401(req, &mut renewed).await {
                     continue;
                 }
                 if status == 400 {
                     crate::refusal::log_refused(&req.body, status, &body);
+                    fail.refusal = crate::refusal::locate(&req.origins, &body);
                 }
                 if replace_rejected(req, status, &body) {
                     continue;

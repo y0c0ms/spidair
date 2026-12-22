@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/find_bar.rs
+assertion_line: 198
 expression: screen(&mut app)
 ---
 ? the                                                                                1/3  ^  v  Done

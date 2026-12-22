@@ -264,7 +264,10 @@ fn remote_tool(tool: Tool) -> RemoteTool {
 fn content_block(block: McpContent) -> ContentBlock {
     match block {
         McpContent::Text(text) => ContentBlock::text(text.text),
-        McpContent::Image(image) => ContentBlock::image(image.data, image.mime_type),
+        McpContent::Image(image) => match spidair_image::fit_base64(&image.data, &image.mime_type) {
+            Some((data, mime)) => ContentBlock::image(data, mime),
+            None => ContentBlock::text("[Image omitted: it is over the size limit and could not be scaled.]"),
+        },
         other => ContentBlock::text(serde_json::to_string(&other).unwrap_or_default()),
     }
 }

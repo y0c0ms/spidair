@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use spidair_agent::AgentEvents;
-use spidair_types::{AgentEvent, BoxFuture, Error, Message, Result, ThinkingLevel, log_line};
+use spidair_types::{AgentEvent, BoxFuture, Error, Message, RepairSpec, Result, ThinkingLevel, log_line};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::Session;
 use crate::session::sanitise_name;
 use crate::session_id::new_session_id;
+use crate::{NewCompaction, Session};
 
 /// A session that several parts of a process write to (the saver, the extensions, the compaction). A new session
 /// replaces the one inside it.
@@ -70,8 +70,50 @@ pub fn save_event(session: &mut Session, event: &AgentEvent) -> Result<()> {
         }
         AgentEvent::AgentSettled { aborted } => session.inbox_settled(*aborted),
         AgentEvent::MessageEnd { message } => save_message(session, message),
+        AgentEvent::SessionRepairs { repairs } => save_repairs(session, repairs),
+        AgentEvent::SessionCompaction { first_kept, summary } => save_local_compaction(session, *first_kept, summary),
         _ => Ok(()),
     }
+}
+
+/// Records the repairs of the agent (see `AgentEvent::SessionRepairs`). Each repair's entry must hold its message: a repair
+/// never lands on another entry, so one that no entry holds is left out, and the others are written (the error names the
+/// count left out; the run goes on).
+fn save_repairs(session: &mut Session, repairs: &[RepairSpec]) -> Result<()> {
+    let indices: Vec<usize> = repairs.iter().map(|r| r.index).collect();
+    let targets = session.repair_targets(&indices)?;
+    let mut left_out = 0;
+    for (repair, target) in repairs.iter().zip(targets) {
+        match target {
+            Some(id) => {
+                session.append_repair(&id, repair.block, repair.replacement.clone(), &repair.reason)?;
+            }
+            None => left_out += 1,
+        }
+    }
+    if left_out > 0 {
+        return Err(Error::Session(format!(
+            "{left_out} repair(s) had no session entry to hold them"
+        )));
+    }
+    Ok(())
+}
+
+/// Records a local summary (see `AgentEvent::SessionCompaction`): a compaction whose first kept entry is the one holding
+/// message `first_kept`, so the summary replaces everything before it.
+fn save_local_compaction(session: &mut Session, first_kept: usize, summary: &str) -> Result<()> {
+    let Some(Some(first_kept_entry_id)) = session.repair_targets(&[first_kept])?.pop() else {
+        return Err(Error::Session(format!(
+            "no session entry holds message {first_kept} to keep after the summary"
+        )));
+    };
+    session
+        .append_compaction(NewCompaction {
+            summary: summary.to_owned(),
+            first_kept_entry_id: Some(first_kept_entry_id),
+            ..NewCompaction::default()
+        })
+        .map(|_| ())
 }
 
 /// Appends one finished message, then what the inbox takes from it.

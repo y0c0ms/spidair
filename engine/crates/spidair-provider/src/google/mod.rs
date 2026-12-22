@@ -70,6 +70,7 @@ pub(crate) fn stream_gemini(
                         cache: None,
                         on_reject: None,
                         bearer: None,
+                        origins: Vec::new(),
                     })
                 })));
             }

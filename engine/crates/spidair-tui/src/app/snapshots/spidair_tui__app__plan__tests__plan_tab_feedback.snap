@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/src/app/plan.rs
+assertion_line: 416
 expression: "screen_of(&mut app, 100, 30)"
 ---
  A Agent P Plan

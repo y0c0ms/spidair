@@ -15,19 +15,20 @@ use std::sync::Arc;
 use reqwest::Client;
 use serde_json::{Map, Value, json};
 use spidair_types::{
-    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Provider, StopReason, StreamRequest, ThinkingLevel,
-    ToolCall, ToolResultMessage, Usage,
+    AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Message, Provider, StopReason, StreamRequest,
+    ThinkingLevel, ToolCall, ToolResultMessage, Usage,
 };
 use tokio::sync::mpsc;
 
 use crate::Auth;
 use crate::cache::{Control, long_retention_for};
 use crate::convert::{
-    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, mapped_level, output_limit,
+    MIN_ANSWER_TOKENS, Prepared, clamp_level, clamp_to_context, compat_bool, kept_blocks, mapped_level, output_limit,
     parse_arguments, safe_id, system_text, thinking_budget, transform_marked,
 };
 use crate::http::{Cx, Handler, HttpRequest, OnReject};
 use crate::native_tools::ToolChanges;
+use crate::refusal::{Origin, Origins};
 use crate::sse::SseEvent;
 use crate::strict_limit::{is_strict_limit_rejection, mark_strict_limited, strict_limited};
 use crate::tools_wire::{INLINE_TOOLS_BETA, Insert, StrictOpts, ToolOpts, declare_tools, native_tool_changes};
@@ -179,6 +180,7 @@ fn build(
         disable_preferred,
     };
     let (prepared, marks) = transform_marked(req, &normalize_id);
+    let req_index = prepared_request_index(&marks, prepared.len());
     let native = native_tool_changes(model) && !req.tools.is_empty();
     let tool_opts = ToolOpts {
         oauth,
@@ -194,15 +196,15 @@ fn build(
     let has_preferred = converted.has_preferred;
     let mut body = Map::new();
     body.insert("model".into(), json!(model.id));
-    body.insert(
-        "messages".into(),
-        Value::Array(messages(
-            &prepared,
-            &opts,
-            &converted.inserts,
-            effort_messages(req).map(|level| (req, level)),
-        )),
+    let (wire, origins) = messages(
+        req,
+        &prepared,
+        &req_index,
+        &opts,
+        &converted.inserts,
+        effort_messages(req).map(|level| (req, level)),
     );
+    body.insert("messages".into(), Value::Array(wire));
     body.insert("stream".into(), json!(true));
     if let Some(system) = system(&system_text(req), &opts) {
         body.insert("system".into(), system);
@@ -231,6 +233,7 @@ fn build(
     let ticket = cache.apply(&mut body, req.session_id.as_deref(), model);
     let mut http = request(req, &opts, &betas.join(","), secret, &body)?;
     http.cache = Some(ticket);
+    http.origins = origins;
     Ok((http, Stream::new(oauth, converted.names), has_preferred))
 }
 
@@ -439,26 +442,34 @@ fn image(data: &str, mime: &str) -> Value {
     json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
 }
 
-fn user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
+/// The user's blocks as the API takes them, each with its index in `blocks`.
+fn user_blocks(blocks: &[ContentBlock]) -> Vec<(Value, usize)> {
     blocks
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text(t) if !t.text.trim().is_empty() => Some(json!({"type": "text", "text": t.text})),
-            ContentBlock::Image(i) => Some(image(&i.data, &i.mime_type)),
+        .enumerate()
+        .filter_map(|(index, b)| match b {
+            ContentBlock::Text(t) if !t.text.trim().is_empty() => {
+                Some((json!({"type": "text", "text": t.text}), index))
+            }
+            ContentBlock::Image(i) => Some((image(&i.data, &i.mime_type), index)),
             _ => None,
         })
         .collect()
 }
 
 /// The messages as the API takes them; the tool changes in `inserts` go in as mid-conversation system messages, each after
-/// the last message its anchored turn sent (see [`place`]).
+/// the last message its anchored turn sent (see [`place`]). With each message, the origin of each of its elements (see
+/// [`Origin`]); `req_index[i]` is the request message prepared message `i` was made from.
 fn messages(
+    req: &StreamRequest,
     msgs: &[Prepared],
+    req_index: &[usize],
     opts: &Opts,
     inserts: &[Insert],
     efforts: Option<(&StreamRequest, ThinkingLevel)>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Origins) {
     let mut out = Vec::new();
+    let mut out_origins: Origins = Vec::new();
     // The effort of each assistant turn of `out` that has an effort marker, by its index in `out`.
     let mut turn_efforts: HashMap<usize, ThinkingLevel> = HashMap::new();
     // Where each prepared message's output ends in `out` (`None` when it sends nothing).
@@ -470,23 +481,40 @@ fn messages(
                 let text = blocks.first().and_then(ContentBlock::as_text).unwrap_or_default();
                 if !text.trim().is_empty() {
                     out.push(json!({"role": "user", "content": text}));
+                    out_origins.push(vec![Some(Origin::Block {
+                        message: req_index[i],
+                        block: 0,
+                    })]);
                     ends[i] = Some(out.len());
                 }
             }
             Prepared::User(blocks, false) => {
-                let content = user_blocks(blocks);
+                let (content, origins): (Vec<Value>, Vec<Option<Origin>>) = user_blocks(blocks)
+                    .into_iter()
+                    .map(|(value, block)| {
+                        (
+                            value,
+                            Some(Origin::Block {
+                                message: req_index[i],
+                                block,
+                            }),
+                        )
+                    })
+                    .unzip();
                 if !content.is_empty() {
                     out.push(json!({"role": "user", "content": content}));
+                    out_origins.push(origins);
                     ends[i] = Some(out.len());
                 }
             }
             Prepared::Assistant(a) => {
-                if let Some(message) = assistant(a, opts) {
+                if let Some((message, from_blocks)) = assistant(a, opts) {
                     turn_efforts.extend(
                         efforts
                             .and_then(|(req, _)| recorded_effort(req, a))
                             .map(|level| (out.len(), level)),
                     );
+                    out_origins.push(assistant_origins(req, req_index[i], &from_blocks));
                     out.push(message);
                     ends[i] = Some(out.len());
                 }
@@ -499,7 +527,9 @@ fn messages(
                         _ => None,
                     })
                     .collect();
-                out.push(tool_results(&results));
+                let (value, origins) = tool_results(&results, &req_index[i..i + results.len()]);
+                out.push(value);
+                out_origins.push(origins);
                 for end in &mut ends[i..i + results.len()] {
                     *end = Some(out.len());
                 }
@@ -509,13 +539,49 @@ fn messages(
         }
         i += 1;
     }
-    let mut result = Vec::with_capacity(out.len() + inserts.len());
     let user_turns: Vec<bool> = out.iter().map(|m| m["role"] == "user").collect();
     let groups = place(msgs, &ends, &user_turns, inserts);
+    let (mut result, mut result_origins) = with_inserts(out, &mut out_origins, groups, efforts, &turn_efforts);
+    if let Some((req, active)) = efforts {
+        result.push(effort_marker(req, active));
+        result_origins.push(Vec::new());
+    }
+    if let Some(cc) = &opts.cache {
+        mark_last(&mut result, cc);
+    }
+    (result, result_origins)
+}
+
+/// The origins of an assistant turn's elements: element `j` of its prepared content is block `kept[j]` of the request's
+/// message, the blocks the request keeps (see [`kept_blocks`]).
+fn assistant_origins(req: &StreamRequest, message: usize, from_blocks: &[usize]) -> Vec<Option<Origin>> {
+    let kept = match req.messages.get(message) {
+        Some(Message::Assistant(original)) => kept_blocks(original, &req.model),
+        _ => Vec::new(),
+    };
+    from_blocks
+        .iter()
+        .map(|&j| kept.get(j).map(|&block| Origin::Block { message, block }))
+        .collect()
+}
+
+/// The messages in their wire order: each group of tool changes before the message at its point, the effort marker of a turn
+/// before that turn (after the changes), with each message's origins.
+fn with_inserts(
+    out: Vec<Value>,
+    out_origins: &mut [Vec<Option<Origin>>],
+    groups: Vec<Vec<&Insert>>,
+    efforts: Option<(&StreamRequest, ThinkingLevel)>,
+    turn_efforts: &HashMap<usize, ThinkingLevel>,
+) -> (Vec<Value>, Origins) {
+    let mut result = Vec::with_capacity(out.len());
+    let mut result_origins: Origins = Vec::with_capacity(out.len());
     let mut rest = out.into_iter().enumerate();
     for group in groups {
         for insert in group {
+            let before = result.len();
             push_insert(&mut result, insert.message());
+            result_origins.extend((before..result.len()).map(|_| Vec::new()));
         }
         if let Some((index, message)) = rest.next() {
             // The marker goes after the tool changes of its point and before the turn it sets the effort of.
@@ -523,17 +589,25 @@ fn messages(
                 && let Some(level) = turn_efforts.get(&index)
             {
                 result.push(effort_marker(req, *level));
+                result_origins.push(Vec::new());
             }
             result.push(message);
+            result_origins.push(std::mem::take(&mut out_origins[index]));
         }
     }
-    if let Some((req, active)) = efforts {
-        result.push(effort_marker(req, active));
+    (result, result_origins)
+}
+
+/// The request message each prepared message was made from: `marks[r]..marks[r + 1]` are the prepared messages of request
+/// message `r` (see [`transform_marked`]).
+fn prepared_request_index(marks: &[usize], prepared: usize) -> Vec<usize> {
+    let mut index = vec![0; prepared];
+    for (r, span) in marks.windows(2).enumerate() {
+        for slot in index.iter_mut().take(span[1]).skip(span[0]) {
+            *slot = r;
+        }
     }
-    if let Some(cc) = &opts.cache {
-        mark_last(&mut result, cc);
-    }
-    result
+    index
 }
 
 /// Where each tool change goes: the group of changes at each point of the wire, group `g` being the point before wire
@@ -593,13 +667,16 @@ fn push_insert(out: &mut Vec<Value>, system: Value) {
     }
 }
 
-/// Consecutive tool results as one user message; images of error results follow all results.
-fn tool_results(results: &[&ToolResultMessage]) -> Value {
+/// Consecutive tool results as one user message; images of error results follow all results. With each element, its origin:
+/// a result is the request message `req_msgs` gives it (its output is the result); the images after the results have none.
+fn tool_results(results: &[&ToolResultMessage], req_msgs: &[usize]) -> (Value, Vec<Option<Origin>>) {
     let mut content = Vec::new();
+    let mut origins = Vec::new();
     let mut after = Vec::new();
-    for r in results {
+    for (r, &message) in results.iter().zip(req_msgs) {
         let has_images = r.content.iter().any(|b| matches!(b, ContentBlock::Image(_)));
-        let blocks = if r.is_error && has_images {
+        let split = r.is_error && has_images;
+        let blocks = if split {
             split_error_images(r, &mut after)
         } else {
             r.content.clone()
@@ -610,9 +687,30 @@ fn tool_results(results: &[&ToolResultMessage]) -> Value {
             "content": result_content(&blocks),
             "is_error": r.is_error,
         }));
+        let nested = if split { Vec::new() } else { nested_blocks(&r.content) };
+        origins.push(Some(Origin::Result { message, nested }));
     }
+    origins.extend(std::iter::repeat_n(None, after.len()));
     content.extend(after);
-    json!({"role": "user", "content": content})
+    (json!({"role": "user", "content": content}), origins)
+}
+
+/// The block of a tool result each element of its nested content came from (see [`result_content`]): `None` for the
+/// placeholder text the body adds. Empty when the output is one string, which has no nested element.
+fn nested_blocks(blocks: &[ContentBlock]) -> Vec<Option<usize>> {
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+        return Vec::new();
+    }
+    let mut out: Vec<Option<usize>> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, ContentBlock::Text(_) | ContentBlock::Image(_)))
+        .map(|(index, _)| Some(index))
+        .collect();
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Text(_))) {
+        out.insert(0, None);
+    }
+    out
 }
 
 /// Pi's `splitErrorToolResultImages`: the result's images become a placeholder; a caption and the images go to
@@ -656,9 +754,12 @@ fn result_content(blocks: &[ContentBlock]) -> Value {
     Value::Array(out)
 }
 
-fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<Value> {
+/// The assistant message as the API takes it, with the index in `a`'s content of each of its blocks.
+fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<(Value, Vec<usize>)> {
     let mut blocks = Vec::new();
-    for b in &a.content {
+    let mut from = Vec::new();
+    for (index, b) in a.content.iter().enumerate() {
+        let before = blocks.len();
         match b {
             ContentBlock::Text(t) if !t.text.trim().is_empty() => blocks.push(json!({"type": "text", "text": t.text})),
             ContentBlock::Thinking(t) if t.redacted == Some(true) => {
@@ -685,8 +786,9 @@ fn assistant(a: &AssistantMessage, opts: &Opts) -> Option<Value> {
             }
             _ => {}
         }
+        from.extend(std::iter::repeat_n(index, blocks.len() - before));
     }
-    (!blocks.is_empty()).then(|| json!({"role": "assistant", "content": blocks}))
+    (!blocks.is_empty()).then(|| (json!({"role": "assistant", "content": blocks}), from))
 }
 
 /// Puts the cache breakpoints on the last message when it is the user's or a tool change's (Pi marks both, so a tool that
@@ -1830,7 +1932,15 @@ mod tests {
             insert(Some(0), "tool_addition"),
             insert(Some(2), "tool_addition"),
         ];
-        let out = messages(&prepared, &opts, &inserts, None);
+        let out = messages(
+            &StreamRequest::default(),
+            &prepared,
+            &vec![0; prepared.len()],
+            &opts,
+            &inserts,
+            None,
+        )
+        .0;
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(
             roles,
@@ -1872,7 +1982,15 @@ mod tests {
             at: Some(2),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(&prepared, &opts, &inserts, None);
+        let out = messages(
+            &StreamRequest::default(),
+            &prepared,
+            &vec![0; prepared.len()],
+            &opts,
+            &inserts,
+            None,
+        )
+        .0;
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "system", "assistant", "user"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());
@@ -1899,7 +2017,15 @@ mod tests {
             at: Some(0),
             content: vec![json!({"type": "tool_addition"})],
         }];
-        let out = messages(&prepared, &opts, &inserts, None);
+        let out = messages(
+            &StreamRequest::default(),
+            &prepared,
+            &vec![0; prepared.len()],
+            &opts,
+            &inserts,
+            None,
+        )
+        .0;
         let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "user", "system", "assistant"], "{out:?}");
         assert!(spidair_testkit::request_shape::check(&json!({"messages": out})).is_ok());
@@ -2257,7 +2383,7 @@ mod tests {
             "an empty unsigned block is nothing"
         );
         assert_eq!(
-            assistant(&unsigned("why"), &strict).unwrap()["content"][0],
+            assistant(&unsigned("why"), &strict).unwrap().0["content"][0],
             json!({"type": "text", "text": "why"})
         );
         let lax = Opts {
@@ -2266,7 +2392,7 @@ mod tests {
             allow_empty_signature: true,
         };
         assert_eq!(
-            assistant(&unsigned("why"), &lax).unwrap()["content"][0],
+            assistant(&unsigned("why"), &lax).unwrap().0["content"][0],
             json!({"type": "thinking", "thinking": "why", "signature": ""})
         );
     }
