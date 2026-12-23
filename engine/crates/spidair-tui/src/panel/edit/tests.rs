@@ -138,6 +138,34 @@ fn opening_a_plain_file_loads_it_in_file_mode() {
     assert_eq!(view.last(), Some(path.as_path()), "a close keeps the file");
 }
 
+/// `enter` on such a row of the Files tab: the pane says why it shows nothing, instead of `reading the file…` for ever
+/// (a pipe) or the machine's memory (a disk image; this one is sparse).
+#[test]
+fn a_pipe_and_a_file_too_large_to_open_say_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disk = dir.path().join("disk.img");
+    let file = fs::File::create(&disk).expect("create");
+    file.set_len(jobs::MAX_OPEN + 1).expect("set_len");
+    let mut view = EditView::new();
+    view.open(disk, None);
+    settle(&mut view, |view| view.error.is_some());
+    let error = view.error.clone().expect("an error");
+    assert!(
+        error == "disk.img: too large to open (256 MiB, limit 256 MiB)",
+        "{error}"
+    );
+
+    #[cfg(unix)]
+    {
+        let pipe = dir.path().join("pipe.txt");
+        changes::tests::mkfifo(&pipe);
+        view.open(pipe, None);
+        settle(&mut view, |view| !view.loading);
+        let error = view.error.clone().expect("an error");
+        assert!(error == "pipe.txt: a pipe or a device, not a file", "{error}");
+    }
+}
+
 #[test]
 fn typing_marks_the_buffer_dirty_and_ctrl_s_writes_the_file() {
     let dir = tempfile::tempdir().expect("tempdir");

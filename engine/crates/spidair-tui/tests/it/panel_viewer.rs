@@ -82,12 +82,12 @@ fn diagram_rows_have(screen: &[String], text: &str) -> bool {
     screen.iter().any(|r| r.contains(text) && !r.contains("◆"))
 }
 
-/// Whether a row has `text` in the side panel (after its first `║` divider), where a transcript placeholder beside it
+/// Whether a row has `text` in the side panel (after its first `┃` divider), where a transcript placeholder beside it
 /// cannot count.
 fn panel_rows_have(screen: &[String], text: &str) -> bool {
     screen
         .iter()
-        .any(|r| r.split_once('║').is_some_and(|(_, panel)| panel.contains(text)))
+        .any(|r| r.split_once('┃').is_some_and(|(_, panel)| panel.contains(text)))
 }
 
 /// Draws `app` on a `width` x `height` terminal; the screen rows, trailing blanks trimmed.
@@ -197,13 +197,11 @@ fn click_elsewhere_does_nothing() {
 fn the_column_is_drawn_only_while_a_diagram_is_open() {
     let mut app = app_with(FLOW);
     let rows = placeholder_rows(&draw(&mut app, 100, 30));
-    assert!(
-        !draw(&mut app, 100, 30).iter().any(|r| r.contains("Diagra")),
-        "closed: no column"
-    );
+    let diagrams_header = |screen: &[String]| screen.iter().any(|r| r.contains("Diagrams") || r.contains("D…"));
+    assert!(!diagrams_header(&draw(&mut app, 100, 30)), "closed: no column");
     click(&mut app, rows[0]);
     assert!(
-        draw(&mut app, 100, 30).iter().any(|r| r.contains("Diagra")),
+        diagrams_header(&draw(&mut app, 100, 30)),
         "opened: the Diagrams tab takes the column"
     );
 }

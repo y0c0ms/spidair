@@ -3,7 +3,7 @@ source: crates/spidair-tui/tests/it/transcript_view.rs
 expression: "screen(&mut untimed, 80, 8)"
 ---
 
- ╭─ ▀ bash  $ cargo test ──────────────────────────────────────────────────────╮
+ ╭─ - bash  $ cargo test ──────────────────────────────────────────────────────╮
  │ compiling a                                                                 │
  │ compiling b                                                                 │
  ╰─ running 12s · esc esc to interrupt · ctrl+o to expand ─────────────────────╯

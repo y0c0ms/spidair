@@ -191,7 +191,7 @@ fn a_fresh_agent_dir_fills_models_dev_at_start_and_the_panel_flips_without_ctrl_
 
     // The answer lands on its own: the source line flips and the list gains the model, with no key pressed for it.
     fake.release();
-    term.wait_for("models.dev: fetched now (opencode 1, opencode-go 1)");
+    term.wait_for("models.dev: fetched now (opencode 1, opencode-go 1, anthropic 0, google 0)");
     eventually("the answer was sent", || fake.answered() == 1);
     // Enter on the opencode-go group (the third row under the filter) shows the model the remote listed.
     term.send(DOWN);
@@ -259,7 +259,7 @@ fn a_cached_agent_dir_asks_the_endpoint_nothing() {
     let mut term = h.spawn_with(&["--no-session"], &[("SPIDAIR_MODELS_DEV_URL", &fake.url)]);
     term.wait_for(MODEL);
     open_model_panel(&mut term);
-    term.wait_for("models.dev: cache from just now (opencode 1, opencode-go 1)");
+    term.wait_for("models.dev: cache from just now (opencode 1, opencode-go 1, anthropic 0, google 0)");
     assert_eq!(
         fake.hits(),
         0,

@@ -235,7 +235,7 @@ impl SettingsSide {
         };
         match row.kind {
             RowKind::Toggle | RowKind::Buttons(_) | RowKind::Pin => text,
-            RowKind::Choice(_) | RowKind::Number { .. } => format!("‹ {text} ›"),
+            RowKind::Choice(_) | RowKind::NamedChoice(_) | RowKind::Number { .. } => format!("‹ {text} ›"),
         }
     }
 

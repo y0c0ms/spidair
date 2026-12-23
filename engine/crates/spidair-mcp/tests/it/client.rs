@@ -248,3 +248,18 @@ async fn stdio_server_that_exits_at_once_is_an_error_not_a_hang() {
 fn connect_timeout_is_thirty_seconds() {
     assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
 }
+
+#[tokio::test]
+async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
+    // Nothing listens on port 1: the connect fails, and its error text names the URL, query and all.
+    let spec = ServerSpec::Http {
+        url: "http://127.0.0.1:1/mcp?key=SECRET-QUERY-7".into(),
+        headers: BTreeMap::new(),
+    };
+    let server = McpServer::new("web", spec);
+    let err = server.list_tools().await.expect_err("nothing listens there");
+    assert!(err.to_string().contains("127.0.0.1:1/mcp"), "{err}");
+    let fault = server.fault().expect("the failure is kept for the panel");
+    assert!(!fault.message.contains("SECRET-QUERY-7"), "{}", fault.message);
+    assert!(fault.message.contains("127.0.0.1:1/mcp"), "{}", fault.message);
+}

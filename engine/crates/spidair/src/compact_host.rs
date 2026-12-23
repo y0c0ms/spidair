@@ -129,14 +129,10 @@ pub(crate) fn compact_session(session: &mut Session, messages: &[Message]) -> Re
 pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: Policy) -> Result<CompactOutcome> {
     let from = session.context_start();
     let branch = session.path_from(from)?;
-    let context = session.context_of(&branch, from)?;
-    let messages = session_order(&context.messages, messages)?;
-    let ids = context_entry_ids(&branch)?;
-    if ids.len() != messages.len() {
-        return Err(Error::Session(
-            "compaction: cannot map the context to session entries".into(),
-        ));
-    }
+    // The entry id behind each context message, from the projection that builds the context: a mapping of its own went
+    // wrong for every entry the projection treats specially (a kept compaction, a dropped prompt).
+    let (ids, context): (Vec<String>, Vec<Message>) = session.sourced_messages(&branch, from).into_iter().unzip();
+    let messages = session_order(&context, messages)?;
     let refs = branch_refs(&branch, session.path_refs_from(from));
     let sources = sources(messages, &ids, &refs)?;
     let cut = policy.cut(messages, &sources);
@@ -311,51 +307,6 @@ fn message_kind(message: &Message) -> String {
     }
 }
 
-/// The entry id behind each message of `build_context`, in the same order: the last compaction first (its system
-/// message, when it has one, and its summary), then the kept range without its system messages, then what follows the
-/// compaction, as `build_context` selects them. Listing the kept range before the compaction paired every kept message
-/// with an entry `1 + system` places later, so a second compaction recorded the entry after the user message it cut
-/// at (a `toolResult` whose call was dropped, which Anthropic refuses on every later request).
-///
-/// `branch` is the path from the context's start (see `Session::context_start`): when the kept range is on the path it
-/// starts the branch, so the search for it stays inside the branch.
-fn context_entry_ids(branch: &[Entry]) -> Result<Vec<String>> {
-    let last = branch.iter().rposition(|e| matches!(e, Entry::Compaction(_)));
-    let mut ids = Vec::new();
-    let Some(c) = last else {
-        ids.extend(branch.iter().flat_map(|e| contributes(e, false)));
-        return Ok(ids);
-    };
-    let Entry::Compaction(compaction) = &branch[c] else {
-        return Err(Error::Session("compaction: entry kind changed".into()));
-    };
-    let kept_start = branch[..c]
-        .iter()
-        .position(|e| e.id() == compaction.first_kept_entry_id);
-    ids.extend(contributes(&branch[c], false));
-    if let Some(start) = kept_start {
-        ids.extend(branch[start..c].iter().flat_map(|e| contributes(e, true)));
-    }
-    ids.extend(branch[c + 1..].iter().flat_map(|e| contributes(e, false)));
-    Ok(ids)
-}
-
-/// The messages `entry` gives to the context, as their entry id (one per message). `kept` drops system messages and
-/// earlier compactions: `build_context` projects only the last compaction (the first entry it selects), so a kept range
-/// that reaches back past an earlier compaction (a compaction soon after another) gives nothing for that entry. Counting
-/// it made the ids one longer than the messages, and the third compaction refused ("cannot map the context").
-fn contributes(entry: &Entry, kept: bool) -> Vec<String> {
-    let id = entry.id().to_owned();
-    match entry {
-        Entry::Message(e) if kept && matches!(e.message, Message::System(_)) => Vec::new(),
-        Entry::Compaction(_) if kept => Vec::new(),
-        Entry::Message(_) | Entry::CustomMessage(_) => vec![id],
-        Entry::BranchSummary(e) if !e.summary.is_empty() => vec![id],
-        Entry::Compaction(e) => vec![id; 1 + usize::from(e.system_message.is_some())],
-        _ => Vec::new(),
-    }
-}
-
 /// The `#N` ref of each entry id of `branch` (see `Session::path_refs_from`, which gives them in the same order). A summary
 /// written here cites the same entry a pi-vcc summary of the same file would: the refs are Node pi-vcc's
 /// (`spidair_compact::counted_entry`), the position among the session's message entries counted over the whole file.
@@ -405,7 +356,7 @@ pub(crate) mod tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-    use super::{HostCompaction, SharedSession, compact_session};
+    use super::{HostCompaction, Policy, SharedSession, compact_session, compact_with};
     use crate::args::Args;
 
     /// Characters per message: big enough that the kept tail is smaller than the conversation.
@@ -543,6 +494,30 @@ pub(crate) mod tests {
             for message in messages {
                 session.append_message(message).expect("append");
             }
+        }
+    }
+
+    #[test]
+    fn a_session_with_a_dropped_prompt_still_compacts() {
+        // A prompt the provider refused is dropped from the context by a `context_edit`; its entry stays in the file. The
+        // compaction counted that entry as a message, so every later compaction of the session refused.
+        for policy in [Policy::Vcc, Policy::Headless] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
+            tool_turns(&mut session, 0, 12);
+            let refused = session
+                .append_message(Message::User(UserMessage::new("refused prompt")))
+                .expect("append");
+            session.append_context_drop(&refused).expect("drop");
+            tool_turns(&mut session, 12, 2);
+            let messages = session.build_context().expect("context").messages;
+            let outcome = compact_with(&mut session, &messages, policy).unwrap_or_else(|e| panic!("{policy:?}: {e}"));
+            assert!(outcome.messages.len() < messages.len());
+            assert!(!outcome.summary.contains("refused prompt"), "{}", outcome.summary);
+            assert_every_result_has_its_call(&outcome.messages, 1);
+            // The kept tail is the end of the conversation as it was: no entry is paired with its neighbour.
+            let kept = &outcome.messages[1..];
+            assert_eq!(kept, &messages[messages.len() - kept.len()..], "{policy:?}");
         }
     }
 

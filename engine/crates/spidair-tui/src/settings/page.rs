@@ -318,7 +318,7 @@ impl SettingsPage {
             }
             RowKind::Buttons(_) => self.press(),
             RowKind::Pin => PageAction::None,
-            RowKind::Toggle | RowKind::Choice(_) => self.change(Dir::Enter),
+            RowKind::Toggle | RowKind::Choice(_) | RowKind::NamedChoice(_) => self.change(Dir::Enter),
         }
     }
 

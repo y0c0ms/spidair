@@ -29,9 +29,21 @@ pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
 /// Environment variable with the budget of the current child run: JSON `{"maxTurns", "maxTokens", "maxCost"}`, the
 /// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
 pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
-/// Set in an engine that a restart (`exec`) started over the previous one, to the restart's commit: the runs that the
-/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`). Unset in every other process.
-pub const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
+/// Whether this process is an engine a restart started over the previous one. Set once at start by the engine (which
+/// takes `SPIDAIR_RESTARTED` out of its environment, so no child inherits it; see [`mark_restarted`]): the runs that the
+/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`).
+static RESTARTED: AtomicBool = AtomicBool::new(false);
+
+/// Records that this process is a restart's engine (see [`restarted`]). Called once, at the start of the process.
+pub fn mark_restarted() {
+    RESTARTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether this process is a restart's engine (see [`mark_restarted`]).
+#[must_use]
+pub fn restarted() -> bool {
+    RESTARTED.load(Ordering::SeqCst)
+}
 
 /// Environment variable with the depth limit of the tree the current child belongs to: the limit its parent had when it
 /// spawned the child (the session's swarm mode at that spawn). Unset in the top-level session.

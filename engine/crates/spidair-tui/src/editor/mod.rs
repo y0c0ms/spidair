@@ -277,6 +277,11 @@ impl Editor {
         self.load_text(text, false);
     }
 
+    /// True while the text is a history entry Up or Down brought back, not edited since.
+    pub fn is_browsing(&self) -> bool {
+        self.browsing.is_some()
+    }
+
     /// The prompt submitted with Enter since the last call: paste markers expanded, trimmed, never empty.
     pub fn take_submit(&mut self) -> Option<String> {
         self.submitted.take()
@@ -302,10 +307,13 @@ impl Editor {
 
     /// Inserts a clipboard image's file as an `[image #N]` marker at the cursor (Node's clipboard image): the marker shows
     /// in the prompt, and on submit it expands to `path`, which the message sends as an image. Deleting the marker drops
-    /// the image.
-    pub fn insert_image(&mut self, path: &str) {
+    /// the image. `note` (a scaled image's label) follows the number: `[image #N: note]`.
+    pub fn insert_image(&mut self, path: &str, note: Option<&str>) {
         self.image_count += 1;
-        let marker = format!("[image #{}]", self.image_count);
+        let marker = match note {
+            Some(note) => format!("[image #{}: {note}]", self.image_count),
+            None => format!("[image #{}]", self.image_count),
+        };
         self.push_undo();
         self.pastes.push(Paste {
             marker: marker.clone(),

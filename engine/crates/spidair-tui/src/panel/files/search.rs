@@ -1,7 +1,7 @@
 //! The Files tab's contents search: the searching half of the search bar's `contents` chip.
 //!
 //! Two backends, one contract. When `rg` is on `PATH` the search is that child process
-//! (`rg --hidden --line-number --no-heading --with-filename --color never -e <term>`, run in the folder), and its
+//! (`rg --hidden --line-number --no-heading --with-filename --null --color never -e <term>`, run in the folder), and its
 //! stdout is read on a thread of its own; the view keeps the [`std::process::Child`] so `esc` can kill it. When
 //! ripgrep is not installed the search is the in-process pair `spidair-tools/src/grep.rs` uses — the `ignore` walk
 //! (hidden files, `.gitignore`, `.ignore`, `.rgignore`) and `grep-searcher` — on a thread that stops between files
@@ -20,12 +20,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use crate::text::slice_or_empty;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 
 /// The most matches one search keeps: past this the tab stops the child (or the walk) and says it did.
 pub const MAX_HITS: usize = 400;
+/// The characters of a matched line a [`Hit`] keeps: a row shows the start of it, and a minified file is one line of
+/// megabytes that every frame would go through again.
+const TEXT_MAX: usize = 1000;
 /// Files between two running counts of the in-process walk.
 const PROGRESS_EVERY: usize = 32;
 /// Messages one [`Running::drain`] takes before it gives the frame back.
@@ -38,8 +40,18 @@ pub struct Hit {
     pub path: String,
     /// The 1-based number of the line.
     pub line: u32,
-    /// The text of the line, without its terminator.
+    /// The text of the line, without its terminator, cut to its first [`TEXT_MAX`] characters.
     pub text: String,
+}
+
+/// The text of a matched line as a [`Hit`] keeps it: bytes that are not UTF-8 are replaced, the line end goes and only
+/// the first [`TEXT_MAX`] characters stay.
+fn hit_text(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    // A character is at most four bytes, so the rest of a long line is not even decoded.
+    let head = line.get(..TEXT_MAX * 4).unwrap_or(line);
+    String::from_utf8_lossy(head).chars().take(TEXT_MAX).collect()
 }
 
 /// What a running search sends over its channel.
@@ -183,10 +195,12 @@ impl Running {
         streamed
     }
 
-    /// The backend stopped: the child is waited for, so nothing is left behind.
+    /// The backend stopped: the child is killed and waited for, so nothing is left behind. The kill matters at the match
+    /// cap: `rg` goes on through the rest of the tree, and this runs on the thread that draws the screen.
     fn ended(&mut self) {
         self.streaming = false;
         if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
@@ -215,11 +229,16 @@ pub fn rg_on_path() -> Option<PathBuf> {
 }
 
 /// The arguments a search runs `rg` with: every match, no colour, literal, without case, and the folder as the
-/// working directory (so the paths it prints are relative to it).
+/// working directory (so the paths it prints are relative to it). The path ends with a zero byte, so a `:12:` in a file
+/// name is not read as the line number. The operator's ripgrep config is left out (an option in it changes the output
+/// this module reads), and the ignore files count outside a git repository too, as in the in-process walk.
 #[must_use]
 pub fn rg_args(term: &str) -> Vec<String> {
     [
+        "--no-config",
+        "--no-require-git",
         "--hidden",
+        "--null",
         "--line-number",
         "--no-heading",
         "--with-filename",
@@ -234,31 +253,19 @@ pub fn rg_args(term: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// Reads one `rg` output line (`path:line:text`) into a [`Hit`]. The path may itself hold a `:`, so the number is
-/// found by its digits rather than by splitting on the first colon; a line without one (a warning, a blank line) is
-/// not a hit.
+/// Reads one `rg --null` output line (the path, a zero byte, `line:text`) into a [`Hit`]. A line of another shape (a
+/// warning, a binary file's notice, a blank line) is not a hit.
 #[must_use]
-pub fn parse_line(line: &str) -> Option<Hit> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut from = 0;
-    while let Some(rest) = line.get(from..) {
-        let at = rest.find(':')?;
-        let before = from + at;
-        let rest = line.get(before + 1..)?;
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        if digits > 0
-            && rest.get(digits..).is_some_and(|after| after.starts_with(':'))
-            && let Ok(number) = rest.get(..digits)?.parse::<u32>()
-        {
-            return Some(Hit {
-                path: line.get(..before)?.to_owned(),
-                line: number,
-                text: slice_or_empty(rest, digits + 1..).to_owned(),
-            });
-        }
-        from = before + 1;
-    }
-    None
+pub fn parse_line(line: &[u8]) -> Option<Hit> {
+    let zero = line.iter().position(|&byte| byte == 0)?;
+    let (path, rest) = (line.get(..zero)?, line.get(zero + 1..)?);
+    let colon = rest.iter().position(|&byte| byte == b':')?;
+    let number = std::str::from_utf8(rest.get(..colon)?).ok()?.parse::<u32>().ok()?;
+    Some(Hit {
+        path: String::from_utf8_lossy(path).into_owned(),
+        line: number,
+        text: hit_text(rest.get(colon + 1..)?),
+    })
 }
 
 /// Starts the search of `term` inside `folder`, sending what it finds to `tx`: `rg` as a child when it is on `PATH`,
@@ -296,7 +303,8 @@ fn spawn_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>) -> std::io::
     std::thread::spawn(move || {
         let mut matches = 0;
         let mut capped = false;
-        for line in BufReader::new(stdout).lines() {
+        // Split on bytes: a matched line that is not UTF-8 (a Latin-1 file) must not end the search.
+        for line in BufReader::new(stdout).split(b'\n') {
             let Ok(line) = line else { break };
             let Some(hit) = parse_line(&line) else { continue };
             matches += 1;
@@ -339,6 +347,7 @@ fn walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: &AtomicBool) -> Msg
         tx: tx.clone(),
         file: String::new(),
         hits: 0,
+        left: MAX_HITS,
         closed: false,
     };
     let mut files = 0;
@@ -371,6 +380,7 @@ fn walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: &AtomicBool) -> Msg
         // An unreadable or binary file is skipped, as `rg` does.
         let _ = searcher.search_path(&matcher, entry.path(), &mut sink);
         found += sink.hits;
+        sink.left = MAX_HITS.saturating_sub(found);
         if found >= MAX_HITS {
             let _ = tx.send(Msg::Files(files));
             return Msg::Done {
@@ -394,6 +404,8 @@ struct Collect {
     file: String,
     /// Matches found in that file so far.
     hits: usize,
+    /// Matches this file may still add before [`MAX_HITS`]: one log file can hold a match on each of its million lines.
+    left: usize,
     /// The receiver is gone (the view cancelled): stop.
     closed: bool,
 }
@@ -402,21 +414,18 @@ impl Sink for Collect {
     type Error = std::io::Error;
 
     fn matched(&mut self, _: &Searcher, line: &SinkMatch<'_>) -> std::io::Result<bool> {
-        let text = String::from_utf8_lossy(line.bytes());
-        let text = text.strip_suffix('\n').unwrap_or(&text);
-        let text = text.strip_suffix('\r').unwrap_or(text);
         let number = u32::try_from(line.line_number().unwrap_or(0)).unwrap_or(u32::MAX);
         let hit = Hit {
             path: self.file.clone(),
             line: number,
-            text: text.to_owned(),
+            text: hit_text(line.bytes()),
         };
         self.hits += 1;
         if self.tx.send(Msg::Hit(hit)).is_err() {
             self.closed = true;
             return Ok(false);
         }
-        Ok(true)
+        Ok(self.hits < self.left)
     }
 }
 
@@ -549,7 +558,7 @@ mod tests {
 
     #[test]
     fn an_rg_output_line_parses_into_a_hit() {
-        let hit = parse_line("src/app/approval.rs:118:pub fn needs_approval(call: &ToolCall) -> bool {");
+        let hit = parse_line(b"src/app/approval.rs\x00118:pub fn needs_approval(call: &ToolCall) -> bool {");
         assert_eq!(
             hit,
             Some(Hit {
@@ -559,14 +568,119 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_line("C:/work/a.rs:7:x").map(|h| (h.path, h.line)),
-            Some(("C:/work/a.rs".to_owned(), 7)),
-            "a colon in the path does not fool the parse"
+            parse_line(b"C:/work/a.rs:12:b.rs\x007:x:9:y").map(|h| (h.path, h.line, h.text)),
+            Some(("C:/work/a.rs:12:b.rs".to_owned(), 7, "x:9:y".to_owned())),
+            "a number between colons in the path or the text does not fool the parse"
         );
-        assert_eq!(parse_line("a.rs:9:hit\r").map(|h| h.text), Some("hit".to_owned()));
-        assert_eq!(parse_line("a.rs:9"), None, "no text after the number");
-        assert_eq!(parse_line("no number here"), None);
-        assert_eq!(parse_line("a.rs::x"), None);
+        assert_eq!(parse_line(b"a.rs\x009:hit\r").map(|h| h.text), Some("hit".to_owned()));
+        assert_eq!(parse_line(b"a.rs\x009"), None, "no text after the number");
+        assert_eq!(parse_line(b"bin: binary file matches"), None);
+        assert_eq!(parse_line(b""), None);
+        assert_eq!(parse_line(b"a.rs\x00:x"), None);
+    }
+
+    /// A search whose `rg` is the shell script `body`, so what the child does is the test's to say.
+    #[cfg(unix)]
+    fn scripted(dir: &Path, body: &str) -> Running {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("rg.sh");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (tx, rx) = channel();
+        let child = spawn_rg(&script, dir, "needle", &tx).expect("the script starts");
+        Running {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            child: Some(child),
+            files: None,
+            streaming: true,
+            capped: false,
+        }
+    }
+
+    /// Drains `search` until it ends: its hits and the longest one drain took.
+    #[cfg(unix)]
+    fn drain_all(search: &mut Running) -> (Vec<Hit>, std::time::Duration) {
+        let mut hits = Vec::new();
+        let mut longest = std::time::Duration::ZERO;
+        let start = std::time::Instant::now();
+        while search.running() {
+            let at = std::time::Instant::now();
+            hits.extend(search.drain().hits);
+            longest = longest.max(at.elapsed());
+            assert!(start.elapsed().as_secs() < 20, "the search never ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        (hits, longest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_matched_line_that_is_not_utf8_does_not_end_the_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut search = scripted(
+            dir.path(),
+            r"printf 'a.txt\0001:needle\nb.txt\0002:caf\351 needle\nc.txt\0003:needle\n'",
+        );
+        let (hits, _) = drain_all(&mut search);
+        let found: Vec<(&str, u32, &str)> = hits
+            .iter()
+            .map(|h| (h.path.as_str(), h.line, h.text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("a.txt", 1, "needle"),
+                ("b.txt", 2, "caf\u{FFFD} needle"),
+                ("c.txt", 3, "needle")
+            ]
+        );
+    }
+
+    /// At the cap `rg` still has the rest of the tree to read: the view stops it and does not wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_stopped_at_the_cap_does_not_wait_for_the_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut search = scripted(
+            dir.path(),
+            r"i=0; while [ $i -lt 400 ]; do printf 'a.txt\0001:needle\n'; i=$((i+1)); done; exec sleep 15",
+        );
+        let (hits, longest) = drain_all(&mut search);
+        assert_eq!(hits.len(), MAX_HITS);
+        assert!(search.capped());
+        assert!(
+            longest.as_secs() < 5,
+            "the screen's thread waited {longest:?} for the child"
+        );
+    }
+
+    #[test]
+    fn one_file_with_a_match_on_every_line_stops_at_the_cap() {
+        let d = tree(&[
+            ("a.log", "needle\n".repeat(MAX_HITS * 5).as_str()),
+            ("b.txt", "needle\n"),
+        ]);
+        let (hits, end) = in_process(d.path(), "needle");
+        assert_eq!(hits.len(), MAX_HITS);
+        assert_eq!(
+            end,
+            Msg::Done {
+                matches: MAX_HITS,
+                capped: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_hit_keeps_the_start_of_a_line_of_megabytes() {
+        let line = format!("needle {}\n", "é".repeat(1 << 20));
+        let d = tree(&[("bundle.min.js", line.as_str())]);
+        let (hits, _) = in_process(d.path(), "needle");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text.chars().count(), TEXT_MAX);
+        assert!(hits[0].text.starts_with("needle éé") && hits[0].text.ends_with('é'));
     }
 
     #[test]
@@ -575,6 +689,10 @@ mod tests {
         assert!(args.contains(&"--hidden".to_owned()));
         assert!(args.contains(&"--fixed-strings".to_owned()));
         assert!(args.contains(&"--ignore-case".to_owned()));
+        assert!(
+            args.contains(&"--no-config".to_owned()),
+            "a ripgreprc cannot change the output"
+        );
         assert_eq!(args.last().map(String::as_str), Some("needs_approval"));
         assert_eq!(args.iter().filter(|a| *a == "-e").count(), 1);
     }

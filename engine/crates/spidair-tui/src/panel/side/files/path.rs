@@ -74,8 +74,9 @@ impl FilesView {
         Some(changes_local::resolve(&self.session, typed))
     }
 
-    /// `Tab` in the path field: the name under the cursor completes against the folder it names, to the longest common
-    /// prefix of its matches; a folder that is the only match completes with its `/`.
+    /// `Tab` in the path field: the name under the cursor completes against the folder it names (the session folder when
+    /// only a name is typed), to the longest common prefix of its matches; a folder that is the only match completes with
+    /// its `/`. Names that match the typed case win; without one the case is the disk's (`doc` completes to `Docs/`).
     fn complete(&mut self) {
         let head = slice_or_empty(&self.edit.text, ..self.edit.at);
         let cut = head.rfind(['/', '\\']).map_or(0, |at| at + 1);
@@ -84,36 +85,75 @@ impl FilesView {
             return;
         }
         let parent = slice_or_empty(head, ..cut);
-        let Some(folder) = self.resolve(parent) else { return };
+        let folder = if parent.is_empty() {
+            self.session.clone()
+        } else {
+            let Some(folder) = self.resolve(parent) else { return };
+            folder
+        };
         let Ok(reader) = std::fs::read_dir(&folder) else { return };
-        let mut matches: Vec<(String, bool)> = reader
+        let names: Vec<String> = reader
             .filter_map(Result::ok)
-            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-            .filter(|(name, _)| name.to_lowercase().starts_with(&segment.to_lowercase()))
-            .map(|(name, path)| {
-                let dir = path.is_dir();
-                (name, dir)
-            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        matches.sort();
-        let Some((first, only_dir)) = matches.first() else {
+        let Some(fill) = completion(segment, &names) else {
             return;
         };
-        let mut fill = first.clone();
-        for (name, _) in &matches[1..] {
-            let common = fill.chars().zip(name.chars()).take_while(|(a, b)| a == b).count();
-            fill = fill.chars().take(common).collect();
+        let mut fill = fill.to_owned();
+        let only = names.iter().filter(|name| name.starts_with(&fill)).count() == 1;
+        if only && folder.join(&fill).is_dir() {
+            fill.push('/');
         }
-        let keep = segment.chars().count();
-        if fill.chars().count() <= keep {
-            return;
+        let typed = segment.chars().count();
+        for _ in 0..typed {
+            self.edit.backspace();
         }
-        let rest: String = fill.chars().skip(keep).collect();
-        for c in rest.chars() {
+        for c in fill.chars() {
             self.edit.insert(c);
         }
-        if matches.len() == 1 && *only_dir {
-            self.edit.insert('/');
-        }
     }
+
+    /// Pasted text in the path field: it goes in at the cursor, without control characters, and a line end at its end is
+    /// the `Enter` that goes to the path (see [`FilesView::paste_search`]). False for an empty paste.
+    pub(super) fn paste_path(&mut self, text: &str) -> bool {
+        let body = text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            return false;
+        }
+        for c in body.chars().filter(|c| !c.is_control()) {
+            self.edit.insert(c);
+        }
+        self.error = None;
+        if body.len() < text.len() {
+            self.jump();
+        }
+        true
+    }
+}
+
+/// What `typed` completes to among `names`: the longest common start of the names it begins, in the names' own case.
+/// The names that begin with it as typed win over those that do only without case. `None` when nothing longer than what
+/// was typed is common to them, unless the one match only differs in case.
+fn completion<'a>(typed: &str, names: &'a [String]) -> Option<&'a str> {
+    let folded = typed.to_lowercase();
+    let exact: Vec<&String> = names.iter().filter(|name| name.starts_with(typed)).collect();
+    let matches = if exact.is_empty() {
+        names
+            .iter()
+            .filter(|name| name.to_lowercase().starts_with(&folded))
+            .collect()
+    } else {
+        exact
+    };
+    let first = matches.first()?.as_str();
+    let common = matches.iter().fold(first.len(), |len, name| {
+        first
+            .char_indices()
+            .zip(name.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(len.min(name.len()), |((at, _), _)| len.min(at))
+    });
+    let fill = first.get(..common)?;
+    // Two names that differ in case early (`Docs`, `docs-old`) have less in common than what was typed: it stays.
+    (fill.chars().count() >= typed.chars().count()).then_some(fill)
 }

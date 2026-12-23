@@ -131,7 +131,7 @@ async fn a_refresh_reads_models_dev_and_marks_what_it_dropped() {
     let sources = config.model_sources(&models);
     assert_eq!(
         sources,
-        ["models.dev: fetched now (opencode 146, opencode-go 45) · 3 stale"]
+        ["models.dev: fetched now (opencode 146, opencode-go 45, anthropic 0, google 0) · 3 stale"]
     );
     // And it is cached for the next start, with its fetch timestamp.
     let cache: serde_json::Value =

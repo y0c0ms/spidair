@@ -472,7 +472,9 @@ fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     }];
     if let Some(level) = &d.thinking_level {
         let (glyph, token) = thinking(level, g);
-        model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
+        if !glyph.is_empty() {
+            model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
+        }
         model.push(Span::styled(format!(" {level}"), theme.fg(Token::Dim)));
     }
     let mut items = Vec::new();
@@ -937,6 +939,25 @@ mod tests {
         assert!(d.add_event(&end(usage(50, 0, 0.0))));
         assert!(!d.context_edited);
         assert_eq!(d.context_used, Some(50));
+    }
+
+    #[test]
+    fn a_compacted_context_counts_from_its_estimate_not_the_usage_before() {
+        let mut d = FooterData::default();
+        d.add_event(&end(usage(360_000, 0, 0.0)));
+        assert_eq!(d.context_used, Some(360_000));
+        // The compaction's summary and the kept tail carry no usage: the whole context is estimated.
+        d.set_context(&[user("summary"), user("tail")]);
+        d.set_context_edited(true);
+        assert_eq!(d.context_used, Some(3), "7 and 4 characters: 2 and 1 tokens");
+        assert!(d.add_event(&AgentEvent::MessageEnd {
+            message: Box::new(user("prompt"))
+        }));
+        assert_eq!(
+            d.context_used,
+            Some(5),
+            "the prompt's 2 tokens add to the estimate, not to the 360k usage"
+        );
     }
 
     #[test]

@@ -6,9 +6,9 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Mock, Reply, model, text};
-use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction, context_tokens};
-use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result, StopReason, UserMessage};
+use common::{Mock, Reply, kind, model, text};
+use spidair_agent::{Agent, AgentConfig, AgentEvents, CompactOutcome, Compaction, context_tokens};
+use spidair_types::{AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Result, StopReason, UserMessage};
 
 const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
 const NOTICE: &str = "context full: compacted 2 entries and retried";
@@ -95,6 +95,34 @@ async fn an_overflow_compacts_once_and_retries_with_the_replacement_and_a_notice
     assert!(
         last_error(&agent).is_none(),
         "the retry's answer ends the run, not the overflow"
+    );
+}
+
+/// Polls `events` until the run's `agent_end`; the `type` of each event before it.
+async fn kinds_until_agent_end(mut events: AgentEvents) -> Vec<String> {
+    let mut kinds = Vec::new();
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, AgentEvent::AgentEnd { .. }) {
+            break;
+        }
+        kinds.push(kind(&ev));
+    }
+    kinds
+}
+
+#[tokio::test]
+async fn an_overflow_compaction_tells_the_listeners_the_conversation_was_compacted() {
+    let mock = Mock::new(vec![Reply::Fail(OVERFLOW.into()), text("answered")]);
+    let agent = agent(&mock, Some(Arc::new(Summary::default())));
+    // The subscriber polls while the run goes on: the compaction waits for it.
+    let poller = tokio::spawn(kinds_until_agent_end(agent.subscribe()));
+    agent.prompt(user("go")).await;
+
+    let kinds = poller.await.unwrap();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "compacted").count(),
+        1,
+        "one compaction, one event: {kinds:?}"
     );
 }
 

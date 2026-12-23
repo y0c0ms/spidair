@@ -294,6 +294,25 @@ mod socket {
     }
 
     #[tokio::test]
+    async fn a_disabled_server_is_not_listed_to_its_children() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        // The same server, disabled in mcp.json: its cache is still fresh, so only the flag keeps it out.
+        let mut disabled = f.cfg.clone();
+        disabled.disabled.insert("fake".to_owned());
+        let socket = endpoint_in(f.dir.path());
+        let _broker = bind_at(&socket, &disabled, &f.cache, Allow::All).await;
+
+        let tools = broker_tools(&socket).await.expect("child");
+        assert!(
+            tools.is_empty(),
+            "{:?}",
+            tools.iter().map(|t| t.definition().name).collect::<Vec<_>>()
+        );
+        assert_eq!(starts(&f.marker), 0, "the disabled server was not started");
+    }
+
+    #[tokio::test]
     async fn cancel_from_a_child_aborts_the_remote_call() {
         let f = fixture();
         populate(&f.cfg, &f.cache, &[&f.marker]).await;

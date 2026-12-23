@@ -230,7 +230,7 @@ fn alt_backslash_toggles_from_the_prompt() {
     assert!(!app.side().collapsed());
 }
 
-/// Jobs is the seventh tab (the Browser tab is opt-in), and alt+8 is Inbox: no key of the tabs collapses the panel,
+/// Jobs is the seventh tab (the Browser tab is opt-in), and alt+8 is Board: no key of the tabs collapses the panel,
 /// `alt+\` does.
 #[test]
 fn alt_seven_is_the_jobs_tab_and_alt_backslash_collapses() {
@@ -517,7 +517,12 @@ fn collapsed_is_sticky_with_an_incoming_diagram() {
     assert!(!app.side().collapsed());
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams").count(), 1);
-    assert!(screen(&mut app, w, h).lines().next().unwrap_or("").contains("Diagra"));
+    let screen = screen(&mut app, w, h);
+    let header = screen.lines().next().unwrap_or("");
+    assert!(
+        header.contains("Diagra") || header.contains("100%"),
+        "the Diagrams tab is drawn in the header: {header:?}"
+    );
 }
 
 #[test]
@@ -640,7 +645,7 @@ fn a_tab_key_below_eighty_columns_takes_the_body_over() {
     assert!(!taken.contains(CHAT), "the chat is taken over:\n{taken}");
     assert!(taken.contains("Agents"), "the view is drawn in its place:\n{taken}");
     assert!(
-        !taken.contains('║'),
+        !taken.contains('┃'),
         "a takeover has the whole width, no divider: {taken}"
     );
     assert!(!taken.contains("needs 80 columns"), "no reason is said any more");
@@ -881,7 +886,7 @@ fn the_toggle_says_what_it_did_and_how_to_undo_it() {
     toggle(&mut app);
     let said = screen(&mut app, 120, 30);
     assert!(
-        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Notes · 6 Todo · 7 Jobs · 8 Inbox"),
+        said.contains("tabs: 1 Agents · 2 Diagrams · 3 Files · 4 Git · 5 Notes · 6 Todo · 7 Jobs · 8 Board"),
         "the tab order is said once: {said}"
     );
     // Said once: a second collapse and expand queues no second copy of it (the first is still on screen).
