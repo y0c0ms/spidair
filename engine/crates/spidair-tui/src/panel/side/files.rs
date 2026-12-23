@@ -2,7 +2,8 @@
 //!
 //! Body, top to bottom: the **roots row** (the folders the tab jumps to, numbered `1`–`9` in the order they are drawn,
 //! with a `…` button for the ones that do not fit and `+ pin` for the folder shown), the **breadcrumb** (every folder of
-//! the path is a button; `ctrl+l` turns it into a typed path), the **search field** (always there, with the `Names` and
+//! the path is a button, starting at the view root when there is one; `ctrl+l` turns it into a typed path), the **search
+//! field** (always there, with the `Names` and
 //! `Contents` buttons), the **filters** row (`changed only`, the sort), a rule, the **list**, the act row (`↵ open`,
 //! `@ attach`) and two hint rows at the foot.
 //!
@@ -19,10 +20,18 @@
 //! does, `@` attaches the file to the prompt as `@path`, `[`/`]` walk the folder history, `/` or `ctrl+p` (from anywhere)
 //! focus the search field, `1`–`9` open a root, `+` pins the folder shown, `x` unpins the pinned root shown, `alt+←`/
 //! `alt+→` move a pinned root, `c` shows the changed paths only, `s` cycles the sort, `r` reads everything again,
-//! `ctrl+l` types a path, `~` is home, `\` the root, `.` the session folder. The wheel scrolls 3 rows.
+//! `ctrl+l` types a path, `~` is home, `\` the filesystem root, `.` the session folder (and clears the view root).
+//! `shift+enter` (`alt+enter` in a terminal that sends plain Enter for Shift+Enter) on a folder makes it the **view
+//! root**: the breadcrumb starts at it, the search covers only it, and the roots row lists it (not as a pin) and lights
+//! it. `enter` on a folder still opens it in the tree. `alt+p` pins the folder shown from anywhere in the tab, the
+//! search field included. The wheel scrolls 3 rows.
 //!
 //! While the search field has the focus it has every key: typed text is the query, `tab` flips `Names`/`Contents`,
-//! the arrows move through the results, `enter` opens the selected one, `esc` gives the keys back (the query stays).
+//! the arrows move through the results, `enter` opens the selected one (a result still on its way — the project index
+//! read or the streamed search has not answered — is opened when it arrives; `shift+enter` makes a folder the view
+//! root), `esc` gives the keys back (the query stays). `alt+p` pins the folder shown; `+` is text there. A paste fills
+//! the query; a line end at its end opens the selected result, so a Windows console that reads a typed line and its
+//! Enter as one paste does what the keys do.
 //!
 //! **Nothing here blocks the draw.** The folder read ([`crate::panel::files::walk::read`]), the project index
 //! ([`crate::panel::files::fuzzy::spawn`]) and every contents search run on threads and come back over channels the view
@@ -34,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -62,6 +71,9 @@ const DRAIN_MAX: usize = 256;
 const LOADING_POLL: Duration = Duration::from_millis(100);
 /// How long a project index is trusted before the search field walks the project again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long the view may stay hidden before its project index is dropped: the index is the largest thing the view keeps,
+/// and the next search walks the project again (see [`FilesView::tick`]).
+const INDEX_HIDDEN_TTL: Duration = Duration::from_mins(10);
 
 /// Where the changed files come from: git (the session's baseline of the repository) or, outside a repository, the
 /// content the edit and write calls replaced (see `changes_local`).
@@ -138,7 +150,7 @@ enum Pick {
 /// The Files view. See the [module docs](self).
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent flags: follow the selection, changed only, a folder read in flight, an index read in flight"
+    reason = "independent flags: follow the selection, changed only, a folder read in flight, an index read in flight, an Enter waiting for the search's results"
 )]
 pub struct FilesView {
     /// The session's folder: what the git scan reads, and what a typed relative path is relative to.
@@ -164,6 +176,8 @@ pub struct FilesView {
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
     pub(crate) follow: bool,
+    /// An `Enter` on the search results while they were still on their way (see [`FilesView::open`]).
+    pub(crate) open_pending: bool,
     /// The window of the last render, and how many rows it showed.
     pub(crate) window: walk::Window,
     pub(crate) page: usize,
@@ -189,6 +203,8 @@ pub struct FilesView {
     index_rx: Receiver<fuzzy::Index>,
     pub(crate) index_busy: bool,
     index_at: Option<Instant>,
+    /// When the view was last seen hidden, while it is hidden (see [`INDEX_HIDDEN_TTL`]).
+    hidden_since: Option<Instant>,
     /// The contents search's rows and its own selection.
     pub(crate) hits: Vec<search::Hit>,
     pub(crate) hit_at: usize,
@@ -218,15 +234,26 @@ pub struct FilesView {
     pub(crate) visible_items: usize,
     /// The root the view is in: the last one chosen, which the row lights.
     pub(crate) lit: Option<PathBuf>,
+    /// The folder Shift+Enter made the view root: the breadcrumb starts at it and the search covers it. `None` is the
+    /// project (the default), which the search covers as before.
+    pub(crate) view_root: Option<PathBuf>,
     /// The pinned folders, in the order the settings hold them.
     pins: Vec<PathBuf>,
+    /// The last `+`, `alt+p` or `+ pin` press found the folder shown pinned already: the foot says so until the next key
+    /// or click.
+    pub(crate) already_pinned: bool,
     /// The home folder: the roots row's `home` button and the breadcrumb's `~`.
     pub(crate) home: Option<PathBuf>,
     filesystem: Vec<PathBuf>,
+    /// The drives being probed (Windows): the filesystem roots arrive here when every drive has answered.
+    drives: Option<Receiver<Vec<PathBuf>>>,
     worktrees: Vec<PathBuf>,
     extensions: Vec<roots::ExtensionRoot>,
     /// The menu the list shows instead of the folder, while one is open.
     pub(crate) menu: Option<Menu>,
+    /// The search field was opened from the prompt (see [`FilesView::focus_search_from_prompt`]): its `esc` gives the
+    /// keys back there, not to the list.
+    search_from_prompt: bool,
 }
 
 impl FilesView {
@@ -261,11 +288,19 @@ impl FilesView {
     fn blank(session: PathBuf, source: Source, root: PathBuf) -> Self {
         let (tx, rx) = channel();
         let (index_tx, index_rx) = channel();
+        // The placeholder of the side panel (no session folder yet) reads no drives: nothing draws its roots, and a
+        // probe would wake the app while it sits idle (the app's idle-frame tests).
+        let drives = if session.as_os_str().is_empty() {
+            None
+        } else {
+            roots::probe_drives()
+        };
         Self {
             worktrees: roots::worktrees(&root),
             root,
             dir: session.clone(),
             lit: Some(session.clone()),
+            view_root: None,
             session,
             source,
             changes: Vec::new(),
@@ -278,6 +313,7 @@ impl FilesView {
             selected: 0,
             scroll: 0,
             follow: true,
+            open_pending: false,
             window: walk::Window::of(0, 1, 0),
             page: 1,
             slots: Slots::default(),
@@ -295,6 +331,7 @@ impl FilesView {
             index_rx,
             index_busy: false,
             index_at: None,
+            hidden_since: None,
             hits: Vec::new(),
             hit_at: 0,
             hit_scroll: 0,
@@ -313,10 +350,13 @@ impl FilesView {
             items: Vec::new(),
             visible_items: 0,
             pins: Vec::new(),
+            already_pinned: false,
             home: home_dir(),
             filesystem: roots::filesystem(),
+            drives,
             extensions: Vec::new(),
             menu: None,
+            search_from_prompt: false,
         }
     }
 
@@ -324,6 +364,13 @@ impl FilesView {
     #[must_use]
     pub fn is_local(&self) -> bool {
         matches!(self.source, Source::Local(_))
+    }
+
+    /// `ctrl+p` from the prompt: the search field takes the keys, and its `esc` gives them back to the prompt (the
+    /// operator's focus, not the list's). See [`FilesView::focus_search`].
+    pub fn focus_search_from_prompt(&mut self) {
+        self.focus_search();
+        self.search_from_prompt = true;
     }
 
     /// The folder shown.
@@ -350,6 +397,11 @@ impl FilesView {
         &self.pins
     }
 
+    /// Whether the folder shown is pinned: its `+ pin` button is dim then.
+    pub(crate) fn shown_is_pinned(&self) -> bool {
+        self.pins.contains(&self.dir)
+    }
+
     /// Replaces the pinned folders (the settings' `files.pins` at start, and the pins of the session before a switch).
     pub fn set_pins(&mut self, pins: Vec<PathBuf>) {
         self.pins = pins;
@@ -364,6 +416,7 @@ impl FilesView {
 
     /// Replaces the change list, and so the marks. The selection stays on the same child when it is still listed.
     pub fn set_changes(&mut self, changes: Vec<Change>) {
+        let keep = self.selected_path();
         self.changed = changes
             .iter()
             .enumerate()
@@ -373,6 +426,9 @@ impl FilesView {
         self.rebuild_marks();
         self.refind();
         self.refilter();
+        if self.showing() == Showing::Tree {
+            self.reselect(keep);
+        }
     }
 
     /// Scans the repository again ([`changes::scan`] against the baseline) and reads the shown folder again. Returns
@@ -472,6 +528,11 @@ impl FilesView {
         self.seen() == 0
     }
 
+    /// Whether a read of the shown folder is in flight.
+    pub(crate) fn is_reading(&self) -> bool {
+        self.loading
+    }
+
     /// Reads the shown folder again on a thread. The answer is dropped when a newer read started in the meantime.
     fn reload(&mut self) {
         if self.dir.as_os_str().is_empty() || self.dir.is_file() {
@@ -508,6 +569,7 @@ impl FilesView {
         self.selected = 0;
         self.scroll = 0;
         self.follow = true;
+        self.open_pending = false;
         self.error = None;
         self.focus = Focus::None;
         self.menu = None;
@@ -614,6 +676,7 @@ impl FilesView {
     }
 
     /// The tree's rows: every row of the folder, or with `changed only` the ones that carry a change (the way up stays).
+    /// The selection is clamped to the tree's rows only while the tree shows: the search results' selection is theirs.
     fn refilter(&mut self) {
         let all = self.listing.matching("");
         self.rows = if self.changed_only {
@@ -621,15 +684,17 @@ impl FilesView {
         } else {
             all
         };
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        if self.showing() == Showing::Tree {
+            self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        }
         self.follow = true;
     }
 
     /// Whether the tree row `row` carries a change: a file the session changed, or a folder holding one.
     fn is_marked(&self, row: usize) -> bool {
         match self.listing.row(row) {
-            Some(walk::Row::Entry(entry)) if entry.dir => self.marks.dirs.contains(&entry.name),
-            Some(walk::Row::Entry(entry)) => self.marks.files.contains_key(&entry.name),
+            Some(walk::Row::Entry(entry)) if entry.dir => self.marks.dirs.contains(&entry.path),
+            Some(walk::Row::Entry(entry)) => self.marks.files.contains_key(&entry.path),
             _ => true,
         }
     }
@@ -637,14 +702,14 @@ impl FilesView {
     /// Matches the query again against the project index, when the list shows names. The matches replace the old ones
     /// and the selection stays where it was, clamped.
     pub(crate) fn refind(&mut self) {
-        if self.mode != Mode::Name {
+        // An index of another folder (the scope moved while it was read) has paths this view cannot open: no matches.
+        if self.mode != Mode::Name || self.index.root != self.scope() {
             self.found.clear();
             return;
         }
         let changed_only = self.changed_only;
-        let changed = &self.changed;
         self.found = fuzzy::rank(&self.query.text, &self.index.entries, |rel| {
-            !changed_only || changed.contains_key(rel)
+            !changed_only || self.change_key(rel).is_some_and(|key| self.changed.contains_key(&key))
         });
         self.selected = self.selected.min(self.found.len().saturating_sub(1));
     }
@@ -729,14 +794,25 @@ impl FilesView {
     }
 
     /// `Enter` on the selected row: a menu's root opens, a contents hit opens its file at the line, a match opens its
-    /// file or folder, and a tree row toggles a folder, goes up on `..`, or opens the file in the edit view.
+    /// file or folder, and a tree row toggles a folder, goes up on `..`, or opens the file in the edit view. When the
+    /// list shows search results that are still being worked out (the project index read for `Names`, the streamed
+    /// search for `Contents`), there is nothing to open yet: the `Enter` is kept and the selected result is opened as
+    /// soon as it arrives (`open_pending`).
     fn open(&mut self) -> bool {
-        match self.showing() {
+        self.open_as(false)
+    }
+
+    /// [`FilesView::open`], or with `as_root` (Shift+Enter) a folder becomes the view root instead of opening: see
+    /// [`FilesView::set_view_root`]. A file opens the same either way. A result still on its way is kept as
+    /// [`FilesView::open_pending`] as `open` does.
+    pub(super) fn open_as(&mut self, as_root: bool) -> bool {
+        let opened = match self.showing() {
             Showing::Menu => self.open_menu_row(),
             Showing::Contents => self.open_hit(),
-            Showing::Names => self.open_found(),
+            Showing::Names => self.open_found(as_root),
             Showing::Tree => match self.pick() {
                 Some(Pick::Up) => self.up(),
+                Some(Pick::Dir(path)) if as_root => self.set_view_root(path),
                 Some(Pick::Dir(path)) => self.toggle(path),
                 Some(Pick::File(path)) => {
                     self.request = Some(crate::panel::side::open_request(path));
@@ -744,6 +820,47 @@ impl FilesView {
                 }
                 None => false,
             },
+        };
+        self.open_pending =
+            !opened && matches!(self.showing(), Showing::Names | Showing::Contents) && self.results_waiting();
+        opened
+    }
+
+    /// Whether the search's results are still on their way: the project index is being read (`Names`) or the streamed
+    /// search is running (`Contents`).
+    fn results_waiting(&self) -> bool {
+        match self.showing() {
+            Showing::Names => self.index_busy,
+            Showing::Contents => self.live.as_ref().is_some_and(search::Running::running),
+            Showing::Tree | Showing::Menu => false,
+        }
+    }
+
+    /// An `Enter` remembered while the search's results were still coming: opens the selected result now that they are
+    /// in (giving the list the keys if the field had them), or forgets it when the search has answered without one.
+    fn flush_open(&mut self) {
+        if !self.open_pending {
+            return;
+        }
+        match self.showing() {
+            Showing::Names if self.found.is_empty() => {
+                if !self.index_busy {
+                    self.open_pending = false;
+                }
+            }
+            Showing::Contents if self.hits.is_empty() => {
+                if !self.results_waiting() {
+                    self.open_pending = false;
+                }
+            }
+            Showing::Names | Showing::Contents => {
+                let opened = self.open();
+                self.open_pending = false;
+                if opened && self.focus == Focus::Search {
+                    self.focus = Focus::None;
+                }
+            }
+            Showing::Tree | Showing::Menu => self.open_pending = false,
         }
     }
 
@@ -757,19 +874,23 @@ impl FilesView {
 
     /// `Enter` on a match: a file opens in the edit view (the search stays, so the next one can be opened); a folder
     /// is gone to, and the search is cleared.
-    fn open_found(&mut self) -> bool {
+    fn open_found(&mut self, as_root: bool) -> bool {
         let Some(found) = self.found.get(self.selected) else {
             return false;
         };
         let Some(entry) = self.index.entries.get(found.at) else {
             return false;
         };
-        let path = self.root.join(&entry.rel);
+        let path = self.scope().join(&entry.rel);
         if entry.dir {
             self.focus = Focus::None;
             self.query = Edit::default();
             self.refind();
-            return self.go(path);
+            return if as_root {
+                self.set_view_root(path)
+            } else {
+                self.go(path)
+            };
         }
         self.request = Some(crate::panel::side::open_request(path));
         true
@@ -817,7 +938,7 @@ impl FilesView {
     /// `Enter` on a contents result: the file it names, at the line it matched.
     fn open_hit(&mut self) -> bool {
         let (path, line) = match self.hits.get(self.hit_at) {
-            Some(hit) => (self.root.join(&hit.path), hit.line),
+            Some(hit) => (self.scope().join(&hit.path), hit.line),
             None => return false,
         };
         self.request = Some(ViewRequest::OpenEditView { path, line: Some(line) });
@@ -834,7 +955,7 @@ impl FilesView {
     }
 
     /// The selected file (a tree row, or a match) as a path, `None` on a folder or a row that is no file.
-    fn selected_file(&self) -> Option<PathBuf> {
+    pub(crate) fn selected_file(&self) -> Option<PathBuf> {
         match self.showing() {
             Showing::Tree => match self.pick()? {
                 Pick::File(path) => Some(path),
@@ -843,7 +964,7 @@ impl FilesView {
             Showing::Names => {
                 let found = self.found.get(self.selected)?;
                 let entry = self.index.entries.get(found.at)?;
-                (!entry.dir).then(|| self.root.join(&entry.rel))
+                (!entry.dir).then(|| self.scope().join(&entry.rel))
             }
             Showing::Menu | Showing::Contents => None,
         }
@@ -910,15 +1031,21 @@ impl FilesView {
             filesystem: &self.filesystem,
             pins: &self.pins,
             extensions: &self.extensions,
+            view: self.view_root.as_deref(),
         });
         self.items = roots::items(&self.roots);
     }
 
-    /// `+`, and the `+ pin` button: the folder shown joins the pinned folders, unless it is a root already.
+    /// `+`, `alt+p` and the `+ pin` button: the folder shown joins the pinned folders (a folder another root shows is
+    /// pinned too, and listed as a pin). A folder pinned already is not pinned twice: the foot says so instead.
     fn pin_current(&mut self) -> bool {
         let dir = self.dir.clone();
-        if !dir.is_dir() || self.roots.iter().any(|root| root.path == dir) {
+        if !dir.is_dir() {
             return false;
+        }
+        if self.pins.contains(&dir) {
+            self.already_pinned = true;
+            return true;
         }
         self.pins.push(dir);
         self.rebuild_roots();
@@ -994,7 +1121,7 @@ impl FilesView {
     /// `r`: the roots, the worktrees and the project index are read again, and the folder with them.
     fn reload_all(&mut self) -> bool {
         self.worktrees = roots::worktrees(&self.root);
-        self.filesystem = roots::filesystem();
+        self.drives = roots::probe_drives();
         self.rebuild_roots();
         self.index_at = None;
         self.reload();
@@ -1004,14 +1131,15 @@ impl FilesView {
 
     /// Starts reading the project's paths on a thread, unless one is in flight or the index is still fresh.
     pub(crate) fn ensure_index(&mut self) {
-        if self.index_busy || self.root.as_os_str().is_empty() {
+        let scope = self.scope().to_path_buf();
+        if self.index_busy || scope.as_os_str().is_empty() {
             return;
         }
-        if self.index_at.is_some_and(|at| at.elapsed() < INDEX_TTL) {
+        if self.index.root == scope && self.index_at.is_some_and(|at| at.elapsed() < INDEX_TTL) {
             return;
         }
         self.index_busy = true;
-        fuzzy::spawn(self.root.clone(), self.index_tx.clone());
+        fuzzy::spawn(scope, self.index_tx.clone());
     }
 
     /// Takes the project index when the thread sent it, and matches the query against it. True when it arrived.
@@ -1023,11 +1151,69 @@ impl FilesView {
         self.index_busy = false;
         self.index_at = Some(Instant::now());
         self.refind();
+        // The folder the search covers changed while this index was read: the index of the new one is read now.
+        if self.index.root != self.scope() {
+            self.index_at = None;
+            self.ensure_index();
+        }
+        self.flush_open();
         true
+    }
+
+    /// The folder the name search and the contents search cover: the view root when Shift+Enter set one, else the
+    /// project root.
+    pub(crate) fn scope(&self) -> &Path {
+        self.view_root.as_deref().unwrap_or(&self.root)
+    }
+
+    /// The key the change list holds the scope-relative path `rel` under (changes are relative to the project root).
+    /// None when the scope is outside the project, where no change is.
+    pub(crate) fn change_key(&self, rel: &str) -> Option<String> {
+        let within = self.scope().strip_prefix(&self.root).ok()?;
+        if within.as_os_str().is_empty() {
+            return Some(rel.to_owned());
+        }
+        Some(format!("{}/{rel}", within.to_string_lossy().replace('\\', "/")))
+    }
+
+    /// Shift+Enter on a folder: it becomes the view root. It is listed and lit in the roots row, the breadcrumb starts at
+    /// it, the search covers it, and the view goes to it. False when it is not a folder.
+    fn set_view_root(&mut self, path: PathBuf) -> bool {
+        if !path.is_dir() {
+            return false;
+        }
+        self.view_root = Some(path.clone());
+        self.rebuild_roots();
+        self.lit = Some(path.clone());
+        self.scope_changed();
+        self.go(path)
+    }
+
+    /// The scope changed: the project index is read again for the new folder, a contents search restarts over it, and
+    /// the names are matched again.
+    fn scope_changed(&mut self) {
+        self.index_at = None;
+        self.ensure_index();
+        if self.mode == Mode::Contents {
+            self.start_contents();
+        }
+        self.refind();
+    }
+
+    /// `.`: the session folder. The view root, when one is set, is cleared (its roots-row entry goes with it).
+    fn go_session(&mut self) -> bool {
+        let session = self.session.clone();
+        if self.view_root.take().is_some() {
+            self.rebuild_roots();
+            self.scope_changed();
+        }
+        self.lit = Some(session.clone());
+        self.go(session)
     }
 
     /// `ctrl+l`: the breadcrumb becomes a path field, opened on the folder shown.
     fn start_path(&mut self) -> bool {
+        self.open_pending = false;
         self.focus = Focus::Path;
         self.edit = Edit::new(short_path(&self.dir));
         self.error = None;
@@ -1037,6 +1223,7 @@ impl FilesView {
 
     /// `/`, and `ctrl+p` from anywhere: the search field takes the keys, with the query it had.
     pub fn focus_search(&mut self) {
+        self.search_from_prompt = false;
         self.focus = Focus::Search;
         self.error = None;
         self.pressed = None;
@@ -1046,22 +1233,47 @@ impl FilesView {
 
     /// Advances the view to `now`, drawn or not: takes what the workers sent, so a listing that arrived with the column
     /// collapsed ends the loading state (the rail's shimmer under the Files icon stayed until a click drew the view).
-    /// True when the loading state changed, so the rail is drawn again.
-    pub fn tick(&mut self, now: Instant) -> bool {
-        let was = self.loading;
-        self.pump(now);
-        was != self.loading
+    /// True when the loading state or the project index changed, so the screen is drawn again. `shown` says whether the
+    /// column draws the view now; a view hidden for [`INDEX_HIDDEN_TTL`] drops its project index.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
+        let was = (self.loading, self.index_busy);
+        let roots_changed = self.pump(now);
+        self.drop_index_when_hidden(now, shown);
+        was != (self.loading, self.index_busy) || roots_changed
     }
 
-    /// When the view next needs a [`FilesView::tick`]: soon while a folder read is in flight, `None` otherwise.
+    /// Drops the project index once the view has been hidden for [`INDEX_HIDDEN_TTL`]. A shown view forgets the time it
+    /// was hidden at.
+    fn drop_index_when_hidden(&mut self, now: Instant, shown: bool) {
+        if shown {
+            self.hidden_since = None;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= INDEX_HIDDEN_TTL && !self.index.entries.is_empty() {
+            self.index = fuzzy::Index::default();
+            self.index_at = None;
+        }
+    }
+
+    /// When the view next needs a [`FilesView::tick`]: soon while a folder read or the project index is in flight, while
+    /// the drives of a shown view are being probed, and when a hidden view's index is due to be dropped; `None`
+    /// otherwise. The index walk sends nothing that wakes the app, so only this poll takes its result (on a quiet screen
+    /// it would stay on "indexing the project…"). A hidden view reads its drives at its next draw (see
+    /// [`FilesView::pump_drives`]), so it does not poll for them.
     #[must_use]
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.loading.then(|| now + LOADING_POLL)
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        let loading = (self.loading || self.index_busy).then(|| now + LOADING_POLL);
+        let probing = (shown && self.drives.is_some()).then(|| now + LOADING_POLL);
+        let dropped = (!shown && !self.index.entries.is_empty())
+            .then(|| (self.hidden_since.unwrap_or(now) + INDEX_HIDDEN_TTL).max(now));
+        [loading, probing, dropped].into_iter().flatten().min()
     }
 
     /// Takes what the workers sent since the last frame. Called first by [`SideView::render`] and
-    /// [`SideView::on_key`], and never waits: a channel that is empty is done for this frame.
-    fn pump(&mut self, now: Instant) {
+    /// [`SideView::on_key`], and never waits: a channel that is empty is done for this frame. True when the drives
+    /// arrived and the roots were built again.
+    fn pump(&mut self, now: Instant) -> bool {
         self.clock = now;
         for _ in 0..DRAIN_MAX {
             let Ok(read) = self.rx.try_recv() else { break };
@@ -1071,6 +1283,22 @@ impl FilesView {
         }
         self.pump_index();
         self.pump_search();
+        self.pump_drives()
+    }
+
+    /// The drives the probe read, once they have all answered (see [`roots::probe_drives`]): they become the filesystem
+    /// roots of the roots row. True when they arrived now.
+    fn pump_drives(&mut self) -> bool {
+        let Some(drives) = &self.drives else {
+            return false;
+        };
+        let Ok(list) = drives.try_recv() else {
+            return false;
+        };
+        self.drives = None;
+        self.filesystem = list;
+        self.rebuild_roots();
+        true
     }
 
     /// A folder read arrived: the rows replace the list, the marks follow the changes, and the selection stays on the
@@ -1090,7 +1318,8 @@ impl FilesView {
         self.rebuild_marks();
         self.refilter();
         self.reselect(keep);
-        if fresh && self.listing.has_up() {
+        // The search results' selection is not the tree's: a listing that lands while they show leaves it alone.
+        if fresh && self.listing.has_up() && self.showing() == Showing::Tree {
             self.selected = self.selected.max(1).min(self.rows.len().saturating_sub(1));
         }
     }
@@ -1157,6 +1386,12 @@ impl SideView for FilesView {
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
         self.pump(self.clock);
+        self.already_pinned = false;
+        // `alt+p` pins the folder shown from anywhere in the tab: the search field takes `+` as text, not this.
+        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::ALT {
+            self.pin_current();
+            return true;
+        }
         match self.focus {
             Focus::Path => return self.path_key(key),
             Focus::Search => return self.search_key(key),
@@ -1197,7 +1432,17 @@ impl SideView for FilesView {
 
     /// The panel's focus left: the search field gives the keys up with it (its query stays).
     fn lost_focus(&mut self) {
+        self.open_pending = false;
         self.focus = Focus::None;
+    }
+
+    /// A paste while the search field has the keys: the text goes into the query, and a line end at its end is the
+    /// `Enter` that opens the selected result (see [`FilesView::paste_search`]).
+    fn on_paste(&mut self, text: &str) -> bool {
+        if self.focus != Focus::Search {
+            return false;
+        }
+        self.paste_search(text)
     }
 
     fn slash_filters(&self) -> bool {

@@ -11,6 +11,7 @@ struct MemHost {
     vars: HashMap<String, String>,
     files: HashMap<String, String>,
     dirs: HashMap<String, Vec<String>>,
+    wsl: bool,
 }
 
 impl MemHost {
@@ -32,6 +33,11 @@ impl MemHost {
 
     fn file(mut self, path: &str, text: &str) -> Self {
         self.files.insert(path.to_owned(), text.to_owned());
+        self
+    }
+
+    fn wsl(mut self) -> Self {
+        self.wsl = true;
         self
     }
 
@@ -61,6 +67,10 @@ impl Host for MemHost {
 
     fn subdirs(&self, dir: &str) -> Vec<String> {
         self.dirs.get(dir).cloned().unwrap_or_default()
+    }
+
+    fn wsl_installed(&self) -> bool {
+        self.wsl
     }
 }
 
@@ -189,13 +199,174 @@ fn windows_terminal_settings_that_name_a_missing_program_fall_back_to_pwsh() {
 fn windows_without_terminal_settings_the_default_is_pwsh_on_path_then_windows_powershell() {
     let found = detect(&windows_with_pwsh());
     assert_eq!(found.default, PWSH);
-    assert_eq!(found.choices, [PWSH, WINDOWS_POWERSHELL, CMD, WSL]);
+    assert_eq!(
+        found.choices,
+        [PWSH, WINDOWS_POWERSHELL, CMD],
+        "wsl.exe is not offered without a distribution"
+    );
+    assert_eq!(
+        detect(&windows_with_pwsh().wsl()).choices,
+        [PWSH, WINDOWS_POWERSHELL, CMD, WSL]
+    );
 
     let without_pwsh = MemHost::windows()
         .var("SystemRoot", "C:\\Windows")
         .var("PATH", "C:\\Tools")
         .file(WINDOWS_POWERSHELL, "");
     assert_eq!(detect(&without_pwsh).default, WINDOWS_POWERSHELL);
+}
+
+#[test]
+fn wsl_is_offered_only_when_a_distribution_is_installed() {
+    let installed = windows_with_pwsh().wsl();
+    assert!(detect(&installed).choices.contains(&WSL.to_owned()));
+    assert!(!detect(&windows_with_pwsh()).choices.contains(&WSL.to_owned()));
+}
+
+#[test]
+fn git_bash_is_found_from_the_git_folder_on_path_whatever_it_is_called() {
+    // A per-user install with git.exe on PATH in `cmd`, `bin` or `mingw64\bin`: each leads to the install's `bin\bash.exe`.
+    let root = "C:\\Users\\ana\\AppData\\Local\\Programs\\Git";
+    let bash = format!("{root}\\bin\\bash.exe");
+    for folder in ["cmd", "bin", "mingw64\\bin"] {
+        let host = windows_with_pwsh()
+            .var("ProgramFiles", "C:\\Program Files")
+            .var("PATH", &format!("{root}\\{folder};C:\\Program Files\\PowerShell\\7"))
+            .file(&format!("{root}\\{folder}\\git.exe"), "")
+            .file(&bash, "");
+        assert!(
+            detect(&host).choices.contains(&bash),
+            "git.exe in {folder}: {:?}",
+            detect(&host).choices
+        );
+    }
+}
+
+#[test]
+fn git_bash_is_found_in_the_per_user_install_when_git_is_not_on_path() {
+    let local = "C:\\Users\\ana\\AppData\\Local";
+    let bash = format!("{local}\\Programs\\Git\\bin\\bash.exe");
+    let host = windows_with_pwsh().var("LOCALAPPDATA", local).file(&bash, "");
+    assert!(detect(&host).choices.contains(&bash));
+}
+
+#[test]
+fn git_bash_of_program_files_wins_over_a_git_on_path_and_the_per_user_install() {
+    let program_files = "C:\\Program Files\\Git\\bin\\bash.exe";
+    let host = windows_with_pwsh()
+        .var("ProgramFiles", "C:\\Program Files")
+        .var("LOCALAPPDATA", "C:\\Users\\ana\\AppData\\Local")
+        .var("PATH", "C:\\Users\\ana\\AppData\\Local\\Programs\\Git\\cmd")
+        .file("C:\\Users\\ana\\AppData\\Local\\Programs\\Git\\cmd\\git.exe", "")
+        .file("C:\\Users\\ana\\AppData\\Local\\Programs\\Git\\bin\\bash.exe", "")
+        .file(program_files, "");
+    let bashes: Vec<String> = detect(&host)
+        .choices
+        .into_iter()
+        .filter(|c| c.ends_with("bash.exe"))
+        .collect();
+    assert_eq!(bashes, [program_files]);
+}
+
+#[test]
+fn shell_names_are_the_windows_shells_and_the_file_name_otherwise() {
+    assert_eq!(shell_name(PWSH), "PowerShell 7");
+    assert_eq!(shell_name(WINDOWS_POWERSHELL), "Windows PowerShell");
+    assert_eq!(shell_name(CMD), "cmd");
+    assert_eq!(shell_name(GIT_BASH), "Git Bash");
+    assert_eq!(shell_name(WSL), "WSL");
+    assert_eq!(shell_name("/usr/bin/zsh"), "zsh");
+    assert_eq!(shell_name("C:\\Tools\\nu.EXE"), "nu");
+}
+
+#[cfg(windows)]
+mod on_disk {
+    //! Git Bash detection on real folders: each layout of a Git install is a temp folder, and the host is the real file
+    //! system with the variables injected (a Windows-only test: wintest runs it natively).
+
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use super::super::{Host, SystemHost, detect};
+
+    /// The real file system and folders, with the variables the test sets.
+    struct DiskHost(HashMap<String, String>);
+
+    impl Host for DiskHost {
+        fn var(&self, name: &str) -> Option<String> {
+            self.0.get(name).cloned()
+        }
+        fn windows(&self) -> bool {
+            true
+        }
+        fn is_file(&self, path: &str) -> bool {
+            SystemHost.is_file(path)
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            SystemHost.read(path)
+        }
+        fn subdirs(&self, dir: &str) -> Vec<String> {
+            SystemHost.subdirs(dir)
+        }
+        fn wsl_installed(&self) -> bool {
+            false
+        }
+    }
+
+    /// `path` as a file of the test, its folders created.
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    fn host(root: &Path, path: &str) -> DiskHost {
+        let mut vars = HashMap::new();
+        vars.insert("SystemRoot".to_owned(), "C:\\Windows".to_owned());
+        vars.insert(
+            "ProgramFiles".to_owned(),
+            root.join("no-program-files").display().to_string(),
+        );
+        vars.insert("LOCALAPPDATA".to_owned(), root.join("local").display().to_string());
+        vars.insert("PATH".to_owned(), path.to_owned());
+        DiskHost(vars)
+    }
+
+    #[test]
+    fn git_bash_is_found_from_a_git_exe_in_each_folder_of_the_install() {
+        for folder in ["cmd", "bin", "mingw64\\bin"] {
+            let dir = tempfile::tempdir().unwrap();
+            let install = dir.path().join("Git");
+            let git_dir = install.join(folder);
+            touch(&git_dir.join("git.exe"));
+            touch(&install.join("bin").join("bash.exe"));
+            let found = detect(&host(dir.path(), &git_dir.display().to_string()));
+            let bash = install.join("bin").join("bash.exe").display().to_string();
+            assert!(
+                found.choices.contains(&bash),
+                "git.exe in {folder}: {:?}",
+                found.choices
+            );
+        }
+    }
+
+    #[test]
+    fn git_bash_is_found_in_the_per_user_install_without_git_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bash = dir
+            .path()
+            .join("local")
+            .join("Programs")
+            .join("Git")
+            .join("bin")
+            .join("bash.exe");
+        touch(&bash);
+        let found = detect(&host(dir.path(), "C:\\Tools"));
+        assert!(
+            found.choices.contains(&bash.display().to_string()),
+            "{:?}",
+            found.choices
+        );
+    }
 }
 
 #[test]

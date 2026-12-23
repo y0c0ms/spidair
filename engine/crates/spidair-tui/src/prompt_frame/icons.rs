@@ -93,6 +93,8 @@ pub struct Glyphs {
     pub bar_full: &'static str,
     /// The empty cell of a progress bar.
     pub bar_empty: &'static str,
+    /// The bar at the edge of a selected Jobs row, of a changed diff line and of an overlay's typed text.
+    pub edge_bar: &'static str,
     /// The corner that hangs a tool's result under its header.
     pub tail: &'static str,
     /// The mark of a note that is being edited.
@@ -170,6 +172,7 @@ pub static NERD: Glyphs = Glyphs {
     closed: "▸",
     bar_full: "▰",
     bar_empty: "▱",
+    edge_bar: "▌",
     tail: "↳",
     editing: "✎",
     box_open: "☐",
@@ -195,14 +198,14 @@ pub static NERD: Glyphs = Glyphs {
 
 /// The unicode glyph set: only characters every default Windows console font draws (`spidair_testkit::repertoire`).
 pub static UNICODE: Glyphs = Glyphs {
-    spinner: &["▀", "▐", "▄", "▌"],
+    spinner: &["-", "\\", "|", "/"],
     folder: "/",
     branch: "±",
     dirty_prefix: "?",
     up: "↑",
     down: "↓",
     cache_hit: "~",
-    context: "█",
+    context: "ctx",
     think_tokens: "+",
     speed: "»",
     jobs: "&",
@@ -216,7 +219,7 @@ pub static UNICODE: Glyphs = Glyphs {
     side: "│",
     fill: "─",
     ellipsis: "…",
-    thinking_level: ["·", ".", "░", "▒", "▓", "█", "█"],
+    thinking_level: ["", "", "", "", "", "", ""],
     state: ["~", "•", "=", "o", "!", ">"],
     mark: "•",
     failed: "×",
@@ -224,8 +227,9 @@ pub static UNICODE: Glyphs = Glyphs {
     pointer: ">",
     open: "v",
     closed: ">",
-    bar_full: "█",
-    bar_empty: "░",
+    bar_full: "━",
+    bar_empty: "─",
+    edge_bar: "┃",
     tail: "└",
     editing: "/",
     box_open: "o",
@@ -282,6 +286,7 @@ pub static ASCII: Glyphs = Glyphs {
     closed: ">",
     bar_full: "#",
     bar_empty: "-",
+    edge_bar: "▌",
     tail: "\\",
     editing: "/",
     box_open: "o",
@@ -512,11 +517,12 @@ mod tests {
         all
     }
 
-    /// The unicode tier draws only the console repertoire: every glyph of its table, in every position of the frame,
-    /// the footer, the transcript, the notes and the side panel.
+    /// The unicode tier draws only the console repertoire: every glyph of its table (the edge bar included, as the
+    /// overlays, the Jobs rows and the diff view draw it), in every position of the frame, the footer, the transcript,
+    /// the notes and the side panel.
     #[test]
     fn the_unicode_tier_draws_only_console_characters() {
-        for glyph in every_glyph(&UNICODE) {
+        for glyph in every_glyph(&UNICODE).into_iter().chain([UNICODE.edge_bar]) {
             for c in glyph.chars() {
                 assert!(
                     spidair_testkit::repertoire::in_repertoire(c),

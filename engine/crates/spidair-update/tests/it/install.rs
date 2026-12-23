@@ -9,7 +9,7 @@ use wiremock::MockServer;
 
 use crate::server::{
     TestKey, asset_name, hidden_release, layout_with, mount_bytes, mount_json, release_json, sha384_hex, sums_manifest,
-    tar_gz, test_key,
+    tar_gz, tar_gz_files, test_key,
 };
 
 /// A release the test server serves: signed by its own key.
@@ -126,8 +126,10 @@ async fn installs_a_verified_release_and_rolls_back() {
     );
     assert_eq!(layout.current().unwrap(), Some(fixture.version.clone()));
     assert_eq!(layout.previous().unwrap(), Some(current.clone()));
-
-    // The installed binary is the release's and runs.
+    assert!(
+        !layout.version_dir(&fixture.version).join("spidair-pdf").exists(),
+        "an archive without the PDF helper installs without one"
+    );
     let output = std::process::Command::new(layout.binary(&fixture.version))
         .arg("--version")
         .output()
@@ -145,6 +147,25 @@ async fn installs_a_verified_release_and_rolls_back() {
     assert_eq!(rollback(&layout).unwrap(), (fixture.version.clone(), current.clone()));
     assert_eq!(layout.current().unwrap(), Some(current));
     assert_eq!(layout.previous().unwrap(), Some(fixture.version));
+}
+
+#[tokio::test]
+async fn an_archive_with_the_pdf_helper_installs_the_helper_beside_the_engine() {
+    let fixture = Fixture::new("0.1.1", "");
+    let engine = super::server::engine_script("0.1.1", "deadbeef");
+    let archive = tar_gz_files(&[("spidair", engine.as_bytes()), ("spidair-pdf", b"#!/bin/sh\nexit 0\n")]);
+    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
+    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
+    let server = fixture.serve(&archive, &manifest, &signature).await;
+    let client = client(&server, None);
+    let (_home, layout) = home();
+
+    install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
+        .await
+        .unwrap();
+    let dir = layout.version_dir(&fixture.version);
+    assert_eq!(std::fs::read(dir.join("spidair-pdf")).unwrap(), b"#!/bin/sh\nexit 0\n");
+    assert!(layout.binary(&fixture.version).is_file());
 }
 
 #[tokio::test]

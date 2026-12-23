@@ -528,6 +528,38 @@ mod tests {
         read(dir, Sort::Name, true, &open).expect("read")
     }
 
+    /// The glyph of an extensionless file is read from its first line: a pipe has none until something writes to it, and a
+    /// disk image has no line end. Neither may keep the folder from being listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_and_a_huge_file_without_an_extension_do_not_hold_the_listing() {
+        use crate::panel::changes::tests::{mkfifo, within_seconds};
+
+        let dir = tree(&[("a.txt", ""), ("run", "#!/usr/bin/env python3\n")]);
+        mkfifo(&dir.path().join("pipe"));
+        let disk = fs::File::create(dir.path().join("disk")).expect("create");
+        // Sparse, and longer than the memory of the machine where the file system allows it.
+        if disk.set_len(1 << 42).is_err() {
+            disk.set_len(1 << 30).expect("set_len");
+        }
+        let root = dir.path().to_path_buf();
+        let listing = within_seconds(move || read_all(&root, &[])).expect("the folder is listed");
+        assert_eq!(names(&listing), ["..", "a.txt", "disk", "pipe", "run"]);
+        let kind = |name: &str| {
+            listing
+                .entries()
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.kind)
+        };
+        assert_eq!(
+            kind("run"),
+            Some(Kind::Python),
+            "a script is still told by its first line"
+        );
+        assert_eq!((kind("pipe"), kind("disk")), (Some(Kind::Plain), Some(Kind::Plain)));
+    }
+
     fn names(listing: &Listing) -> Vec<String> {
         (0..listing.len())
             .filter_map(|row| listing.row(row))

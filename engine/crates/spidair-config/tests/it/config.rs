@@ -501,7 +501,7 @@ fn matching_exact_fuzzy_prefix_and_thinking() {
     );
     // fuzzy: aliases before dated ids, then the highest id
     assert_eq!(id("sonnet-4-5").0, "anthropic/claude-sonnet-4-5");
-    assert_eq!(id("opus").0, "anthropic/claude-opus-5-5");
+    assert_eq!(id("opus").0, "anthropic/claude-opus-5-6");
     assert_eq!(id("anthropic/haiku").0, "anthropic/claude-haiku-5-5");
     assert_eq!(id("Tiny Local").0, "local/tiny");
     // thinking suffix; settings default; non-reasoning models are off

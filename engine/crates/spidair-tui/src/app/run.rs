@@ -22,7 +22,6 @@ use spidair_types::{AgentEvent, Message, StopReason};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use super::messages::RESTART_DRAFT_ENV;
 use super::plan::PlanRequest;
 use super::term::Term;
 use super::{App, AppCommand, UiRequest};
@@ -258,10 +257,7 @@ impl App {
 
     /// The prompt starts with the draft a restart carries (see `Handover::with_draft`), when this build was started by one.
     fn prefill_restart_draft(&mut self) {
-        if let Some(draft) = std::env::var_os(RESTART_DRAFT_ENV)
-            .and_then(|draft| draft.into_string().ok())
-            .filter(|draft| !draft.is_empty())
-        {
+        if let Some(draft) = self.restart_draft.take() {
             self.handle_ui(UiRequest::PrefillEditor(draft), Instant::now());
         }
     }
@@ -277,9 +273,9 @@ impl App {
     }
 
     /// Runs a hand-over the engine asked for between frames: `true` when the terminal and the process went to the new
-    /// build. A launch that fails takes the terminal back (the term does) and leaves an error notice; the app keeps
-    /// running, and the host is told too: away's report records the failure and the agent keeps working on it instead
-    /// of stopping.
+    /// build. The host has stopped this engine's work before it sends the hand-over (see `restart::hand_over`), so a launch
+    /// that fails leaves nothing to go on with: the terminal is taken back (the term does), the error is shown, and the app
+    /// quits (its exit prints the session's resume hint); the host is told too, and away's report records the failure.
     ///
     /// The terminal input is parked first: on Windows the new build runs on this console while this process waits for
     /// it, and a reader left running here would take keys from the new build. Parked, nothing reads the console until
@@ -307,16 +303,25 @@ impl App {
         self.stop_shell();
         self.apply_queued(inbox.queued(), out, reply, edit);
         let handover = handover.with_draft(&self.editor.text());
+        spidair_types::log_line(&format!(
+            "hand-over: console reader parked: no key is read from here on; the draft the new engine starts with is {} chars",
+            handover
+                .env
+                .iter()
+                .find(|(key, _)| key == super::RESTART_DRAFT_ENV)
+                .and_then(|(_, value)| value.as_ref())
+                .map_or(0, |value| value.to_string_lossy().chars().count())
+        ));
         match term.hand_over(&handover) {
             Ok(()) => true,
             Err(e) => {
-                input.resume();
                 self.widgets.notify(
-                    format!("restart failed: {e}; the engine keeps running"),
+                    format!("restart failed: {e}; the engine had stopped for the restart, so it ends here"),
                     Level::Error,
                     Instant::now(),
                 );
                 out.send(AppCommand::RestartFailed(e.to_string())).ok();
+                self.quit = true;
                 false
             }
         }

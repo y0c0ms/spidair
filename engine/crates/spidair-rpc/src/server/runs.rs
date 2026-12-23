@@ -25,7 +25,14 @@ pub(crate) fn user_message(text: String, images: Option<Vec<ImageContent>>) -> U
         return UserMessage::new(text);
     }
     let mut blocks = vec![ContentBlock::text(text)];
-    blocks.extend(images.into_iter().map(ContentBlock::Image));
+    blocks.extend(
+        images
+            .into_iter()
+            .map(|image| match spidair_image::fit_base64(&image.data, &image.mime_type) {
+                Some((data, mime)) => ContentBlock::image(data, mime),
+                None => ContentBlock::text("[Image omitted: it is over the size limit and could not be scaled.]"),
+            }),
+    );
     UserMessage::new(blocks)
 }
 

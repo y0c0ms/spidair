@@ -3,18 +3,40 @@
 //! Mirrors the Node status line (`extensions/status-line`, `refreshGit`): `git rev-parse --abbrev-ref HEAD`, then
 //! `git --no-optional-locks status --porcelain` on success. Each git call has a 2 s timeout; any failure reads as
 //! "no branch, nothing dirty". [`GitWatch`] runs the reads on a background thread, so the UI thread never runs git.
+//! [`RepoStamp`] reads the files a commit or a branch change moves, so the prompt starts git only when one of them
+//! changed (see `app/prompt.rs`).
 
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Upper bound for each git call.
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a running child is checked for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The name of the git program on this platform.
+const GIT_NAME: &str = if cfg!(windows) { "git.exe" } else { "git" };
+
+/// The git program, found once on PATH. A spawn by bare name probes every PATH folder before the one with git, and each
+/// probe that misses is a failed exec (90 a minute on an idle session before this, 2026-12-20); the full path is kept.
+/// Falls back to the bare name when no folder has git, so the spawn reports the error as before.
+fn git_program() -> &'static Path {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    GIT.get_or_init(|| find_on_path(GIT_NAME).unwrap_or_else(|| PathBuf::from(GIT_NAME)))
+}
+
+/// The first file called `name` in a PATH folder.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
 
 /// Branch and number of changed paths of a working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,15 +47,72 @@ pub struct GitStatus {
     pub dirty: usize,
 }
 
+/// The modification times of the files a read of the status depends on on a repository: `HEAD`, the index, the packed
+/// refs and the file of the branch `HEAD` names. A commit, a branch change, a stage or an unstage moves one of them.
+/// Edits to working files do not move any (the dirty count of such an edit comes at the prompt's fallback read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoStamp(Vec<(PathBuf, Option<SystemTime>)>);
+
+impl RepoStamp {
+    /// The stamp of the repository `cwd` is in, read from the files on disk (no process starts). `None` outside a
+    /// repository.
+    #[must_use]
+    pub fn of(cwd: &Path) -> Option<Self> {
+        let git_dir = find_git_dir(cwd)?;
+        let common = common_dir(&git_dir);
+        let head_path = git_dir.join("HEAD");
+        let head = fs::read_to_string(&head_path).unwrap_or_default();
+        let mut paths = vec![head_path, git_dir.join("index"), common.join("packed-refs")];
+        if let Some(branch) = head.trim().strip_prefix("ref: ") {
+            paths.push(common.join(branch));
+        }
+        Some(Self(
+            paths
+                .into_iter()
+                .map(|path| {
+                    let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+                    (path, modified)
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// The `.git` directory of the repository `cwd` is in: a folder, or a file that names one (a worktree or a submodule,
+/// `gitdir: <path>`), searched from `cwd` up.
+fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors().find_map(|dir| {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let target = text.lines().find_map(|line| line.strip_prefix("gitdir: "))?.trim();
+        Some(dir.join(target))
+    })
+}
+
+/// The directory of the shared refs and packed refs: the `commondir` a worktree names, else the git directory itself.
+fn common_dir(git_dir: &Path) -> PathBuf {
+    fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map_or_else(|| git_dir.to_path_buf(), |relative| git_dir.join(relative.trim()))
+}
+
 /// Reads the git status of `cwd`. Blocks for up to two git calls (2 s each).
 #[must_use]
 pub fn read(cwd: &Path) -> GitStatus {
-    let Some(head) = run("git", &["rev-parse", "--abbrev-ref", "HEAD"], cwd, TIMEOUT) else {
+    let Some(head) = run(git_program(), &["rev-parse", "--abbrev-ref", "HEAD"], cwd, TIMEOUT) else {
         return GitStatus::default();
     };
     // --no-optional-locks: a read-only status must not take .git/index.lock.
-    let dirty =
-        run("git", &["--no-optional-locks", "status", "--porcelain"], cwd, TIMEOUT).map_or(0, |out| count_dirty(&out));
+    let dirty = run(
+        git_program(),
+        &["--no-optional-locks", "status", "--porcelain"],
+        cwd,
+        TIMEOUT,
+    )
+    .map_or(0, |out| count_dirty(&out));
     GitStatus {
         branch: parse_branch(&head),
         dirty,
@@ -122,7 +201,7 @@ impl GitWatch {
 
 /// Runs `program args` in `cwd` and returns its stdout when it exits 0 within `timeout`.
 /// On timeout the child is killed and waited for; no other process is touched.
-fn run(program: &str, args: &[&str], cwd: &Path, timeout: Duration) -> Option<String> {
+fn run(program: &Path, args: &[&str], cwd: &Path, timeout: Duration) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -168,7 +247,7 @@ mod tests {
     #[test]
     fn runner_kills_a_child_that_outlives_the_timeout() {
         let started = Instant::now();
-        let out = run("sleep", &["5"], Path::new("."), Duration::from_millis(100));
+        let out = run(Path::new("sleep"), &["5"], Path::new("."), Duration::from_millis(100));
         assert_eq!(out, None);
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -179,12 +258,81 @@ mod tests {
 
     #[test]
     fn runner_returns_stdout_of_a_successful_child() {
-        let out = run("git", &["--version"], Path::new("."), TIMEOUT);
+        let out = run(git_program(), &["--version"], Path::new("."), TIMEOUT);
         assert!(out.is_some_and(|s| s.starts_with("git version")));
     }
 
     #[test]
     fn runner_returns_none_for_a_failing_child() {
-        assert_eq!(run("git", &["no-such-subcommand-xyz"], Path::new("."), TIMEOUT), None);
+        assert_eq!(
+            run(git_program(), &["no-such-subcommand-xyz"], Path::new("."), TIMEOUT),
+            None
+        );
+    }
+
+    /// A repository with one commit, in a fresh folder that lives while the returned directory does.
+    fn repo_with_commit() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "first"]);
+        dir
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = Command::new(git_program())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn an_unchanged_repository_has_the_same_stamp() {
+        let dir = repo_with_commit();
+        let before = RepoStamp::of(dir.path());
+        assert!(before.is_some(), "a repository has a stamp");
+        assert_eq!(RepoStamp::of(dir.path()), before);
+    }
+
+    #[test]
+    fn a_commit_changes_the_stamp() {
+        let dir = repo_with_commit();
+        let before = RepoStamp::of(dir.path());
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "second"]);
+        assert_ne!(RepoStamp::of(dir.path()), before);
+    }
+
+    #[test]
+    fn a_subfolder_has_the_stamp_of_the_repository_above_it() {
+        let dir = repo_with_commit();
+        let sub = dir.path().join("src");
+        fs::create_dir_all(&sub).expect("mkdir");
+        assert_eq!(RepoStamp::of(&sub), RepoStamp::of(dir.path()));
+    }
+
+    #[test]
+    fn a_folder_outside_any_repository_has_no_stamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(RepoStamp::of(dir.path()), None);
+    }
+
+    #[test]
+    fn git_is_resolved_once_to_a_full_path_when_it_is_on_path() {
+        let found = git_program();
+        assert!(found.is_absolute() || found == Path::new(GIT_NAME), "{found:?}");
     }
 }

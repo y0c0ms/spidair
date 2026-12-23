@@ -483,7 +483,7 @@ fn inline_draws_the_selected_activity_below_the_tree() {
     );
     // No border column on the left of the header, the divider or the activity.
     for y in [0, 10, 11] {
-        assert!(!row_text(&buf, y).starts_with('║'), "row {y}: {}", row_text(&buf, y));
+        assert!(!row_text(&buf, y).starts_with('┃'), "row {y}: {}", row_text(&buf, y));
     }
 }
 
@@ -734,7 +734,7 @@ fn body_has_no_header_and_no_border() {
             let line = row_text(&buf, y);
             assert!(!line.contains("Manager"), "no header at {w}: {line}");
             assert!(!line.contains("SIMPLE") && !line.contains("LEADS"), "no badge: {line}");
-            assert_ne!(buf[(0, y)].symbol(), "║", "no border at {w}, row {y}");
+            assert_ne!(buf[(0, y)].symbol(), "┃", "no border at {w}, row {y}");
         }
         // Two running runs, then the separator (the failed run is finished), and no divider with a border join.
         assert!(row_text(&buf, 2).starts_with("── finished"), "{}", row_text(&buf, 2));

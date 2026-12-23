@@ -24,6 +24,7 @@ mod inline;
 mod login;
 mod logout;
 mod loop_mode;
+mod mcp;
 mod model;
 mod new;
 mod plan;
@@ -37,6 +38,7 @@ mod rewind;
 mod session;
 mod settings;
 mod share;
+mod skills;
 mod swarm;
 mod thinking;
 mod todo;
@@ -63,6 +65,7 @@ pub const TABLE: &[Command] = &[
     export::COMMAND,
     import::COMMAND,
     import_providers::COMMAND,
+    mcp::COMMAND,
     share::COMMAND,
     bug::COMMAND,
     copy::COMMAND,
@@ -84,6 +87,7 @@ pub const TABLE: &[Command] = &[
     update::COMMAND,
     new::COMMAND,
     resume::COMMAND,
+    skills::COMMAND,
     tree::COMMAND,
     revert::COMMAND,
     compact::COMMAND,

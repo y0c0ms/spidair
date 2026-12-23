@@ -4,7 +4,7 @@
 use std::io::Write;
 
 use serde_json::Value;
-use spidair_types::{AgentEvent, AssistantEvent, Message, StopReason, blocks_text};
+use spidair_types::{AgentEvent, AssistantEvent, Message, REFUSED_PROMPT_KEY, StopReason, blocks_text};
 
 /// Longest tool line on stderr, in characters.
 const TOOL_LINE: usize = 120;
@@ -107,6 +107,13 @@ impl<O: Write, E: Write> Renderer<O, E> {
                 ),
                 _ => None,
             };
+        }
+        // A refused new prompt: its turn ends with the refusal, which replaces the provider's message the failure showed.
+        if let AgentEvent::TurnEnd { message, .. } = event
+            && let Message::Assistant(m) = message.as_ref()
+            && m.extra.contains_key(REFUSED_PROMPT_KEY)
+        {
+            self.failure.clone_from(&m.error_message);
         }
         if self.json {
             // `agent_settled` is an rpc line: print mode's stream ends at `agent_end`, as it always did.

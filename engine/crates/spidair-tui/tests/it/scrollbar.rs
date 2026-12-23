@@ -395,7 +395,7 @@ fn the_bar_stands_between_the_transcript_and_the_side_panel() {
     // is the transcript's last one.
     let divider = 71;
     // The panel's border marks the rows the side column is on screen; the bar is the cell beside it on every one.
-    let panel_rows: Vec<u16> = (0..height).filter(|&y| buf[(divider, y)].symbol() == "║").collect();
+    let panel_rows: Vec<u16> = (0..height).filter(|&y| buf[(divider, y)].symbol() == "┃").collect();
     assert!(
         panel_rows.len() > 10,
         "{}",
@@ -563,7 +563,7 @@ fn assert_the_bar_holds_the_edge(app: &mut App, width: u16, height: u16, collaps
     for y in 0..bar.len() {
         assert_eq!(
             buf[(side_x, u16::try_from(y).unwrap_or(0))].symbol(),
-            "║",
+            "┃",
             "{}",
             failure(&what(&format!("row {y} of the column is its divider")), &buf)
         );

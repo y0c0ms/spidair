@@ -121,6 +121,19 @@ impl ConsoleInput {
         self.write_records(&records)
     }
 
+    /// Presses one key: its key down and key up, with the virtual key `vk`, the character `ch` (`'\0'` for none) and the
+    /// control-key state `control` (the console's mask, such as `LEFT_CTRL_PRESSED`).
+    ///
+    /// # Errors
+    /// The write fails.
+    pub fn press_key(&self, vk: u16, ch: char, control: u32) -> io::Result<()> {
+        let unicode = u16::try_from(u32::from(ch)).unwrap_or(0);
+        self.write_records(&[
+            key_record(vk, unicode, control, true),
+            key_record(vk, unicode, control, false),
+        ])
+    }
+
     /// Types `text` one key at a time, `gap` apart: each key is written on its own, as a typist's keys are.
     ///
     /// # Errors

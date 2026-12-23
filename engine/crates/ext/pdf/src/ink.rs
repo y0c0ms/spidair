@@ -97,6 +97,48 @@ pub fn erase_hit(stroke: &InkStroke, at: [f32; 2], radius: f32) -> bool {
     })
 }
 
+/// A smooth curve through the points of a drag. The mouse reports a cell at a time, so the raw points sit on a grid and a
+/// stroke drawn between them looks like straight robotic steps; this averages each point with its neighbours (the ends
+/// stay put) and cuts the corners twice (Chaikin), which keeps the curve inside the hull of the points.
+#[must_use]
+pub fn smooth(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for p in points {
+        if pts.last() != Some(p) {
+            pts.push(*p);
+        }
+    }
+    if pts.len() < 3 {
+        return pts;
+    }
+    // A moving average of three: the staircase of the cell grid becomes a slope.
+    let averaged: Vec<[f32; 2]> = (0..pts.len())
+        .map(|i| {
+            if i == 0 || i + 1 == pts.len() {
+                pts[i]
+            } else {
+                [
+                    (pts[i - 1][0] + pts[i][0] * 2.0 + pts[i + 1][0]) / 4.0,
+                    (pts[i - 1][1] + pts[i][1] * 2.0 + pts[i + 1][1]) / 4.0,
+                ]
+            }
+        })
+        .collect();
+    let mut out = averaged;
+    for _ in 0..2 {
+        let mut next = Vec::with_capacity(out.len() * 2);
+        next.push(out[0]);
+        for w in out.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
+            next.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+        }
+        next.push(out[out.len() - 1]);
+        out = next;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +188,27 @@ mod tests {
         let s = stroke(&[[10.0, 10.0], [20.0, 10.0]]);
         assert!(erase_hit(&s, [12.0, 11.0], 3.0));
         assert!(!erase_hit(&s, [50.0, 50.0], 3.0));
+    }
+
+    #[test]
+    fn a_smoothed_stroke_keeps_its_ends_and_stays_inside_its_points() {
+        // A staircase, as a drag over cells reports it.
+        let raw = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [20.0, 20.0], [20.0, 40.0]];
+        let smooth = smooth(&raw);
+        assert_eq!(smooth.first(), raw.first());
+        assert_eq!(smooth.last(), raw.last());
+        assert!(smooth.len() > raw.len(), "more points: a curve, not steps");
+        assert!(
+            smooth
+                .iter()
+                .all(|p| (0.0..=20.0).contains(&p[0]) && (0.0..=40.0).contains(&p[1]))
+        );
+    }
+
+    #[test]
+    fn smoothing_a_dot_or_a_line_changes_nothing() {
+        assert_eq!(smooth(&[[1.0, 2.0]]), vec![[1.0, 2.0]]);
+        assert_eq!(smooth(&[[1.0, 2.0], [1.0, 2.0]]), vec![[1.0, 2.0]]);
+        assert_eq!(smooth(&[[0.0, 0.0], [4.0, 0.0]]), vec![[0.0, 0.0], [4.0, 0.0]]);
     }
 }

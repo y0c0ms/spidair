@@ -65,6 +65,8 @@ pub(crate) struct Built {
     pub(crate) base: BasePrompt,
     /// The task list the `todo` tool writes, for the extensions (`ExtHost::set_todo_store`).
     pub(crate) todo: TodoStore,
+    /// The run's skill switches (`/skills`), shared with the prompt and the injection.
+    pub(crate) control: Arc<spidair_skills::Control>,
 }
 
 /// The resumed context of `session` (see `Session::build_context`): none without a session, or with an empty one.
@@ -484,6 +486,31 @@ pub(crate) fn cache_options(
     }
 }
 
+/// A resumed session whose history starts with a local summary (step 4 of the self-heal ladder) sends its tools again on its
+/// first request, which the process that made the summary did not send. The bust is predicted, so it is announced before that
+/// request, like any predicted bust: the session was unusable before, so no question is asked.
+fn announce_local_summary(notify: &BustNotifier, context: &Context) {
+    // A compaction keeps the system state before its summary, so the summary is not always the first message.
+    let summarised = context.messages.iter().any(
+        |m| matches!(m, spidair_types::Message::CompactionSummary(c) if c.summary == spidair_types::LOCAL_SUMMARY),
+    );
+    if !summarised {
+        return;
+    }
+    let chars: usize = context
+        .messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map_or(0, |s| s.len()))
+        .sum();
+    notify(
+        &format!(
+            "Prompt cache will be busted: the session was summarised locally, so its first request sends its tools again (about {} tokens will be reprocessed).",
+            chars / 4
+        ),
+        BustCause::PrefixChange,
+    );
+}
+
 /// The bust notifier of a run: every bust is appended to `spidair.log` as `cache bust: <warning text>` (the warning
 /// names the cause), then shown through `notify` when there is one. The log keeps the bust where no warning is shown.
 fn logged_bust(notify: Option<BustNotifier>, log: impl Fn(&str) + Send + Sync + 'static) -> BustNotifier {
@@ -843,6 +870,9 @@ pub(crate) fn build_with(
     // The stats are shared with the compactions below: a compaction forgets the previous request (see `cache_notice`).
     let cache = links.cache_stats.clone();
     let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
+    if let Some(context) = resumed.as_ref() {
+        announce_local_summary(&logged_bust(links.bust.clone(), crate::ext_host::log_line), context);
+    }
     let provider = build_provider_with(
         &resolved.model,
         resolved.auth.as_ref(),
@@ -850,6 +880,7 @@ pub(crate) fn build_with(
     )?;
     let mut cfg = AgentConfig::new(provider, resolved.model.clone());
     cfg.usage_source = Some(Arc::new(usage_host::Windows(usage_service)));
+    let control = Arc::new(spidair_skills::Control::open(config.dir().path()));
     let base = BasePrompt {
         names: names.iter().map(|name| (*name).to_owned()).collect(),
         headless,
@@ -859,6 +890,8 @@ pub(crate) fn build_with(
         env: env.clone(),
         replaced: args.system_prompt.clone(),
         appended: args.append_system_prompt.clone(),
+        control: Arc::clone(&control),
+        built: Arc::new(Mutex::new(None)),
     };
     let base_prompt = base.text(cwd);
     cfg.system_prompt = wiring.system_prompt(&base_prompt);
@@ -896,7 +929,10 @@ pub(crate) fn build_with(
         } else {
             Arc::new(HostCompaction::new(shared.clone(), settings)) as Arc<dyn Compaction>
         };
-        cfg.compaction = Some(cache_notice::after_compaction(host, cache));
+        cfg.compaction = Some(skills::after_compaction(
+            cache_notice::after_compaction(host, cache),
+            Arc::clone(&control),
+        ));
     }
     cfg.notify = links.notify;
     let agent = Agent::new(cfg);
@@ -920,6 +956,7 @@ pub(crate) fn build_with(
         base_prompt,
         base,
         todo: todo_store,
+        control,
     })
 }
 
@@ -931,7 +968,7 @@ fn prompt_sections(
     context: &[prompt::ContextFile],
     date: &str,
     headless: bool,
-    env: &Env,
+    listing: Option<String>,
 ) -> prompt::SystemPrompt {
     let mut sections = prompt::default_prompt(tools, cwd, context, date);
     if headless {
@@ -944,7 +981,7 @@ fn prompt_sections(
     // With skill injection off, the prompt lists the skills the launcher gives Pi (`<skills>`, Pi's
     // `formatSkillsForPrompt`): a model that sees no list has to guess one exists. Node's skill-inject empties the
     // listing when it is on, and the matched skill's text then follows the prompt instead (`skills::Skills`).
-    if let Some(listing) = skills::prompt_listing(env, cwd, skills::current_root(env).as_deref()) {
+    if let Some(listing) = listing {
         sections.set_section("skills", listing);
     }
     // The operator's rules go into every run's prompt, the headless one included (see `prompt::OPERATOR_RULES`).
@@ -965,9 +1002,47 @@ pub(crate) struct BasePrompt {
     env: Env,
     replaced: Option<String>,
     appended: Option<String>,
+    /// The run's skill switches: the listing of the system prompt follows them.
+    control: Arc<spidair_skills::Control>,
+    /// The folder the last text was built for, with the date and context files it was built from.
+    built: Arc<Mutex<Option<PromptInputs>>>,
+}
+
+/// The inputs of a base prompt read from the disk or the clock, as the last build read them.
+#[derive(Clone)]
+struct PromptInputs {
+    folder: PathBuf,
+    today: String,
+    context: Vec<prompt::ContextFile>,
 }
 
 impl BasePrompt {
+    /// The date and the context files of a prompt in `cwd`: those of the last build for `cwd`, else read now and kept.
+    fn inputs(&self, cwd: &Path) -> (String, Vec<prompt::ContextFile>) {
+        let mut built = self.built.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = built.as_ref().filter(|last| last.folder == cwd) {
+            return (last.today.clone(), last.context.clone());
+        }
+        let context = if self.no_context_files {
+            Vec::new()
+        } else {
+            prompt::load_context_files(cwd, &self.agent_dir)
+        };
+        let fresh = PromptInputs {
+            folder: cwd.to_path_buf(),
+            today: ids::now_iso()[..10].to_owned(),
+            context,
+        };
+        let inputs = (fresh.today.clone(), fresh.context.clone());
+        *built = Some(fresh);
+        inputs
+    }
+
+    /// The run's skill switches (`/skills`).
+    pub(crate) fn control(&self) -> &Arc<spidair_skills::Control> {
+        &self.control
+    }
+
     /// The skills a run in `cwd` injects (see `Skills::for_profile`).
     pub(crate) fn skills(&self, cwd: &Path) -> Option<skills::Skills> {
         skills::Skills::for_profile(
@@ -975,19 +1050,25 @@ impl BasePrompt {
             cwd,
             skills::current_root(&self.env).as_deref(),
             self.headless,
+            &self.control,
         )
     }
 
     /// The system prompt for a run in `cwd`: Pi's default sections for the folder, or the prompt the arguments give.
+    ///
+    /// A rebuild for the folder of the last build keeps that build's date and context files, so a compaction's rebuild
+    /// changes the skills listing and nothing else. An edited `AGENTS.md` or a new day is read at the next session or
+    /// folder change.
     pub(crate) fn text(&self, cwd: &Path) -> String {
-        let context = if self.no_context_files {
-            Vec::new()
-        } else {
-            prompt::load_context_files(cwd, &self.agent_dir)
-        };
-        let today = &ids::now_iso()[..10];
+        let (today, context) = self.inputs(cwd);
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let mut sections = prompt_sections(&names, cwd, &context, today, self.headless, &self.env);
+        let listing = skills::prompt_listing(
+            &self.env,
+            cwd,
+            skills::current_root(&self.env).as_deref(),
+            &self.control,
+        );
+        let mut sections = prompt_sections(&names, cwd, &context, &today, self.headless, listing);
         if let Some(swarm) = &self.swarm {
             sections.set_section("swarm", swarm.clone());
         }
@@ -2034,7 +2115,45 @@ mod base_prompt_tests {
             env: Env::fixed(std::iter::empty::<(&str, &str)>()),
             replaced: None,
             appended: None,
+            control: Arc::new(spidair_skills::Control::open(
+                &std::env::temp_dir().join("spidair-base-prompt-agent"),
+            )),
+            built: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn a_rebuild_for_the_same_folder_changes_the_listing_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, folder) = (dir.path().join("home"), dir.path().join("project"));
+        let user_skill = home.join(".config/spidair/skills/pdf");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(
+            user_skill.join("SKILL.md"),
+            "---\nname: pdf\ndescription: Read PDF files.\n---\nBody.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("AGENTS.md"), "first project rules").unwrap();
+        let base = BasePrompt {
+            env: Env::fixed(vec![("HOME", home.display().to_string())]),
+            ..base()
+        };
+        let before = base.text(&folder);
+        assert!(before.contains("<name>pdf</name>") && before.contains("first project rules"));
+
+        // A switch and an edited AGENTS.md, then the compaction's rebuild for the same folder.
+        std::fs::write(folder.join("AGENTS.md"), "edited project rules").unwrap();
+        base.control().set_session("pdf", false);
+        let rebuilt = base.text(&folder);
+        assert!(
+            !rebuilt.contains("<name>pdf</name>"),
+            "the switch is in the listing: {rebuilt}"
+        );
+        assert!(
+            rebuilt.contains("first project rules") && !rebuilt.contains("edited project rules"),
+            "the context files are the ones the prompt was built with: {rebuilt}"
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use spidair_tui::app::{App, UiRequest};
 use spidair_tui::footer::FooterData;
 use spidair_tui::overlay::fixture::FixturePanel;
 use spidair_tui::overlay::{self, Overlay};
+use spidair_tui::prompt_frame::icons::{IconMode, glyphs};
 use spidair_tui::source::demo_script;
 
 /// The screen as text, trailing blanks trimmed.
@@ -92,7 +93,14 @@ fn overlay_surface_fills_the_frame_and_clears_the_chat_under_it() {
     let mut panel = fixture();
     let rect = overlay::frame_rect(&panel, area);
     let surface = Color::Rgb(38, 42, 52);
-    overlay::draw(&mut panel, area, &mut buf, &Theme::default(), Some(surface));
+    overlay::draw(
+        &mut panel,
+        area,
+        &mut buf,
+        &Theme::default(),
+        Some(surface),
+        glyphs(IconMode::Unicode),
+    );
     let inside = (rect.x + rect.width - 2, rect.bottom() - 2);
     assert_eq!(buf[inside].bg, surface, "the surface behind the body");
     assert_eq!(buf[(rect.x, rect.y)].symbol(), "╭", "rounded corner");
