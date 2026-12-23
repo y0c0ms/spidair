@@ -236,6 +236,11 @@ fn action_bar() -> SettingRow {
         label: String::new(),
         kind: RowKind::Buttons(vec![
             Button {
+                label: "Manage skills".into(),
+                tone: Tone::Accent,
+                command: "skills".into(),
+            },
+            Button {
                 label: "Restart".into(),
                 tone: Tone::Accent,
                 command: "restart".into(),
@@ -257,9 +262,21 @@ fn action_bar() -> SettingRow {
 fn the_action_bar_runs_restart_and_update_as_their_slash_commands() {
     let mut app = open_tab(vec![action_bar()]);
     press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Enter);
     assert_eq!(sent(&mut app), [AppCommand::Update(String::new())]);
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Enter);
     assert_eq!(sent(&mut app), [AppCommand::Restart(String::new())]);
+}
+
+#[test]
+fn the_manage_skills_button_opens_the_skills_popup() {
+    let mut app = open_tab(vec![action_bar()]);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut app),
+        [AppCommand::SkillsData],
+        "the button runs /skills, which opens the popup and asks for its skills"
+    );
 }

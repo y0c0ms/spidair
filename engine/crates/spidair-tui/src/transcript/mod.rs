@@ -212,9 +212,14 @@ impl Transcript {
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::MessageStart { .. }
             | AgentEvent::QueueUpdate { .. }
+            | AgentEvent::Compacted
             // A job's output line is for the Jobs tab, not the transcript.
             | AgentEvent::JobProgress { .. }
-            | AgentEvent::JobPid { .. } => {}
+            | AgentEvent::JobPid { .. }
+            // A repair or a local summary shows as the notice the retry carries (a custom message), not as the blocks it replaced.
+            | AgentEvent::SessionRepairs { .. }
+            | AgentEvent::SessionDrop { .. }
+            | AgentEvent::SessionCompaction { .. } => {}
             AgentEvent::MessageUpdate {
                 assistant_message_event: e,
             } => self.stream(e),

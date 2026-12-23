@@ -23,8 +23,6 @@ use ratatui::widgets::{Gauge, Paragraph};
 
 use super::{App, Handover};
 use scroll::ScrollBackend;
-#[cfg(not(unix))]
-use spidair_proctree::ProcessTree;
 
 mod scroll;
 
@@ -123,45 +121,40 @@ impl Term {
     /// starts in this process's place.
     ///
     /// Unix uses `exec`: the new engine keeps this pid and this terminal, and this function does not return when the
-    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does. Windows
-    /// has no `exec`: the candidate runs as a child that inherits this console, this engine waits for it and exits
-    /// with its code, so the old engine is a thin parent for the whole new session (its memory stays allocated while
-    /// the child runs). The parent must wait rather than exit: the shell that started this engine waits for this
-    /// process, and would read the console the new engine uses. So the caller has parked the terminal input first (see
-    /// `App::hand_over`): the parent waits without reading a key. On Windows the child is in a kill-on-close job, so a
-    /// parent that is killed takes the child with it. Either way the child inherits the environment, the parent's
-    /// `MALLOC_*` tuning included.
+    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does.
+    ///
+    /// Windows has no `exec`, and the engine does not wait for a child: the hand-over is written to the launcher's file
+    /// (the prompt's draft is in it by now), the terminal is given back, and this process exits with
+    /// [`HANDOVER_EXIT_CODE`](super::HANDOVER_EXIT_CODE). The launcher that started this engine then starts the candidate once this process has
+    /// gone, so the console is never read by two engines.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "on Windows the hand-over ends the process: this terminal is given back by `restore`"
+        )
+    )]
     pub(super) fn hand_over(&mut self, handover: &Handover) -> io::Result<()> {
-        let mut command = handover.command();
-        restore();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            let mut command = handover.command();
+            restore();
             let error = command.exec();
             self.resume()?;
             Err(error)
         }
         #[cfg(not(unix))]
         {
-            // The candidate runs in a kill-on-close job: a process that is killed while it runs takes the candidate with it,
-            // so no engine outlives the one that handed over. The job is released once the candidate ended on its own.
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(e) => {
-                    self.resume()?;
-                    return Err(e);
-                }
+            use super::HANDOVER_EXIT_CODE;
+            // The terminal is untouched when the file cannot be written: the caller keeps the engine running on it.
+            let written = match handover.launcher_file.as_deref() {
+                Some(file) => handover.save(file),
+                None => Err(io::Error::other("this engine was not started by the spidair launcher")),
             };
-            let mut tree = ProcessTree::assign(Some(child.id()));
-            let status = child.wait();
-            tree.release();
-            match status {
-                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-                Err(e) => {
-                    self.resume()?;
-                    Err(e)
-                }
-            }
+            written?;
+            restore();
+            std::process::exit(i32::from(HANDOVER_EXIT_CODE));
         }
     }
 }
@@ -176,6 +169,8 @@ pub struct LoadScreen {
     read: u64,
     started: Instant,
     drawn: Instant,
+    /// The terminal is given back for a question on the normal screen (see [`LoadScreen::pause`]): no frame is drawn.
+    paused: bool,
 }
 
 /// How often the loading frame is redrawn: a read reports every entry, and a frame per entry would cost more than the
@@ -195,6 +190,7 @@ impl LoadScreen {
             read: 0,
             started: now,
             drawn: now,
+            paused: false,
         };
         screen.draw()?;
         Ok(screen)
@@ -204,7 +200,23 @@ impl LoadScreen {
     /// cannot be drawn is skipped: the load goes on, and the next redraw tries again.
     pub fn advance(&mut self, bytes: u64) {
         self.read = self.read.saturating_add(bytes);
-        if self.drawn.elapsed() >= LOAD_REDRAW {
+        if !self.paused && self.drawn.elapsed() >= LOAD_REDRAW {
+            self.draw().ok();
+        }
+    }
+
+    /// Gives the terminal back to the normal screen and cooked mode, for a question the start asks before the app is up (an
+    /// external provider to approve): it would otherwise be drawn over the frame, and centred text of the frame's kind would be
+    /// cut at the left edge. [`LoadScreen::unpause`] takes the terminal back.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        Term::suspend();
+    }
+
+    /// Takes the terminal back after [`LoadScreen::pause`] and draws the frame again.
+    pub fn unpause(&mut self) {
+        self.paused = false;
+        if self.term.resume().is_ok() {
             self.draw().ok();
         }
     }
@@ -320,6 +332,24 @@ fn write_title_restore(out: &mut impl Write) -> io::Result<()> {
 fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     let set = if on { 'h' } else { 'l' };
     write!(out, "\x1b[?1000{set}\x1b[?1002{set}\x1b[?1006{set}")?;
+    // Pixel positions (1016) where the terminal knows them and reports its window size in pixels: the pen of the PDF tab
+    // draws where the pointer is, not at the middle of a cell. The app turns each position back into a cell for the rest.
+    if on {
+        // The probe runs once (raw mode is on): the terminal's reply to the pixel-mouse request and its cell size. Only a
+        // terminal the environment says draws kitty graphics is asked: the pen needs those pictures, and the probe reads
+        // the terminal's input for up to 300 ms, which would swallow keys typed at a terminal that does not answer.
+        if crate::panel::image::env_hint(|key| env::var(key).ok(), cfg!(windows)).kitty {
+            let _ = crate::panel::image::detect();
+        }
+        let pixels = crate::panel::image::pixel_mouse_supported() && crate::panel::cell::cell_px_known().is_some();
+        crate::panel::cell::set_pixel_mouse(pixels);
+        if pixels {
+            write!(out, "\x1b[?1016h")?;
+        }
+    } else if crate::panel::cell::pixel_mouse_on() {
+        write!(out, "\x1b[?1016l")?;
+        crate::panel::cell::set_pixel_mouse(false);
+    }
     out.flush()
 }
 

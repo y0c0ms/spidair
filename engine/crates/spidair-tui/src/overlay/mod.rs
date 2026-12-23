@@ -11,10 +11,12 @@
 pub mod import;
 pub mod login;
 pub mod login_list;
+pub mod mcp;
 pub mod model;
 pub mod pane;
 pub mod resume;
 pub mod resume_preview;
+pub mod skills;
 
 pub(crate) mod git_commit;
 
@@ -33,12 +35,15 @@ use crate::app::AppCommand;
 use crate::boot::glyph::{Depth, colour_depth};
 use crate::component::{Component, Handled};
 use crate::dialog::{Anchor, OverlayOptions, SizeValue, overlay_rect};
+use crate::prompt_frame::icons::Glyphs;
 use crate::theme::{Theme, Token};
 
 pub use import::ImportPanel;
 pub use login::LoginPanel;
+pub use mcp::McpPanel;
 pub use model::ModelPanel;
 pub use resume::ResumePanel;
+pub use skills::SkillsPanel;
 
 /// What a panel wants the app to do after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +95,12 @@ pub enum Overlay {
     Login(LoginPanel),
     /// `/import-providers`: the providers and keys of other harnesses.
     Import(ImportPanel),
+    /// `/mcp`: the MCP servers, their state, tools and last error, with enable, reconnect and sign-in.
+    Mcp(McpPanel),
     /// `/resume`: the sessions of this folder, of the machine and of sesync, on tabs.
     Resume(ResumePanel),
+    /// `/skills`: the session's active skills, and the skill shop, on tabs.
+    Skills(SkillsPanel),
     /// A fixture for tests of the frame and the key routing; not a command's panel.
     #[doc(hidden)]
     Fixture(fixture::FixturePanel),
@@ -104,7 +113,9 @@ macro_rules! each {
             Overlay::Model($panel) => $body,
             Overlay::Login($panel) => $body,
             Overlay::Import($panel) => $body,
+            Overlay::Mcp($panel) => $body,
             Overlay::Resume($panel) => $body,
+            Overlay::Skills($panel) => $body,
             Overlay::Fixture($panel) => $body,
         }
     };
@@ -195,7 +206,7 @@ pub fn frame_rect(_panel: &Overlay, area: Rect) -> Rect {
 /// Paints the overlay over `area` of `buf`: clears what is under it, fills it with `surface`, draws the rounded
 /// border in the accent border colour, then the title row (name left, state right), the filter row when the panel
 /// has one, the body, and the hint row at the bottom, with a rule above the hint and under the title.
-pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, surface: Option<Color>) {
+pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, surface: Option<Color>, glyphs: &Glyphs) {
     let rect = frame_rect(panel, area);
     if rect.is_empty() {
         return;
@@ -225,7 +236,7 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         title.push(Span::styled("  ⌕ ", quiet));
         title.push(Span::styled(filter.clone(), text));
         if !filter.is_empty() {
-            title.push(Span::styled("▌", theme.fg(Token::Accent).patch(bg)));
+            title.push(Span::styled(glyphs.edge_bar, theme.fg(Token::Accent).patch(bg)));
         }
     }
     buf.set_line(inner.x, y, &Line::from(title), inner.width);
@@ -240,7 +251,7 @@ pub fn draw(panel: &mut Overlay, area: Rect, buf: &mut Buffer, theme: &Theme, su
         let typed = Line::from(vec![
             Span::styled("filter: ", quiet),
             Span::styled(filter, text),
-            Span::styled("▌", theme.fg(Token::Accent).patch(bg)),
+            Span::styled(glyphs.edge_bar, theme.fg(Token::Accent).patch(bg)),
         ]);
         buf.set_line(inner.x, y, &typed, inner.width);
         if let Some(count) = panel.filter_count() {

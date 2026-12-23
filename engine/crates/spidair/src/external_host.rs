@@ -33,7 +33,7 @@ pub(crate) async fn register_external(config: &mut Config, env: &Env) {
 fn may_ask(terminal: bool, env: &Env) -> bool {
     terminal
         && env.get("SPIDAIR_SUBAGENT_DEPTH").is_none_or(|d| d.trim() == "0")
-        && crate::restart::report_from(|key| env.get(key)).is_none()
+        && crate::restart::report_from(|key| env.get(key).or_else(|| crate::restart::start_value(key))).is_none()
 }
 
 /// The registered external providers `/login` may offer: all but those known to have no sign-in.
@@ -91,11 +91,36 @@ fn spec_of(cfg: &ExternalProviderConfig, agent_dir: &Path) -> ExternalSpec {
 }
 
 /// The saved or asked decision for `cfg`.
+async fn approved(agent_dir: &Path, cfg: &ExternalProviderConfig, can_ask: bool) -> bool {
+    approved_asking(agent_dir, cfg, can_ask, asking_screen()).await
+}
+
+/// The loading frame of this start while one is up: the question is asked on the normal screen, not over the frame.
+static ASKING_SCREEN: std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<spidair_tui::app::LoadScreen>>>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the loading frame the next approval question gives the terminal back from (see `LoadScreen::pause`).
+pub(crate) fn set_asking_screen(screen: Option<std::sync::Arc<std::sync::Mutex<spidair_tui::app::LoadScreen>>>) {
+    *ASKING_SCREEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = screen;
+}
+
+fn asking_screen() -> Option<std::sync::Arc<std::sync::Mutex<spidair_tui::app::LoadScreen>>> {
+    ASKING_SCREEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "startup, before the TUI takes the screen: it asks on the terminal whether to run the provider"
 )]
-async fn approved(agent_dir: &Path, cfg: &ExternalProviderConfig, can_ask: bool) -> bool {
+async fn approved_asking(
+    agent_dir: &Path,
+    cfg: &ExternalProviderConfig,
+    can_ask: bool,
+    screen: Option<std::sync::Arc<std::sync::Mutex<spidair_tui::app::LoadScreen>>>,
+) -> bool {
     let store = Store::new(agent_dir);
     let key = key(&cfg.name, &cfg.command, &cfg.args);
     match store.get(&key) {
@@ -131,6 +156,9 @@ async fn approved(agent_dir: &Path, cfg: &ExternalProviderConfig, can_ask: bool)
         .chain(cfg.args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
+    if let Some(screen) = &screen {
+        screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pause();
+    }
     eprint!(
         "spidair: external provider \"{}\" (from {}) wants to run:\n  {shown}\nAllow it? [y/N] ",
         cfg.name,
@@ -141,6 +169,12 @@ async fn approved(agent_dir: &Path, cfg: &ExternalProviderConfig, can_ask: bool)
         std::io::stdin().read_line(&mut line).map(|_| line)
     })
     .await;
+    if let Some(screen) = &screen {
+        screen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unpause();
+    }
     let yes = matches!(answer, Ok(Ok(line)) if matches!(line.trim().to_lowercase().as_str(), "y" | "yes"));
     if let Err(e) = store.set(&key, yes) {
         report(agent_dir, &format!("{}: the answer is not saved: {e}", cfg.name));

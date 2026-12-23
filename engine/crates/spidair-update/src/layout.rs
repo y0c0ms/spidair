@@ -27,6 +27,25 @@ pub(crate) fn binary_name() -> &'static str {
     if cfg!(windows) { "spidair.exe" } else { "spidair" }
 }
 
+/// The file name of the PDF helper (`spidair-pdf`) on this platform: the release archive holds it next to the engine.
+pub(crate) fn helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-pdf.exe"
+    } else {
+        "spidair-pdf"
+    }
+}
+
+/// The file name of the voice helper (`spidair-voice-io`) on this platform: the release archive holds it next to the engine,
+/// and the engine starts it from its own directory when voice turns on.
+pub(crate) fn voice_helper_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "spidair-voice-io.exe"
+    } else {
+        "spidair-voice-io"
+    }
+}
+
 /// The install under a home directory: `<home>/.local/lib/spidair` with the binaries in `<home>/.local/bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {

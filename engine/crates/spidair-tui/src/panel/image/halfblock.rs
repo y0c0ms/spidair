@@ -22,25 +22,42 @@ pub(super) fn cells(img: &RgbImage) -> Vec<Pixels> {
     out
 }
 
-/// Draws the rows of `cells` (`cols` per row) from row `top` at the top-left of `area`, clipped to it. `truecolor` picks
-/// 24-bit colours; otherwise each pixel takes its nearest 256-colour index (see [`ansi256`]).
-pub(super) fn draw_window(cells: &[Pixels], cols: u16, top: u16, area: Rect, buf: &mut Buffer, truecolor: bool) {
-    let cols = usize::from(cols);
+/// The window of cells to draw: `cols` cells per row, starting at column `left` and row `top`.
+pub(super) struct Window<'a> {
+    pub(super) cells: &'a [Pixels],
+    pub(super) cols: u16,
+    pub(super) top: u16,
+    pub(super) left: u16,
+}
+
+/// Draws `window` at the top-left of `area`, clipped to it. `truecolor` picks 24-bit colours; otherwise each pixel
+/// takes its nearest 256-colour index (see [`ansi256`]).
+pub(super) fn draw_window(window: &Window<'_>, area: Rect, buf: &mut Buffer, truecolor: bool) {
+    let cols = usize::from(window.cols);
     if cols == 0 {
         return;
     }
-    let first = usize::from(top) * cols;
-    for (i, [upper, lower]) in cells.iter().enumerate().skip(first) {
-        let rel = i - first;
-        let (Ok(dx), Ok(dy)) = (u16::try_from(rel % cols), u16::try_from(rel / cols)) else {
-            continue;
+    let left = usize::from(window.left);
+    for dy in 0..area.height {
+        let row = usize::from(window.top) + usize::from(dy);
+        let Some(base) = row.checked_mul(cols) else {
+            break;
         };
-        if dx >= area.width || dy >= area.height {
-            continue;
+        if base >= window.cells.len() {
+            break;
         }
-        if let Some(cell) = buf.cell_mut((area.x + dx, area.y + dy)) {
-            cell.set_symbol("▀")
-                .set_style(Style::new().fg(colour(*upper, truecolor)).bg(colour(*lower, truecolor)));
+        for dx in 0..area.width {
+            let col = left + usize::from(dx);
+            if col >= cols {
+                break;
+            }
+            let Some([upper, lower]) = window.cells.get(base + col) else {
+                break;
+            };
+            if let Some(cell) = buf.cell_mut((area.x + dx, area.y + dy)) {
+                cell.set_symbol("▀")
+                    .set_style(Style::new().fg(colour(*upper, truecolor)).bg(colour(*lower, truecolor)));
+            }
         }
     }
 }
@@ -91,7 +108,17 @@ mod tests {
         let px = |v: u8| [[v, v, v], [v + 1, v + 1, v + 1]];
         let cells = vec![px(10), px(20), px(30), px(40)];
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 3));
-        draw_window(&cells, 2, 1, Rect::new(1, 1, 2, 1), &mut buf, true);
+        draw_window(
+            &Window {
+                cells: &cells,
+                cols: 2,
+                top: 1,
+                left: 0,
+            },
+            Rect::new(1, 1, 2, 1),
+            &mut buf,
+            true,
+        );
         assert_eq!(buf[(1, 1)].fg, Color::Rgb(30, 30, 30));
         assert_eq!(buf[(1, 1)].bg, Color::Rgb(31, 31, 31));
         assert_eq!(buf[(2, 1)].fg, Color::Rgb(40, 40, 40));
@@ -100,10 +127,42 @@ mod tests {
     }
 
     #[test]
+    fn window_starts_at_the_given_column_and_clips_at_the_picture_edge() {
+        // 2 cols x 2 rows; column 1 is the right one.
+        let px = |v: u8| [[v, v, v], [v + 1, v + 1, v + 1]];
+        let cells = vec![px(10), px(20), px(30), px(40)];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
+        draw_window(
+            &Window {
+                cells: &cells,
+                cols: 2,
+                top: 0,
+                left: 1,
+            },
+            Rect::new(0, 0, 3, 2),
+            &mut buf,
+            true,
+        );
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(20, 20, 20), "column 1 at the area's left");
+        assert_eq!(buf[(1, 0)].symbol(), " ", "past the picture's right edge");
+        assert_eq!(buf[(2, 0)].symbol(), " ", "past the picture's right edge");
+    }
+
+    #[test]
     fn palette_fallback_draws_the_nearest_256_colour_index() {
         let px = [[255, 0, 0], [0, 0, 255]];
         let mut buf = Buffer::empty(Rect::new(0, 0, 1, 1));
-        draw_window(&[px], 1, 0, Rect::new(0, 0, 1, 1), &mut buf, false);
+        draw_window(
+            &Window {
+                cells: &[px],
+                cols: 1,
+                top: 0,
+                left: 0,
+            },
+            Rect::new(0, 0, 1, 1),
+            &mut buf,
+            false,
+        );
         assert_eq!(buf[(0, 0)].symbol(), "▀");
         assert_eq!(buf[(0, 0)].fg, Color::Indexed(196), "pure red is the cube's 196");
         assert_eq!(buf[(0, 0)].bg, Color::Indexed(21), "pure blue is the cube's 21");
@@ -131,7 +190,17 @@ mod tests {
     fn truecolor_keeps_the_pixels() {
         let px = [[1, 2, 3], [4, 5, 6]];
         let mut buf = Buffer::empty(Rect::new(0, 0, 1, 1));
-        draw_window(&[px], 1, 0, Rect::new(0, 0, 1, 1), &mut buf, true);
+        draw_window(
+            &Window {
+                cells: &[px],
+                cols: 1,
+                top: 0,
+                left: 0,
+            },
+            Rect::new(0, 0, 1, 1),
+            &mut buf,
+            true,
+        );
         assert_eq!(buf[(0, 0)].fg, Color::Rgb(1, 2, 3));
         assert_eq!(buf[(0, 0)].bg, Color::Rgb(4, 5, 6));
     }

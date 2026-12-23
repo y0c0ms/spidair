@@ -302,10 +302,13 @@ impl Editor {
 
     /// Inserts a clipboard image's file as an `[image #N]` marker at the cursor (Node's clipboard image): the marker shows
     /// in the prompt, and on submit it expands to `path`, which the message sends as an image. Deleting the marker drops
-    /// the image.
-    pub fn insert_image(&mut self, path: &str) {
+    /// the image. `note` (a scaled image's label) follows the number: `[image #N: note]`.
+    pub fn insert_image(&mut self, path: &str, note: Option<&str>) {
         self.image_count += 1;
-        let marker = format!("[image #{}]", self.image_count);
+        let marker = match note {
+            Some(note) => format!("[image #{}: {note}]", self.image_count),
+            None => format!("[image #{}]", self.image_count),
+        };
         self.push_undo();
         self.pastes.push(Paste {
             marker: marker.clone(),

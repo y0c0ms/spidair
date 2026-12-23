@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(spinner(IconMode::Ascii, 100, false), "/");
         assert_eq!(
             spinner(IconMode::Unicode, 100, true),
-            "▀",
+            "-",
             "low motion: the first frame"
         );
     }

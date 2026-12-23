@@ -250,7 +250,10 @@ fn a_diagram_rendered_for_the_first_time_opens_the_diagrams_tab() {
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     let header = rows(&draw(&mut app))[0].clone();
-    assert!(header.contains("Diagra"), "{header:?}");
+    assert!(
+        header.contains("Diagra") || header.contains("D…"),
+        "the Diagrams tab is current in the header: {header:?}"
+    );
 }
 
 #[test]
@@ -317,7 +320,7 @@ fn the_divider_is_in_the_same_column_on_every_tab_at_120_columns() {
             term.backend().buffer().clone()
         };
         let x = (0..120)
-            .find(|&x| buf[(x, 1)].symbol() == "║")
+            .find(|&x| buf[(x, 1)].symbol() == "┃")
             .expect("the divider is drawn");
         columns.push((digit, app.side().current_id(), x));
     }
@@ -360,7 +363,7 @@ fn a_divider_press_and_drag_resize_the_panel_and_the_release_reports_the_width()
     // The divider is a double line in its left column, the right column is blank.
     assert_eq!(
         (buf[(73, 1)].symbol(), buf[(74, 1)].symbol()),
-        ("║", " "),
+        ("┃", " "),
         "the divider moved to the new column"
     );
 }
@@ -374,14 +377,14 @@ fn a_divider_drag_draws_the_divider_lit_until_the_release() {
     let accent = Theme::default().color(spidair_tui::theme::Token::Accent);
     // Row 5 is the body: only the divider's double line (its left column) is drawn in the accent there.
     let lit: Vec<u16> = (0..WIDTH)
-        .filter(|&x| buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)
+        .filter(|&x| buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)
         .collect();
     assert_eq!(lit.len(), 1, "the double line is lit while the drag runs: {lit:?}");
     assert_eq!(buf[(lit[0] + 1, 5)].fg, accent, "the blank right column is lit too");
     release(&mut app, DIVIDER_X, 3);
     let buf = draw(&mut app);
     assert!(
-        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)),
+        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)),
         "the divider is plain again after the release"
     );
 }
@@ -671,7 +674,7 @@ fn the_run_panel_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "║",
+                "┃",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }
@@ -754,7 +757,7 @@ fn the_files_view_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "║",
+                "┃",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }

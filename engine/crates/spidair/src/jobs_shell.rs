@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use spidair_tui::panel::side::jobs::shell_detect::{
-    Detected, Host, Resolution, Source, SystemHost, detected, missing_notice, resolve,
+    Detected, Host, Resolution, Source, SystemHost, detected, missing_notice, resolve, shell_name,
 };
 use spidair_tui::settings::{RowKind, SaveKey, Section, SettingRow};
 
@@ -22,15 +22,16 @@ pub(crate) fn startup(settings: &Value, environment: Option<&str>) -> Resolution
     resolve(&SystemHost, detected(), saved(settings), environment)
 }
 
-/// The Shell row of the Jobs group. Its choices are the shells `found` on this machine, each shown with its path, and the
-/// shell in use is always one of them. A saved shell that is not an existing file shows the default with a warning.
-/// `SPIDAIR_SHELL` overrides the row: it shows the variable's program, is labelled as set by it, and saves nothing.
+/// The Shell row of the Jobs group. Its choices are the shells `found` on this machine: the value is the program's path,
+/// the row shows its name and the help line its path. The shell in use is always one of them. A saved shell that is not
+/// an existing file shows the default with a warning. `SPIDAIR_SHELL` overrides the row: it shows the variable's program,
+/// is labelled as set by it, and saves nothing.
 pub(crate) fn row(host: &dyn Host, settings: &Value, found: &Detected, environment: Option<&str>) -> SettingRow {
     let resolution = resolve(host, found, saved(settings), environment);
     let (label, kind, save, help) = if resolution.source == Source::Environment {
         (
             "Shell · set by SPIDAIR_SHELL",
-            RowKind::Choice(vec![resolution.program.clone()]),
+            RowKind::NamedChoice(vec![(resolution.program.clone(), shell_name(&resolution.program))]),
             None,
             format!(
                 "SPIDAIR_SHELL names {} and overrides this row, so a change here has no effect while it is set. Takes effect at \
@@ -39,21 +40,18 @@ pub(crate) fn row(host: &dyn Host, settings: &Value, found: &Detected, environme
             ),
         )
     } else {
-        let mut choices = found.choices.clone();
-        if !choices.contains(&resolution.program) {
-            choices.insert(0, resolution.program.clone());
-        }
         (
             "Shell",
-            RowKind::Choice(choices),
+            RowKind::NamedChoice(named_choices(found, &resolution.program)),
             Some(SaveKey::Setting {
                 path: KEY.map(str::to_owned).to_vec(),
             }),
             format!(
-                "The shell of the Jobs tab's shell, one of the shells found on this machine (shown with its path). Unset: the \
-                 detected default, {}. Takes effect at the next shell start; a running shell is not stopped. SPIDAIR_SHELL \
-                 overrides it.",
-                found.default
+                "{} is the shell of the Jobs tab, one of the shells found on this machine. Unset: the detected default, {}. Takes \
+                 effect at the next shell start. A shell that runs keeps its program: type exit in it, then Enter in the tab \
+                 starts the new one. SPIDAIR_SHELL overrides it.",
+                resolution.program,
+                shell_name(&found.default)
             ),
         )
     };
@@ -71,9 +69,33 @@ pub(crate) fn row(host: &dyn Host, settings: &Value, found: &Detected, environme
     }
 }
 
+/// The choices of the Shell row as `(path, name)`: the shells found, with `program` among them, each named by
+/// [`shell_name`]. Two shells with one name are both shown by their paths, so a cycle always visibly changes the row.
+fn named_choices(found: &Detected, program: &str) -> Vec<(String, String)> {
+    let mut paths = found.choices.clone();
+    if !paths.iter().any(|path| path == program) {
+        paths.insert(0, program.to_owned());
+    }
+    let names: Vec<String> = paths.iter().map(|path| shell_name(path)).collect();
+    paths
+        .iter()
+        .zip(&names)
+        .map(|(path, name)| {
+            let shown = if names.iter().filter(|other| *other == name).count() > 1 {
+                path.clone()
+            } else {
+                name.clone()
+            };
+            (path.clone(), shown)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use spidair_tui::settings::{Dir, next_value, value_text};
 
     use super::*;
 
@@ -96,6 +118,9 @@ mod tests {
         fn subdirs(&self, _dir: &str) -> Vec<String> {
             Vec::new()
         }
+        fn wsl_installed(&self) -> bool {
+            false
+        }
     }
 
     fn found() -> Detected {
@@ -117,6 +142,7 @@ mod tests {
         assert_eq!(row.group, "Jobs");
         assert_eq!(row.label, "Shell");
         assert_eq!(row.value, json!("/bin/zsh"), "unset: the detected default");
+        assert_eq!(value_text(&row, &row.value), "zsh", "the value shows the shell's name");
         assert_eq!(
             row.save,
             Some(SaveKey::Setting {
@@ -149,8 +175,51 @@ mod tests {
         assert_eq!(row.label, "Shell · set by SPIDAIR_SHELL");
         assert_eq!(row.value, json!("/bin/sh"));
         assert_eq!(row.save, None);
-        assert_eq!(row.kind, RowKind::Choice(vec!["/bin/sh".into()]));
+        assert_eq!(row.kind, RowKind::NamedChoice(vec![("/bin/sh".into(), "sh".into())]));
         assert!(row.help.contains("SPIDAIR_SHELL names /bin/sh"), "{}", row.help);
+    }
+
+    #[test]
+    fn the_value_shows_the_name_and_the_help_the_path_so_a_cycle_visibly_changes() {
+        let found = Detected {
+            default: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned(),
+            choices: vec![
+                "C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned(),
+                "C:\\Windows\\System32\\cmd.exe".to_owned(),
+                "C:\\Program Files\\Git\\bin\\bash.exe".to_owned(),
+            ],
+        };
+        let shell = row(&Files(HashSet::new()), &json!({}), &found, None);
+        assert_eq!(value_text(&shell, &shell.value), "PowerShell 7");
+        assert!(
+            shell.help.contains("C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+            "{}",
+            shell.help
+        );
+        assert!(shell.help.contains("type exit in it, then Enter"), "{}", shell.help);
+        let mut value = shell.value.clone();
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            value = next_value(&shell, &value, Dir::Forward);
+            names.push(value_text(&shell, &value));
+        }
+        assert_eq!(names, ["cmd", "Git Bash", "PowerShell 7"]);
+    }
+
+    #[test]
+    fn shells_with_one_name_are_shown_by_their_paths() {
+        let found = Detected {
+            default: "/bin/sh".to_owned(),
+            choices: vec!["/bin/sh".to_owned(), "/usr/bin/sh".to_owned()],
+        };
+        let shell = row(&Files(HashSet::new()), &json!({}), &found, None);
+        assert_eq!(
+            shell.kind,
+            RowKind::NamedChoice(vec![
+                ("/bin/sh".into(), "/bin/sh".into()),
+                ("/usr/bin/sh".into(), "/usr/bin/sh".into()),
+            ])
+        );
     }
 
     #[test]
@@ -175,13 +244,18 @@ mod tests {
             .map(|row| {
                 let choices = match &row.kind {
                     RowKind::Choice(list) => list.join(" | "),
+                    RowKind::NamedChoice(list) => list
+                        .iter()
+                        .map(|(_, name)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | "),
                     other => format!("{other:?}"),
                 };
                 format!(
-                    "{} · {} = {}\n  choices: {choices}\n  warn: {}\n  help: {}",
+                    "{} · {} = {:?}\n  choices: {choices}\n  warn: {}\n  help: {}",
                     row.group,
                     row.label,
-                    row.value,
+                    value_text(row, &row.value),
                     row.warn.as_deref().unwrap_or("-"),
                     row.help
                 )
@@ -203,7 +277,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "unset\nJobs · Shell = \"/bin/zsh\"\n  choices: /bin/zsh | /bin/bash | /bin/sh\n  warn: -\n  help: The shell of the Jobs tab's shell, one of the shells found on this machine (shown with its path). Unset: the detected default, /bin/zsh. Takes effect at the next shell start; a running shell is not stopped. SPIDAIR_SHELL overrides it.\n\nsaved and missing\nJobs · Shell = \"/bin/zsh\"\n  choices: /bin/zsh | /bin/bash | /bin/sh\n  warn: shell /opt/fish is not found: /bin/zsh is used\n  help: The shell of the Jobs tab's shell, one of the shells found on this machine (shown with its path). Unset: the detected default, /bin/zsh. Takes effect at the next shell start; a running shell is not stopped. SPIDAIR_SHELL overrides it.\n\nset by SPIDAIR_SHELL\nJobs · Shell · set by SPIDAIR_SHELL = \"/bin/sh\"\n  choices: /bin/sh\n  warn: -\n  help: SPIDAIR_SHELL names /bin/sh and overrides this row, so a change here has no effect while it is set. Takes effect at the next shell start."
+            "unset\nJobs · Shell = \"zsh\"\n  choices: zsh | bash | sh\n  warn: -\n  help: /bin/zsh is the shell of the Jobs tab, one of the shells found on this machine. Unset: the detected default, zsh. Takes effect at the next shell start. A shell that runs keeps its program: type exit in it, then Enter in the tab starts the new one. SPIDAIR_SHELL overrides it.\n\nsaved and missing\nJobs · Shell = \"zsh\"\n  choices: zsh | bash | sh\n  warn: shell /opt/fish is not found: /bin/zsh is used\n  help: /bin/zsh is the shell of the Jobs tab, one of the shells found on this machine. Unset: the detected default, zsh. Takes effect at the next shell start. A shell that runs keeps its program: type exit in it, then Enter in the tab starts the new one. SPIDAIR_SHELL overrides it.\n\nset by SPIDAIR_SHELL\nJobs · Shell · set by SPIDAIR_SHELL = \"sh\"\n  choices: sh\n  warn: -\n  help: SPIDAIR_SHELL names /bin/sh and overrides this row, so a change here has no effect while it is set. Takes effect at the next shell start."
         );
     }
 }
