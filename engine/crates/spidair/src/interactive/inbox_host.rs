@@ -1,6 +1,6 @@
-//! The Inbox tab's host side: the session's inbox items for the UI, and what the tab's keys ask the session to record (an
-//! answer to a question, a thread or question done, the milestones seen, a reply to a thread). The items and the rules
-//! are the session's (`spidair_session::inbox`); this file only makes the calls and says what failed.
+//! The Todo tab's Needs you, on the host side: the session's inbox items for the UI, and what the tab's keys ask the
+//! session to record (an answer to a question, a thread or question done, the milestones seen, a reply to a thread). The
+//! items and the rules are the session's (`spidair_session::inbox`); this file only makes the calls and says what failed.
 
 use spidair_tui::app::{AppCommand, UiRequest};
 use spidair_tui::widgets::Level;
@@ -35,7 +35,7 @@ pub(super) fn start(controls: &Controls) {
     send_snapshot(controls.session.as_ref(), &controls.ui);
 }
 
-/// An Inbox tab command the app sent: the session records it, the agent gets the operator's message where there is one,
+/// A Todo tab answer or dismissal the app sent: the session records it, the agent gets the operator's message where there is one,
 /// and the UI gets the next snapshot.
 pub(super) fn command(controls: &Controls, command: AppCommand) {
     match command {
@@ -61,11 +61,6 @@ pub(super) fn command(controls: &Controls, command: AppCommand) {
             }
         },
         AppCommand::InboxDone(id) => mark_done(controls, &id),
-        AppCommand::InboxSeen(ids) => mark_seen(controls, &ids),
-        AppCommand::ReplyThread { thread, text } => {
-            let message = reply_text(controls, &thread, &text);
-            controls.agent.start(controls.prompt_message(&message, true));
-        }
         _ => return,
     }
     send_snapshot(controls.session.as_ref(), &controls.ui);
@@ -91,43 +86,12 @@ fn answer_question(controls: &Controls, id: &str, answer: &str) -> Option<String
     }
 }
 
-/// Marks inbox item `id` done (the Inbox tab's `d`).
+/// Marks inbox item `id` done (the Todo tab's `d`).
 fn mark_done(controls: &Controls, id: &str) {
     let Some(session) = controls.session.as_ref() else {
         return;
     };
     if let Err(e) = lock(session).mark_done(id) {
         controls.notify(format!("not marked done: {e}"), Level::Error);
-    }
-}
-
-/// Marks the progress milestones `ids` seen (the progress list was shown).
-fn mark_seen(controls: &Controls, ids: &[String]) {
-    let Some(session) = controls.session.as_ref() else {
-        return;
-    };
-    let mut session = lock(session);
-    for id in ids {
-        if let Err(e) = session.mark_seen(id) {
-            controls.notify(format!("not marked seen: {e}"), Level::Error);
-        }
-    }
-}
-
-/// The text of a reply to thread `thread`: the session links the thread to the next message, and the message carries
-/// the thread's question and earlier answer (`reply_attachment`) before the operator's text. A thread that cannot be
-/// linked (gone or done) leaves the text as it is, with a notice.
-fn reply_text(controls: &Controls, thread: &str, text: &str) -> String {
-    let Some(session) = controls.session.as_ref() else {
-        return text.to_owned();
-    };
-    let mut session = lock(session);
-    if let Err(e) = session.continue_thread(thread) {
-        controls.notify(format!("reply sent as a new message: {e}"), Level::Warning);
-        return text.to_owned();
-    }
-    match session.reply_attachment(thread) {
-        Ok(Some(attachment)) => format!("{attachment}\n\n{text}"),
-        _ => text.to_owned(),
     }
 }

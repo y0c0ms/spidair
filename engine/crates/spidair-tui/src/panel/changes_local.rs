@@ -55,8 +55,12 @@ fn hash_of(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The bytes of `path`, `None` when it is not there (or not readable).
+/// The bytes of `path`, `None` when it is not there, not readable or not a regular file. A pipe or a device is never
+/// opened: a read of one waits for a writer that may never come, or never ends, and the caller is the screen's thread.
 fn read(path: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     fs::read(path).ok()
 }
 
@@ -444,6 +448,21 @@ mod tests {
         assert_eq!(changes[0].added, None);
         let lines = baselines.diff(dir.path(), &changes[0], 100);
         assert_eq!(lines, vec!["big.txt: too large to diff".to_owned()]);
+    }
+
+    /// A `write` to a pipe (or a device) must not hang the hook that records the file before the call, nor the scan.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_recorded_and_scanned_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::panel::changes::tests::mkfifo(&dir.path().join("pipe"));
+        let cwd = dir.path().to_path_buf();
+        let changes = crate::panel::changes::tests::within_seconds(move || {
+            let baselines = EditBaselines::default();
+            baselines.record(&cwd, "pipe");
+            baselines.scan(&cwd)
+        });
+        assert_eq!(changes, Some(vec![]), "a pipe has no content to compare");
     }
 
     #[test]

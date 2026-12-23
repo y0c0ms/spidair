@@ -3,8 +3,8 @@
 //! state and keys are in [`super`].
 
 use super::{
-    DIVIDER_COLS, Layout, MouseButton, MouseEvent, MouseEventKind, MouseOutcome, Position, Rect, SidePanel,
-    WIDTH_MAX_PCT, divider_at,
+    DIVIDER_COLS, KeyModifiers, Layout, MouseButton, MouseEvent, MouseEventKind, MouseOutcome, Position, Rect,
+    SidePanel, WIDTH_MAX_PCT, divider_at,
 };
 
 impl SidePanel {
@@ -57,8 +57,16 @@ impl SidePanel {
                 self.header_click(pos);
                 MouseOutcome::Consumed
             }
-            _ if l.body.contains(pos) && self.current < self.views.len() => {
-                let used = self.views[self.current].on_mouse(ev, l.body, self.wheel);
+            _ if l.body.contains(pos) => {
+                // Ctrl+wheel zooms the Diagrams tab only while the column has the keys. Without them it is still the column's
+                // (the transcript does not scroll), and it does nothing.
+                let ctrl_wheel = ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(ev.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+                if ctrl_wheel && !self.focused {
+                    return MouseOutcome::Consumed;
+                }
+                let wheel = self.wheel;
+                let used = self.active_mut().is_some_and(|view| view.on_mouse(ev, l.body, wheel));
                 if used {
                     MouseOutcome::Consumed
                 } else {

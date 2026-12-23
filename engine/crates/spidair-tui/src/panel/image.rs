@@ -3,9 +3,10 @@
 //! and draws it. A new frame replaces an unstarted one (see `slot`), so a burst costs one decode, not one per frame.
 //!
 //! By default the picture is fitted inside the area (the box case) and never scrolls. With [`ImageView::set_scrolling`]
-//! it is drawn at its natural size instead: the area's width, and the height the aspect ratio gives at that width. Then
-//! it scrolls like text: [`ImageView::scroll_by`] moves a top offset in cell rows, and a render draws the window of the
-//! picture from that row, clipped to the area.
+//! it is drawn at the area's width scaled by [`ImageView::set_zoom`] (100 % fits the body's width), and the height the
+//! aspect ratio gives at that width. Then it scrolls like text: [`ImageView::scroll_by`] moves a top offset in cell rows,
+//! [`ImageView::scroll_cols`] a left offset in columns when the picture is wider than the area, and a render draws the
+//! window of the picture from those offsets, clipped to the area.
 //!
 //! The terminal's protocol comes from [`caps::detect`] and the user's [`ImageMode`]: kitty graphics when the terminal
 //! has it, else sixel, else half blocks with colour, else the text placeholder `[image]`. Half blocks are the fallback
@@ -31,10 +32,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-pub use caps::{Caps, EnvHint, QUERY, detect, env_hint, parse_cell_size, parse_reply, probed_cell_px};
+pub use caps::{
+    Caps, EnvHint, QUERY, detect, env_hint, parse_cell_size, parse_reply, pixel_mouse_supported, probed_cell_px,
+};
 pub use external::{open_in_system_viewer, write_temp_file};
 
 use crate::panel::cell::cell_px;
+use crate::panel::zoom;
 use slot::Slot;
 
 /// Text shown instead of the image when images are off or unsupported.
@@ -132,10 +136,13 @@ struct Job {
     bytes: Arc<[u8]>,
     format: Format,
     plan: Plan,
-    /// The area's width in cells. The picture is fitted to `cols` by `rows`: `rows` is the area's height, or unbounded
-    /// when the picture scrolls (then it takes its natural height at `cols`).
+    /// The picture's scaled width in cells (the area's width at the zoom). The picture is fitted to `cols` by `rows`:
+    /// `rows` is the area's height, or unbounded when the picture scrolls (then it takes its natural height at `cols`).
     cols: u16,
     rows: u16,
+    /// Sixel only: the window's first column and the columns asked (the area's width).
+    left: u16,
+    visible_cols: u16,
     /// The terminal cell in pixels: kitty draws the picture at `cols * cell.0` by `rows * cell.1` pixels, 1:1.
     cell: (u16, u16),
     id: u32,
@@ -161,20 +168,23 @@ enum Body {
         transmit: String,
         id: u32,
     },
-    /// The window of the picture from row `top`, cut to `rows` rows (fewer than the `asked` rows when the picture ends
-    /// first), as one sixel DCS string drawn at the area's top-left.
+    /// The window of the picture from `left`, `top`, cut to `cols` columns and `rows` rows (fewer than the asked window
+    /// when the picture ends first), as one sixel DCS string drawn at the area's top-left.
     Sixel {
         data: String,
         top: u16,
-        asked: u16,
+        left: u16,
+        asked_cols: u16,
+        asked_rows: u16,
+        cols: u16,
         rows: u16,
     },
     Cells(Vec<halfblock::Pixels>),
 }
 
-/// What a submitted job is for: the frame, the area's width, the height the picture may take, the cell size, and for
-/// sixel the top row and the rows asked.
-type Key = (u64, u16, u16, (u16, u16), u16, u16);
+/// What a submitted job is for: the frame, the zoom, the scaled width, the height the picture may take, the cell size,
+/// the left offset, and for sixel the top row, the columns asked and the rows asked.
+type Key = (u64, u16, u16, u16, u16, (u16, u16), u16, u16, u16);
 
 /// Kitty image ids: every submitted frame takes a new one, so a re-transmit never reuses the id on the terminal.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -192,17 +202,21 @@ pub struct ImageView {
     shown: Option<Box<Ready>>,
     /// Whether the picture takes its natural height and scrolls (see [`ImageView::set_scrolling`]).
     scrolling: bool,
+    /// The zoom level in percent: the picture takes this share of the body's width (see [`ImageView::set_zoom`]).
+    zoom: u16,
     /// Whether a scrolled picture may leave the area entirely (see [`ImageView::set_scroll_out`]).
     scroll_out: bool,
-    /// Rows of the picture scrolled off the top.
+    /// Rows and columns of the picture scrolled off the top and left.
     top: u16,
-    /// Rows of the area the last render drew into.
+    left: u16,
+    /// Rows and columns of the area the last render drew into.
     body_rows: u16,
+    body_cols: u16,
     /// The kitty image id whose data is on the terminal.
     transmitted: Option<u32>,
-    /// The frame, area, first row and rows a sixel picture was last drawn for: sixel has no ids, so it is re-sent only
-    /// when one of them changes.
-    sixel_drawn: Option<(u64, Rect, u16, u16)>,
+    /// The frame, area, first column, first row, columns and rows a sixel picture was last drawn for: sixel has no ids,
+    /// so it is re-sent only when one of them changes.
+    sixel_drawn: Option<(u64, Rect, u16, u16, u16, u16)>,
     /// Set when a sixel picture moved, was clipped differently or was removed: its cells are blank in both frames, so
     /// only a full repaint of the screen removes the old one (see [`ImageView::take_full_repaint`]).
     full_repaint: bool,
@@ -230,8 +244,11 @@ impl ImageView {
             shown: None,
             scrolling: false,
             scroll_out: false,
+            zoom: 100,
             top: 0,
+            left: 0,
             body_rows: 0,
+            body_cols: 0,
             transmitted: None,
             sixel_drawn: None,
             full_repaint: false,
@@ -252,11 +269,24 @@ impl ImageView {
     }
 
     /// Switches between the two sizes. Off (the default): the picture is fitted inside the area and never scrolls. On:
-    /// the picture takes its natural height at the area's width and scrolls (see [`ImageView::scroll_by`]). The top
-    /// offset goes back to 0.
+    /// the picture takes its natural height at the scaled area width and scrolls (see [`ImageView::scroll_by`]). The
+    /// offsets go back to 0.
     pub fn set_scrolling(&mut self, on: bool) {
         self.scrolling = on;
         self.top = 0;
+        self.left = 0;
+    }
+
+    /// Sets the zoom level in percent (see [`crate::panel::zoom`]): the picture takes this share of the body's width.
+    /// 100 fits the body's width; more is wider than the body and pans sideways. A no-op for the same level.
+    pub fn set_zoom(&mut self, percent: u16) {
+        self.zoom = percent.max(1);
+    }
+
+    /// The zoom level in percent.
+    #[must_use]
+    pub fn zoom(&self) -> u16 {
+        self.zoom
     }
 
     /// Lets a scrolling picture scroll until it has left the area entirely: the largest top offset is then the natural
@@ -278,9 +308,43 @@ impl ImageView {
         self.shown.as_ref().map(|ready| ready.rows)
     }
 
+    /// The picture's width in cell columns at the zoom it was last drawn at, `None` until a frame has finished.
+    pub fn natural_cols(&self) -> Option<u16> {
+        self.shown.as_ref().map(|ready| ready.cols)
+    }
+
     /// Rows of the picture scrolled off the top. Always 0 when not scrolling.
     pub fn top(&self) -> u16 {
         self.top
+    }
+
+    /// Columns of the picture scrolled off the left. Always 0 when not scrolling or the picture fits the body.
+    pub fn left(&self) -> u16 {
+        self.left
+    }
+
+    /// The largest left offset for the last render's area, `None` before a frame has finished. Always 0 when not
+    /// scrolling.
+    pub fn max_left(&self) -> Option<u16> {
+        if !self.scrolling {
+            return Some(0);
+        }
+        let cols = self.natural_cols()?;
+        Some(cols.saturating_sub(self.body_cols))
+    }
+
+    /// Which sides hide columns: `(left, right)`. Both false when the picture fits the body.
+    pub fn hidden_cols(&self) -> (bool, bool) {
+        let max = self.max_left().unwrap_or(0);
+        (self.left > 0, self.left < max)
+    }
+
+    /// Moves the left offset by `cols` (negative goes left), clamped to `0..=max_left`. A no-op before a frame has
+    /// finished or when not scrolling.
+    pub fn scroll_cols(&mut self, cols: i32) {
+        let max = self.max_left().unwrap_or(self.left);
+        let left = i32::from(self.left).saturating_add(cols).clamp(0, i32::from(max));
+        self.left = u16::try_from(left).unwrap_or(0);
     }
 
     /// Sets the top offset to `top` rows. The next [`ImageView::render`] clamps it to the picture and the area, as a
@@ -306,10 +370,11 @@ impl ImageView {
         std::mem::take(&mut self.full_repaint)
     }
 
-    /// Draws the window of the newest finished picture into `area`: rows `top..top + area.height` of the picture,
-    /// clipped to `area` and top-left aligned to it (when not scrolling, the whole fitted picture). Half blocks write the cells. Kitty and sixel are not in the
-    /// buffer: their cells stay blank and the escapes queue for [`ImageView::take_pending_write`]. An empty `area` (or a
-    /// window with no rows left in the picture) removes the drawn image (see [`ImageView::hide`]).
+    /// Draws the window of the newest finished picture into `area`: the rows from `top` and columns from `left`, clipped
+    /// to `area` and top-left aligned to it (when not scrolling, the whole fitted picture). Half blocks write the cells.
+    /// Kitty and sixel are not in the buffer: their cells stay blank and the escapes queue for
+    /// [`ImageView::take_pending_write`]. An empty `area` (or a window with no cells left in the picture) removes the
+    /// drawn image (see [`ImageView::hide`]).
     ///
     /// Returns true when it queued a kitty or sixel placement or blanked its cells; false otherwise (half blocks,
     /// nothing finished yet, or a sixel picture still being encoded for this window).
@@ -321,6 +386,7 @@ impl ImageView {
             return false;
         }
         self.body_rows = area.height;
+        self.body_cols = area.width;
         if area.is_empty() {
             self.hide();
             return false;
@@ -330,6 +396,7 @@ impl ImageView {
             self.shown = Some(Box::new(ready));
         }
         self.clamp_top();
+        self.clamp_left();
         self.submit_if_changed(area);
         self.draw(area, buf)
     }
@@ -378,21 +445,43 @@ impl ImageView {
         }
     }
 
+    fn clamp_left(&mut self) {
+        let natural = zoom::scaled_cols(self.body_cols, self.zoom);
+        let target = if self.scrolling {
+            natural.saturating_sub(self.body_cols)
+        } else {
+            0
+        };
+        self.left = self.left.min(target);
+    }
+
     fn submit_if_changed(&mut self, area: Rect) {
         let Some((bytes, format)) = self.source.clone() else {
             return;
         };
         let cell = cell_px();
-        // Sixel is cut to the window before it is encoded, so its job depends on the top row and the rows asked. The
-        // other plans take the whole picture, which does not change when the view scrolls.
-        let (top, asked) = if self.plan == Plan::Sixel {
-            (self.top, area.height)
+        let cols = zoom::scaled_cols(area.width, self.zoom);
+        let max_left = if self.scrolling {
+            cols.saturating_sub(area.width)
         } else {
-            (0, 0)
+            0
+        };
+        self.left = self.left.min(max_left);
+        // Sixel is cut to the window before it is encoded, so its job depends on the offsets and the cells asked. The
+        // other plans take the whole picture, which does not change when the view scrolls.
+        let (top, left, asked, asked_cols) = if self.plan == Plan::Sixel {
+            (
+                self.top,
+                self.left,
+                area.height,
+                cols.saturating_sub(self.left).min(area.width),
+            )
+        } else {
+            (0, 0, 0, 0)
         };
         // The picture takes the area's height when fitted, and any height when it scrolls.
         let rows = if self.scrolling { u16::MAX } else { area.height };
-        let key = (self.seq, area.width, rows, cell, top, asked);
+        let key = (self.seq, self.zoom, cols, rows, left, cell, top, asked, asked_cols);
         if self.submitted == Some(key) {
             return;
         }
@@ -405,8 +494,10 @@ impl ImageView {
             bytes,
             format,
             plan: self.plan,
-            cols: area.width,
+            cols,
             rows,
+            left,
+            visible_cols: asked_cols,
             cell,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             top,
@@ -418,32 +509,42 @@ impl ImageView {
         let Some(ready) = self.shown.as_ref() else {
             return false;
         };
-        if ready.cols > area.width || (!self.scrolling && ready.rows > area.height) {
+        if !self.scrolling && (ready.cols > area.width || ready.rows > area.height) {
             return false;
         }
-        let top = self.top;
-        let visible = ready.rows.saturating_sub(top).min(area.height);
-        if visible == 0 {
+        let (top, left) = (self.top, self.left);
+        let visible_rows = ready.rows.saturating_sub(top).min(area.height);
+        let visible_cols = ready.cols.saturating_sub(left).min(area.width);
+        if visible_rows == 0 || visible_cols == 0 {
             self.hide();
             return false;
         }
         let cols = ready.cols;
         match &ready.body {
             Body::Cells(cells) => {
-                halfblock::draw_window(cells, cols, top, area, buf, self.caps.truecolor);
+                halfblock::draw_window(
+                    &halfblock::Window { cells, cols, top, left },
+                    area,
+                    buf,
+                    self.caps.truecolor,
+                );
                 false
             }
             Body::Sixel {
                 data,
                 top: shown_top,
-                asked,
-                rows,
+                left: shown_left,
+                asked_cols,
+                asked_rows,
+                cols: window_cols,
+                rows: window_rows,
             } => {
                 // The picture for another window is still being encoded: nothing is drawn for this one yet.
-                if *shown_top != top || *asked != area.height {
+                if *shown_top != top || *shown_left != left || *asked_rows != area.height || *asked_cols != visible_cols
+                {
                     return false;
                 }
-                let key = (ready.seq, area, top, *rows);
+                let key = (ready.seq, area, left, top, *window_cols, *window_rows);
                 if self.sixel_drawn != Some(key) {
                     // A picture on the screen for another window is moved or clipped: only a repaint removes it.
                     let moved = self.sixel_drawn.replace(key).is_some();
@@ -453,13 +554,22 @@ impl ImageView {
                         .get_or_insert_with(Vec::new)
                         .extend_from_slice(picture.as_bytes());
                 }
-                blank(buf, cells_of(area.x, area.y, cols, *rows));
+                blank(buf, cells_of(area.x, area.y, *window_cols, *window_rows));
                 true
             }
             Body::Kitty { transmit, id } => {
-                let place = kitty::place_window(*id, cols, visible, top, ready.cell, ready.rows);
+                let place = kitty::place_window(
+                    *id,
+                    visible_cols,
+                    visible_rows,
+                    left,
+                    top,
+                    ready.cell,
+                    ready.cols,
+                    ready.rows,
+                );
                 queue_kitty(&mut self.pending, &mut self.transmitted, area, (*id, transmit), &place);
-                blank(buf, cells_of(area.x, area.y, cols, visible));
+                blank(buf, cells_of(area.x, area.y, visible_cols, visible_rows));
                 true
             }
         }
@@ -495,20 +605,29 @@ fn process(job: &Job) -> Option<Ready> {
             id: job.id,
         },
         Plan::Sixel => {
-            // Sixel cannot be cut on the terminal: the window's pixel rows are cut here, before the encode.
-            let shown = job.visible.min(rows.saturating_sub(job.top));
-            if shown == 0 {
+            // Sixel cannot be cut on the terminal: the window's pixel rows and columns are cut here, before the encode.
+            let shown_rows = job.visible.min(rows.saturating_sub(job.top));
+            let shown_cols = job.visible_cols.min(cols.saturating_sub(job.left));
+            if shown_rows == 0 || shown_cols == 0 {
                 return None;
             }
             let picture = at_size(img, w, h);
-            let window =
-                image::imageops::crop_imm(&picture, 0, u32::from(job.top) * cell_h, w, u32::from(shown) * cell_h)
-                    .to_image();
+            let window = image::imageops::crop_imm(
+                &picture,
+                u32::from(job.left) * cell_w,
+                u32::from(job.top) * cell_h,
+                u32::from(shown_cols) * cell_w,
+                u32::from(shown_rows) * cell_h,
+            )
+            .to_image();
             Body::Sixel {
                 data: sixel::encode(&window),
                 top: job.top,
-                asked: job.visible,
-                rows: shown,
+                left: job.left,
+                asked_cols: job.visible_cols,
+                asked_rows: job.visible,
+                cols: shown_cols,
+                rows: shown_rows,
             }
         }
         // One pixel per column and two per row: the box filter averages each cell's pixels into its colours.

@@ -493,9 +493,9 @@ fn total(kept: &[Slot], labels: &[u16], mode: IconMode, current: usize) -> u16 {
     })
 }
 
-/// The glyph of a main view's tab in `mode`: the Agent shows a spider, a run the robot, a file a page, the plan a
-/// clipboard (nerd). Unicode and ascii draw the view's initial instead: the symbols are not in the console fonts. The
-/// ascii spider is `*` and the run's `@`, as before.
+/// The glyph of a main view's tab in `mode`: the Agent shows a spider, a run the robot, a file a filled page, the plan an
+/// outlined page with lines (nerd). Unicode and ascii draw the view's initial instead: the symbols are not in the console
+/// fonts. The ascii spider is `*` and the run's `@`, as before.
 #[must_use]
 pub fn glyph(view: &Current, mode: IconMode) -> &'static str {
     match (view, mode) {
@@ -504,7 +504,7 @@ pub fn glyph(view: &Current, mode: IconMode) -> &'static str {
         (Current::Agent, IconMode::Nerd) => "\u{F11EA}", // nf-md-spider
         (Current::Agent, IconMode::Unicode) => "A",
         (Current::Agent, IconMode::Ascii) => "*",
-        (Current::Plan, IconMode::Nerd) => "\u{F0131}", // nf-md-clipboard_check
+        (Current::Plan, IconMode::Nerd) => "\u{F09EE}", // nf-md-file_document_outline
         (Current::Plan, IconMode::Unicode | IconMode::Ascii) => "P",
         (_, IconMode::Nerd) => "\u{F06A9}", // nf-md-robot (the run tabs')
         (_, IconMode::Unicode) => "R",
@@ -809,6 +809,7 @@ mod tests {
         assert_eq!(glyph(&Current::Agent, IconMode::Nerd), "\u{F11EA}");
         assert_eq!(glyph(&Current::Run("r".into()), IconMode::Nerd), "\u{F06A9}");
         assert_eq!(glyph(&file, IconMode::Nerd), "\u{F0219}");
+        assert_eq!(glyph(&Current::Plan, IconMode::Nerd), "\u{F09EE}");
         assert_eq!(glyph(&file, IconMode::Unicode), "F");
         assert_eq!(glyph(&Current::Agent, IconMode::Ascii), "*");
         assert!(glyph(&file, IconMode::Ascii).is_ascii());

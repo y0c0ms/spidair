@@ -34,7 +34,11 @@ pub fn bundles(config: &McpConfig, cache_dir: &Path, auth_dir: &Path) -> Vec<Mcp
         .iter()
         .map(|(name, spec)| McpBundle {
             name: name.clone(),
-            server: Arc::new(McpServer::new(name.clone(), spec.clone()).with_auth_dir(auth_dir.to_owned())),
+            server: Arc::new(
+                McpServer::new(name.clone(), spec.clone())
+                    .with_auth_dir(auth_dir.to_owned())
+                    .with_enabled(!config.disabled.contains(name)),
+            ),
             fingerprint: fingerprint(spec),
             cache: valid_tool_name(name).then(|| cache_dir.join(format!("{name}.json"))),
         })
@@ -53,8 +57,12 @@ impl McpBundle {
     }
 
     /// The definitions of the tools in the cache, as the model sees them. Reads the cache file only; the server is
-    /// not contacted and not started. Empty when there is no fresh cache.
+    /// not contacted and not started. Empty when there is no fresh cache, and empty while the server is disabled: a
+    /// disabled server offers no tool to the model, a broker, or a child.
     pub fn definitions(&self) -> Vec<ToolDef> {
+        if !self.server.enabled() {
+            return Vec::new();
+        }
         let Some(path) = &self.cache else {
             return Vec::new();
         };
@@ -121,6 +129,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::bundles;
+    use crate::cache::{CacheFile, CachedTool, fingerprint};
     use crate::config::{McpConfig, ServerSpec};
 
     #[test]
@@ -139,9 +148,46 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_server_declares_no_definitions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = ServerSpec::Stdio {
+            command: "/nonexistent/never-run".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+        let cache = dir.path().join("mcp-cache");
+        let cached = CacheFile {
+            fingerprint: fingerprint(&spec),
+            tools: vec![CachedTool {
+                name: "echo".into(),
+                description: "Echo.".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+        };
+        crate::cache::write(&cache.join("fake.json"), &cached).expect("cache");
+        let on =
+            McpConfig::parse(r#"{"mcpServers": {"fake": {"command": "/nonexistent/never-run"}}}"#).expect("parses");
+        let off =
+            McpConfig::parse(r#"{"mcpServers": {"fake": {"command": "/nonexistent/never-run", "disabled": true}}}"#)
+                .expect("parses");
+        let auth = dir.path().join("mcp-auth");
+        let on_names: Vec<String> = bundles(&on, &cache, &auth)[0]
+            .definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(on_names, ["mcp__fake__echo"], "the cache is read when the server is on");
+        assert!(
+            bundles(&off, &cache, &auth)[0].definitions().is_empty(),
+            "a disabled server offers no definition, so no broker or child sees it"
+        );
+    }
+
+    #[test]
     fn bad_name_has_no_cache_and_no_definitions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = McpConfig {
+            disabled: std::collections::BTreeSet::new(),
             servers: BTreeMap::from([(
                 "../escape".to_owned(),
                 ServerSpec::Stdio {

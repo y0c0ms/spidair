@@ -147,11 +147,16 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::DeleteSesyncSession { .. }
         | AppCommand::ResumePreview { .. }
         | AppCommand::ResumeImport { .. }
+        | AppCommand::SkillsData
+        | AppCommand::SkillsSet { .. }
+        | AppCommand::SkillsRefresh
+        | AppCommand::SkillsInstall { .. }
         | AppCommand::Tree
         | AppCommand::TreeTo(_)
         | AppCommand::Revert => {
             notify(ui, "the demo has no sessions: nothing changed");
         }
+        AppCommand::Voice(_) => notify(ui, "the demo has no voice helper: nothing changed"),
         AppCommand::Compact => notify(ui, "the demo has nothing to compact"),
         AppCommand::Rewind => notify(ui, "the demo has no files to rewind"),
         AppCommand::Usage => notify(ui, "the demo has no providers to report usage for"),
@@ -190,9 +195,12 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::ReplyRun { .. }
         | AppCommand::AnswerQuestion { .. }
         | AppCommand::InboxDone(_)
-        | AppCommand::InboxSeen(_)
-        | AppCommand::ReplyThread { .. }
+        | AppCommand::StartQueued
         | AppCommand::OpenSettingsTab
+        | AppCommand::McpData
+        | AppCommand::McpSetEnabled { .. }
+        | AppCommand::McpReconnect(_)
+        | AppCommand::McpSignIn(_)
         | AppCommand::OpenEditView { .. } => notify(ui, "the demo does not have this command yet"),
     }
     true

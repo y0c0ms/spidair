@@ -30,6 +30,10 @@ impl App {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
+        // With voice off the only voice text on screen is a failure notice, and it lasts for one key.
+        if !self.voice.strip.is_on() {
+            self.voice.strip.clear_notice();
+        }
         // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
         // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
         if self.keymap.action(key) == Some(Action::Clear) && !self.side.takes_quit_keys() {
@@ -37,11 +41,6 @@ impl App {
         }
         // Whether the prompt has the keys before this press: an Esc another box or panel had is theirs, and the press
         // that moves the keys back to the prompt is consumed (see [`App::escape`]).
-        // Backspace in an empty prompt takes the reply chip away first: the chip is the prompt's, not a character.
-        if key.code == KeyCode::Backspace && self.reply.is_some() && self.editor.is_empty() && !self.side.focused() {
-            self.drop_reply_chip();
-            return None;
-        }
         let prompt_owns = !self.keys_elsewhere();
         if !self.side.focused() {
             self.settle_slash();
@@ -62,6 +61,10 @@ impl App {
         }
         if self.toggle_focus_key(key) {
             return None;
+        }
+        // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
+        if self.voice_key(key, now) {
+            return self.take_voice_command().map(AppCommand::Voice);
         }
         self.handle_app_key(key, now, prompt_owns)
     }
@@ -544,6 +547,11 @@ impl App {
         // main views cycle on alt+m.
         if self.keymap.action(key) == Some(Action::CycleMainView) {
             self.cycle_main_view();
+            return true;
+        }
+        // Alt+Shift+B is the Board's, wherever the keys are: Alt+B stays the editor's word back (operator, 2026-12-20).
+        if self.keymap.action(key) == Some(Action::OpenBoard) {
+            self.open_board();
             return true;
         }
         // Ctrl+P opens the Files tab's search field from anywhere, the prompt and the edit pane included, unless a dialog

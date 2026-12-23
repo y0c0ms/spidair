@@ -86,6 +86,65 @@ fn turn_after_start_shown(h: &Harness, file: &Path, shown: &str, prompt: &str, a
     term
 }
 
+/// Waits until `file` holds an entry of `kind`; `term`'s screen is in the failure.
+fn wait_for_entry(file: &Path, term: &Term, kind: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !has_entry(file, kind) {
+        assert!(
+            Instant::now() < deadline,
+            "no {kind} entry was written:\n{}",
+            term.screen()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A prompt the provider refuses for its content is dropped from the conversation, and its entry stays in the file. The
+/// session must still compact.
+#[test]
+fn a_session_with_a_refused_prompt_still_compacts_from_the_terminal() {
+    // The conversation holds the seeded turn and the grown pairs, so the refused prompt is the message after them.
+    let refusal = format!(
+        r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"messages.{}.content.0.text: contains a control character"}}}}"#,
+        2 + 2 * PAIRS
+    );
+    let h = Harness::new(vec![
+        Reply::Text("seeded answer".into()),
+        Reply::Error {
+            status: 400,
+            body: refusal,
+        },
+        Reply::Text("after compact answer".into()),
+    ]);
+    let mut seed = h.spawn(&[]);
+    seed.wait_for(MODEL);
+    seed.type_line("seed the session");
+    seed.wait_for("seeded answer");
+    seed.quit();
+    let file = the_session_file(&h.agent);
+    grow(&file);
+
+    let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
+    term.wait_for("grown reply");
+    term.type_line("the refused prompt");
+    wait_for_entry(&file, &term, "context_edit");
+    // The refused text is back in the editor: clear it, then compact.
+    term.wait_for("the refused prompt");
+    term.send(b"\x15");
+    term.type_line("/compact");
+    wait_for_entry(&file, &term, COMPACTION);
+    h.mock.expect_bust("a compaction");
+    term.type_line("after compact");
+    term.wait_for("after compact answer");
+    let body = request_with(&h, "after compact");
+    request_shape::check(&body).unwrap_or_else(|e| panic!("the request after compaction is invalid: {e}"));
+    assert!(
+        !user_texts(&body).iter().any(|t| t.contains("the refused prompt")),
+        "the refused prompt is back in the request"
+    );
+    term.quit();
+}
+
 #[test]
 fn night_sessions_compact_then_restart_twice_sends_valid_requests() {
     let h = Harness::new(vec![

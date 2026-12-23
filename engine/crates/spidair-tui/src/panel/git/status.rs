@@ -32,6 +32,8 @@ pub(crate) struct Entry {
     pub(crate) letter: char,
     /// The repo-relative path, as `git status` prints it.
     pub(crate) path: String,
+    /// The path the file had before, for a rename: a write on the row takes both, or half of the rename stays behind.
+    pub(crate) from: Option<String>,
     /// Lines added against the other side; `None` for binary files and for untracked files.
     pub(crate) added: Option<u32>,
     /// Lines removed against the other side; `None` for binary files and for untracked files.
@@ -233,7 +235,7 @@ pub(crate) struct Porcelain {
 /// Parses `git status --porcelain=v1 -z` into the three groups.
 ///
 /// Each record is `XY path`, NUL-terminated; a rename or a copy is followed by a record holding the original path,
-/// which is skipped. `XY` with a `?` is an untracked file (shown with the letter `U` under UNTRACKED only), an
+/// which the row keeps for a rename. `XY` with a `?` is an untracked file (shown with the letter `U` under UNTRACKED only), an
 /// unmerged pair is one conflict row under CHANGES, and every other record yields an index row when `X` is set and a
 /// worktree row when `Y` is set — so a file staged and modified again is in both groups, with its own counts.
 pub(crate) fn parse_porcelain(out: &str) -> Porcelain {
@@ -243,20 +245,29 @@ pub(crate) fn parse_porcelain(out: &str) -> Porcelain {
         let Some((x, y, path)) = record_pair(record) else {
             continue;
         };
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            // The next record is the name the file had before the rename.
-            fields.next();
-        }
+        // The record after a rename or a copy is the name the file had before. A copy's source is a file of its own.
+        let before = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next()
+        } else {
+            None
+        };
+        let from = |letter: char| before.filter(|_| letter == 'R').map(str::to_owned);
         if x == '?' || y == '?' {
             groups.untracked.push(entry('U', path));
         } else if is_conflict(x, y) {
             groups.changed.push(entry('U', path));
         } else {
             if x != ' ' {
-                groups.staged.push(entry(x, path.to_owned()));
+                groups.staged.push(Entry {
+                    from: from(x),
+                    ..entry(x, path)
+                });
             }
             if y != ' ' {
-                groups.changed.push(entry(y, path.to_owned()));
+                groups.changed.push(Entry {
+                    from: from(y),
+                    ..entry(y, path)
+                });
             }
         }
     }
@@ -284,6 +295,7 @@ fn entry(letter: char, path: impl Into<String>) -> Entry {
     Entry {
         letter,
         path: path.into(),
+        from: None,
         added: None,
         removed: None,
     }
@@ -411,6 +423,11 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) ->
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if args.contains(&"--") {
+        // The names after `--` are paths git or the disk listed, not patterns: `[id].tsx` is also `i.tsx` as one, and a
+        // discard of the first took the changes of the second with it.
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     let mut child = command.spawn().map_err(|err| format!("cannot run git: {err}"))?;
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         // A write that fails here means git stopped reading: its exit status reports the failure.

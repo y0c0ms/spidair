@@ -2,17 +2,17 @@
 source: crates/spidair-tui/tests/it/panel_diagram.rs
 expression: screen(&rows)
 ---
-║  D Diagrams  1/2             D  »
-║ ──────────────────────────────────
-║     ╭─Engine─────────────────────╮
-║     │                            │
-║     │  ┌───────────────┐     ╭───│
-║     │  │ spidair-types │     (  Op
-║     │  └───────────────┘     ╰───│
-║     │          │                 │
-║     │          │                 │
-║     │          │                 │
-║     │          │                 │
-║ ←/→ other diagrams · shift+←/→ … ▸
-║ ──────────────────────────────────
-║ alt+0 settings · alt+1-9 tabs · a…
+┃  D Diagrams  1/2 · 100%      D  »
+┃ ──────────────────────────────────
+┃     ╭─Engine─────────────────────╮
+┃     │                            │
+┃     │  ┌───────────────┐     ╭───│
+┃     │  │ spidair-types │     (  Op
+┃     │  └───────────────┘     ╰───│
+┃     │          │                 │
+┃     │          │                 │
+┃     │          │                 │
+┃     │          │                 │
+┃ ←/→ other diagrams · shift+←/→ … ▸
+┃ ──────────────────────────────────
+┃ alt+0 settings · alt+1-9 tabs · a…

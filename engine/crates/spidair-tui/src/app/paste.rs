@@ -9,6 +9,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use spidair_image::Fit;
+
 use super::{App, AppCommand, Reply};
 use crate::clipboard_image::{self, ClipboardImage};
 use crate::clipboard_paste::{Contents, FileAction, file_actions};
@@ -70,12 +72,30 @@ impl App {
         self.dirty = true;
     }
 
-    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice.
+    /// Saves `image` to a file and inserts its `[image #N]` marker at the cursor; a failed save is a notice. An image over
+    /// the attach limits is scaled first (the marker says so); one that cannot be scaled is not attached.
     pub(super) fn attach_clipboard_image(&mut self, image: &ClipboardImage, now: Instant) {
-        match clipboard_image::save(image) {
-            Ok(path) => {
-                self.editor.insert_image(&path.display().to_string());
+        let (image, note) = match spidair_image::fit(&image.bytes, spidair_image::ATTACH) {
+            Fit::Unchanged => (image.clone(), None),
+            Fit::Scaled(scaled) => {
+                let note = scaled.label();
+                let image = ClipboardImage {
+                    bytes: scaled.bytes,
+                    mime: scaled.kind.mime().into(),
+                };
+                (image, Some(note))
             }
+            Fit::Unscalable => {
+                self.widgets.notify(
+                    "Image not attached: it is over the size limit and only PNG and JPEG are scaled to it",
+                    Level::Error,
+                    now,
+                );
+                return;
+            }
+        };
+        match clipboard_image::save(&image) {
+            Ok(path) => self.editor.insert_image(&path.display().to_string(), note.as_deref()),
             Err(e) => self
                 .widgets
                 .notify(format!("Clipboard image not saved: {e}"), Level::Error, now),
@@ -184,14 +204,6 @@ impl App {
         follow_up: bool,
         now: Instant,
     ) -> Option<AppCommand> {
-        // The reply chip's thread takes the message: the host links it and sends the text with the question.
-        if let Some(chip) = self.reply.take() {
-            self.sync_reply_chip();
-            return Some(AppCommand::ReplyThread {
-                thread: chip.thread,
-                text,
-            });
-        }
         let cfg = &self.paste_file;
         let skip = !cfg.enabled || commands::is_command_line(&text);
         let blocks = if skip {

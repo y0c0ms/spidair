@@ -35,10 +35,10 @@ pub trait Extension: Send {
     /// Handles one event. Return `Value::Null` for no answer; any other value is an answer.
     fn on_event(&mut self, event: &HostEvent, cx: &mut Cx<'_>) -> Value;
 
-    /// A registered slash command was run with its argument string `args`. Effects are pushed through `cx`.
-    /// The returned value follows the same one-answer rule as [`Extension::on_event`]: `None` is no answer
-    /// (the `Value::Null` case), `Some` is the answer. The default does nothing, so existing extensions keep
-    /// compiling. The registry does not dispatch commands yet, so nothing calls this method today.
+    /// A registered slash command, or a voice phrase, was run with its argument string `args`. Effects are pushed
+    /// through `cx`. The returned value follows the same one-answer rule as [`Extension::on_event`]: `None` is no answer
+    /// (the `Value::Null` case), `Some` is the answer. The default does nothing, so existing extensions keep compiling.
+    /// [`Registry::command`] calls every extension with a name; [`Registry::command_of`] calls only the owner of a phrase.
     fn command(&mut self, name: &str, args: &str, cx: &mut Cx<'_>) -> Option<Value> {
         let _ = (name, args, cx);
         None
@@ -382,6 +382,30 @@ impl Registry {
             }
         }
         answers
+    }
+
+    /// Runs the command `name` with `args` in the one extension called `owner` (see [`Extension::command`]), its effects
+    /// queued for the host. `None` when no such extension is registered, it is quarantined, or it gives no answer. A voice
+    /// phrase runs its command this way (VM-69), so no other extension sees it. A panic is caught as in [`Registry::dispatch`].
+    pub fn command_of(&mut self, owner: &str, name: &str, args: &str) -> Option<Value> {
+        let slot = self.extensions.iter_mut().find(|slot| slot.extension.name() == owner)?;
+        if slot.is_quarantined() {
+            return None;
+        }
+        let mark = self.effects.len();
+        let mut cx = Cx {
+            ui: &mut self.ui,
+            effects: &mut self.effects,
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.command(name, args, &mut cx)));
+        match outcome {
+            Ok(answer) => answer,
+            Err(payload) => {
+                self.effects.truncate(mark);
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+                None
+            }
+        }
     }
 
     /// Tells every extension which background jobs are running (see [`Extension::set_running_jobs`]).
