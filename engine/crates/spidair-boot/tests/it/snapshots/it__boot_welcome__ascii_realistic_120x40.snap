@@ -8,7 +8,7 @@ s p i d a i r
 v0.1.0  .  claude-opus-4-1
 3 extensions  .  2 context files
 
-/hotkeys  .  ctrl+p model  .  esc interrupt  .  alt+\ panel  .  alt+1-3 resume
+/hotkeys  .  ctrl+l model  .  esc interrupt  .  alt+\ panel  .  alt+1-3 resume
 
 - Resume -------------------------  - Todo  2/5 done -----------------  - Usage  cached 4m ---------------
 alt+1 fix the boot scene timing     > wire the welcome into the app     Anthropic

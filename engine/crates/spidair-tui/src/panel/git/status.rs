@@ -411,6 +411,11 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) ->
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if args.contains(&"--") {
+        // The names after `--` are paths git or the disk listed, not patterns: `[id].tsx` is also `i.tsx` as one, and a
+        // discard of the first took the changes of the second with it.
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     let mut child = command.spawn().map_err(|err| format!("cannot run git: {err}"))?;
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         // A write that fails here means git stopped reading: its exit status reports the failure.

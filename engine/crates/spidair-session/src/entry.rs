@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spidair_types::{Extra, Message, UserContent};
+use spidair_types::{ContentBlock, Extra, Message, UserContent};
 
 use crate::inbox::InboxItem;
 
@@ -317,6 +317,36 @@ pub struct ContextEditEntry {
     pub extra: Extra,
 }
 
+/// Replaces one block of the message of `target_id` with a note, because the provider refused it (`type: "repair"`). The
+/// context applies it on every build, after the context edits, so the request prefix is the same from then on. A repair
+/// is written only for a message entry or a custom message (one message each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairEntry {
+    /// Entry id.
+    pub id: String,
+    /// Parent entry id.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// ISO time.
+    #[serde(default)]
+    pub timestamp: String,
+    /// The entry whose message is repaired.
+    #[serde(default)]
+    pub target_id: String,
+    /// The block of the message's content; `None` for a tool result's whole output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<usize>,
+    /// The note that takes the block's place.
+    pub replacement: ContentBlock,
+    /// Why the provider refused the block.
+    #[serde(default)]
+    pub reason: String,
+    /// Unknown fields.
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
 /// An inbox item written as a snapshot (`type: "inbox"`): the latest snapshot of an item id is the item. Entries of
 /// older spidair versions read as [`Entry::Other`] and stay tree nodes (see [`InboxItem`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,6 +387,8 @@ pub enum Entry {
     CustomMessage(CustomMessageEntry),
     /// `context_edit`
     ContextEdit(ContextEditEntry),
+    /// `repair`
+    Repair(RepairEntry),
     /// `session_info`
     SessionInfo(SessionInfoEntry),
     /// `inbox`
@@ -378,6 +410,7 @@ impl Entry {
             Self::Custom(e) => &e.id,
             Self::CustomMessage(e) => &e.id,
             Self::ContextEdit(e) => &e.id,
+            Self::Repair(e) => &e.id,
             Self::SessionInfo(e) => &e.id,
             Self::Inbox(e) => &e.id,
             Self::Other(v) => v.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -395,6 +428,7 @@ impl Entry {
             Self::Custom(e) => e.parent_id.as_deref(),
             Self::CustomMessage(e) => e.parent_id.as_deref(),
             Self::ContextEdit(e) => e.parent_id.as_deref(),
+            Self::Repair(e) => e.parent_id.as_deref(),
             Self::SessionInfo(e) => e.parent_id.as_deref(),
             Self::Inbox(e) => e.parent_id.as_deref(),
             Self::Other(v) => v.get("parentId").and_then(Value::as_str),
@@ -412,6 +446,7 @@ impl Entry {
             Self::Custom(_) => "custom",
             Self::CustomMessage(_) => "custom_message",
             Self::ContextEdit(_) => "context_edit",
+            Self::Repair(_) => "repair",
             Self::SessionInfo(_) => "session_info",
             Self::Inbox(_) => "inbox",
             Self::Other(v) => v.get("type").and_then(Value::as_str).unwrap_or(""),

@@ -557,7 +557,7 @@ fn every_event_kind() {
     for want in [
         "[image: image/png, 34 KB]",
         "edit  src/lib.rs",
-        "▌2     new();",
+        "┃2     new();",
         "$ make",
         "compiling",
         "read  a.txt:10-14",

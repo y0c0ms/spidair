@@ -11,8 +11,9 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, then DA1.
-pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+/// Kitty graphics query (a 1x1 query image, id 31), then the cell size request `CSI 16 t`, the pixel-mouse mode request
+/// (DECRQM `CSI ? 1016 $ p`), then DA1.
+pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[?1016$p\x1b[c";
 /// How long the query waits for the terminal's reply.
 const TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -31,6 +32,26 @@ pub struct Caps {
     pub color: bool,
     /// 24-bit colour. Without it the half blocks use the 256-colour palette.
     pub truecolor: bool,
+}
+
+/// Whether the terminal knows SGR-pixel mouse reporting (mode 1016), from its reply to the DECRQM in [`QUERY`]. Set once by
+/// [`detect`].
+static PIXEL_MOUSE: OnceLock<bool> = OnceLock::new();
+
+/// Whether the terminal reported that it knows mode 1016 (pixel mouse positions), `false` when [`detect`] has not run, got no
+/// reply, or the terminal does not know the mode.
+pub fn pixel_mouse_supported() -> bool {
+    PIXEL_MOUSE.get().copied().unwrap_or(false)
+}
+
+/// Parses the reply to `CSI ? 1016 $ p`: `CSI ? 1016 ; Ps $ y`. The terminal knows the mode when Ps is 1 (set) or 2 (reset);
+/// 0 (not recognised), 3 and 4 (fixed or permanently off) are not usable.
+pub(crate) fn parse_pixel_mouse(reply: &[u8]) -> bool {
+    let Some(at) = find(reply, b"\x1b[?1016;") else {
+        return false;
+    };
+    let rest = &reply[at + 8..];
+    matches!(rest, [b'1' | b'2', b'$', b'y', ..])
 }
 
 /// The cell size the terminal reported to the query (`CSI 16 t`), as (width, height) in pixels; `None` when there was no
@@ -117,6 +138,7 @@ pub fn detect() -> Caps {
         match query_tty(TIMEOUT) {
             Some(reply) => {
                 PROBED_CELL.get_or_init(|| parse_cell_size(&reply));
+                PIXEL_MOUSE.get_or_init(|| parse_pixel_mouse(&reply));
                 Caps {
                     color: hint.color,
                     truecolor: hint.truecolor,
@@ -194,6 +216,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pixel_mouse_reply_is_usable_when_the_mode_is_known() {
+        assert!(parse_pixel_mouse(b"\x1b[?1016;2$y\x1b[?62;4c"), "reset: known");
+        assert!(parse_pixel_mouse(b"\x1b[?1016;1$y"), "set: known");
+        assert!(!parse_pixel_mouse(b"\x1b[?1016;0$y"), "not recognised");
+        assert!(!parse_pixel_mouse(b"\x1b[?1016;4$y"), "permanently off");
+        assert!(!parse_pixel_mouse(b"\x1b[?62;4c"), "no reply to the request");
+    }
+
+    #[test]
     fn kitty_reply_before_da1_with_sixel() {
         let caps = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4;22c");
         assert_eq!(
@@ -248,7 +279,10 @@ mod tests {
 
     #[test]
     fn query_asks_the_cell_size_before_da1() {
-        assert!(QUERY.ends_with(b"\x1b[16t\x1b[c"), "CSI 16 t then DA1 last");
+        assert!(
+            QUERY.ends_with(b"\x1b[16t\x1b[?1016$p\x1b[c"),
+            "CSI 16 t, the pixel-mouse request, then DA1 last"
+        );
     }
 
     #[test]

@@ -72,6 +72,7 @@ mod side_files_local;
 mod side_files_refresh;
 mod side_images;
 mod side_notes;
+mod skills_panel;
 mod stop_request;
 mod todo_resume;
 mod transcript;

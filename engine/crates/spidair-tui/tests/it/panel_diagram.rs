@@ -9,7 +9,9 @@ use insta::assert_snapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use spidair_tui::Theme;
-use spidair_tui::panel::diagram::{Diagram, DiagramStore, Kind, PROMPT_HINT, fits, placeholder, render};
+use spidair_tui::panel::diagram::{
+    Diagram, DiagramStore, Kind, PROMPT_HINT, fits, newest_mermaid, placeholder, render,
+};
 use spidair_tui::panel::side::diagrams::DiagramsView;
 use spidair_tui::panel::side::{SidePanel, SideView};
 use spidair_tui::panel::wheel::Wheel;
@@ -425,7 +427,7 @@ fn the_header_is_the_title_and_the_meta_is_the_newest_first_position() {
     open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
     let v = view(&mut p);
     assert_eq!(v.title(), "Diagrams");
-    assert_eq!(v.meta(), "1/2", "the newest is shown first");
+    assert_eq!(v.meta(), "1/2 · 100%", "the newest is shown first");
     let rows = draw(&mut p, 60, 14);
     assert!(rows.iter().any(|r| r.contains("Diagrams")), "the title row: {rows:#?}");
 }
@@ -454,14 +456,14 @@ fn left_and_right_step_newest_first_and_wrap_while_focused() {
     let newest = open(&mut p, "syn-08-state-circuit-breaker.mmd");
     draw(&mut p, 60, 14);
     assert_eq!(view(&mut p).current(), Some(newest));
-    assert_eq!(view(&mut p).meta(), "1/3");
+    assert_eq!(view(&mut p).meta(), "1/3 · 100%");
 
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(view(&mut p).current(), Some(middle), "Right = next (older)");
-    assert_eq!(view(&mut p).meta(), "2/3");
+    assert_eq!(view(&mut p).meta(), "2/3 · 100%");
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(view(&mut p).current(), Some(oldest));
-    assert_eq!(view(&mut p).meta(), "3/3");
+    assert_eq!(view(&mut p).meta(), "3/3 · 100%");
     assert!(p.handle_key(key(KeyCode::Right)));
     assert_eq!(
         view(&mut p).current(),
@@ -532,7 +534,7 @@ fn a_diagram_opened_before_is_selected_again_at_its_scroll() {
     assert!(view(&mut p).select(a), "an opened diagram can be selected");
     draw(&mut p, 60, 4);
     assert_eq!(view(&mut p).viewer().scroll(), 1);
-    assert_eq!(view(&mut p).meta(), "2/2");
+    assert_eq!(view(&mut p).meta(), "2/2 · 100%");
 }
 
 // ---- horizontal scroll (#30) ----
@@ -708,5 +710,122 @@ fn markers_show_only_when_columns_are_hidden() {
     assert!(
         !fit.contains('◂') && !fit.contains('▸') && !fit.contains("h/l"),
         "{fit:?}"
+    );
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn shown_width(p: &mut SidePanel) -> u16 {
+    view(p).viewer().diagram().map_or(0, |d| d.width)
+}
+
+/// The shown chart's `(width, height)` in cells.
+fn shown_size(p: &mut SidePanel) -> (u16, u16) {
+    view(p).viewer().diagram().map_or((0, 0), |d| (d.width, d.height))
+}
+
+#[test]
+fn zoom_lays_a_flowchart_out_wider_and_each_diagram_keeps_its_level() {
+    let mut p = tab(true);
+    let a = open(&mut p, "syn-06-flowchart-td-decision.mmd");
+    let (w_100, h_100) = shown_size(&mut p);
+    assert!(view(&mut p).on_key(ctrl('=')), "the tab takes the zoom key");
+    let (w_125, h_125) = shown_size(&mut p);
+    // A top-down chart grows both ways: its layer gap is vertical and its node gap horizontal.
+    assert!(
+        h_125 > h_100,
+        "zoomed in, the chart is laid out taller: {h_100} -> {h_125} rows"
+    );
+    assert!(w_125 > w_100, "and wider too: {w_100} -> {w_125} columns");
+    assert_eq!(view(&mut p).meta(), "1/1 · 125%");
+
+    open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
+    assert_eq!(view(&mut p).meta(), "1/2 · 100%", "a new diagram starts at 100 percent");
+
+    assert!(view(&mut p).select(a));
+    assert_eq!(shown_size(&mut p), (w_125, h_125), "the first diagram keeps its level");
+    assert_eq!(view(&mut p).meta(), "2/2 · 125%");
+}
+
+#[test]
+fn zoom_out_narrows_a_flowchart_and_reset_returns_to_natural_width() {
+    let mut p = tab(true);
+    open(&mut p, "real-01-flowchart-lr-pipeline.mmd");
+    let at_100 = shown_width(&mut p);
+    assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)));
+    assert!(shown_width(&mut p) < at_100, "zoomed out, the chart is narrower");
+    assert_eq!(view(&mut p).meta(), "1/1 · 75%");
+    assert!(view(&mut p).on_key(ctrl('0')));
+    assert_eq!(shown_width(&mut p), at_100, "ctrl+0 is the natural layout again");
+    assert_eq!(view(&mut p).meta(), "1/1 · 100%");
+}
+
+#[test]
+fn a_sequence_diagram_keeps_its_fixed_layout_at_any_level() {
+    let mut p = tab(true);
+    open(&mut p, "real-02-sequence-kitbash.mmd");
+    let at_100 = shown_width(&mut p);
+    assert!(view(&mut p).on_key(ctrl('=')));
+    assert_eq!(shown_width(&mut p), at_100, "a sequence diagram has no gaps to scale");
+    assert_eq!(view(&mut p).meta(), "1/1 · 125%", "the level is still shown");
+}
+
+#[test]
+fn zoom_keys_are_not_scrolls_and_arrows_still_step_between_entries() {
+    let mut p = tab(true);
+    let a = open(&mut p, "syn-06-flowchart-td-decision.mmd");
+    open(&mut p, "syn-07-flowchart-td-subgraph.mmd");
+    assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
+    assert_eq!(view(&mut p).viewer().scroll(), 0, "plus zooms, it does not scroll");
+    assert!(view(&mut p).on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
+    assert_eq!(view(&mut p).current(), Some(a), "right still steps to the older entry");
+    assert_eq!(view(&mut p).meta(), "2/2 · 100%", "the older entry shows its own level");
+}
+
+#[test]
+fn the_diagram_hint_names_only_keys_the_tab_takes() {
+    let mut p = tab(false);
+    open(&mut p, "syn-06-flowchart-td-decision.mmd");
+    let rows = draw(&mut p, 100, 14);
+    let hint = hint_row(&rows);
+    assert!(hint.contains("←/→ other diagrams"), "{hint:?}");
+    assert!(
+        !hint.contains("full screen") && !hint.contains("enter"),
+        "the tab has no full screen: {hint:?}"
+    );
+    let mut wide = tab(false);
+    open_wide(&mut wide);
+    let rows = draw(&mut wide, 100, 14);
+    let hint = hint_row(&rows);
+    assert!(hint.contains("h/l scroll"), "{hint:?}");
+    assert!(
+        !hint.contains("full screen") && !hint.contains("enter"),
+        "the wide hint names no missing full screen either: {hint:?}"
+    );
+}
+
+#[test]
+fn a_closing_fence_line_takes_up_to_three_spaces_and_no_tab() {
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n\t```\n"),
+        None,
+        "a tab is not indentation, so the fence stays open"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n    ```\n"),
+        None,
+        "four spaces is not a closing fence line"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n```\t\n"),
+        None,
+        "only spaces may follow the closing fence"
+    );
+    assert_eq!(
+        newest_mermaid("```mermaid\nflowchart TD\n   ```   \n").as_deref(),
+        Some("flowchart TD\n"),
+        "three spaces before and spaces after are a closing fence"
     );
 }

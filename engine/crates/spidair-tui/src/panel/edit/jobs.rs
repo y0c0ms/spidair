@@ -103,7 +103,7 @@ impl EditView {
         self.loading = true;
         self.error = None;
         let spawned = std::thread::Builder::new().name("edit-read".to_owned()).spawn(move || {
-            let reply = match fs::read(&path) {
+            let reply = match read_file(&path) {
                 Ok(bytes) => String::from_utf8(bytes).map_or_else(
                     |_| Reply::LoadFailed {
                         id,
@@ -115,10 +115,7 @@ impl EditView {
                         stamp: stamp_of(&path),
                     },
                 ),
-                Err(err) => Reply::LoadFailed {
-                    id,
-                    error: format!("{}: {err}", path.display()),
-                },
+                Err(error) => Reply::LoadFailed { id, error },
             };
             let _ = jobs.send(reply);
         });
@@ -424,6 +421,31 @@ pub(super) fn run_write(repo: &Path, rel: &str, write: Write, patch: Option<&str
         }
         (Write::StageHunk | Write::DiscardHunk, None) => Err("no change to act on".to_owned()),
     }
+}
+
+/// Largest file the pane opens: 256 MiB. The buffer takes about five times the file, so a disk image or a model file
+/// would take the memory of the machine with it.
+pub(super) const MAX_OPEN: u64 = 256 * 1024 * 1024;
+
+/// The bytes of the file at `path`, or why the pane does not show it: a pipe or a device is not opened (its read waits
+/// for a writer for ever, or never ends), and neither is a file over [`MAX_OPEN`]. The reason names the file without its
+/// folder (the pane's title has it), so a narrow pane does not cut the reason off.
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let failed = |err: io::Error| format!("{}: {err}", path.display());
+    let meta = fs::metadata(path).map_err(failed)?;
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(format!("{name}: a pipe or a device, not a file"));
+    }
+    if meta.is_file() && meta.len() > MAX_OPEN {
+        let mib = |bytes: u64| bytes / (1024 * 1024);
+        return Err(format!(
+            "{name}: too large to open ({} MiB, limit {} MiB)",
+            mib(meta.len()),
+            mib(MAX_OPEN)
+        ));
+    }
+    fs::read(path).map_err(failed)
 }
 
 /// The stamp of `path`: its modified time and length; `None` when the file is not there (or has no readable time).

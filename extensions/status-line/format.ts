@@ -278,7 +278,9 @@ function modelItem(input: FooterInput, g: Glyphs, nameMax?: number): Item {
   const segs: Segment[] = [text(shown, input.model ? "text" : "dim")];
   if (input.thinking !== undefined) {
     const level = input.thinking;
-    segs.push(text(" ", "text"), text(g.thinkingLevel[level as keyof typeof g.thinkingLevel] ?? g.thinkingLevel.off, THINKING_COLOR[level] ?? "thinkingOff"));
+    const glyph = g.thinkingLevel[level as keyof typeof g.thinkingLevel] ?? g.thinkingLevel.off;
+    // A tier with no level glyph prints the level's name alone.
+    if (glyph !== "") segs.push(text(" ", "text"), text(glyph, THINKING_COLOR[level] ?? "thinkingOff"));
     segs.push(text(` ${level}`, "dim"));
   }
   return { rank: 0, segs };

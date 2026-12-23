@@ -210,6 +210,7 @@ impl App {
             base_prompt,
             base: _,
             todo,
+            control,
         } = build_with(
             args,
             &config,
@@ -262,6 +263,7 @@ impl App {
                 &cwd,
                 skills::current_root(&env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &control,
             ),
             brief_root: brief.then_some(cwd),
             rewind,

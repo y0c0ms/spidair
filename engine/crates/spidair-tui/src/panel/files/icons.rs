@@ -2,8 +2,9 @@
 //! that colours the kind's family.
 //!
 //! Nerd mode draws the language's own glyph (the code points are the ones the Nerd Fonts cheat sheet gives for the
-//! names in §4 of the review page); unicode and ascii fall back to one plain-file glyph for every file and the folder
-//! glyphs the side-panel header already uses, so a terminal without the Nerd font never gets a letter abbreviation.
+//! names in §4 of the review page); unicode and ascii fall back to one plain-file glyph for every file and one folder
+//! glyph for every folder, each distinct from the path separator, the list bullet and the change marks, so a terminal
+//! without the Nerd font never gets a letter abbreviation.
 
 use std::path::Path;
 
@@ -113,13 +114,24 @@ fn classify(name: &str) -> Option<Kind> {
     }
 }
 
-/// The interpreter of an extensionless script's `#!` line, mapped to its language. Reads only the first line.
-fn kind_from_shebang(path: &Path) -> Option<Kind> {
-    use std::io::{BufRead, BufReader};
+/// Bytes read of an extensionless file for its `#!` line. A disk image or a core dump has no line end to stop at.
+const SHEBANG_MAX: u64 = 256;
 
+/// The interpreter of an extensionless script's `#!` line, mapped to its language. Reads only the first line, at most
+/// [`SHEBANG_MAX`] bytes of it, and only of a regular file: opening a pipe waits for a writer, and the folder it sits in
+/// would never be listed.
+fn kind_from_shebang(path: &Path) -> Option<Kind> {
+    use std::io::{BufRead, BufReader, Read};
+
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
+    let mut line = Vec::new();
+    BufReader::new(file.take(SHEBANG_MAX))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let line = String::from_utf8_lossy(&line);
     let shebang = line.trim().strip_prefix("#!")?.trim();
     let interp = shebang.split_whitespace().next().unwrap_or_default();
     let lang = if interp.ends_with("env") {
@@ -141,19 +153,31 @@ fn kind_from_shebang(path: &Path) -> Option<Kind> {
 pub fn glyph(kind: Kind, mode: IconMode) -> &'static str {
     match mode {
         IconMode::Nerd => nerd(kind),
-        IconMode::Unicode | IconMode::Ascii => crate::prompt_frame::icons::glyphs(mode).file,
+        IconMode::Unicode => FALLBACK_FILE_UNICODE,
+        IconMode::Ascii => FALLBACK_FILE_ASCII,
     }
 }
 
-/// The folder glyph of `mode`, open or closed. Only nerd mode has the two folder glyphs; unicode and ascii reuse the
-/// side-panel header's folder glyph for both.
+/// The folder glyph of `mode`, open or closed. Only nerd mode has the two folder glyphs; unicode and ascii draw one
+/// folder glyph for both.
 pub fn folder_glyph(mode: IconMode, open: bool) -> &'static str {
     match mode {
         IconMode::Nerd if open => "\u{F0770}", // nf-md-folder_open
         IconMode::Nerd => "\u{F024B}",         // nf-md-folder
-        IconMode::Unicode | IconMode::Ascii => crate::prompt_frame::icons::glyphs(mode).folder,
+        IconMode::Unicode => FALLBACK_FOLDER_UNICODE,
+        IconMode::Ascii => FALLBACK_FOLDER_ASCII,
     }
 }
+
+/// The one-cell folder and file glyphs of the unicode tier. Both are in the console repertoire; neither is `/` (the path
+/// separator the folder used to take) nor `·` (the bullet every file took).
+const FALLBACK_FOLDER_UNICODE: &str = "▄";
+const FALLBACK_FILE_UNICODE: &str = "¶";
+
+/// The one-cell folder and file glyphs of the ascii tier: `d` for a folder as `ls -l` writes it, `.` for a file, so the
+/// change marks `+ - ~` in the column before them stay the only signs.
+const FALLBACK_FOLDER_ASCII: &str = "d";
+const FALLBACK_FILE_ASCII: &str = ".";
 
 /// The fold chevron of an open or closed folder.
 #[must_use]
@@ -248,6 +272,8 @@ pub enum Chrome {
     Pin,
     /// A root an extension added: the plug.
     Plug,
+    /// The view root Shift+Enter set: the eye.
+    View,
     /// The `…` button of the roots row that holds the roots which do not fit.
     Overflow,
     /// The search field's mark.
@@ -267,6 +293,7 @@ pub fn chrome(which: Chrome, mode: IconMode) -> &'static str {
         Chrome::Filesystem => ("\u{f0a0}", "⊞", "#"),
         Chrome::Pin => ("\u{f08d}", "◆", "^"),
         Chrome::Plug => ("\u{f1e6}", "⌁", "+"),
+        Chrome::View => ("\u{f06e}", "◎", "o"),
         Chrome::Overflow => ("\u{f141}", "…", "..."),
         Chrome::Search => ("\u{f002}", "⌕", "/"),
         Chrome::Separator => ("\u{f105}", "›", ">"),
@@ -384,13 +411,31 @@ mod tests {
             if kind == Kind::Folder {
                 continue;
             }
-            assert_eq!(glyph(kind, IconMode::Unicode), "·", "{kind:?}");
-            assert_eq!(glyph(kind, IconMode::Ascii), "*", "{kind:?}");
+            assert_eq!(glyph(kind, IconMode::Unicode), "¶", "{kind:?}");
+            assert_eq!(glyph(kind, IconMode::Ascii), ".", "{kind:?}");
         }
-        assert_eq!(folder_glyph(IconMode::Unicode, true), "/");
-        assert_eq!(folder_glyph(IconMode::Unicode, false), "/");
-        assert_eq!(folder_glyph(IconMode::Ascii, true), "/");
-        assert_eq!(folder_glyph(IconMode::Ascii, false), "/");
+        assert_eq!(folder_glyph(IconMode::Unicode, true), "▄");
+        assert_eq!(folder_glyph(IconMode::Unicode, false), "▄");
+        assert_eq!(folder_glyph(IconMode::Ascii, true), "d");
+        assert_eq!(folder_glyph(IconMode::Ascii, false), "d");
+    }
+
+    #[test]
+    fn the_unicode_fallbacks_are_console_characters() {
+        for kind in FILES {
+            let file = glyph(kind, IconMode::Unicode);
+            assert!(
+                spidair_testkit::repertoire::in_repertoire(file.chars().next().unwrap()),
+                "{file:?}"
+            );
+        }
+        for open in [true, false] {
+            let folder = folder_glyph(IconMode::Unicode, open);
+            assert!(
+                spidair_testkit::repertoire::in_repertoire(folder.chars().next().unwrap()),
+                "{folder:?}"
+            );
+        }
     }
 
     #[test]

@@ -17,9 +17,14 @@
 //! [`SidePanel::register`](crate::panel::side::SidePanel::register) in the app yet, since Node has no side-tab registration API; step 8 is the hook for a
 //! future extension bridge. The unit tests in `panel/side/tests.rs` cover `register`.
 //!
+//! The tab also holds the session's open questions, above the list, under Needs you (see [`questions`]): their answer
+//! keys are the Board's former ones, and the host gets the same requests.
+//!
 //! ```ignore
 //! panel.register(Box::new(MyView::default()));
 //! ```
+
+mod questions;
 
 use std::any::Any;
 
@@ -27,33 +32,43 @@ use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
+use spidair_session::InboxItem;
 use spidair_todo::TodoState;
 
-use super::{Badge, RenderCtx, SideView, ViewIcon};
+use super::{Badge, RenderCtx, SideView, ViewIcon, ViewRequest};
 use crate::panel::wheel::Wheel;
+use crate::prompt_frame::icons::IconMode;
 use crate::text;
-use crate::theme::Token;
+use crate::theme::{Theme, Token};
 use crate::todo_widget;
+use questions::Questions;
 
-/// The todo list, scrollable with `Up`/`Down` and the wheel. See the [module docs](self).
+/// The todo list, scrollable with `Up`/`Down` and the wheel, and the session's questions above it. See the
+/// [module docs](self).
 #[derive(Debug, Default)]
 pub struct TodoView {
     state: Option<TodoState>,
-    /// The first line shown (of the tab's lines, see [`todo_widget::panel_lines`]).
+    questions: Questions,
+    /// The first line shown (of the tab's lines, see [`TodoView::body`]).
     offset: usize,
     /// The lines of the last render, and the body height it had.
     len: usize,
     height: u16,
-    /// The rows built at a width, which depend on the state and the width only (the theme is fixed for the session):
-    /// `None` until the first render, and again after `set_state`.
-    rows: Option<(u16, Option<Vec<Line<'static>>>)>,
+    /// The lines built at a width, which depend on the state, the questions and the width only (the theme is fixed for
+    /// the session): `None` until the first render, and again after `set_state` or `set_questions`.
+    rows: Option<(u16, Vec<Line<'static>>)>,
     /// How many times the rows were built: the tests count them.
     #[cfg(test)]
     builds: usize,
 }
 
-/// The tab's key legend, on its last row: the only key the list itself answers (the panel's foot says the rest).
+/// The tab's key legend, on its last row, when there are no questions: the only key the list itself answers (the
+/// panel's foot says the rest).
 const HINT: &str = "↑↓ scroll";
+/// The legend while a question is answered: the keys of its first question, and `↑↓` still scroll.
+const QUESTION_HINT: &str = "enter send · ←→ pick · e write · d dismiss · ↑↓ scroll";
+/// The legend while a typed answer is written.
+const TYPING_HINT: &str = "enter send · esc drop";
 /// Shortest body that keeps a list row above the legend.
 const LEGEND_MIN_HEIGHT: u16 = 3;
 
@@ -68,9 +83,45 @@ impl TodoView {
         self.rows = None;
     }
 
+    /// Takes the session's inbox snapshot: its open questions go above the list, under Needs you.
+    pub fn set_questions(&mut self, items: &[InboxItem]) {
+        self.questions.set(items);
+        self.rows = None;
+    }
+
     /// The items not done yet, 0 without a list.
     fn open(&self) -> usize {
         self.state.as_ref().map_or(0, |s| s.open_items().count())
+    }
+
+    /// The lines of the tab's body at `width`: the Needs you section, then the todo list, or the empty line when there
+    /// is neither.
+    fn body(&self, theme: &Theme, width: u16, icons: IconMode) -> Vec<Line<'static>> {
+        let mut lines = self.questions.lines(theme, usize::from(width), icons);
+        match self
+            .state
+            .as_ref()
+            .and_then(|s| todo_widget::panel_lines(s, theme, width, icons))
+        {
+            Some(rows) => lines.extend(rows),
+            None if lines.is_empty() => {
+                let none = Line::styled(EMPTY, theme.fg(Token::Dim));
+                lines.push(text::truncate(&none, usize::from(width), "…"));
+            }
+            None => {}
+        }
+        lines
+    }
+
+    /// The legend of the last row: the keys the tab answers now.
+    fn legend(&self) -> &'static str {
+        if self.questions.typing() {
+            TYPING_HINT
+        } else if self.questions.items().is_empty() {
+            HINT
+        } else {
+            QUESTION_HINT
+        }
     }
 
     /// The largest offset that still fills the body.
@@ -78,8 +129,7 @@ impl TodoView {
         self.len.saturating_sub(usize::from(self.height))
     }
 
-    /// Moves the list one line down (`true`) or up, within the lines of the last render.
-    /// `rows` rows down or up, within the list.
+    /// Moves the list `rows` rows down (`true`) or up, within the lines of the last render.
     fn scroll(&mut self, rows: usize, down: bool) {
         self.offset = if down {
             (self.offset + rows).min(self.max_offset())
@@ -103,14 +153,20 @@ impl SideView for TodoView {
     }
 
     fn meta(&self) -> String {
-        match &self.state {
-            Some(s) if !s.items.is_empty() => format!("{} open", self.open()),
-            _ => String::new(),
+        let mut parts = Vec::new();
+        let need = self.questions.items().len();
+        if need > 0 {
+            parts.push(format!("{need} need you"));
         }
+        if self.state.as_ref().is_some_and(|s| !s.items.is_empty()) {
+            parts.push(format!("{} open", self.open()));
+        }
+        parts.join(" · ")
     }
 
     fn badge(&self) -> Badge {
-        match self.open() {
+        let count = self.open() + self.questions.items().len();
+        match count {
             0 => Badge::None,
             n => Badge::Count(u32::try_from(n).unwrap_or(u32::MAX)),
         }
@@ -126,33 +182,19 @@ impl SideView for TodoView {
         };
         self.height = area.height;
         if self.rows.as_ref().is_none_or(|(width, _)| *width != area.width) {
-            let rows = self
-                .state
-                .as_ref()
-                .and_then(|s| todo_widget::panel_lines(s, cx.theme, area.width, cx.icons));
+            let rows = self.body(cx.theme, area.width, cx.icons);
             self.rows = Some((area.width, rows));
             #[cfg(test)]
             {
                 self.builds += 1;
             }
         }
-        let rows = self.rows.as_ref().and_then(|(_, rows)| rows.as_ref());
-        match rows {
-            None => {
-                self.len = 0;
-                self.offset = 0;
-                let none = Line::styled(EMPTY, cx.theme.fg(Token::Dim));
-                let cut = text::truncate(&none, usize::from(area.width), "…");
-                buf.set_line(area.x, area.y, &cut, area.width);
-            }
-            Some(rows) => {
-                self.len = rows.len();
-                self.offset = self.offset.min(self.max_offset());
-                for (i, line) in rows.iter().skip(self.offset).take(usize::from(area.height)).enumerate() {
-                    let y = area.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
-                    buf.set_line(area.x, y, line, area.width);
-                }
-            }
+        let rows: &[Line<'static>] = self.rows.as_ref().map_or(&[], |(_, rows)| rows.as_slice());
+        self.len = rows.len();
+        self.offset = self.offset.min(self.max_offset());
+        for (i, line) in rows.iter().skip(self.offset).take(usize::from(area.height)).enumerate() {
+            let y = area.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
+            buf.set_line(area.x, y, line, area.width);
         }
         if legend {
             let legend = Rect {
@@ -160,11 +202,14 @@ impl SideView for TodoView {
                 height: 1,
                 ..area
             };
-            super::foot(legend, buf, cx.theme, &[HINT]);
+            super::foot(legend, buf, cx.theme, &[self.legend()]);
         }
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
+        if self.questions.on_key(key) {
+            return true;
+        }
         match key.code {
             KeyCode::Up => self.scroll(1, false),
             KeyCode::Down => self.scroll(1, true),
@@ -180,6 +225,18 @@ impl SideView for TodoView {
             _ => return false,
         }
         true
+    }
+
+    fn take_request(&mut self) -> Option<ViewRequest> {
+        self.questions.take_request()
+    }
+
+    fn takes_esc(&self) -> bool {
+        self.questions.typing()
+    }
+
+    fn takes_text(&self) -> bool {
+        self.questions.typing()
     }
 
     fn as_any(&self) -> &dyn Any {
