@@ -104,6 +104,14 @@ impl Rig {
         self.ext.tick(&mut cx);
     }
 
+    fn quiet(&mut self, quiet: bool) {
+        let mut cx = Cx {
+            ui: &mut self.ui,
+            effects: &mut self.effects,
+        };
+        self.ext.set_quiet(quiet, &mut cx);
+    }
+
     /// The argv of every herdr command queued since the last call. Every effect must be a `RunProcess`.
     fn sent(&mut self) -> Vec<Vec<String>> {
         self.effects
@@ -711,6 +719,8 @@ fn a_session_switch_reports_the_new_session_file_and_resume_then_the_state_and_r
     });
     rig.fire(EventName::SessionStart, Value::Null);
     rig.sent();
+    // The file names this process, which runs: it is its own record, not another spidair's.
+    processes(&mut rig, &[(4242, Some("spidair"))]);
     rig.ext.set_host(HostInfo {
         session_id: Some("sess-2".into()),
         session_file: Some("/s/sess-2.jsonl".into()),
@@ -889,6 +899,87 @@ fn run_state_follows_agent_start_and_settled_and_unchanged_states_are_not_resent
     assert_eq!(state_of(&sent[0]), Some("idle"));
     // the metadata report of agent_settled is inside the 5 s window: no send yet, one trailing report armed
     assert_eq!(sent.len(), 1);
+}
+
+/// The states of the `report-agent` calls sent since the last look.
+fn states(rig: &mut Rig) -> Vec<String> {
+    rig.sent()
+        .iter()
+        .filter(|args| args.get(1).is_some_and(|a| a == "report-agent"))
+        .filter_map(|args| state_of(args).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn with_a_host_that_watches_for_quiet_a_settled_run_stays_working_until_nothing_is_pending() {
+    // The operator is notified on herdr's working -> idle, so a run that left a job behind must not report idle.
+    let mut rig = Rig::inside();
+    rig.session("sess-1");
+    assert!(rig.ext.defer_idle(false));
+    rig.fire(EventName::SessionStart, Value::Null);
+    assert_eq!(states(&mut rig), ["idle"], "a fresh start waits for the operator");
+    rig.fire(EventName::AgentStart, Value::Null);
+    assert_eq!(states(&mut rig), ["working"]);
+    rig.fire(EventName::AgentSettled, Value::Null);
+    assert_eq!(
+        states(&mut rig),
+        Vec::<String>::new(),
+        "a settled run alone is not idle"
+    );
+    rig.quiet(false);
+    assert_eq!(
+        states(&mut rig),
+        Vec::<String>::new(),
+        "a job runs: still working, said once"
+    );
+    rig.quiet(true);
+    assert_eq!(states(&mut rig), ["idle"]);
+    rig.quiet(true);
+    assert_eq!(
+        states(&mut rig),
+        Vec::<String>::new(),
+        "the same verdict again sends nothing"
+    );
+    rig.fire(EventName::AgentStart, Value::Null);
+    rig.fire(EventName::AgentSettled, Value::Null);
+    assert_eq!(
+        states(&mut rig),
+        ["working"],
+        "the last quiet does not count for a new run"
+    );
+}
+
+#[test]
+fn a_restarted_engine_claims_no_state_before_the_first_verdict() {
+    // The old engine left the pane `working`; an `idle` before the continuation run would notify.
+    let mut rig = Rig::inside();
+    rig.session("sess-1");
+    rig.ext.defer_idle(true);
+    rig.fire(EventName::SessionStart, Value::Null);
+    let start = rig.sent();
+    assert!(
+        start.iter().all(|a| a[1] == "report-metadata"),
+        "no state, and herdr takes no session report before one: {start:?}"
+    );
+    rig.quiet(false);
+    let first = rig.sent();
+    assert_eq!(
+        first.iter().map(|a| a[1].as_str()).collect::<Vec<_>>(),
+        ["report-agent", "report-agent-session"]
+    );
+    assert_eq!(state_of(&first[0]), Some("working"));
+    rig.fire(EventName::UiPromptStart, json!({"title": "Allow?"}));
+    assert_eq!(states(&mut rig), ["blocked"]);
+    rig.quiet(false);
+    assert_eq!(states(&mut rig), Vec::<String>::new());
+    rig.fire(EventName::UiPromptEnd, Value::Null);
+    assert_eq!(states(&mut rig), ["working"]);
+}
+
+#[test]
+fn outside_herdr_no_quiet_watch_is_asked_for() {
+    let mut ext = PortedExt::new(|_| None, 1, Box::new(|| 0));
+    assert!(!ext.defer_idle(false));
 }
 
 #[test]

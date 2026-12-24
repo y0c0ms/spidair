@@ -16,12 +16,18 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::SystemTime;
 
 use super::changes_local;
+use crate::git_child;
 
 /// Most changes [`scan`] returns. The list is sorted by path before it is cut, so the first 2000 paths are kept.
 const MAX_CHANGES: usize = 2000;
+
+/// Largest file whose bytes are read to tell whether it changed, or to show an untracked one's content: 4 MiB. A larger one is told by its length and its
+/// modified time, so an untracked model file or disk image is not read whole at each start and after each tool call.
+const MAX_HASHED: u64 = 4 * 1024 * 1024;
 
 /// How a changed file differs from `HEAD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +74,12 @@ pub struct Change {
     pub removed: Option<u32>,
 }
 
-/// Content state of one path: a hash of its bytes, or the marker that it was gone.
+/// Content state of one path: a hash of its bytes, the length and modified time of a file over [`MAX_HASHED`], or the
+/// marker that there is no file to read (gone, or a folder, a pipe or a device now).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fingerprint {
     Content(u64),
+    Large { len: u64, mtime: Option<SystemTime> },
     Deleted,
 }
 
@@ -104,7 +112,9 @@ pub fn capture(cwd: &Path) -> Result<Baseline, String> {
 /// Errors when `cwd` is not inside a git repository, or when git fails.
 pub fn scan(cwd: &Path, baseline: &Baseline) -> Result<Vec<Change>, String> {
     let repo = Repo::open(cwd)?;
-    let counts = repo.numstat()?;
+    // `git diff` stops at the first file it cannot read (no permission, a pipe where a tracked file was) and prints
+    // nothing: the changes are listed without counts then, instead of none of them.
+    let counts = repo.numstat().unwrap_or_default();
     let mut changes = Vec::new();
     for entry in parse_status(&repo.status()?) {
         let now = fingerprint(&repo.top, &entry.path);
@@ -145,7 +155,8 @@ pub fn repo_path(cwd: &Path, path: &str) -> Option<String> {
 
 /// The diff of one change against `HEAD` (`git diff HEAD -- path`), at most `max_lines` lines.
 ///
-/// An untracked file shows its whole content as added lines; a binary one shows a single line instead. When lines
+/// An untracked file shows its whole content as added lines; a binary one, one over 4 MiB and one that is no regular file
+/// (a link to a device) show a single line instead, and the last two are not read. When lines
 /// are cut, the last line says how many. A failure becomes one explanatory line, so the result is never empty.
 #[must_use]
 pub fn diff(cwd: &Path, change: &Change, max_lines: usize) -> Vec<String> {
@@ -164,7 +175,15 @@ pub fn diff(cwd: &Path, change: &Change, max_lines: usize) -> Vec<String> {
 fn diff_lines(cwd: &Path, change: &Change) -> Result<Vec<String>, String> {
     let repo = Repo::open(cwd)?;
     if change.kind == ChangeKind::Untracked {
-        let bytes = fs::read(repo.top.join(&change.path)).map_err(|err| err.to_string())?;
+        let path = repo.top.join(&change.path);
+        let meta = fs::metadata(&path).map_err(|err| err.to_string())?;
+        if !meta.is_file() {
+            return Ok(vec![format!("{}: not a regular file, not shown", change.path)]);
+        }
+        if meta.len() > MAX_HASHED {
+            return Ok(vec![format!("{}: too large to diff", change.path)]);
+        }
+        let bytes = fs::read(path).map_err(|err| err.to_string())?;
         if bytes.contains(&0) {
             return Ok(vec![format!("binary file {}, not shown", change.path)]);
         }
@@ -285,8 +304,20 @@ fn kind_of(x: u8, y: u8) -> ChangeKind {
     }
 }
 
+/// The state of the file at `path` now. Only a regular file is opened: git lists a tracked file that became a pipe as
+/// modified, and a read of the pipe would wait for a writer for ever, on the thread that draws the screen.
 fn fingerprint(top: &Path, path: &str) -> Fingerprint {
-    match fs::read(top.join(path)) {
+    let file = top.join(path);
+    let Some(meta) = fs::metadata(&file).ok().filter(fs::Metadata::is_file) else {
+        return Fingerprint::Deleted;
+    };
+    if meta.len() > MAX_HASHED {
+        return Fingerprint::Large {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        };
+    }
+    match fs::read(file) {
         Ok(bytes) => {
             let mut hasher = DefaultHasher::new();
             bytes.hash(&mut hasher);
@@ -298,7 +329,12 @@ fn fingerprint(top: &Path, path: &str) -> Fingerprint {
 
 /// Runs `git args` in `dir` and returns its stdout; a non-zero exit is an error with git's message.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    if args.contains(&"--") {
+        // The path after `--` is a file, not a pattern: the diff of `[id].tsx` is not also the one of `i.tsx`.
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
+    command
         .current_dir(dir)
         .env("GIT_PAGER", "cat")
         // A hook's environment must not point git at another repository.
@@ -306,12 +342,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .output()
-        .map_err(|err| format!("cannot run git: {err}"))?;
+        .args(args);
+    let out = git_child::output(&mut command).map_err(|err| format!("cannot run git: {err}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let message = stderr.trim();
@@ -325,9 +357,26 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
+
+    /// Makes a named pipe at `path` that nothing writes to: a read of it never returns.
+    #[cfg(unix)]
+    pub(crate) fn mkfifo(path: &Path) {
+        let status = Command::new("mkfifo").arg(path).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
+    }
+
+    /// What `job` returns, `None` when it has not after ten seconds (it hangs; its thread is left behind).
+    #[cfg(unix)]
+    pub(crate) fn within_seconds<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
 
     /// A repository with one committed file `a.txt` ("a", "b", "c").
     fn repo() -> tempfile::TempDir {
@@ -387,6 +436,123 @@ mod tests {
             }]
         );
         assert_eq!(changes[0].kind.label(), "modified");
+    }
+
+    /// A tracked file replaced by a pipe is a modified one for git. The baseline is taken before the first frame, so a read of
+    /// the pipe left a blank terminal that never started.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_file_that_became_a_pipe_is_listed_and_never_read() {
+        let dir = repo();
+        let before = capture(dir.path()).expect("capture");
+        fs::remove_file(dir.path().join("a.txt")).expect("rm");
+        mkfifo(&dir.path().join("a.txt"));
+        let cwd = dir.path().to_path_buf();
+        let read = within_seconds(move || (scan(&cwd, &before), capture(&cwd).and_then(|now| scan(&cwd, &now))))
+            .expect("the scan and the capture return");
+        let kinds: Vec<ChangeKind> = read.0.expect("scan").iter().map(|change| change.kind).collect();
+        assert_eq!(kinds, [ChangeKind::Modified]);
+        assert_eq!(
+            read.1,
+            Ok(vec![]),
+            "a session that starts with the pipe has not changed it"
+        );
+    }
+
+    /// One tracked file `git diff` cannot read (here a pipe; a file without read permission is the same) does not hide
+    /// the changes of the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_git_cannot_read_leaves_the_other_changes_listed() {
+        let dir = repo();
+        write(dir.path(), "b.txt", "b\n");
+        git_test(dir.path(), &["add", "b.txt"]);
+        git_test(dir.path(), &["commit", "-q", "-m", "b"]);
+        let baseline = capture(dir.path()).expect("capture");
+        write(dir.path(), "b.txt", "changed\n");
+        fs::remove_file(dir.path().join("a.txt")).expect("rm");
+        mkfifo(&dir.path().join("a.txt"));
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        let listed: Vec<(&str, ChangeKind)> = changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+        assert_eq!(
+            listed,
+            [("a.txt", ChangeKind::Modified), ("b.txt", ChangeKind::Modified)]
+        );
+    }
+
+    /// A file too large to hash is told by its length and modified time. It is sparse, and longer than the memory of the
+    /// machine: a read of it fails or kills the test.
+    #[test]
+    fn a_file_too_large_to_read_is_compared_by_its_length_and_time() {
+        let dir = repo();
+        let big = fs::File::create(dir.path().join("weights.bin")).expect("create");
+        // A file system without files this long (an overlay in CI) still proves the comparison with a shorter one.
+        if big.set_len(1 << 42).is_err() {
+            big.set_len(MAX_HASHED + 1).expect("set_len");
+        }
+        let baseline = capture(dir.path()).expect("capture");
+        assert!(
+            matches!(baseline.files.get("weights.bin"), Some(Fingerprint::Large { .. })),
+            "the file is not hashed: {baseline:?}"
+        );
+        assert_eq!(scan(dir.path(), &baseline), Ok(vec![]), "untouched");
+        big.set_len(MAX_HASHED + 2).expect("set_len");
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        assert_eq!(changes.len(), 1, "changed since: {changes:?}");
+        assert_eq!(changes[0].path, "weights.bin");
+    }
+
+    /// `enter` on a huge file the session made reads its diff too: one line says why there is none. The file is sparse, and
+    /// longer than the memory of the machine: a read of it fails or kills the test.
+    #[test]
+    fn an_untracked_file_too_large_to_diff_says_so_and_is_not_read() {
+        let dir = repo();
+        let baseline = capture(dir.path()).expect("capture");
+        let big = fs::File::create(dir.path().join("weights.bin")).expect("create");
+        // As above: a file system without files this long still proves the limit with a shorter one.
+        if big.set_len(1 << 42).is_err() {
+            big.set_len(MAX_HASHED + 1).expect("set_len");
+        }
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(diff(dir.path(), &changes[0], 100), ["weights.bin: too large to diff"]);
+        // At the limit the content is still read: these are zero bytes, so a binary file.
+        big.set_len(MAX_HASHED).expect("set_len");
+        assert_eq!(
+            diff(dir.path(), &changes[0], 100),
+            ["binary file weights.bin, not shown"]
+        );
+    }
+
+    /// An untracked link to a device has no end to read.
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_link_to_a_device_is_not_read() {
+        let dir = repo();
+        let baseline = capture(dir.path()).expect("capture");
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero")).expect("symlink");
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            diff(dir.path(), &changes[0], 100),
+            ["zero: not a regular file, not shown"]
+        );
+    }
+
+    #[test]
+    fn the_diff_of_a_file_named_like_a_pattern_is_its_own() {
+        let dir = repo();
+        write(dir.path(), "[ab].txt", "x\n");
+        git_test(dir.path(), &["add", "-A"]);
+        git_test(dir.path(), &["commit", "-q", "-m", "pattern"]);
+        let baseline = capture(dir.path()).expect("capture");
+        write(dir.path(), "a.txt", "the other file\n");
+        write(dir.path(), "[ab].txt", "changed\n");
+        let changes = scan(dir.path(), &baseline).expect("scan");
+        assert_eq!(changes[0].path, "[ab].txt");
+        let lines = diff(dir.path(), &changes[0], 100);
+        assert!(lines.contains(&"+changed".to_owned()), "{lines:?}");
+        assert!(!lines.contains(&"+the other file".to_owned()), "{lines:?}");
     }
 
     #[test]

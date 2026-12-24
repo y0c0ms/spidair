@@ -33,7 +33,7 @@ import { homedir, tmpdir } from "node:os";
 import net from "node:net";
 import path from "node:path";
 
-import { mcpSdk, serveFixtures, sleep, waitFor } from "./lib.mjs";
+import { cleanUpOnEarlyExit, mcpSdk, serveFixtures, sizeAfter, sleep, waitFor } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -162,6 +162,7 @@ const stats = { frames: 0 };
 
 const tmp = await mkdtemp(path.join(tmpdir(), "browser-agent-viewport-e2e-"));
 cleanup.tmp = tmp;
+cleanUpOnEarlyExit(() => ({ groups: cleanup.groups.map((g) => g.pgid), tmp }));
 await chmod(tmp, 0o700);
 const home = path.join(tmp, "home");
 const profile = path.join(tmp, "profile");
@@ -230,9 +231,10 @@ try {
   const env = { ...process.env };
   delete env.DISPLAY;
   delete env.WAYLAND_DISPLAY;
+  env.TMPDIR = tmp; // Chromium's own socket folder goes with the rest
   const logFd = openSync(chromiumLogFile, "w");
   chromium = spawn(CHROMIUM, chromeArgs, { stdio: ["ignore", logFd, logFd], env, detached: true });
-  cleanup.groups.push({ name: "chromium", pgid: chromium.pid });
+  if (chromium.pid) cleanup.groups.push({ name: "chromium", pgid: chromium.pid });
   const devToolsFile = path.join(profile, "DevToolsActivePort");
   const devPort = await waitFor(async () => (await readText(devToolsFile)).split("\n")[0] || null, 30_000, 100);
   if (!devPort) throw new Error("Chromium didn't open its DevTools port");
@@ -488,15 +490,13 @@ try {
 
   // --- 5. Does the viewport survive navigation? (viewport mode only) The frame after a reload and after a goto must keep it
   if (applied) {
-    const sizeAfter = async (label, action, url) => {
-      const since = now();
-      await action();
-      const f = await waitFrame((x) => x.url.includes(url), since, 8_000);
+    const survives = async (label, action, url, samePage) => {
+      const f = await sizeAfter(frames, action, (x) => x.url.includes(url), { samePage });
       check(`viewport ${applied.width}x${applied.height} survives ${label}: the frame after it is ${applied.width}x${applied.height}`,
         !!f && f.width === applied.width && f.height === applied.height, f ? `${f.width}x${f.height}` : "no frame");
     };
-    await sizeAfter("a reload", () => run("reload"), "article.html");
-    await sizeAfter("a goto", () => run(`goto ${pageUrl("article.html?still")}`), "still");
+    await survives("a reload", () => run("reload"), "article.html", true);
+    await survives("a goto", () => run(`goto ${pageUrl("article.html?still")}`), "still", false);
   }
 
 } catch (error) {

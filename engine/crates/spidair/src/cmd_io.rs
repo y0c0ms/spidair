@@ -39,6 +39,7 @@ fn export_session(session: Option<&SharedSession>, path: &str) -> Result<PathBuf
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     if Path::new(path).extension().is_some_and(|e| e == "jsonl") {
         let out = cwd.join(path);
+        refuse_own_file(&file, &out)?;
         std::fs::copy(&file, &out).map_err(|e| e.to_string())?;
         return Ok(out);
     }
@@ -48,8 +49,20 @@ fn export_session(session: Option<&SharedSession>, path: &str) -> Result<PathBuf
     } else {
         cwd.join(path)
     };
+    refuse_own_file(&file, &out)?;
     std::fs::write(&out, session_html(&file)?).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// An export onto the session's own file, by whatever name (a link, a hard link), would empty it before it is read.
+fn refuse_own_file(file: &Path, out: &Path) -> Result<(), String> {
+    if same_file::is_same_file(file, out).unwrap_or(false) {
+        return Err(format!(
+            "{} is this session's own file: choose another name",
+            out.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The session's file, which must exist: an unsaved session has nothing to export.
@@ -355,6 +368,25 @@ mod tests {
             UiRequest::Notify { text, .. } => text,
             other => panic!("expected a notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_export_onto_the_sessions_own_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = saved_session(dir.path());
+        let file = lock(&session).path().to_path_buf();
+        let before = std::fs::read(&file).unwrap();
+        let (hard, page) = (dir.path().join("hard.jsonl"), dir.path().join("page.html"));
+        std::fs::hard_link(&file, &hard).unwrap();
+        std::fs::hard_link(&file, &page).unwrap();
+        for out in [&file, &hard, &page] {
+            let refused = export_session(Some(&session), out.to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("own file"), "{refused}");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "{}", out.display());
+        }
+        let other = dir.path().join("other.jsonl");
+        export_session(Some(&session), other.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(other).unwrap(), before);
     }
 
     /// A `gh` stand-in: `auth status` exits with `auth`; `gist create` prints a URL when it is given the file.

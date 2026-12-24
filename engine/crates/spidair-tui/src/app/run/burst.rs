@@ -142,6 +142,63 @@ fn window_events(events: &[Event], out: &mut Vec<Event>) {
     out.extend(events.iter().filter(|e| !matches!(e, Event::Key(_))).cloned());
 }
 
+/// Whether the last key pressed in `burst` is the CR of a line end: an LF that starts the next read may be its other half.
+pub(super) fn ends_in_cr(burst: &[Event]) -> bool {
+    burst
+        .iter()
+        .rfind(|e| press_code(e).is_some())
+        .is_some_and(|e| line_end(e) == Some(LineEnd::Cr))
+}
+
+/// Whether a key is pressed in `burst`.
+#[cfg_attr(unix, expect(dead_code, reason = "the reader's, which is not built on unix"))]
+pub(super) fn has_press(burst: &[Event]) -> bool {
+    burst.iter().any(|e| press_code(e).is_some())
+}
+
+/// Drops the LF (its press and its release) that is the first key of `burst`: the second half of a CRLF whose CR ended the read
+/// of the paste before it. A `ConPTY` under load hands a paste over in reads cut anywhere, also between the two, and the pair
+/// was two newlines then.
+pub(super) fn drop_split_lf(burst: &mut Vec<Event>) {
+    let Some(at) = burst.iter().position(|e| press_code(e).is_some()) else {
+        return;
+    };
+    if line_end(&burst[at]) != Some(LineEnd::Lf) {
+        return;
+    }
+    let lf = burst.remove(at);
+    let released = burst.iter().skip(at).position(|e| is_release(e) && same_key(e, &lf));
+    if let Some(after) = released {
+        burst.remove(at + after);
+    }
+}
+
+/// The two bytes of a line end as a `ConPTY` sends them: an Enter key, and an Enter key with Control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    Cr,
+    Lf,
+}
+
+fn line_end(event: &Event) -> Option<LineEnd> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('\n') => Some(LineEnd::Lf),
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => Some(LineEnd::Lf),
+        KeyCode::Char('\r') | KeyCode::Enter => Some(LineEnd::Cr),
+        _ => None,
+    }
+}
+
+fn same_key(a: &Event, b: &Event) -> bool {
+    matches!((a, b), (Event::Key(a), Event::Key(b)) if a.code == b.code && a.modifiers == b.modifiers)
+}
+
 /// The text of the key presses of `events`: a character or a tab as itself, a line end as one `\n`. A CR (an Enter key,
 /// or a `\r` character) is a line end; an LF (a `\n` character, or an Enter key with Control, which is what `ConPTY` sends)
 /// is one too, except directly after a CR, where the pair is one line end. A key that is not text is not in the text: a
@@ -301,6 +358,42 @@ mod tests {
             });
         });
         LINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The text of a paste of CRLF lines read in two bursts, for a cut at every key: one newline per line end, wherever the cut.
+    #[test]
+    fn a_crlf_cut_between_two_reads_of_a_paste_is_one_newline() {
+        let keys = typed("line one\r\nline two\r\nline three\r\n");
+        for cut in "line one".len() * 2 + 1..keys.len() {
+            let (first, mut second) = (keys[..cut].to_vec(), keys[cut..].to_vec());
+            if ends_in_cr(&first) {
+                drop_split_lf(&mut second);
+            }
+            let text: String = [events(&first, false), events(&second, true)]
+                .concat()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Paste(text) => Some(text),
+                    Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                        KeyCode::Char(c) => Some(c.to_string()),
+                        _ => Some("<key>".into()),
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "line one\nline two\nline three\n", "cut after {cut} events");
+        }
+    }
+
+    /// A line end of its own, or an LF after an LF, is not the half of a CRLF.
+    #[test]
+    fn an_lf_after_a_paste_that_ends_in_an_lf_is_kept() {
+        assert!(!ends_in_cr(&typed("line one\n")), "an LF ended the paste");
+        assert!(!ends_in_cr(&typed("line one")), "text ended the paste");
+        assert!(ends_in_cr(&typed("line one\r")), "a CR and its release ended the paste");
+        let mut cr = typed("\rline two");
+        drop_split_lf(&mut cr);
+        assert_eq!(cr, typed("\rline two"), "a CR starts a line end of its own");
     }
 
     /// A paste read of 4 printable characters is logged with its count, and no key contents.

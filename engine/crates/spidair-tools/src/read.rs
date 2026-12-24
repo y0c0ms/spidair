@@ -3,9 +3,9 @@
 
 use std::io::Read;
 
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use spidair_image::Fit;
 use spidair_types::{
     BoxFuture, CancelToken, ConstrainedSampling, ContentBlock, Error, Result, StrictMode, Tool, ToolContext, ToolDef,
     ToolOutcome, ToolOutput,
@@ -14,9 +14,6 @@ use spidair_types::{
 use crate::escape::escape_control_chars;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Limits, Truncation, format_size, truncate_head};
 use crate::{Body, check_cancel, finish, io_text, parse_args, path};
-
-/// Base64 size over which an image is not sent (Pi's inline limit, below Anthropic's 5MB).
-const MAX_IMAGE_BASE64: usize = 4608 * 1024;
 
 /// Reads files.
 #[derive(Debug, Clone, Copy, Default)]
@@ -171,22 +168,30 @@ fn text_output(path: &str, start: usize, limit: Option<usize>, sel: Selection) -
     ToolOutput::text(text).with_details(json!({ "truncation": t }))
 }
 
-/// The read result for an image: a text note and the image block, or the note alone when it cannot be sent.
+/// The read result for an image: a text note and the image block, scaled to the attach limits when it is over them (the
+/// note then gives the sizes), or the note alone when it cannot be sent.
 fn image_output(mime: &str, bytes: &[u8]) -> ToolOutput {
     if mime == "image/bmp" {
         return ToolOutput::text(format!(
             "Read image file [{mime}]\n[Image omitted: could not be converted to a supported inline image format.]"
         ));
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    if data.len() >= MAX_IMAGE_BASE64 {
-        return ToolOutput::text(format!(
-            "Read image file [{mime}]\n[Image omitted: could not be resized below the inline image size limit.]"
-        ));
-    }
+    let (note, data, mime) = match spidair_image::fit(bytes, spidair_image::ATTACH) {
+        Fit::Unchanged => (mime.to_owned(), spidair_image::to_base64(bytes), mime.to_owned()),
+        Fit::Scaled(scaled) => (
+            scaled.label(),
+            spidair_image::to_base64(&scaled.bytes),
+            scaled.kind.mime().to_owned(),
+        ),
+        Fit::Unscalable => {
+            return ToolOutput::text(format!(
+                "Read image file [{mime}]\n[Image omitted: could not be resized below the inline image size limit.]"
+            ));
+        }
+    };
     ToolOutput {
         content: vec![
-            ContentBlock::text(format!("Read image file [{mime}]")),
+            ContentBlock::text(format!("Read image file [{note}]")),
             ContentBlock::image(data, mime),
         ],
         ..ToolOutput::default()
@@ -364,6 +369,8 @@ fn select_lines(mut file: impl Read, start: usize, limit: Option<usize>, cancel:
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+
     use super::*;
 
     fn ctx(dir: &std::path::Path) -> ToolContext {
@@ -497,8 +504,31 @@ mod tests {
         let out = run(dir.path(), json!({"path": "b.bmp"})).await;
         assert!(text(&out).starts_with("Read image file [image/bmp]\n[Image omitted: could not be converted"));
         assert_eq!(out.content.len(), 1);
-        let big = image_output("image/gif", &vec![0; MAX_IMAGE_BASE64]);
+        let big = image_output("image/gif", &vec![0; spidair_image::ATTACH_MAX_BASE64]);
         assert!(text(&big).ends_with("below the inline image size limit.]"));
+    }
+
+    #[tokio::test]
+    async fn an_image_over_the_attach_limit_is_read_scaled_and_the_note_gives_both_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wide = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(3000, 1000, image::Rgb([200, 80, 40])))
+            .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.path().join("wide.png"), &wide).unwrap();
+        let out = run(dir.path(), json!({"path": "wide.png"})).await;
+        assert_eq!(
+            text(&out),
+            format!(
+                "Read image file [image/png, {} KB, scaled 3000x1000 → 2000x667]",
+                wide.len().div_ceil(1024)
+            )
+        );
+        let ContentBlock::Image(image) = &out.content[1] else {
+            panic!("the image block follows the note")
+        };
+        let bytes = spidair_image::from_base64(&image.data).unwrap();
+        assert_eq!(spidair_image::dimensions(&bytes), Some((2000, 667)));
     }
 
     #[test]
@@ -557,5 +587,57 @@ mod tests {
             ReadTool.execute("c".into(), json!({"path": "x"}), c).await,
             Err(Error::Aborted)
         ));
+    }
+
+    /// A reader that gives each of `steps` in turn, then the end.
+    struct Steps(std::collections::VecDeque<std::io::Result<&'static [u8]>>);
+
+    impl Read for Steps {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(step) = self.0.pop_front() else { return Ok(0) };
+            let bytes = step?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    /// An interrupted read (a signal on a network file) is tried again; any other error is not the end of the file.
+    #[test]
+    fn an_interrupted_read_goes_on_and_a_failed_one_is_an_error() {
+        let select = |error: std::io::ErrorKind| {
+            let steps = Steps([Ok(b"a\nb".as_slice()), Err(error.into()), Ok(b"c\n")].into());
+            select_lines(steps, 0, None, &CancelToken::new()).map(|sel| sel.truncation.content)
+        };
+        assert_eq!(select(std::io::ErrorKind::Interrupted).unwrap(), "a\nbc\n");
+        assert!(matches!(select(std::io::ErrorKind::TimedOut), Err(Error::Io(_))));
+    }
+
+    /// Reading a log of many gigabytes must not hold it in memory: only what can be shown is stored.
+    #[test]
+    fn a_selection_stores_no_more_than_it_can_show() {
+        // One huge line, in the pieces it is read in.
+        let mut sel = Selector::default();
+        let piece = "x".repeat(65_536);
+        for _ in 0..20 {
+            sel.append(piece.as_bytes());
+        }
+        assert!(sel.current.len() <= 51_200 + 65_536, "{} bytes", sel.current.len());
+        // Nothing after a line over the byte limit can be shown: one more line is stored, to see that it was cut.
+        let lines = |sel: &mut Selector, line: &[u8], count: usize| {
+            for _ in 0..count {
+                sel.append(line);
+                sel.finish_line();
+            }
+        };
+        sel.finish_line();
+        lines(&mut sel, b"short", 100);
+        assert_eq!(sel.stored.len(), 2);
+
+        let mut sel = Selector::default();
+        lines(&mut sel, b"short", 5_000);
+        assert!(sel.stored.len() <= 2_002, "{} lines", sel.stored.len());
+        let mut sel = Selector::default();
+        lines(&mut sel, &[b'x'; 1_000], 1_000);
+        assert!(sel.stored.len() < 60, "52 lines are 50 KB: {}", sel.stored.len());
     }
 }

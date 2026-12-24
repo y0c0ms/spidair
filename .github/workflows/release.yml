@@ -61,9 +61,11 @@ jobs:
   ci:
     name: ci on the release commit
     needs: version
-    # Least privilege for the reused workflow: its jobs need contents: read, and a caller grants no more than it has.
+    # What the jobs of ci.yml ask for, and no more: GitHub refuses the whole run when one of them asks for a permission that is missing here
+    # (engine/tools/test_workflows.py).
     permissions:
       contents: read
+      actions: read  # the coverage of the second test share (tools/cov-fetch.sh)
     uses: ./.github/workflows/ci.yml  # zizmor: ignore[self-repository] (this repository's own file, at the tag commit)
 
   archive:

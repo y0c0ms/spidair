@@ -240,6 +240,21 @@ fn lookup_tools_pass_while_planning() {
     }
 }
 
+/// A session Node compacted tells the model to use `vcc_recall`, which runs the engine's `recall`: it was refused by its name.
+#[test]
+fn the_names_a_node_summary_gives_the_lookups_pass_while_planning() {
+    let (_mode, gate) = planning();
+    for tool in ["vcc_recall", "tuck_recall"] {
+        assert!(gate.before(tool, &json!({"query": "x"})).is_ok(), "{tool}");
+        let dispatched = json!({"name": tool, "arguments": {"query": "x"}});
+        assert!(gate.before("use_tool", &dispatched).is_ok(), "{tool}");
+    }
+    assert!(
+        gate.before("vcc_search", &json!({})).is_err(),
+        "a name the engine has no tool for"
+    );
+}
+
 /// `job` is judged by its action: `wait` and `status` pass, `cancel` is refused (it stops a running job), and a call
 /// without an action is refused. `use_tool` judges the job it dispatches the same way.
 #[test]

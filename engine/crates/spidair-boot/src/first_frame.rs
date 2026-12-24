@@ -2,16 +2,17 @@
 //! shows [`welcome`] until the conversation starts (a prompt sent, a session resumed): typing in the prompt does not hide
 //! it. The boot's base is the same draw, so the last boot frame is the first UI frame cell by cell.
 //!
-//! The welcome's spider is the welcome scene of `spider.ts` at [`SPIDER_T_MS`], drawn once: it is still (no tap, no
+//! The welcome's spider is the welcome scene of `spider.ts` at [`SPIDER_T_MS`], computed once: it is still (no tap, no
 //! glint), so the welcome does not change between the last boot frame and the first UI frame. Its idle animation is an
 //! open item (see the boot's docs).
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use super::glyph::GlyphTier;
+use super::glyph::{self, GlyphTier};
 use super::model;
 use super::scene;
 use super::welcome;
@@ -37,6 +38,8 @@ pub struct FirstFrame {
     env: fn(&str) -> Option<String>,
     /// The glyph tier of the spider (see [`FirstFrame::set_glyphs`]).
     glyphs: GlyphTier,
+    /// The spider as it was last drawn, with the tier it was drawn in (see [`FirstFrame::draw_spider`]).
+    art: RefCell<Option<(GlyphTier, Buffer)>>,
 }
 
 impl FirstFrame {
@@ -49,6 +52,7 @@ impl FirstFrame {
             due: None,
             env: process_env,
             glyphs: GlyphTier::Nerd,
+            art: RefCell::default(),
         }
     }
 
@@ -103,6 +107,7 @@ impl FirstFrame {
     /// is drawn on every OS.
     pub fn set_env(&mut self, env: fn(&str) -> Option<String>) {
         self.env = env;
+        self.art = RefCell::default();
     }
 
     /// The glyph tier the spider and the welcome's marks are drawn with: the TUI's icon mode, resolved at startup (see
@@ -124,8 +129,32 @@ impl FirstFrame {
             return;
         }
         welcome::render_with(buf, area, &self.data, self.glyphs, &|buf, area| {
-            spider(buf, area, self.env, self.glyphs);
+            self.draw_spider(buf, area);
         });
+    }
+
+    /// Paints the spider into `area`. It does not move, and computing it takes most of a frame: it is computed once for a
+    /// size and a glyph tier, and copied into every other frame of the welcome (each key typed under it is one).
+    fn draw_spider(&self, buf: &mut Buffer, area: Rect) {
+        if glyph::tier_glyph(self.glyphs, &self.env).is_none() {
+            return;
+        }
+        let own = Rect::new(0, 0, area.width, area.height);
+        let mut art = self.art.borrow_mut();
+        let kept = art
+            .take()
+            .filter(|(tier, kept)| *tier == self.glyphs && kept.area == own);
+        let (_, kept) = art.insert(kept.unwrap_or_else(|| {
+            let mut fresh = Buffer::empty(own);
+            spider(&mut fresh, own, self.env, self.glyphs);
+            (self.glyphs, fresh)
+        }));
+        for at in own.positions() {
+            let from = &kept[at];
+            if let Some(cell) = buf.cell_mut((area.x + at.x, area.y + at.y)) {
+                cell.set_symbol(from.symbol()).set_fg(from.fg).set_bg(from.bg);
+            }
+        }
     }
 }
 
@@ -174,6 +203,37 @@ mod tests {
                 fetched_at_ms: None,
                 providers: Vec::new(),
             },
+        }
+    }
+
+    /// The welcome of a truecolour terminal, in the tier `tier`.
+    fn welcome_in(tier: GlyphTier) -> FirstFrame {
+        let mut frame = FirstFrame::new(placeholder());
+        frame.set_env(|name| (name == "COLORTERM").then(|| "truecolor".to_owned()));
+        frame.set_glyphs(tier);
+        frame
+    }
+
+    fn drawn(frame: &FirstFrame, area: Rect) -> Buffer {
+        let mut buf = Buffer::empty(area);
+        frame.draw_if_empty(&mut buf, area, true);
+        buf
+    }
+
+    /// The kept spider is the one a fresh frame draws, for each size and tier, and a second frame does not compute it again.
+    #[test]
+    fn the_spider_is_computed_once_for_a_size_and_a_tier() {
+        let mut frame = welcome_in(GlyphTier::Nerd);
+        let kept = |frame: &FirstFrame| frame.art.borrow().as_ref().map(|(_, buf)| buf.content.as_ptr());
+        let tiers = [GlyphTier::Nerd, GlyphTier::Unicode, GlyphTier::Ascii];
+        let sizes = [Rect::new(0, 0, 120, 40), Rect::new(0, 0, 60, 20)];
+        for (tier, area) in tiers.into_iter().flat_map(|tier| sizes.map(|area| (tier, area))) {
+            frame.set_glyphs(tier);
+            let first = drawn(&frame, area);
+            assert!(first == drawn(&welcome_in(tier), area), "{tier:?} at {area}");
+            let before = kept(&frame);
+            assert!(first == drawn(&frame, area), "{tier:?} at {area}, again");
+            assert_eq!(kept(&frame), before, "the second frame copies the first one's spider");
         }
     }
 

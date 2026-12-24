@@ -45,7 +45,7 @@ use ratatui::text::Span;
 use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::highlight::{Plain, Syntax};
+use crate::highlight::{Plain, Shades, Syntax};
 use crate::theme::{Theme, Token};
 
 /// Columns a tab occupies in a new area.
@@ -77,6 +77,8 @@ pub struct AreaStyle {
     pub line_numbers: bool,
     /// The numbers in that gutter.
     pub line_number_style: Style,
+    /// The code colours of the theme.
+    pub(crate) shades: Shades,
 }
 
 impl AreaStyle {
@@ -89,6 +91,7 @@ impl AreaStyle {
             selection: theme.bg(Token::SelectedBg),
             line_numbers: true,
             line_number_style: theme.fg(Token::Muted),
+            shades: Shades::new(theme),
         }
     }
 }
@@ -452,7 +455,7 @@ impl Area {
             .select_style(style.selection)
             .cursor_style(style.cursor)
             .text_wrap(TextWrap::Word(WRAP_MARGIN))
-            .text_style(self.colours.iter().map(|c| Style::new().fg(*c)))
+            .text_style(self.colours.iter().map(|c| Style::new().fg(style.shades.of(*c))))
             .render(text_rect, buf, &mut self.state);
         // After the text: its layout of this frame says which screen row starts which line.
         if gutter > 0 {

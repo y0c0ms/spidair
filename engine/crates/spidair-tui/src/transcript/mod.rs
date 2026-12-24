@@ -34,12 +34,16 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Value, json};
 use spidair_anim::FRAME_CAP;
-use spidair_types::{AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, StopReason, ToolOutput};
+use spidair_types::{
+    AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, RequestWait, StopReason, ToolOutput, ids,
+    without_voice_note,
+};
 
 pub(crate) use self::block::image_label;
 use self::block::{Block, Ctx, Kind, Reveal, content_text};
 use self::find::Finds;
-use self::history::HISTORY_SCREENS;
+use self::history::Older;
+pub use self::history::{OlderHistory, OlderPiece};
 use self::thinking::{ThinkingStyle, next_step_ms};
 use self::tool::Tool;
 use crate::component::Component;
@@ -92,6 +96,8 @@ pub struct Transcript {
     /// The older history of a resumed session, as the events it was read as, in order: all of it precedes every block.
     /// It is turned into blocks only when the view needs it (see [`Transcript::load_history`]).
     pending: Vec<AgentEvent>,
+    /// What came before `pending`, still where it is stored (see [`Transcript::set_older`]).
+    older: Option<Older>,
     /// Blocks that history added in front of the others, in all (see [`Transcript::prepended`]).
     prepended: usize,
     /// Block of each tool call id.
@@ -100,6 +106,8 @@ pub struct Transcript {
     message: Vec<Option<usize>>,
     /// Blocks whose text is still being revealed.
     live: Vec<usize>,
+    /// The block of the model request that waits now, and its wait (see [`Transcript::wait_started`]).
+    wait: Option<(usize, RequestWait)>,
     /// When the reveal started moving: its frames are on a [`FRAME_CAP`] grid from here.
     epoch: Instant,
     now: Instant,
@@ -144,10 +152,12 @@ impl Transcript {
         Self {
             blocks: Vec::new(),
             pending: Vec::new(),
+            older: None,
             prepended: 0,
             tools: HashMap::new(),
             message: Vec::new(),
             live: Vec::new(),
+            wait: None,
             epoch: Instant::now(),
             now: Instant::now(),
             show_thinking: false,
@@ -170,7 +180,8 @@ impl Transcript {
     }
 
     /// Blocks that history added in front of the others, in all. A block index taken at count `n` is `k` blocks further
-    /// on once `prepended()` has grown by `k`, so whoever keeps block indices (a selection) shifts them by the difference.
+    /// on once `prepended()` has grown by `k` (less once it has shrunk: old history was dropped again), so whoever keeps
+    /// block indices (a selection) shifts them by the difference.
     pub fn prepended(&self) -> usize {
         self.prepended
     }
@@ -182,7 +193,7 @@ impl Transcript {
 
     /// True before the first block (and before any history waiting to become one).
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.pending.is_empty()
+        self.blocks.is_empty() && !self.has_history()
     }
 
     /// The widest mermaid diagram the transcript draws as a placeholder (see [`Transcript::set_diagram_cap`]).
@@ -212,12 +223,19 @@ impl Transcript {
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::MessageStart { .. }
             | AgentEvent::QueueUpdate { .. }
+            | AgentEvent::Compacted
             // A job's output line is for the Jobs tab, not the transcript.
             | AgentEvent::JobProgress { .. }
-            | AgentEvent::JobPid { .. } => {}
+            | AgentEvent::JobPid { .. }
+            // A repair or a local summary shows as the notice the retry carries (a custom message), not as the blocks it replaced.
+            | AgentEvent::SessionRepairs { .. }
+            | AgentEvent::SessionDrop { .. }
+            | AgentEvent::SessionCompaction { .. } => {}
             AgentEvent::MessageUpdate {
                 assistant_message_event: e,
             } => self.stream(e),
+            AgentEvent::RequestWait { wait } => self.wait_started(wait),
+            AgentEvent::RequestWaitEnd { resumed, waited_ms } => self.wait_ended(*resumed, *waited_ms),
             AgentEvent::MessageEnd { message } => self.message_end(message),
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
@@ -469,13 +487,49 @@ impl Transcript {
         }
     }
 
+    /// The model request waits for a usage window or a refusal: one notice says why and until when. The next refusals of
+    /// the same request change that notice, so hours of waiting leave one block, not one per try.
+    fn wait_started(&mut self, wait: &RequestWait) {
+        let kind = Kind::Notice(wait.notice(ids::now_ms(), "Esc"), Token::Warning);
+        let block = match &self.wait {
+            Some((i, _)) => {
+                let i = *i;
+                self.set_block(i, kind);
+                i
+            }
+            None => self.add(kind),
+        };
+        self.wait = Some((block, wait.clone()));
+    }
+
+    /// The wait is over: its notice says how long it took and whether the turn went on.
+    fn wait_ended(&mut self, resumed: bool, waited_ms: u64) {
+        if let Some((block, wait)) = self.wait.take() {
+            let text = wait.outcome(resumed, waited_ms);
+            self.set_block(block, Kind::Notice(vec![text], Token::Dim));
+        }
+    }
+
+    /// Shows `kind` in place of what block `i` holds.
+    fn set_block(&mut self, i: usize, kind: Kind) {
+        self.find_stale();
+        if let Some(block) = self.blocks.get_mut(i) {
+            block.kind = kind;
+            block.reset();
+        }
+    }
+
     fn message_end(&mut self, message: &Message) {
         match message {
             Message::Assistant(a) => self.assistant_end(a),
             Message::User(u) => {
-                let text = content_text(&u.content.to_blocks());
-                let (user, brief) = brief::split(&text);
-                self.add(Kind::User(user.to_owned(), brief));
+                let mut blocks = u.content.to_blocks();
+                // The voice note in front of a spoken message is for the model, not for the screen.
+                if let Some(ContentBlock::Text(first)) = blocks.first_mut() {
+                    first.text = without_voice_note(&first.text).to_owned();
+                }
+                let brief = brief::take(&mut blocks);
+                self.add(Kind::User(content_text(&blocks), brief));
             }
             Message::ToolResult(r) => {
                 let output = ToolOutput {
@@ -895,7 +949,7 @@ impl Component for Transcript {
             return;
         }
         let height = area.height;
-        self.reveal_above(area.width, height, usize::from(height) * HISTORY_SCREENS);
+        self.fit_history(area.width, height);
         let (width, bar) = self.text_width(area.width, height);
         self.bar = bar;
         let scroll = self.scroll;

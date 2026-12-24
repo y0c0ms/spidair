@@ -18,7 +18,7 @@ use logic::{
     LoopGuardConfig, LoopState, ToolCall, ToolOutcome, assistant_text, normalize_config, on_text_delta, on_tool_call,
     on_tool_result, on_turn_end, start_message, start_turn,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use spidair_ext::effect::Effect;
 use spidair_ext::event::{EventName, HostEvent};
 use spidair_ext::registry::{Cx, Extension};
@@ -35,6 +35,13 @@ fn wall_clock_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+/// The settings of the two config files, then those `saved` for the extension, which win.
+fn read_config(saved: &Map<String, Value>) -> LoopGuardConfig {
+    let mut raw = shared_config::read_namespace("loop-guard");
+    raw.extend(saved.clone());
+    normalize_config(&raw)
 }
 
 /// The ported `loop-guard` extension. Register it with `Registry::register(Box::new(PortedExt::default()))`.
@@ -56,8 +63,12 @@ pub struct PortedExt {
 impl PortedExt {
     /// The extension with the settings from the config files and the wall clock, as the source's default export.
     pub fn new() -> Self {
-        let raw = shared_config::read_namespace("loop-guard");
-        Self::with_parts(Box::new(wall_clock_ms), normalize_config(&raw))
+        Self::with_settings(&Map::new())
+    }
+
+    /// [`PortedExt::new`] with the settings `saved` for the extension over those of the config files.
+    pub fn with_settings(saved: &Map<String, Value>) -> Self {
+        Self::with_parts(Box::new(wall_clock_ms), read_config(saved))
     }
 
     /// The same extension with `now` as its time source and `cfg` as its settings. The replay test and the unit tests
@@ -249,6 +260,19 @@ mod tests {
 
     fn ext() -> PortedExt {
         PortedExt::with_parts(Box::new(|| 0.0), LoopGuardConfig::default())
+    }
+
+    /// The settings `spidair ext` saves were checked and never read. They win over the config files of the machine.
+    #[test]
+    fn the_saved_settings_are_the_guards() {
+        let with = |enabled: bool| {
+            let saved = json!({"enabled": enabled, "blockAt": 3, "stopAt": 9});
+            PortedExt::with_settings(saved.as_object().expect("an object"))
+        };
+        assert!(!with(false).handles(EventName::ToolCall));
+        let on = with(true);
+        assert!(on.handles(EventName::ToolCall));
+        assert_eq!((on.cfg.block_at, on.cfg.stop_at), (3, 9));
     }
 
     /// Dispatches one event and returns (answer, effects).

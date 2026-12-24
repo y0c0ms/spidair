@@ -421,6 +421,30 @@ mod tests {
     }
 
     #[test]
+    fn a_request_waits_a_week_less_an_hour_unless_the_settings_say_otherwise() {
+        let hours = |text: &str| {
+            let s: Settings = serde_json::from_str(text).expect("settings parse");
+            s.longest_wait().map(|d| d.as_secs() / 3600)
+        };
+        assert_eq!(hours("{}"), Some(167), "on by default: 6 days 23 hours");
+        assert_eq!(
+            hours(r#"{"retry":{"maxRetries":3}}"#),
+            Some(167),
+            "Pi's keys are not ours"
+        );
+        assert_eq!(hours(r#"{"retry":{"waitForUsageReset":false,"maxWaitHours":5}}"#), None);
+        assert_eq!(hours(r#"{"retry":{"maxWaitHours":5}}"#), Some(5));
+        for bad in ["0", "168", "-1", "\"soon\"", "1.5"] {
+            assert_eq!(
+                hours(&format!(r#"{{"retry":{{"maxWaitHours":{bad}}}}}"#)),
+                Some(167),
+                "{bad}"
+            );
+        }
+        assert_eq!(hours(r#"{"retry":"no"}"#), Some(167), "a malformed block is ignored");
+    }
+
+    #[test]
     fn settings_without_or_with_bad_compaction_still_load() {
         let plain: Settings = serde_json::from_str("{}").expect("empty settings");
         assert_eq!(plain.compaction, CompactionSettings::default());

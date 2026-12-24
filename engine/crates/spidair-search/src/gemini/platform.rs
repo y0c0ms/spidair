@@ -135,9 +135,7 @@ fn find_in(
         return Some(p.to_path_buf());
     }
     let home = env("HOME").or_else(|| env("USERPROFILE")).map(PathBuf::from);
-    let path_dirs: Vec<PathBuf> = env("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = env("PATH").map(|p| spidair_types::path_dirs_of(&p)).unwrap_or_default();
     let puppeteer = |installs: &[(&str, &str)]| {
         let cache = home.as_ref()?.join(".cache/puppeteer");
         installs

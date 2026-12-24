@@ -28,6 +28,7 @@ pub struct Bundle {
     id: String,
     phrases: Vec<String>,
     tools: Vec<Arc<dyn Tool>>,
+    reserved: bool,
 }
 
 impl Bundle {
@@ -44,6 +45,7 @@ impl Bundle {
             id,
             phrases: all,
             tools,
+            reserved: false,
         }
     }
 
@@ -61,6 +63,16 @@ impl Bundle {
             id: standard.id.to_owned(),
             phrases,
             tools,
+            reserved: false,
+        })
+    }
+
+    /// The place of the standard bundle `id` in the table, for tools that are still being asked for: the menu does not name it
+    /// while it has none (see [`Registry::set_tools`]).
+    pub fn reserved(id: &str) -> Option<Self> {
+        Self::standard(id, Vec::new()).map(|bundle| Self {
+            reserved: true,
+            ..bundle
         })
     }
 
@@ -89,6 +101,15 @@ pub(crate) struct BundleEntry {
     pub(crate) id: String,
     pub(crate) phrases: Vec<String>,
     pub(crate) tools: Vec<String>,
+    /// Its tools are still being asked for (see [`Bundle::reserved`]).
+    pub(crate) reserved: bool,
+}
+
+impl BundleEntry {
+    /// Whether the menu names it: not a place whose tools have not come.
+    fn on_menu(&self) -> bool {
+        !(self.reserved && self.tools.is_empty())
+    }
 }
 
 /// The bundle table: the bundles, their dormant tools, and every name taken so far. Grows at runtime.
@@ -126,8 +147,20 @@ impl Table {
             return;
         }
         let index = self.bundles.len();
+        let names = self.add_tools(index, bundle.tools);
+        self.order.extend(names.iter().cloned());
+        self.bundles.push(BundleEntry {
+            id: bundle.id,
+            phrases: bundle.phrases,
+            tools: names,
+            reserved: bundle.reserved,
+        });
+    }
+
+    /// Puts `tools` in the table as those of bundle `index`; the names that were free.
+    fn add_tools(&mut self, index: usize, tools: Vec<Arc<dyn Tool>>) -> Vec<String> {
         let mut names = Vec::new();
-        for tool in bundle.tools {
+        for tool in tools {
             let def = tool.definition();
             if !self.taken.insert(def.name.clone()) {
                 continue;
@@ -135,7 +168,6 @@ impl Table {
             let unavailable = tool.unavailable();
             let listed = tool.listed_when_unavailable();
             names.push(def.name.clone());
-            self.order.push(def.name.clone());
             self.dormant.insert(
                 def.name.clone(),
                 Dormant {
@@ -147,11 +179,20 @@ impl Table {
                 },
             );
         }
-        self.bundles.push(BundleEntry {
-            id: bundle.id,
-            phrases: bundle.phrases,
-            tools: names,
-        });
+        names
+    }
+
+    /// Replaces the tools of bundle `index`, as if the table had been built with them.
+    fn set_tools(&mut self, index: usize, tools: Vec<Arc<dyn Tool>>) {
+        for name in std::mem::take(&mut self.bundles[index].tools) {
+            self.taken.remove(&name);
+            self.dormant.remove(&name);
+        }
+        self.order.retain(|name| self.dormant.contains_key(name));
+        let before: usize = self.bundles[..index].iter().map(|bundle| bundle.tools.len()).sum();
+        let names = self.add_tools(index, tools);
+        self.order.splice(before..before, names.iter().cloned());
+        self.bundles[index].tools = names;
     }
 }
 
@@ -355,12 +396,14 @@ impl Shared {
     /// so the tool description stays in the cached prefix.
     pub(crate) fn bundle_menu(&self) -> (Vec<String>, Vec<String>) {
         let inner = self.lock();
-        let ids = inner.table.bundles.iter().map(|bundle| bundle.id.clone()).collect();
+        let on_menu = inner.table.bundles.iter().filter(|bundle| bundle.on_menu());
+        let ids = on_menu.map(|bundle| bundle.id.clone()).collect();
         let lines = inner
             .table
             .bundles
             .iter()
             .enumerate()
+            .filter(|(_, entry)| entry.on_menu())
             .map(|(index, entry)| {
                 // The tools that can run here, and the mode's stand-ins for the ones a mode cannot offer (listed, so the menu is the
                 // same in every mode; a stand-in is refused at its load, see `load_defs`).
@@ -453,6 +496,39 @@ impl Registry {
     /// ```
     pub fn add_bundle(&self, bundle: Bundle) {
         self.shared.lock().table.add(bundle);
+    }
+
+    /// Gives bundle `id` the tools `tools` in place of the ones it has, as if the registry had been built with them: for the
+    /// tools of servers that answered after the start. `false`, and nothing changes, when there is no such bundle or
+    /// `enable_tools` has been declared to a model already: its menu is part of the cached prompt and must not change.
+    pub fn set_tools(&self, id: &str, tools: Vec<Arc<dyn Tool>>) -> bool {
+        let mut inner = self.shared.lock();
+        // The menu reads the table under this lock, so it has either all of these tools or was made before them.
+        let Some(index) = inner.table.bundles.iter().position(|bundle| bundle.id == id) else {
+            return false;
+        };
+        if self.shared.enable_tools.get().is_some() {
+            return false;
+        }
+        inner.table.set_tools(index, tools);
+        true
+    }
+
+    /// The names of [`Registry::declared_tools`], in its order. The menu of `enable_tools` is not made for them, so the bundles
+    /// can still change afterwards (see [`Registry::set_tools`]).
+    pub fn declared_names(&self, native: bool) -> Vec<String> {
+        let mut inner = self.shared.lock();
+        inner.state.native = native;
+        if native {
+            inner.sync();
+        }
+        let own = [TOOL_SEARCH, ENABLE_TOOL]
+            .into_iter()
+            .chain((!native).then_some(USE_TOOL));
+        let core = self.shared.core.iter().map(|tool| tool.definition().name);
+        core.chain(own.map(str::to_owned))
+            .chain(inner.state.declared.iter().cloned())
+            .collect()
     }
 
     /// Declares bundle `bundle_id` while `on` holds: its tools count as loaded at each request on which `on` is true, and
@@ -577,6 +653,15 @@ impl Registry {
         Some(notice)
     }
 
+    /// Forgets every load and declaration, as a registry of a new process has none: the conversation was replaced by
+    /// another one, whose own loads are then replayed. The bundles stay registered.
+    pub fn forget_loads(&self) {
+        let state = &mut self.shared.lock().state;
+        state.loaded_bundles.clear();
+        state.searched.clear();
+        state.declared.clear();
+    }
+
     /// Restores the loaded set of a resumed session from names: bundle ids load their bundle, and dormant tool names
     /// load that tool. Unknown names are ignored. Declaration follows the usual rule (next compaction, or at once for
     /// a native model).
@@ -590,6 +675,36 @@ impl Registry {
                 state.searched.insert((*name).to_owned());
             }
         }
+    }
+
+    /// Restores the load of bundle `id` that brought in `tools`. The bundle can hold more by now (an MCP server that was signed
+    /// in to later, a tool that can run here since): then only those tools are loaded, or the others would be declared at a turn
+    /// of the conversation that never had them.
+    pub fn restore_bundle(&self, id: &str, tools: &[&str]) {
+        let all_then = {
+            let mut guard = self.shared.lock();
+            let index = guard.table.bundles.iter().position(|bundle| bundle.id == id);
+            index.is_some_and(|index| {
+                guard
+                    .load_defs(index)
+                    .0
+                    .iter()
+                    .all(|def| tools.contains(&def.name.as_str()))
+            })
+        };
+        if all_then {
+            self.restore(&[id]);
+        } else {
+            self.restore(tools);
+        }
+    }
+
+    /// Restores the load of every dormant tool whose name starts with `prefix`.
+    pub fn restore_prefixed(&self, prefix: &str) {
+        let mut guard = self.shared.lock();
+        let Inner { table, state } = &mut *guard;
+        let named = table.dormant.keys().filter(|name| name.starts_with(prefix));
+        state.searched.extend(named.cloned());
     }
 
     /// The ids of the loaded bundles, in table order.

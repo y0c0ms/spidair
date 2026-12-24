@@ -64,7 +64,7 @@ impl Ext {
     /// Delivers an agent event, then applies what the extensions queued. Quarantine notices are queued with the
     /// effects and so reach the screen once, through [`TuiOutput::note`].
     pub(crate) fn on_event(&self, agent: &Agent, event: &AgentEvent) {
-        self.host.on_agent_event(event);
+        self.host.on_agent_event(agent, event);
         self.apply(agent);
     }
 

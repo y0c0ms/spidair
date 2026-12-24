@@ -5,21 +5,33 @@ experimental = ["setup-scripts"]
 # edit, loop-guard before its fix). They run at most two at a time, and a failure is retried once and reported as flaky.
 [test-groups]
 pty = { max-threads = 2 }
+# The voice rig's barge-in and echo tests run the helper against a real-time paced mic clip and a simulated echo path:
+# beside 200 other tests the helper falls behind and the canceller's probe loses its margin (F6 read 19.0 dB in the full
+# run and passed alone, 2026-12-20). One at a time.
+voice-rig = { max-threads = 1 }
 # Each gemini browser test starts its own Chromium. Several at once on a 4-vCPU CI runner (under llvm-cov) start too slowly
 # for the fixture's answer timeout and fail with Timeout (GitHub runs 48727711516 and others, 2026-12-11): one at a time,
 # a failure retried once and reported as flaky.
 browser = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty|cache_switch_pty)::/)'
+filter = 'binary_id(spidair::it) & test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|login_external_pty|import_panel_e2e|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|chaos_pty|cache_idle_pty|cache_switch_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|ui_tabs_e2e)::/)'
 test-group = 'pty'
-retries = 1
+retries = 2
 
 # The night 2026-12-13 kill, compaction and two-pane tests drive the real binary in a terminal (pty group, one retry).
 [[profile.default.overrides]]
 filter = 'binary_id(spidair::it) & test(/^night_sessions_(kill|compact|two_panes)/)'
 test-group = 'pty'
-retries = 1
+retries = 2
+
+# The subagent restart and crash tests re-run the test binary as the parent process and wait for its session files
+# (subagent_restart_e2e.rs). Under a merge preflight with the whole queue squashed and 200 other tests they failed twice in a
+# row on a tree where they pass alone and on every branch separately (2026-12-21 preflight logs): one at a time, two retries.
+[[profile.default.overrides]]
+filter = 'binary_id(spidair::it) & test(/^subagent_(restart|hang)_e2e::/)'
+test-group = 'pty'
+retries = 2
 
 [[profile.default.overrides]]
 filter = 'package(spidair-search) & test(/^gemini::tests::/)'
@@ -29,7 +41,7 @@ retries = 1
 # Hard limit for the child-process tests (the line mode and the cli runs, and the pty tests): a hang fails in about
 # 3 minutes (60 s period, terminated after 3 periods) instead of holding the run. Same on Windows (Wine) and native.
 [[profile.default.overrides]]
-filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty)::/))'
+filter = 'binary_id(spidair::it) & (test(/^cli::/) | test(/^(interactive_pty|interactive_commands_pty|io_cmds_pty|pty_commands_e2e|pty_e2e|paste_file_pty|rewind_tui|usage_pty|stop_on_exit|import_pty|import_panel_e2e|login_external_pty|opening_pty|start_hang_pty|start_hang_windows|start_servers_pty|scenario_flows_pty|scenario_rename_pty|scenario_restart_pty|scenario_queue_pty|scenario_big_session_pty|scenario_tabs_pty|scenario_files_pty|scenario_views_pty|scenario_keys_pty|scenario_signals_pty|scenario_signals_pty|ui_tabs_e2e)::/))'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The Windows console tests (windows_console.rs, Windows only): the engine runs on a console the test allocates and
@@ -39,6 +51,8 @@ filter = 'binary_id(spidair::it) & test(/^windows_console::/)'
 test-group = 'pty'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The side panel's tabs, buttons and clicks through the binary (ui_tabs_e2e.rs): the pty group, Unix and Windows (ConPTY), and
+# the pty limits. The Windows CI partitions run it from the test archive.
 # The Windows ConPTY tests (windows_conpty.rs, Windows only): the engine runs in a pseudo console the test starts, with the
 # bytes of a paste written to it. Same limits as the console tests above, and the pty group (two at a time).
 [[profile.default.overrides]]
@@ -92,7 +106,7 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 # run, 2026-12-08), over ssh and on the WSL box (node00win). SPIDAIR_GLYPHS forces the set (sextant is the nerd set with
 # the sextant art); tests of the detection pass their own environment to the function and are not affected.
 [scripts.setup.pin-glyphs]
-command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"']
+command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"; echo HISTFILE= >> "$NEXTEST_ENV"']
 
 [[profile.default.scripts]]
 filter = 'all()'
@@ -126,3 +140,44 @@ filter = 'binary_id(spidair::it) & (test(/^night_/) | test(/^chaos_pty::/) | tes
 test-group = 'pty'
 retries = 1
 slow-timeout = { period = "60s", terminate-after = 60 }
+
+[[profile.default.overrides]]
+filter = 'package(spidair-voice-io) & binary(rig) & test(/^(barge|echo_path|aec|stop|spike|window)::/)'
+test-group = 'voice-rig'
+
+# The critical-path regression suite (docs/engine/design/critical-suite.md; operator, 2026-12-21): the tests that prove
+# the features the 09:00 Windows build must keep unaffected by a night's merges. Run one command: engine/tools/critical.sh
+# (cargo nextest run --profile critical --workspace --locked). The filter selects exactly the tests mapped in the design
+# doc: the whole compaction, command-guard, approval, role-bash, session and subagents crates; the cache, compaction,
+# thinking-level and provider-switch agent tests; the restart, resume, compaction, subagent, guard and session
+# integration tests; the RPC model/compaction/thinking tests; the approval dialog tests; and the race tests of the
+# critical paths.
+[profile.critical]
+default-filter = '''
+(package(spidair-guard) | package(spidair-approve) | package(spidair-session) | package(spidair-compact) | package(spidair-rolebash)
+  | (package(spidair-subagents) & !binary_id(spidair-subagents::prune)))
+| (package(spidair-agent) & (test(/^(cache_replay|cache_gate|thinking_level|compaction|overflow_retry|provider_overflow|heal|sanitize)::/)
+  | test(/^effort::tests::/) | test(=agent::set_provider_switches_the_next_request)
+  | test(=after_batch::request_thinking_sets_the_request_effort_and_the_configured_level_stays)
+  | test(/(a_change_of_model_clears_the_fixed_request_effort_and_the_same_pair_keeps_it|set_selection_sends_the_next_request_to_the_new_pair|a_reader_never_sees_a_provider_and_a_model_from_different_pairs)/)))
+| (package(spidair) & (test(/^(guard|restart|launcher|compact_host|compact_headless|cmd_auto_compact)::tests::/)
+  | test(/^restart::race::/) | test(/^interactive::predicted_bust::tests::/) | test(/^interactive::cache_idle::tests::/)
+  | test(/^interactive::tests::(set_model_|set_thinking_|resume_|new_session_|compact_|clone_of_a_session|a_second_spidair_on_an_open_session|the_provider_sees_the_session_in_place_after_new_and_after_resume)/)
+  | test(/^setup::tests::(a_startup_level_change_the_resumed_effort_cannot_take_is_refused|a_resumed_compacted_session_loads_recall_as_the_compaction_did|a_resumed_session_without_a_compaction_leaves_recall_dormant|a_bust_is_logged_as_a_cache_bust_line_with_or_without_a_warning)$/)
+  | test(/^(subagents|resume_host|session_folder|session_lookup)::tests::/)))
+| (binary_id(spidair::it) & test(/^poison_corpus::/))
+| (binary_id(spidair::it) & test(/^(cache_idle_pty|cache_switch_pty|compaction_e2e|headless_compaction_e2e|night_sessions_compact|resume_keeps_cache|resume_load|restart_pty|restart_away_pty|scenario_restart_pty|subagent_budget_e2e|subagent_first_request_e2e|subagent_hang_e2e|subagent_model_approval_e2e|subagent_queue_e2e|subagent_restart_e2e|subagent_tools|rpc_subagent_e2e|swarm_depth|swarm_e2e|night_subagents_hierarchy|switch_flows|night_sessions_writers|night_sessions_truncate|night_sessions_kill|night_sessions_big|session_by_id_pty|resume_folder_pty|exit_resume_hint_pty|provider_switch_e2e|role_bash_e2e)::/))
+| (binary_id(spidair::it) & test(/^tools_e2e::(guard_blocks_rm_outside_the_cwd_and_the_sentinel_survives|secret_in_a_tool_result_is_redacted_before_the_model_sees_it)$/))
+| (binary_id(spidair::it) & test(/^interactive_pty::(a_device_write_asks_on_screen_and_deny_returns_the_refusal|a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can|a_capable_model_spawns_exactly_one_child_run|a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild|an_unnamed_call_is_refused_because_a_spawn_names_its_model|an_agents_subagent_models_refuses_a_capable_model_and_names_the_agent)$/))
+| (binary_id(spidair::it) & test(/^pty_commands_e2e::(model_command_completes_and_switches_the_next_request_to_the_new_model|model_panel_filters_to_the_model_and_switches_to_it|new_session_sends_only_the_new_message_to_the_model|thinking_command_asks_before_a_change_that_rereads_the_prompt_and_switch_now_applies_it|thinking_command_keep_the_current_level_sends_nothing_and_keeps_the_footer)$/))
+| (binary_id(spidair::it) & test(/^windows_console::(restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine|keys_typed_across_a_restart_are_one_prompt_in_the_new_engine|restart_leaves_one_engine_under_the_launcher|a_restart_child_ends_when_its_parent_is_killed_alone|resume_of_a_session_of_another_folder_continues_it_there)$/))
+| (package(spidair-rpc) & (test(/^rpc::(compact|models|set_model)::/) | test(/^rpc::session_commands::(set_model_|set_thinking_level_|a_refused_record_)/)))
+| (package(spidair-tui) & (test(/^approval::/) | test(/approval::tests::/) | test(/^commands_session::compact_compacts_and_refuses_instructions_for_now$/) | test(/^commands_models::(model_|thinking_|shift_tab_)/) | test(/^model_panel::/)))
+| ((package(spidair) | package(spidair-session) | package(spidair-subagents)) & (test(/::race::/) | test(/concurrent_/) | test(/a_hold_of_this_process/)))
+| (package(spidair-types) & test(/(concurrent_appenders_write_whole_lines|each_temp_name_beside_a_file_is_its_own|a_reader_that_holds_the_target_open_does_not_refuse_the_rename)/))
+| (package(spidair-config) & test(=models_json::tests::concurrent_writes_of_one_config_file_all_land))
+'''
+
+# `gate.sh race` (the nightly job race-20k): 20,000 schedules of each exploration, which take minutes for the runner's.
+[profile.race]
+slow-timeout = { period = "60s", terminate-after = 20 }

@@ -426,9 +426,7 @@ impl GitBox {
         let x = rect
             .right()
             .saturating_sub(u16::try_from(width + 1).unwrap_or(u16::MAX));
-        let back = theme
-            .bg(Token::Accent)
-            .patch(theme.fg(Token::Text).add_modifier(Modifier::BOLD));
+        let back = theme.filled(Token::Accent);
         buf.set_stringn(x, rect.y, verb, width, back);
     }
 }

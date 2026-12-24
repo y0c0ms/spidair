@@ -372,7 +372,7 @@ fn the_frame_names_each_tabs_pane() {
         ('5', "keys: side panel · Notes · list"),
         ('6', "keys: side panel · Todo"),
         ('7', "keys: side panel · Jobs · list"),
-        ('8', "keys: side panel · Inbox · answers"),
+        ('8', "keys: side panel · Board"),
     ] {
         alt(&mut app, digit);
         assert!(

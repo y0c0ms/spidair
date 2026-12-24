@@ -163,12 +163,15 @@ impl<W: Write> Backend for ScrollBackend<W> {
         self.clear_region(ClearType::All)
     }
 
+    /// The whole screen is erased from its first cell on, not with `ESC [2J`: that one also frees the kitty pictures on the
+    /// screen with their data (Ghostty, and herdr, which has its terminal model), and a view that then places the picture it
+    /// has sent places nothing. ratatui clears at every resize, so the page of an open PDF went blank with it.
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.inner.clear_region(clear_type)?;
-        if matches!(clear_type, ClearType::All) {
-            self.shown = Buffer::empty(self.area.get());
+        if !matches!(clear_type, ClearType::All) {
+            return self.inner.clear_region(clear_type);
         }
-        Ok(())
+        self.shown = Buffer::empty(self.area.get());
+        write!(self.inner, "\x1b[0m\x1b[H\x1b[J")
     }
 
     fn size(&self) -> io::Result<Size> {

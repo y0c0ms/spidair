@@ -16,6 +16,7 @@ use spidair_approve::Approver;
 use spidair_brief::add_brief;
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
+use spidair_session::SaveWatch;
 use spidair_types::{AgentEvent, Result, UserMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
@@ -32,7 +33,7 @@ use crate::wiring::{BudgetLink, Links, Wiring, print_startup_notices, stderr_not
 
 /// The startup pieces; the rpc modules and the subagent tools import them from here.
 pub(crate) use crate::setup::{
-    Built, CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, build_with, register_llama_swap, save_event, tools,
+    Built, CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, build_with, register_llama_swap, save_notice, tools,
 };
 
 /// Where events go: the screen and the session file. In both modes also the default-on extensions (`ext`), which
@@ -40,6 +41,8 @@ pub(crate) use crate::setup::{
 struct Sink {
     renderer: Renderer<Stdout, Stderr>,
     session: Option<SharedSession>,
+    /// Saves the events, and knows what was said about it.
+    saves: SaveWatch,
     agent: Agent,
     ext: Option<Arc<ExtHost>>,
 }
@@ -48,20 +51,15 @@ impl Sink {
     /// Shows `event` and records finished messages in the session (Pi's `AgentSession` persistence); then the
     /// extensions see it and their effects are applied.
     fn handle(&mut self, event: &AgentEvent) {
-        if let Some(session) = self.session.as_mut()
-            && !crate::setup::session_detached(session)
-            && let Err(e) = save_event(session, event)
-        {
-            crate::ext_host::log_line(&format!("session not saved: {e}"));
-            if crate::setup::session_detached(session) {
-                self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
-            } else {
-                self.renderer.note(&format!("{e}; this message was not saved."));
+        if let Some(session) = &self.session {
+            let notice = self.saves.save(&mut lock(session), event);
+            if let Some(notice) = notice {
+                self.renderer.note(&save_notice(&notice));
             }
         }
         self.renderer.event(event);
         if let Some(ext) = self.ext.clone() {
-            ext.on_agent_event(event);
+            ext.on_agent_event(&self.agent, event);
             self.apply_ext(&ext);
         }
     }
@@ -118,6 +116,8 @@ const PRINT_WAIT_VAR: &str = "SPIDAIR_PRINT_WAIT_MINUTES";
 const PRINT_WAIT_DEFAULT: Duration = Duration::from_mins(10);
 /// Exit code when the print wait limit ends the run (as `timeout(1)` uses).
 const TIMED_OUT_CODE: u8 = 124;
+/// Exit code when Ctrl-C ends print mode before it has its prompt (as a shell reports SIGINT).
+const INTERRUPTED_CODE: u8 = 130;
 
 /// A started engine.
 pub(crate) struct App {
@@ -144,6 +144,8 @@ pub(crate) struct App {
     /// The hooks, plan mode and budget of the agent; the system prompt without the plan section (see `wiring`).
     wiring: Wiring,
     base_prompt: String,
+    /// Runs the subagents; `None` when the tool is not offered. It knows the reports the session is still owed.
+    runner: Option<Arc<spidair_subagents::runner::Runner>>,
 }
 
 /// Forwards every Ctrl-C to a channel (the first aborts a run, the next one quits).
@@ -210,6 +212,7 @@ impl App {
             base_prompt,
             base: _,
             todo,
+            control,
         } = build_with(
             args,
             &config,
@@ -231,18 +234,24 @@ impl App {
                 cache_stats: spidair_provider::CacheStats::default(),
                 edit_baselines: None,
                 notify: Some(stderr_notifier()),
+                mcp_late: false,
             },
         )?;
         subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);
+            let runs = runner.as_ref().map(|runner| Arc::clone(runner.registry()));
+            // Line and print modes ask on the terminal they print to: there is no dialog to report.
+            let pending = move || runs.as_deref().is_some_and(subagents::runs_working);
+            ext.watch_quiet(&agent, false, pending, || false);
         }
         let brief = spidair_brief::brief_enabled_for_print(config.settings().workspace_brief.enabled);
         let events = agent.subscribe_effects();
         let sink = Sink {
             renderer: Renderer::new(args.json(), std::io::stdout(), std::io::stderr()),
             session,
+            saves: SaveWatch::default(),
             agent: agent.clone(),
             ext,
         };
@@ -262,11 +271,13 @@ impl App {
                 &cwd,
                 skills::current_root(&env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &control,
             ),
             brief_root: brief.then_some(cwd),
             rewind,
             wiring,
             base_prompt,
+            runner,
         })
     }
 
@@ -385,11 +396,39 @@ impl App {
         }
     }
 
+    /// What was piped to stdin, whole. `Err` is the exit code when it cannot be read or a stop came first: whoever started this
+    /// process may hold the pipe open for good, so the read is on a thread of its own.
+    async fn piped(&mut self) -> std::result::Result<Option<String>, u8> {
+        if std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        let read = tokio::task::spawn_blocking(|| {
+            let mut bytes = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut bytes).map(|_| bytes)
+        });
+        tokio::select! {
+            read = read => match read.map_err(std::io::Error::other).and_then(|read| read) {
+                // A log or a file of another encoding is still what the user asked about.
+                Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) => {
+                    self.sink.renderer.note(&format!("stdin could not be read: {e}"));
+                    Err(1)
+                }
+            },
+            Some(code) = self.stops.recv() => Err(code),
+            Some(()) = self.interrupts.recv() => Err(INTERRUPTED_CODE),
+        }
+    }
+
     /// Print mode: answers the prompt (and piped stdin), then exits; 1 when the run failed or nothing was asked.
     pub(crate) async fn print(mut self, args: &Args) -> u8 {
-        let stdin = std::io::stdin();
-        let mut piped = String::new();
-        let piped = (!stdin.is_terminal() && stdin.lock().read_to_string(&mut piped).is_ok()).then_some(piped);
+        let piped = match self.piped().await {
+            Ok(piped) => piped,
+            Err(code) => {
+                self.shutdown().await;
+                return code;
+            }
+        };
         let Some(text) = args.initial_prompt(piped) else {
             self.sink
                 .renderer
@@ -400,9 +439,19 @@ impl App {
             self.sink.renderer.json_line(lock(s).header());
         }
         self.sink.emit_session_start();
-        self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
+        // The reports the session is owed join the prompt's run, so there is one answer. Not before the prompt is known: a
+        // report the model was given counts as delivered, and without a prompt this process ends before its file has it.
+        for report in subagents::owed_runs(self.runner.as_ref(), self.sink.session.as_ref()) {
+            self.agent.notice(report);
+        }
         self.run_prompt(&text).await;
         self.wait_open_jobs().await;
+        // The answer and its jobs are done: the pane waits for the operator before the session ends.
+        if let Some(ext) = &self.sink.ext
+            && self.stopped.is_none()
+        {
+            ext.set_quiet(true);
+        }
         self.sink.emit_ext(EventName::SessionShutdown, json!({}));
         self.shutdown().await;
         self.exit_code(self.sink.renderer.failure().is_some())
@@ -412,6 +461,10 @@ impl App {
     /// or on Ctrl-C.
     async fn next_line(&mut self) -> Option<String> {
         loop {
+            // A stop that came during a run has aborted it: with the run over, nothing more is asked for.
+            if self.stopped.is_some() && self.agent.is_idle() {
+                return None;
+            }
             tokio::select! {
                 line = stdin().next_line() => return line,
                 Some(event) = self.events.recv() => {
@@ -446,14 +499,20 @@ impl App {
     }
 
     /// Line mode: `> ` prompts until `/quit`, end of input or Ctrl-C while idle. Job results that arrive while
-    /// idle are shown. The first line says the approval mode.
-    pub(crate) async fn lines(mut self) -> u8 {
+    /// idle are shown. The first line says the approval mode. Words on the command line are the first prompt.
+    pub(crate) async fn lines(mut self, args: &Args) -> u8 {
         self.sink.renderer.note(&format!("approval: {}", self.approver.mode()));
         self.sink.emit_session_start();
+        subagents::deliver_owed_runs(self.runner.as_ref(), self.sink.session.as_ref(), &self.agent);
+        let mut first = args.initial_prompt(None);
         loop {
             self.sink.renderer.prompt();
-            let Some(line) = self.next_line().await else {
-                break;
+            let line = match first.take() {
+                Some(words) => words,
+                None => match self.next_line().await {
+                    Some(line) => line,
+                    None => break,
+                },
             };
             let next = match line.trim() {
                 "" => Next::Continue,
@@ -466,10 +525,7 @@ impl App {
                     self.sink.renderer.note(&approve::command(cmd, &self.approver));
                     Next::Continue
                 }
-                text => {
-                    self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
-                    self.run_prompt(text).await
-                }
+                text => self.run_prompt(text).await,
             };
             if next == Next::Quit || self.stopped.is_some() {
                 break;

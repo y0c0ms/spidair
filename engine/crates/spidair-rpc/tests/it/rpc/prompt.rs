@@ -380,3 +380,33 @@ async fn a_queued_follow_up_announces_the_queue_like_pi() {
         "no run starts: {seen:?}"
     );
 }
+
+/// Refuses every prompt, as a `UserPromptSubmit` command of the user may.
+struct Refuses;
+
+impl spidair_agent::LifecycleHook for Refuses {
+    fn prompt_submit(&self, _prompt: &str) -> Result<(), String> {
+        Err("no secrets please".to_owned())
+    }
+}
+
+/// It was answered `started`, and no event followed: a client (a subagent's parent) waited for ever.
+#[tokio::test]
+async fn a_prompt_a_hook_refuses_is_a_failed_prompt() {
+    let model = super::harness::start_model("http://unused.invalid");
+    let mut cfg = spidair_agent::AgentConfig::new(std::sync::Arc::new(super::harness::Hang), model);
+    cfg.lifecycle_hooks = vec![std::sync::Arc::new(Refuses)];
+    let mut rig = super::harness::start(spidair_agent::Agent::new(cfg), "http://unused.invalid", None);
+    let reply = rig
+        .client
+        .call(r#"{"id":"p1","type":"prompt","message":"hello"}"#)
+        .await;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["error"], "prompt refused by a hook: no secrets please");
+    assert!(rig.agent.is_idle());
+    assert_eq!(
+        rig.agent.clear_queues(),
+        (vec![], vec![]),
+        "nothing is left for the next prompt"
+    );
+}

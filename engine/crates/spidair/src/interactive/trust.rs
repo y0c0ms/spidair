@@ -1,7 +1,6 @@
 //! `/trust`: the project trust decision for this folder, saved to `trust.json` in the agent dir as Node spidair does
 //! (Pi's `ProjectTrustStore`: the same file and format, `{ "<folder>": true | false | null }`, and the nearest saved
-//! ancestor decides). The engine does not gate project resources on the decision yet, so it takes effect when they
-//! are gated.
+//! ancestor decides). The engine does not gate project resources on the decision yet, and the notice says so.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,10 +50,10 @@ async fn choose(ui: &UnboundedSender<UiRequest>, store: &Store, cwd: &Path) {
     };
     match store.set_many(&choice.updates) {
         Ok(()) => {
-            let word = if choice.trusted { "trusted" } else { "untrusted" };
             notify(
                 ui,
-                format!("Saved trust decision: {word}. Restart spidair for this to take effect."),
+                // Short enough for one line of a narrow screen. The next `/trust` shows the saved decision.
+                "Saved, but not enforced: project files still load.",
                 Level::Info,
             );
         }

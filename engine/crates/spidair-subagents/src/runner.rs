@@ -15,19 +15,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use spidair_types::{BoxFuture, ThinkingLevel};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use spidair_budget::{Commitment, Commitments, Limits, WARN_PERCENT};
 
-use crate::agents;
+use crate::agents::{self, DEFAULT_AGENT};
 use crate::child::{Child, command_for};
 use crate::model::{
     AgentDef, ChildEvent, Error, Report, Result, RunId, RunNode, RunStatus, Segment, WorktreeInfo, child_model,
 };
-use crate::settings::{
-    BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RESTARTED_ENV, RUN_ENV, Settings, SlotRequest,
-};
+use crate::settings::{BUDGET_ENV, Budget, DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, RUN_ENV, Settings, SlotRequest};
 use crate::tree::{Registry, Scope};
 use crate::worktree;
 
@@ -83,7 +81,22 @@ struct Live {
     interrupted: bool,
     /// The run has ended for good (or is ending); no further segment may be published.
     ended: bool,
+    /// How often the run was taken up again: 0 for its first start, one more with each revival. What was begun for an earlier
+    /// round (a start that still stands in the slot queue, the events of a child that was stopped) has no say in this one.
+    round: u64,
+    /// The replies and revivals that wait for an active-run slot now (see [`SlotWait`]).
+    waiting: usize,
 }
+
+impl Live {
+    /// Whether round `round` of the run is over: it has ended, or the run has been taken up again since.
+    fn is_over(&self, round: u64) -> bool {
+        self.ended || self.round != round
+    }
+}
+
+/// The round of a run that was launched and not revived (see [`Live::round`]).
+const FIRST: u64 = 0;
 
 struct Run {
     /// The agent definition the run's child is started from (again, when the run is revived).
@@ -101,6 +114,8 @@ struct Run {
 
 impl Run {
     fn live(&self) -> MutexGuard<'_, Live> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.live);
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -227,36 +242,61 @@ fn spawn_env(depth: u32, id: &str, limits: &Limits, tree_limit: u32) -> Vec<(Str
     ]
 }
 
-/// The child of a started run, its events and the worktree, if any.
-type Started = (Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>, Option<WorktreeInfo>);
+/// The child of a started run and its events.
+type Started = (Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>);
 
 /// Every runner made in this process (weak: a runner lives as long as its tool). [`stop_live`] stops them all.
 static LIVE: Mutex<Vec<Weak<Runner>>> = Mutex::new(Vec::new());
 
-/// A run's `Queued` status while its reply or revival waits for an active-run slot. Dropped before the slot was taken (the
-/// call was aborted or detached), it puts back the status the run had; a run that is working again is no longer `Queued`,
-/// so nothing is put back then.
+/// Starts a task of the runner's; the receiver is told when it has ended. A task goes on when nobody waits for it. The race
+/// tests run it on shuttle's executor (see `runner/race.rs`).
+fn spawn(task: impl Future<Output = ()> + Send + 'static) -> oneshot::Receiver<()> {
+    let (done, ended) = oneshot::channel();
+    let task = async move {
+        task.await;
+        let _ = done.send(());
+    };
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        spidair_testkit::race::spawn(task);
+        return ended;
+    }
+    tokio::spawn(task);
+    ended
+}
+
+/// A paused or finished run whose reply or revival waits for an active-run slot: it is shown `Queued`. The last one to go
+/// puts back the status of the run's segment when none of them got to work (the call was aborted or detached); a run that
+/// works again has no segment, and its status is left alone. Both happen under the run's lock, with the segment, so a run
+/// that another reply took is never shown as waiting.
 struct SlotWait<'a> {
     registry: &'a Registry,
+    run: &'a Run,
     id: &'a str,
-    paused: RunStatus,
 }
 
 impl<'a> SlotWait<'a> {
-    fn begin(registry: &'a Registry, id: &'a str, paused: RunStatus) -> Result<Self> {
-        registry.set_status(id, RunStatus::Queued)?;
-        Ok(Self { registry, id, paused })
+    fn begin(registry: &'a Registry, run: &'a Run, id: &'a str) -> Result<Self> {
+        let mut live = run.live();
+        if run.segment.borrow().is_some() {
+            registry.set_status(id, RunStatus::Queued)?;
+        }
+        live.waiting += 1;
+        drop(live);
+        Ok(Self { registry, run, id })
     }
 }
 
 impl Drop for SlotWait<'_> {
     fn drop(&mut self) {
-        if self
-            .registry
-            .get(self.id)
-            .is_some_and(|n| n.status == RunStatus::Queued)
+        let mut live = self.run.live();
+        live.waiting -= 1;
+        let queued = |n: RunNode| n.status == RunStatus::Queued;
+        if live.waiting == 0
+            && let Some(segment) = &*self.run.segment.borrow()
+            && self.registry.get(self.id).is_some_and(queued)
         {
-            let _ = self.registry.set_status(self.id, self.paused);
+            let _ = self.registry.set_status(self.id, segment.status);
         }
     }
 }
@@ -277,11 +317,14 @@ pub struct Runner {
     top_level: bool,
     /// The working directory of this process, which is its session's (see [`Scope::cwd`]).
     cwd: PathBuf,
-    /// Whether this engine is a restart over its predecessor (see `RESTARTED_ENV`): its predecessor's runs are adopted.
+    /// Whether this engine is a restart over its predecessor (see [`crate::settings::restarted`]): its predecessor's runs are
+    /// adopted.
     restarted: bool,
     child_hook: Option<ChildHook>,
     inbox: Mutex<Option<InboxSink>>,
     runs: Mutex<HashMap<RunId, Arc<Run>>>,
+    /// See [`Runner::granting`].
+    grants: Mutex<()>,
 }
 
 /// Where the runs of this agent dir are written: `<agent dir>/subagents/runs`.
@@ -331,11 +374,12 @@ impl Runner {
             timeout,
             top_level: parent.is_none(),
             cwd,
-            restarted: std::env::var_os(RESTARTED_ENV).is_some(),
+            restarted: crate::settings::restarted(),
             parent,
             child_hook,
             inbox: Mutex::new(None),
             runs: Mutex::new(HashMap::new()),
+            grants: Mutex::new(()),
         });
         // Before any session is known: the orphans that belong to no session (see `set_session` for the rest).
         runner.adopt(None);
@@ -382,6 +426,13 @@ impl Runner {
         &self.agents
     }
 
+    /// Held while what the parent has left is read and a part of it is given to a run.
+    pub(crate) fn granting(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.grants);
+        self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The spawn budget. Callers reserve spawns before [`Runner::launch`]; launching does not.
     pub fn budget(&self) -> &Budget {
         &self.budget
@@ -412,10 +463,9 @@ impl Runner {
     /// [`Error::UnknownAgent`] for an unknown agent name, [`Error::Budget`] when the allocation has a spent axis
     /// (`Some(0)`: no child may start), I/O errors creating the run directory.
     pub fn launch_with(self: &Arc<Self>, req: LaunchRequest, allocation: Limits) -> Result<RunId> {
-        let agent = match &req.agent {
-            None => agents::delegate(),
-            Some(name) => agents::find(&self.agents, name)?.clone(),
-        };
+        // The list's own `delegate`, not the vendored one: the host prepared it (its tools, `job` with `bash`), and a file
+        // of the user's may replace it.
+        let agent = agents::find(&self.agents, req.agent.as_deref().unwrap_or(DEFAULT_AGENT))?.clone();
         if let Some(axis) = spent_axis(&allocation) {
             return Err(Error::Budget(format!("parent run has no {axis} left")));
         }
@@ -449,7 +499,7 @@ impl Runner {
         self.lock().insert(id.clone(), Arc::clone(&run));
         // The place in the active-run queue is taken here, in launch order, before the driver task can run.
         let slot = self.budget.request_slot();
-        tokio::spawn(Arc::clone(self).drive(run, id.clone(), req, slot));
+        spawn(Arc::clone(self).drive(run, id.clone(), req, slot));
         Ok(id)
     }
 
@@ -497,11 +547,19 @@ impl Runner {
     /// [`Error::UnknownRun`].
     pub async fn set_allocation(&self, id: &str, allocation: Limits) -> Result<()> {
         self.registry.set_allocation(id, Some(allocation))?;
+        self.allocation_changed(id).await
+    }
+
+    /// Lets the run feel the allocation the registry has for it now (see [`Runner::set_allocation`]).
+    ///
+    /// # Errors
+    /// [`Error::UnknownRun`].
+    pub(crate) async fn allocation_changed(&self, id: &str) -> Result<()> {
         let run = self.run(id)?;
         if let Some(text) = self.over_allocation(id) {
             self.end(&run, id, RunStatus::Failed, text).await;
         } else {
-            self.push_budget(&run, id).await;
+            self.push_budget(&run, id);
             self.warn_allocation(&run, id).await;
         }
         Ok(())
@@ -513,17 +571,18 @@ impl Runner {
         if live.ended { None } else { live.child.clone() }
     }
 
-    /// Gives the live child of run `id` the limits its allocation leaves for its current prompt (see [`left_of`]). A
-    /// child whose stdin is closed is ending, and its pump ends the run, so a failed send is not reported.
-    async fn push_budget(&self, run: &Run, id: &str) {
-        let Some(child) = Self::live_child(run) else {
+    /// Gives the live child of run `id` the limits its allocation leaves for its current prompt (see [`left_of`]). Read and
+    /// sent under the run's lock, so the child's last limit is the registry's last allocation. A child whose stdin is closed is
+    /// ending, and its pump ends the run, so a failed send is not reported.
+    fn push_budget(&self, run: &Run, id: &str) {
+        let live = run.live();
+        let Some(child) = live.child.as_ref().filter(|_| !live.ended) else {
             return;
         };
         let Some(allocation) = self.registry.get(id).and_then(|n| n.allocation) else {
             return;
         };
-        let left = left_of(allocation, run.live().spent_at_prompt);
-        let _ = child.budget(&left).await;
+        let _ = child.budget(&left_of(allocation, live.spent_at_prompt));
     }
 
     /// Sends the live child of run `id` its 80 % notice (see [`near_allocation`]) once per allocation: not again while
@@ -599,11 +658,11 @@ impl Runner {
     }
 
     /// Answers a waiting or interrupted run with a new prompt, or steers a working one. A paused run first waits
-    /// (status `Queued`) for an active-run slot. A finished run (done or failed), or an interrupted run with no child (its
+    /// (status `Queued`) for an active-run slot; when another reply resumes it meanwhile, this one steers it. A finished run (done or failed), or an interrupted run with no child (its
     /// owner process ended), is revived with the message (see [`Runner::revive`]).
     ///
-    /// Cancelling the returned future while it waits for the slot leaves the run as it was: nothing of the run changes
-    /// before the slot is held.
+    /// Cancelling the returned future leaves the run as it was: nothing of the run changes before the slot is held, and a
+    /// revival cut after that is undone (see [`Claim`]).
     ///
     /// # Errors
     /// [`Error::UnknownRun`]; [`Error::Child`] when the run has no live child, has ended meanwhile or the child cannot
@@ -629,24 +688,39 @@ impl Runner {
         let Some(child) = child else {
             return self.steer(id, text).await;
         };
-        // The child's next prompt gets what the allocation leaves now; checked before the slot is held.
-        let (left, spent) = self.prompt_limits(id)?;
+        // A spent allocation is refused at once, not after the wait for a slot.
+        self.prompt_limits(id)?;
+        let mut segment = run.segment.subscribe();
         // Held to the end of this function: by then the run is `Running`, so the guard restores nothing.
-        let _queued = SlotWait::begin(&self.registry, id, status.unwrap_or(RunStatus::Waiting))?;
-        let slot = self.budget.slot().await;
-        {
+        let _queued = SlotWait::begin(&self.registry, &run, id)?;
+        // Another reply may take the run while this one waits: the run then holds the slot this one waits for.
+        let slot = tokio::select! {
+            biased;
+            _ = segment.wait_for(|s| s.as_ref().is_none_or(|s| s.status.is_final())) => None,
+            slot = self.budget.slot() => Some(slot),
+        };
+        let resumed = {
             let mut live = run.live();
             if live.ended {
                 return Err(Error::Child(format!("run {id} has ended")));
             }
-            live.interrupted = false;
-            live.slot = Some(slot);
-            live.spent_at_prompt = spent;
-            run.segment.send_replace(None);
-        }
-        self.registry.set_status(id, RunStatus::Running)?;
-        child.budget(&left).await?;
-        child.prompt(text).await
+            match slot {
+                Some(slot) if run.segment.borrow().is_some() => {
+                    // Read now: the allocation may have changed during the wait.
+                    let (left, spent) = self.prompt_limits(id)?;
+                    live.interrupted = false;
+                    live.slot = Some(slot);
+                    live.spent_at_prompt = spent;
+                    let _ = self.registry.set_status(id, RunStatus::Running);
+                    run.segment.send_replace(None);
+                    // Under the lock, so the steer of a reply that comes second is behind this prompt.
+                    child.resume(&left, text)?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if resumed { Ok(()) } else { self.steer(id, text).await }
     }
 
     /// Revives a finished run from its session file: a new child resumes the conversation with `text`, and the run
@@ -658,25 +732,11 @@ impl Runner {
     /// directory is gone (the run cannot be resumed), or when the child cannot be started; the run stays as it was then.
     async fn revive(self: &Arc<Self>, run: &Arc<Run>, id: &str, text: &str) -> Result<()> {
         let node = self.registry.get(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
-        let session = self.registry.session_path(id);
-        let prompt = if session.is_file() {
-            text.to_owned()
-        } else {
-            match self.registry.task_of(id) {
-                Some(task) if node.pid.is_none() => task_prompt(&task, text),
-                _ => {
-                    return Err(Error::Child(format!(
-                        "run {id} cannot be resumed: it stopped before its first model call, so its session file {} was never written; start a new run instead",
-                        session.display()
-                    )));
-                }
-            }
-        };
-        let fresh = !session.is_file();
+        let (prompt, fresh) = self.revival_prompt(id, &node, text)?;
         let cwd = node
             .worktree
             .as_ref()
-            .map_or_else(|| node.cwd.clone(), |w| w.path.clone());
+            .map_or_else(|| node.cwd.clone(), |w| worktree::dir_in(w, &node.cwd));
         if !cwd.is_dir() {
             return Err(Error::Child(format!(
                 "run {id} cannot be resumed: its working directory {} is gone",
@@ -684,11 +744,19 @@ impl Runner {
             )));
         }
         // The slot first, as in `reply`: a revival that stops waiting for it leaves the finished run as it was.
-        let finished = run.segment.borrow().as_ref().map_or(RunStatus::Done, |s| s.status);
-        let _queued = SlotWait::begin(&self.registry, id, finished)?;
-        let slot = self.budget.slot().await;
+        let mut segment = run.segment.subscribe();
+        let _queued = SlotWait::begin(&self.registry, run, id)?;
+        // Another reply may revive the run while this one waits, for the slot that run then holds: this one steers it.
+        let slot = tokio::select! {
+            biased;
+            _ = segment.wait_for(Option::is_none) => None,
+            slot = self.budget.slot() => Some(slot),
+        };
+        let Some(slot) = slot else {
+            return self.steer(id, text).await;
+        };
         // Claim the run under its lock: the end segment goes, so a concurrent reply finds no finished run.
-        let prev = {
+        let claim = {
             let mut live = run.live();
             let Some(prev) = run.segment.borrow().clone().filter(|s| {
                 matches!(
@@ -699,80 +767,111 @@ impl Runner {
                 return Err(Error::Child(format!("run {id} is not working")));
             };
             live.ended = false;
+            live.slot = Some(slot);
+            live.round += 1;
+            // Of the child before: an interrupt it never answered, and that it has stopped.
+            live.interrupted = false;
+            run.stopped.send_replace(false);
             run.segment.send_replace(None);
-            prev
-        };
-        if let Err(e) = self.registry.claim(id) {
-            self.unclaim(run, id, prev);
-            return Err(e);
-        }
-        // A run that never started makes its worktree now, as its first start would (see `start`).
-        let (cwd, wt) = if fresh {
-            match self
-                .prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
-                .await
-            {
-                Ok(placed) => placed,
-                Err(e) => {
-                    self.unclaim(run, id, prev);
-                    return Err(e);
-                }
+            Claim {
+                runner: self,
+                run,
+                id,
+                round: live.round,
+                prev: Some(prev),
             }
+        };
+        let round = claim.round;
+        self.registry.claim(id)?;
+        // From here on the last report is not this work's: an engine that dies now leaves a run that was cut off.
+        self.registry.write_output(id, RunStatus::Running, "")?;
+        // A run that never started makes its worktree now, as its first start would (see `start`). The worktree of one that
+        // did was unlocked when it ended: it is locked again, so no pruning removes it under the new child.
+        let (cwd, wt) = if fresh {
+            self.prepare_cwd(id, &node.cwd, self.registry.worktree_requested(id))
+                .await?
         } else {
+            if let Some(info) = &node.worktree {
+                let _ = worktree::relock(info, id).await;
+            }
             (cwd, node.worktree.clone())
         };
-        match self.restart(run, id, &cwd, &prompt, slot).await {
-            Ok(Some((child, rx))) => {
-                let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
-                tokio::spawn(async move { this.pump(&run, &id, child, rx, wt).await });
-                Ok(())
+        let started = self.restart(run, id, round, &cwd, &prompt).await?;
+        claim.keep();
+        let Some((child, rx)) = started else {
+            // Stopped meanwhile; that stop may have come before the worktree was locked.
+            if let Some(info) = &wt {
+                let _ = worktree::unlock(info).await;
             }
-            Ok(None) => Err(Error::Child(format!("run {id} has ended"))),
-            Err(e) => {
-                self.unclaim(run, id, prev);
-                Err(e)
-            }
+            return Err(Error::Child(format!("run {id} has ended")));
+        };
+        let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
+        spawn(async move { this.pump(&run, &id, round, child, rx).await });
+        Ok(())
+    }
+
+    /// What a revived run is sent for the reply `text`, and whether that is its first start: a run that never had a child has no
+    /// session file to go on from.
+    fn revival_prompt(&self, id: &str, node: &RunNode, text: &str) -> Result<(String, bool)> {
+        let session = self.registry.session_path(id);
+        if session.is_file() {
+            return Ok((text.to_owned(), false));
+        }
+        match self.registry.task_of(id) {
+            Some(task) if node.pid.is_none() => Ok((task_prompt(&task, text), true)),
+            _ => Err(Error::Child(format!(
+                "run {id} cannot be resumed: it stopped before its first model call, so its session file {} was never written; start a new run instead",
+                session.display()
+            ))),
         }
     }
 
-    /// Starts the child of a revived run in `cwd` with the active-run slot it holds, and sends it `text`. `None` when the
-    /// run was stopped meanwhile.
-    async fn restart(
-        &self,
-        run: &Run,
-        id: &str,
-        cwd: &Path,
-        text: &str,
-        slot: OwnedSemaphorePermit,
-    ) -> Result<Option<(Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>)>> {
-        {
-            let mut live = run.live();
-            if live.ended {
-                return Ok(None);
-            }
-            live.slot = Some(slot);
+    /// Starts the child of a revived run in `cwd` and sends it `text`. `None` when the run was stopped meanwhile.
+    async fn restart(&self, run: &Run, id: &str, round: u64, cwd: &Path, text: &str) -> Result<Option<Started>> {
+        if run.live().is_over(round) {
+            return Ok(None);
         }
-        let Some((child, rx)) = self.spawn_child(run, id, cwd, None).await? else {
+        let Some((child, rx)) = self.spawn_child(run, id, round, cwd, None).await? else {
             return Ok(None);
         };
-        self.registry.set_status(id, RunStatus::Running)?;
         child.prompt(text).await?;
         Ok(Some((child, rx)))
     }
 
-    /// Puts back the finished segment `prev` of a run whose revival failed, and stops the child it may have started.
-    fn unclaim(&self, run: &Run, id: &str, prev: Segment) {
-        let child = {
+    /// Puts back the finished segment `prev` of a run whose revival failed, once the child it may have started has stopped
+    /// and its worktree is unlocked again. A run that was stopped meanwhile keeps that end.
+    fn unclaim(&self, run: &Arc<Run>, id: &str, round: u64, prev: Segment) {
+        let (child, guard) = {
             let mut live = run.live();
+            if live.is_over(round) {
+                return;
+            }
             live.ended = true;
             live.slot = None;
-            live.child.take()
+            (live.child.take(), live.guard.take())
         };
-        if let Some(child) = child {
-            tokio::spawn(async move { child.stop().await });
+        let restore = |registry: &Registry, run: &Run, id: &str| {
+            let _live = run.live();
+            let _ = registry.write_output(id, prev.status, &prev.text);
+            let _ = registry.set_status(id, prev.status);
+            run.segment.send_replace(Some(prev));
+            run.stopped.send_replace(true);
+        };
+        let worktree = self.registry.get(id).and_then(|n| n.worktree);
+        if child.is_none() && worktree.is_none() {
+            return restore(&self.registry, run, id);
         }
-        let _ = self.registry.set_status(id, prev.status);
-        run.segment.send_replace(Some(prev));
+        let (registry, run, id) = (Arc::clone(&self.registry), Arc::clone(run), id.to_owned());
+        spawn(async move {
+            if let Some(child) = child {
+                child.stop().await;
+            }
+            drop(guard);
+            if let Some(info) = worktree {
+                let _ = worktree::unlock(&info).await;
+            }
+            restore(&registry, &run, &id);
+        });
     }
 
     /// The directory a run's child works in, and its worktree when `worktree` asks for one: the worktree is created from
@@ -810,20 +909,32 @@ impl Runner {
     /// [`Error::UnknownRun`].
     pub async fn stop(&self, id: &str) -> Result<()> {
         let run = self.run(id)?;
-        self.halt(&run, id, "stopped").await;
+        self.halt(&run, id, None, "stopped").await;
         Ok(())
     }
 
     /// Stops all runs for an engine exit (quit, a stop signal, a restart), in parallel: each live run is suspended (see
     /// [`Runner::suspend`]).
     pub async fn stop_all(self: &Arc<Self>) {
-        let ids: Vec<RunId> = self.lock().keys().cloned().collect();
-        let mut tasks = tokio::task::JoinSet::new();
-        for id in ids {
-            let this = Arc::clone(self);
-            tasks.spawn(async move { this.suspend(&id).await });
+        let ids = self.lock().keys().cloned().collect();
+        self.suspend_all(ids).await;
+    }
+
+    /// Suspends the runs `ids` at the same time (see [`Runner::suspend`]). All of them are suspended, also when the caller
+    /// goes away meanwhile.
+    pub(crate) async fn suspend_all(self: &Arc<Self>, ids: Vec<RunId>) {
+        let suspending: Vec<oneshot::Receiver<()>> = ids
+            .into_iter()
+            .map(|id| {
+                let this = Arc::clone(self);
+                spawn(async move {
+                    let _ = this.suspend(&id).await;
+                })
+            })
+            .collect();
+        for suspended in suspending {
+            let _ = suspended.await;
         }
-        while tasks.join_next().await.is_some() {}
     }
 
     /// Suspends a run: its child is stopped and the run ends `interrupted` with [`EXIT_TEXT`], so a reply resumes it from
@@ -835,14 +946,13 @@ impl Runner {
     /// [`Error::UnknownRun`].
     pub async fn suspend(&self, id: &str) -> Result<()> {
         let run = self.run(id)?;
-        if self.release(&run, id).await {
-            let mut live = run.live();
-            self.write_segment(&run, &mut live, id, RunStatus::Interrupted, EXIT_TEXT.to_owned());
-        }
+        self.end(&run, id, RunStatus::Interrupted, EXIT_TEXT.to_owned()).await;
         Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<RunId, Arc<Run>>> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.runs);
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -897,27 +1007,30 @@ impl Runner {
         let slot = slot.wait().await;
         {
             let mut live = run.live();
-            if live.ended {
+            // Suspended while it was queued: a reply may have revived it since, and that revival starts the child.
+            if live.is_over(FIRST) {
                 return;
             }
             live.slot = Some(slot);
         }
         match self.start(&run, &id, &req).await {
-            Ok(Some((child, rx, worktree))) => self.pump(&run, &id, child, rx, worktree).await,
+            Ok(Some((child, rx))) => self.pump(&run, &id, FIRST, child, rx).await,
             Ok(None) => {}
-            Err(e) => self.end(&run, &id, RunStatus::Failed, e.to_string()).await,
+            Err(e) => {
+                self.end_round(&run, &id, Some(FIRST), RunStatus::Failed, e.to_string())
+                    .await;
+            }
         }
     }
 
     /// Creates the worktree, starts the child and sends the task. `None` when the run was stopped meanwhile.
     async fn start(&self, run: &Run, id: &str, req: &LaunchRequest) -> Result<Option<Started>> {
         let (cwd, wt) = self.prepare_cwd(id, &req.cwd, req.worktree).await?;
-        let Some((child, rx)) = self.spawn_child(run, id, &cwd, wt.as_ref()).await? else {
+        let Some((child, rx)) = self.spawn_child(run, id, FIRST, &cwd, wt.as_ref()).await? else {
             return Ok(None);
         };
-        self.registry.set_status(id, RunStatus::Running)?;
         child.prompt(&req.task).await?;
-        Ok(Some((child, rx, wt)))
+        Ok(Some((child, rx)))
     }
 
     /// Starts the child process of run `id` in `cwd` on the run's session file, and records it as the run's child.
@@ -926,9 +1039,10 @@ impl Runner {
         &self,
         run: &Run,
         id: &str,
+        round: u64,
         cwd: &Path,
         wt: Option<&WorktreeInfo>,
-    ) -> Result<Option<(Arc<Child>, mpsc::UnboundedReceiver<ChildEvent>)>> {
+    ) -> Result<Option<Started>> {
         // The budget first: a run whose allocation is spent starts no child. Then the limits and ids (see `spawn_env`),
         // and the broker variable: empty when the hook gives none, an empty one and not an inherited one.
         let (budget, spent) = self.prompt_limits(id)?;
@@ -941,7 +1055,7 @@ impl Runner {
         env.extend(setup.env);
         {
             let mut live = run.live();
-            if !live.ended {
+            if !live.is_over(round) {
                 live.guard = setup.guard;
             }
         }
@@ -968,17 +1082,20 @@ impl Runner {
             &session,
         )?;
         let (child, rx) = Child::spawn(cmd, Some(self.registry.events_path(id))).await?;
-        self.registry.set_pid(id, child.pid())?;
         let child = Arc::new(child);
-        let ended = {
+        let over = {
             let mut live = run.live();
-            if !live.ended {
+            let over = live.is_over(round);
+            if !over {
                 live.child = Some(Arc::clone(&child));
                 live.spent_at_prompt = spent;
+                // With the child, under the lock: a stop that comes now finds both, and its status is the last one.
+                self.registry.set_pid(id, child.pid())?;
+                self.registry.set_status(id, RunStatus::Running)?;
             }
-            live.ended
+            over
         };
-        if ended {
+        if over {
             child.stop().await;
             // A stop that came while the worktree was being created found no worktree to unlock: unlock it here.
             if let Some(info) = wt {
@@ -993,11 +1110,11 @@ impl Runner {
     /// child never reports its exit). A child that a reply replaced (see [`Runner::reply`]) no longer reports for the run.
     async fn pump(
         &self,
-        run: &Run,
+        run: &Arc<Run>,
         id: &str,
+        round: u64,
         child: Arc<Child>,
         mut rx: mpsc::UnboundedReceiver<ChildEvent>,
-        wt: Option<WorktreeInfo>,
     ) {
         let deadline = self.timeout.map(|t| Instant::now() + t);
         let mut segment = run.segment.subscribe();
@@ -1007,14 +1124,16 @@ impl Runner {
                 () = ended(&mut segment) => return,
                 () = expiry(deadline) => {
                     let minutes = self.timeout.unwrap_or_default().as_secs() / 60;
-                    return self.halt(run, id, &format!("timed out after {minutes} min")).await;
+                    return self.halt(run, id, Some(round), &format!("timed out after {minutes} min")).await;
                 }
             };
-            if run.live().ended || !is_current(run, &child) {
+            if !is_current(run, &child) {
                 return;
             }
             let Some(event) = event else {
-                return self.end(run, id, RunStatus::Failed, "child events ended".into()).await;
+                return self
+                    .end_round(run, id, Some(round), RunStatus::Failed, "child events ended".into())
+                    .await;
             };
             let spend = matches!(event, ChildEvent::Usage { .. } | ChildEvent::Subtree(_));
             let _ = self.registry.apply(id, &event);
@@ -1022,17 +1141,17 @@ impl Runner {
                 self.report(id, &run.def.name, report);
             }
             if spend && let Some(text) = self.over_allocation(id) {
-                return self.end(run, id, RunStatus::Failed, text).await;
+                return self.end_round(run, id, Some(round), RunStatus::Failed, text).await;
             }
             if spend {
                 self.warn_allocation(run, id).await;
             }
             match event {
-                ChildEvent::Idle { text, is_error } => self.idle(run, id, text, is_error, wt.as_ref()).await,
+                ChildEvent::Idle { text, is_error } => self.idle(run, id, round, text, is_error).await,
                 ChildEvent::Exited { code, stderr_tail } => {
                     let code = code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
                     let text = format!("child exited with {code}\n{}", stderr_tail.trim_end());
-                    return self.end(run, id, RunStatus::Failed, text).await;
+                    return self.end_round(run, id, Some(round), RunStatus::Failed, text).await;
                 }
                 _ => {}
             }
@@ -1048,48 +1167,52 @@ impl Runner {
     }
 
     /// Ends the segment for an idle child: question, interruption, error or final report.
-    async fn idle(&self, run: &Run, id: &str, text: String, is_error: bool, wt: Option<&WorktreeInfo>) {
+    async fn idle(&self, run: &Arc<Run>, id: &str, round: u64, text: String, is_error: bool) {
         let interrupted = std::mem::take(&mut run.live().interrupted);
         if let Some(question) = self.registry.get(id).and_then(|n| n.question) {
             let text = format!("{} ({id}) asks: {question}", run.def.name);
-            self.publish(run, id, RunStatus::Waiting, text);
+            self.pause(run, id, round, RunStatus::Waiting, text);
         } else if interrupted {
             let text = format!("interrupted\n{text}").trim_end().to_owned();
-            self.publish(run, id, RunStatus::Interrupted, text);
+            self.pause(run, id, round, RunStatus::Interrupted, text);
         } else if is_error {
-            self.end(run, id, RunStatus::Failed, text).await;
+            self.end_round(run, id, Some(round), RunStatus::Failed, text).await;
         } else {
             let mut report = text;
-            if let Some(info) = wt {
-                let summary = worktree::summary(info).await.unwrap_or_else(|e| e.to_string());
+            if let Some(info) = self.registry.get(id).and_then(|n| n.worktree) {
+                let summary = worktree::summary(&info).await.unwrap_or_else(|e| e.to_string());
                 report = format!("{report}\n\n{summary}");
             }
-            self.end(run, id, RunStatus::Done, report).await;
+            self.end_round(run, id, Some(round), RunStatus::Done, report).await;
         }
     }
 
     /// Stops the run with `reason` and its last activity.
-    async fn halt(&self, run: &Run, id: &str, reason: &str) {
+    async fn halt(&self, run: &Arc<Run>, id: &str, of: Option<u64>, reason: &str) {
         let activity = self.registry.get(id).map(|n| n.activity).unwrap_or_default();
         let text = format!("{reason}; last activity: {activity}");
-        self.end(run, id, RunStatus::Stopped, text).await;
+        self.end_round(run, id, of, RunStatus::Stopped, text).await;
     }
 
-    /// Ends the run for good with a final status: stops the child, frees the slot, then publishes. Only the first
-    /// end counts; a later one returns once the first has stopped the child, so that no caller (a `stop_all` on
-    /// exit, say) returns while the child still runs.
-    async fn end(&self, run: &Run, id: &str, status: RunStatus, text: String) {
-        if self.release(run, id).await {
-            self.publish(run, id, status, text);
-        }
+    /// Ends the run for good: marks it ended, stops its child, frees its slot and guard, unlocks its worktree, then
+    /// publishes the segment. Only the first end counts; a later one returns once the first has stopped the child, so
+    /// that no caller (a `stop_all` on exit, say) returns while the child still runs.
+    ///
+    /// The work is a task of its own, so an end goes through when its caller is dropped: the agent drops a tool call half a
+    /// second after an abort, and a child may take the whole stop grace. A run left half ended would be `running` for good,
+    /// and every later end of it (the engine's exit) would wait for ever.
+    async fn end(&self, run: &Arc<Run>, id: &str, status: RunStatus, text: String) {
+        self.end_round(run, id, None, status, text).await;
     }
 
-    /// Takes the run's live part for good: marks it ended, stops its child, frees its slot and guard, and unlocks its
-    /// worktree. `true` for the call that took it (the caller publishes the run's segment). A later call returns `false`
-    /// once the first has stopped the child.
-    async fn release(&self, run: &Run, id: &str) -> bool {
+    /// [`Runner::end`] for what only knows round `of` of the run (see [`Live::round`]): nothing when the run has been taken up
+    /// again since.
+    async fn end_round(&self, run: &Arc<Run>, id: &str, of: Option<u64>, status: RunStatus, text: String) {
         let taken = {
             let mut live = run.live();
+            if of.is_some_and(|round| round != live.round) {
+                return;
+            }
             if live.ended {
                 None
             } else {
@@ -1099,44 +1222,95 @@ impl Runner {
         };
         let Some((child, slot, guard)) = taken else {
             let _ = run.stopped.subscribe().wait_for(|s| *s).await;
-            return false;
-        };
-        if let Some(child) = child {
-            child.stop().await;
-        }
-        drop(guard);
-        drop(slot);
-        // The run is over: its worktree's lock goes, so pruning judges it by the normal rules. A failed unlock leaves a
-        // lock of this live pid until the process exits; pruning then clears it as stale.
-        if let Some(info) = self.registry.get(id).and_then(|n| n.worktree) {
-            let _ = worktree::unlock(&info).await;
-        }
-        // Signalled after the unlock, so a waiter that wakes on it sees the worktree already unlocked.
-        run.stopped.send_replace(true);
-        true
-    }
-
-    /// Writes the segment to the output file, sets the status and wakes the waiters. A paused (non-final) segment
-    /// frees the run's slot; non-final segments of an ended run are dropped.
-    fn publish(&self, run: &Run, id: &str, status: RunStatus, text: String) {
-        let mut live = run.live();
-        if live.ended && !status.is_final() {
             return;
-        }
-        self.write_segment(run, &mut live, id, status, text);
+        };
+        let (registry, run, id) = (Arc::clone(&self.registry), Arc::clone(run), id.to_owned());
+        let ending = spawn(async move {
+            if let Some(child) = child {
+                child.stop().await;
+                registry.child_stopped(&id);
+            }
+            drop(guard);
+            drop(slot);
+            // The run is over: its worktree's lock goes, so pruning judges it by the normal rules. A failed unlock leaves a
+            // lock of this live pid until the process exits; pruning then clears it as stale.
+            if let Some(info) = registry.get(&id).and_then(|n| n.worktree) {
+                let _ = worktree::unlock(&info).await;
+            }
+            // Both under the lock: a reply that sees the segment and revives the run resets `stopped` after this.
+            let mut live = run.live();
+            write_segment(&registry, &run, &mut live, &id, status, text);
+            run.stopped.send_replace(true);
+        });
+        let _ = ending.await;
     }
 
-    /// Sets the run's segment: the output file, the status and the waiters. The caller has checked that the segment may
-    /// be published (see [`Runner::publish`]).
-    fn write_segment(&self, run: &Run, live: &mut Live, id: &str, status: RunStatus, text: String) {
-        live.slot = None;
-        let _ = self.registry.write_output(id, status, &text);
-        let _ = self.registry.set_status(id, status);
-        run.segment.send_replace(Some(Segment {
-            id: id.to_owned(),
-            status,
-            text,
-        }));
+    /// Publishes a paused (non-final) segment, which frees the run's slot; one of an ended run is dropped.
+    fn pause(&self, run: &Run, id: &str, round: u64, status: RunStatus, text: String) {
+        let mut live = run.live();
+        if !live.is_over(round) {
+            write_segment(&self.registry, run, &mut live, id, status, text);
+        }
+    }
+
+    /// Kills the children of this runner's runs now and marks the runs ended (see [`kill_children_for_restart`]).
+    fn kill_children(&self) -> usize {
+        let runs: Vec<Arc<Run>> = self.lock().values().cloned().collect();
+        let mut killed = 0;
+        for run in runs {
+            let mut live = run.live();
+            // A run that is ending already has its own task for its child.
+            if live.ended {
+                continue;
+            }
+            live.ended = true;
+            if let Some(child) = live.child.take() {
+                child.kill_now();
+                killed += 1;
+            }
+            // Nothing is left to wait for: an exit after a restart that failed does not hang on the run.
+            run.stopped.send_replace(true);
+        }
+        killed
+    }
+}
+
+/// Sets the run's segment: the output file, the status and the waiters, and frees its slot. The caller holds the run's
+/// live part and has checked that the segment may be published.
+fn write_segment(registry: &Registry, run: &Run, live: &mut Live, id: &str, status: RunStatus, text: String) {
+    live.slot = None;
+    let _ = registry.write_output(id, status, &text);
+    let _ = registry.set_status(id, status);
+    run.segment.send_replace(Some(Segment {
+        id: id.to_owned(),
+        status,
+        text,
+    }));
+}
+
+/// A finished run that a reply is reviving. Dropped before [`Claim::keep`] (the revival failed, or its caller went away),
+/// it puts the finished segment back (see [`Runner::unclaim`]).
+struct Claim<'a> {
+    runner: &'a Runner,
+    run: &'a Arc<Run>,
+    id: &'a str,
+    /// The round the revival began (see [`Live::round`]).
+    round: u64,
+    prev: Option<Segment>,
+}
+
+impl Claim<'_> {
+    /// The run works again, or was stopped meanwhile: the finished segment is not put back.
+    fn keep(mut self) {
+        self.prev = None;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.runner.unclaim(self.run, self.id, self.round, prev);
+        }
     }
 }
 
@@ -1144,26 +1318,14 @@ impl Runner {
 /// writing a session the new engine resumes. The runs end without a status here (they are marked `ended` first, so a
 /// child's exit writes nothing): the new engine reports each one interrupted as it adopts its record (see
 /// [`Registry::adopt_after_restart`]).
-pub fn kill_children_for_restart() {
+pub fn kill_children_for_restart() -> usize {
     let runners: Vec<Arc<Runner>> = LIVE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .filter_map(Weak::upgrade)
         .collect();
-    for runner in runners {
-        let runs: Vec<Arc<Run>> = runner.lock().values().cloned().collect();
-        for run in runs {
-            let child = {
-                let mut live = run.live();
-                live.ended = true;
-                live.child.take()
-            };
-            if let Some(child) = child {
-                child.kill_now();
-            }
-        }
-    }
+    runners.iter().map(|runner| runner.kill_children()).sum()
 }
 
 /// Stops every run of every runner of this process, the way the top-level process does when it exits: no child
@@ -1190,7 +1352,7 @@ fn task_prompt(task: &str, reply: &str) -> String {
     }
 }
 
-/// Whether `child` is the run's current child (see [`Runner::pump`]).
+/// Whether `child` is the run's current child (see [`Runner::pump`]): not once the run has ended or was taken up again.
 fn is_current(run: &Run, child: &Arc<Child>) -> bool {
     run.live()
         .child
@@ -1214,9 +1376,15 @@ async fn expiry(deadline: Option<Instant>) {
 }
 
 #[cfg(test)]
+mod race;
+
+#[cfg(test)]
+mod held_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::child::tests::fake_program;
+    use crate::child::tests::{allow_spending, fake_program};
     use spidair_budget::Limits;
     use std::path::Path;
     use std::process::Command as StdCommand;
@@ -1713,6 +1881,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_hook_guard_is_kept_while_the_run_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let hook = drop_counting_hook(&drops);
+        let runs = dir.path().join("runs");
+        let cwd = dir.path().to_path_buf();
+        let r = Runner::with_timeout(settings(4), vec![], runs, cwd, 0, None, None, Some(hook));
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the child still needs it");
+        r.stop(&id).await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two replies wait for a slot and are aborted, one after the other: the run is queued as long as one waits, and then
+    /// waits with its question again.
+    #[tokio::test]
+    async fn replies_aborted_in_the_queue_leave_the_run_waiting_with_its_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let a = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &a).await.status, RunStatus::Waiting);
+        let question = r.registry().get(&a).unwrap().question;
+        assert!(question.is_some());
+        let b = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &b, RunStatus::Running).await;
+        let mut first = Box::pin(r.reply(&a, "one"));
+        let mut second = Box::pin(r.reply(&a, "two"));
+        for reply in [&mut first, &mut second] {
+            let sent = tokio::time::timeout(Duration::from_millis(50), reply).await;
+            assert!(sent.is_err(), "no slot is free");
+        }
+        assert_eq!(status(&r, &a), RunStatus::Queued);
+        drop(first);
+        assert_eq!(status(&r, &a), RunStatus::Queued, "the other one still waits");
+        drop(second);
+        assert_eq!(status(&r, &a), RunStatus::Waiting);
+        assert_eq!(r.registry().get(&a).unwrap().question, question);
+        r.stop_all().await;
+    }
+
+    #[tokio::test]
     async fn waiting_run_frees_its_slot() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 1, None);
@@ -1783,7 +1994,7 @@ mod tests {
         });
         let (r2, run2, id2) = (Arc::clone(&r), Arc::clone(&run), id.clone());
         let child2 = Arc::clone(&child);
-        let pump = tokio::spawn(async move { r2.pump(&run2, &id2, child2, rx, None).await });
+        let pump = tokio::spawn(async move { r2.pump(&run2, &id2, FIRST, child2, rx).await });
         r.end(&run, &id, RunStatus::Stopped, "stopped".into()).await;
         tokio::time::timeout(LONG, pump).await.unwrap().unwrap();
         drop(tokio::time::timeout(LONG, r.budget().slot()).await.unwrap());
@@ -1878,7 +2089,8 @@ mod tests {
             max_tokens: Some(1000),
             ..Limits::NONE
         };
-        // `watch` spends 100 tokens every 50 ms and echoes the budget commands it reads.
+        // `watch` spends what the test allows and echoes the budget commands it reads.
+        allow_spending(dir.path(), 200);
         let id = r.launch_with(req("watch", dir.path()), allocation).unwrap();
         until_spent(&r, &id, 200).await;
         let raised = Limits {
@@ -1891,6 +2103,7 @@ mod tests {
         let seen = child_lines(&r, &id, "budget_seen");
         assert_eq!(seen[0]["line"]["maxTokens"], 3000, "{}", seen[0]);
         // Past the old allocation the run goes on: the child is not stopped by its old limit.
+        allow_spending(dir.path(), 1200);
         until_spent(&r, &id, 1200).await;
         assert_eq!(status(&r, &id), RunStatus::Running);
         r.stop(&id).await.unwrap();
@@ -1904,6 +2117,7 @@ mod tests {
             max_tokens: Some(2000),
             ..Limits::NONE
         };
+        allow_spending(dir.path(), 1600);
         let id = r.launch_with(req("watch", dir.path()), allocation).unwrap();
         // 80 % of 2000 is the first level's notice.
         until_child_lines(&r, &id, "notice_seen", 1).await;
@@ -1916,6 +2130,7 @@ mod tests {
             first[0]
         );
         // Spending on within the level sends nothing more.
+        allow_spending(dir.path(), 1800);
         until_spent(&r, &id, 1800).await;
         assert_eq!(child_lines(&r, &id, "notice_seen").len(), 1);
         // A raised allocation is a new level: its own notice comes at 80 % of 4000, once.
@@ -1924,7 +2139,9 @@ mod tests {
             ..Limits::NONE
         };
         r.set_allocation(&id, raised).await.unwrap();
+        allow_spending(dir.path(), 3200);
         until_child_lines(&r, &id, "notice_seen", 2).await;
+        allow_spending(dir.path(), 3400);
         until_spent(&r, &id, 3400).await;
         let all = child_lines(&r, &id, "notice_seen");
         assert_eq!(all.len(), 2, "{all:?}");
@@ -2219,19 +2436,7 @@ mod tests {
     #[tokio::test]
     async fn worktree_run_reports_its_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("f.txt"), "x").unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@t"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "init"],
-        ] {
-            git(&repo, args);
-        }
+        let repo = repo(dir.path());
         let r = runner(dir.path(), 4, None);
         let mut q = req("hello", &repo);
         q.worktree = true;
@@ -2256,5 +2461,735 @@ mod tests {
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout);
         assert!(!list.contains("locked"), "the ended run's worktree is unlocked: {list}");
+    }
+
+    /// A spend of `cost_usd` dollars, as the child's provider reports it.
+    fn dollars(cost_usd: f64) -> ChildEvent {
+        ChildEvent::Usage {
+            tokens: 0,
+            cache_read: 0,
+            cost_usd,
+        }
+    }
+
+    fn cost_limit(max: f64) -> Limits {
+        Limits {
+            max_cost_usd: Some(max),
+            ..Limits::NONE
+        }
+    }
+
+    /// A git repository at `dir/repo` with one commit.
+    fn repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("f.txt"), "x").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "init"],
+        ] {
+            git(&repo, args);
+        }
+        repo
+    }
+
+    #[test]
+    fn the_runs_are_kept_under_the_agent_dir() {
+        assert_eq!(
+            runs_dir(Path::new("/home/me/agent")),
+            PathBuf::from("/home/me/agent/subagents/runs")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dollars_of_all_live_runs_are_committed_to_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        for cost in [1.0, 0.25] {
+            let id = r.launch_with(req("ask", dir.path()), cost_limit(cost)).unwrap();
+            assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        }
+        assert_eq!(commitments.get().cost_usd, 1.25);
+    }
+
+    /// A run that spent $2.00: half of $4.00 is no reason for a notice, 80 % of $2.50 is, and $2.00 is all of it.
+    #[tokio::test]
+    async fn a_cost_allocation_warns_at_80_percent_and_stops_the_run_at_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_spent(&r, &id, 7).await;
+        r.registry().apply(&id, &dollars(2.0)).unwrap();
+        let half = Limits {
+            max_tokens: Some(100),
+            ..cost_limit(4.0)
+        };
+        r.set_allocation(&id, half).await.unwrap();
+        assert_eq!(status(&r, &id), RunStatus::Running);
+        let left = Limits {
+            max_tokens: Some(93),
+            ..cost_limit(2.0)
+        };
+        assert_eq!(r.child_budget(&id).unwrap(), left, "what a next child could spend");
+
+        r.set_allocation(&id, cost_limit(2.5)).await.unwrap();
+        until_child_lines(&r, &id, "notice_seen", 1).await;
+        // The child reads its commands in order, so a notice at half of $4.00 would be the first here.
+        assert_eq!(
+            child_lines(&r, &id, "notice_seen")[0]["message"],
+            "budget: cost $2.00/$2.50 (80%) of your allocation; the run stops at 100%"
+        );
+        assert_eq!(status(&r, &id), RunStatus::Running);
+
+        r.set_allocation(&id, cost_limit(2.0)).await.unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!(
+            (seg.status, seg.text.as_str()),
+            (
+                RunStatus::Failed,
+                "budget: cost $2.00/$2.00 reached the allocation; reply after a top-up resumes it"
+            )
+        );
+    }
+
+    /// A reply without a top-up starts no child: the run stays finished with its last result, and a reply after the top-up
+    /// resumes it.
+    #[tokio::test]
+    async fn a_reply_to_a_run_out_of_budget_is_refused_until_it_is_topped_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let tokens = |max| Limits {
+            max_tokens: Some(max),
+            ..Limits::NONE
+        };
+        let id = r.launch_with(req("hello", dir.path()), tokens(5)).unwrap();
+        let spent = wait(&r, &id).await;
+        assert_eq!(
+            (spent.status, spent.text.as_str()),
+            (
+                RunStatus::Failed,
+                "budget: tokens 10/5 reached the allocation; reply after a top-up resumes it"
+            )
+        );
+        let err = r.reply(&id, "again").await.unwrap_err().to_string();
+        assert!(err.contains("has no tokens left in its allocation; top it up"), "{err}");
+        assert_eq!(wait(&r, &id).await, spent, "the result it had");
+        assert_eq!(status(&r, &id), RunStatus::Failed);
+        r.set_allocation(&id, tokens(1000)).await.unwrap();
+        tokio::time::timeout(LONG, r.reply(&id, "again"))
+            .await
+            .expect("the refused reply gave its slot back")
+            .unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: again");
+    }
+
+    #[tokio::test]
+    async fn a_reply_dropped_while_it_waits_for_a_slot_leaves_the_run_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let asking = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &asking).await.status, RunStatus::Waiting);
+        let working = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &working, RunStatus::Running).await;
+        let (r2, id) = (Arc::clone(&r), asking.clone());
+        let replying = tokio::spawn(async move { r2.reply(&id, "left").await });
+        until_status(&r, &asking, RunStatus::Queued).await;
+        replying.abort();
+        assert!(replying.await.unwrap_err().is_cancelled());
+        assert_eq!(status(&r, &asking), RunStatus::Waiting);
+        r.stop(&working).await.unwrap();
+        r.reply(&asking, "right").await.unwrap();
+        assert_eq!(wait(&r, &asking).await.text, "done: right");
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_an_interrupted_run_goes_to_the_child_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        r.interrupt(&id).await.unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Interrupted);
+        let child = r.registry().get(&id).unwrap().pid;
+        assert!(child.is_some());
+        r.reply(&id, "more").await.unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: more");
+        assert_eq!(r.registry().get(&id).unwrap().pid, child, "no second child was started");
+    }
+
+    #[tokio::test]
+    async fn a_steer_to_a_queued_run_says_that_it_has_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let first = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &first, RunStatus::Running).await;
+        let second = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(
+            r.steer(&second, "x").await.unwrap_err().to_string(),
+            format!(
+                "child: run {second} is queued: it waits for a free active-run slot and has not started, so it takes no \
+                 steer yet"
+            )
+        );
+        r.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_before_its_time_limit_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, Some(Duration::from_hours(1)));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!((seg.status, seg.text.as_str()), (RunStatus::Done, "done: hello"));
+    }
+
+    /// The guard is what serves the child (its MCP broker): it must live as long as the child works.
+    #[tokio::test]
+    async fn child_hook_guard_is_kept_while_the_child_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let r = Runner::with_timeout(
+            settings(4),
+            vec![],
+            dir.path().join("runs"),
+            dir.path().to_path_buf(),
+            0,
+            None,
+            None,
+            Some(drop_counting_hook(&drops)),
+        );
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_spent(&r, &id, 7).await;
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the child is working");
+        r.stop(&id).await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a child of the top level is told about its level, under a depth limit of `max_depth`.
+    async fn told_at_limit(max_depth: u32) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = req("level", dir.path());
+        q.agent = Some("lead".into());
+        let lead = AgentDef {
+            name: "lead".into(),
+            prompt: "You lead.".into(),
+            ..AgentDef::default()
+        };
+        let limited = Settings {
+            max_depth,
+            ..settings(4)
+        };
+        let runs = dir.path().join("runs");
+        let r = Runner::new(limited, vec![lead], runs, dir.path().to_path_buf(), 0, None);
+        let id = r.launch(q).unwrap();
+        wait(&r, &id).await.text
+    }
+
+    #[tokio::test]
+    async fn a_child_runs_one_level_down_and_is_told_when_that_is_the_limit() {
+        let at_limit = told_at_limit(1).await;
+        assert!(at_limit.starts_with("depth 1: "), "{at_limit}");
+        assert!(
+            at_limit.contains("You lead.\n\nYou cannot start subagents: this run is at the depth limit 1"),
+            "{at_limit}"
+        );
+        let below = told_at_limit(2).await;
+        assert!(below.starts_with("depth 1: "), "{below}");
+        assert!(below.ends_with("You lead."), "{below}");
+    }
+
+    /// A reply can revive a run before the exit of its old child is read: that exit is not the new child's.
+    #[tokio::test]
+    async fn the_exit_of_a_replaced_child_does_not_end_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let id = r
+            .registry()
+            .add(None, "delegate", "t", 1, dir.path().into(), None, None, false)
+            .unwrap()
+            .id;
+        let start = || {
+            let program = fake_program("rpc");
+            let session = dir.path().join("session.jsonl");
+            command_for(&program, &agents::delegate(), None, None, dir.path(), vec![], &session).unwrap()
+        };
+        let (old, _) = Child::spawn(start(), None).await.unwrap();
+        let (new, _new_events) = Child::spawn(start(), None).await.unwrap();
+        let run = Arc::new(Run {
+            def: agents::delegate(),
+            model: None,
+            thinking: None,
+            live: Mutex::new(Live {
+                child: Some(Arc::new(new)),
+                ..Live::default()
+            }),
+            segment: watch::channel(None).0,
+            stopped: watch::channel(false).0,
+        });
+        r.registry().set_status(&id, RunStatus::Running).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(ChildEvent::Exited {
+            code: Some(0),
+            stderr_tail: String::new(),
+        })
+        .unwrap();
+        tokio::time::timeout(LONG, r.pump(&run, &id, FIRST, Arc::new(old), rx))
+            .await
+            .unwrap();
+        assert_eq!(status(&r, &id), RunStatus::Running);
+        assert_eq!(*run.segment.borrow(), None, "nobody is told that the run ended");
+    }
+
+    #[tokio::test]
+    async fn a_revived_worktree_run_goes_on_in_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let id = r.launch(q).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        let worktree = r.registry().get(&id).unwrap().worktree.unwrap();
+        r.reply(&id, "more").await.unwrap();
+        assert_eq!(
+            wait(&r, &id).await.text,
+            format!(
+                "done: more\n\nworktree {} (branch subagent/{id}): 0 commits, 0 changed files",
+                worktree.path.display()
+            )
+        );
+    }
+
+    /// A run that was cut while it was queued has no worktree yet: the reply that starts it makes the one it asked for.
+    #[tokio::test]
+    async fn a_worktree_run_that_never_started_gets_its_worktree_when_a_reply_starts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 1, None);
+        let working = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &working, RunStatus::Running).await;
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let queued = r.launch(q).unwrap();
+        r.stop_all().await;
+        assert_eq!(status(&r, &queued), RunStatus::Interrupted);
+        r.reply(&queued, "more").await.unwrap();
+        let seg = wait(&r, &queued).await;
+        assert!(seg.text.starts_with("done: hello\n\nmore\n\nworktree "), "{}", seg.text);
+        let worktree = r.registry().get(&queued).unwrap().worktree.unwrap();
+        assert!(worktree.path.join("f.txt").is_file());
+    }
+
+    /// A runner whose children answer prompts but ignore an abort and a closed stdin, so ending one takes the whole stop
+    /// grace.
+    fn deaf_runner(dir: &Path, max_active_runs: usize) -> Arc<Runner> {
+        let settings = Settings {
+            child_command: fake_program("deaf"),
+            ..settings(max_active_runs)
+        };
+        let runs = dir.join("runs");
+        Runner::with_timeout(settings, vec![], runs, dir.to_path_buf(), 0, None, None, None)
+    }
+
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = deaf_runner(dir.path(), 4);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        // The agent drops an aborted tool call after 500 ms; a child that is slow to exit takes longer to stop.
+        let cut = tokio::time::timeout(Duration::from_millis(200), r.stop(&id)).await;
+        assert!(cut.is_err(), "the caller went away while the child was stopping");
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Stopped);
+        assert_eq!(status(&r, &id), RunStatus::Stopped);
+        tokio::time::timeout(LONG, r.stop_all())
+            .await
+            .expect("the engine's exit does not hang on the run");
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_of_a_revived_run_waits_for_its_new_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = deaf_runner(dir.path(), 4);
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        r.reply(&id, "slow").await.unwrap();
+        let pid = r.registry().get(&id).unwrap().pid.unwrap();
+        let (first, id2) = (Arc::clone(&r), id.clone());
+        let first = tokio::spawn(async move { first.stop(&id2).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        r.stop(&id).await.unwrap();
+        assert!(
+            !crate::platform::pid_alive(pid),
+            "the second stop returned while the child still ran"
+        );
+        first.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_the_child_never_answered_is_not_carried_into_the_revival() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = deaf_runner(dir.path(), 4);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        r.interrupt(&id).await.unwrap();
+        r.suspend(&id).await.unwrap();
+        r.reply(&id, "again").await.unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!((seg.status, seg.text.as_str()), (RunStatus::Done, "done: again"));
+    }
+
+    /// The default agent of a call is the `delegate` of the list: the host gave it `job` with its `bash`, and a file of the
+    /// user's may have replaced it. A call without a name got the vendored one.
+    #[tokio::test]
+    async fn a_launch_without_an_agent_runs_the_lists_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = AgentDef {
+            name: "delegate".into(),
+            tools: Some(vec!["read".into(), "bash".into(), "job".into()]),
+            ..AgentDef::default()
+        };
+        let r = Runner::new(
+            settings(4),
+            vec![own.clone()],
+            dir.path().join("runs"),
+            dir.path().into(),
+            0,
+            None,
+        );
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(r.run(&id).unwrap().def.tools, own.tools);
+        wait(&r, &id).await;
+    }
+
+    #[tokio::test]
+    async fn a_revived_worktree_run_works_in_its_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("engine")).unwrap();
+        std::fs::write(repo.join("engine/f.txt"), "x").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "init"],
+        ] {
+            git(&repo, args);
+        }
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("where", &repo.join("engine"));
+        q.worktree = true;
+        let id = r.launch(q).unwrap();
+        let folder = |text: &str| text.lines().next().unwrap_or_default().to_owned();
+        let first = folder(&wait(&r, &id).await.text);
+        assert!(Path::new(&first).ends_with("engine"), "{first}");
+        r.reply(&id, "where").await.unwrap();
+        assert_eq!(folder(&wait(&r, &id).await.text), first);
+    }
+
+    /// The record still ended in the report of the work before, so the next start delivered that as the answer to the reply.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_dies_during_a_revival_leaves_an_interrupted_run_and_no_old_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        r.set_session(Some("s1"));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        wait(&r, &id).await;
+        r.reply(&id, "slow").await.unwrap();
+        r.registry().expect_delivery(std::slice::from_ref(&id), "job-1");
+        orphan_all_runs(&dir.path().join("runs"));
+        let later = runner(dir.path(), 4, None);
+        later.set_session(Some("s1"));
+        assert_eq!(status(&later, &id), RunStatus::Interrupted);
+        assert!(later.registry().undelivered("s1").is_empty(), "nothing old to deliver");
+        r.stop(&id).await.unwrap();
+    }
+
+    /// The first end of an adopted run is the failure of its revival, which told nobody that nothing is left to stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exit_after_a_failed_revival_of_an_adopted_run_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        until_session_file(&r, &id).await;
+        orphan_all_runs(&dir.path().join("runs"));
+        let broken = Settings {
+            child_command: vec!["/nonexistent/spidair".into()],
+            ..settings(4)
+        };
+        let later = Runner::new(broken, vec![], dir.path().join("runs"), dir.path().into(), 0, None);
+        later.reply(&id, "go on").await.unwrap_err();
+        tokio::time::timeout(Duration::from_secs(5), later.stop_all())
+            .await
+            .expect("the exit returns");
+        r.stop(&id).await.unwrap();
+    }
+
+    /// Waits until the child has written its session file, from which a run is revived.
+    #[cfg(unix)]
+    async fn until_session_file(r: &Runner, id: &str) {
+        let session = r.registry().session_path(id);
+        let written = async {
+            while !session.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(LONG, written).await.unwrap();
+    }
+
+    async fn reply_to(r: Arc<Runner>, id: RunId, text: &'static str) -> Result<()> {
+        r.reply(&id, text).await
+    }
+
+    /// A child's setup that takes its time.
+    async fn slow_setup() -> ChildSetup {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ChildSetup::default()
+    }
+
+    #[tokio::test]
+    async fn a_reply_dropped_while_it_revives_leaves_the_run_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow: ChildHook = Arc::new(|_: &AgentDef| -> BoxFuture<'static, ChildSetup> { Box::pin(slow_setup()) });
+        let runs = dir.path().join("runs");
+        let r = Runner::with_timeout(
+            settings(4),
+            vec![],
+            runs,
+            dir.path().to_path_buf(),
+            0,
+            None,
+            None,
+            Some(slow),
+        );
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        let end = wait(&r, &id).await;
+        let cut = tokio::time::timeout(Duration::from_millis(100), r.reply(&id, "again")).await;
+        assert!(cut.is_err(), "the reply was cut while its child was set up");
+        assert_eq!(wait(&r, &id).await, end, "the finished run is as it was");
+        assert_eq!(status(&r, &id), RunStatus::Done);
+        r.reply(&id, "once more").await.unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: once more", "and can be revived again");
+    }
+
+    #[tokio::test]
+    async fn a_revived_runs_worktree_is_locked_while_it_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "-qm", "init", "--allow-empty"],
+        ] {
+            git(&repo, args);
+        }
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let id = r.launch(q).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        let path = r.registry().get(&id).unwrap().worktree.unwrap().path;
+        r.reply(&id, "slow").await.unwrap();
+        // Another session of the repository starts now and prunes: the worktree is clean, and idle for longer than 0 days.
+        let later = std::time::SystemTime::now() + Duration::from_hours(48);
+        let report = crate::prune::prune(&repo, 1, later);
+        assert!(path.is_dir(), "the working run's worktree was removed: {report:?}");
+        r.stop(&id).await.unwrap();
+        let report = crate::prune::prune(&repo, 1, later);
+        assert!(!path.is_dir(), "the ended run's worktree is unlocked again: {report:?}");
+    }
+
+    #[tokio::test]
+    async fn an_exit_after_a_failed_restart_does_not_hang_on_the_killed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        assert_eq!(r.kill_children(), 1);
+        // The hand-over failed, so this engine goes on and quits later.
+        tokio::time::timeout(LONG, r.stop_all())
+            .await
+            .expect("the killed runs have ended");
+    }
+
+    #[tokio::test]
+    async fn two_replies_that_wait_for_a_slot_do_not_both_prompt_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let a = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &a).await.status, RunStatus::Waiting);
+        let b = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &b, RunStatus::Running).await;
+        let reply = |text: &'static str| tokio::spawn(reply_to(Arc::clone(&r), a.clone(), text));
+        let first = reply("slow");
+        until_status(&r, &a, RunStatus::Queued).await;
+        let second = reply("the other answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.stop(&b).await.unwrap();
+        for replied in [first, second] {
+            tokio::time::timeout(LONG, replied)
+                .await
+                .expect("both replies are taken")
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            wait(&r, &a).await.text,
+            "steered: the other answer",
+            "the second reply steers the working run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_answered_while_the_run_works_is_not_asked_again_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("ask and work on", dir.path())).unwrap();
+        let mut rx = r.registry().subscribe();
+        let asked = rx.wait_for(|_| r.registry().get(&id).unwrap().question.is_some());
+        tokio::time::timeout(LONG, asked).await.unwrap().unwrap();
+        r.reply(&id, "the left one").await.unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!(
+            (seg.status, seg.text.as_str()),
+            (RunStatus::Done, "steered: the left one")
+        );
+    }
+
+    /// One command of the storm below, chosen by `n`, on run `id`.
+    async fn command(r: &Arc<Runner>, id: &str, n: u64) {
+        let _ = match n % 7 {
+            0 => r.stop(id).await,
+            1 => r.suspend(id).await,
+            2 => r.interrupt(id).await,
+            3 => r.steer(id, "left").await,
+            4 => r.reply(id, "slow").await,
+            5 => r.reply(id, "ask").await,
+            _ => r.reply(id, "hello").await,
+        };
+    }
+
+    /// Run `id` has ended in the registry and for its waiters, and its child is gone.
+    async fn assert_ended(r: &Runner, id: &str, round: u64) {
+        let node = r.registry().get(id).unwrap();
+        let segment = tokio::time::timeout(LONG, r.wait(id)).await;
+        assert!(segment.is_ok(), "round {round}: {id} is wedged as {:?}", node.status);
+        assert!(
+            !matches!(node.status, RunStatus::Running | RunStatus::Queued),
+            "round {round}: {id} still shows {:?}",
+            node.status
+        );
+        #[cfg(unix)]
+        if let Some(pid) = node.pid {
+            assert!(
+                !crate::platform::pid_alive(pid),
+                "round {round}: the child of {id} still runs"
+            );
+        }
+    }
+
+    /// Commands on the same runs from many callers at once, a third of them dropped halfway (as an aborted tool call is):
+    /// whatever the order, no run is left wedged. The exit ends every run and returns, every active-run slot is free again
+    /// and no child process is left. `SPIDAIR_STORM_ROUNDS` runs more rounds than the gate does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_storm_of_commands_wedges_no_run() {
+        let rounds = std::env::var("SPIDAIR_STORM_ROUNDS").ok().and_then(|n| n.parse().ok());
+        for round in 0..rounds.unwrap_or(3_u64) {
+            storm_round(round).await;
+        }
+    }
+
+    async fn storm_round(round: u64) {
+        const SLOTS: usize = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), SLOTS, None);
+        let ids: Vec<RunId> = ["slow", "ask", "hello"]
+            .iter()
+            .map(|task| r.launch(req(task, dir.path())).unwrap())
+            .collect();
+        // A linear congruential generator: the same commands in the same round, in whatever order they land.
+        let mut seed = round.wrapping_mul(7919) + 1;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let mut storm = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let (n, delay, cut) = (next(), next() % 400, next() % 3 == 0);
+            let id = ids[usize::try_from(next()).unwrap() % ids.len()].clone();
+            // A dropped caller is one that waits a few milliseconds at most.
+            let patience = if cut { Duration::from_millis(n % 20) } else { LONG * 2 };
+            let r = Arc::clone(&r);
+            storm.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let _ = tokio::time::timeout(patience, command(&r, &id, n)).await;
+            });
+        }
+        // Replies may still wait for a slot that a working run holds: the exit below lets them go.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let exit = tokio::time::timeout(LONG, r.stop_all()).await;
+        assert!(exit.is_ok(), "round {round}: the exit hangs");
+        storm.shutdown().await;
+        // A reply that took its slot during the exit revived its run: an engine that exits stops its agent first.
+        tokio::time::timeout(LONG, r.stop_all()).await.expect("the second exit");
+        for id in &ids {
+            assert_ended(&r, id, round).await;
+        }
+        for _ in 0..SLOTS {
+            let slot = tokio::time::timeout(LONG, r.budget().slot()).await;
+            slot.expect("every slot is free again").forget();
+        }
+    }
+
+    /// Whether git lists a locked worktree in `repo`.
+    fn any_worktree_locked(repo: &Path) -> bool {
+        let list = StdCommand::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&list.stdout).contains("\nlocked")
+    }
+
+    /// The revival locks the worktree before it finds that the budget starts no child: a lock left behind would keep the
+    /// worktree from being pruned.
+    #[tokio::test]
+    async fn a_failed_revival_leaves_the_worktree_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let spent = Limits {
+            max_tokens: Some(5),
+            ..Limits::NONE
+        };
+        let id = r.launch_with(q, spent).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Failed);
+        assert!(!any_worktree_locked(&repo));
+        r.reply(&id, "again").await.unwrap_err();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Failed, "its old end is back");
+        assert!(!any_worktree_locked(&repo));
     }
 }

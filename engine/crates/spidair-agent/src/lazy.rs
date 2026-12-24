@@ -43,7 +43,7 @@ pub(crate) fn declared(cfg: &AgentConfig) -> Vec<Arc<dyn Tool>> {
 }
 
 /// Loads the bundles that `text` names and returns the hidden message announcing the newly loaded tools, if any.
-pub(crate) fn on_prompt(cfg: &AgentConfig, text: &str) -> Option<Message> {
+fn on_prompt(cfg: &AgentConfig, text: &str) -> Option<Message> {
     let registry = cfg.lazy_tools.as_ref()?;
     // The notice says how to call the tools, so the registry must know the mode before it writes one: it learned it only
     // from declared_tools, which runs after this, so a first prompt that loaded bundles told a native model to call them
@@ -58,6 +58,22 @@ pub(crate) fn on_prompt(cfg: &AgentConfig, text: &str) -> Option<Message> {
         timestamp: ids::now_ms(),
         extra: Extra::new(),
     }))
+}
+
+/// `messages` as they join the conversation: each prompt that names dormant bundles loads them now and is followed by the
+/// announcement. Loaded when it is delivered, not when it is typed: the tools are declared in the request that has the prompt,
+/// where a resumed process finds the load in the file, and a queued prompt the user takes back loads nothing.
+pub(crate) fn announced(cfg: &AgentConfig, messages: Vec<Message>) -> Vec<Message> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let notice = match &message {
+            Message::User(user) => on_prompt(cfg, &user.content.text()),
+            _ => None,
+        };
+        out.push(message);
+        out.extend(notice);
+    }
+    out
 }
 
 /// The registry's declaration rule after a compaction: loaded tools are declared from the next request.

@@ -2,12 +2,13 @@
 //! [`App::run`](crate::app::App::run)'s `out` channel), [`UiRequest`] (what the host asks of the UI) and [`Handover`] (the hand-over to
 //! another build of the engine). The app re-exports them, so `crate::app::AppCommand` and its siblings stay.
 
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ratatui::text::Line;
-use serde_json::Value;
+use serde_json::{Value, json};
 use spidair_ask::AskRequest;
 use spidair_subagents::RunNode;
 use spidair_todo::TodoState;
@@ -21,11 +22,15 @@ use crate::footer::FooterData;
 use crate::panel::browser_feed::BrowserRequest;
 use crate::prompt_frame::icons::IconMode;
 use crate::settings::SaveKey;
+use crate::voice::VoiceCommand;
+use crate::voice::strip::SpeechEvent;
 use crate::widgets::{Level, Placement};
 
 /// What the app asks of the agent (or the host): read from the `out` channel of [`App::run`](crate::app::App::run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
+    /// The voice panel asks the host for the helper's state change, mute or stop (see [`VoiceCommand`]).
+    Voice(VoiceCommand),
     /// Enter while idle: start a run with this prompt.
     Prompt(String),
     /// Enter while the agent runs: steer it (delivered after the current tool calls).
@@ -38,8 +43,14 @@ pub enum AppCommand {
     /// The run an agent-requested restart continues with: the engine's message, not the operator's (so it is not the
     /// operator's input for away mode or for a running command).
     Continuation(String),
+    /// The messages a restart carried from the old engine's queues are in the agent's queues: start a run with the
+    /// next queued batch when no run is active (the host adds this after a restart; the app never sends it).
+    StartQueued,
     /// Esc while the agent runs.
     Abort,
+    /// Esc while the run's request waits for a usage window or a refusal, or while a resume after a usage limit is planned:
+    /// ends that wait only. When it has just ended by itself, nothing happens and the turn goes on.
+    EndWait,
     /// Ctrl+C twice or Ctrl+D on an empty editor; [`App::run`](crate::app::App::run) returns right after sending it.
     Quit,
     /// `/model`: switch to this model of the host's catalogue, as the rpc `set_model` does.
@@ -98,26 +109,16 @@ pub enum AppCommand {
         /// The text the operator typed.
         text: String,
     },
-    /// The Inbox tab's answer to question `id` (see [`crate::panel::side::inbox`]): the host records it and sends the
-    /// answer to the agent as the operator's message.
+    /// The Todo tab's answer to question `id` (its Needs you, see [`crate::panel::side::todo`]): the host records it and
+    /// sends the answer to the agent as the operator's message.
     AnswerQuestion {
         /// The question's inbox id.
         id: String,
         /// The option picked, or the text written.
         answer: String,
     },
-    /// The Inbox tab's `d`: the thread or question `id` is done.
+    /// The Todo tab's `d` on a question: the question `id` is dismissed.
     InboxDone(String),
-    /// The progress milestones `ids` were shown: they are seen.
-    InboxSeen(Vec<String>),
-    /// A reply the operator sent with the thread's chip: the host links `text` to the thread `thread` (its question and
-    /// earlier answer go with the message) and sends it as a prompt.
-    ReplyThread {
-        /// The thread's inbox id.
-        thread: String,
-        /// The text the operator typed.
-        text: String,
-    },
     /// `/reload`: reload keybindings, extensions, skills, prompts, themes and context files.
     Reload,
     /// `/restart [path]`: hand the session over to a rebuilt engine binary (the argument is the candidate; empty is
@@ -265,12 +266,52 @@ pub enum AppCommand {
     /// `/import-providers` panel: a step for the host (detect, read one harness, apply). The answer comes back as
     /// [`UiRequest::ImportProviders`].
     ImportProviders(crate::overlay::import::ImportRequest),
+    /// `/skills`: read the session's skills and the shop index, and send them back as [`UiRequest::SetSkills`]. The
+    /// panel asks as it opens.
+    SkillsData,
+    /// `/skills`: set one skill's switch, this session or the default. The answer is [`UiRequest::SetSkills`].
+    SkillsSet {
+        /// The skill's name.
+        name: String,
+        /// Which switch.
+        scope: crate::overlay::skills::SkillScope,
+        /// The new state.
+        on: bool,
+    },
+    /// `/skills` shop: fetch the index again from its sources (on a thread). The answer is [`UiRequest::SetSkills`].
+    SkillsRefresh,
+    /// `/skills` shop: install the index entry with this id into the user skills folder. The answer is
+    /// [`UiRequest::SetSkills`].
+    SkillsInstall {
+        /// The entry's id (`owner/repo#folder`).
+        id: String,
+    },
+    /// `/mcp`: read the configured servers, their state, tools and last error, and send them back as
+    /// [`UiRequest::SetMcp`]. The panel asks as it opens.
+    McpData,
+    /// `/mcp`, `e` on a server: turn it on or off for this session and in `mcp.json` (the host writes the flag). The
+    /// answer is [`UiRequest::SetMcp`].
+    McpSetEnabled {
+        /// The server's name in `mcp.json`.
+        server: String,
+        /// `true` turns it on, `false` off.
+        enabled: bool,
+    },
+    /// `/mcp`, `r` on a server: end its connection and list its tools again. The answer is [`UiRequest::SetMcp`].
+    McpReconnect(String),
+    /// `/mcp`, `l` on an HTTP server: confirm, then sign in in the browser and load its tools. The answer is
+    /// [`UiRequest::SetMcp`].
+    McpSignIn(String),
 }
 
 /// Extension UI calls (Pi's `ctx.ui`), sent to the app on the `ui` channel of [`App::run`](crate::app::App::run). Dialogs queue and show
 /// one at a time in place of the editor; their answer goes back on `reply` (`None`/`false` when cancelled).
 #[derive(Debug)]
 pub enum UiRequest {
+    /// A voice event from the helper (or the speech runtime): the panel shows it (see [`SpeechEvent`]).
+    Voice(SpeechEvent),
+    /// Whether voice is configured (both endpoints set): the round button shows at the prompt's end even with voice off.
+    VoiceConfigured(bool),
     /// A prompt-cache bust (the warning of cache-control): a warning notice that fades, and a warning line in the
     /// transcript that stays until it scrolls away, so the cost is not missed.
     CacheBust {
@@ -296,6 +337,13 @@ pub enum UiRequest {
     ApproveExpired {
         /// The approval that timed out (see [`ApprovalId`]).
         id: ApprovalId,
+    },
+    /// The `open_view` tool (VM-67): shows the side view `name` names. The reply is the text the model reads.
+    OpenView {
+        /// The view name the model gave.
+        name: String,
+        /// The answer: what was opened, or the names of the views when the name is unknown.
+        reply: oneshot::Sender<String>,
     },
     /// `ui.select(title, items)`: the index of the chosen item.
     Select {
@@ -381,8 +429,8 @@ pub enum UiRequest {
     /// The agent's runs (the subagent registry's snapshot) for the Agents view of the side panel. An empty list is an
     /// empty Agents view: the column is drawn only while some view has something to show.
     SetRuns(Vec<RunNode>),
-    /// The session's inbox items (see `spidair_session::InboxItem`) for the Inbox view of the side panel: a snapshot,
-    /// sent after the session changed.
+    /// The session's inbox items (see `spidair_session::InboxItem`) for the Todo tab's Needs you: a snapshot, sent after
+    /// the session changed.
     SetInbox(Vec<spidair_session::InboxItem>),
     /// `ui.setStatus(key, text)`: an item of the footer's second line; `None` removes it.
     SetStatus {
@@ -414,6 +462,11 @@ pub enum UiRequest {
     SetRecent(Box<Recent>),
     /// The `/resume` panel's data: this folder's sessions, the machine's, and sesync's (`None` when it is absent).
     SetResume(Box<crate::overlay::resume::ResumeData>),
+    /// The `/skills` panel's data: the session's skills, the shop index, and a note from the last change.
+    SetSkills(Box<crate::overlay::skills::SkillsData>),
+    /// The `/mcp` panel's rows: every configured server with its state, tools and last error, and the notice of the
+    /// host's last action.
+    SetMcp(Box<crate::overlay::mcp::McpData>),
     /// The answer to the `/resume` panel's delete: `Ok` removed the session, `Err` says why it is still there.
     ResumeDeleted {
         /// The transcript the delete was asked about (the row it removes).
@@ -456,6 +509,9 @@ pub enum UiRequest {
     /// Replaces the transcript with these events (a new or resumed session, a tree navigation); the events are shown
     /// as a live run would have shown them.
     ReplaceTranscript(Vec<AgentEvent>),
+    /// The program the Jobs tab's shell starts with, found after the start (the detection looks through PATH, which can name a
+    /// network drive).
+    SetJobsShell(String),
     /// The run moved to another folder (see `Controls::enter_folder`): the Files, Notes and Git tabs follow `cwd`, and
     /// the pasted blocks are saved to `attachments`, the new session directory's attachments folder.
     SetFolder {
@@ -467,7 +523,10 @@ pub enum UiRequest {
     /// Appends the events of a session's history to the transcript (see [`App::load_history`](crate::app::App::load_history)): a resume reads its file
     /// in chunks, so the screen fills in and draws while the rest is still being read.
     AppendHistory(Vec<AgentEvent>),
-    /// Puts `text` in the editor when the editor is empty (Pi's editor text after a tree navigation).
+    /// The history of the session before what [`UiRequest::AppendHistory`] gave: the transcript reads it when the view
+    /// scrolls up to it or searches (see [`OlderHistory`](crate::transcript::OlderHistory)). Sent after that history.
+    OlderHistory(Box<dyn crate::transcript::OlderHistory>),
+    /// Puts `text` in the editor (Pi's editor text after a tree navigation), ahead of what was typed since.
     PrefillEditor(String),
     /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
     Dequeued(Vec<String>),
@@ -492,7 +551,25 @@ pub enum UiRequest {
 
 /// The environment variable that carries the prompt's draft across a hand-over: the new build starts with its prompt holding
 /// that text (see [`Handover::with_draft`]).
-pub(super) const RESTART_DRAFT_ENV: &str = "SPIDAIR_RESTART_DRAFT";
+pub const RESTART_DRAFT_ENV: &str = "SPIDAIR_RESTART_DRAFT";
+
+/// The environment variable the Windows launcher gives its engine: the hand-over file. An engine that hands over writes
+/// its restart there and exits with [`HANDOVER_EXIT_CODE`]. The engine takes it out of its own environment at start (see
+/// `spidair_proctree::take_env`), so its children never see it; an older build ignores it and runs as a plain engine.
+pub const LAUNCHER_HANDOVER_ENV: &str = "SPIDAIR_LAUNCHER_HANDOVER";
+
+/// The file an engine creates once it is up as a launcher's restart candidate (its session is open and its UI starts).
+/// The launcher starts the previous build when the candidate exits non-zero before this file exists.
+#[must_use]
+pub fn ready_marker(handover: &Path) -> PathBuf {
+    let mut name = handover.as_os_str().to_owned();
+    name.push(".ready");
+    PathBuf::from(name)
+}
+
+/// The exit code of an engine that hands over on Windows: the launcher that started it (see the spidair crate's launcher)
+/// starts the candidate that the hand-over file names, and no other exit of the engine uses this code.
+pub const HANDOVER_EXIT_CODE: u8 = 75;
 
 /// The engine's hand-over to another build of itself: what to run, and the environment it starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,6 +581,9 @@ pub struct Handover {
     /// Variables set or removed (`None`) in its environment; everything else is inherited, the MALLOC_* tuning
     /// included.
     pub env: Vec<(OsString, Option<OsString>)>,
+    /// Windows: the launcher's hand-over file (see [`Handover::save`]). The hand-over is written there and the engine
+    /// exits, instead of starting the program; `None` when the engine has no launcher.
+    pub launcher_file: Option<PathBuf>,
 }
 
 impl Handover {
@@ -516,6 +596,73 @@ impl Handover {
         self.env.push((OsString::from(RESTART_DRAFT_ENV), value));
         self
     }
+    /// Writes the hand-over to `path` as JSON, for the Windows launcher to start the candidate from. A value that is not
+    /// Unicode cannot be written (the JSON holds text): the error names it, and nothing is written.
+    ///
+    /// # Errors
+    /// A value is not Unicode, or the file cannot be written.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let program = text_of(self.program.as_os_str(), "the program")?;
+        let args = self
+            .args
+            .iter()
+            .map(|arg| text_of(arg, "an argument").map(str::to_owned))
+            .collect::<io::Result<Vec<String>>>()?;
+        let env = self
+            .env
+            .iter()
+            .map(|(key, value)| {
+                let value = value
+                    .as_deref()
+                    .map(|value| text_of(value, "a variable's value").map(str::to_owned))
+                    .transpose()?;
+                Ok(json!([text_of(key, "a variable's name")?, value]))
+            })
+            .collect::<io::Result<Vec<Value>>>()?;
+        std::fs::write(path, json!({"program": program, "args": args, "env": env}).to_string())
+    }
+
+    /// Reads a hand-over that [`Handover::save`] wrote.
+    ///
+    /// # Errors
+    /// The file cannot be read, or it is not a hand-over file.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("the hand-over file: {what}"));
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(path)?).map_err(|e| invalid(&e.to_string()))?;
+        let program = value["program"].as_str().ok_or_else(|| invalid("no program"))?;
+        let args = value["args"]
+            .as_array()
+            .ok_or_else(|| invalid("no args"))?
+            .iter()
+            .map(|arg| {
+                arg.as_str()
+                    .map(OsString::from)
+                    .ok_or_else(|| invalid("an argument is not text"))
+            })
+            .collect::<io::Result<Vec<OsString>>>()?;
+        let env = value["env"]
+            .as_array()
+            .ok_or_else(|| invalid("no env"))?
+            .iter()
+            .map(|entry| {
+                let key = entry[0].as_str().ok_or_else(|| invalid("a variable has no name"))?;
+                let value = match &entry[1] {
+                    Value::Null => None,
+                    Value::String(value) => Some(OsString::from(value)),
+                    _ => return Err(invalid("a variable's value is not text")),
+                };
+                Ok((OsString::from(key), value))
+            })
+            .collect::<io::Result<Vec<(OsString, Option<OsString>)>>>()?;
+        Ok(Self {
+            program: PathBuf::from(program),
+            args,
+            env,
+            launcher_file: None,
+        })
+    }
+
     /// The command that starts the candidate.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
@@ -527,5 +674,50 @@ impl Handover {
             };
         }
         command
+    }
+}
+
+/// The text of an OS string for the hand-over file.
+fn text_of<'a>(value: &'a OsStr, what: &str) -> io::Result<&'a str> {
+    value.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the hand-over cannot be saved: {what} is not Unicode"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_over_file_round_trips_and_refuses_text_that_is_not_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("handover.json");
+        let handover = Handover {
+            program: PathBuf::from("versions/0.2.12/spidair.exe"),
+            args: vec![OsString::from("--session"), OsString::from("s.jsonl")],
+            env: vec![
+                (OsString::from("SPIDAIR_RESTART_REASON"), None),
+                (OsString::from("SPIDAIR_RESTART_TO"), Some(OsString::from("abc123"))),
+            ],
+            launcher_file: None,
+        };
+        handover.save(&file).unwrap();
+        assert_eq!(Handover::load(&file).unwrap(), handover);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let not_text = Handover {
+                program: PathBuf::from("spidair"),
+                args: vec![OsString::from_vec(vec![0xff])],
+                env: Vec::new(),
+                launcher_file: None,
+            };
+            let error = not_text.save(&file).unwrap_err();
+            assert!(error.to_string().contains("an argument is not Unicode"), "{error}");
+        }
     }
 }

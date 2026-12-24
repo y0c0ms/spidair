@@ -18,10 +18,10 @@ pub struct UserEntry {
 }
 
 impl Session {
-    /// The user messages of the active branch, most recent first.
+    /// The user messages of the active branch, most recent first. The answers and the tool output between them are not read.
     pub fn user_messages(&self) -> Result<Vec<UserEntry>> {
         let mut out: Vec<UserEntry> = self
-            .path_entries()?
+            .path_outline(&[])?
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Message(MessageEntry {
@@ -50,9 +50,11 @@ impl Session {
         else {
             return Err(Error::Session(format!("entry {id} is not a user message")));
         };
-        match parent_id {
-            Some(parent) => self.branch(&parent)?,
-            None => self.leaf = None,
+        if let Some(parent) = parent_id {
+            self.branch(&parent)?;
+        } else {
+            self.save_unsaved()?;
+            self.leaf = None;
         }
         Ok(user.content.text())
     }
@@ -66,6 +68,15 @@ mod tests {
 
     fn text_of(session: &Session) -> Vec<String> {
         session.user_messages().unwrap().into_iter().map(|u| u.text).collect()
+    }
+
+    #[test]
+    fn the_list_reads_the_user_messages_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _) = chat(dir.path());
+        let before = crate::entries_loaded_on_this_thread();
+        assert_eq!(text_of(&session), ["two", "one"]);
+        assert_eq!(crate::entries_loaded_on_this_thread() - before, 2, "not the answers");
     }
 
     /// user "one", assistant "reply", user "two", assistant "reply two": the branch of the leaf.

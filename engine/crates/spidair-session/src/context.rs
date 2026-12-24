@@ -7,9 +7,10 @@ use serde_json::{Map, Value};
 use spidair_types::ids::parse_iso_timestamp;
 use spidair_types::{
     BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, Extra, Message, SystemMessage, UserContent,
+    replace_block,
 };
 
-use crate::entry::Entry;
+use crate::entry::{Entry, RepairEntry};
 
 /// The model of the active path: the last model change or assistant message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -32,6 +33,16 @@ pub struct Context {
     pub thinking_level: Option<String>,
     /// Model of the active path, when one was used.
     pub model: Option<ModelRef>,
+}
+
+/// What the active path of a session did after its last assistant message: whether the request effort that message was sent
+/// with still holds for the next request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AfterReply {
+    /// A compaction rewrote the conversation: nothing of it is cached.
+    pub compacted: bool,
+    /// The thinking level was changed: the next request sends the new one.
+    pub level_changed: bool,
 }
 
 /// Unix ms of an ISO entry timestamp (0 when it does not parse).
@@ -155,6 +166,16 @@ pub fn messages_of_path(path: &[Entry]) -> Vec<Message> {
 }
 
 pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
+    project_sourced(entries)
+        .into_iter()
+        .map(|(_, _, message)| message)
+        .collect()
+}
+
+/// The context of `entries`, each message with the id of its entry and its index among that entry's messages. A
+/// `context_edit` replaces the messages of its target, then a `repair` replaces the block it names in the target's
+/// message (the one a repaired request was built from: see `spidair_types::repair`).
+pub(crate) fn project_sourced<'a>(entries: &[&'a Entry]) -> Vec<(&'a str, usize, Message)> {
     let edits: HashMap<&str, Option<&Value>> = entries
         .iter()
         .filter_map(|e| match e {
@@ -162,16 +183,28 @@ pub(crate) fn project(entries: &[&Entry]) -> Vec<Message> {
             _ => None,
         })
         .collect();
+    let mut repairs: HashMap<&str, Vec<&RepairEntry>> = HashMap::new();
+    for entry in entries {
+        if let Entry::Repair(r) = entry {
+            repairs.entry(r.target_id.as_str()).or_default().push(r);
+        }
+    }
     let mut out = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
+    for (i, &entry) in entries.iter().enumerate() {
         if i > 0 && matches!(entry, Entry::Compaction(_)) {
             continue;
         }
-        let messages = entry_messages(entry);
-        match edits.get(entry.id()) {
-            Some(rep) => out.extend(apply_edit(messages, *rep)),
-            None => out.extend(messages),
+        let mut messages = entry_messages(entry);
+        if let Some(replacement) = edits.get(entry.id()) {
+            messages = apply_edit(messages, *replacement);
         }
+        if let (Some(list), Some(first)) = (repairs.get(entry.id()), messages.first_mut()) {
+            for repair in list {
+                replace_block(first, repair.block, repair.replacement.clone());
+            }
+        }
+        let id = entry.id();
+        out.extend(messages.into_iter().enumerate().map(|(at, message)| (id, at, message)));
     }
     out
 }

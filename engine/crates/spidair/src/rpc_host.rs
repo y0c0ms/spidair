@@ -72,6 +72,8 @@ pub(crate) struct RpcHost {
     cache: Mutex<CacheOptions>,
     /// The run's budget, which the `budget` command sets (see `wiring::BudgetLink::set_parent_left`); `None` refuses it.
     budget: Option<BudgetLink>,
+    /// Told that a new session took the place of the old one (see `rpc_mode`).
+    switched: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl RpcHost {
@@ -87,6 +89,7 @@ impl RpcHost {
                 cwd,
                 skills::current_root(env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &Arc::new(spidair_skills::Control::open(config.dir().path())),
             ),
             brief_root: Mutex::new(brief.then(|| cwd.to_path_buf())),
             brief_cwd: brief.then(|| cwd.to_path_buf()),
@@ -97,6 +100,7 @@ impl RpcHost {
             reads: AtomicU64::new(0),
             cache: Mutex::new(CacheOptions::default()),
             budget: None,
+            switched: None,
         }
     }
 
@@ -128,6 +132,12 @@ impl RpcHost {
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheOptions) -> Self {
         self.cache = Mutex::new(cache);
+        self
+    }
+
+    /// The same host, calling `switched` once a new session is in place.
+    pub(crate) fn with_session_switched(mut self, switched: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.switched = Some(switched);
         self
     }
 
@@ -203,6 +213,9 @@ impl spidair_rpc::Host for RpcHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone_from(&self.brief_cwd);
+            if let Some(switched) = &self.switched {
+                switched();
+            }
             Ok(ServeInfo {
                 session_id: identity.id,
                 session_file: identity.file,
@@ -249,7 +262,9 @@ impl spidair_rpc::Host for RpcHost {
     }
 
     fn reload_credentials(&self) -> std::result::Result<(), String> {
-        self.config.reload_auth().map_err(|e| e.to_string())
+        self.config.reload_auth().map_err(|e| e.to_string())?;
+        // The list of the last refresh has only the models the credentials of that time could use.
+        self.reread_models().map(|_| ())
     }
 
     fn set_long_retention(&self, long: bool) -> bool {
@@ -390,6 +405,21 @@ mod tests {
             requests.recv().await.expect("second request"),
             "POST /chat/completions HTTP/1.1"
         );
+    }
+
+    /// After any refresh of the catalogue, the models of a provider the user had just logged in to stayed out of the list.
+    #[tokio::test]
+    async fn a_login_brings_the_providers_models_also_after_a_refresh() {
+        let dir = agent_dir("http://127.0.0.1:1");
+        let config = config(&dir, &[]);
+        let host = host(&config, dir.path());
+        let listed = |provider: &str| host.available_models().iter().any(|m| m.provider == provider);
+        host.reread_models().expect("a refresh");
+        assert!(listed("anth") && !listed("oai"));
+        let auth = r#"{"oai": {"type": "api_key", "key": "sk-test"}}"#;
+        std::fs::write(dir.path().join("auth.json"), auth).expect("auth.json");
+        host.reload_credentials().expect("the credentials");
+        assert!(listed("anth") && listed("oai"));
     }
 
     #[tokio::test]

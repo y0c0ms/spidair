@@ -3,7 +3,7 @@
 //! temporary `auth.json` and a local server, and no test prints a token.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -268,6 +268,47 @@ async fn an_expired_login_is_refreshed_and_written_back() {
     let expires = entry["expires"].as_i64().expect("a whole number of milliseconds");
     assert!(expires > auth::now_ms(), "the new expiry is in the future");
     assert!(!dir.path().join("auth.json.lock").exists(), "the lock is released");
+}
+
+/// Esc while the token server answers: it has rotated the token, so the new one must reach the file all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_a_refresh_does_not_lose_the_rotated_login() {
+    let server = MockServer::start().await;
+    let dir = agent_dir(-60 * 1000, true);
+    let rotated = json!({"access_token": access(), "refresh_token": REFRESH_NEW, "expires_in": 3600});
+    let answer = ResponseTemplate::new(200)
+        .set_body_json(rotated)
+        .set_delay(Duration::from_millis(600));
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+    });
+    let asked = Instant::now();
+    let auth_file = dir.path().join("auth.json");
+    let url = format!("{}/oauth/token", server.uri());
+    let refused = auth::token(&reqwest::Client::new(), &url, &auth_file, &cancel).await;
+    assert!(matches!(refused, Err(SearchError::Cancelled)));
+    assert!(
+        asked.elapsed() < Duration::from_millis(550),
+        "the caller does not wait for it"
+    );
+    for _ in 0..100 {
+        if std::fs::read_to_string(&auth_file)
+            .expect("auth.json")
+            .contains(REFRESH_NEW)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the rotated refresh token is lost");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

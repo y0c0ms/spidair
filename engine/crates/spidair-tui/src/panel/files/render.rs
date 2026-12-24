@@ -1,4 +1,4 @@
-//! What the Files tab draws in its list and at its foot: the folder's rows, the menu of roots, the project's matches, or the
+//! What the Files tab draws in its list and at its foot: the folder's rows, the menu of roots, the matches of a search by name, or the
 //! lines of a contents search; the scrollbar column and the two hint rows. The bars above the list are drawn by
 //! [`super::bars`]. Helpers here: the field editor, the body's row layout, the marks' glyphs, the `…` cuts and the
 //! label a path is shown as.
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -249,7 +249,8 @@ fn git_letter(kind: ChangeKind) -> &'static str {
 }
 
 /// `text` cut from the left to at most `max` columns, with a leading `…` when cut: the end of the path (the file
-/// name) is what stays.
+/// name) is what stays. Only paths whose tail matters are cut this way; names, notices, status lines and snippets are
+/// cut on the right with [`fit_right`].
 pub(crate) fn fit_left(text: &str, max: usize) -> String {
     if UnicodeWidthStr::width(text) <= max {
         return text.to_owned();
@@ -271,6 +272,33 @@ pub(crate) fn fit_left(text: &str, max: usize) -> String {
             }
             let mut out = String::from("…");
             out.extend(tail.iter().rev().copied());
+            out
+        }
+    }
+}
+
+/// `text` cut on the right to at most `max` columns, with a trailing `…` when cut: the start of a name, notice, status
+/// line or snippet is what stays.
+pub(crate) fn fit_right(text: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max {
+        return text.to_owned();
+    }
+    match max {
+        0 => String::new(),
+        1 => "…".to_owned(),
+        _ => {
+            let keep = max - 1;
+            let mut used = 0;
+            let mut out = String::new();
+            for grapheme in text.graphemes(true) {
+                let width = UnicodeWidthStr::width(grapheme);
+                if used + width > keep {
+                    break;
+                }
+                used += width;
+                out.push_str(grapheme);
+            }
+            out.push('…');
             out
         }
     }
@@ -364,7 +392,7 @@ fn caret(buf: &mut Buffer, x: u16, y: u16, theme: &Theme) {
 
 /// Draws `text` centred in `area`, cut to its width: the state a list shows instead of rows.
 fn draw_notice(area: Rect, buf: &mut Buffer, theme: &Theme, text: &str, token: Token) {
-    let text = fit_left(&clean(text), usize::from(area.width));
+    let text = fit_right(&clean(text), usize::from(area.width));
     let width = cells(&text);
     let x = area.x + area.width.saturating_sub(width) / 2;
     buf.set_stringn(x, area.y + area.height / 2, &text, usize::from(width), theme.fg(token));
@@ -457,8 +485,14 @@ impl FilesView {
             return;
         }
         if self.rows.is_empty() {
-            let (text, token) = match &self.error {
+            let (text, token) = match &self.read_error {
                 Some(error) => (error.clone(), Token::Error),
+                // The rows are cleared when a folder is gone to: until its read answers, nothing says it is empty, and a
+                // read that takes a while says so.
+                // Short enough for the narrowest column.
+                None if self.does_not_answer() => ("no answer yet from this folder".to_owned(), Token::Warning),
+                None if self.reads_slowly() => ("reading the folder…".to_owned(), Token::Dim),
+                None if self.is_reading() => (String::new(), Token::Dim),
                 None => ("(empty folder)".to_owned(), Token::Dim),
             };
             draw_notice(area, buf, cx.theme, &text, token);
@@ -467,7 +501,7 @@ impl FilesView {
         }
         let window = self.window_for(self.rows.len());
         let width = if window.scrolled() {
-            area.width.saturating_sub(1)
+            area.width.saturating_sub(2)
         } else {
             area.width
         };
@@ -494,7 +528,7 @@ impl FilesView {
         }
         let window = self.window_for(menu.len());
         let width = if window.scrolled() {
-            area.width.saturating_sub(1)
+            area.width.saturating_sub(2)
         } else {
             area.width
         };
@@ -504,7 +538,15 @@ impl FilesView {
             };
             let y = area.y + u16::try_from(at - window.start).unwrap_or(0);
             let paint = select_paint(buf, Rect::new(area.x, y, area.width, 1), at == self.selected, cx.theme);
-            let label = format!("{} {}", chrome(chrome_of(target.kind), self.icons), target.label);
+            // The label is cut with `…` when it is wider than the menu, and the folder then has no room left.
+            let label = fit_right(
+                &format!(
+                    "{} {}",
+                    chrome(chrome_of(target.kind), self.icons),
+                    self.root_text(target)
+                ),
+                usize::from(width),
+            );
             buf.set_stringn(area.x, y, &label, usize::from(width), paint.base);
             let label_w = cells(&label) + 2;
             let room = usize::from(width.saturating_sub(label_w));
@@ -524,7 +566,7 @@ impl FilesView {
         }
     }
 
-    /// The project's matches: one row per path, its glyph, the path with the matched characters in the accent (the end
+    /// The matches of the name search: one row per path, its glyph, the path with the matched characters in the accent (the end
     /// of a long path stays), and the git letter of a change at the right edge.
     fn render_names(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         if area.height == 0 {
@@ -532,10 +574,16 @@ impl FilesView {
         }
         self.page = usize::from(area.height);
         if self.found.is_empty() {
-            let text = if self.index_busy {
-                "indexing the project…".to_owned()
+            let text = if self.names_busy() {
+                format!("searching {}…", self.scope_name())
+            } else if self.search_stopped {
+                "the search was stopped: r starts it again".to_owned()
             } else {
-                format!("no path matches \"{}\"", self.query.text.trim())
+                format!(
+                    "no path matches \"{}\" in {}",
+                    self.query.text.trim(),
+                    self.scope_name()
+                )
             };
             draw_notice(area, buf, cx.theme, &text, Token::Dim);
             self.window = walk::Window::of(0, self.page, 0);
@@ -543,7 +591,7 @@ impl FilesView {
         }
         let window = self.window_for(self.found.len());
         let width = if window.scrolled() {
-            area.width.saturating_sub(1)
+            area.width.saturating_sub(2)
         } else {
             area.width
         };
@@ -576,7 +624,10 @@ impl FilesView {
         };
         let glyph_token = if selected { Token::Accent } else { icons::token(kind) };
         buf.set_stringn(row.x, row.y, glyph, 1, base.patch(theme.fg(glyph_token)));
-        let change = self.changed.get(&entry.rel).and_then(|&index| self.changes.get(index));
+        let change = self
+            .change_key(&entry.rel)
+            .and_then(|key| self.changed.get(&key))
+            .and_then(|&index| self.changes.get(index));
         let reserve = if change.is_some() { 2 } else { 0 };
         let room = usize::from(row.width.saturating_sub(2 + reserve));
         draw_path(buf, (row.x + 2, row.y), room, &entry.rel, &found.hit, (base, theme));
@@ -603,7 +654,7 @@ impl FilesView {
         buf.set_stringn(
             area.x,
             area.y,
-            fit_left(&clean(&text), width),
+            fit_right(&clean(&text), width),
             width,
             cx.theme.fg(token),
         );
@@ -619,23 +670,41 @@ impl FilesView {
         }
         let window = walk::Window::following(self.hits.len(), self.page, self.hit_at, self.hit_scroll);
         self.hit_scroll = window.start;
+        // The text keeps a blank column before the scrollbar, as the list's rows do.
+        let text_w = if window.scrolled() {
+            list.width.saturating_sub(2)
+        } else {
+            list.width
+        };
         for at in window.range() {
             let Some(hit) = self.hits.get(at) else { continue };
             let y = list.y + u16::try_from((at - window.start) * 2).unwrap_or(0);
-            let base = if at == self.hit_at {
-                buf.set_style(Rect::new(list.x, y, list.width, 1), cx.theme.bg(Token::SelectedBg));
-                Style::new().fg(cx.theme.color(Token::Text))
-            } else {
-                Style::default()
-            };
+            // A hit is two rows, its `path:line` and its line, and the selection paints both.
+            let span = if y + 1 < list.bottom() { 2 } else { 1 };
+            let paint = select_paint(buf, Rect::new(list.x, y, list.width, span), at == self.hit_at, cx.theme);
             let label = clean(&format!("{}:{}", hit.path, hit.line));
-            buf.set_stringn(list.x, y, fit_left(&label, width), width, base);
-            if y + 1 < list.bottom() {
-                let indent = 2_u16.min(list.width);
-                let room = usize::from(list.width.saturating_sub(indent));
-                let text = fit_left(&clean(&hit.text), room);
-                buf.set_stringn(list.x + indent, y + 1, &text, room, cx.theme.fg(Token::Dim));
+            buf.set_stringn(
+                list.x,
+                y,
+                fit_left(&label, usize::from(text_w)),
+                usize::from(text_w),
+                paint.base,
+            );
+            if span == 2 {
+                let indent = 2_u16.min(text_w);
+                let room = usize::from(text_w.saturating_sub(indent));
+                let text = fit_right(&clean(&hit.text), room);
+                buf.set_stringn(
+                    list.x + indent,
+                    y + 1,
+                    &text,
+                    room,
+                    paint.base.patch(cx.theme.fg(Token::Dim)),
+                );
             }
+        }
+        if window.scrolled() {
+            draw_scrollbar(buf, list, window, cx.theme);
         }
     }
 
@@ -656,7 +725,7 @@ impl FilesView {
         };
         if live.is_some_and(search::Running::running) {
             let spin = spinner(cx.now, self.epoch, cx.low_motion);
-            return (format!("{spin} searching the project… {counts}"), Token::Dim);
+            return (format!("{spin} searching {}… {counts}", self.scope_name()), Token::Dim);
         }
         let text = if live.is_some_and(search::Running::capped) {
             format!("{counts} · stopped at {}", walk::thousands(search::MAX_HITS))
@@ -666,13 +735,43 @@ impl FilesView {
         (text, Token::Dim)
     }
 
+    /// The second hint row of the tree: the pin key that applies (`x` with the folder it unpins, or `+`), the moves of a
+    /// pinned root while the view is in one, and the keys that act on the list.
+    fn pin_hint(&self) -> String {
+        let pin = match self.unpins() {
+            Some(path) => format!("x unpins {}", crate::panel::side::files::roots::folder_name(&path)),
+            None => "+ or alt+p pins".to_owned(),
+        };
+        let moves = if self.lit_pin().is_some() {
+            " · alt+←/→ move the pin"
+        } else {
+            ""
+        };
+        format!("{pin}{moves} · . session · c changed · s sort · r reload")
+    }
+
     /// The two rows at the foot: the visible range (or the counts of a search) and the keys that matter in the state the
     /// tab is in.
     pub(crate) fn render_foot(&self, foot: [Rect; 2], buf: &mut Buffer, cx: &RenderCtx<'_>) {
-        let lines = if self.focus == Focus::Search {
+        let mut lines = if self.focus == Focus::Search {
             [
-                "typing searches the project · tab names or contents · ↑↓ results".to_owned(),
-                "enter opens · esc gives the keys back (the query stays)".to_owned(),
+                if self.showing() == Showing::Names {
+                    self.names_status(cx)
+                } else {
+                    format!(
+                        "typing searches {} and its subfolders · tab names or contents · ↑↓ results",
+                        self.scope_name()
+                    )
+                },
+                if self.showing() == Showing::Names && self.names_busy() {
+                    "enter opens · ↑↓ results · esc stops the search".to_owned()
+                } else if self.showing() == Showing::Names && self.index.truncated {
+                    "open a subfolder to search the rest · enter opens".to_owned()
+                } else if self.pins().contains(&self.dir) {
+                    "enter opens · shift+enter sets the root · esc gives the keys back".to_owned()
+                } else {
+                    "enter opens · shift+enter sets the root · alt+p pins · esc gives the keys back".to_owned()
+                },
             ]
         } else {
             match self.showing() {
@@ -681,8 +780,14 @@ impl FilesView {
                     "esc stops the search mid-stream".to_owned(),
                 ],
                 Showing::Names => [
-                    self.names_counts(),
-                    "enter opens · @ attaches · tab contents · esc gives the keys back".to_owned(),
+                    self.names_status(cx),
+                    if self.search_stopped {
+                        "r searches again · enter opens · @ attaches".to_owned()
+                    } else if self.index.truncated {
+                        "open a subfolder to search the rest · enter opens".to_owned()
+                    } else {
+                        "enter opens · @ attaches · tab contents · esc gives the keys back".to_owned()
+                    },
                 ],
                 Showing::Menu => [
                     "enter opens the root · esc closes the menu".to_owned(),
@@ -690,14 +795,17 @@ impl FilesView {
                 ],
                 Showing::Tree if self.window.scrolled() => [
                     self.window.counter_below(usize::from(self.listing.has_up())),
-                    "g/G ends · pgup/pgdn · wheel = 3 rows".to_owned(),
+                    "g/G ends · pgup/pgdn · enter open · / search".to_owned(),
                 ],
                 Showing::Tree => [
-                    "enter open · / search · ctrl+p anywhere · 1-9 roots · ctrl+l path".to_owned(),
-                    "+ pin · x unpin · alt+←/→ move · c changed · s sort · r reload".to_owned(),
+                    "enter open · / search · ctrl+p anywhere · shift+enter root · 1-9 roots · ctrl+l path".to_owned(),
+                    self.pin_hint(),
                 ],
             }
         };
+        if self.already_pinned {
+            "already pinned · x unpins".clone_into(&mut lines[0]);
+        }
         for (rect, text) in foot.iter().zip(lines) {
             if rect.height == 0 {
                 continue;
@@ -707,17 +815,29 @@ impl FilesView {
         }
     }
 
-    /// The counts of the name search: the matches, the paths searched, and whether the index is still being read.
-    fn names_counts(&self) -> String {
-        let matches = walk::thousands(self.found.len());
-        let paths = walk::thousands(self.index.entries.len());
-        let cut = if self.index.truncated {
-            ", the first 100k paths"
+    /// What the name search says of itself: the folder and how far it is while it runs, then the matches and the paths it
+    /// looked through, and that it was cut short when it was.
+    fn names_status(&self, cx: &RenderCtx<'_>) -> String {
+        let name = self.scope_name();
+        let total = self.names_total();
+        let matches = format!("{} match{}", walk::thousands(total), if total == 1 { "" } else { "es" });
+        let scanned = walk::thousands(self.index.entries.len());
+        if self.names_busy() {
+            let spin = spinner(cx.now, self.epoch, cx.low_motion);
+            return format!("{spin} searching {name}… {scanned} scanned · {matches}");
+        }
+        if self.search_stopped {
+            return format!("stopped after {scanned} paths of {name} · {matches}");
+        }
+        if self.index.truncated {
+            return format!("cut at {scanned} paths · {matches} in {name}");
+        }
+        let best = if total > self.found.len() {
+            format!(" · the best {} are listed", walk::thousands(self.found.len()))
         } else {
-            ""
+            String::new()
         };
-        let busy = if self.index_busy { " · indexing…" } else { "" };
-        format!("{matches} matches in {paths} paths{cut}{busy}")
+        format!("{matches} in {name} · {scanned} paths{best}")
     }
 
     /// How much there is, as the header says it: the folder's entries, the matches of a name search, the roots of a menu,
@@ -731,7 +851,7 @@ impl FilesView {
                     None => matches,
                 }
             }
-            Showing::Names => format!("{} matches", walk::thousands(self.found.len())),
+            Showing::Names => format!("{} matches", walk::thousands(self.names_total())),
             Showing::Menu => format!("{} roots", self.menu_roots().len()),
             Showing::Tree => {
                 let children = self.rows.len().saturating_sub(usize::from(self.listing.has_up()));
@@ -760,7 +880,7 @@ impl FilesView {
     }
 
     /// Draws one tree row on top of `paint`: the indentation, the fold chevron (folders) or the change mark (files), the
-    /// one-cell type glyph, the name cut from the left, and the git letter at the right edge.
+    /// one-cell type glyph, the name cut on the right, and the git letter at the right edge with a one-cell gutter.
     fn draw_row(&self, buf: &mut Buffer, area: Rect, row: walk::Row<'_>, paint: Paint, theme: &Theme) {
         let Paint { base, selected } = paint;
         let entry = match row {
@@ -776,7 +896,7 @@ impl FilesView {
 
         // The change this file row wears, if any. A folder holds its change on the right edge instead.
         let change: Option<&Change> = (!entry.dir)
-            .then(|| self.marks.files.get(&entry.name))
+            .then(|| self.marks.files.get(&entry.path))
             .flatten()
             .and_then(|&index| self.changes.get(index));
 
@@ -816,21 +936,18 @@ impl FilesView {
             base.patch(theme.fg(kind_token)),
         );
 
-        // Column `x + 4`: the name, cut from the left when it does not fit; the git letter keeps the last column.
+        // Column `x + 4`: the name, cut on the right when it does not fit; the right gutter and the git letter keep the
+        // last two columns.
         let name_x = x.saturating_add(NAME_OFFSET);
         let name_off = usize::from(name_x.saturating_sub(area.x));
         let right: Option<(&str, Token)> = if entry.dir {
-            self.marks.dirs.contains(&entry.name).then_some(("●", Token::Dim))
+            self.marks.dirs.contains(&entry.path).then_some(("●", Token::Dim))
         } else {
             change.map(|change| (git_letter(change.kind), mark_token(change.kind)))
         };
-        let room = usize::from(area.width).saturating_sub(name_off).saturating_sub(1);
-        let name = fit_left(&clean(&entry.name), room);
-        let name_style = if selected {
-            base
-        } else {
-            base.patch(theme.fg(Token::Dim))
-        };
+        let room = usize::from(area.width).saturating_sub(name_off).saturating_sub(2);
+        let name = fit_right(&clean(&entry.name), room);
+        let name_style = base.patch(theme.fg(Token::Text));
         buf.set_stringn(name_x, area.y, &name, room, name_style);
 
         if let Some((letter, token)) = right {
@@ -851,44 +968,49 @@ fn draw_scrollbar(buf: &mut Buffer, area: Rect, window: walk::Window, theme: &Th
         } else {
             ("░", Token::ScrollbarTrack)
         };
-        buf.set_stringn(x, area.y + u16::try_from(row).unwrap_or(0), glyph, 1, theme.fg(token));
+        buf.set_stringn(
+            x,
+            area.y + u16::try_from(row).unwrap_or(0),
+            glyph,
+            1,
+            theme.fg(token).bg(Color::Reset),
+        );
     }
 }
 
-/// The marks of the shown folder's children, from the change list: the changed files by name, and the child folders
-/// holding a change.
+/// The marks of the shown folder and its open folders, from the change list: the changed files and the folders
+/// holding a change below them, both by absolute path.
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
-    /// File name in the shown folder → its index in the change list.
-    pub(crate) files: HashMap<String, usize>,
-    /// Child folders holding a changed path.
-    pub(crate) dirs: HashSet<String>,
+    /// Changed file (absolute path) → its index in the change list.
+    pub(crate) files: HashMap<PathBuf, usize>,
+    /// Folders holding a changed path below them (absolute path).
+    pub(crate) dirs: HashSet<PathBuf>,
 }
 
-/// The child of `folder` a change path is under: its name, and whether the change is deeper (so the row is the folder
-/// on the way rather than the file itself).
-fn child_of(folder: &Path, target: &Path) -> Option<(String, bool)> {
-    let rel = target.strip_prefix(folder).ok()?;
-    let mut parts = rel.components();
-    let name = parts.next()?.as_os_str().to_string_lossy().into_owned();
-    Some((name, parts.next().is_some()))
+/// Adds the ancestor folders of `target` between `shown` and the file itself to `marks.dirs`.
+fn mark_ancestors(marks: &mut Marks, shown: &Path, target: &Path) {
+    let inside = |dir: &Path| dir != shown && dir.starts_with(shown);
+    let mut folder = target.parent().filter(|dir| inside(dir));
+    while let Some(dir) = folder {
+        marks.dirs.insert(dir.to_path_buf());
+        folder = dir.parent().filter(|parent| inside(parent));
+    }
 }
 
 impl FilesView {
     /// The marks of the shown folder, from the change list: one pass over the changes, comparing absolute paths, so
-    /// marking a folder of ten thousand entries costs the change list and never the rows.
+    /// marking a folder of ten thousand entries costs the change list and never the rows, and two files with the
+    /// same name at different depths are never confused.
     pub(crate) fn rebuild_marks(&mut self) {
         let mut marks = Marks::default();
         for (index, change) in self.changes.iter().enumerate() {
             let target = self.root.join(Path::new(&change.path));
-            let Some((name, nested)) = child_of(&self.dir, &target) else {
+            if !target.starts_with(&self.dir) {
                 continue;
-            };
-            if nested {
-                marks.dirs.insert(name);
-            } else {
-                marks.files.insert(name, index);
             }
+            marks.files.insert(target.clone(), index);
+            mark_ancestors(&mut marks, &self.dir, &target);
         }
         self.marks = marks;
     }
@@ -911,5 +1033,290 @@ mod hostile {
             prop_assert!(UnicodeWidthStr::width(fit_left(&text, max).as_str()) <= max);
         }
 
+        /// A Files name, notice, status or snippet cut on the right fits its room, for any text.
+        #[test]
+        fn fit_right_fits_the_room(text in hostile_text(), max in 0usize..60) {
+            prop_assert!(UnicodeWidthStr::width(fit_right(&text, max).as_str()) <= max);
+        }
+
+    }
+}
+
+#[cfg(test)]
+mod look {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
+
+    use super::*;
+    use crate::panel::changes_local::EditBaselines;
+    use crate::panel::files::icons::Kind;
+    use crate::panel::files::walk::{Entry, Listing, Sort};
+    use crate::panel::side::RenderCtx;
+    use crate::panel::side::files::Mode;
+    use crate::prompt_frame::icons::IconMode;
+    use crate::theme::Theme;
+
+    fn file(dir: &Path, name: &str, kind: Kind) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: dir.join(name),
+            dir: false,
+            size: 1,
+            mtime: None,
+            depth: 0,
+            kind,
+        }
+    }
+
+    fn folder(dir: &Path, name: &str) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: dir.join(name),
+            dir: true,
+            size: 0,
+            mtime: None,
+            depth: 0,
+            kind: Kind::Folder,
+        }
+    }
+
+    fn view_with(dir: &Path, entries: Vec<Entry>, changes: Vec<Change>) -> FilesView {
+        let mut view = FilesView::local(dir.to_path_buf(), EditBaselines::default());
+        view.set_icon_mode(IconMode::Nerd);
+        view.root = dir.to_path_buf();
+        view.dir = dir.to_path_buf();
+        view.listing = Listing::new(entries, Sort::Name, false, dir.to_path_buf());
+        view.set_changes(changes);
+        view.selected = 0;
+        view.scroll = 0;
+        view.follow = false;
+        view
+    }
+
+    fn ctx(theme: &Theme) -> RenderCtx<'_> {
+        RenderCtx {
+            theme,
+            low_motion: true,
+            now: Instant::now(),
+            icons: IconMode::Nerd,
+        }
+    }
+
+    fn render_list_at(view: &mut FilesView, width: u16, height: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        let theme = Theme::default();
+        view.render_list(Rect::new(0, 0, width, height), &mut buf, &ctx(&theme));
+        buf
+    }
+
+    fn render_hits_at(view: &mut FilesView, width: u16, height: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        let theme = Theme::default();
+        view.render_hits(Rect::new(0, 0, width, height), &mut buf, &ctx(&theme));
+        buf
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf.cell((x, y)).map_or(" ", |c| c.symbol()))
+            .collect()
+    }
+
+    fn at(buf: &Buffer, x: u16, y: u16) -> String {
+        buf.cell((x, y)).map_or(" ".to_owned(), |c| c.symbol().to_owned())
+    }
+
+    #[test]
+    fn unselected_tree_names_use_the_text_style() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = vec![
+            folder(dir.path(), "src"),
+            file(dir.path(), "main.rs", Kind::Rust),
+            file(dir.path(), "other.txt", Kind::Plain),
+        ];
+        let mut view = view_with(dir.path(), entries, vec![]);
+        view.selected = 2;
+        let buf = render_list_at(&mut view, 40, 4);
+        let theme = Theme::default();
+        for y in [0, 1] {
+            let cell = buf.cell((4, y)).expect("name cell");
+            assert_eq!(
+                cell.fg,
+                theme.color(Token::Text),
+                "row {y} name is normal text: {:?}",
+                row(&buf, y)
+            );
+            assert_ne!(cell.fg, theme.color(Token::Dim), "row {y} name is not dim");
+        }
+    }
+
+    #[test]
+    fn a_long_tree_name_truncates_on_the_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "a-very-long-file-name-that-does-not-fit-in-a-narrow-panel.rs";
+        let mut view = view_with(dir.path(), vec![file(dir.path(), name, Kind::Rust)], vec![]);
+        let buf = render_list_at(&mut view, 30, 3);
+        let line = row(&buf, 0);
+        let shown: String = line.chars().skip(4).collect();
+        let shown = shown.trim_end();
+        assert!(shown.starts_with("a-very-long"), "the name keeps its start: {shown:?}");
+        assert!(shown.ends_with('…'), "the name ends with an ellipsis: {shown:?}");
+    }
+
+    #[test]
+    fn contents_status_and_snippet_truncate_on_the_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut view = view_with(dir.path(), vec![], vec![]);
+        view.mode = Mode::Contents;
+        view.query = Edit::new("needle");
+        view.hits = vec![search::Hit {
+            path: "src/app/approval.rs".to_owned(),
+            line: 118,
+            text: "pub fn needs_approval(call: &ToolCall) -> bool {".to_owned(),
+        }];
+        view.hit_at = 0;
+        view.hit_scroll = 0;
+        let (running, _tx) = search::Running::stub(Some(312), false);
+        view.live = Some(running);
+        let buf = render_hits_at(&mut view, 40, 8);
+        let status = row(&buf, 0);
+        let status = status.trim();
+        assert!(
+            status.starts_with("⠋ searching "),
+            "the status keeps its start: {status:?}"
+        );
+        assert!(status.ends_with('…'), "the status ends with an ellipsis: {status:?}");
+        let snippet = row(&buf, 3);
+        let snippet = snippet.trim();
+        assert!(
+            snippet.starts_with("pub fn needs_approval"),
+            "the snippet keeps its start: {snippet:?}"
+        );
+        assert!(snippet.ends_with('…'), "the snippet ends with an ellipsis: {snippet:?}");
+    }
+
+    #[test]
+    fn a_long_notice_truncates_on_the_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut view = view_with(dir.path(), vec![], vec![]);
+        view.read_error = Some("permission denied: the folder cannot be read because of its owner and mode".to_owned());
+        let buf = render_list_at(&mut view, 30, 3);
+        let line = row(&buf, 1);
+        let notice = line.trim();
+        assert!(
+            notice.starts_with("permission denied"),
+            "the notice keeps its start: {notice:?}"
+        );
+        assert!(notice.ends_with('…'), "the notice ends with an ellipsis: {notice:?}");
+    }
+
+    #[test]
+    fn a_one_cell_gutter_separates_names_from_the_git_letter_and_the_scrollbar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "a-very-long-file-name-that-does-not-fit-in-a-narrow-panel.rs";
+        let mut entries = vec![file(dir.path(), name, Kind::Rust)];
+        for i in 0..5 {
+            entries.push(file(dir.path(), &format!("other{i}.txt"), Kind::Plain));
+        }
+        let mut view = view_with(
+            dir.path(),
+            entries,
+            vec![Change {
+                path: name.to_owned(),
+                kind: ChangeKind::Modified,
+                added: Some(1),
+                removed: Some(1),
+            }],
+        );
+        let fits = render_list_at(&mut view, 30, 6);
+        assert_eq!(at(&fits, 29, 0), "M", "the git letter stays at the right edge");
+        assert_eq!(at(&fits, 28, 0), " ", "one blank cell before the git letter");
+
+        let scrolled = render_list_at(&mut view, 30, 3);
+        assert_eq!(at(&scrolled, 27, 0), "M", "the git letter moves in before the gutter");
+        assert_eq!(at(&scrolled, 26, 0), " ", "one blank cell before the git letter");
+        assert_eq!(at(&scrolled, 28, 0), " ", "one blank cell before the scrollbar");
+        assert!(
+            matches!(at(&scrolled, 29, 0).as_str(), "█" | "░"),
+            "the scrollbar stays at the right edge: {:?}",
+            row(&scrolled, 0)
+        );
+        let theme = Theme::default();
+        let bg = scrolled.cell((29, 0)).expect("scrollbar cell").bg;
+        assert_ne!(
+            bg,
+            theme.color(Token::SelectedBg),
+            "the scrollbar takes no selection background"
+        );
+        assert_eq!(bg, Color::Reset, "the scrollbar background is neutral");
+    }
+
+    #[test]
+    fn a_contents_selection_paints_the_snippet_row_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut view = view_with(dir.path(), vec![], vec![]);
+        view.mode = Mode::Contents;
+        view.hits = vec![
+            search::Hit {
+                path: "src/a.rs".to_owned(),
+                line: 3,
+                text: "fn first() {}".to_owned(),
+            },
+            search::Hit {
+                path: "src/b.rs".to_owned(),
+                line: 9,
+                text: "fn second() {}".to_owned(),
+            },
+        ];
+        view.hit_at = 1;
+        view.hit_scroll = 0;
+        let buf = render_hits_at(&mut view, 40, 8);
+        let theme = Theme::default();
+        let selected = theme.color(Token::SelectedBg);
+        // Hit 1 is drawn on rows 4 (its path:line) and 5 (its line); hit 0 on rows 2 and 3.
+        for y in [4, 5] {
+            assert_eq!(
+                buf.cell((0, y)).expect("cell").bg,
+                selected,
+                "row {y} of the selected hit"
+            );
+        }
+        for y in [2, 3] {
+            assert_ne!(buf.cell((0, y)).expect("cell").bg, selected, "row {y} of another hit");
+        }
+    }
+
+    #[test]
+    fn a_long_contents_list_draws_a_scrollbar_beside_its_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut view = view_with(dir.path(), vec![], vec![]);
+        view.mode = Mode::Contents;
+        view.hits = (0..12)
+            .map(|i| search::Hit {
+                path: format!("src/h{i}.rs"),
+                line: i + 1,
+                text: format!("fn hit{i}() {{}}"),
+            })
+            .collect();
+        view.hit_at = 0;
+        view.hit_scroll = 0;
+        // Eight rows: two status rows, then six list rows, three hits of two rows at a time.
+        let buf = render_hits_at(&mut view, 40, 8);
+        for y in 2..8 {
+            assert!(
+                matches!(at(&buf, 39, y).as_str(), "█" | "░"),
+                "row {y} has the scrollbar: {:?}",
+                row(&buf, y)
+            );
+            assert_eq!(
+                at(&buf, 38, y),
+                " ",
+                "row {y} keeps a blank column before the scrollbar"
+            );
+        }
     }
 }

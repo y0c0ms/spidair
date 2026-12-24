@@ -47,7 +47,9 @@ pub(crate) async fn set_model(cx: &Context, id: Option<&str>, provider: &str, mo
 ///
 /// The provider comes first: if the host cannot build it (no credentials), the failure is returned and the agent keeps
 /// its model and provider. Otherwise the agent gets the provider and the model together (`set_selection`), so a request
-/// never sees the new provider with the old model id, or the reverse.
+/// never sees the new provider with the old model id, or the reverse. The level the user chose is kept: a model that lacks
+/// it sends the nearest one it has ([`sent_level`]), and the next model that has it sends the choice again. (`set_model`
+/// follows Pi instead: there the clamped level is the new choice.)
 pub fn switch_model(agent: &Agent, host: &dyn Host, provider: &str, model_id: &str) -> Result<Model, String> {
     let found = host
         .available_models()
@@ -58,6 +60,8 @@ pub fn switch_model(agent: &Agent, host: &dyn Host, provider: &str, model_id: &s
     };
     let built = host.provider_for(&model)?;
     agent.set_selection(built, model.clone());
+    let chosen = agent.chosen_thinking();
+    agent.set_thinking_as(chosen, sent_level(&model, chosen));
     Ok(model)
 }
 
@@ -82,10 +86,14 @@ pub(crate) async fn set_thinking_level(cx: &Context, id: Option<&str>, level: Th
 /// and nothing is recorded. `None` when the change is allowed here (the models whose effort cannot change are refused by
 /// `fixed_effort_refusal`).
 fn refusal(agent: &Agent, level: ThinkingLevel) -> Option<String> {
-    let cfg = agent.config();
-    let effort = agent.request_thinking()?;
+    off_refusal(&agent.config().model, agent.request_thinking()?, level)
+}
+
+/// The refusal of `level` on `model` when the session's requests were sent at `effort` and the change turns thinking on or
+/// off (see `refusal`): also for a level given at startup, before there is an agent.
+pub fn off_refusal(model: &Model, effort: ThinkingLevel, level: ThinkingLevel) -> Option<String> {
     let crosses_off = (effort == ThinkingLevel::Off) != (level == ThinkingLevel::Off);
-    if !crosses_off || !spidair_provider::off_changes_the_request(&cfg.model) {
+    if !crosses_off || !spidair_provider::off_changes_the_request(model) {
         return None;
     }
     let (turn, how) = if level == ThinkingLevel::Off {
@@ -99,7 +107,7 @@ fn refusal(agent: &Agent, level: ThinkingLevel) -> Option<String> {
     Some(format!(
         "Thinking can't be turned {turn} in the middle of this session ({}/{}): its requests were sent with thinking {how}. \
          Choose it again after the next compaction or in a new session.",
-        cfg.model.provider, cfg.model.id
+        model.provider, model.id
     ))
 }
 
@@ -204,6 +212,14 @@ pub(crate) async fn cycle_thinking_level(cx: &Context, id: Option<&str>) {
 
 pub use spidair_types::supported_thinking_levels;
 
+/// The level a request of `model` sends when `level` is chosen: a reasoning model that lacks the level sends the nearest one
+/// it has (`off` on a model that always thinks is its lowest level). A model without reasoning sends none, so the choice is
+/// kept for the next model.
+#[must_use]
+pub fn sent_level(model: &Model, level: ThinkingLevel) -> ThinkingLevel {
+    if model.reasoning { clamp(model, level) } else { level }
+}
+
 /// `level` if `model` supports it; else the nearest supported level above it, then below it (Pi's
 /// `clampThinkingLevel`).
 pub(crate) fn clamp(model: &Model, level: ThinkingLevel) -> ThinkingLevel {
@@ -244,6 +260,14 @@ mod tests {
     fn non_reasoning_models_only_have_off() {
         assert_eq!(supported_thinking_levels(&Model::default()), vec![ThinkingLevel::Off]);
         assert_eq!(clamp(&Model::default(), ThinkingLevel::High), ThinkingLevel::Off);
+    }
+
+    #[test]
+    fn the_sent_level_is_the_nearest_supported_one_and_a_model_without_reasoning_keeps_the_choice() {
+        let always_thinks = reasoner(&[("off", None), ("minimal", None)]);
+        assert_eq!(sent_level(&always_thinks, ThinkingLevel::Off), ThinkingLevel::Low);
+        assert_eq!(sent_level(&always_thinks, ThinkingLevel::High), ThinkingLevel::High);
+        assert_eq!(sent_level(&Model::default(), ThinkingLevel::High), ThinkingLevel::High);
     }
 
     #[test]
@@ -385,6 +409,12 @@ mod tests {
         assert_eq!(
             fixed_effort_refusal(&native, true, ThinkingLevel::Medium, ThinkingLevel::High),
             None
+        );
+        native.api = "openai-responses".into();
+        assert_eq!(
+            fixed_effort_refusal(&native, true, ThinkingLevel::Medium, ThinkingLevel::High),
+            None,
+            "a Responses model takes the level as a configuration update"
         );
         let message = fixed_effort_refusal(&plain, true, ThinkingLevel::Medium, ThinkingLevel::High)
             .expect("a model without a cache-safe switch is refused");

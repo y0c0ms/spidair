@@ -11,7 +11,7 @@ use spidair_types::UserMessage;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -250,7 +250,10 @@ fn a_diagram_rendered_for_the_first_time_opens_the_diagrams_tab() {
     assert_eq!(app.side().current_id(), Some("diagrams"));
     assert_eq!(app.diagrams().expect("diagrams view").count(), 1);
     let header = rows(&draw(&mut app))[0].clone();
-    assert!(header.contains("Diagra"), "{header:?}");
+    assert!(
+        header.contains("Diagra") || header.contains("D…"),
+        "the Diagrams tab is current in the header: {header:?}"
+    );
 }
 
 #[test]
@@ -317,7 +320,7 @@ fn the_divider_is_in_the_same_column_on_every_tab_at_120_columns() {
             term.backend().buffer().clone()
         };
         let x = (0..120)
-            .find(|&x| buf[(x, 1)].symbol() == "║")
+            .find(|&x| buf[(x, 1)].symbol() == "┃")
             .expect("the divider is drawn");
         columns.push((digit, app.side().current_id(), x));
     }
@@ -360,7 +363,7 @@ fn a_divider_press_and_drag_resize_the_panel_and_the_release_reports_the_width()
     // The divider is a double line in its left column, the right column is blank.
     assert_eq!(
         (buf[(73, 1)].symbol(), buf[(74, 1)].symbol()),
-        ("║", " "),
+        ("┃", " "),
         "the divider moved to the new column"
     );
 }
@@ -374,14 +377,14 @@ fn a_divider_drag_draws_the_divider_lit_until_the_release() {
     let accent = Theme::default().color(spidair_tui::theme::Token::Accent);
     // Row 5 is the body: only the divider's double line (its left column) is drawn in the accent there.
     let lit: Vec<u16> = (0..WIDTH)
-        .filter(|&x| buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)
+        .filter(|&x| buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)
         .collect();
     assert_eq!(lit.len(), 1, "the double line is lit while the drag runs: {lit:?}");
     assert_eq!(buf[(lit[0] + 1, 5)].fg, accent, "the blank right column is lit too");
     release(&mut app, DIVIDER_X, 3);
     let buf = draw(&mut app);
     assert!(
-        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "║" && buf[(x, 5)].fg == accent)),
+        (0..WIDTH).all(|x| !(buf[(x, 5)].symbol() == "┃" && buf[(x, 5)].fg == accent)),
         "the divider is plain again after the release"
     );
 }
@@ -523,6 +526,16 @@ fn a_drag_over_the_body_selects_text_and_does_not_select_a_row() {
     assert!(!queued_copy(&mut app).is_empty(), "the dragged text was copied");
 }
 
+/// Ticks the app until the Files tab's scan, which runs on a thread, has landed.
+fn git_answers(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.side().view::<FilesView>().is_some_and(FilesView::is_scanning) {
+        assert!(Instant::now() < deadline, "git answered in time");
+        std::thread::sleep(Duration::from_millis(5));
+        app.tick(Instant::now());
+    }
+}
+
 #[test]
 fn a_changed_file_after_a_run_marks_the_files_tab_until_it_is_visited() {
     let repo = Repo::new();
@@ -530,6 +543,7 @@ fn a_changed_file_after_a_run_marks_the_files_tab_until_it_is_visited() {
     // The change comes after the baseline of the session start.
     fs::write(repo.path().join("a.txt"), "two\n").expect("edit a.txt");
     app.handle_agent(&AgentEvent::AgentEnd { messages: vec![] }, Instant::now());
+    git_answers(&mut app);
     assert_eq!(app.side().view::<FilesView>().map(FilesView::count), Some(1));
     assert!(
         app.side().is_unseen("files"),
@@ -671,7 +685,7 @@ fn the_run_panel_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "║",
+                "┃",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }
@@ -687,7 +701,7 @@ fn draw_until(app: &mut App, text: &str) -> Buffer {
         if rows(&buf).iter().any(|r| r.contains(text)) {
             return buf;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
     }
     panic!("the screen never showed {text:?}");
 }
@@ -707,6 +721,7 @@ fn the_files_view_re_derives_its_rect_when_the_side_width_changes() {
         app.handle_agent(&AgentEvent::AgentEnd { messages: vec![] }, Instant::now());
         draw(&mut app);
         alt(&mut app, '3');
+        git_answers(&mut app);
         let before = draw_until(&mut app, "a.txt");
         let side_before = column_x(&app);
         let row = row_of(&before, "a.txt").expect("the file's row is drawn");
@@ -754,7 +769,7 @@ fn the_files_view_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 after[(side_after, y)].symbol(),
-                "║",
+                "┃",
                 "{route:?} wider {wider}: row {y} at the divider"
             );
         }

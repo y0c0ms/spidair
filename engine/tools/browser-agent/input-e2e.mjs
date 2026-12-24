@@ -27,7 +27,7 @@ import { homedir, tmpdir } from "node:os";
 import net from "node:net";
 import path from "node:path";
 
-import { mcpSdk, serveFixtures, sleep, waitFor } from "./lib.mjs";
+import { cleanUpOnEarlyExit, mcpSdk, serveFixtures, sleep, waitFor } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -141,6 +141,7 @@ let stats = {};
 
 const tmp = await mkdtemp(path.join(tmpdir(), "browser-agent-input-e2e-"));
 cleanup.tmp = tmp;
+cleanUpOnEarlyExit(() => ({ groups: [cleanup.chromiumPid, cleanup.daemonPid].filter(Boolean), tmp }));
 await chmod(tmp, 0o700);
 const home = path.join(tmp, "home");
 const profile = path.join(tmp, "profile");
@@ -207,8 +208,9 @@ try {
   const env = { ...process.env };
   delete env.DISPLAY;
   delete env.WAYLAND_DISPLAY;
+  env.TMPDIR = tmp; // Chromium's own socket folder goes with the rest
   const logFd = openSync(chromiumLogFile, "w");
-  chromium = spawn(CHROMIUM, chromeArgs, { stdio: ["ignore", logFd, logFd], env });
+  chromium = spawn(CHROMIUM, chromeArgs, { stdio: ["ignore", logFd, logFd], env, detached: true }); // a group of its own, see cleanUpOnEarlyExit
   cleanup.chromiumPid = chromium.pid;
   const devToolsFile = path.join(profile, "DevToolsActivePort");
   const devPort = await waitFor(

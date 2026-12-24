@@ -6,10 +6,11 @@
 use std::sync::Weak;
 use std::time::Duration;
 
-use spidair_types::{AssistantMessage, BoxFuture, CancelToken, CustomMessage, Extra, Message, UserContent, ids};
-use tokio::time::Instant;
+use spidair_types::{
+    AssistantMessage, BoxFuture, CancelToken, CustomMessage, Extra, Message, UserContent, WAIT_TOO_LONG_KEY, ids,
+};
 
-use crate::agent::{Agent, Inner, State};
+use crate::agent::{Agent, Inner, State, spawn};
 use crate::usage_limit::{
     MAX_CYCLES, MAX_WAIT_MS, ResumePlan, ResumeSource, UsageWindow, clock_time, is_usage_limit, plan_resume,
     resume_status,
@@ -52,6 +53,8 @@ pub(crate) struct WaitState {
     note: Option<String>,
     /// Bumped by every user input, so a lookup that was started before the input does not schedule after it.
     inputs: u64,
+    /// A run has ended on a limit whose reset is not known yet: a resume may follow.
+    deciding: bool,
 }
 
 fn now_ms() -> i64 {
@@ -70,20 +73,44 @@ fn resume_message(now: i64) -> Message {
     })
 }
 
+/// A usage limit that ended a run.
+pub(crate) struct Limit {
+    /// The error text of the run's last response.
+    text: String,
+    /// The user's inputs when the run ended.
+    inputs: u64,
+}
+
+impl Limit {
+    /// The limit `text` of the run that ends now, under the lock that ends it. Until [`after_run`] has looked at it a resume
+    /// is expected.
+    pub(crate) fn ended_run(st: &mut State, text: String) -> Self {
+        st.usage.deciding = true;
+        Self {
+            text,
+            inputs: st.usage.inputs,
+        }
+    }
+}
+
 /// The error text when `message` ended a run on a usage limit and the wait is on; `None` otherwise.
 pub(crate) fn limit_of(st: &State, message: &AssistantMessage) -> Option<String> {
-    if !st.cfg.usage_wait || !is_usage_limit(message, st.cfg.model.context_window) {
+    // A reset past the longest wait was reported as such: the user was told that nothing waits.
+    if !st.cfg.usage_wait
+        || message.extra.contains_key(WAIT_TOO_LONG_KEY)
+        || !is_usage_limit(message, st.cfg.model.context_window)
+    {
         return None;
     }
     message.error_message.clone()
 }
 
-/// Called once a run has ended (after its `agent_end`). `limit` is the error text of a run that ended on a usage
-/// limit: the reset is found, then the resume is scheduled. Any other end ends the episode, unless a resume is
-/// pending.
-pub(crate) fn after_run(agent: &Agent, limit: Option<String>) {
+/// Called once a run has ended (after its `agent_end`). `limit` is the usage limit the run ended on: the reset is found,
+/// then the resume is scheduled, unless the user has sent something since the run ended. Any other end ends the episode,
+/// unless a resume is pending.
+pub(crate) fn after_run(agent: &Agent, limit: Option<Limit>) {
     agent.with(|st| st.usage.note = None);
-    let Some(text) = limit else {
+    let Some(Limit { text, inputs }) = limit else {
         agent.with(|st| {
             if st.usage.pending.is_none() {
                 reset_episode(st);
@@ -91,22 +118,22 @@ pub(crate) fn after_run(agent: &Agent, limit: Option<String>) {
         });
         return;
     };
-    let (source, provider, epoch) = agent.with(|st| {
-        (
-            st.cfg.usage_source.clone(),
-            st.cfg.model.provider.clone(),
-            st.usage.inputs,
-        )
-    });
+    let (source, provider) = agent.with(|st| (st.cfg.usage_source.clone(), st.cfg.model.provider.clone()));
     match source {
         // No usage source: the reset comes from the error text or a probe, decided at once.
-        None => agent.with(|st| decide(agent, st, &text, &[])),
+        None => agent.with(|st| {
+            st.usage.deciding = false;
+            decide_unless_input_since(agent, st, inputs, &text, &[]);
+        }),
         Some(source) => {
             let weak = agent.downgrade();
-            tokio::spawn(async move {
+            spawn(async move {
                 let windows = source.windows(&provider).await;
                 let Some(agent) = Agent::from_weak(&weak) else { return };
-                agent.with(|st| decide_unless_input_since(&agent, st, epoch, &text, &windows));
+                agent.with(|st| {
+                    st.usage.deciding = false;
+                    decide_unless_input_since(&agent, st, inputs, &text, &windows);
+                });
             });
         }
     }
@@ -147,10 +174,17 @@ fn give_up(st: &mut State, why: &str) {
 /// The reset is known: schedule the resume, or give up after [`MAX_CYCLES`] resumes in a row or when the reset is
 /// past [`MAX_WAIT_MS`] from the episode's first limit.
 fn decide(agent: &Agent, st: &mut State, text: &str, windows: &[UsageWindow]) {
-    match episode_verdict(&mut st.usage, now_ms(), text, windows) {
+    let cap = longest_wait_ms(st.cfg.longest_wait);
+    match episode_verdict(&mut st.usage, now_ms(), text, windows, cap) {
         Verdict::Resume(plan) => schedule(agent, st, plan),
         Verdict::GiveUp(why) => give_up(st, &why),
     }
+}
+
+/// The longest wait of an episode: [`MAX_WAIT_MS`], or the user's own longest wait when that is shorter.
+fn longest_wait_ms(set: Option<Duration>) -> i64 {
+    set.and_then(|d| i64::try_from(d.as_millis()).ok())
+        .map_or(MAX_WAIT_MS, |ms| ms.min(MAX_WAIT_MS))
 }
 
 /// What the episode does with a limit seen at `now`.
@@ -163,23 +197,29 @@ pub(crate) enum Verdict {
 /// The episode's verdict for a limit seen at `now` (epoch ms): the resume is planned from the usage windows or the
 /// error text, unless the resumes in a row are used up or the reset is past the wait cap counted from the episode's
 /// first limit (which is recorded here when this is the first).
-pub(crate) fn episode_verdict(wait: &mut WaitState, now: i64, text: &str, windows: &[UsageWindow]) -> Verdict {
+pub(crate) fn episode_verdict(
+    wait: &mut WaitState,
+    now: i64,
+    text: &str,
+    windows: &[UsageWindow],
+    cap: i64,
+) -> Verdict {
     if wait.resumes >= MAX_CYCLES {
         return Verdict::GiveUp(format!("the limit was hit again after {MAX_CYCLES} resumes"));
     }
     let plan = plan_resume(windows, text, now, wait.resumes);
     let since = *wait.since.get_or_insert(now);
-    if plan.at - since > MAX_WAIT_MS {
+    if plan.at - since > cap {
         return Verdict::GiveUp(format!(
             "the reset is at {}, past the {} h wait cap",
             clock_time(plan.at),
-            MAX_WAIT_MS / 3_600_000
+            cap / 3_600_000
         ));
     }
     Verdict::Resume(plan)
 }
 
-/// [`decide`] for a lookup that started at input count `epoch`: a user input since then has taken over.
+/// [`decide`] for a run that ended at input count `epoch`: a user input since then has taken over.
 fn decide_unless_input_since(agent: &Agent, st: &mut State, epoch: u64, text: &str, windows: &[UsageWindow]) {
     if st.usage.inputs == epoch {
         decide(agent, st, text, windows);
@@ -189,21 +229,20 @@ fn decide_unless_input_since(agent: &Agent, st: &mut State, epoch: u64, text: &s
 fn schedule(agent: &Agent, st: &mut State, plan: ResumePlan) {
     drop_pending(st);
     let cancel = CancelToken::new();
-    let wait_ms = u64::try_from((plan.at - now_ms()).max(0)).unwrap_or(0);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
     st.usage.pending = Some(Pending {
         plan,
         cancel: cancel.clone(),
     });
-    tokio::spawn(wait(agent.downgrade(), cancel, deadline));
+    spawn(wait(agent.downgrade(), cancel, u64::try_from(plan.at).unwrap_or(0)));
 }
 
-/// Sleeps until the deadline, unless the resume is cancelled first; then fires.
-async fn wait(weak: Weak<Inner>, cancel: CancelToken, deadline: Instant) {
+/// Sleeps until the wall clock shows `at` (epoch ms; a machine that slept past it goes on seconds after it wakes up), unless
+/// the resume is cancelled first; then fires.
+async fn wait(weak: Weak<Inner>, cancel: CancelToken, at: u64) {
     tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        () = tokio::time::sleep_until(deadline) => {}
+        () = spidair_provider::sleep_until(at, ids::now_ms) => {}
     }
     if let Some(agent) = Agent::from_weak(&weak) {
         fire(&agent, &cancel);
@@ -222,6 +261,13 @@ fn fire(agent: &Agent, cancel: &CancelToken) {
             agent.start_run(st, vec![resume_message(now_ms())]);
         }
     });
+}
+
+impl WaitState {
+    /// A resume is scheduled, or the reset of a limit is being looked up.
+    pub(crate) fn resume_expected(&self) -> bool {
+        self.pending.is_some() || self.deciding
+    }
 }
 
 impl Agent {
@@ -286,11 +332,11 @@ mod tests {
     fn a_reset_exactly_at_the_wait_cap_is_waited_for_and_one_millisecond_past_it_is_not() {
         // The resume fires one margin after the reset: 19:59:00 + 60 s is exactly the cap of 8 h from 12:00.
         let at_cap = [window_resetting_at("2026-11-25T19:59:00Z")];
-        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &at_cap);
+        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &at_cap, MAX_WAIT_MS);
         assert!(matches!(verdict, Verdict::Resume(_)), "{verdict:?}");
 
         let past_cap = [window_resetting_at("2026-11-25T19:59:00.001Z")];
-        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &past_cap);
+        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &past_cap, MAX_WAIT_MS);
         assert!(
             matches!(verdict, Verdict::GiveUp(ref why) if why.contains("past the 8 h wait cap")),
             "{verdict:?}"
@@ -300,11 +346,11 @@ mod tests {
     #[test]
     fn the_wait_cap_counts_from_the_first_limit_of_the_episode() {
         let mut wait = WaitState::default();
-        let first = episode_verdict(&mut wait, now(), "", &[]);
+        let first = episode_verdict(&mut wait, now(), "", &[], MAX_WAIT_MS);
         assert!(matches!(first, Verdict::Resume(_)), "{first:?}");
         // An hour later the reset is 7 h 2 min away, but the episode has waited 8 h 2 min by then.
         let later = [window_resetting_at("2026-11-25T20:01:00Z")];
-        let verdict = episode_verdict(&mut wait, now() + 3_600_000, "", &later);
+        let verdict = episode_verdict(&mut wait, now() + 3_600_000, "", &later, MAX_WAIT_MS);
         assert!(
             matches!(verdict, Verdict::GiveUp(ref why) if why.contains("past the 8 h wait cap")),
             "{verdict:?}"
@@ -317,12 +363,28 @@ mod tests {
             resumes: MAX_CYCLES - 1,
             ..WaitState::default()
         };
-        assert!(matches!(episode_verdict(&mut wait, now(), "", &[]), Verdict::Resume(_)));
+        assert!(matches!(
+            episode_verdict(&mut wait, now(), "", &[], MAX_WAIT_MS),
+            Verdict::Resume(_)
+        ));
         wait.resumes = MAX_CYCLES;
-        let verdict = episode_verdict(&mut wait, now(), "", &[]);
+        let verdict = episode_verdict(&mut wait, now(), "", &[], MAX_WAIT_MS);
         assert_eq!(
             verdict,
             Verdict::GiveUp(format!("the limit was hit again after {MAX_CYCLES} resumes"))
+        );
+    }
+
+    #[test]
+    fn a_shorter_longest_wait_of_the_user_is_kept() {
+        assert_eq!(longest_wait_ms(Some(Duration::from_hours(167))), MAX_WAIT_MS);
+        assert_eq!(longest_wait_ms(None), MAX_WAIT_MS);
+        let cap = longest_wait_ms(Some(Duration::from_hours(1)));
+        let in_two_hours = [window_resetting_at("2026-11-25T14:00:00Z")];
+        let verdict = episode_verdict(&mut WaitState::default(), now(), "", &in_two_hours, cap);
+        assert!(
+            matches!(verdict, Verdict::GiveUp(ref why) if why.contains("past the 1 h wait cap")),
+            "{verdict:?}"
         );
     }
 }

@@ -1,5 +1,6 @@
-//! Plays the boot timeline on the UI thread: paces the frames from [`super::pose`], skips the rest on a key press,
-//! applies the enable rules, and hands over to the first UI frame when the timeline ends.
+//! Plays the boot timeline: paces the frames from [`super::pose`], keeps what is typed, skips the rest on a key press,
+//! applies the enable rules, and hands over to the first UI frame. The animation covers the start's loading and never adds
+//! to it: it plays while the app loads, and once the app is ready it goes to its ending (see [`Show`]).
 //!
 //! Frame `k` is due at `start + k * FRAME_CAP`. A frame that overruns its slot does not burst: the next frame goes to
 //! the first slot after the draw. A frame is the app's base screen (rendered by the caller) with the scene painted
@@ -24,14 +25,15 @@ use spidair_theme::Theme;
 const MIN_COLS: u16 = 50;
 const MIN_ROWS: u16 = 14;
 
+/// The pose at a time of a start, when its app was ready, and the rows of the terminal (see [`pose::pose_while`]).
+pub type PoseWhile = fn(f64, Option<f64>, u16) -> Option<(Pose, bool)>;
+
 /// The timeline and its painter: the functions of [`super::pose`] and [`super::scene`], as values so tests can run the
 /// loop on a stub.
 #[derive(Clone, Copy)]
 pub struct Boot {
-    /// [`pose::duration_ms`].
-    pub duration_ms: fn(u16) -> f64,
-    /// [`pose::pose_at`].
-    pub pose_at: fn(f64, u16) -> Pose,
+    /// [`pose::pose_while`].
+    pub pose_while: PoseWhile,
     /// [`scene::paint`].
     pub paint: fn(&mut Buffer, &Pose, &Theme, GlyphTier) -> u16,
     /// The rows [`Self::paint`] returns for a pose on a screen of this height ([`scene::painted_rows`]).
@@ -42,8 +44,7 @@ pub struct Boot {
 
 /// The real boot animation, with the environment's art tier.
 pub const SPIDAIR: Boot = Boot {
-    duration_ms: pose::duration_ms,
-    pose_at: pose::pose_at,
+    pose_while: pose::pose_while,
     paint: scene::paint,
     rows: scene::painted_rows,
     art: GlyphTier::Nerd,
@@ -104,9 +105,7 @@ pub fn enabled(tty: bool, (cols, rows): (u16, u16), env: impl Fn(&str) -> Option
     tty && !off_switch && !no_color && cols >= MIN_COLS && rows >= MIN_ROWS
 }
 
-/// Plays `boot` on `surface`, drawing the app's base screen with `base` under it, until the timeline ends or a key
-/// press skips it. The last frame drawn is the base alone, so the UI's first frame is the same buffer. With `kitty`,
-/// the spider is drawn as an image ([`KittyPath`]); the text stays ratatui text. Without it, the spider is text.
+/// Plays `boot` on `surface` over the app's base screen, which is ready: [`Show::end`] from the first frame on.
 ///
 /// # Errors
 /// Reading the terminal or drawing failed.
@@ -117,48 +116,153 @@ pub fn play(
     theme: &Theme,
     mut kitty: Option<&mut KittyPath>,
 ) -> io::Result<Outcome> {
-    let start = surface.now();
-    let mut slot: u32 = 0;
-    loop {
-        if let Some(key) = wait_for(surface, start + FRAME_CAP * slot)? {
-            finish(surface, base, kitty.as_deref_mut())?;
-            return Ok(Outcome::Skipped(key));
-        }
-        let (cols, rows) = surface.size()?;
-        let t_ms = surface.now().saturating_duration_since(start).as_secs_f64() * 1000.0;
-        if t_ms >= (boot.duration_ms)(rows) {
-            finish(surface, base, kitty.as_deref_mut())?;
-            return Ok(Outcome::Played);
-        }
-        let pose = (boot.pose_at)(t_ms, rows);
-        let launching = t_ms < pose::LAUNCH_MS;
-        draw_scene(
-            surface,
-            boot,
-            base,
-            theme,
-            (pose, launching),
-            kitty.as_deref_mut().map(|k| (k, (cols, rows))),
-        )?;
-        // The first slot after this draw: a late frame is dropped, never made up for in a burst.
-        let elapsed = surface.now().saturating_duration_since(start);
-        slot = u32::try_from(elapsed.as_nanos() / FRAME_CAP.as_nanos())
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
+    let mut show = Show::new(
+        *boot,
+        theme.clone(),
+        kitty.as_deref_mut().map(std::mem::take),
+        surface.now(),
+    );
+    let typed = show.end(surface, base);
+    if let (Some(path), Some(used)) = (kitty, show.kitty) {
+        *path = used;
     }
+    Ok(typed?.into_iter().next().map_or(Outcome::Played, Outcome::Skipped))
 }
 
-/// Waits for `slot`, returning the first key press that comes before it; `None` once the slot is here.
-fn wait_for(surface: &mut impl Surface, slot: Instant) -> io::Result<Option<Event>> {
-    loop {
-        let now = surface.now();
-        if now >= slot {
-            return Ok(None);
+/// One start's animation. It plays for as long as the app loads ([`Show::load_frame`], on a thread of its own), then goes to
+/// its ending over the app's first screen ([`Show::end`], on the UI thread). What is typed meanwhile is kept for the app.
+pub struct Show {
+    boot: Boot,
+    theme: Theme,
+    /// The spider is drawn as an image ([`KittyPath`]); the text stays ratatui text. `None`: the spider is text.
+    kitty: Option<KittyPath>,
+    start: Instant,
+    /// The next frame's slot: frame `k` is due at `start + k * FRAME_CAP`.
+    slot: u32,
+    /// The keys and pastes that came, in order.
+    typed: Vec<Event>,
+    /// A key was pressed: the app shows as soon as it is ready.
+    skipped: bool,
+    /// The launcher's label while the start ends: its own, or none after the frames of the load named a step.
+    end_label: &'static str,
+}
+
+impl Show {
+    /// A start that begins at `now`.
+    pub fn new(boot: Boot, theme: Theme, kitty: Option<KittyPath>, now: Instant) -> Self {
+        Self {
+            boot,
+            theme,
+            kitty,
+            start: now,
+            slot: 0,
+            typed: Vec::new(),
+            skipped: false,
+            end_label: scene::LABEL,
         }
-        if let Some(ev) = surface.poll(slot.saturating_duration_since(now))?
-            && is_press(&ev)
-        {
-            return Ok(Some(ev));
+    }
+
+    /// The next frame of a start whose app still loads, at its slot: the scene over a blank screen, with `label` in its
+    /// corner. A key does not end it (there is nothing to show yet); it is kept.
+    ///
+    /// # Errors
+    /// Reading the terminal or drawing failed.
+    pub fn load_frame(&mut self, surface: &mut impl Surface, label: &str) -> io::Result<()> {
+        while self.key_before_slot(surface)? {}
+        if label != scene::LABEL {
+            self.end_label = "";
+        }
+        self.draw(surface, None, &mut |_| {}, label).map(|_| ())
+    }
+
+    /// The keys and pastes that came so far, in order.
+    pub fn typed(&self) -> &[Event] {
+        &self.typed
+    }
+
+    /// Stops the animation where it is, for another picture of the same start: its image goes, and what was typed so far is
+    /// returned.
+    ///
+    /// # Errors
+    /// Drawing failed.
+    pub fn abandon(&mut self, surface: &mut impl Surface) -> io::Result<Vec<Event>> {
+        if let Some(kitty) = &mut self.kitty {
+            kitty.clear(surface)?;
+        }
+        Ok(std::mem::take(&mut self.typed))
+    }
+
+    /// Ends the start over the app's screen, which `base` draws: what is left of the timeline goes by in
+    /// [`pose::ENDING_MS`], or at once after a key. The last frame drawn is the base alone, so the UI's first frame is the
+    /// same buffer. Returns what was typed since the start, for the app.
+    ///
+    /// # Errors
+    /// Reading the terminal or drawing failed.
+    pub fn end(&mut self, surface: &mut impl Surface, base: &mut dyn FnMut(&mut Frame<'_>)) -> io::Result<Vec<Event>> {
+        let ready = surface.now().saturating_duration_since(self.start);
+        while !self.skipped && !self.key_before_slot(surface)? {
+            if !self.draw(surface, Some(ready), base, self.end_label)? {
+                break;
+            }
+        }
+        surface.render(true, &mut |frame: &mut Frame<'_>| base(frame))?;
+        if let Some(kitty) = &mut self.kitty {
+            kitty.clear(surface)?;
+        }
+        Ok(std::mem::take(&mut self.typed))
+    }
+
+    /// Draws the pose of now and moves on to the next slot; `false` (and nothing drawn) when the start is over.
+    fn draw(
+        &mut self,
+        surface: &mut impl Surface,
+        ready: Option<Duration>,
+        base: &mut dyn FnMut(&mut Frame<'_>),
+        label: &str,
+    ) -> io::Result<bool> {
+        let millis = |d: Duration| d.as_secs_f64() * 1000.0;
+        let (cols, rows) = surface.size()?;
+        let t = surface.now().saturating_duration_since(self.start);
+        let Some((pose, launching)) = (self.boot.pose_while)(millis(t), ready.map(millis), rows) else {
+            return Ok(false);
+        };
+        let (boot, theme, image) = (&self.boot, &self.theme, self.kitty.is_some());
+        surface.render(false, &mut |frame: &mut Frame<'_>| {
+            base(frame);
+            if pose.sheet != Some(0.0) {
+                compose(frame, boot, &pose, theme, image, launching.then_some(label));
+            }
+        })?;
+        if let Some(kitty) = &mut self.kitty {
+            kitty.show(surface, &pose, cols, rows)?;
+        }
+        // The first slot after this draw: a late frame is dropped, never made up for in a burst.
+        let elapsed = surface.now().saturating_duration_since(self.start);
+        self.slot = u32::try_from(elapsed.as_nanos() / FRAME_CAP.as_nanos())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        Ok(true)
+    }
+
+    /// Waits for the next slot and keeps what is typed; `true` when a key was pressed before the slot.
+    fn key_before_slot(&mut self, surface: &mut impl Surface) -> io::Result<bool> {
+        let slot = self.start + FRAME_CAP * self.slot;
+        loop {
+            let now = surface.now();
+            if now >= slot {
+                return Ok(false);
+            }
+            let Some(ev) = surface.poll(slot.saturating_duration_since(now))? else {
+                continue;
+            };
+            let key = is_press(&ev);
+            if key || matches!(ev, Event::Paste(_)) {
+                self.typed.push(ev);
+            }
+            if key {
+                self.skipped = true;
+                return Ok(true);
+            }
         }
     }
 }
@@ -168,46 +272,12 @@ fn is_press(ev: &Event) -> bool {
     matches!(ev, Event::Key(key) if key.kind == KeyEventKind::Press)
 }
 
-/// The final frame: the app's UI, cursor and all; on the kitty path the image is deleted.
-fn finish(
-    surface: &mut impl Surface,
-    base: &mut dyn FnMut(&mut Frame<'_>),
-    kitty: Option<&mut KittyPath>,
-) -> io::Result<()> {
-    surface.render(true, &mut |frame: &mut Frame<'_>| base(frame))?;
-    kitty.map_or(Ok(()), |k| k.clear(surface))
-}
-
-/// One boot frame at `(pose, launching)`: `launching` is the launcher's part of the timeline, where the label shows. At
-/// the end of the sheet's travel (`Some(0.0)`) it is the base alone. With `kitty` (and the screen size), the spider goes
-/// to the terminal as an image after the text is drawn.
-fn draw_scene(
-    surface: &mut impl Surface,
-    boot: &Boot,
-    base: &mut dyn FnMut(&mut Frame<'_>),
-    theme: &Theme,
-    (pose, launching): (Pose, bool),
-    kitty: Option<(&mut KittyPath, (u16, u16))>,
-) -> io::Result<()> {
-    let image = kitty.is_some();
-    surface.render(false, &mut |frame: &mut Frame<'_>| {
-        base(frame);
-        if pose.sheet != Some(0.0) {
-            compose(frame, boot, &pose, theme, image, launching);
-        }
-    })?;
-    match kitty {
-        Some((path, (cols, rows))) => path.show(surface, &pose, cols, rows),
-        None => Ok(()),
-    }
-}
-
 /// Paints the scene over the base in `frame`: the rows above the edge (and the whole screen without a sheet) are the
 /// scene over blank, and the base rows move down under it. The move is a rotation of the buffer, so it copies nothing.
-/// With `image`, only the sheet strip is text: the spider is the kitty image over the blank rows. While `launching` the
-/// rows below the edge are blank (boot.ts `loadFrame` shows nothing under the sheet), and with a scene on row 0 the label
-/// goes on row 0.
-fn compose(frame: &mut Frame<'_>, boot: &Boot, pose: &Pose, theme: &Theme, image: bool, launching: bool) {
+/// With `image`, only the sheet strip is text: the spider is the kitty image over the blank rows. While the launcher holds
+/// the screen (`label`) the rows below the edge are blank (boot.ts `loadFrame` shows nothing under the sheet), and with a
+/// scene on row 0 the label goes on row 0.
+fn compose(frame: &mut Frame<'_>, boot: &Boot, pose: &Pose, theme: &Theme, image: bool, label: Option<&str>) {
     let area = frame.area();
     let width = usize::from(area.width);
     let edge = (boot.rows)(pose.sheet, area.height);
@@ -223,13 +293,13 @@ fn compose(frame: &mut Frame<'_>, boot: &Boot, pose: &Pose, theme: &Theme, image
         (boot.paint)(buf, pose, theme, boot.art)
     };
     debug_assert_eq!(painted, edge, "the scene paints the rows the timeline expects");
-    if launching {
+    if let Some(label) = label {
         // Node draws nothing below the sheet edge until the climb: the base rows that moved under the edge are blank.
         for cell in &mut buf.content[usize::from(painted) * width..] {
             cell.reset();
         }
         if painted > 0 {
-            scene::label(buf, theme);
+            scene::label(buf, theme, label);
         }
     }
 }

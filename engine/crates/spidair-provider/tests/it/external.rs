@@ -489,6 +489,28 @@ async fn a_program_silent_after_accepting_a_stream_ends_it_as_a_retryable_stall(
     p.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_shutdown_closes_the_programs_input_and_waits_until_it_has_ended() {
+    need_node!();
+    let dir = Scratch::new();
+    let js = r"
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = require('readline').createInterface({input: process.stdin});
+rl.on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.type === 'hello') send({type:'response',id:m.id,command:'hello',success:true,data:{protocol:1,name:'x',capabilities:{}}});
+});
+rl.on('close', () => { require('fs').writeFileSync(process.argv[1], 'saved'); process.exit(0); });";
+    let saved = dir.file("saved.txt");
+    let mut spec = ExternalSpec::new("saver", "node");
+    spec.args = vec!["-e".into(), js.into(), saved.to_string_lossy().into_owned()];
+    let p = ExternalProvider::new(spec);
+    p.hello().await.unwrap();
+    assert!(!saved.exists(), "it runs on until it is asked to stop");
+    p.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&saved).unwrap_or_default(), "saved");
+}
+
 /// A login UI that answers from a script and records what it was asked.
 struct Script {
     answers: Mutex<VecDeque<Option<String>>>,
@@ -621,4 +643,40 @@ async fn provider_with_cache_serves_registered_external_providers() {
     assert_eq!(done(&events).text(), "echo: via registry");
     external::shutdown_all().await;
     assert!(!external::get(name).unwrap().is_running());
+}
+
+/// A provider that writes a Latin-1 byte (`0xE9`) on both pipes before its answers, as a program that prints in the
+/// system's code page does. `r1` and `s2` are the engine's first two request ids.
+#[cfg(unix)]
+const LATIN_1_PROVIDER: &str = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"hello"'*)
+      printf '\351t\351 ready\n' >&2
+      printf '\351t\351 ready\n'
+      printf 'after the byte\n' >&2
+      printf '%s\n' '{"type":"response","id":"r1","success":true,"data":{"protocol":1,"name":"latin"}}' ;;
+    *'"type":"stream"'*)
+      printf '\351t\351\n'
+      printf '%s\n' '{"type":"text_start","requestId":"s2","contentIndex":0}'
+      printf '%s\n' '{"type":"text_delta","requestId":"s2","contentIndex":0,"delta":"ok"}'
+      printf '%s\n' '{"type":"done","requestId":"s2","reason":"stop"}' ;;
+  esac
+done
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_byte_that_is_not_utf_8_on_a_pipe_does_not_end_the_reading_of_it() {
+    let dir = Scratch::new();
+    let mut spec = ExternalSpec::new("latin", "sh");
+    spec.args = vec!["-c".into(), LATIN_1_PROVIDER.into()];
+    spec.log_file = Some(dir.file("stderr.log"));
+    let provider = ExternalProvider::new(spec);
+    let events = run(&provider, prompt("latin", "hi")).await;
+    assert_eq!(done(&events).text(), "ok");
+    let log = || std::fs::read_to_string(dir.file("stderr.log")).unwrap_or_default();
+    wait_until("the stderr line after the byte", || log().contains("after the byte")).await;
+    assert!(log().contains("\u{fffd}t\u{fffd} ready"), "{}", log());
+    provider.shutdown().await;
 }
