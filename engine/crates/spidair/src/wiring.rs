@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use serde_json::Value;
-use spidair_agent::{Agent, HookChain, LifecycleHook, ToolHook};
+use spidair_agent::{Agent, AgentConfig, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
 use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
 use spidair_config::Env;
@@ -342,6 +342,10 @@ pub(crate) struct Wiring {
     headless: Arc<Headless>,
 }
 
+/// How a model that has `propose_plan` only through `use_tool` calls it, after [`PLAN_PROMPT_SECTION`].
+const PROPOSE_WITH_USE_TOOL: &str = "\nCall propose_plan through use_tool: \
+    {\"name\": \"propose_plan\", \"arguments\": {\"plan\": \"<the whole plan as Markdown>\"}}.";
+
 impl Wiring {
     /// Builds the hooks, the plan mode and the budget from `parts`.
     pub(crate) fn new(parts: Parts) -> Self {
@@ -427,18 +431,21 @@ impl Wiring {
         self.plan.clone()
     }
 
-    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on.
-    pub(crate) fn system_prompt(&self, base: &str) -> String {
-        if self.plan.enabled() {
-            format!("{base}\n\n{PLAN_PROMPT_SECTION}")
-        } else {
-            base.to_owned()
+    /// `base` (the system prompt without the plan section) with the plan section while plan mode is on. The section says how
+    /// the agent of `cfg` calls `propose_plan`: a model without native tool changes does not have it in its tool list, and
+    /// adding it there would re-write the cached prompt from its first token.
+    pub(crate) fn system_prompt(&self, base: &str, cfg: &AgentConfig) -> String {
+        if !self.plan.enabled() {
+            return base.to_owned();
         }
+        let dispatched = cfg.lazy_tools.is_some() && !spidair_agent::declares_mid_conversation(&cfg.model);
+        let how = if dispatched { PROPOSE_WITH_USE_TOOL } else { "" };
+        format!("{base}\n\n{PLAN_PROMPT_SECTION}{how}")
     }
 
     /// Sets the agent's system prompt for the next prompt (see [`Wiring::system_prompt`]).
     pub(crate) fn prompt_starts(&self, agent: &Agent, base: &str) {
-        agent.set_system_prompt(self.system_prompt(base));
+        agent.set_system_prompt(self.system_prompt(base, &agent.config()));
     }
 
     /// The plan the last `propose_plan` handed over to a headless approver, if any (taken: shown once).
@@ -633,6 +640,19 @@ mod tests {
         assert_eq!(read_verify_settings(dir.path()), VerifySettings::default());
     }
 
+    /// A provider nobody asks.
+    struct Silent;
+
+    impl spidair_types::Provider for Silent {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+    }
+
     #[test]
     fn plan_section_follows_plan_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -651,11 +671,27 @@ mod tests {
             verify: no_verify(),
         };
         let on = Wiring::new(parts());
-        assert!(on.system_prompt("base").starts_with("base\n\nPlan mode is on"));
+        let mut cfg = AgentConfig::new(Arc::new(Silent), spidair_types::Model::default());
+        let listed = on.system_prompt("base", &cfg);
+        assert!(listed.starts_with("base\n\nPlan mode is on"));
+        assert!(
+            !listed.contains("use_tool"),
+            "without a registry the tool is in the list"
+        );
         let off = Wiring::new(Parts {
             plan_on: false,
             ..parts()
         });
-        assert_eq!(off.system_prompt("base"), "base");
+        assert_eq!(off.system_prompt("base", &cfg), "base");
+        // The section told a model to call a tool that was not in its list, and the call failed.
+        cfg.lazy_tools = Some(spidair_lazy::Registry::new(Vec::new(), Vec::new(), None));
+        let dispatched = on.system_prompt("base", &cfg);
+        assert!(
+            dispatched.contains(r#"use_tool: {"name": "propose_plan", "arguments": {"plan": "#),
+            "{dispatched}"
+        );
+        cfg.model.api = "anthropic-messages".into();
+        cfg.model.compat = Some(json!({"supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true}));
+        assert_eq!(on.system_prompt("base", &cfg), listed, "a native model has it declared");
     }
 }

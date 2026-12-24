@@ -64,7 +64,12 @@ struct Servers {
 fn asks_the_model(command: &AppCommand) -> bool {
     matches!(
         command,
-        AppCommand::Prompt(_) | AppCommand::Continuation(_) | AppCommand::StartQueued | AppCommand::Compact
+        AppCommand::Prompt(_)
+            | AppCommand::Continuation(_)
+            | AppCommand::StartQueued
+            | AppCommand::Compact
+            | AppCommand::Loop(_)
+            | AppCommand::AnswerQuestion { .. }
     )
 }
 
@@ -224,6 +229,19 @@ async fn show(mut asked: watch::Receiver<Vec<String>>, ui: UnboundedSender<UiReq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command that starts a run of an idle agent waits: the menu of `enable_tools` is fixed with the first request.
+    #[test]
+    fn a_loop_and_an_answer_wait_for_the_servers_as_a_prompt_does() {
+        let answer = AppCommand::AnswerQuestion {
+            id: "q1".into(),
+            answer: "yes".into(),
+        };
+        for command in [AppCommand::Prompt("x".into()), AppCommand::Loop("1 x".into()), answer] {
+            assert!(asks_the_model(&command), "{command:?}");
+        }
+        assert!(!asks_the_model(&AppCommand::NewSession));
+    }
 
     #[test]
     fn the_message_that_waits_is_named_by_its_start() {

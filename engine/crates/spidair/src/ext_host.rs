@@ -41,7 +41,7 @@ use spidair_ext::registry::{Extension, Registry, RunningJob, ToolCall as ExtTool
 use spidair_rpc::system_notice;
 use spidair_todo::TodoStore;
 use spidair_types::{
-    AgentEvent, BoxFuture, ContentBlock, Error, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    AgentEvent, BoxFuture, ContentBlock, Error, Message, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
     UserMessage,
 };
 
@@ -102,24 +102,30 @@ impl ExtHost {
     /// extension is reported on stderr once and otherwise ignored. A user extension whose name is a built-in's or
     /// another user extension's is reported and not dispatched.
     pub fn new(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Print)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Print)
     }
 
     /// [`ExtHost::new`] for the rpc host: the same extensions, with the rpc rules of the module docs.
     pub fn for_rpc(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Rpc)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Rpc)
     }
 
     /// [`ExtHost::new`] for the interactive TUI, with the TUI rules of the module docs.
     pub fn for_tui(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Tui)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Tui)
     }
 
     #[expect(
         clippy::print_stderr,
         reason = "construction of the extension host, before any screen opens (startup of every mode)"
     )]
-    fn with_mode(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>, mode: Mode) -> Self {
+    fn with_mode(
+        guard: Arc<dyn ToolHook>,
+        disabled: &[String],
+        saved: &Value,
+        extra: Vec<Box<dyn Extension>>,
+        mode: Mode,
+    ) -> Self {
         // herdr reports the pane its process runs in. Only modes with a terminal pane of their own have one: an rpc
         // child (a subagent) inherits its parent's HERDR_* variables and would report and release the parent's pane.
         let mut disabled = disabled.to_vec();
@@ -138,7 +144,7 @@ impl ExtHost {
             );
         }
         let mut taken: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
-        let mut slots: Vec<Slot> = ext_builtin::builtin_extensions(&disabled)
+        let mut slots: Vec<Slot> = ext_builtin::builtin_extensions(&disabled, saved)
             .into_iter()
             .map(slot)
             .collect();
@@ -166,9 +172,24 @@ impl ExtHost {
         }
     }
 
-    /// The extensions for the agent directory `agent_dir`: `nativeExtensions.disabled` is read from its `settings.json`.
+    /// The extensions of `mode` as the `nativeExtensions` of `agent_dir`'s `settings.json` wants them: which are off, and the
+    /// settings `spidair ext` and the Settings tab saved for each.
+    fn with_saved(
+        guard: Arc<dyn ToolHook>,
+        agent_dir: &Path,
+        extra: Vec<Box<dyn Extension>>,
+        mode: Mode,
+    ) -> Result<Self> {
+        let disabled = disabled_from_settings(agent_dir)?;
+        let settings = settings_json(agent_dir)?;
+        let saved = settings.pointer("/nativeExtensions/settings").unwrap_or(&Value::Null);
+        Ok(Self::with_mode(guard, &disabled, saved, extra, mode))
+    }
+
+    /// The extensions for the agent directory `agent_dir`: `nativeExtensions.disabled` and the extensions' saved settings are read from its
+    /// `settings.json`.
     pub fn from_settings(guard: Arc<dyn ToolHook>, agent_dir: &Path, extra: Vec<Box<dyn Extension>>) -> Result<Self> {
-        Ok(Self::new(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Print)
     }
 
     /// [`ExtHost::from_settings`] for the interactive TUI.
@@ -177,7 +198,7 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Ok(Self::for_tui(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Tui)
     }
 
     /// [`ExtHost::from_settings`] for the rpc host.
@@ -186,7 +207,7 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Ok(Self::for_rpc(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Rpc)
     }
 
     /// Delivers `name` with `payload` to every extension that handles it, in load order. Answers are returned
@@ -223,11 +244,9 @@ impl ExtHost {
     /// [`ExtHost::set_agent_model`] left it.
     pub fn set_session(&self, session: Option<(&str, &Path)>) {
         let mut slot = lock(&self.session);
-        let model = slot.get("model").cloned().unwrap_or(Value::Null);
-        *slot = match session {
-            Some((id, file)) => json!({"id": id, "file": file.to_string_lossy(), "model": model}),
-            None => json!({"id": null, "file": null, "model": model}),
-        };
+        let (id, file) = session.unzip();
+        slot["id"] = json!(id);
+        slot["file"] = json!(file.map(Path::to_string_lossy));
     }
 
     /// Gives the extensions the away latch (`Extension::set_away_latch`): set while away mode is on, read by the command
@@ -239,10 +258,13 @@ impl ExtHost {
     }
 
     /// Gives the extensions the agent's model as `provider/id`, with the session (the herdr port reports it as the
-    /// pane's display name). Call it after [`ExtHost::set_session`] and when the model changes.
+    /// pane's display name), and its working directory (away watches the commits there). Call it after
+    /// [`ExtHost::set_session`] and when one of them changes.
     pub fn set_agent_model(&self, agent: &Agent) {
-        let model = agent.config().model;
-        lock(&self.session)["model"] = json!(format!("{}/{}", model.provider, model.id));
+        let cfg = agent.config();
+        let mut session = lock(&self.session);
+        session["model"] = json!(format!("{}/{}", cfg.model.provider, cfg.model.id));
+        session["cwd"] = json!(cfg.cwd.to_string_lossy());
     }
 
     /// The session's task list as the extensions read it (`Extension::set_todo_list`), or `None` until the host hands
@@ -383,17 +405,25 @@ impl ExtHost {
         }
     }
 
+    /// Gives the extensions what `agent` waits for now: its running background jobs and its provider. Read when it is needed: away
+    /// decides by it whether a settled run is woken by itself, and the last tick can be minutes old.
+    fn set_agent_facts(&self, agent: &Agent) {
+        let jobs = running_jobs(agent);
+        let waiting = agent.request_wait().is_some() || agent.pending_resume().is_some();
+        for slot in lock(&self.slots).iter_mut() {
+            slot.registry.set_running_jobs(&jobs);
+            slot.registry.set_usage_waiting(waiting);
+        }
+    }
+
     /// One tick of the extension timer ([`ExtHost::spawn_tick`]): each extension gets `Extension::tick`, and what it
     /// queued is applied at once, because a reminder that starts a turn has nothing else to apply it while the session
     /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen. What others have
     /// queued (a tool call, an event) is left for the mode's own [`ExtHost::apply`], which can show and save it.
     pub fn tick(&self, agent: &Agent) {
-        let jobs = running_jobs(agent);
-        let waiting = agent.request_wait().is_some() || agent.pending_resume().is_some();
+        self.set_agent_facts(agent);
         let mut fresh = Vec::new();
         for slot in lock(&self.slots).iter_mut() {
-            slot.registry.set_running_jobs(&jobs);
-            slot.registry.set_usage_waiting(waiting);
             slot.registry.tick();
             fresh.extend(slot.registry.take_effects().into_iter().map(|effect| Queued::Effect {
                 extension: slot.name.clone(),
@@ -491,7 +521,7 @@ impl ExtHost {
     /// Maps one agent event to the host events the default-on extensions subscribe to, and delivers them.
     /// `agent_settled` is the agent's own event (see [`AgentEvent::AgentSettled`]), so every host that delivers all
     /// events delivers the same settle as its `agent_end`.
-    pub fn on_agent_event(&self, event: &AgentEvent) {
+    pub fn on_agent_event(&self, agent: &Agent, event: &AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
                 self.emit(EventName::AgentStart, json!({}));
@@ -503,6 +533,14 @@ impl ExtHost {
                 );
             }
             AgentEvent::MessageStart { message } => {
+                // Pi's `before_agent_start`, in every mode: each user message as it joins the conversation, whoever sent it. An
+                // extension's own steer comes this way too, so the extension can tell it from the user's.
+                if let Message::User(user) = message.as_ref() {
+                    self.emit(
+                        EventName::BeforeAgentStart,
+                        json!({"prompt": user.content.text(), "messageType": "user"}),
+                    );
+                }
                 self.emit(EventName::MessageStart, json!({"message": to_json(message)}));
             }
             AgentEvent::MessageUpdate {
@@ -542,6 +580,7 @@ impl ExtHost {
                 self.emit(EventName::AgentEnd, json!({"messages": to_json(messages)}));
             }
             AgentEvent::AgentSettled { aborted } => {
+                self.set_agent_facts(agent);
                 self.emit(EventName::AgentSettled, json!({"aborted": aborted}));
             }
             // TurnStart is not dispatched here: `ToolHook::turn_start` dispatches it in the agent's turn, before the
@@ -805,7 +844,9 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
         Effect::WithdrawQueued { texts } => {
             agent.withdraw(&texts);
         }
-        Effect::SendUserMessage { text, .. } if mode != Mode::Print => agent.start(UserMessage::new(text)),
+        Effect::SendUserMessage { text, .. } if mode != Mode::Print => {
+            agent.start(UserMessage::new(text));
+        }
         Effect::SetStatus { key, text } if mode == Mode::Tui => out.set_status(&key, text.as_deref()),
         Effect::AppendEntry { entry_type, data } => {
             if entry_type == ext_builtin::AWAY_ACTIVATION_ENTRY {
@@ -932,14 +973,7 @@ impl ToolHook for ExtHost {
 /// is missing, or the file is not valid JSON (the config load reports that as a startup notice). Non-string entries are
 /// skipped.
 pub fn disabled_from_settings(agent_dir: &Path) -> Result<Vec<String>> {
-    let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let Ok(settings) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
-        return Ok(Vec::new());
-    };
+    let settings = settings_json(agent_dir)?;
     let Some(list) = settings.pointer("/nativeExtensions/disabled") else {
         return Ok(Vec::new());
     };
@@ -947,6 +981,16 @@ pub fn disabled_from_settings(agent_dir: &Path) -> Result<Vec<String>> {
         .as_array()
         .ok_or_else(|| Error::Config("nativeExtensions.disabled must be an array".into()))?;
     Ok(names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+}
+
+/// `settings.json` in `agent_dir`; null when it is missing or is not valid JSON.
+fn settings_json(agent_dir: &Path) -> Result<Value> {
+    let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default())
 }
 
 /// Serialises a value for an extension payload. Serialisation of these types does not fail; `null` if it did.
@@ -966,6 +1010,9 @@ mod race;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod guards;
+    mod waits;
     use spidair_ext::event::HostEvent;
     use spidair_ext::registry::{Cx, Extension, QUARANTINE_AFTER};
     use std::sync::atomic::Ordering;
@@ -1317,6 +1364,10 @@ mod tests {
             .before_call("c2", "ask_user_question", &json!({"questions": []}))
             .expect_err("away blocks the question");
         assert!(reason.contains("The user is away (away mode)"), "{reason}");
+        let reason = host
+            .before_call("c3", "propose_plan", &json!({"plan": "x"}))
+            .expect_err("nobody can approve it");
+        assert!(reason.contains("nobody can approve a plan"), "{reason}");
         // The agent's settle is read against the task list the host handed over: an open item continues the run.
         let store = TodoStore::new(spidair_todo::TodoState::default());
         store.apply(&spidair_todo::TodoParams {

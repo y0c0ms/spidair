@@ -31,8 +31,7 @@ pub(crate) async fn register_external(config: &mut Config, env: &Env) {
 }
 
 /// [`register_external`] for a start that shows its screen first: returns the providers still to be asked for their models. The
-/// models of their last start are in `config` meanwhile. One that has none is asked now when `needs` says this start cannot
-/// go without it.
+/// models of their last start are in `config` meanwhile. One is asked now when `needs` says this start cannot go without it.
 pub(crate) async fn register_external_behind(config: &mut Config, env: &Env, needs: Needs<'_>) -> Vec<LateProvider> {
     register_with(config, env, may_ask(at_a_terminal(), env), Some(needs)).await
 }
@@ -41,8 +40,9 @@ fn at_a_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Whether a start cannot go on without the models of the provider it is given by name.
-type Needs<'a> = &'a (dyn Fn(&Config, &str) -> bool + Sync);
+/// Whether a start cannot go on without asking the provider it is given by name; `true` as the last argument when the models of
+/// its last start are in the config already.
+type Needs<'a> = &'a (dyn Fn(&Config, &str, bool) -> bool + Sync);
 
 /// A provider that is asked for its models behind the screen.
 pub(crate) struct LateProvider {
@@ -155,7 +155,7 @@ async fn register_with(config: &mut Config, env: &Env, can_ask: bool, behind: Op
                 config.register_external(&cfg.name, models);
                 external::register(provider.clone());
             }
-            if known || !needs(config, &cfg.name) {
+            if !needs(config, &cfg.name, known) {
                 let kept = kept.filter(|_| known);
                 late.push(LateProvider { cfg, provider, kept });
                 continue;
@@ -421,6 +421,27 @@ mod tests {
                 .known_capabilities()
                 .is_some_and(|c| c.login)
         );
+        external::shutdown_all().await;
+    }
+
+    /// The list of the last start is used without asking, unless this start needs what it does not have.
+    #[tokio::test]
+    async fn a_provider_with_a_kept_list_is_asked_when_the_start_needs_more() {
+        if !node_runs_the_provider() {
+            eprintln!("skipped: node does not run the fake provider");
+            return;
+        }
+        let s = Setup::new();
+        let cfg = s.declare("fakekept", &json!({}));
+        s.decide(&cfg, true);
+        for (needs, wanted) in [(false, 1), (true, 2)] {
+            keep(&s.agent(), &cfg, &[json!({"id": "echo", "name": "Echo"})]);
+            let mut config = s.config();
+            let late = register_with(&mut config, &s.env(), false, Some(&|_, _, known| known && needs)).await;
+            assert_eq!(late.is_empty(), needs, "else it is asked behind the screen");
+            let listed = config.models().iter().filter(|m| m.provider == "fakekept").count();
+            assert_eq!(listed, wanted);
+        }
         external::shutdown_all().await;
     }
 

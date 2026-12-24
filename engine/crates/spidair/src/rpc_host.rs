@@ -262,7 +262,9 @@ impl spidair_rpc::Host for RpcHost {
     }
 
     fn reload_credentials(&self) -> std::result::Result<(), String> {
-        self.config.reload_auth().map_err(|e| e.to_string())
+        self.config.reload_auth().map_err(|e| e.to_string())?;
+        // The list of the last refresh has only the models the credentials of that time could use.
+        self.reread_models().map(|_| ())
     }
 
     fn set_long_retention(&self, long: bool) -> bool {
@@ -403,6 +405,21 @@ mod tests {
             requests.recv().await.expect("second request"),
             "POST /chat/completions HTTP/1.1"
         );
+    }
+
+    /// After any refresh of the catalogue, the models of a provider the user had just logged in to stayed out of the list.
+    #[tokio::test]
+    async fn a_login_brings_the_providers_models_also_after_a_refresh() {
+        let dir = agent_dir("http://127.0.0.1:1");
+        let config = config(&dir, &[]);
+        let host = host(&config, dir.path());
+        let listed = |provider: &str| host.available_models().iter().any(|m| m.provider == provider);
+        host.reread_models().expect("a refresh");
+        assert!(listed("anth") && !listed("oai"));
+        let auth = r#"{"oai": {"type": "api_key", "key": "sk-test"}}"#;
+        std::fs::write(dir.path().join("auth.json"), auth).expect("auth.json");
+        host.reload_credentials().expect("the credentials");
+        assert!(listed("anth") && listed("oai"));
     }
 
     #[tokio::test]

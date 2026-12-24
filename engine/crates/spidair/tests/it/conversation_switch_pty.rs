@@ -13,7 +13,7 @@ use spidair_testkit::mock_anthropic::Reply;
 use crate::interactive_pty::{ENTER, Harness, MODEL, Term, wait_for_requests};
 
 /// models.json with the harness's model as one that takes native mid-conversation tool changes.
-fn native_tool_changes(h: &Harness) {
+pub(crate) fn native_tool_changes(h: &Harness) {
     let path = h.agent.join("models.json");
     let mut models: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     models["providers"]["anthropic"]["modelOverrides"][MODEL]["compat"] =
@@ -52,7 +52,7 @@ fn unmarked(value: &Value) -> Value {
 }
 
 /// Checks that `next` sends the `tools` and every message of `earlier`, unchanged and first.
-fn assert_continues(earlier: &Value, next: &Value) {
+pub(crate) fn assert_continues(earlier: &Value, next: &Value) {
     assert_eq!(
         unmarked(&next["tools"]),
         unmarked(&earlier["tools"]),
@@ -213,4 +213,41 @@ fn a_session_started_in_plan_mode_keeps_its_fixed_tools_after_plan_mode_and_a_sw
     assert!(first.contains(&"propose_plan".to_owned()), "{first:?}");
     assert_eq!(fixed_tools(&requests[2]), first, "/tree after plan mode");
     assert_continues(&requests[2], &requests[3]);
+}
+
+/// A message typed during a run names a bundle. It loaded nothing, and the resume of the session loaded it: the model had no tool
+/// for what was asked, and the next process sent the cached conversation again.
+#[test]
+fn a_bundle_named_during_a_run_is_loaded_there_and_a_resume_keeps_its_place() {
+    let h = Harness::new(vec![
+        Reply::ToolUse {
+            id: "toolu_wait".into(),
+            name: "bash".into(),
+            input: json!({"command": "sleep 3"}),
+            then_text: "both done".into(),
+        },
+        Reply::Text("resumed answer".into()),
+    ]);
+    native_tool_changes(&h);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("first prompt");
+    term.wait_for("sleep 3");
+    term.type_line("delegate the rest to a subagent");
+    term.wait_for("both done");
+    term.wait_settled(Duration::from_millis(400));
+    term.quit();
+    let requests = wait_for_requests(&h.mock, 2);
+    assert!(
+        requests[1]["messages"].to_string().contains("tool_addition"),
+        "the bundle is loaded with the message: {}",
+        requests[1]["messages"]
+    );
+
+    let mut again = h.spawn(&["-c"]);
+    again.wait_for("both done");
+    turn(&mut again, "asked after the restart", "resumed answer");
+    let requests = wait_for_requests(&h.mock, 3);
+    assert_continues(&requests[1], &requests[2]);
+    again.quit();
 }

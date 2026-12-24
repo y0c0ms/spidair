@@ -10,7 +10,7 @@ use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_rpc::ServeInfo;
 use spidair_session::{Saver, new_session_id};
-use spidair_types::{AgentEvent, Error, Message, Result, Tool};
+use spidair_types::{AgentEvent, Error, Result, Tool};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 
@@ -221,18 +221,9 @@ async fn ext_pump(
 }
 
 /// Hands one agent event to the extensions, applies the effects they queue, and writes their quarantine notices to
-/// stderr. A user message starts a run: it is also Pi's `before_agent_start`, which the rpc host sends once per user
-/// message (print mode sends it once per process).
+/// stderr.
 fn deliver(ext: &ExtHost, agent: &Agent, out: &mut RpcOutput, event: &AgentEvent) {
-    if let AgentEvent::MessageStart { message } = event
-        && let Message::User(user) = message.as_ref()
-    {
-        ext.emit(
-            EventName::BeforeAgentStart,
-            json!({"prompt": user.content.text(), "messageType": "user"}),
-        );
-    }
-    ext.on_agent_event(event);
+    ext.on_agent_event(agent, event);
     ext.apply(agent, out);
     for line in ext.take_notices() {
         eprintln!("{line}");

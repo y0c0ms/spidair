@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use spidair_types::{Extra, Message, Result, ToolResultMessage};
+use spidair_types::{AssistantMessage, Extra, Message, Result, ToolResultMessage};
 
 use crate::entry::{CustomEntry, Entry, MessageEntry};
 use crate::index::{Kind, Record};
@@ -15,8 +15,8 @@ const STAND_IN: &str = "outline-entry:";
 impl Session {
     /// The entries from the root to the leaf, for a reader of the prompts, the compactions and the results of `tools`.
     ///
-    /// These are read whole, and so is every entry a context edit or a repair names. In place of an answer, an
-    /// extension's entry or a setting stands an empty entry with its id: none of them is a turn of the user's side. In
+    /// These are read whole, and so is every entry a context edit or a repair names. In place of an answer stands an empty
+    /// answer, so a reader sees where a request ended; in place of an extension's entry or a setting, an empty entry. In
     /// place of another tool result stands a result without its output; its call id is not in the index, so it carries a
     /// name for it that [`Session::outlined_call`] turns into the call id.
     pub fn path_outline(&self, tools: &[&str]) -> Result<Vec<Entry>> {
@@ -71,16 +71,21 @@ impl Session {
 
 /// The entry that stands in for `record` in an outline.
 fn stand_in(record: &Record) -> Entry {
-    if let Kind::ToolResult { tool } = &record.kind {
+    let message = match &record.kind {
+        Kind::ToolResult { tool } => Some(Message::ToolResult(ToolResultMessage {
+            tool_call_id: format!("{STAND_IN}{}", record.id),
+            tool_name: tool.clone(),
+            ..ToolResultMessage::default()
+        })),
+        Kind::Assistant { .. } => Some(Message::Assistant(AssistantMessage::default())),
+        _ => None,
+    };
+    if let Some(message) = message {
         return Entry::Message(MessageEntry {
             id: record.id.clone(),
             parent_id: None,
             timestamp: String::new(),
-            message: Message::ToolResult(ToolResultMessage {
-                tool_call_id: format!("{STAND_IN}{}", record.id),
-                tool_name: tool.clone(),
-                ..ToolResultMessage::default()
-            }),
+            message,
             extra: Extra::new(),
         });
     }
@@ -96,7 +101,7 @@ fn stand_in(record: &Record) -> Entry {
 
 #[cfg(test)]
 mod tests {
-    use spidair_types::{AssistantMessage, ContentBlock, UserMessage};
+    use spidair_types::{ContentBlock, UserMessage};
 
     use super::*;
 
@@ -138,6 +143,10 @@ mod tests {
             panic!("a result stands in for a result: {:?}", outline[2]);
         };
         assert_eq!(outline[2].id(), plain);
+        assert!(
+            matches!(&outline[1], Entry::Message(m) if matches!(&m.message, Message::Assistant(_))),
+            "an answer stands in for an answer"
+        );
         assert_eq!(stand_in.tool_name, "bash", "the reader still knows whose result it is");
         assert_eq!(
             session.outlined_call(&stand_in.tool_call_id).unwrap().as_deref(),

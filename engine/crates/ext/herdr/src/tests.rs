@@ -719,6 +719,8 @@ fn a_session_switch_reports_the_new_session_file_and_resume_then_the_state_and_r
     });
     rig.fire(EventName::SessionStart, Value::Null);
     rig.sent();
+    // The file names this process, which runs: it is its own record, not another spidair's.
+    processes(&mut rig, &[(4242, Some("spidair"))]);
     rig.ext.set_host(HostInfo {
         session_id: Some("sess-2".into()),
         session_file: Some("/s/sess-2.jsonl".into()),

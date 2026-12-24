@@ -59,7 +59,7 @@ impl Sink {
         }
         self.renderer.event(event);
         if let Some(ext) = self.ext.clone() {
-            ext.on_agent_event(event);
+            ext.on_agent_event(&self.agent, event);
             self.apply_ext(&ext);
         }
     }
@@ -116,6 +116,8 @@ const PRINT_WAIT_VAR: &str = "SPIDAIR_PRINT_WAIT_MINUTES";
 const PRINT_WAIT_DEFAULT: Duration = Duration::from_mins(10);
 /// Exit code when the print wait limit ends the run (as `timeout(1)` uses).
 const TIMED_OUT_CODE: u8 = 124;
+/// Exit code when Ctrl-C ends print mode before it has its prompt (as a shell reports SIGINT).
+const INTERRUPTED_CODE: u8 = 130;
 
 /// A started engine.
 pub(crate) struct App {
@@ -142,6 +144,8 @@ pub(crate) struct App {
     /// The hooks, plan mode and budget of the agent; the system prompt without the plan section (see `wiring`).
     wiring: Wiring,
     base_prompt: String,
+    /// Runs the subagents; `None` when the tool is not offered. It knows the reports the session is still owed.
+    runner: Option<Arc<spidair_subagents::runner::Runner>>,
 }
 
 /// Forwards every Ctrl-C to a channel (the first aborts a run, the next one quits).
@@ -244,7 +248,6 @@ impl App {
         }
         let brief = spidair_brief::brief_enabled_for_print(config.settings().workspace_brief.enabled);
         let events = agent.subscribe_effects();
-        subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
         let sink = Sink {
             renderer: Renderer::new(args.json(), std::io::stdout(), std::io::stderr()),
             session,
@@ -274,6 +277,7 @@ impl App {
             rewind,
             wiring,
             base_prompt,
+            runner,
         })
     }
 
@@ -392,11 +396,39 @@ impl App {
         }
     }
 
+    /// What was piped to stdin, whole. `Err` is the exit code when it cannot be read or a stop came first: whoever started this
+    /// process may hold the pipe open for good, so the read is on a thread of its own.
+    async fn piped(&mut self) -> std::result::Result<Option<String>, u8> {
+        if std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        let read = tokio::task::spawn_blocking(|| {
+            let mut bytes = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut bytes).map(|_| bytes)
+        });
+        tokio::select! {
+            read = read => match read.map_err(std::io::Error::other).and_then(|read| read) {
+                // A log or a file of another encoding is still what the user asked about.
+                Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) => {
+                    self.sink.renderer.note(&format!("stdin could not be read: {e}"));
+                    Err(1)
+                }
+            },
+            Some(code) = self.stops.recv() => Err(code),
+            Some(()) = self.interrupts.recv() => Err(INTERRUPTED_CODE),
+        }
+    }
+
     /// Print mode: answers the prompt (and piped stdin), then exits; 1 when the run failed or nothing was asked.
     pub(crate) async fn print(mut self, args: &Args) -> u8 {
-        let stdin = std::io::stdin();
-        let mut piped = String::new();
-        let piped = (!stdin.is_terminal() && stdin.lock().read_to_string(&mut piped).is_ok()).then_some(piped);
+        let piped = match self.piped().await {
+            Ok(piped) => piped,
+            Err(code) => {
+                self.shutdown().await;
+                return code;
+            }
+        };
         let Some(text) = args.initial_prompt(piped) else {
             self.sink
                 .renderer
@@ -407,7 +439,11 @@ impl App {
             self.sink.renderer.json_line(lock(s).header());
         }
         self.sink.emit_session_start();
-        self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
+        // The reports the session is owed join the prompt's run, so there is one answer. Not before the prompt is known: a
+        // report the model was given counts as delivered, and without a prompt this process ends before its file has it.
+        for report in subagents::owed_runs(self.runner.as_ref(), self.sink.session.as_ref()) {
+            self.agent.notice(report);
+        }
         self.run_prompt(&text).await;
         self.wait_open_jobs().await;
         // The answer and its jobs are done: the pane waits for the operator before the session ends.
@@ -425,6 +461,10 @@ impl App {
     /// or on Ctrl-C.
     async fn next_line(&mut self) -> Option<String> {
         loop {
+            // A stop that came during a run has aborted it: with the run over, nothing more is asked for.
+            if self.stopped.is_some() && self.agent.is_idle() {
+                return None;
+            }
             tokio::select! {
                 line = stdin().next_line() => return line,
                 Some(event) = self.events.recv() => {
@@ -459,14 +499,20 @@ impl App {
     }
 
     /// Line mode: `> ` prompts until `/quit`, end of input or Ctrl-C while idle. Job results that arrive while
-    /// idle are shown. The first line says the approval mode.
-    pub(crate) async fn lines(mut self) -> u8 {
+    /// idle are shown. The first line says the approval mode. Words on the command line are the first prompt.
+    pub(crate) async fn lines(mut self, args: &Args) -> u8 {
         self.sink.renderer.note(&format!("approval: {}", self.approver.mode()));
         self.sink.emit_session_start();
+        subagents::deliver_owed_runs(self.runner.as_ref(), self.sink.session.as_ref(), &self.agent);
+        let mut first = args.initial_prompt(None);
         loop {
             self.sink.renderer.prompt();
-            let Some(line) = self.next_line().await else {
-                break;
+            let line = match first.take() {
+                Some(words) => words,
+                None => match self.next_line().await {
+                    Some(line) => line,
+                    None => break,
+                },
             };
             let next = match line.trim() {
                 "" => Next::Continue,
@@ -479,10 +525,7 @@ impl App {
                     self.sink.renderer.note(&approve::command(cmd, &self.approver));
                     Next::Continue
                 }
-                text => {
-                    self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
-                    self.run_prompt(text).await
-                }
+                text => self.run_prompt(text).await,
             };
             if next == Next::Quit || self.stopped.is_some() {
                 break;

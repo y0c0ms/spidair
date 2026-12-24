@@ -400,10 +400,12 @@ impl Registry {
                 log_line(&format!("could not record run {id} as undelivered: {e}"));
             }
         }
-        self.jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(job_id.to_owned(), ids.to_vec());
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        // A run that was revived brings its next result under this id: the job that started it has only the one before.
+        for runs in jobs.values_mut() {
+            runs.retain(|run| !ids.contains(run));
+        }
+        jobs.insert(job_id.to_owned(), ids.to_vec());
     }
 
     /// Records that the result of job `job_id` reached the conversation: its runs are delivered. A job no run was made
@@ -962,6 +964,25 @@ mod tests {
             Registry::new(runs).undelivered("sess-a").is_empty(),
             "delivered: not again"
         );
+    }
+
+    /// A run of a job was revived by an answer: the job's result marked it delivered while its new report was still to come, and
+    /// an engine that ended in between lost that report.
+    #[test]
+    fn a_revived_run_is_delivered_by_its_own_result_and_not_by_the_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().join("runs"));
+        let (revived, other) = (add(&r, None, "worker").id, add(&r, None, "worker").id);
+        let delivered = |id: &str| {
+            let record = std::fs::read_to_string(r.runs_dir.join(id).join("run.json")).unwrap();
+            serde_json::from_str::<serde_json::Value>(&record).unwrap()["delivered"] == true
+        };
+        r.expect_delivery(&[revived.clone(), other.clone()], "job-1");
+        r.expect_delivery(std::slice::from_ref(&revived), &revived);
+        r.mark_delivered("job-1");
+        assert!(delivered(&other) && !delivered(&revived));
+        r.mark_delivered(&revived);
+        assert!(delivered(&revived));
     }
 
     #[cfg(unix)]

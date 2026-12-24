@@ -73,7 +73,8 @@ impl McpLoginTool {
             .collect()
     }
 
-    async fn run(&self, server: &str, ctx: &ToolContext) -> std::result::Result<String, String> {
+    /// Signs in to `server`: what the model reads, and the names of the server's tools, which are loaded now.
+    async fn run(&self, server: &str, ctx: &ToolContext) -> std::result::Result<(String, Vec<String>), String> {
         let Some(bundle) = self.bundles.iter().find(|b| b.name() == server) else {
             return Err(format!(
                 "no MCP server named {server} in mcp.json; the ones that can sign in: {}",
@@ -98,13 +99,13 @@ impl McpLoginTool {
         let (signed, tools) = sign_in_and_load(&self.agent_dir, bundle, &self.ui, interrupt).await?;
         let names: Vec<String> = tools.iter().map(|t| t.definition().name).collect();
         if let Some(registry) = self.registry.get() {
-            registry.add_bundle(Bundle::new(server, &[], tools));
-            registry.restore(&[server]);
+            load_tools(registry, server, tools, &names);
         }
-        Ok(format!(
+        let text = format!(
             "{signed}. Its tools are loaded in this session: {}.",
             list_or_none(&names)
-        ))
+        );
+        Ok((text, names))
     }
 
     /// Asks the user; no answer (the UI is gone) is a no.
@@ -117,6 +118,13 @@ impl McpLoginTool {
         });
         asked.is_ok() && answer.await.unwrap_or(false)
     }
+}
+
+/// Loads the tools `names` of `server` into the session. By name: some can be known already (the `mcp` bundle has the ones of an
+/// expired sign-in), and the server can have the name of another bundle, so its own is named as its tools are.
+fn load_tools(registry: &Registry, server: &str, tools: Vec<Arc<dyn Tool>>, names: &[String]) {
+    registry.add_bundle(Bundle::new(format!("mcp__{server}"), &[], tools));
+    registry.restore(&names.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 fn list_or_none(names: &[impl AsRef<str>]) -> String {
@@ -187,7 +195,9 @@ impl Tool for McpLoginTool {
             let out = match serde_json::from_value::<Args>(args) {
                 Err(e) => ToolOutput::error(format!("bad arguments: {e}")),
                 Ok(a) => match Box::pin(self.run(&a.server, &ctx)).await {
-                    Ok(text) => ToolOutput::text(text).with_details(json!({"server": a.server})),
+                    Ok((text, tools)) => {
+                        ToolOutput::text(text).with_details(json!({"server": a.server, "tools": tools}))
+                    }
                     Err(text) => ToolOutput::error(text),
                 },
             };
@@ -218,6 +228,37 @@ mod tests {
         let (ui, rx) = unbounded_channel();
         let tool = McpLoginTool::new(dir.path().to_path_buf(), bundles, ui, Arc::new(OnceLock::new()));
         (tool, rx, dir)
+    }
+
+    /// A tool of a server, by name.
+    struct Remote(&'static str);
+
+    impl Tool for Remote {
+        fn definition(&self) -> ToolDef {
+            ToolDef {
+                name: self.0.into(),
+                ..ToolDef::default()
+            }
+        }
+
+        fn execute(&self, _call_id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+            Box::pin(async { Ok(ToolOutcome::Done(ToolOutput::text(""))) })
+        }
+    }
+
+    /// The usual sign-in is for a server whose tools are known and answered "login required": it said that they are loaded, and
+    /// loaded none. A server named as a built-in bundle loaded that bundle.
+    #[test]
+    fn a_sign_in_loads_the_servers_tools_whether_they_are_known_or_not() {
+        let remote = |name| Arc::new(Remote(name)) as Arc<dyn Tool>;
+        let known = Bundle::new("mcp", &[], vec![remote("mcp__web__one"), remote("mcp__web__two")]);
+        let web = Bundle::new("web", &[], vec![remote("web_search")]);
+        let registry = Registry::new(Vec::new(), vec![known, web], None);
+        registry.restore(&["mcp__web__one"]);
+        let names = ["mcp__web__one", "mcp__web__two", "mcp__web__new"];
+        let tools = names.map(remote).to_vec();
+        load_tools(&registry, "web", tools, &names.map(str::to_owned));
+        assert_eq!(registry.loaded_tools(), names);
     }
 
     /// The context of a call in the tests: no cancel, no queued message, updates nobody reads.

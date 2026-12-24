@@ -26,7 +26,7 @@ use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings
 use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
-use spidair_types::{BoxFuture, Tool, ToolOutput};
+use spidair_types::{BoxFuture, Message, Tool};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::{CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, tools};
@@ -322,19 +322,21 @@ pub(crate) fn serve_session(
 /// and shows the agent's events must be subscribed before this. A run that started unheard reached the model and neither the
 /// file nor the screen, and the session could not be compacted from then on.
 pub(crate) fn deliver_owed_runs(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>, agent: &Agent) {
-    for (id, result) in owed_runs(runner, session) {
-        spidair_agent::deliver_recovered(agent, &id, SUBAGENT_TOOL, &result);
+    for result in owed_runs(runner, session) {
+        agent.deliver(result);
     }
 }
 
-/// The results [`deliver_owed_runs`] delivers, by run. Each is given out once.
-pub(crate) fn owed_runs(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) -> Vec<(String, ToolOutput)> {
+/// The results [`deliver_owed_runs`] delivers, as their messages. Each is given out once.
+pub(crate) fn owed_runs(runner: Option<&Arc<Runner>>, session: Option<&SharedSession>) -> Vec<Message> {
     let (Some(runner), Some(session)) = (runner, session) else {
         return Vec::new();
     };
     let id = lock(session).id().to_owned();
     let owed = runner.registry().undelivered(&id);
-    owed.into_iter().map(|(node, result)| (node.id, result)).collect()
+    owed.iter()
+        .map(|(node, result)| spidair_agent::recovered_result(&node.id, SUBAGENT_TOOL, result))
+        .collect()
 }
 
 /// The models a spawn's model is checked against: the model files read again at each check (`Config::reread_models`, no

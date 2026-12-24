@@ -138,8 +138,8 @@ async fn sent_as_the_run_ends(send: fn(&Agent, Message)) {
 
 #[test]
 fn a_message_sent_as_the_run_ends_is_answered() {
-    race::explore(|| sent_as_the_run_ends(Agent::steer_or_start));
-    race::explore(|| sent_as_the_run_ends(Agent::start));
+    race::explore(|| sent_as_the_run_ends(|agent, message| assert!(agent.steer_or_start(message))));
+    race::explore(|| sent_as_the_run_ends(|agent, message| assert!(agent.start(message))));
 }
 
 /// What the Todo tab's answer, an extension's message and the RPC `prompt` did: the check and the queueing are two steps.
@@ -166,9 +166,11 @@ where
 {
     let agent = agent_on(Answers::done());
     let compaction = race::spawn(compact(agent.clone()));
-    let prompt = beside(&agent, |agent| agent.steer_or_start(UserMessage::new("go on")));
+    let prompt = beside(&agent, |agent| {
+        agent.steer_or_start(UserMessage::new("go on"));
+    });
     let job = beside(&agent, |agent| {
-        jobs::deliver_recovered(agent, "job-1", "bash", &ToolOutput::text("done"));
+        agent.deliver(jobs::recovered_result("job-1", "bash", &ToolOutput::text("done")));
     });
     for task in [compaction, prompt, job] {
         task.await.expect("a task");
@@ -289,7 +291,7 @@ async fn prompt_after_a_usage_limit(run: fn(&Agent)) {
 
 #[test]
 fn a_prompt_after_a_usage_limit_cancels_the_resume() {
-    race::explore(|| prompt_after_a_usage_limit(|agent| agent.start(UserMessage::new("the task"))));
+    race::explore(|| prompt_after_a_usage_limit(|agent| assert!(agent.start(UserMessage::new("the task")))));
 }
 
 /// The end of a run as it was: the count of the user's inputs is read once the run has ended, so a prompt in between is not
@@ -326,10 +328,7 @@ async fn prompt_during_a_hand_over(take: fn(&Agent) -> (Vec<Message>, Vec<Messag
     let carried = take(&agent);
     let stopping = agent.clone();
     let stop = race::spawn(async move { stopping.halt(Duration::from_secs(10)).await });
-    let told = agent.is_stopped();
-    if !told {
-        agent.steer_or_start(UserMessage::new(TYPED));
-    }
+    let told = !agent.steer_or_start(UserMessage::new(TYPED));
     stop.await.expect("the stop");
     let kept = format!("{carried:?} {:?}", agent.messages()).contains(TYPED);
     assert!(told || kept, "a message was dropped without a word");

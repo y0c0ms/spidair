@@ -237,7 +237,7 @@ async fn run_mode(
     Ok(if args.print_mode() {
         app.print(&args).await
     } else {
-        app.lines().await
+        app.lines(&args).await
     })
 }
 

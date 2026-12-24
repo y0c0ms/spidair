@@ -128,10 +128,13 @@ fn open_session(args: &Args, config: &Config, cwd: &Path) -> Result<Option<Sessi
     Ok(Some(session))
 }
 
-/// The model pattern: `--provider`/`--model`, else the resumed session's model, else the default.
+/// The model pattern: `--provider`/`--model`, else the resumed session's model, else the default. A model id can hold a `/` of
+/// its own (a gateway's `anthropic/...`), so only the named provider's own prefix is taken for one.
 pub(crate) fn model_pattern(args: &Args, resumed: Option<&Context>) -> Result<Option<String>> {
     Ok(match (&args.provider, &args.model) {
-        (Some(p), Some(m)) if !m.contains('/') => Some(format!("{p}/{m}")),
+        (Some(p), Some(m)) if m.strip_prefix(p.as_str()).is_none_or(|rest| !rest.starts_with('/')) => {
+            Some(format!("{p}/{m}"))
+        }
         (_, Some(m)) => Some(m.clone()),
         (Some(_), None) => return Err(Error::Config("--provider needs --model".into())),
         (None, None) => resumed
@@ -847,7 +850,7 @@ pub(crate) fn build_with(
         hooks: settings.hooks.clone(),
         cwd: cwd.to_path_buf(),
         session_id: session_id.clone(),
-        plan_on: args.plan || settings.plan_mode,
+        plan_on: crate::restart::plan_at_start(crate::restart::start_value).unwrap_or(args.plan || settings.plan_mode),
         guard,
         command,
         role_gate,
@@ -940,7 +943,8 @@ pub(crate) fn build_with(
         built: Arc::new(Mutex::new(None)),
     };
     let base_prompt = base.text(cwd);
-    cfg.system_prompt = wiring.system_prompt(&base_prompt);
+    cfg.lazy_tools.clone_from(&lazy);
+    cfg.system_prompt = wiring.system_prompt(&base_prompt, &cfg);
     cfg.tools = tools;
     cfg.job_tool = job_tool;
     // A job that ends this soon (a search whose backends all refuse at once, a short browser script) is answered
@@ -962,7 +966,6 @@ pub(crate) fn build_with(
     );
     cfg.cwd = cwd.to_path_buf();
     cfg.tool_hook = Some(Arc::clone(&wiring.tool_hook));
-    cfg.lazy_tools.clone_from(&lazy);
     cfg.lifecycle_hooks.clone_from(&wiring.lifecycle);
     // Compaction needs a session file. The headless profile gets the compaction-guard port (no model, Pi's threshold,
     // the 4-response churn guard: `compact_headless`); the interactive profile keeps pi-vcc (`HostCompaction`).

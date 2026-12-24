@@ -677,6 +677,36 @@ impl Registry {
         }
     }
 
+    /// Restores the load of bundle `id` that brought in `tools`. The bundle can hold more by now (an MCP server that was signed
+    /// in to later, a tool that can run here since): then only those tools are loaded, or the others would be declared at a turn
+    /// of the conversation that never had them.
+    pub fn restore_bundle(&self, id: &str, tools: &[&str]) {
+        let all_then = {
+            let mut guard = self.shared.lock();
+            let index = guard.table.bundles.iter().position(|bundle| bundle.id == id);
+            index.is_some_and(|index| {
+                guard
+                    .load_defs(index)
+                    .0
+                    .iter()
+                    .all(|def| tools.contains(&def.name.as_str()))
+            })
+        };
+        if all_then {
+            self.restore(&[id]);
+        } else {
+            self.restore(tools);
+        }
+    }
+
+    /// Restores the load of every dormant tool whose name starts with `prefix`.
+    pub fn restore_prefixed(&self, prefix: &str) {
+        let mut guard = self.shared.lock();
+        let Inner { table, state } = &mut *guard;
+        let named = table.dormant.keys().filter(|name| name.starts_with(prefix));
+        state.searched.extend(named.cloned());
+    }
+
     /// The ids of the loaded bundles, in table order.
     pub fn loaded_bundles(&self) -> Vec<String> {
         let guard = self.shared.lock();

@@ -60,7 +60,7 @@ use spidair_tui::app::UiRequest;
 use spidair_tui::widgets::Level;
 use spidair_types::{Message, StopReason, UserMessage};
 
-use super::Controls;
+use super::{Controls, cache_idle};
 
 /// The footer key of the `/loop` segment (`UiRequest::SetStatus`).
 const LOOP_STATUS: &str = "loop";
@@ -350,6 +350,14 @@ pub(super) async fn command(controls: &Controls, args: &str) {
         (notice, action, looping.0.generation)
     };
     show(controls, notice, now);
+    // The loop's first message can be the session's first request, or come after a long idle time: the cost is asked as for a
+    // typed prompt. Its later rounds follow a request of its own.
+    if let Action::Submit(text) = &action
+        && controls.agent.is_idle()
+        && !cache_idle::before_prompt(controls, text).await
+    {
+        return pause(controls);
+    }
     act(controls, action, generation).await;
 }
 
@@ -454,6 +462,11 @@ async fn act(controls: &Controls, action: Action, generation: u64) {
         Action::Nothing => {}
         Action::Submit(text) => submit(controls, &text, generation),
         Action::CompactThenSubmit(text) => {
+            // A run that started while the condition ran (a job's result) goes on: the compaction would abort it, and its own
+            // end makes the next round.
+            if !controls.agent.is_idle() {
+                return;
+            }
             controls.compact().await;
             submit(controls, &text, generation);
         }
@@ -1094,6 +1107,26 @@ mod tests {
         assert_eq!(said.notices, ["The run was aborted. Loop mode disabled."]);
         assert_eq!(said.footer, Footer::Set(None));
         quiet(&mut h.requests).await;
+    }
+
+    /// `loop.mode = compact`: the compaction of a round aborted the run that a job's result had started meanwhile, and the loop
+    /// took that abort for the operator's and ended.
+    #[tokio::test]
+    async fn a_round_that_compacts_leaves_a_run_that_started_meanwhile_alone() {
+        let mut h = Harness::new(&json!({"mode": "compact"}));
+        assert!(apply(&h.controls, AppCommand::Loop(String::new())).await);
+        next_request(&mut h.requests).await;
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        h.controls.agent.start(UserMessage::new("a job's result"));
+        next_request(&mut h.requests).await;
+        after_run(&h.controls, &[ended("ok", StopReason::Stop)], None).await;
+        assert!(!h.controls.agent.is_idle(), "its run goes on");
+        assert!(running(&h.controls), "and the loop with it");
+        h.gate.add_permits(1);
+        h.controls.agent.wait_idle().await;
+        let last = h.controls.agent.messages().pop().expect("an answer");
+        assert!(matches!(last, Message::Assistant(a) if a.stop_reason == StopReason::Stop));
     }
 
     #[tokio::test]

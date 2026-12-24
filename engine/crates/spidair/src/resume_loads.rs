@@ -3,7 +3,7 @@
 //! The earlier processes of the session declared each tool a load brought in mid-conversation, after the turn the load was
 //! recorded on (the record lives in memory, `spidair-provider`'s `native_tools`). A process that resumes the file declares
 //! those tools in its first list instead, which moves the cached prefix. This replays the registry over the session's
-//! entries in order (the prompts that named a bundle, the `enable_tools` and `tool_search` results, the compactions) and
+//! entries in order (the announcements of what a prompt loaded, the `enable_tools` and `tool_search` results, the compactions) and
 //! records each load on the last turn of the request that followed it, computed from the conversation as it stood then.
 //! A compaction that left a load's turn out of the conversation moves the load to the first user turn, as the live record
 //! does at the request after it.
@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use spidair_agent::LAZY_TOOLS_TYPE;
-use spidair_lazy::{ENABLE_TOOL, Registry, TOOL_SEARCH};
+use spidair_lazy::{ENABLE_TOOL, Registry, TOOL_SEARCH, announced};
 use spidair_session::{Entry, Session, messages_of_path};
 use spidair_types::{Message, Result, ToolAnchor, ToolLoad, ToolLoads, convert_to_llm};
 
@@ -57,33 +57,65 @@ fn new_names(before: &[String], after: Vec<String>) -> Vec<String> {
     after.into_iter().filter(|name| !before.contains(name)).collect()
 }
 
-/// The end of a user prompt at `index`: the prompt itself, or its announcement of loads when the file holds one (the
-/// announcement is the entry after the prompt).
-fn prompt_end(path: &[Entry], index: usize) -> usize {
-    match path.get(index + 1) {
-        Some(Entry::CustomMessage(notice)) if notice.custom_type == LAZY_TOOLS_TYPE => index + 1,
-        _ => index,
-    }
+/// The type of Node's announcement, in a session Node wrote: the same text, without the bundles.
+const NODE_LAZY_TOOLS_TYPE: &str = "lazy-tools";
+
+/// Whether `entry` announces what a prompt loaded.
+fn is_announcement(entry: &Entry) -> bool {
+    matches!(entry, Entry::CustomMessage(notice)
+        if [LAZY_TOOLS_TYPE, NODE_LAZY_TOOLS_TYPE].contains(&notice.custom_type.as_str()))
 }
 
-/// The end of the request that follows a compaction at `at`: the next user prompt (and its announcement). The agent sends
-/// no request for the compaction itself.
+/// The end of the request that first sent the message at `start`: the last message before the next answer. A prompt goes out
+/// with its announcement and whatever was queued with it, and a run of tool results with the messages typed meanwhile.
+fn request_end(path: &[Entry], start: usize) -> usize {
+    let mut end = start;
+    for (index, entry) in path.iter().enumerate().skip(start) {
+        match entry {
+            Entry::Compaction(_) => break,
+            Entry::Message(m) if matches!(m.message, Message::Assistant(_)) => break,
+            Entry::Message(_) | Entry::CustomMessage(_) => end = index,
+            _ => {}
+        }
+    }
+    end
+}
+
+/// The end of the request that follows a compaction at `at`: the one of the next user prompt. The agent sends no request for
+/// the compaction itself.
 fn request_after(path: &[Entry], at: usize) -> Option<usize> {
     let prompt = at
         + 1
         + path[at + 1..]
             .iter()
             .position(|entry| matches!(entry, Entry::Message(m) if matches!(m.message, Message::User(_))))?;
-    Some(prompt_end(path, prompt))
+    Some(request_end(path, prompt))
 }
 
-/// The end (inclusive) of the run of tool results that starts at `start`: one request follows the whole run.
+/// The end (inclusive) of the run of tool results that starts at `start`.
 fn results_end(path: &[Entry], start: usize) -> usize {
     let run = path[start..]
         .iter()
         .take_while(|entry| matches!(entry, Entry::Message(m) if matches!(m.message, Message::ToolResult(_))))
         .count();
     start + run - 1
+}
+
+/// Restores what the prompt of the announcement `entry` loaded. The announcement says it, not the prompt: a prompt that names a
+/// bundle and has none did not load it (older engines loaded nothing for a message typed during a run).
+fn restore_announced(registry: &Registry, entry: &Entry) {
+    if let Entry::CustomMessage(notice) = entry
+        && let Some(content) = &notice.content
+    {
+        let text = content.text();
+        let (bundles, tools) = announced(&text);
+        if bundles.is_empty() {
+            registry.restore(&tools);
+        }
+        for bundle in bundles {
+            registry.restore_bundle(bundle, &tools);
+        }
+    }
 }
 
 /// Restores what a run of tool results loaded.
@@ -101,20 +133,25 @@ fn restore_result(registry: &Registry, entry: &Entry) {
         && let Message::ToolResult(result) = &entry.message
     {
         let details = result.details.as_ref();
+        let names = |key: &str| -> Option<Vec<&str>> {
+            let list = details?.get(key)?.as_array()?;
+            Some(list.iter().filter_map(|v| v.as_str()).collect())
+        };
         if result.tool_name == ENABLE_TOOL {
-            let bundle = details.and_then(|d| d["bundle"].as_str());
-            registry.restore(&bundle.into_iter().collect::<Vec<_>>());
+            match (details.and_then(|d| d["bundle"].as_str()), names("tools")) {
+                (Some(bundle), Some(tools)) => registry.restore_bundle(bundle, &tools),
+                (Some(bundle), None) => registry.restore(&[bundle]),
+                _ => {}
+            }
         } else if result.tool_name == TOOL_SEARCH {
-            let loaded: Vec<&str> = details
-                .and_then(|d| d["loaded"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str())
-                .collect();
-            registry.restore(&loaded);
+            registry.restore(&names("loaded").unwrap_or_default());
         } else if result.tool_name == crate::mcp_login::TOOL_NAME && !result.is_error {
-            let server = details.and_then(|d| d["server"].as_str());
-            registry.restore(&server.into_iter().collect::<Vec<_>>());
+            // This process has the server's tools from its start, in the `mcp` bundle with every other server's.
+            match (names("tools"), details.and_then(|d| d["server"].as_str())) {
+                (Some(tools), _) => registry.restore(&tools),
+                (None, Some(server)) => registry.restore_prefixed(&format!("mcp__{server}__")),
+                _ => {}
+            }
         }
     }
 }
@@ -137,7 +174,11 @@ impl Replay<'_> {
     fn step(&mut self, end: Option<usize>, compaction: bool, apply: impl FnOnce(&Registry)) {
         let before = declared_names(self.registry, self.native);
         apply(self.registry);
-        let names = new_names(&before, declared_names(self.registry, self.native));
+        let after = declared_names(self.registry, self.native);
+        if end.is_some() && end == self.first_request {
+            self.first_declared.clone_from(&after);
+        }
+        let names = new_names(&before, after);
         self.events.push(Event { end, compaction, names });
     }
 
@@ -146,30 +187,31 @@ impl Replay<'_> {
         let path = self.path;
         match &path[index] {
             Entry::Message(entry) => match &entry.message {
-                Message::User(user) => {
-                    let text = user.content.text();
-                    let end = prompt_end(path, index);
-                    let first = self.first_request.is_none();
-                    self.step(Some(end), false, |registry| {
-                        registry.on_prompt(&text);
-                    });
-                    if first {
-                        self.first_request = Some(end);
+                // Its request is the session's first; what a prompt loads is in the announcement behind it.
+                Message::User(_) => {
+                    if self.first_request.is_none() {
+                        self.first_request = Some(request_end(path, index));
                         self.first_declared = declared_names(self.registry, self.native);
                     }
-                    end + 1
+                    index + 1
                 }
                 Message::ToolResult(_) => {
                     let end = results_end(path, index);
                     let results = &path[index..=end];
                     // Other results load nothing, and there are tens of thousands of them in a long session.
                     if results.iter().any(loads_tools) {
-                        self.step(Some(end), false, |registry| restore_results(registry, results));
+                        let request = request_end(path, index);
+                        self.step(Some(request), false, |registry| restore_results(registry, results));
                     }
                     end + 1
                 }
                 _ => index + 1,
             },
+            entry if is_announcement(entry) => {
+                let request = request_end(path, index);
+                self.step(Some(request), false, |registry| restore_announced(registry, entry));
+                index + 1
+            }
             Entry::Compaction(_) => {
                 // The agent declares the bundles a compaction loads (`Registry::on_compaction`) when the compaction runs.
                 self.step(request_after(path, index), true, Registry::on_compaction);
@@ -395,6 +437,122 @@ mod tests {
         }
     }
 
+    /// A registry as the start builds it: the tools of every server are in the one bundle `mcp`.
+    fn with_servers() -> Registry {
+        let tools = ["mcp__spidair__login", "mcp__web__find"].map(|name| Arc::new(Remote(name)) as Arc<dyn Tool>);
+        let web = Bundle::new("web", &["search the web"], vec![Arc::new(Remote("web_search"))]);
+        Registry::new(Vec::new(), vec![Bundle::new("mcp", &[], tools.into()), web], None)
+    }
+
+    /// Each load of `session` as its anchor and its names.
+    fn anchored(session: &Session, registry: &Registry) -> Vec<(Option<ToolAnchor>, Vec<String>)> {
+        let path = session.path_entries().unwrap();
+        let record = loads(session, &path, registry);
+        record.loads.into_iter().map(|load| (load.anchor, load.names)).collect()
+    }
+
+    fn after(call: &str, name: &str) -> (Option<ToolAnchor>, Vec<String>) {
+        (Some(ToolAnchor::Result(call.into())), vec![name.into()])
+    }
+
+    /// After a restart the server's tools are in the bundle `mcp`: the replay looked for a bundle of the server's name, found
+    /// none, and the tools the conversation says are loaded were not there.
+    #[test]
+    fn the_tools_of_a_sign_in_are_loaded_from_the_bundle_of_all_servers() {
+        for details in [
+            json!({"server": "web", "tools": ["mcp__web__find", "mcp__web__gone"]}),
+            // As older engines wrote it.
+            json!({"server": "web"}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = Session::create(dir.path(), dir.path()).unwrap();
+            user(&mut session, "connect it");
+            let found = Some(json!({"loaded": ["mcp__spidair__login"]}));
+            round(&mut session, "c1", TOOL_SEARCH, found);
+            round(&mut session, "c2", crate::mcp_login::TOOL_NAME, Some(details));
+            assert_eq!(
+                anchored(&session, &with_servers()),
+                [after("c1", "mcp__spidair__login"), after("c2", "mcp__web__find")]
+            );
+        }
+    }
+
+    /// With the whole bundle loaded before the sign-in, the replay declared the server's tools at that earlier turn: the cached
+    /// conversation from there on was sent again.
+    #[test]
+    fn a_bundle_that_has_grown_since_loads_what_it_had_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "connect it");
+        let bundle = Some(json!({"bundle": "mcp", "tools": ["mcp__spidair__login"]}));
+        round(&mut session, "c1", ENABLE_TOOL, bundle);
+        let signed = Some(json!({"server": "web", "tools": ["mcp__web__find"]}));
+        round(&mut session, "c2", crate::mcp_login::TOOL_NAME, signed);
+        assert_eq!(
+            anchored(&session, &with_servers()),
+            [after("c1", "mcp__spidair__login"), after("c2", "mcp__web__find")]
+        );
+    }
+
+    fn announce(session: &mut Session, custom_type: &str, text: &str) {
+        let text = spidair_types::UserContent::Text(text.into());
+        session.append_custom_message(custom_type, text, false, None).unwrap();
+    }
+
+    /// A message typed during a run loaded nothing, and the resume loaded its bundle all the same: a tool change at a turn that
+    /// had none. The announcement says what was loaded, and where.
+    #[test]
+    fn a_prompt_loads_what_its_announcement_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "start");
+        round(&mut session, "c1", "bash", None);
+        user(&mut session, "search the web, typed during the run of an older engine");
+        round(&mut session, "c2", "bash", None);
+        assert_eq!(anchored(&session, &with_servers()), []);
+
+        user(&mut session, "search the web");
+        announce(
+            &mut session,
+            LAZY_TOOLS_TYPE,
+            "[spidair] Bundles loaded: web. Tools loaded: web_search. Call it.",
+        );
+        let last = user(&mut session, "and one more, queued with it");
+        let found = anchored(&session, &with_servers());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, ["web_search"]);
+        let Some(Entry::Message(last)) = session
+            .path_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id() == last.as_str())
+        else {
+            panic!("the last message")
+        };
+        assert_eq!(
+            found[0].0,
+            ToolAnchor::of(&last.message),
+            "the last turn of the request"
+        );
+    }
+
+    /// Node's announcement names no bundle; the first request's loads are in its list, wherever in it they were announced.
+    #[test]
+    fn a_load_of_the_first_request_is_in_its_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "search the web");
+        announce(
+            &mut session,
+            NODE_LAZY_TOOLS_TYPE,
+            "[spidair] Tools loaded: web_search. Call each one.",
+        );
+        round(&mut session, "c1", "bash", None);
+        let record = loads(&session, &session.path_entries().unwrap(), &with_servers());
+        assert!(record.first.contains(&"web_search".to_owned()), "{record:?}");
+        assert!(record.loads.is_empty(), "{record:?}");
+    }
+
     /// The outline gives the tool changes of the whole path, turn for turn, so a resumed session's next request is the
     /// same: loads anchored on a plain result, on one an edit dropped, on a prompt, and moved by a compaction.
     #[test]
@@ -420,11 +578,16 @@ mod tests {
             .unwrap();
         user(&mut session, "after the compaction");
         round(&mut session, "c6", "bash", None);
-        let server = Some(json!({"server": "web"}));
+        let server = Some(json!({"server": "web", "tools": ["web_tool"]}));
         round(&mut session, "c7", crate::mcp_login::TOOL_NAME, server);
         user(&mut session, "after the sign-in");
         let expected = loads(&session, &session.path_entries().unwrap(), &registry());
         assert!(expected.loads.len() >= 3, "{expected:?}");
+        // The turn of the first load is gone with the compaction: the load is on the first turn of what is sent after it, the
+        // summary.
+        let sent = convert_to_llm(&session.build_context().unwrap().messages);
+        let summary = ToolAnchor::turns(&sent).first().map(|(_, anchor)| anchor.clone());
+        assert_eq!(expected.loads[0].anchor, summary);
         let left_out = Some(ToolAnchor::Result("c5".to_owned()));
         assert!(
             expected.loads.iter().any(|load| load.anchor == left_out),

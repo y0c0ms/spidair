@@ -9,7 +9,9 @@ use std::time::Duration;
 use serde_json::json;
 use spidair_testkit::mock_anthropic::Reply;
 
-use crate::interactive_pty::{Harness, MODEL, user_texts, wait_for_requests};
+use crate::conversation_switch_pty::{assert_continues, native_tool_changes};
+use crate::interactive_pty::{ENTER, Harness, MODEL, user_texts, wait_for_requests};
+use crate::night_sessions_kill::{complete_lines, the_session_file};
 use crate::start_hang_pty::{PICTURE, wait_logged};
 
 /// A stdio MCP server that shakes hands after `delay` and then lists `tools`, or never does (`None`).
@@ -68,6 +70,49 @@ fn the_first_message_has_the_tools_of_a_server_that_was_slow_to_start() {
     let h2 = h.spawn(&[]);
     h2.wait_within(MODEL, PICTURE);
     assert!(!h2.screen().contains("connecting to"), "{}", h2.screen());
+}
+
+/// `/resume` while a server that has to be asked is still silent: its tools were on the menu, but no turn accounted for the ones the
+/// session had loaded, so they were declared at the end and the cached conversation after their turn was sent again.
+#[test]
+fn a_session_resumed_before_a_slow_server_answers_has_its_loads_in_place() {
+    let h = Harness::new(vec![
+        Reply::ToolUse {
+            id: "toolu_load".into(),
+            name: "enable_tools".into(),
+            input: json!({"bundle": "mcp"}),
+            then_text: "loaded".into(),
+        },
+        Reply::Text("one more".into()),
+        Reply::Text("resumed answer".into()),
+    ]);
+    native_tool_changes(&h);
+    mcp_server(&h, "slow", 0, true);
+    let mut term = h.spawn(&[]);
+    term.wait_within(MODEL, PICTURE);
+    for (prompt, answer) in [("load them", "loaded"), ("go on", "one more")] {
+        term.type_line(prompt);
+        term.wait_for(answer);
+        term.wait_settled(Duration::from_millis(400));
+    }
+    term.quit();
+    let file = the_session_file(&h.agent);
+    let header: serde_json::Value = serde_json::from_str(&complete_lines(&file)[0]).unwrap();
+
+    // Another command line, so the list that was kept does not count: the server is asked again, and takes its time.
+    mcp_server(&h, "slow", 6, true);
+    let mut again = h.spawn(&[]);
+    again.wait_within(MODEL, PICTURE);
+    again.type_line(&format!("/resume {}", header["id"].as_str().unwrap()));
+    again.wait_for("1 of ");
+    again.wait_settled(Duration::from_millis(300));
+    again.send(ENTER);
+    again.wait_for("Resumed session");
+    again.type_line("asked after the resume");
+    again.wait_within("resumed answer", Duration::from_secs(30));
+    let requests = wait_for_requests(&h.mock, 4);
+    assert_continues(&requests[2], &requests[3]);
+    again.quit();
 }
 
 /// An external provider that never says which models it has. Another model is the session's, so the app does not wait.

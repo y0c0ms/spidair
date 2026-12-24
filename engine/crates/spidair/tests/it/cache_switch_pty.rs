@@ -122,7 +122,7 @@ fn a_thinking_change_before_any_request_applies_at_the_next_request_without_a_qu
 
 /// The `anthropic` models of `price_models`, and the model of `reasoning`: `native` marks the model as one that takes
 /// mid-conversation effort (`supportsMidConvoEffort`), so its level changes switch without a question.
-fn price_models_with_native(h: &Harness, native: bool) {
+pub(crate) fn price_models_with_native(h: &Harness, native: bool) {
     price_models_with_compat(h, &json!({"supportsMidConvoEffort": native}));
 }
 
@@ -140,7 +140,7 @@ fn price_models_with_compat(h: &Harness, compat: &Value) {
 
 /// A session of one exchange answered just now at `thinking` (a `thinking_level_change` before it), whose last request read
 /// `read` and wrote `write` cached tokens and was sent with the request settings `settings` (none when `None`).
-fn answered_session(h: &Harness, id: &str, read: u64, write: u64, settings: Option<&str>) -> PathBuf {
+pub(crate) fn answered_session(h: &Harness, id: &str, read: u64, write: u64, settings: Option<&str>) -> PathBuf {
     let now = now_ms();
     let header = json!({"type": "session", "version": 3, "id": id, "timestamp": "2026-11-26T00:00:00.000Z",
         "cwd": h.cwd.to_str().unwrap()});

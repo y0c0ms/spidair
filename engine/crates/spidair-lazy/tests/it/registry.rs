@@ -333,6 +333,33 @@ fn restore_loads_bundles_and_tools_of_a_resumed_session() {
     assert!(names(&reg.declared_tools(false)).contains(&"web_search".to_owned()));
 }
 
+/// A bundle can hold more tools than when the session loaded it: only the ones it had then come back.
+#[test]
+fn a_restored_bundle_loads_what_it_brought_in_then() {
+    let same = registry();
+    same.restore_bundle("web", &["web_search", "fetch_content", "one_that_is_gone"]);
+    assert_eq!(same.loaded_bundles(), ["web"]);
+    assert_eq!(same.loaded_tools(), ["web_search", "fetch_content"]);
+    let grown = registry();
+    grown.restore_bundle("web", &["web_search"]);
+    assert_eq!(grown.loaded_bundles(), Vec::<String>::new());
+    assert_eq!(grown.loaded_tools(), ["web_search"]);
+    let gone = registry();
+    gone.restore_bundle("no_such_bundle", &["web_search"]);
+    assert_eq!(
+        gone.loaded_tools(),
+        ["web_search"],
+        "its tools can be in another bundle now"
+    );
+}
+
+#[test]
+fn tools_are_restored_by_the_start_of_their_name() {
+    let reg = registry();
+    reg.restore_prefixed("web_");
+    assert_eq!(reg.loaded_tools(), ["web_search"]);
+}
+
 #[test]
 fn built_in_names_and_core_names_are_not_dormant_duplicates() {
     let dup = Fake::arc("read", "Another read.");

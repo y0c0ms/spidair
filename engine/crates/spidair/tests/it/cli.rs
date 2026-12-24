@@ -326,6 +326,76 @@ fn piped_stdin_joins_the_prompt() {
     assert_eq!(env.sessions(), Vec::<PathBuf>::new());
 }
 
+/// Without `-p` and without a terminal, the words were dropped and the exit code said success.
+#[test]
+fn words_without_a_terminal_are_the_first_prompt() {
+    let mock = Mock::start(vec![Reply::Text("fixed")]);
+    let env = Env::new("words", &mock);
+    let out = env.run(&["--no-session", "fix", "the", "bug"], "");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(mock.requests().len(), 1);
+    assert!(mock.requests()[0]["messages"].to_string().contains("fix the bug"));
+    assert!(text(&out.stdout).contains("fixed"), "{}", text(&out.stdout));
+}
+
+/// One byte that is not UTF-8 dropped the whole input, and the model answered without it.
+#[test]
+fn piped_input_in_another_encoding_reaches_the_model() {
+    let mock = Mock::start(vec![Reply::Text("ok")]);
+    let env = Env::new("latin1", &mock);
+    let mut child = env.command(&["-p", "--no-session", "summarise"]).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"\xe9 IMPORTANT\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(mock.requests()[0]["messages"].to_string().contains("IMPORTANT"));
+}
+
+/// Waits until `child` handles SIGTERM itself (the kernel's list of its caught signals has it).
+#[cfg(target_os = "linux")]
+fn wait_for_the_handler(child: &std::process::Child) {
+    let status = format!("/proc/{}/status", child.id());
+    let deadline = std::time::Instant::now() + CHILD_WAIT;
+    let handles = || {
+        let text = std::fs::read_to_string(&status).unwrap();
+        let caught = text.lines().find_map(|line| line.strip_prefix("SigCgt:")).unwrap();
+        u64::from_str_radix(caught.trim(), 16).unwrap() & (1 << 14) != 0
+    };
+    while !handles() {
+        assert!(std::time::Instant::now() < deadline, "no SIGTERM handler");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Sends SIGTERM to `child` and waits for its exit code, bounded.
+#[cfg(target_os = "linux")]
+fn exit_after_sigterm(child: &mut std::process::Child) -> Option<i32> {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let deadline = std::time::Instant::now() + CHILD_WAIT;
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    None
+}
+
+/// The process that starts `spidair -p` can keep its end of the pipe open: the read then never ends, and a stop was not heard.
+#[cfg(target_os = "linux")]
+#[test]
+fn print_mode_stops_while_its_input_is_still_open() {
+    let mock = Mock::start(vec![Reply::Text("never asked")]);
+    let env = Env::new("open-stdin", &mock);
+    let mut child = env.command(&["-p", "--no-session", "a task"]).spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    wait_for_the_handler(&child);
+    assert_eq!(exit_after_sigterm(&mut child), Some(143));
+    drop(stdin);
+    assert_eq!(mock.requests().len(), 0);
+}
+
 #[test]
 fn tool_round_trip_reads_a_file() {
     let mock = Mock::start(vec![
@@ -543,6 +613,30 @@ impl Captured {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+}
+
+/// A stop during a run that a job's result had started ended the run and not the process: the next line was sent as a prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn line_mode_stops_during_a_run_a_job_started() {
+    let job = json!({"command": "sleep 0.3; echo job-output", "background": true});
+    let mock = Mock::start(vec![Reply::Tool("bash", job), Reply::Text("Started it."), Reply::Stall]);
+    let env = Env::new("job-stop", &mock);
+    let mut child = env
+        .command(&["--no-session"])
+        .env("SPIDAIR_JOB_GRACE_MS", "0")
+        .spawn()
+        .unwrap();
+    let captured = Captured::new(&mut child);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"run it in the background\n").unwrap();
+    let deadline = std::time::Instant::now() + CHILD_WAIT;
+    while !text(&captured.stdout.lock().unwrap()).contains("Wait") {
+        assert!(std::time::Instant::now() < deadline, "{}", captured.snapshot());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(exit_after_sigterm(&mut child), Some(143), "{}", captured.snapshot());
+    drop(stdin);
 }
 
 #[test]

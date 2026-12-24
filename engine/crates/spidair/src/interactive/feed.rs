@@ -76,9 +76,15 @@ impl Relay {
     /// nothing): the tab goes to the empty list then, unless the newest result is the one already shown.
     pub(super) fn push_todo(&mut self) {
         let newest = self.controls.agent.last_tool_details(spidair_todo::TOOL_NAME);
-        let Some(state) = todo_to_show(newest, &mut self.last_todo) else {
+        let first = self.last_todo.is_none();
+        let Some(mut state) = todo_to_show(newest, &mut self.last_todo) else {
             return;
         };
+        if first {
+            // The first look is at a conversation that may be a resumed one, whose list was emptied with `/todo clear` after its
+            // last result: the store was read from the session and knows.
+            state = self.controls.todo.snapshot();
+        }
         self.controls.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
     }
 

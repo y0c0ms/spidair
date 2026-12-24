@@ -176,6 +176,72 @@ async fn native_model_declares_the_loaded_tools_at_once_in_stable_order() {
     );
 }
 
+/// Where the announcement of a load is in `messages`, with the text of the message before it.
+fn announced_after(messages: &[Message]) -> Vec<String> {
+    let before = |at: usize| match &messages[at - 1] {
+        Message::User(user) => user.content.text(),
+        other => format!("{other:?}"),
+    };
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m, Message::Custom(c) if c.custom_type == LAZY_TOOLS_TYPE))
+        .map(|(at, _)| before(at))
+        .collect()
+}
+
+/// A message typed while the agent works names a bundle: it loaded nothing, so the model had no tool for it, and a resume of the
+/// session loaded it and moved the cached prompt. It loads with the request that carries the message.
+#[tokio::test]
+async fn a_steer_loads_the_bundle_it_names_in_the_request_that_carries_it() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "echo", json!({"text": "x"}))]),
+        text("done"),
+    ]);
+    let agent = agent(&mock, native_model(), Some(registry(&runs)));
+    agent.start(prompt("start"));
+    agent.steer(prompt("use subagent for this"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2);
+    assert!(!declared(&mock, 0).contains(&"subagent_launch".to_owned()));
+    assert!(declared(&mock, 1).contains(&"subagent_launch".to_owned()));
+    assert_eq!(announced_after(&agent.messages()), ["use subagent for this"]);
+}
+
+/// A follow-up waits for the end of the run: its tools were declared, and announced, before the message that asks for them.
+#[tokio::test]
+async fn a_follow_up_loads_its_bundle_when_it_is_delivered() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "echo", json!({"text": "x"}))]),
+        text("one"),
+        text("two"),
+    ]);
+    let agent = agent(&mock, native_model(), Some(registry(&runs)));
+    agent.start(prompt("start"));
+    agent.start(prompt("use subagent for this"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 3);
+    assert!(!declared(&mock, 1).contains(&"subagent_launch".to_owned()));
+    assert!(declared(&mock, 2).contains(&"subagent_launch".to_owned()));
+    assert_eq!(announced_after(&agent.messages()), ["use subagent for this"]);
+}
+
+/// Taken back before it was sent, a message loads nothing.
+#[tokio::test]
+async fn a_message_taken_back_loads_nothing() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mock = Mock::new(vec![text("one"), text("two")]);
+    let agent = agent(&mock, native_model(), Some(registry(&runs)));
+    agent.start(prompt("start"));
+    agent.start(prompt("use subagent for this"));
+    agent.clear_queues();
+    agent.wait_idle().await;
+    agent.prompt(prompt("hello there")).await;
+    assert!(!declared(&mock, 1).contains(&"subagent_launch".to_owned()));
+}
+
 #[tokio::test]
 async fn one_mid_conversation_flag_alone_keeps_the_dispatcher_mode() {
     for compat in [

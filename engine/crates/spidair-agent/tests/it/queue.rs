@@ -185,6 +185,40 @@ async fn a_notice_during_a_run_joins_its_next_turn_only_when_there_is_one() {
     assert_eq!(mock.count(), 2, "a notice after the run ends starts nothing");
 }
 
+/// A notice is for the session in place. "Not now" to an owed report made it one, and after `/new` the next prompt took it into
+/// a conversation that knew nothing of it, while its own never got it.
+#[tokio::test]
+async fn a_notice_waits_for_its_own_session() {
+    let mock = Mock::new(vec![Reply::Text("in b".into()), Reply::Text("in a".into())]);
+    let agent = agent(&mock);
+    agent.set_session_id(Some("a".into()));
+    agent.notice(UserMessage::new("NOTICE-A"));
+    agent.set_session_id(Some("b".into()));
+    agent.replace_messages(Vec::new());
+    agent.prompt(UserMessage::new("in b")).await;
+    assert!(!carries(&mock.request(0), "NOTICE-A"), "session b did not ask for it");
+    agent.set_session_id(Some("a".into()));
+    agent.replace_messages(Vec::new());
+    assert_eq!(mock.count(), 1, "back in its session it starts nothing by itself");
+    agent.prompt(UserMessage::new("in a")).await;
+    assert!(carries(&mock.request(1), "NOTICE-A"), "its session gets it");
+}
+
+#[tokio::test]
+async fn a_withdrawn_notice_does_not_come_back_with_its_session() {
+    let mock = Mock::new(vec![Reply::Text("in a".into())]);
+    let agent = agent(&mock);
+    agent.set_session_id(Some("a".into()));
+    agent.notice(UserMessage::new("GONE"));
+    agent.notice(UserMessage::new("KEPT"));
+    agent.set_session_id(Some("b".into()));
+    agent.withdraw(&["GONE".to_owned()]);
+    agent.set_session_id(Some("a".into()));
+    agent.prompt(UserMessage::new("in a")).await;
+    assert!(!carries(&mock.request(0), "GONE"));
+    assert!(carries(&mock.request(0), "KEPT"));
+}
+
 /// A batch hook that never returns: the run cannot stop. The hook's docs say the run's abort does not cut `after_batch`
 /// short, so the turn stays busy after the tool call has been abandoned.
 struct NeverReturns;

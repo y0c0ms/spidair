@@ -283,6 +283,8 @@ pub struct PortedExt {
     /// Whether `load()` has pushed the factory-body effects.
     loaded: bool,
     st: State,
+    /// The settings saved for this extension; they win over the two config files, which are older ways to set the same keys.
+    saved: Map<String, Value>,
 }
 
 impl PortedExt {
@@ -291,11 +293,20 @@ impl PortedExt {
         Self::with_clock(Box::new(wall_clock_ms))
     }
 
+    /// [`PortedExt::new`] with the settings `saved` for the extension; they are read at each session start.
+    pub fn with_settings(saved: &Map<String, Value>) -> Self {
+        Self {
+            saved: saved.clone(),
+            ..Self::new()
+        }
+    }
+
     /// The same extension with `clock` as its time source (milliseconds). Used by tests to drive the publish throttle.
     pub fn with_clock(clock: Clock) -> Self {
         Self {
             loaded: false,
             st: State::new(clock),
+            saved: Map::new(),
         }
     }
 
@@ -335,7 +346,9 @@ impl PortedExt {
 
     // index.ts: pi.on("session_start", () => { ... })
     fn session_start(&mut self) {
-        self.st.cfg = GuardConfig::from_raw(&config::read_namespace("thinking-guard"));
+        let mut raw = config::read_namespace("thinking-guard");
+        raw.extend(self.saved.clone());
+        self.st.cfg = GuardConfig::from_raw(&raw);
         self.st.resp = self.st.new_response();
         self.st.thinking_active = false;
         self.st.last_tokens = 0;
@@ -540,6 +553,22 @@ mod tests {
 
     fn delta(text: &str) -> Value {
         json!({"assistantMessageEvent": {"type": "thinking_delta", "delta": text}})
+    }
+
+    /// A budget saved with `spidair ext` was checked and never read. It is in force from the session start, and wins over the
+    /// config files of the machine.
+    #[test]
+    fn the_saved_budget_stops_a_response_that_thinks_too_long() {
+        let saved = json!({"enabled": true, "maxThinkingTokens": 1, "maxInterventions": 2});
+        let mut ext = PortedExt::with_settings(saved.as_object().expect("an object"));
+        run(&mut ext, EventName::SessionStart, json!({}));
+        run(
+            &mut ext,
+            EventName::MessageStart,
+            json!({"message": {"role": "assistant"}}),
+        );
+        let asked = run(&mut ext, EventName::MessageUpdate, delta(&"x".repeat(100)));
+        assert!(asked.contains(&Effect::Abort {}), "{asked:?}");
     }
 
     #[test]
