@@ -115,10 +115,11 @@ impl GitView {
 
     /// Asks the app to open the compare view of `branch` with the checked-out branch.
     pub(super) fn compare_request(&mut self, branch: String) -> bool {
-        let Some(current) = self.status.as_ref().map(|status| status.branch.clone()) else {
+        let Some(status) = self.status.as_ref() else {
             return false;
         };
-        self.request = Some(ViewRequest::OpenCompare { branch, current });
+        let (repo, current) = (status.repo.clone(), status.branch.clone());
+        self.request = Some(ViewRequest::OpenCompare { repo, branch, current });
         true
     }
 

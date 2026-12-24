@@ -32,7 +32,8 @@
 //! [`Area`] is not `Send`: it is built on the UI thread alone, from the bytes a thread hands over.
 //!
 //! **The save rule.** `ctrl+s` writes the buffer to a temp file beside the file and renames it into place, so a reader
-//! never sees half a file; a failed write leaves the old file whole and the buffer dirty. [`EditView::dirty`] is true
+//! never sees half a file; a failed write leaves the old file whole and the buffer dirty. A file that changed since it
+//! was read is not written: the app asks first (see `disk`). [`EditView::dirty`] is true
 //! while the buffer's text differs from the text last read or written.
 //!
 //! The file's stamp (its length and modified time, as the Files tab takes it) is checked once a second while the pane
@@ -42,10 +43,14 @@
 mod base;
 #[cfg(test)]
 mod base_tests;
+mod changed;
 mod chrome;
 pub(crate) mod compare;
 #[cfg(test)]
 mod compare_tests;
+mod disk;
+#[cfg(test)]
+mod disk_tests;
 mod find;
 mod jobs;
 mod marks;
@@ -60,13 +65,14 @@ use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 
+pub(crate) use self::chrome::fit_left;
 use self::jobs::{DiffRow, Reply, Stamp, Write};
 use crate::text::slice_or_empty;
 
 pub use self::views::EditViews;
 use crate::editor::Area;
 use crate::panel::changes::Change;
-use crate::panel::changes_local;
+use crate::panel::changes_local::{self, EditBaselines};
 use crate::widgets::Level;
 
 /// Most diff lines the pane shows (the same cap the Files tab takes).
@@ -102,7 +108,7 @@ const KEYS_EDIT: &str = "ctrl+s save · esc stop editing";
 const KEYS_DIFF: &str = "b base · t file · [ ] next file · esc to prompt";
 const KEYS_MARKED: &str = "]c [c change · s stage · x discard · d diff only · b base · t file · esc to prompt";
 const KEYS_COMPARE: &str = "j k move · enter open commit or file · esc to prompt";
-const KEYS_PATCH: &str = "j k scroll · t file · esc to prompt";
+const KEYS_PATCH: &str = "j k scroll · esc to prompt";
 /// The body's line when a changed file's diff is empty: a clean file, not a broken pane.
 const NO_CHANGES: &str = "(no changes)";
 /// The body's line when the file's own contents are empty.
@@ -198,6 +204,10 @@ pub struct EditView {
     repo: Option<PathBuf>,
     /// The session's changed files, as the app feeds them.
     changes: Vec<Change>,
+    /// The folder their paths are relative to, when the app said (else `repo`).
+    change_root: Option<PathBuf>,
+    /// The recorded contents behind the list, outside a repository.
+    baselines: Option<EditBaselines>,
     /// The open file.
     path: Option<PathBuf>,
     /// The last file the pane showed, kept across a close.
@@ -220,8 +230,14 @@ pub struct EditView {
     dirty: bool,
     /// The file's bytes have arrived.
     loaded: bool,
-    /// The file's stamp at the last read or write.
+    /// The file's stamp at the last read or write of the buffer: a disk that stamps otherwise holds another text.
     stamp: Stamp,
+    /// The file's stamp at the last read of the buffer, a failed one included.
+    seen: Stamp,
+    /// The file's stamp at the last read of the marked file.
+    marks_stamp: Stamp,
+    /// A save was held back because the file changed, until the app takes it to ask.
+    conflict: bool,
     /// When the bytes last arrived, for `reloaded 2s ago`.
     loaded_at: Option<Instant>,
     /// When the last save finished, for `saved`.
@@ -266,7 +282,7 @@ pub struct EditView {
     tx: Sender<Reply>,
     /// `e` was pressed: the path and the 1-based line for `$VISUAL`/`$EDITOR`, until taken.
     external_request: Option<(PathBuf, u32)>,
-    /// `[`/`]` was pressed on a dirty buffer: the file to open once the app has asked, until taken.
+    /// `[`/`]` was pressed: the file for the app to open (after asking, on a dirty buffer), until taken.
     switch: Option<PathBuf>,
     /// `y` was pressed: the path to copy, until taken.
     copy: Option<String>,
@@ -296,6 +312,8 @@ impl EditView {
         Self {
             repo: None,
             changes: Vec::new(),
+            change_root: None,
+            baselines: None,
             path: None,
             last: None,
             index: None,
@@ -308,6 +326,9 @@ impl EditView {
             dirty: false,
             loaded: false,
             stamp: None,
+            seen: None,
+            marks_stamp: None,
+            conflict: false,
             loaded_at: None,
             saved_at: None,
             loading: false,
@@ -377,11 +398,24 @@ impl EditView {
 
     /// Switches the view; File mode reads the file when it has not been read yet, Diff mode computes the diff.
     pub fn set_mode(&mut self, mode: Mode) {
-        if self.mode == mode {
+        // A compare or commit tab is no file: there is no other view of it to switch to.
+        if self.mode == mode || matches!(self.mode, Mode::Compare | Mode::Patch) {
             return;
         }
         self.mode = mode;
+        // Only the file view is edited: the keys must not go on into a buffer that is not on screen.
+        if mode != Mode::File {
+            self.stop_editing();
+        }
         self.enter_mode();
+    }
+
+    /// Back to the pane's own keys, with the buffer read-only.
+    fn stop_editing(&mut self) {
+        self.focus = Focus::Nav;
+        if let Some(area) = &mut self.area {
+            area.set_read_only(true);
+        }
     }
 
     /// Shows the pane again and gives it the keys without reading anything: what a click on its tab does. The buffer,
@@ -427,17 +461,6 @@ impl EditView {
         self.focused = false;
         self.focus = Focus::Nav;
         self.chips = None;
-    }
-
-    /// The session's changed files: the source of the `+N -M` counts, of `[`/`]` and of the diff.
-    pub fn set_changes(&mut self, changes: Vec<Change>) {
-        let before = self.change().cloned();
-        let path = self.path.clone();
-        self.changes = changes;
-        self.index = path.as_deref().and_then(|path| self.index_of(path));
-        if self.change() != before.as_ref() && self.mode == Mode::Diff {
-            self.start_diff();
-        }
     }
 
     /// The folder diffs are computed in: the session's cwd, whose repository the changed paths are relative to.
@@ -556,10 +579,10 @@ impl EditView {
         self.notice.take()
     }
 
-    /// The file `[`/`]` asked for while the buffer was dirty, for the app to ask about before it is opened; once.
+    /// The file `[`/`]` asked for, once.
     ///
-    /// The pane knows nothing about dialogs: it leaves the file here instead of opening it, and the app asks the
-    /// operator with the same confirm a note is opened with (see [`App::switch_edit_view`](crate::app::App)).
+    /// The pane knows nothing about tabs or dialogs: it leaves the file here, and the app opens it, asking first on a
+    /// dirty buffer (see [`App::switch_edit_view`](crate::app::App)).
     pub fn take_switch(&mut self) -> Option<PathBuf> {
         self.switch.take()
     }
@@ -567,10 +590,7 @@ impl EditView {
     /// Re-reads the file and returns to Nav: what the app calls once `$VISUAL`/`$EDITOR` is gone. The buffer is
     /// replaced even when it was dirty, since the editor, not the buffer, holds the newest text.
     pub fn reload(&mut self) {
-        self.focus = Focus::Nav;
-        if let Some(area) = &mut self.area {
-            area.set_read_only(true);
-        }
+        self.stop_editing();
         if self.mode == Mode::Marked {
             self.start_marks();
             return;
@@ -591,8 +611,20 @@ impl EditView {
 
     /// The text of the open file as the buffer holds it (nothing before a read lands).
     #[cfg(test)]
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.area.as_ref().map(Area::text).unwrap_or_default()
+    }
+
+    /// The lines the foot counts: nothing until a read, a diff or a compare has landed.
+    #[cfg(test)]
+    pub(crate) fn foot_lines(&self) -> usize {
+        self.lines()
+    }
+
+    /// Whether a write (stage, discard, merge, rebase) is running.
+    #[cfg(test)]
+    pub(crate) fn writing(&self) -> bool {
+        self.writing
     }
 
     /// Clears everything that belongs to the previous file.
@@ -605,6 +637,9 @@ impl EditView {
         self.saving = false;
         self.external = false;
         self.stamp = None;
+        self.seen = None;
+        self.marks_stamp = None;
+        self.conflict = false;
         self.loaded_at = None;
         self.saved_at = None;
         self.diff = None;
@@ -620,36 +655,12 @@ impl EditView {
         self.chips = None;
     }
 
-    /// The `Change` the open file is, when it is a changed file.
-    fn change(&self) -> Option<&Change> {
-        self.index.and_then(|index| self.changes.get(index))
-    }
-
     /// `path` made absolute against the repository (`.` and `..` folded); unchanged without a repository.
     fn absolute(&self, path: PathBuf) -> PathBuf {
         match &self.repo {
             Some(repo) if path.is_relative() => changes_local::resolve(repo, &path.to_string_lossy()),
             _ => path,
         }
-    }
-
-    /// The index in `changes` of the changed file at `path`: the repository-relative path, or — when the session's
-    /// folder is below the repository's top — the deepest changed path `path` ends with.
-    fn index_of(&self, path: &Path) -> Option<usize> {
-        if self.changes.is_empty() {
-            return None;
-        }
-        if let Some(repo) = &self.repo
-            && let Some(index) = self.changes.iter().position(|c| repo.join(&c.path) == path)
-        {
-            return Some(index);
-        }
-        self.changes
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| path.ends_with(Path::new(&c.path)))
-            .max_by_key(|(_, c)| c.path.len())
-            .map(|(index, _)| index)
     }
 }
 
@@ -665,8 +676,8 @@ impl EditView {
     fn enter_mode(&mut self) {
         match self.mode {
             Mode::Diff => self.start_diff(),
-            Mode::File if !self.loaded && !self.loading => self.start_read(),
-            Mode::File | Mode::Compare | Mode::Patch => {}
+            Mode::File => self.refresh_buffer(),
+            Mode::Compare | Mode::Patch => {}
             Mode::Marked => {
                 self.marks_jump = true;
                 self.start_marks();

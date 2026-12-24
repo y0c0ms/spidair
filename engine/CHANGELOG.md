@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- editor: quitting with unsaved file buffers asks first; `ctrl+s` over a file that changed on disk asks instead of overwriting it; a save keeps permissions and symlinks; a discard question drops the file it named; `[`/`]`, reloads, `ctrl+t` and the marked view no longer lose, change or bring back typed or discarded text; merge and rebase in the compare view run in the repository on show; no more panic on a comment or code fence past the window, or a busy CPU core on a compare tab (engine/coverage-editor)
 - extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)
 - browser: a check of the browser view that is interrupted leaves no copy of the profile and no browser behind (engine/browser-agent-cleanup)
 - release: the next release run can start and its Linux archive passes its smoke test (a missing permission and a wrong path of the voice helper stopped both), a moved release tag runs every test, the nightly gate can mount its dead share, and all nine fuzz targets run (engine/release-workflow-checks)

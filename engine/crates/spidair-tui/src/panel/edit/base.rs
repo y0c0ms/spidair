@@ -153,6 +153,17 @@ impl EditView {
         };
         self.base_index = bases.default;
         self.bases = bases.list;
+        // A file opened from the compare view is marked against that branch already: the title names it, not the
+        // default base, and `b` goes on from it.
+        if let Some(rev) = &self.marks_base {
+            self.base_index = self.bases.iter().position(|base| &base.rev == rev).unwrap_or_else(|| {
+                self.bases.push(Base {
+                    label: rev.clone(),
+                    rev: rev.clone(),
+                });
+                self.bases.len() - 1
+            });
+        }
         if self.base_index == 0 {
             return true;
         }
