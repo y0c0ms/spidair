@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use spidair_agent::{Agent, JobInfo, JobStatus};
 use spidair_approve::Approver;
 use spidair_ext::registry::NOTE_RESTART;
+use spidair_plan::PlanMode;
 use spidair_session::{Entry, Session};
 use spidair_subagents::model::RunNode;
 use spidair_subagents::tree::Registry;
@@ -48,13 +49,18 @@ use crate::ext_screen::Ext;
 use crate::interactive::waiting::{TICK, seconds};
 
 mod argv;
+mod cancel;
 mod preflight;
 #[cfg(test)]
 mod race;
+mod unsent;
 
+pub(crate) use self::argv::plan_at_start;
 use self::argv::{launch_args, restart_env, resume_args};
+use self::cancel::{cancel, still_valid};
 pub(crate) use self::preflight::preflight_startup;
 use self::preflight::{candidate, preflight};
+pub(crate) use self::unsent::offer_unsent;
 
 /// Name of the tool the model calls, and of the standard bundle that carries it.
 pub(crate) const TOOL_NAME: &str = "restart_engine";
@@ -174,8 +180,11 @@ pub(crate) enum Who {
 /// hand-over happens then.
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
-    /// The candidate the preflight accepted.
+    /// The candidate the preflight accepted, and the file it was then: another build may have replaced it since.
     candidate: PathBuf,
+    stamp: Stamp,
+    /// The restart may stop running work.
+    force: bool,
     meta: Meta,
     /// What the preflight resumed: the hand-over cancels the restart when the live engine has moved since.
     resumed: Resumed,
@@ -245,7 +254,10 @@ pub(crate) struct Handle {
     resume: OnceLock<Resume>,
     agent: OnceLock<Agent>,
     runs: OnceLock<Arc<Registry>>,
+    plan: OnceLock<PlanMode>,
     pending: Mutex<Option<Pending>>,
+    /// Why the hand-over could not start the new build, for the line the engine leaves on the normal screen.
+    failed: OnceLock<String>,
 }
 
 impl Default for Handle {
@@ -254,7 +266,9 @@ impl Default for Handle {
             resume: OnceLock::new(),
             agent: OnceLock::new(),
             runs: OnceLock::new(),
+            plan: OnceLock::new(),
             pending: Mutex::new(None),
+            failed: OnceLock::new(),
         }
     }
 }
@@ -303,6 +317,21 @@ impl Handle {
         self.runs.set(runs).ok();
     }
 
+    /// Gives the handle the plan mode of this run, which the new engine goes on with.
+    pub(crate) fn follow_plan(&self, plan: PlanMode) {
+        self.plan.set(plan).ok();
+    }
+
+    /// The hand-over failed after this engine had stopped, so it ends (see [`Handle::failure`]).
+    pub(crate) fn set_failed(&self, text: String) {
+        self.failed.set(text).ok();
+    }
+
+    /// What [`Handle::set_failed`] got: the engine quits with it, so the screen that would show it is gone.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failed.get().map(String::as_str)
+    }
+
     /// Checks, preflights and records a restart; the caller hands it over when the turn ends. Blocking: the caller
     /// runs it off the async workers.
     pub(crate) fn request(
@@ -346,6 +375,10 @@ impl Handle {
                 candidate.display()
             ));
         }
+        // Read before the preflight: a file replaced while it runs is not the one it checked.
+        let stamp = std::fs::metadata(&candidate)
+            .map(|meta| Stamp::of(&meta))
+            .map_err(|e| format!("restart refused: {}: {e}", candidate.display()))?;
         let started = Instant::now();
         let answer = preflight(&candidate, &resumed.args, PREFLIGHT_TIMEOUT)?;
         let meta = Meta {
@@ -362,6 +395,8 @@ impl Handle {
             &self.pending,
             Pending {
                 candidate: candidate.clone(),
+                stamp,
+                force,
                 meta: meta.clone(),
                 resumed: resumed.clone(),
             },
@@ -703,8 +738,8 @@ fn write_carried(
 /// subagent runs are cancelled and have stopped, and the session file is given to the new build (see [`stop_for_hand_over`]).
 /// Only then the UI thread restores the terminal and starts the candidate (on Windows, the launcher starts it once this
 /// engine has exited). The writes above come first, so a failure there still leaves the engine running.
-/// Answers whether a hand-over was asked for (false when no request waits, or when it had to be cancelled), so the
-/// caller can stop feeding the run that is about to end. Must run on the tokio runtime: the stop is a task of its own.
+/// Answers whether a hand-over was asked for (false when no request waits, or when it had to be cancelled: the run the restart
+/// ended then goes on), so the caller can stop feeding the run that is about to end. Must run on the tokio runtime: the stop is a task of its own.
 ///
 /// What goes with the candidate before the `exec` is what lets an operator who is away leave the restart to the agent:
 /// the extensions' state in the session (the new engine finds away mode on, with the same `since` and events) and the
@@ -723,56 +758,23 @@ pub(crate) fn hand_over(
     let (Some(resume), Some(agent)) = (handle.resume.get(), handle.agent.get()) else {
         return false;
     };
-    let cfg = agent.config();
+    let ready = still_valid(&pending, resume, agent, handle.runs.get()).and_then(|()| {
+        let Some(session) = session else { return Ok(()) };
+        lock(session)
+            .flush_pending()
+            .map_err(|e| format!("restart cancelled: the session could not be flushed: {e}"))?;
+        write_carried(session, &pending.meta.from, host, agent)
+    });
+    if let Err(why) = ready {
+        cancel(agent, ui, why);
+        return false;
+    }
     let handover = Handover {
+        env: restart_env(&pending.meta, Some(approver), handle.plan.get().map(PlanMode::enabled)),
         program: pending.candidate,
-        args: pending.resumed.args.clone(),
-        env: restart_env(&pending.meta, Some(approver)),
+        args: pending.resumed.args,
         launcher_file: resume.launcher_file.clone(),
     };
-    match resume_of(resume, &cfg.model.provider, &cfg.model.id, agent.chosen_thinking()) {
-        Ok(now) if now == pending.resumed => {}
-        Ok(_) => {
-            ui.send(UiRequest::Notify {
-                text:
-                    "restart cancelled: the session or its model changed after the preflight; ask for the restart again"
-                        .to_owned(),
-                level: Level::Error,
-            })
-            .ok();
-            agent.start_queued();
-            return false;
-        }
-        Err(text) => {
-            ui.send(UiRequest::Notify {
-                text,
-                level: Level::Error,
-            })
-            .ok();
-            agent.start_queued();
-            return false;
-        }
-    }
-    if let Some(session) = session {
-        if let Err(e) = lock(session).flush_pending() {
-            ui.send(UiRequest::Notify {
-                text: format!("restart cancelled: the session could not be flushed: {e}"),
-                level: Level::Error,
-            })
-            .ok();
-            agent.start_queued();
-            return false;
-        }
-        if let Err(text) = write_carried(session, &pending.meta.from, host, agent) {
-            ui.send(UiRequest::Notify {
-                text,
-                level: Level::Error,
-            })
-            .ok();
-            agent.start_queued();
-            return false;
-        }
-    }
     let agent = agent.clone();
     let session = session.cloned();
     let ui = ui.clone();
@@ -1139,6 +1141,8 @@ mod tests {
     use spidair_session::Session;
     use spidair_subagents::model::RunStatus;
 
+    mod hand_over;
+
     fn args(text: &[&str]) -> Args {
         use clap::Parser as _;
         Args::try_parse_from(std::iter::once("spidair").chain(text.iter().copied())).unwrap()
@@ -1272,8 +1276,7 @@ mod tests {
         .collect();
         let joined = line.join(" ");
         for expected in [
-            "--provider openai",
-            "--model gpt-live",
+            "--model openai/gpt-live",
             "--thinking low",
             "--tools read,bash",
             "--plan",
@@ -1336,7 +1339,7 @@ mod tests {
             flag(&at_start.args, "--session"),
             Some(first_path.to_string_lossy().into_owned())
         );
-        assert_eq!(flag(&at_start.args, "--model").as_deref(), Some("opus"));
+        assert_eq!(flag(&at_start.args, "--model").as_deref(), Some("anthropic/opus"));
 
         // `/resume`, `/new`, `/fork`, `/clone` and `/tree` replace what the shared handle holds.
         *lock(&shared) = second;
@@ -1347,10 +1350,9 @@ mod tests {
             flag(argv, "--session"),
             Some(second_path.to_string_lossy().into_owned())
         );
-        assert_eq!(flag(argv, "--provider").as_deref(), Some("anthropic"));
         assert_eq!(
             flag(argv, "--model").as_deref(),
-            Some("opus"),
+            Some("anthropic/opus"),
             "the live model, not the launch's haiku"
         );
         assert_eq!(flag(argv, "--thinking").as_deref(), Some("medium"));
@@ -1413,7 +1415,7 @@ mod tests {
             who: Who::Agent,
         };
         let env = |key: &str| {
-            restart_env(&meta, None)
+            restart_env(&meta, None, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1434,7 +1436,7 @@ mod tests {
             ..meta.clone()
         };
         let report = report_from(|key| {
-            restart_env(&operator, None)
+            restart_env(&operator, None, None)
                 .into_iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| value)
@@ -1489,7 +1491,7 @@ mod tests {
         };
         let approver = Approver::new("/w", spidair_approve::Mode::Write);
         approver.restore_grants(&[("bash".into(), "cargo".into())]);
-        let env = restart_env(&meta, Some(&approver));
+        let env = restart_env(&meta, Some(&approver), None);
         let value = |key: &str| {
             env.iter()
                 .find(|(name, _)| name == key)
@@ -1503,7 +1505,7 @@ mod tests {
             "the session's grants, in the shape `inherited_grants` reads"
         );
         // Without an approver (a test, or a mode that has none) neither variable is set.
-        let bare = restart_env(&meta, None);
+        let bare = restart_env(&meta, None, None);
         assert!(
             bare.iter()
                 .all(|(name, _)| name != crate::approve::INHERITED_MODE_ENV && name != crate::approve::GRANTS_ENV)

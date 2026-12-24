@@ -128,10 +128,13 @@ fn open_session(args: &Args, config: &Config, cwd: &Path) -> Result<Option<Sessi
     Ok(Some(session))
 }
 
-/// The model pattern: `--provider`/`--model`, else the resumed session's model, else the default.
+/// The model pattern: `--provider`/`--model`, else the resumed session's model, else the default. A model id can hold a `/` of
+/// its own (a gateway's `anthropic/...`), so only the named provider's own prefix is taken for one.
 pub(crate) fn model_pattern(args: &Args, resumed: Option<&Context>) -> Result<Option<String>> {
     Ok(match (&args.provider, &args.model) {
-        (Some(p), Some(m)) if !m.contains('/') => Some(format!("{p}/{m}")),
+        (Some(p), Some(m)) if m.strip_prefix(p.as_str()).is_none_or(|rest| !rest.starts_with('/')) => {
+            Some(format!("{p}/{m}"))
+        }
         (_, Some(m)) => Some(m.clone()),
         (Some(_), None) => return Err(Error::Config("--provider needs --model".into())),
         (None, None) => resumed
@@ -847,7 +850,7 @@ pub(crate) fn build_with(
         hooks: settings.hooks.clone(),
         cwd: cwd.to_path_buf(),
         session_id: session_id.clone(),
-        plan_on: args.plan || settings.plan_mode,
+        plan_on: crate::restart::plan_at_start(crate::restart::start_value).unwrap_or(args.plan || settings.plan_mode),
         guard,
         command,
         role_gate,

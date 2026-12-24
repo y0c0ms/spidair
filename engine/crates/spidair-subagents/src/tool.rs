@@ -1054,9 +1054,23 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
     // The agent drops an aborted call after half a second, and a child may take seconds to stop: the runs are suspended by a
     // task of their own, all at once, so none is left working for nobody.
     let _over = (on_abort == OnAbort::Suspend).then(|| suspend_on(&cancel, &runner, plan.launched.clone(), &ids));
+    // Each run is waited for by a task of its own, so its end is taken when it comes: a run that ends while another still works
+    // can be revived by the operator's answer, and what it says then is delivered apart.
+    let waits: Vec<_> = plan
+        .launched
+        .iter()
+        .map(|id| {
+            let (runner, id, cancel) = (Arc::clone(&runner), id.clone(), cancel.clone());
+            tokio::spawn(async move { wait(&runner, &id, &cancel, on_abort).await })
+        })
+        .collect();
     let mut segments = Vec::new();
-    for id in &plan.launched {
-        segments.push(wait(&runner, id, &cancel, on_abort).await);
+    for (id, ended) in plan.launched.iter().zip(waits) {
+        segments.push(ended.await.unwrap_or_else(|e| Segment {
+            id: id.clone(),
+            status: RunStatus::Failed,
+            text: e.to_string(),
+        }));
     }
     let mut note = String::new();
     let mut unused = plan.rest.len();

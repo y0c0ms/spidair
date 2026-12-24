@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- restart: a new build that was replaced or removed since its check, or that would stop work started meanwhile, cancels the restart, and the engine and its task go on; if the build still cannot start, the reason is on the screen and the queued messages come back at the next start; a restart keeps the provider of a model id with a slash, and plan mode as it is (engine/restart-keeps-going)
+- sessions: a subagent report you put off with "Not now", and the report of a run you answered, wait for their own session instead of going to the one you open next; messages still queued at `/new`, `/fork`, `/clone` or `/resume` go to the editor; `/resume` asks before an owed report re-writes the cached prompt; `spidair -p` without a prompt no longer loses an owed report (engine/reports-own-session)
 - tests: the mutation check of a branch plans its runs by time, so large branches do not hold up the merges (engine/mutation-shard-time)
 - docs: every capability has a spec made from the full read of the code (docs/engine/specs/README.md), all findings are in one ledger (docs/engine/review/ledger.md), and the gate refuses a spec that names a file that does not exist (engine/coverage-finish-spidair)
 - tests: the changed lines of the spidair crate can be checked by mutation (engine/mutation-spidair-crate)
