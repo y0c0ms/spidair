@@ -11,6 +11,9 @@
 //!   leaves the top of the screen. This is 1700 ms from the grab pose. Node's `climbMsFrom` would give 1698.7 ms from
 //!   this grab; the parity floor fixes 1700 ms, so the climb differs from Node by at most 1.3 ms of timing.
 //!
+//! That is the timeline at its own pace. A start plays it only as long as the app loads ([`pose_while`]): the grab holds
+//! while the app is not ready, and from the moment it is, the rest is over in [`ENDING_MS`].
+//!
 //! Total: [`duration_ms`] = 4300 ms, for every terminal size. Units: half-rows (a cell is two half-rows).
 //! Node does not reach the climb on its own: the launcher waits for Pi; the parity floor starts the climb at 2600 ms.
 
@@ -31,6 +34,11 @@ pub const LAUNCH_MS: f64 = DROP_MS + REACH_MS + PINCH_MS + TUG_MS;
 /// The strain heave amplitude in half-rows (`STRAIN_HALF_ROWS`), for the tests of `boot_scene.rs`. The grab does not
 /// read it: [`pose_at`] heaves with the strain curve, which peaks at this value.
 pub const TUG_HALF_ROWS: f64 = 0.9;
+/// When the legs have the sheet edge, in ms: a start that is still loading holds here, heaving, until the app is ready.
+pub const GRAB_MS: f64 = DROP_MS + REACH_MS + PINCH_MS;
+/// How long what is left of the timeline takes once the app is ready, in ms: the drop, the grab and the climb go by faster,
+/// or, after a hold, the climb alone. Long enough to read as one movement, short enough not to be a wait.
+pub const ENDING_MS: f64 = 700.0;
 /// Drawing scale of the spider: spider units to half-rows (and to columns). `SCALE` in `boot.ts`.
 pub const SCALE: f64 = 1.3;
 
@@ -95,6 +103,30 @@ pub fn pose_at(t_ms: f64, rows: u16) -> Pose {
         // The climb starts where the grab left the spider (`loadPose` at the hand-over), not at the bottom.
         climb_pose(t_ms - t4, r, grab_pose(TUG_MS, r).sy)
     }
+}
+
+/// The pose `t_ms` into a start whose app was ready at `ready` ms (`None`: it is still loading), and whether the launcher
+/// still holds the screen (the app shows under the sheet edge from the climb on). `None` when the start is over.
+pub fn pose_while(t_ms: f64, ready: Option<f64>, rows: u16) -> Option<(Pose, bool)> {
+    let r = f64::from(rows);
+    let Some(ready) = ready else {
+        let pose = if t_ms < GRAB_MS {
+            pose_at(t_ms, rows)
+        } else {
+            grab_pose(t_ms - GRAB_MS, r)
+        };
+        return Some((pose, true));
+    };
+    let done = (t_ms - ready) / ENDING_MS;
+    if done >= 1.0 {
+        return None;
+    }
+    if ready < LAUNCH_MS {
+        let at = lerp(ready, duration_ms(rows), done);
+        return Some((pose_at(at, rows), at < LAUNCH_MS));
+    }
+    let held = grab_pose(ready - GRAB_MS, r).sy;
+    Some((climb_pose(done * CLIMB_MS, r, held), false))
 }
 
 // The drop: `inout` to a 3% overshoot, then settle back on the thread. The sheet peeks in near the end.
@@ -219,6 +251,42 @@ mod tests {
         let end = pose_at(duration_ms(30), 30);
         assert_eq!(end.sheet, Some(0.0));
         assert_eq!(pose_at(duration_ms(30) + 5000.0, 30), end);
+    }
+
+    /// Every step of a start is a small one: nothing jumps when the app gets ready, whenever that is.
+    #[test]
+    fn the_movement_is_unbroken_whenever_the_app_gets_ready() {
+        for ready in [0.0, 300.0, 1400.0, 2300.0, 2599.0, 2600.0, 3100.0, 9000.0] {
+            let at = |t: f64| pose_while(t, (t >= ready).then_some(ready), 30);
+            let mut last = at(0.0).expect("a start has a first pose").0;
+            let mut t = 0.0;
+            while let Some((pose, launching)) = at(t) {
+                // The whole timeline in 700 ms: the drop's 58 half-rows go by at 12 a frame at their fastest.
+                assert!(
+                    (pose.sy - last.sy).abs() < 13.0,
+                    "ready {ready}, {t}: {last:?} to {pose:?}"
+                );
+                assert!(
+                    !launching || pose.sheet.is_none_or(|s| s > 50.0),
+                    "the app is under the sheet only"
+                );
+                last = pose;
+                t += 16.0;
+            }
+            assert!(
+                (t - ready - ENDING_MS).abs() < 17.0,
+                "over {ENDING_MS} ms after it is ready: {ready}, {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_that_loads_holds_the_edge_and_keeps_moving() {
+        let hold = |t: f64| pose_while(t, None, 30).expect("it holds").0;
+        assert_eq!(hold(1000.0), pose_at(1000.0, 30), "the drop at its own pace");
+        let heights: Vec<f64> = (0..20).map(|k| hold(20_000.0 + 100.0 * f64::from(k)).sy).collect();
+        assert!(heights.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-4), "{heights:?}");
+        assert!(heights.iter().all(|y| (y - heights[0]).abs() < 1.0));
     }
 
     #[test]

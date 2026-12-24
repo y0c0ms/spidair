@@ -16,7 +16,7 @@ mod select;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 pub use approval::ApprovalDialog;
@@ -64,6 +64,11 @@ pub enum Dialog {
     Plan(PlanChoice),
 }
 
+/// What a question says while the typed keys still go to the prompt.
+const TYPING_HOLD: &str = "Still typing: the keys go to your prompt. Pause a second to answer.";
+/// [`TYPING_HOLD`] on a narrow screen.
+const TYPING_HOLD_SHORT: &str = "Typing to prompt; pause 1 s to answer";
+
 macro_rules! each {
     ($self:ident, $d:ident => $e:expr) => {
         match $self {
@@ -87,6 +92,35 @@ impl Dialog {
     /// Whether the prompt area is the editor while this dialog is in front (a plan's feedback box), not the dialog.
     pub fn uses_editor(&self) -> bool {
         matches!(self, Dialog::Plan(plan) if plan.uses_editor())
+    }
+
+    /// Writes [`TYPING_HOLD`] over the row of key hints of the dialog painted in `area`: those keys do not answer yet. A dialog
+    /// taller than its area has no such row on screen, and its last row is taken.
+    pub(crate) fn render_typing_hold(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        let below = match self {
+            Dialog::Ask(_) => 1,
+            _ => 2,
+        };
+        let below = if self.height(area.width) > area.height {
+            0
+        } else {
+            below
+        };
+        if area.height <= below {
+            return;
+        }
+        let row = Rect::new(area.x, area.bottom() - 1 - below, area.width, 1);
+        buf.set_style(row, Style::reset());
+        for x in row.left()..row.right() {
+            buf[(x, row.y)].set_symbol(" ");
+        }
+        let text = if usize::from(area.width) > TYPING_HOLD.len() {
+            TYPING_HOLD
+        } else {
+            TYPING_HOLD_SHORT
+        };
+        let line = Line::styled(text, theme.fg(Token::Warning));
+        buf.set_line(row.x + 1, row.y, &line, row.width.saturating_sub(1));
     }
 
     /// The answers of a finished [`Dialog::Ask`]; `None` for every other dialog and for an abandoned questionnaire.

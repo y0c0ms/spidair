@@ -10,6 +10,7 @@ use crate::support::mock;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mock::{Mock, Reply};
@@ -56,10 +57,19 @@ impl Env {
     /// An environment whose fake herdr runs `body` (a shell script body; `HERDR_CALLS` is the argv log).
     async fn with_herdr_body(body: &str) -> Self {
         let root = tempfile::Builder::new().prefix("ext-herdr").tempdir().unwrap();
+        Self::build(root, body, || Reply::Text("done".to_owned())).await
+    }
+
+    /// An environment whose mock model answers what `script` says, with the logging fake herdr.
+    async fn scripted(root: tempfile::TempDir, script: impl Fn() -> Reply + Send + Sync + 'static) -> Self {
+        Self::build(root, "echo \"$*\" >> \"$HERDR_CALLS\"", script).await
+    }
+
+    async fn build(root: tempfile::TempDir, body: &str, script: impl Fn() -> Reply + Send + Sync + 'static) -> Self {
         for dir in ["agent", "cwd", "home", "state"] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }
-        let mock = Mock::start(|_| Reply::Text("done".to_owned())).await;
+        let mock = Mock::start(move |_| script()).await;
         let models = json!({"providers": {"anthropic": {"baseUrl": mock.base_url(), "apiKey": DUMMY_KEY, "api": "anthropic-messages", "models": [{"id": MODEL}]}}});
         std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
         let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
@@ -229,4 +239,64 @@ async fn a_stale_pane_file_is_replaced_at_start_without_a_notice() {
         !stdout.contains("pane file") && !stderr.contains("pane file"),
         "shown: {stdout} {stderr}"
     );
+}
+
+/// The `--state` of each report, and the job's own `JOB-ENDED` line, in the order the fake herdr's log has them.
+fn states(calls: &str) -> Vec<String> {
+    calls.lines().filter_map(state_or_job_end).collect()
+}
+
+fn state_or_job_end(line: &str) -> Option<String> {
+    if line == "JOB-ENDED" {
+        return Some(line.to_owned());
+    }
+    let (_, rest) = line.split_once("--state ")?;
+    rest.split_whitespace().next().map(str::to_owned)
+}
+
+/// Waits until the job has ended and the pane went back to `idle`.
+async fn idle_after_the_job(env: &Env) -> Vec<String> {
+    loop {
+        let seen = states(&env.herdr_calls());
+        let ended = seen.iter().any(|s| s == "JOB-ENDED");
+        if ended && seen.last().is_some_and(|s| s == "idle") {
+            return seen;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_leaves_a_background_job_is_not_idle_until_the_job_has_been_answered() {
+    // herdr's working -> idle is what notifies the operator: one per wait for them, not one per turn.
+    let root = tempfile::Builder::new().prefix("ext-herdr-job").tempdir().unwrap();
+    let log = root.path().join("herdr.log");
+    let command = format!("sleep 4; echo JOB-ENDED >> '{}'", log.display());
+    let calls = AtomicUsize::new(0);
+    let env = Env::scripted(root, move || match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => Reply::ToolUse {
+            name: "bash".to_owned(),
+            input: json!({"command": command, "background": true}),
+        },
+        _ => Reply::Text("done".to_owned()),
+    })
+    .await;
+    let mut child: Child = env.command(&[]).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"go\n").await.unwrap();
+    let seen = tokio::time::timeout(TIMEOUT, idle_after_the_job(&env))
+        .await
+        .unwrap_or_else(|_| panic!("herdr calls: {}", env.herdr_calls()));
+    input.write_all(b"/quit\n").await.unwrap();
+    drop(input);
+    tokio::time::timeout(TIMEOUT, child.wait()).await.unwrap().unwrap();
+    // The first calm may have reported `idle` before the prompt was read; from the run on there is one.
+    let from_run = seen
+        .iter()
+        .position(|s| s == "working")
+        .expect("the run reports working");
+    let run = &seen[from_run..];
+    let idle: Vec<usize> = (0..run.len()).filter(|i| run[*i] == "idle").collect();
+    assert_eq!(idle, [run.len() - 1], "idle once, after everything: {seen:?}");
+    assert!(run.iter().any(|s| s == "JOB-ENDED"), "{seen:?}");
 }

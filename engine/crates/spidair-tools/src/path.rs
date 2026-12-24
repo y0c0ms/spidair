@@ -229,6 +229,12 @@ mod tests {
         assert_eq!(windows_shell_path("//server/share"), "//server/share");
         assert_eq!(windows_shell_path("rel/c"), "rel/c");
         assert_eq!(windows_shell_path("/c\\x"), "/c\\x");
+        assert_eq!(
+            windows_shell_path("/c/a\\b"),
+            "/c/a\\b",
+            "a backslash: not a shell's path"
+        );
+        assert_eq!(windows_shell_path("xc/foo"), "xc/foo", "a relative path");
     }
 
     #[test]

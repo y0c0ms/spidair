@@ -71,6 +71,8 @@ pub(crate) struct PreviousRequest {
     pub(crate) session: Option<String>,
     /// The model's API (`model.api`).
     pub(crate) api: String,
+    /// The model's provider: each one has its own cache, also of a model that others serve under the same id.
+    pub(crate) provider: String,
     /// The model id.
     pub(crate) model: String,
     pub(crate) fingerprint: Fingerprint,
@@ -127,15 +129,6 @@ impl CacheStats {
             .map(|s| s.usage.total())
             .find(|t| *t > 0)
             .unwrap_or(0)
-    }
-
-    /// The estimated tokens of the tools and the system prompt of the previous request: what a change of the thinking
-    /// setting keeps in the cache. 0 when this process has sent no request yet.
-    pub fn kept_tokens(&self) -> u64 {
-        self.lock()
-            .previous
-            .as_ref()
-            .map_or(0, |p| p.fingerprint.tools_and_system_tokens())
     }
 
     /// Forgets the previous request: the next one is not compared with it. Call it after a compaction, which rewrites

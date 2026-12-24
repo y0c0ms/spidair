@@ -335,7 +335,7 @@ fn wait_for_pane_file(pane: &Path, session: &Path) {
 /// A session file of about `bytes` bytes in `dir`: a header and custom entries, chained by their parent. It opens and
 /// loads as any session does; the entries are not messages, so the transcript stays empty.
 #[expect(clippy::expect_used, reason = "test helpers: a failure should fail the test loudly")]
-fn big_session(dir: &Path, bytes: usize) -> PathBuf {
+pub(crate) fn big_session(dir: &Path, bytes: usize) -> PathBuf {
     use std::fmt::Write as _;
     let path = dir.join("big-session.jsonl");
     let pad = "x".repeat(1000);

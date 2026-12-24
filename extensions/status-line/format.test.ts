@@ -117,7 +117,7 @@ test("frame corners: top opens with the rounded corner and closes with its end, 
 test("top border: model with its thinking circle, state, folder, branch with untracked count, cost", () => {
   const [top] = renderFooter(busy, 120, uni);
   const t = plain(top);
-  for (const part of ["claude-opus ▓ high", "= swapping: gemma", "/ ~/ops-folder12", "± main ?7", "$1.500"]) {
+  for (const part of ["claude-opus high", "= swapping: gemma", "/ ~/ops-folder12", "± main ?7", "$1.500"]) {
     assert.ok(t.includes(part), `${part} in ${t}`);
   }
 });
@@ -140,7 +140,7 @@ test("bottom border: input, output, cache hit, speed and the live duration", () 
   }
   assert.ok(!b.includes("t/s"), "no unit on the speed");
   assert.ok(!b.includes("⇣") && !b.includes("⇡"), "cache read and write are gone");
-  assert.ok(!b.includes("t"), "time to first token is off by default");
+  assert.ok(!b.includes(" t "), "time to first token is off by default");
 });
 
 test("duration is one field: live while working, frozen to the last answer after the run", () => {
@@ -189,22 +189,20 @@ test("a very narrow terminal shortens the model name instead of wrapping", () =>
 
 test("thinking off shows the off glyph, no thinking tokens without the channel", () => {
   const [top, bottom] = renderFooter(idle, 120, uni);
-  assert.ok(plain(top).includes("· off"), plain(top));
+  assert.ok(plain(top).includes("m off"), plain(top));
+  assert.ok(!plain(top).includes("·"), "no level glyph in the unicode tier");
   assert.ok(!plain(bottom).includes("+"), plain(bottom));
 });
 
-test("thinking fills step up: quarter, half, three quarters, full, red full", () => {
-  // Minimal and low share the quarter circle by design; the colour tells them apart.
-  const fills = (["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const).map((level) => uni.thinkingLevel[level]);
-  assert.equal(uni.thinkingLevel.minimal, ".", "minimal is a dot");
-  assert.equal(uni.thinkingLevel.low, "\u2591", "low is a light shade");
-  assert.equal(uni.thinkingLevel.medium, "\u2592", "medium is a medium shade");
-  assert.equal(uni.thinkingLevel.high, "\u2593", "high is a dark shade");
-  assert.equal(uni.thinkingLevel.xhigh, "\u2588", "xhigh is a full block");
-  assert.equal(uni.thinkingLevel.max, "\u2588", "max is a full block (the same as xhigh: the unicode set has no fifth fill)");
-  assert.equal(new Set(fills).size, 6, fills.join(" "));
+test("the unicode tier has no thinking-level glyph: the level's name is printed alone", () => {
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+    assert.equal(uni.thinkingLevel[level], "", level);
+  }
   const [top] = renderFooter({ ...busy, thinking: "xhigh" }, 120, uni);
-  assert.ok(plain(top).includes(`${uni.thinkingLevel.xhigh} xhigh`), plain(top));
+  assert.ok(plain(top).includes("claude-opus xhigh"), plain(top));
+  assert.ok(lineWidth(top) === 120, plain(top));
+  const ascii = renderFooter({ ...busy, thinking: "xhigh" }, 120, asc);
+  assert.ok(plain(ascii[0]).includes(`${asc.thinkingLevel.xhigh} xhigh`), plain(ascii[0]));
 });
 
 test("model without reasoning shows no thinking glyph", () => {
@@ -276,7 +274,7 @@ test("fallbackLine: one line with the same items and no frame, cut to the width"
   const line = fallbackLine(busy, 120, uni);
   assert.ok(lineWidth(line) <= 120);
   assert.ok(!plain(line).includes("╭"));
-  assert.ok(plain(line).includes("claude-opus ▓ high"));
+  assert.ok(plain(line).includes("claude-opus high"));
   assert.ok(plain(line).includes("↑ 12k"));
   assert.ok(lineWidth(fallbackLine(busy, 30, uni)) <= 30);
 });

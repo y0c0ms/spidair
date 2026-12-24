@@ -221,3 +221,169 @@ async fn a_dropped_dialog_denies_the_call() {
         "a dialog that goes away answers nothing"
     );
 }
+
+/// A question that opens while the user is typing does not take the words as its answer: the `y` of `my` allowed the
+/// command. The letters go on into the prompt and Enter does nothing until the typing pauses; then the keys answer.
+#[tokio::test]
+async fn letters_typed_as_the_question_opens_do_not_answer_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(Mode::Ask, dir.path());
+    let mut app = App::new(Theme::default());
+    let start = Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let key = |app: &mut App, code, now| {
+        app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
+    };
+    for (i, c) in (0u64..).zip("keep m".chars()) {
+        key(&mut app, KeyCode::Char(c), at(100 * i));
+    }
+    let pending = call(&gate, "bash", bash("rm a"));
+    asked(&mut app, &mut gate).await;
+    let typed = [
+        KeyCode::Char('y'),
+        KeyCode::Char('n'),
+        KeyCode::Backspace,
+        KeyCode::Enter,
+    ];
+    for (i, code) in (0u64..).zip(typed) {
+        key(&mut app, code, at(600 + 100 * i));
+    }
+    assert!(shows(&mut app, "Allow bash?"), "the question waits for an answer");
+    assert_eq!(app.editor_mut().text(), "keep my", "the words are in the prompt");
+    key(&mut app, KeyCode::Char('n'), at(2_500));
+    assert!(!shows(&mut app, "Allow bash?"), "after a pause the key is the answer");
+    assert!(pending.await.unwrap().unwrap_err().contains("Denied by the user"));
+    assert_eq!(app.editor_mut().text(), "keep my");
+}
+
+/// Esc is the question's at once, and so is a letter when the prompt's text was sent before the question came.
+#[tokio::test]
+async fn esc_and_the_keys_after_a_sent_prompt_answer_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(Mode::Ask, dir.path());
+    let mut app = App::new(Theme::default());
+    press(&mut app, KeyCode::Char('x'));
+    let pending = call(&gate, "bash", bash("rm a"));
+    asked(&mut app, &mut gate).await;
+    press(&mut app, KeyCode::Esc);
+    assert!(pending.await.unwrap().unwrap_err().contains("Denied by the user"));
+
+    press(&mut app, KeyCode::Enter);
+    let pending = call(&gate, "bash", bash("rm b"));
+    asked(&mut app, &mut gate).await;
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(pending.await.unwrap(), Ok(()));
+}
+
+/// While the typed keys go to the prompt the question says so in place of its keys, on a wide and a narrow screen. Enter does
+/// not make the wait longer, and at its end the app wakes up, draws the keys again and the next Enter answers.
+#[tokio::test]
+async fn the_question_says_that_the_keys_go_to_the_prompt_and_enter_does_not_renew_the_wait() {
+    const HELD: &str = "Still typing: the keys go to your prompt. Pause a second to answer.";
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(Mode::Ask, dir.path());
+    let mut app = App::new(Theme::default());
+    let start = Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let key = |app: &mut App, code, now| {
+        app.fix_draw_clock(Some(now));
+        app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
+    };
+    key(&mut app, KeyCode::Char('x'), at(0));
+    let pending = call(&gate, "bash", bash("rm a"));
+    asked(&mut app, &mut gate).await;
+    assert!(shows(&mut app, HELD) && !shows(&mut app, "esc deny"));
+    let narrow = screen(&mut app, 40, 30).join("\n");
+    assert!(narrow.contains("Typing to prompt; pause 1 s to answer"), "{narrow}");
+    for ms in [300, 600, 900] {
+        key(&mut app, KeyCode::Enter, at(ms));
+    }
+    assert!(shows(&mut app, HELD), "the question still waits");
+    assert_eq!(
+        app.next_deadline(at(900)),
+        Some(at(1_000)),
+        "the app wakes when the wait ends"
+    );
+    screen(&mut app, 100, 30);
+    app.fix_draw_clock(Some(at(1_000)));
+    app.tick(at(1_000));
+    assert!(app.needs_draw(), "the question is drawn again");
+    assert!(!shows(&mut app, HELD) && shows(&mut app, "esc deny"));
+    key(&mut app, KeyCode::Enter, at(1_100));
+    assert_eq!(
+        pending.await.unwrap(),
+        Ok(()),
+        "a second after the last letter Enter answers"
+    );
+    assert_eq!(app.editor_mut().text(), "x");
+}
+
+/// A tool's yes/no question (the MCP sign-in, "Yes" first) is guarded as an approval is: an Enter or a `y` meant for the
+/// prompt does not accept it.
+#[test]
+fn letters_typed_as_a_tools_yes_no_question_opens_do_not_accept_it() {
+    let mut app = App::new(Theme::default());
+    let start = Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let key = |app: &mut App, code, now| {
+        app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), now);
+    };
+    key(&mut app, KeyCode::Char('m'), at(0));
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.handle_ui(
+        UiRequest::Confirm {
+            title: "Sign in to MCP server web?".into(),
+            message: "Your browser will open the sign-in page.".into(),
+            reply,
+        },
+        at(100),
+    );
+    key(&mut app, KeyCode::Char('y'), at(200));
+    key(&mut app, KeyCode::Enter, at(300));
+    assert!(answer.try_recv().is_err(), "not answered");
+    assert_eq!(app.editor_mut().text(), "my");
+    key(&mut app, KeyCode::Char('n'), at(1_300));
+    assert_eq!(answer.try_recv(), Ok(false));
+}
+
+/// Alt+Enter sends the prompt's text (as a follow-up) as Enter does: a question right after it takes the keys at once.
+#[tokio::test]
+async fn a_queued_follow_up_ends_the_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(Mode::Ask, dir.path());
+    let mut app = App::new(Theme::default());
+    app.handle_agent(&spidair_types::AgentEvent::AgentStart, Instant::now());
+    press(&mut app, KeyCode::Char('x'));
+    app.handle_terminal(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        Instant::now(),
+    );
+    assert_eq!(app.editor_mut().text(), "", "the text was queued");
+    let pending = call(&gate, "bash", bash("rm a"));
+    asked(&mut app, &mut gate).await;
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(pending.await.unwrap(), Ok(()));
+}
+
+/// A command taken from the command list ends the typing too: the question it opens (`/rewind`'s overwrite) takes the next
+/// key, however fast it comes.
+#[test]
+fn a_question_after_a_command_from_the_list_answers_at_once() {
+    let mut app = App::new(Theme::default());
+    for c in "/ne".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor_mut().text(), "", "the command ran");
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.handle_ui(
+        UiRequest::ConfirmDefaultNo {
+            title: "Overwrite 1 files changed outside the agent?".into(),
+            message: "a.txt".into(),
+            reply,
+        },
+        Instant::now(),
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer.try_recv(), Ok(false));
+}

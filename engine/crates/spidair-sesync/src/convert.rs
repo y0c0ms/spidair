@@ -18,7 +18,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use spidair_types::ids::parse_iso_timestamp;
-use spidair_types::{IMPORTED_FROM, Message};
+use spidair_types::{IMPORTED_FROM, Message, mend_surrogates};
 
 /// Entry types the Pi-shaped tools write that pass through as they are (they carry their own fields).
 const PASS_THROUGH: [&str; 8] = [
@@ -696,13 +696,14 @@ fn validate(message: &Map<String, Value>, line: usize) -> Result<(), String> {
     }
 }
 
-/// Parses one line; blank and broken lines are skipped (a journal may hold a comment line).
+/// Parses one line; blank and broken lines are skipped (a journal may hold a comment line). The tools that write these
+/// files are JavaScript programs: a line with half an emoji in its text is read (see [`mend_surrogates`]), not dropped.
 fn parse(line: &str) -> Option<Value> {
     let line = line.trim();
     if !line.starts_with('{') {
         return None;
     }
-    serde_json::from_str(line).ok()
+    serde_json::from_slice(&mend_surrogates(line.as_bytes())).ok()
 }
 
 /// Makes the tool calls and results of `entries` pair the way a request needs them, as the provider's transform does: a
@@ -1014,6 +1015,19 @@ mod tests {
             .map(|l| serde_json::from_str::<Value>(l).expect("an object")["parentId"].clone())
             .collect();
         assert_eq!(parents, [Value::Null, Value::String("u1".into())]);
+    }
+
+    #[test]
+    fn a_line_with_half_an_emoji_is_converted_not_dropped() {
+        let text = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s9\",\"uuid\":\"u1\",\"timestamp\":\"2026-11-20T10:00:00.000Z\",",
+            "\"cwd\":\"/w\",\"message\":{\"role\":\"user\",\"content\":\"cut \\ud83d here\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-11-20T10:00:03.000Z\",",
+            "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n",
+        );
+        let imported = convert("claude", text).expect("converted");
+        assert_eq!(imported.messages, 2);
+        assert!(imported.body.contains("cut \u{fffd} here"), "{}", imported.body);
     }
 
     #[test]

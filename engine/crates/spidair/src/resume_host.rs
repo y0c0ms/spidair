@@ -8,8 +8,9 @@
 //! opens the same panel on its sesync tab.
 //!
 //! A row's counts come from one pass over its file: the `"type":"message"` lines are counted, the `totalTokens` of the
-//! answers are added and the last `model` is kept. That is the cheapest read that gives the panel what it shows; the
-//! files of a machine with thousands of sessions are read on the request's own thread, never on the UI's.
+//! answers are added and the last `model` is kept. That is the cheapest read that gives the panel what it shows; a file that
+//! did not change since the last opening is not read again ([`RowCache`]). The files are read on the request's own thread,
+//! never on the UI's.
 
 use std::collections::HashSet;
 use std::fs;
@@ -26,6 +27,8 @@ use spidair_tui::commands::preview;
 use spidair_tui::overlay::resume::{ResumeData, SessionRow, SesyncRow};
 
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::resume_rows::{Facts, RowCache};
 
 /// Bytes read for a session's header (the first line, and the title's first message usually).
 const HEAD_BYTES: u64 = 64 * 1024;
@@ -65,12 +68,15 @@ pub(crate) fn spawn(reads: Reads, ui: UnboundedSender<UiRequest>) {
 pub(crate) fn gather(reads: &Reads) -> ResumeData {
     let folder = std::path::absolute(&reads.cwd).unwrap_or_else(|_| reads.cwd.clone());
     let mut found: Vec<(SystemTime, SessionRow)> = Vec::new();
+    let mut cache = RowCache::open(&reads.agent_dir);
     for path in session_files(&reads.agent_dir) {
-        let changed = changed_at(&path);
-        if let Some(row) = row(&path, reads.now) {
-            found.push((changed, row));
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        if let Some(facts) = cache.facts(&path, &meta, || facts(&path)) {
+            let changed = meta.modified().unwrap_or(UNIX_EPOCH);
+            found.push((changed, row(facts, path, changed, reads.now)));
         }
     }
+    cache.save();
     found.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
     ResumeData {
         folder: folder.display().to_string(),
@@ -128,17 +134,24 @@ fn session_files(agent_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// When a session file last changed (`UNIX_EPOCH` when the system cannot say).
-fn changed_at(path: &Path) -> SystemTime {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .unwrap_or(UNIX_EPOCH)
+/// One session's row: the facts of its file at `path`, which last changed at `changed`.
+fn row(facts: Facts, path: PathBuf, changed: SystemTime, now: u64) -> SessionRow {
+    let changed = changed.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    SessionRow {
+        id: facts.id,
+        path,
+        cwd: facts.cwd,
+        title: facts.title,
+        age_secs: now.saturating_sub(changed),
+        messages: facts.messages,
+        tokens: facts.tokens,
+        model: facts.model,
+    }
 }
 
-/// One session's row: its header, its first user message, its message and token counts and its last model.
-fn row(path: &Path, now: u64) -> Option<SessionRow> {
+/// What the file says: its header, its first user message or its name, its message and token counts and its last model.
+fn facts(path: &Path) -> Option<Facts> {
     let (id, cwd) = header(path)?;
-    let changed = changed_at(path).duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (messages, tokens, model, name) = counts(path).unwrap_or_default();
     let title = name.unwrap_or_else(|| {
         Session::first_user_text(path)
@@ -146,12 +159,10 @@ fn row(path: &Path, now: u64) -> Option<SessionRow> {
             .flatten()
             .map_or_else(|| "(no messages)".to_owned(), |text| preview(&text))
     });
-    Some(SessionRow {
+    Some(Facts {
         id,
-        path: path.to_path_buf(),
         cwd,
         title,
-        age_secs: now.saturating_sub(changed),
         messages,
         tokens,
         model,
@@ -387,6 +398,14 @@ fn session_file(agent_dir: &Path, id: &str, path: &Path) -> Result<PathBuf, Stri
 /// file to open. A session already in the store (same id) is not written twice: its copy is brought up to the source's
 /// conversion when no entry spidair wrote is in it (see [`refresh_copy`]); the notice says when it was not.
 pub(crate) fn import(agent_dir: &Path, cwd: &Path, source: &Path, tool: &str) -> Result<ImportedSession, String> {
+    // A session of this store is opened, not converted: the conversion would be written over it.
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    if real(source).is_some_and(|file| real(&agent_dir.join("sessions")).is_some_and(|store| file.starts_with(store))) {
+        return Ok(ImportedSession {
+            path: source.to_path_buf(),
+            notice: None,
+        });
+    }
     let text = fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let imported = spidair_sesync::convert::convert_session(tool, &text, source)?;
     let folder = if imported.cwd.is_empty() {
@@ -565,6 +584,22 @@ mod tests {
         fs::write(dir.join("broken.jsonl"), "not json\n").expect("broken");
         let data = gather(&reads(agent.path(), Path::new("/work/proj"), 0));
         assert!(data.sessions.is_empty(), "{data:#?}");
+    }
+
+    /// The list read a second time, from the kept rows, is the first one; a file that grew is read again.
+    #[test]
+    fn a_second_reading_gives_the_same_rows_and_sees_a_file_that_grew() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let dir = agent.path().join("sessions").join("--work-proj--");
+        session_file(&dir, "s-one", "/work/proj", "one", 10);
+        let grows = session_file(&dir, "s-two", "/work/proj", "two", 20);
+        let read = || gather(&reads(agent.path(), Path::new("/work/proj"), 1_900_000_000));
+        let first = read();
+        assert_eq!(read(), first);
+        rename(agent.path(), "s-two", &grows, "a new name").expect("renamed");
+        let after = read();
+        let titles: Vec<&str> = after.sessions.iter().map(|s| s.title.as_str()).collect();
+        assert!(titles.contains(&"a new name") && titles.contains(&"one"), "{titles:?}");
     }
 
     #[test]
@@ -809,20 +844,23 @@ mod tests {
         source
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_import_cut_short_leaves_no_file_under_the_session_name() {
+        use std::os::unix::fs::PermissionsExt;
+
         let agent = tempfile::tempdir().expect("agent dir");
         let folder = agent.path().join("work");
         let source = write_journal(agent.path(), &folder, JOURNAL);
         let dir = default_session_dir(agent.path(), &folder);
         fs::create_dir_all(&dir).expect("sessions dir");
         let target = dir.join("2026-11-20T10-00-00-000Z_c-1.jsonl");
-        // The import's temp file cannot be made, so the write stops before the link: what a cut before the link leaves.
-        let temp = PathBuf::from(format!("{}.tmp", target.display()));
-        fs::create_dir(&temp).expect("a directory in the way of the temp file");
+        // The directory refuses new files, so the temp file cannot be made and the write stops before the link: what a cut
+        // before the link leaves.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("read-only directory");
         let error = import(agent.path(), agent.path(), &source, "journal").expect_err("cut short");
         assert!(!target.exists(), "no file under the session's name: {error}");
-        fs::remove_dir(&temp).expect("the way is clear");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("writable again");
         let imported = import(agent.path(), agent.path(), &source, "journal").expect("imported");
         assert_eq!(imported.path, target);
         assert_eq!(Session::open(&target).expect("opens").len(), 2);
@@ -954,6 +992,23 @@ mod tests {
             .path;
         assert_eq!(again, path);
         assert_eq!(session_files(agent.path()).len(), 1);
+    }
+
+    /// sesync lists spidair's own sessions too: opening one of them there re-wrote the session's file as an imported one.
+    #[test]
+    fn an_import_of_a_session_of_this_store_opens_it_and_leaves_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = default_session_dir(dir.path(), dir.path());
+        let mut own = Session::create(&folder, dir.path()).unwrap();
+        own.append_message(Message::User(UserMessage::new("hi"))).unwrap();
+        own.append_message(Message::Assistant(spidair_types::AssistantMessage::default()))
+            .unwrap();
+        let path = own.path().to_owned();
+        drop(own);
+        let before = fs::read(&path).unwrap();
+        let opened = import(dir.path(), dir.path(), &path, "spidair").unwrap();
+        assert_eq!((opened.path, opened.notice), (path.clone(), None));
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]

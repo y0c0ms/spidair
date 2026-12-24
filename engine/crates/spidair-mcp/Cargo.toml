@@ -16,6 +16,7 @@ test = false
 rmcp.workspace = true
 oauth2.workspace = true
 spidair-types.workspace = true
+spidair-image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,6 +30,7 @@ tempfile.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+spidair-testkit.workspace = true
 base64.workspace = true
 wiremock.workspace = true
 

@@ -202,6 +202,26 @@ mod tests {
         assert!(!touches("bash", &command, "/w"));
     }
 
+    /// Only `~` and `~/` are the home directory: `~x/..` is the folder it is in, here the agent dir itself.
+    #[test]
+    fn a_name_that_starts_with_a_tilde_is_not_the_home_directory() {
+        let agent = "/home/u/.config/spidair/agent";
+        assert!(touches("write", &json!({"path": "~x/../models.json"}), agent));
+        assert!(!touches("write", &json!({"path": "~x/../models.json"}), "/w"));
+    }
+
+    /// `echo x >models.json`: the redirection and its file are one word.
+    #[test]
+    fn a_redirection_without_a_space_names_its_file() {
+        for command in ["echo x >models.json", "echo x >>auth.json", "echo x 2>settings.json"] {
+            assert!(
+                touches("bash", &json!({"command": command}), "/home/u/.config/spidair/agent"),
+                "{command}"
+            );
+            assert!(!touches("bash", &json!({"command": command}), "/w"), "{command}");
+        }
+    }
+
     #[test]
     fn the_question_names_the_rule_and_the_refusal_says_what_to_do() {
         let summary = summary("edit `models.json`");

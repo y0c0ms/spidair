@@ -17,6 +17,7 @@ use ratatui::text::Span;
 use tree_sitter::{InputEdit, Node, Parser, Point, QueryCursor, QueryMatch, StreamingIterator, Tree};
 
 pub(crate) use self::file::{Plain, Syntax, language_of};
+pub(crate) use self::grammars::Shades;
 use crate::text::slice_or_empty;
 use grammars::Config;
 

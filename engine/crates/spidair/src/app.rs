@@ -16,6 +16,7 @@ use spidair_approve::Approver;
 use spidair_brief::add_brief;
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
+use spidair_session::SaveWatch;
 use spidair_types::{AgentEvent, Result, UserMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
@@ -32,7 +33,7 @@ use crate::wiring::{BudgetLink, Links, Wiring, print_startup_notices, stderr_not
 
 /// The startup pieces; the rpc modules and the subagent tools import them from here.
 pub(crate) use crate::setup::{
-    Built, CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, build_with, register_llama_swap, save_event, tools,
+    Built, CONTACT_SUPERVISOR_TOOL, SUBAGENT_TOOL, build_with, register_llama_swap, save_notice, tools,
 };
 
 /// Where events go: the screen and the session file. In both modes also the default-on extensions (`ext`), which
@@ -40,6 +41,8 @@ pub(crate) use crate::setup::{
 struct Sink {
     renderer: Renderer<Stdout, Stderr>,
     session: Option<SharedSession>,
+    /// Saves the events, and knows what was said about it.
+    saves: SaveWatch,
     agent: Agent,
     ext: Option<Arc<ExtHost>>,
 }
@@ -48,15 +51,10 @@ impl Sink {
     /// Shows `event` and records finished messages in the session (Pi's `AgentSession` persistence); then the
     /// extensions see it and their effects are applied.
     fn handle(&mut self, event: &AgentEvent) {
-        if let Some(session) = self.session.as_mut()
-            && !crate::setup::session_detached(session)
-            && let Err(e) = save_event(session, event)
-        {
-            crate::ext_host::log_line(&format!("session not saved: {e}"));
-            if crate::setup::session_detached(session) {
-                self.renderer.note(&format!("{}.", spidair_session::DETACHED_MESSAGE));
-            } else {
-                self.renderer.note(&format!("{e}; this message was not saved."));
+        if let Some(session) = &self.session {
+            let notice = self.saves.save(&mut lock(session), event);
+            if let Some(notice) = notice {
+                self.renderer.note(&save_notice(&notice));
             }
         }
         self.renderer.event(event);
@@ -210,6 +208,7 @@ impl App {
             base_prompt,
             base: _,
             todo,
+            control,
         } = build_with(
             args,
             &config,
@@ -231,18 +230,25 @@ impl App {
                 cache_stats: spidair_provider::CacheStats::default(),
                 edit_baselines: None,
                 notify: Some(stderr_notifier()),
+                mcp_late: false,
             },
         )?;
         subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
         if let Some(ext) = &ext {
             ext.set_todo_store(todo);
             ext.spawn_tick(&agent);
+            let runs = runner.as_ref().map(|runner| Arc::clone(runner.registry()));
+            // Line and print modes ask on the terminal they print to: there is no dialog to report.
+            let pending = move || runs.as_deref().is_some_and(subagents::runs_working);
+            ext.watch_quiet(&agent, false, pending, || false);
         }
         let brief = spidair_brief::brief_enabled_for_print(config.settings().workspace_brief.enabled);
         let events = agent.subscribe_effects();
+        subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
         let sink = Sink {
             renderer: Renderer::new(args.json(), std::io::stdout(), std::io::stderr()),
             session,
+            saves: SaveWatch::default(),
             agent: agent.clone(),
             ext,
         };
@@ -262,6 +268,7 @@ impl App {
                 &cwd,
                 skills::current_root(&env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &control,
             ),
             brief_root: brief.then_some(cwd),
             rewind,
@@ -403,6 +410,12 @@ impl App {
         self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
         self.run_prompt(&text).await;
         self.wait_open_jobs().await;
+        // The answer and its jobs are done: the pane waits for the operator before the session ends.
+        if let Some(ext) = &self.sink.ext
+            && self.stopped.is_none()
+        {
+            ext.set_quiet(true);
+        }
         self.sink.emit_ext(EventName::SessionShutdown, json!({}));
         self.shutdown().await;
         self.exit_code(self.sink.renderer.failure().is_some())

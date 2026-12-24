@@ -53,7 +53,7 @@ pub(super) fn repo() -> tempfile::TempDir {
 
 /// A repository whose `main` tracks `origin/main`: the clone's remote is the other fixture on disk, so a push stays
 /// local. Both directories are returned, since dropping the remote's would break the push.
-fn cloned_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+pub(super) fn cloned_repo() -> (tempfile::TempDir, tempfile::TempDir) {
     let origin = repo();
     // The remote is not bare, so it must allow a push into the branch it has checked out.
     git(origin.path(), &["config", "receive.denyCurrentBranch", "ignore"]);
@@ -106,6 +106,7 @@ fn entry(letter: char, path: &str, added: Option<u32>, removed: Option<u32>) -> 
     Entry {
         letter,
         path: path.to_owned(),
+        from: None,
         added,
         removed,
     }
@@ -224,7 +225,10 @@ fn porcelain_splits_the_two_letters_and_keeps_a_both_staged_and_modified_file_in
         vec![
             entry('A', "added.txt", None, None),
             entry('M', "both.txt", None, None),
-            entry('R', "new.txt", None, None),
+            Entry {
+                from: Some("old.txt".to_owned()),
+                ..entry('R', "new.txt", None, None)
+            },
         ],
         "the index letter of each record"
     );
@@ -581,12 +585,74 @@ fn the_origin_group_expands_on_l_and_its_branches_follow() {
     assert!(view.on_key(ch('j')), "to the origin group");
     assert_eq!(view.current(), Some(Row::Origin { remote: 0 }));
     assert!(view.on_key(ch('l')));
-    assert!(view.remote_open);
     let rows = view.rows();
     let at = rows.iter().position(|row| *row == Row::Origin { remote: 0 });
     assert!(matches!(rows.get(at.unwrap_or(0) + 1), Some(Row::Remote { .. })));
     assert!(view.on_key(key(KeyCode::Enter)), "enter collapses it again");
-    assert!(!view.remote_open);
+    let rows = view.rows();
+    let at = rows.iter().position(|row| *row == Row::Origin { remote: 0 });
+    assert!(!matches!(rows.get(at.unwrap_or(0) + 1), Some(Row::Remote { .. })));
+}
+
+fn with_two_remotes() -> GitView {
+    let mut view = sample_view();
+    view.branches = Some(branches::Branches {
+        local: vec![branch("main", true, 0)],
+        remotes: vec![
+            Remote {
+                name: "origin".to_owned(),
+                branches: vec!["origin/main".to_owned()],
+            },
+            Remote {
+                name: "upstream".to_owned(),
+                branches: vec!["upstream/main".to_owned()],
+            },
+        ],
+    });
+    view
+}
+
+#[test]
+fn each_remote_group_expands_on_its_own() {
+    let mut view = with_two_remotes();
+    assert!(view.on_key(ch('b')), "b focuses the branch tree");
+    assert!(view.on_key(ch('j')), "to origin's group");
+    assert!(view.on_key(ch('l')), "expand origin");
+    let rows = view.rows();
+    assert!(rows.contains(&Row::Remote { remote: 0, index: 0 }), "{rows:?}");
+    assert!(
+        !rows.contains(&Row::Remote { remote: 1, index: 0 }),
+        "upstream stays collapsed when origin expands: {rows:?}"
+    );
+    assert!(view.on_key(ch('j')));
+    assert!(view.on_key(ch('j')));
+    assert!(view.on_key(key(KeyCode::Enter)), "enter expands upstream");
+    let rows = view.rows();
+    assert!(rows.contains(&Row::Remote { remote: 0, index: 0 }), "{rows:?}");
+    assert!(rows.contains(&Row::Remote { remote: 1, index: 0 }), "{rows:?}");
+}
+
+#[test]
+fn each_remote_group_collapses_on_its_own() {
+    let mut view = with_two_remotes();
+    assert!(view.on_key(ch('b')), "b focuses the branch tree");
+    assert!(view.on_key(ch('j')), "to origin's group");
+    assert!(view.on_key(ch('l')), "expand origin");
+    assert!(view.on_key(ch('j')));
+    assert!(view.on_key(ch('j')));
+    assert!(view.on_key(key(KeyCode::Enter)), "expand upstream");
+    assert!(view.on_key(ch('k')));
+    assert!(view.on_key(ch('k')));
+    assert!(view.on_key(ch('l')), "collapse origin");
+    let rows = view.rows();
+    assert!(
+        !rows.contains(&Row::Remote { remote: 0, index: 0 }),
+        "origin collapsed: {rows:?}"
+    );
+    assert!(
+        rows.contains(&Row::Remote { remote: 1, index: 0 }),
+        "upstream stays expanded: {rows:?}"
+    );
 }
 
 #[test]
@@ -975,6 +1041,47 @@ fn a_commit_with_amend_and_signoff_runs_with_both_flags() {
     );
 }
 
+/// Git reads a path after `--` as a pattern unless it is told not to: `[ab].txt` is `a.txt` and `b.txt` too. A discard,
+/// a clean, a stage and an unstage of the one file must leave the others as they are.
+#[test]
+fn acting_on_a_file_named_like_a_pattern_leaves_the_files_it_matches_alone() {
+    use crate::panel::git::act::{Act, run};
+    let dir = repo();
+    // Git for Windows writes CRLF into the files it restores unless it is told not to.
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+    write(dir.path(), "[ab].txt", "committed\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "a file named like a pattern"]);
+
+    let odd = || vec!["[ab].txt".to_owned()];
+    write(dir.path(), "a.txt", "work of an hour\n");
+    write(dir.path(), "[ab].txt", "to discard\n");
+    run(dir.path(), &Act::Stage(odd())).expect("stage");
+    let staged = || {
+        let out = status::git(
+            dir.path(),
+            &["diff", "--cached", "--name-only"],
+            Duration::from_secs(20),
+        );
+        out.expect("diff")
+    };
+    assert_eq!(staged(), "[ab].txt\n", "only the named file is staged");
+    run(dir.path(), &Act::StageAll).expect("stage all");
+    run(dir.path(), &Act::Unstage(odd())).expect("unstage");
+    assert_eq!(staged(), "a.txt\n", "only the named file is unstaged");
+    run(dir.path(), &Act::UnstageAll).expect("unstage all");
+    run(dir.path(), &Act::Discard(odd())).expect("discard");
+    assert_eq!(read("[ab].txt").as_deref(), Some("committed\n"));
+    assert_eq!(read("a.txt").as_deref(), Some("work of an hour\n"), "never discarded");
+
+    write(dir.path(), "[cd].txt", "untracked\n");
+    write(dir.path(), "c.txt", "untracked too\n");
+    run(dir.path(), &Act::Clean(vec!["[cd].txt".to_owned()])).expect("clean");
+    assert_eq!(read("[cd].txt"), None);
+    assert_eq!(read("c.txt").as_deref(), Some("untracked too\n"), "never deleted");
+}
+
 #[test]
 fn discard_and_clean_and_fetch_are_the_git_verbs_they_name() {
     use crate::panel::git::act::Act;
@@ -1075,4 +1182,38 @@ fn the_help_lists_the_keys_of_the_focused_pane_only() {
         "{message:?}"
     );
     assert!(!message.iter().any(|k| k.key == "space"), "{message:?}");
+}
+
+/// Before the first read lands the branch line says so: a blank line reads as a broken tab.
+#[test]
+fn the_branch_line_says_reading_until_the_first_read_lands() {
+    let dir = repo();
+    let mut view = GitView::new();
+    view.set_sources(session_only(dir.path().to_path_buf()));
+    view.refresh();
+    let text = screen(&render_at(&mut view, 60, 6));
+    assert!(text.contains("reading…"), "the pending branch line:\n{text}");
+    settle(&mut view);
+    let text = screen(&render_at(&mut view, 60, 6));
+    assert!(text.contains("· main"), "the branch line once read:\n{text}");
+}
+
+/// A read that failed (no status yet) names the failure in the branch line, not only in the foot.
+#[test]
+fn a_failed_read_says_git_failed_in_the_branch_line() {
+    let mut view = GitView::new();
+    view.error = Some("fatal: detected dubious ownership".to_owned());
+    let text = screen(&render_at(&mut view, 80, 6));
+    assert!(
+        text.contains("git failed: fatal: detected dubious ownership"),
+        "the failure in the branch line:\n{text}"
+    );
+}
+
+/// A read thread that panics still answers: its panic is the read's error, so `reading` clears and the tab says why.
+/// Before this, a panic left the flag set for good and the tab drew nothing.
+#[test]
+fn a_read_that_panics_answers_with_its_panic_as_the_error() {
+    let answer = guarded_read(|| panic!("read blew up"));
+    assert_eq!(answer.err().as_deref(), Some("the git read panicked: read blew up"));
 }

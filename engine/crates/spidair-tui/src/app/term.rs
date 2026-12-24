@@ -5,7 +5,6 @@ use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
-use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -18,13 +17,10 @@ use crossterm::{cursor, execute, queue};
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::widgets::{Gauge, Paragraph};
+use ratatui::layout::Rect;
 
 use super::{App, Handover};
 use scroll::ScrollBackend;
-#[cfg(not(unix))]
-use spidair_proctree::ProcessTree;
 
 mod scroll;
 
@@ -41,6 +37,11 @@ static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
 /// Sets the file a UI-thread panic appends its report to (see [`report_panic`]). The first call wins.
 pub fn set_panic_log(path: PathBuf) {
     PANIC_LOG.set(path).ok();
+}
+
+/// Whether the app or the start's loading screen has the terminal now: a line printed then would land in its picture.
+pub fn terminal_taken() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
 }
 
 /// Longest title, in characters: a long path must not make the title bar unreadable.
@@ -60,6 +61,7 @@ impl<W: Write> Term<W> {
         // A sixel picture that moved or was removed leaves its old cells behind (they are blank in both frames), so the
         // screen is cleared and drawn once more, before the synchronized update ends.
         if app.take_full_repaint() {
+            self.terminal.backend_mut().write_all(b"\x1b[2J")?;
             self.terminal.clear()?;
             self.terminal.draw(|frame| app.draw(frame))?;
         }
@@ -86,7 +88,16 @@ impl<W: Write> Term<W> {
 }
 
 impl Term {
+    /// Takes the terminal. A terminal that never says what its keyboard can do holds this for 2 s (crossterm's limit).
     pub(super) fn enter() -> io::Result<Self> {
+        let mut term = Self::enter_unasked()?;
+        term.ask_keyboard()?;
+        Ok(term)
+    }
+
+    /// [`Term::enter`] without the question to the terminal: for a first picture that waits for nothing. [`Term::ask_keyboard`]
+    /// comes after it.
+    pub(super) fn enter_unasked() -> io::Result<Self> {
         HOOK.call_once(|| {
             std::panic::set_hook(Box::new(report_panic));
         });
@@ -104,6 +115,11 @@ impl Term {
         Ok(term)
     }
 
+    /// Asks the terminal for the keyboard enhancement flags and turns them on when it has them.
+    pub(super) fn ask_keyboard(&mut self) -> io::Result<()> {
+        enhance_keyboard(self.terminal.backend_mut())
+    }
+
     /// Gives the terminal back to the normal screen and cooked mode, for an external program (the editor) that runs
     /// in the foreground. [`Term::resume`] takes it back.
     pub(super) fn suspend() {
@@ -116,6 +132,7 @@ impl Term {
         terminal::enable_raw_mode()?;
         ACTIVE.store(true, Ordering::SeqCst);
         enter_screen(self.terminal.backend_mut())?;
+        self.ask_keyboard()?;
         self.terminal.clear()
     }
 
@@ -123,145 +140,45 @@ impl Term {
     /// starts in this process's place.
     ///
     /// Unix uses `exec`: the new engine keeps this pid and this terminal, and this function does not return when the
-    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does. Windows
-    /// has no `exec`: the candidate runs as a child that inherits this console, this engine waits for it and exits
-    /// with its code, so the old engine is a thin parent for the whole new session (its memory stays allocated while
-    /// the child runs). The parent must wait rather than exit: the shell that started this engine waits for this
-    /// process, and would read the console the new engine uses. So the caller has parked the terminal input first (see
-    /// `App::hand_over`): the parent waits without reading a key. On Windows the child is in a kill-on-close job, so a
-    /// parent that is killed takes the child with it. Either way the child inherits the environment, the parent's
-    /// `MALLOC_*` tuning included.
+    /// hand-over works. It returns only when the exec failed, and the terminal is taken back before it does.
+    ///
+    /// Windows has no `exec`, and the engine does not wait for a child: the hand-over is written to the launcher's file
+    /// (the prompt's draft is in it by now), the terminal is given back, and this process exits with
+    /// [`HANDOVER_EXIT_CODE`](super::HANDOVER_EXIT_CODE). The launcher that started this engine then starts the candidate once this process has
+    /// gone, so the console is never read by two engines.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "on Windows the hand-over ends the process: this terminal is given back by `restore`"
+        )
+    )]
     pub(super) fn hand_over(&mut self, handover: &Handover) -> io::Result<()> {
-        let mut command = handover.command();
-        restore();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            let mut command = handover.command();
+            restore();
             let error = command.exec();
             self.resume()?;
             Err(error)
         }
         #[cfg(not(unix))]
         {
-            // The candidate runs in a kill-on-close job: a process that is killed while it runs takes the candidate with it,
-            // so no engine outlives the one that handed over. The job is released once the candidate ended on its own.
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(e) => {
-                    self.resume()?;
-                    return Err(e);
-                }
+            use super::HANDOVER_EXIT_CODE;
+            // The terminal is untouched when the file cannot be written: the caller keeps the engine running on it.
+            let written = match handover.launcher_file.as_deref() {
+                Some(file) => handover.save(file),
+                None => Err(io::Error::other("this engine was not started by the spidair launcher")),
             };
-            let mut tree = ProcessTree::assign(Some(child.id()));
-            let status = child.wait();
-            tree.release();
-            match status {
-                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-                Err(e) => {
-                    self.resume()?;
-                    Err(e)
-                }
-            }
+            written?;
+            restore();
+            std::process::exit(i32::from(HANDOVER_EXIT_CODE));
         }
     }
 }
 
 /// Raw escapes for the boot animation's images, written in a synchronized update after the frame they go with.
-/// The loading frame of a start that reads a session (see the spidair crate's interactive start): the session's size,
-/// the percentage of it read so far, a bar and the elapsed time. It owns the terminal until it is dropped, so the app's
-/// own entry follows it; it is the first thing the operator sees while a big session loads.
-pub struct LoadScreen {
-    term: Term,
-    size: u64,
-    read: u64,
-    started: Instant,
-    drawn: Instant,
-}
-
-/// How often the loading frame is redrawn: a read reports every entry, and a frame per entry would cost more than the
-/// read.
-const LOAD_REDRAW: Duration = Duration::from_millis(100);
-
-impl LoadScreen {
-    /// Enters the terminal and draws the loading frame for a session file of `size` bytes.
-    ///
-    /// # Errors
-    /// The terminal cannot be entered or drawn.
-    pub fn enter(size: u64) -> io::Result<Self> {
-        let now = Instant::now();
-        let mut screen = Self {
-            term: Term::enter()?,
-            size,
-            read: 0,
-            started: now,
-            drawn: now,
-        };
-        screen.draw()?;
-        Ok(screen)
-    }
-
-    /// Counts `bytes` more read from the session and redraws the frame when the last redraw is old enough. A frame that
-    /// cannot be drawn is skipped: the load goes on, and the next redraw tries again.
-    pub fn advance(&mut self, bytes: u64) {
-        self.read = self.read.saturating_add(bytes);
-        if self.drawn.elapsed() >= LOAD_REDRAW {
-            self.draw().ok();
-        }
-    }
-
-    fn draw(&mut self) -> io::Result<()> {
-        self.drawn = Instant::now();
-        let percent = load_percent(self.read, self.size);
-        let title = format!("Loading session ({}) \u{2026} {percent} %", size_label(self.size));
-        let timing = format!("elapsed {:.1} s", self.started.elapsed().as_secs_f64());
-        let ratio = f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0;
-        self.term.draw_with(false, &mut |frame| {
-            let [_, middle, _] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(3), Constraint::Fill(1)]).areas(frame.area());
-            let [title_row, bar_row, timing_row] = Layout::vertical([Constraint::Length(1); 3]).areas(middle);
-            frame.render_widget(Paragraph::new(title.as_str()).centered(), title_row);
-            frame.render_widget(Gauge::default().ratio(ratio).label(""), bar_row);
-            frame.render_widget(Paragraph::new(timing.as_str()).centered(), timing_row);
-        })
-    }
-}
-
-/// The percentage of `size` that `read` is, at most 100; a file of no size counts as read.
-fn load_percent(read: u64, size: u64) -> u64 {
-    read.min(size).saturating_mul(100).checked_div(size).unwrap_or(100)
-}
-
-/// A file size as the loading frame names it: whole megabytes, or gigabytes to one decimal.
-fn size_label(bytes: u64) -> String {
-    const MB: u64 = 1 << 20;
-    const GB: u64 = 1 << 30;
-    if bytes >= GB {
-        format!("{}.{} GB", bytes / GB, (bytes % GB) * 10 / GB)
-    } else {
-        format!("{} MB", bytes.div_ceil(MB))
-    }
-}
-
-#[cfg(test)]
-mod load_screen_tests {
-    use super::{load_percent, size_label};
-
-    #[test]
-    fn the_loading_frame_names_the_size_and_the_percentage() {
-        assert_eq!(size_label(273 << 20), "273 MB");
-        assert_eq!(size_label((273 << 20) - 1), "273 MB", "a part megabyte is rounded up");
-        assert_eq!(size_label(3 << 30), "3.0 GB");
-        assert_eq!(load_percent(0, 273 << 20), 0);
-        assert_eq!(load_percent(137 << 20, 273 << 20), 50);
-        assert_eq!(
-            load_percent(400 << 20, 273 << 20),
-            100,
-            "more read than the size is 100"
-        );
-        assert_eq!(load_percent(0, 0), 100, "an empty file is loaded");
-    }
-}
-
 pub(super) fn write_escapes(bytes: &[u8]) -> io::Result<()> {
     let mut out = io::stdout();
     queue!(out, BeginSynchronizedUpdate)?;
@@ -275,12 +192,19 @@ impl<W: Write> Drop for Term<W> {
     }
 }
 
-/// The alternate screen, the window title, mouse and paste reporting, and the keyboard enhancement flags (when
-/// supported). Raw mode is already on.
+/// The alternate screen, the window title, mouse and paste reporting. Raw mode is already on.
 fn enter_screen(out: &mut impl Write) -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableBracketedPaste, cursor::Hide)?;
     write_mouse(out, true)?;
-    if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+    write_title_enter(out, &title_for(env::current_dir().ok().as_deref()))?;
+    TITLED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The keyboard enhancement flags, when the terminal says it has them. Raw mode is on.
+fn enhance_keyboard(out: &mut impl Write) -> io::Result<()> {
+    // Pushed twice they would have to be popped twice.
+    if !ENHANCED.load(Ordering::SeqCst) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
         // Disambiguated escape codes report Shift+Enter and Alt+Enter apart from Enter.
         execute!(
             out,
@@ -288,8 +212,6 @@ fn enter_screen(out: &mut impl Write) -> io::Result<()> {
         )?;
         ENHANCED.store(true, Ordering::SeqCst);
     }
-    write_title_enter(out, &title_for(env::current_dir().ok().as_deref()))?;
-    TITLED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -320,6 +242,24 @@ fn write_title_restore(out: &mut impl Write) -> io::Result<()> {
 fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
     let set = if on { 'h' } else { 'l' };
     write!(out, "\x1b[?1000{set}\x1b[?1002{set}\x1b[?1006{set}")?;
+    // Pixel positions (1016) where the terminal knows them and reports its window size in pixels: the pen of the PDF tab
+    // draws where the pointer is, not at the middle of a cell. The app turns each position back into a cell for the rest.
+    if on {
+        // The probe runs once (raw mode is on): the terminal's reply to the pixel-mouse request and its cell size. Only a
+        // terminal the environment says draws kitty graphics is asked: the pen needs those pictures, and the probe reads
+        // the terminal's input for up to 300 ms, which would swallow keys typed at a terminal that does not answer.
+        if crate::panel::image::env_hint(|key| env::var(key).ok(), cfg!(windows)).kitty {
+            let _ = crate::panel::image::detect();
+        }
+        let pixels = crate::panel::image::pixel_mouse_supported() && crate::panel::cell::cell_px_known().is_some();
+        crate::panel::cell::set_pixel_mouse(pixels);
+        if pixels {
+            write!(out, "\x1b[?1016h")?;
+        }
+    } else if crate::panel::cell::pixel_mouse_on() {
+        write!(out, "\x1b[?1016l")?;
+        crate::panel::cell::set_pixel_mouse(false);
+    }
     out.flush()
 }
 
@@ -416,7 +356,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::TerminalOptions;
     use ratatui::Viewport;
-    use ratatui::backend::{CrosstermBackend, TestBackend};
+    use ratatui::backend::{Backend, ClearType, CrosstermBackend, TestBackend};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use spidair_types::{AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message};
@@ -748,6 +688,21 @@ mod tests {
             sum(|s| s.scroll),
             sum(|s| s.other_csi),
             sum(|s| s.text)
+        );
+    }
+
+    #[test]
+    fn a_resize_clears_the_text_and_keeps_the_pictures() {
+        let mut stream = Stream::new(80, 20, 4);
+        let backend = stream.term.terminal.backend_mut();
+        backend.clear_region(ClearType::All).unwrap();
+        Backend::flush(backend).unwrap();
+        let bytes = stream.sink.take();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"\x1b[H\x1b[J"), "the screen is erased: {bytes:?}");
+        assert!(
+            !has(b"\x1b[2J"),
+            "and not with the sequence that frees the pictures: {bytes:?}"
         );
     }
 

@@ -40,8 +40,16 @@ pub(crate) async fn dispatch(cx: &Context, command: Command) {
         Command::SetThinkingLevel { level, .. } => models::set_thinking_level(cx, id, level).await,
         Command::CycleThinkingLevel { .. } => models::cycle_thinking_level(cx, id).await,
         Command::GetAvailableThinkingLevels { .. } => models::available_thinking_levels(cx, id),
-        // The engine has no automatic retry, so no retry is ever in progress, and turning retry off changes nothing.
-        Command::AbortRetry { .. } | Command::SetAutoRetry { enabled: false, .. } => cx.ok(id, name, None),
+        // A request that waits for a usage window or a refusal is the engine's one retry a client can see: the abort ends it,
+        // and the run with it.
+        Command::AbortRetry { .. } => {
+            if cx.agent.request_wait().is_some() {
+                cx.agent.abort();
+            }
+            cx.ok(id, name, None);
+        }
+        // The waits follow the host's settings; turning them off over RPC changes nothing.
+        Command::SetAutoRetry { enabled: false, .. } => cx.ok(id, name, None),
         // The engine exposes no slash commands, prompt templates or skills yet.
         Command::GetCommands { .. } => cx.ok(id, name, Some(json!({"commands": []}))),
         Command::Usage { .. } => usage::start(cx, id),
@@ -65,7 +73,7 @@ pub(crate) async fn dispatch(cx: &Context, command: Command) {
                 Err(message) => cx.fail(id, name, &message),
             }
         }
-        // Enabling retry needs a retry, which the engine does not have.
+        // The waits are set in the host's settings (`retry`), not by this command.
         Command::SetAutoRetry { enabled: true, .. } => unsupported(cx, id, name, "automatic retry"),
         // Automatic compaction follows the compaction settings of the host, not this command.
         Command::SetAutoCompaction { .. } => cx.fail(

@@ -138,6 +138,7 @@ pub struct PortedExt {
     /// `jobsRunning`, `subagentsRunning`, `usageWaiting`: fed by the bus through `on_bus`.
     jobs_running: f64,
     subagents_running: f64,
+    /// Set by the host before each tick too (`set_usage_waiting`).
     usage_waiting: bool,
     /// The session's background jobs that are running, as the host gave them on the last tick (`set_running_jobs`).
     running_jobs: Vec<RunningJob>,
@@ -963,6 +964,10 @@ impl Extension for PortedExt {
 
     fn set_running_jobs(&mut self, jobs: &[RunningJob]) {
         self.running_jobs = jobs.to_vec();
+    }
+
+    fn set_usage_waiting(&mut self, waiting: bool) {
+        self.usage_waiting = waiting;
     }
 
     fn note(&mut self, kind: &str, text: &str, cx: &mut Cx<'_>) {

@@ -3,17 +3,17 @@ source: crates/spidair-tui/src/panel/side/files/tests.rs
 expression: "screen(&render(&mut v, 56, 15))"
 ---
  1  session   2  /                              + pin
-/  work  spidair-dev  engine
+/workspidair-devengine
  [needs_approval                   ]  Names   Contents
 [ ] changed only                              sort: name
 ────────────────────────────────────────────────────────
-⠋ searching the project… 312 files · 2 matches
+⠋ searching engine… 312 files · 2 matches
 
 src/app/approval.rs:118
   pub fn needs_approval(call: &ToolCall) -> bool {
 src/app/approval.rs:204
   if needs_approval(call) && !self.allow_all {
 
- ↵ open   @ attach
-typing searches the project · tab names or contents · ↑…
-enter opens · esc gives the keys back (the query stays)
+ ↵ open
+typing searches engine and its subfolders · tab names o…
+enter opens · shift+enter sets the root · alt+p pins · …

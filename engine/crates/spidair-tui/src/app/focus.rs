@@ -42,10 +42,21 @@ impl App {
         self.browser_takes_keys().then(|| "browser".to_owned())
     }
 
-    /// Esc the prompt gets (it has already closed a command list if one was open). With text in the editor it does
-    /// nothing. Otherwise: while a run goes on, the second Esc within [`STOP_WINDOW`] stops it and the first shows the
+    /// Esc the prompt gets (it has already closed a command list if one was open). While the run's request waits for a
+    /// usage window or a refusal, one press ends the wait, as its notice says; the text in the editor stays. While idle with a planned resume, one
+    /// press on an empty editor cancels it. Otherwise,
+    /// with text in the editor it does nothing. Otherwise: while a run goes on, the second Esc within [`STOP_WINDOW`] stops it and the first shows the
     /// hint; while idle, a second within [`DOUBLE_ESCAPE`] opens `/tree`.
     pub(super) fn escape(&mut self, now: Instant) -> Option<AppCommand> {
+        if self.running && self.prompt.waiting() {
+            self.last_escape = None;
+            self.prompt.clear_stop();
+            return Some(AppCommand::EndWait);
+        }
+        if !self.running && self.footer.data.resume_pending && self.editor.text().trim().is_empty() {
+            self.last_escape = None;
+            return Some(AppCommand::EndWait);
+        }
         if !self.editor.text().trim().is_empty() {
             return None;
         }

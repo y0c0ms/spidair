@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use spidair_types::{Error, Result};
 
@@ -131,6 +131,9 @@ pub struct Theme {
     pub name: String,
     /// The resolved colors.
     pub colors: Colors,
+    /// Whether the theme is made for a light terminal: `appearance` says so, else its text color is a dark one. What has
+    /// colors of its own (the panel surface, the code colors) picks its light set by it.
+    pub light: bool,
 }
 
 impl Default for Theme {
@@ -167,7 +170,10 @@ impl Theme {
             let raw = raw.ok_or_else(|| Error::Config(format!("theme {name}: missing color {}", json_name(token))))?;
             resolve(&raw, &vars, 0).map_err(|e| Error::Config(format!("theme {name}: {}: {e}", json_name(token))))
         })?;
-        Ok(Self { name, colors })
+        let light = appearance
+            .as_deref()
+            .map_or_else(|| is_dark(colors.text), |a| a == "light");
+        Ok(Self { name, colors, light })
     }
 
     /// Reads and parses a theme file.
@@ -183,6 +189,12 @@ impl Theme {
     /// A style with `token` as foreground.
     pub fn fg(&self, token: Token) -> Style {
         Style::new().fg(self.color(token))
+    }
+
+    /// A block filled with `token`, its text in the terminal's own background: a button or a selected card. Reverse
+    /// video, so the text is readable on every theme (`text` on `accent` is not: both are light in the dark theme).
+    pub fn filled(&self, token: Token) -> Style {
+        self.fg(token).add_modifier(Modifier::REVERSED | Modifier::BOLD)
     }
 
     /// A style with `token` as background.
@@ -220,6 +232,11 @@ pub fn choices(themes_dir: &Path) -> Vec<String> {
     user.sort();
     names.extend(user);
     names
+}
+
+/// Whether `color` is a dark hex color (a palette index or the terminal's default says nothing about it).
+fn is_dark(color: Color) -> bool {
+    matches!(color, Color::Rgb(r, g, b) if u16::from(r) + u16::from(g) + u16::from(b) < 3 * 128)
 }
 
 /// `MdHeading` -> `mdHeading`.
@@ -315,6 +332,26 @@ mod tests {
             set.color(Token::TabStripBg),
             Color::Rgb(0x10, 0x10, 0x10),
             "a set color wins"
+        );
+    }
+
+    #[test]
+    fn a_theme_is_light_by_its_appearance_or_by_its_dark_text() {
+        let light = |name: &str| named(name, Path::new("")).unwrap().light;
+        assert_eq!(
+            [light("dark"), light("light"), light("high-contrast")],
+            [false, true, false]
+        );
+        let mut doc: Value = serde_json::from_str(DEFAULT_JSON).unwrap();
+        doc.as_object_mut().unwrap().remove("appearance");
+        assert!(
+            !Theme::from_json(&doc.to_string()).unwrap().light,
+            "the terminal's text color says nothing"
+        );
+        doc["colors"]["text"] = json!("#222222");
+        assert!(
+            Theme::from_json(&doc.to_string()).unwrap().light,
+            "dark text is for a light terminal"
         );
     }
 

@@ -54,6 +54,44 @@ async fn the_first_request_fixes_the_effort_and_a_later_change_reaches_no_reques
 }
 
 #[tokio::test]
+async fn a_changed_level_reaches_the_next_request_of_a_responses_model_that_takes_updates() {
+    let model = Model {
+        api: "openai-responses".into(),
+        reasoning: true,
+        compat: Some(json!({"supportsMidConvoEffort": true})),
+        ..Model::default()
+    };
+    let mock = Mock::new(vec![text("one"), text("two")]);
+    let agent = Agent::new(AgentConfig::new(mock.clone(), model));
+    agent.set_thinking(ThinkingLevel::High);
+    agent.prompt(UserMessage::new("first")).await;
+    agent.set_thinking(ThinkingLevel::Low);
+    agent.prompt(UserMessage::new("second")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(
+        mock.request(1).thinking,
+        ThinkingLevel::Low,
+        "the provider sends it as a configuration update"
+    );
+}
+
+#[tokio::test]
+async fn a_level_the_model_lacks_is_kept_as_the_choice_while_another_is_sent() {
+    let mock = Mock::new(vec![text("one")]);
+    let agent = agent(&mock);
+    agent.set_thinking_as(ThinkingLevel::Xhigh, ThinkingLevel::High);
+    agent.prompt(UserMessage::new("first")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(agent.chosen_thinking(), ThinkingLevel::Xhigh);
+    agent.set_thinking(ThinkingLevel::Low);
+    assert_eq!(
+        agent.chosen_thinking(),
+        ThinkingLevel::Low,
+        "the new choice replaces it"
+    );
+}
+
+#[tokio::test]
 async fn a_compaction_fixes_the_chosen_level_again() {
     let mock = Mock::new(vec![text("one"), text("two")]);
     let agent = agent(&mock);
@@ -117,7 +155,7 @@ async fn a_reply_records_the_request_settings_only_on_a_mid_convo_model() {
     };
     assert_eq!(
         settings(agent.messages()).as_deref(),
-        spidair_provider::request_settings(&mid_convo, "").as_deref(),
+        spidair_provider::request_settings(&mid_convo, "", &agent.next_request_tools()).as_deref(),
         "the reply names the settings its request was sent with"
     );
     let plain = Agent::new(AgentConfig::new(Mock::new(vec![text("one")]), Model::default()));

@@ -396,6 +396,10 @@ mod tests {
     #[test]
     fn a_tool_is_available_unless_it_gives_a_reason() {
         assert_eq!(Echo.unavailable(), None);
+        assert!(
+            !Echo.listed_when_unavailable(),
+            "a tool that is away is not in the menu either"
+        );
     }
 
     #[test]

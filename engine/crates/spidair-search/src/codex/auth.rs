@@ -150,7 +150,8 @@ fn stored_login(path: &Path) -> Result<Option<Login>, SearchError> {
 
 /// The login of `auth.json` refreshed under Pi's lock, as `spidair/src/oauth.rs` does it: the expiry is re-read
 /// under the lock (a login another process refreshed is taken as it is), the lock is touched before the request, and
-/// the new login is written back before the lock is released, so a rotated refresh token is never lost.
+/// the new login is written back before the lock is released, so a rotated refresh token is never lost. A cancel ends the
+/// caller's wait, not a refresh that is under way: the server may have rotated the token already.
 async fn refreshed(
     client: &reqwest::Client,
     token_url: &str,
@@ -158,10 +159,11 @@ async fn refreshed(
     cancel: &CancelToken,
 ) -> Result<Token, SearchError> {
     let (path, url) = (auth_file.to_owned(), token_url.to_owned());
-    let (client, cancel) = (client.clone(), cancel.clone());
+    let client = client.clone();
+    let stop = cancel.clone();
     // The lock is a blocking wait; the token request runs on the runtime while the lock is held.
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    let refresh = tokio::task::spawn_blocking(move || {
         let lock = Lock::acquire(&path)?;
         let mut map = read_store(&path)?;
         let login = map
@@ -172,35 +174,30 @@ async fn refreshed(
             return login.token();
         }
         lock.keep_fresh()?;
-        if cancel.is_cancelled() {
+        if stop.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        let fresh = handle.block_on(refresh(&client, &url, &login.refresh, &cancel))?;
+        let fresh = handle.block_on(refresh(&client, &url, &login.refresh))?;
         map.insert(PROVIDER.to_owned(), fresh.to_value());
         write_store(&path, &map)?;
         fresh.token()
-    })
-    .await
-    .map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
+    });
+    let done = tokio::select! {
+        done = refresh => done,
+        () = cancel.cancelled() => return Err(SearchError::Cancelled),
+    };
+    done.map_err(|e| SearchError::Unavailable(format!("openai-codex login refresh task: {e}")))?
 }
 
 /// A new login from `refresh` (the refresh token is rotated: the old one stops working).
-async fn refresh(
-    client: &reqwest::Client,
-    token_url: &str,
-    refresh: &Secret,
-    cancel: &CancelToken,
-) -> Result<Login, SearchError> {
+async fn refresh(client: &reqwest::Client, token_url: &str, refresh: &Secret) -> Result<Login, SearchError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.0.as_str()),
         ("client_id", CLIENT_ID),
     ];
-    let sent = tokio::select! {
-        () = cancel.cancelled() => return Err(SearchError::Cancelled),
-        sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send() => sent,
-    };
-    let response = sent.map_err(|e| http_error(&e))?;
+    let sent = client.post(token_url).form(&form).timeout(NETWORK_TIMEOUT).send();
+    let response = sent.await.map_err(|e| http_error(&e))?;
     let status = response.status();
     let body = response.text().await.map_err(|e| http_error(&e))?;
     if !status.is_success() {

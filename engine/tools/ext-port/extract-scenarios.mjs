@@ -66,17 +66,55 @@ const HASHED = /^id-[0-9a-f]{12}$/;
 const COMMAND = /^\/[a-z-]{1,20}$/;
 const CTX = { hasUI: true, isIdle: true, cwd: "/work" };
 const MAX_DEPTH = 6;
+// Where a session holds free text under any key: a message's content, and the arguments of a tool call (their keys are the
+// user's words too: `name`, `source`). Of a content block only its type and, for a tool call, the tool's name and the ids stay.
+const ARGUMENTS = new Set(["input", "arguments"]);
+const SIMPLE_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,39}$/;
+const HASHED_KEY = /^key-[0-9a-f]{12}$/;
 
 export function newStats() {
   return { scrubbedStrings: 0, keptIdentifiers: 0, keepRejected: 0, hashedIds: 0, arrayItemsDropped: 0, deepObjectsDropped: 0, leftover: 0 };
 }
 
-const hashId = (v) => `id-${createHash("sha256").update(String(v)).digest("hex").slice(0, 12)}`;
+const digest = (v) => createHash("sha256").update(String(v)).digest("hex").slice(0, 12);
+const hashId = (v) => `id-${digest(v)}`;
 const placeholder = (s) => (s === "" ? "" : "x".repeat(Math.min(s.length, 8)));
+
+/** The arguments of a tool call: every string is a placeholder, and a key that is not a plain word is hashed. */
+function scrubArguments(v, stats, depth) {
+  if (typeof v === "string") {
+    stats.scrubbedStrings++;
+    return placeholder(v);
+  }
+  if (Array.isArray(v)) {
+    if (v.length > 4) stats.arrayItemsDropped += v.length - 4;
+    return v.slice(0, 4).map((x) => scrubArguments(x, stats, depth + 1));
+  }
+  if (v && typeof v === "object") {
+    if (depth > MAX_DEPTH) {
+      stats.deepObjectsDropped++;
+      return {};
+    }
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [SIMPLE_KEY.test(k) ? k : `key-${digest(k)}`, scrubArguments(x, stats, depth + 1)]));
+  }
+  return v;
+}
+
+/** One block of a message's content. */
+function scrubBlock(block, stats, depth) {
+  if (!block || typeof block !== "object" || Array.isArray(block)) return scrubArguments(block, stats, depth);
+  const kept = block.type === "toolCall" ? ["type", "name", "id"] : ["type"];
+  return Object.fromEntries(
+    Object.entries(block).map(([k, x]) =>
+      kept.includes(k) && typeof x === "string" ? [k, scrubValue(x, k, stats, depth)] : [SIMPLE_KEY.test(k) ? k : `key-${digest(k)}`, scrubArguments(x, stats, depth + 1)]),
+  );
+}
 
 // Scrub one value under its key. Strings: ids hashed, KEEP identifiers kept, everything else a placeholder of the same
 // length class (1 to 8 x). Arrays keep their first 4 items; objects deeper than 6 levels become {}. Keys stay.
 export function scrubValue(v, key, stats, depth = 0) {
+  if (ARGUMENTS.has(key)) return scrubArguments(v, stats, depth);
+  if (key === "content") return Array.isArray(v) ? v.slice(0, 4).map((b) => scrubBlock(b, stats, depth + 1)) : scrubArguments(v, stats, depth);
   if (typeof v === "string") {
     if (IDS.has(key)) {
       stats.hashedIds++;
@@ -106,9 +144,47 @@ export function scrubValue(v, key, stats, depth = 0) {
   return v;
 }
 
+/** Counts what the self-check finds in the arguments of a tool call: a string that says something, or a key that may. */
+function argumentLeftovers(v, acc) {
+  if (typeof v === "string") acc.n += v === "" || PLACEHOLDER.test(v) ? 0 : 1;
+  else if (v && typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) {
+      if (!Array.isArray(v) && !SIMPLE_KEY.test(k) && !HASHED_KEY.test(k)) acc.n++;
+      argumentLeftovers(x, acc);
+    }
+  }
+}
+
+/** The same for a message's content: beside the arguments, a block says its type and, for a tool call, its tool and id. */
+function contentLeftovers(v, acc) {
+  if (!Array.isArray(v)) {
+    argumentLeftovers(v, acc);
+    return;
+  }
+  for (const block of v) {
+    const { type, ...rest } = block && typeof block === "object" ? block : { rest: block };
+    if (type !== undefined && !IDENT.test(type)) acc.n++;
+    if (type === "toolCall") {
+      const { name, id, ...others } = rest;
+      if (name !== undefined && !IDENT.test(name) && !PLACEHOLDER.test(name)) acc.n++;
+      if (id !== undefined && !HASHED.test(id) && id !== "") acc.n++;
+      argumentLeftovers(others, acc);
+    } else argumentLeftovers(rest, acc);
+  }
+}
+
 // Self-check: every string left in an emitted line must be a placeholder, a hash, an identifier under a KEEP key, or a
-// literal the extractor wrote under a LITERAL_KEYS key. Anything else counts as leftover.
+// literal the extractor wrote under a LITERAL_KEYS key. Anything else counts as leftover. The arguments of a tool call and the
+// content of a message have the stricter rules above, written apart from the scrub so that a fault in it is found.
 export function leftovers(v, key = "", acc = { n: 0 }) {
+  if (key === "input" || key === "arguments") {
+    argumentLeftovers(v, acc);
+    return acc;
+  }
+  if (key === "content") {
+    contentLeftovers(v, acc);
+    return acc;
+  }
   if (typeof v === "string") {
     const ok =
       v === "" ||

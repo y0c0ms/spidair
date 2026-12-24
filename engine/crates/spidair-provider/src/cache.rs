@@ -32,7 +32,7 @@ pub struct CacheBust {
 /// What a bust was caused by, as its notifier is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BustCause {
-    /// The request's model differs from the previous request's: the new model has no cache of the conversation. The
+    /// The request's model or its provider differs from the previous request's: it has no cache of the conversation. The
     /// operator asked for the switch, so the warning is for the screen only (the agent is not told of it).
     ModelSwitch,
     /// The request prefix changed under the same model: the tools, the system prompt, the messages or the fixed request
@@ -182,7 +182,7 @@ impl Control {
     pub(crate) fn apply(&self, body: &mut Value, session: Option<&str>, model: &Model) -> CacheTicket {
         limit_breakpoints(body, self.options.max_breakpoints.min(MAX_BREAKPOINTS));
         order_ttls(body);
-        let bust = self.check(session, &model.id, fingerprint(body), bills_input(model));
+        let bust = self.check(session, model, fingerprint(body));
         if let Some(b) = &bust {
             tracing::warn!(
                 reason = %b.reason,
@@ -196,7 +196,7 @@ impl Control {
     /// Compares `next` with the previous request of the same session and keeps `next` for the following one. The
     /// reprocessed tokens of a bust are scaled as Node does (see [`scale_factor`]). The warning goes to the notifier,
     /// if there is one; a change of model is warned about only when its input is billed.
-    fn check(&self, session: Option<&str>, model: &str, next: Fingerprint, billed: bool) -> Option<CacheBust> {
+    fn check(&self, session: Option<&str>, model: &Model, next: Fingerprint) -> Option<CacheBust> {
         let estimate = next.estimate();
         let previous = self
             .options
@@ -204,11 +204,14 @@ impl Control {
             .take_previous()
             .filter(|p| p.session.as_deref() == session);
         let bust = previous.as_ref().and_then(|p| self.bust_from(p, model, &next));
-        let switched = previous.as_ref().is_some_and(|p| p.model != model);
+        let switched = previous
+            .as_ref()
+            .is_some_and(|p| p.model != model.id || p.provider != model.provider);
         self.options.stats.remember_previous(PreviousRequest {
             session: session.map(str::to_owned),
             api: self.api.clone(),
-            model: model.to_owned(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
             fingerprint: next,
             estimate,
         });
@@ -217,7 +220,7 @@ impl Control {
             // nothing to switch to). The price is read from the request's model, not frozen at the provider's
             // construction: `Agent::set_model` keeps the provider and a reused provider would stay silent on a
             // switch to a paid model (found by the cache gate test, 2026-12-09).
-            && (!switched || billed)
+            && (!switched || bills_input(model))
         {
             let cause = if switched {
                 BustCause::ModelSwitch
@@ -229,13 +232,17 @@ impl Control {
         bust
     }
 
-    /// The bust of a request against the previous request `prev`: a diff of the two prompts when both are the same
-    /// API, else the switch to another model's cache.
-    fn bust_from(&self, prev: &PreviousRequest, model: &str, next: &Fingerprint) -> Option<CacheBust> {
-        if prev.api != self.api {
-            return switched_bust(&prev.model, model, prev.estimate);
-        }
-        let raw = find_bust(&prev.fingerprint, next)?;
+    /// The bust of a request against the previous request `prev`: a diff of the two prompts when both go to the same
+    /// provider and API, else the switch to another cache (the providers are named when the model id is the same).
+    fn bust_from(&self, prev: &PreviousRequest, model: &Model, next: &Fingerprint) -> Option<CacheBust> {
+        let raw = if prev.model == model.id && prev.provider != model.provider {
+            let of = |provider: &str| format!("{provider}/{}", model.id);
+            switched_bust(&of(&prev.provider), &of(&model.provider), prev.estimate)
+        } else if prev.api != self.api || prev.provider != model.provider {
+            switched_bust(&prev.model, &model.id, prev.estimate)
+        } else {
+            find_bust(&prev.fingerprint, next)
+        }?;
         let scale = scale_factor(self.options.stats.last_real(), prev.estimate);
         Some(CacheBust {
             reprocessed_tokens: scaled_tokens(raw.reprocessed_tokens, scale),
@@ -244,7 +251,7 @@ impl Control {
     }
 }
 
-/// The bust of a request of another API than the previous one: the new model has no cache of this conversation, so
+/// The bust of a request of another API or provider than the previous one: the new model has no cache of this conversation, so
 /// the whole previous request is reprocessed. Within the tail tolerance it is not a bust (see [`find_bust`]).
 fn switched_bust(from: &str, to: &str, previous_estimate: u64) -> Option<CacheBust> {
     (previous_estimate > STABILITY_TAIL_TOKENS).then(|| CacheBust {
@@ -791,6 +798,67 @@ mod tests {
             .and_then(|s| s.bust.clone())
             .expect("the switch is recorded");
         assert_eq!(bust.reprocessed_tokens, tokens, "the previous request's total estimate");
+    }
+
+    /// The same model id at another provider: its cache is another one, whether the two share the API or not. The operator
+    /// asked for the switch, so the agent is not told of it.
+    #[test]
+    fn the_same_model_at_another_provider_is_a_switch_not_a_silent_or_an_unexpected_bust() {
+        for (from_api, to_api) in [
+            ("anthropic-messages", "anthropic-messages"),
+            ("openai-completions", "anthropic-messages"),
+        ] {
+            let causes = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&causes);
+            let options = CacheOptions {
+                notify: Some(Arc::new(move |text: &str, cause: BustCause| {
+                    sink.lock().unwrap().push((text.to_owned(), cause));
+                })),
+                ..CacheOptions::default()
+            };
+            let at = |provider: &str| Model {
+                provider: provider.into(),
+                ..model_of("claude-a")
+            };
+            let mut body = request_of("claude-a");
+            Control::new(options.clone(), from_api).apply(&mut body, Some("s1"), &at("anthropic"));
+            let second = Control::new(options, to_api);
+            second.apply(&mut body, Some("s1"), &at("opencode"));
+            second.apply(&mut body, Some("s1"), &at("opencode"));
+            let causes = causes.lock().unwrap().clone();
+            assert_eq!(causes.len(), 1, "{from_api} to {to_api}: {causes:?}");
+            assert_eq!(causes[0].1, BustCause::ModelSwitch);
+            assert!(
+                causes[0]
+                    .0
+                    .contains("switched from anthropic/claude-a to opencode/claude-a"),
+                "{}",
+                causes[0].0
+            );
+        }
+    }
+
+    /// The number of a switch is the previous request's real size when its usage was reported, as for any other bust.
+    #[test]
+    fn a_switch_of_provider_counts_the_tokens_the_previous_request_really_had() {
+        let stats = CacheStats::default();
+        let (options, _told) = recording(&stats);
+        let at = |provider: &str| Model {
+            provider: provider.into(),
+            ..model_of("claude-a")
+        };
+        let mut body = request_of("claude-a");
+        let estimate = fingerprint_of(&body).estimate();
+        let real = estimate / 2;
+        Control::new(options.clone(), "anthropic-messages")
+            .apply(&mut body, Some("s1"), &at("anthropic"))
+            .finish(CacheUsage {
+                input: real,
+                ..CacheUsage::default()
+            });
+        Control::new(options, "anthropic-messages").apply(&mut body, Some("s1"), &at("opencode"));
+        let bust = stats.recent().last().and_then(|s| s.bust.clone()).expect("the switch");
+        assert_eq!(bust.reprocessed_tokens, real, "not the estimate of {estimate}");
     }
 
     #[test]

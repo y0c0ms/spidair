@@ -433,15 +433,21 @@ fn a_run_that_ends_marks_the_tab_once_and_a_run_seen_ended_does_not() {
 fn running_rows_do_not_repeat_the_elapsed_time_but_tick_once_a_second() {
     let t0 = t0();
     let mut view = fixture(t0);
-    assert!(!view.tick(t0), "not a second yet");
-    assert!(view.tick(t0 + Duration::from_secs(1)));
-    assert!(!view.tick(t0 + Duration::from_millis(1500)), "at most once a second");
-    assert_eq!(view.next_deadline(t0), Some(t0 + Duration::from_secs(2)));
+    assert!(!view.tick(t0, true), "not a second yet");
+    assert!(view.tick(t0 + Duration::from_secs(1), true));
+    assert!(
+        !view.tick(t0 + Duration::from_millis(1500), true),
+        "at most once a second"
+    );
+    assert_eq!(view.next_deadline(t0, true), Some(t0 + Duration::from_secs(2)));
     let mut quiet = JobsView::new();
     quiet.job_started("job-1", "x", None, t0);
     quiet.job_finished("job-1", false, false, Some(0), t0);
-    assert!(!quiet.tick(t0 + Duration::from_mins(1)), "nothing runs: no refresh");
-    assert_eq!(quiet.next_deadline(t0), None);
+    assert!(
+        !quiet.tick(t0 + Duration::from_mins(1), true),
+        "nothing runs: no refresh"
+    );
+    assert_eq!(quiet.next_deadline(t0, true), None);
 }
 
 #[test]

@@ -82,10 +82,10 @@ fn draw(app: &mut App) -> Buffer {
     term.backend().buffer().clone()
 }
 
-/// The column of the run panel's border: the column with the most `║` cells (the divider's double line).
+/// The column of the run panel's border: the column with the most `┃` cells (the divider's double line).
 fn border_column(buf: &Buffer) -> u16 {
     let area = buf.area;
-    let count = |x: u16| (area.y..area.bottom()).filter(|&y| buf[(x, y)].symbol() == "║").count();
+    let count = |x: u16| (area.y..area.bottom()).filter(|&y| buf[(x, y)].symbol() == "┃").count();
     // The divider is a double line in its left column, the right column is blank: the panel's border is the left one.
     let most = (area.x..area.right()).map(count).max().unwrap_or(0);
     (area.x..area.right())

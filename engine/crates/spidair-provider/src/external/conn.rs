@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use spidair_proctree::ProcessTree;
 use spidair_types::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -344,17 +344,26 @@ async fn write_stdin(mut rx: mpsc::UnboundedReceiver<String>, mut stdin: ChildSt
 }
 
 async fn read_stdout(shared: Arc<Shared>, stdout: ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(stdout);
+    while let Some(line) = next_line(&mut reader).await {
         dispatch(&shared, line.trim());
     }
 }
 
 async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(stderr);
+    while let Some(line) = next_line(&mut reader).await {
         shared.log(&line);
     }
+}
+
+/// The next line of a program's output without its line end; `None` at the end of the pipe. Bytes that are not UTF-8 (a
+/// message in the system's code page) become replacement characters: `AsyncBufReadExt::lines` fails on them, which ended the
+/// reading for good while the program ran on.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line).await.ok()?;
+    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn dispatch(shared: &Arc<Shared>, line: &str) {
@@ -534,9 +543,17 @@ mod tests {
     #[test]
     fn an_idle_check_asks_nothing_of_a_program_that_is_closed() {
         let sh = shared();
+        let stop = sh.stop.subscribe();
         lock(&sh.tables).closed = true;
         assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow(), "a closed program is not asked to stop");
+        assert!(!*stop.borrow(), "a closed program is not asked to stop");
+    }
+
+    #[test]
+    fn an_idle_check_does_not_wait_on_for_a_program_that_is_stopping() {
+        let sh = shared();
+        lock(&sh.tables).stopping = true;
+        assert_eq!(sh.idle_check(Duration::from_mins(1)), None);
     }
 
     #[test]
@@ -590,7 +607,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             "a request in flight does not count as idle"
         );
-        assert!(!*sh.stop.borrow());
+        assert!(!*stop.borrow());
         drop(guard);
 
         lock(&sh.tables).last = Some(ten_seconds_ago());
@@ -606,14 +623,6 @@ mod tests {
         };
         lock(&sh.tables).last = Some(ten_seconds_ago());
         assert_eq!(sh.idle_check(Duration::from_secs(5)), Some(Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn a_closed_program_is_never_stopped_by_the_idle_check() {
-        let sh = shared();
-        lock(&sh.tables).closed = true;
-        assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow());
     }
 
     #[tokio::test]

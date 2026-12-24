@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use crate::prompt_frame::icons::IconMode;
 use crate::text;
 use crate::text::slice_or_empty;
+use crate::theme::{Theme, Token};
 
 /// The three-dot wave: one bright dot moves across the three every [`DOT_STEP_MS`]. The cycle is dot 1, dot 2, dot 3,
 /// then none (a pause), so it repeats every four steps.
@@ -217,6 +218,21 @@ pub(super) fn thinking_line(
     spans.push(Span::styled(body, Style::new().fg(TEXT_COLOR).add_modifier(italic)));
     spans.push(Span::styled(tail, Style::new().fg(DIM_COLOR)));
     text::truncate(&Line::from(spans), width, "")
+}
+
+/// `line` in the colours of a light `theme`: the lavender and the dim dots above are for a dark terminal and fade on a
+/// white one. A dark theme's line stays as it is.
+pub(super) fn in_theme(mut line: Line<'static>, theme: &Theme) -> Line<'static> {
+    if theme.light {
+        for span in &mut line.spans {
+            span.style.fg = span.style.fg.map(|colour| match colour {
+                BRIGHT_DOT_COLOR => theme.color(Token::Accent),
+                TEXT_COLOR => theme.color(Token::ThinkingText),
+                _ => theme.color(Token::Dim),
+            });
+        }
+    }
+    line
 }
 
 #[cfg(test)]

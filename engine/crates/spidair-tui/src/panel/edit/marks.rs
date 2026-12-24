@@ -261,7 +261,7 @@ pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
     let path = PathBuf::from(strip_verbatim(&path.to_string_lossy()));
     let dir = path.parent().unwrap_or(Path::new("."));
     let top = PathBuf::from(status::git(dir, &["rev-parse", "--show-toplevel"], READ)?.trim_end_matches('\n'));
-    let bytes = fs::read(&path).map_err(|err| format!("{shown}: {err}"))?;
+    let bytes = super::jobs::read_file(&path)?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8 text"))?;
     let rel = path
         .strip_prefix(&top)

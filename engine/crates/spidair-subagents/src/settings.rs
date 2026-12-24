@@ -29,9 +29,21 @@ pub const MCP_BROKER_ENV: &str = "SPIDAIR_MCP_BROKER";
 /// Environment variable with the budget of the current child run: JSON `{"maxTurns", "maxTokens", "maxCost"}`, the
 /// limits the child's own budget must enforce (already narrowed by its parent). Unset: no limits.
 pub const BUDGET_ENV: &str = "SPIDAIR_SUBAGENT_BUDGET";
-/// Set in an engine that a restart (`exec`) started over the previous one, to the restart's commit: the runs that the
-/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`). Unset in every other process.
-pub const RESTARTED_ENV: &str = "SPIDAIR_RESTARTED";
+/// Whether this process is an engine a restart started over the previous one. Set once at start by the engine (which
+/// takes `SPIDAIR_RESTARTED` out of its environment, so no child inherits it; see [`mark_restarted`]): the runs that the
+/// previous engine owned are its own to adopt (see `Registry::adopt_after_restart`).
+static RESTARTED: AtomicBool = AtomicBool::new(false);
+
+/// Records that this process is a restart's engine (see [`restarted`]). Called once, at the start of the process.
+pub fn mark_restarted() {
+    RESTARTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether this process is a restart's engine (see [`mark_restarted`]).
+#[must_use]
+pub fn restarted() -> bool {
+    RESTARTED.load(Ordering::SeqCst)
+}
 
 /// Environment variable with the depth limit of the tree the current child belongs to: the limit its parent had when it
 /// spawned the child (the session's swarm mode at that spawn). Unset in the top-level session.
@@ -608,5 +620,39 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(capped.offered(1), (true, true));
+    }
+
+    #[test]
+    fn the_limit_of_the_parent_replaces_only_the_depth_limit_of_the_child() {
+        let own = || Settings {
+            max_depth: 1,
+            max_active_runs: 9,
+            ..Settings::default()
+        };
+        let inherited = Settings {
+            max_depth: 3,
+            max_active_runs: 9,
+            ..Settings::default()
+        };
+        assert_eq!(own().with_inherited_limit(Some("3")), inherited);
+        assert_eq!(own().with_inherited_limit(None), own());
+        assert_eq!(own().with_inherited_limit(Some("x")), own());
+    }
+
+    /// A child must not run without the limits its parent gave it.
+    #[test]
+    fn the_budget_from_the_environment_is_read_or_refused() {
+        assert_eq!(budget_of(None).unwrap(), Limits::NONE);
+        assert_eq!(
+            budget_of(Some(r#"{"maxTurns": 5, "maxTokens": 300, "maxCost": 0.5}"#)).unwrap(),
+            Limits {
+                max_turns: Some(5),
+                max_tokens: Some(300),
+                max_cost_usd: Some(0.5),
+            }
+        );
+        for bad in ["", "no json", r#"{"maxTurn": 5}"#, r#"{"maxTokens": 0}"#] {
+            assert!(budget_of(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

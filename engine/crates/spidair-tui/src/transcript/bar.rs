@@ -82,7 +82,7 @@ impl Transcript {
     /// The rows of the whole conversation above the one `top` names, counted until [`ROWS_PROBE`]. While history waits
     /// to become blocks there is more above than any count reaches, so it is [`ROWS_PROBE`] then.
     pub(super) fn rows_above(&mut self, width: u16, top: (usize, usize)) -> usize {
-        if !self.pending.is_empty() {
+        if self.has_history() {
             return ROWS_PROBE;
         }
         self.rows_above_upto(width, top, ROWS_PROBE)

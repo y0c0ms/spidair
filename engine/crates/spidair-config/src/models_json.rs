@@ -35,15 +35,15 @@ pub fn set_subagent(path: &Path, provider: &str, id: &str, subagent: Option<bool
     let mut providers = child(&object_of(&root), "providers");
     let mut entry = child(&providers, provider);
     let mut overrides = child(&entry, "modelOverrides");
+    let mut model = child(&overrides, id);
     match subagent {
-        Some(flag) => {
-            let mut model = child(&overrides, id);
-            model.insert("subagent".to_owned(), Value::Bool(flag));
-            overrides.insert(id.to_owned(), Value::Object(model));
-        }
-        None => {
-            overrides.remove(id);
-        }
+        Some(flag) => model.insert("subagent".to_owned(), Value::Bool(flag)),
+        None => model.remove("subagent"),
+    };
+    if model.is_empty() {
+        overrides.remove(id);
+    } else {
+        overrides.insert(id.to_owned(), Value::Object(model));
     }
     if overrides.is_empty() {
         entry.remove("modelOverrides");
@@ -207,6 +207,18 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_mark_keeps_the_models_other_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        let with = |model: Value| json!({"providers": {"p": {"modelOverrides": {"m": model}}}});
+        let before = with(json!({"contextWindow": 7, "subagent": true}));
+        std::fs::write(&file, before.to_string()).unwrap();
+        set_subagent(&file, "p", "m", None).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value, with(json!({"contextWindow": 7})));
+    }
+
+    #[test]
     fn a_file_that_does_not_parse_is_an_error_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("models.json");
@@ -214,6 +226,17 @@ mod tests {
         assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
         assert_eq!(subagent(&file, "p", "m"), None);
+    }
+
+    /// Only a missing file may be started afresh: a file saved in another encoding holds the operator's providers and keys.
+    #[test]
+    fn a_file_that_is_not_utf_8_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        let latin1 = b"{\"providers\": {\"\xe9\": {\"apiKey\": \"k\"}}}";
+        std::fs::write(&file, latin1).unwrap();
+        assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), latin1);
     }
 
     /// The text of `path` as a reader sees it while writers replace the file: a rename that another writer's rename

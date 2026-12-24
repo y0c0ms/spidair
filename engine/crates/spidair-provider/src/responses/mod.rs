@@ -42,7 +42,7 @@ pub(crate) struct Responses {
 impl Provider for Responses {
     fn stream(&self, req: StreamRequest, cancel: CancelToken) -> mpsc::Receiver<AssistantEvent> {
         let built = build(&req, &self.auth, self.long_cache, &self.cache);
-        start(&self.client, built, req.model, cancel)
+        start(&self.client, built, req.model, req.longest_wait, cancel)
     }
 }
 

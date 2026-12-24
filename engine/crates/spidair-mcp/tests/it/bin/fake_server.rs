@@ -8,6 +8,8 @@
 //! - `slow {ms}`: sleeps `ms` milliseconds, stops when the client cancels, then answers `slept <ms>`.
 //! - `image {}`: one 1x1 PNG image block.
 //!
+//! With `FAKE_MCP_SILENT_LIST` set, `tools/list` is never answered.
+//!
 //! Any other tool name is a JSON-RPC error (invalid params).
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -114,15 +116,18 @@ impl ServerHandler for FakeServer {
         ))
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult {
+    ) -> Result<ListToolsResult, ErrorData> {
+        if std::env::var_os("FAKE_MCP_SILENT_LIST").is_some() {
+            std::future::pending::<()>().await;
+        }
+        Ok(ListToolsResult {
             tools: tools(),
             ..Default::default()
-        }))
+        })
     }
 
     async fn call_tool(
@@ -144,6 +149,8 @@ impl ServerHandler for FakeServer {
                 Ok(text_result(sum.to_string()))
             }
             "fail" => Ok(CallToolResult::error(vec![ContentBlock::text("deliberate failure")]).into()),
+            // Not listed: the server dies under the call.
+            "die" => std::process::exit(3),
             "slow" => {
                 let ms = ms_arg(&args)?;
                 slow(ms, context.ct.cancelled()).await

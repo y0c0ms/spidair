@@ -1,10 +1,8 @@
-//! The pen of the PDF tab: the colour and width the next stroke gets, the colours the picker offers, and the erase test. A
-//! stroke is an [`InkStroke`] (the helper's wire type), so the sidecar, the drawing and the export share one shape.
+//! The pen of the PDF tab: the colour and width the next stroke gets, the colours the picker offers, and the
+//! smoothing of a stroke.
 //!
 //! The width is picked in pixels, as the screen shows it at the fitted page width; a stroke keeps its width in page points,
 //! so it keeps its size on the page when the page is zoomed.
-
-use spidair_pdf::wire::InkStroke;
 
 /// The colours the picker offers first, in the order the keys `1` to `8` pick them.
 pub const DEFAULT_COLOURS: [[u8; 3]; 8] = [
@@ -66,6 +64,17 @@ impl Pen {
     }
 }
 
+/// The pen width nearest to `px` pixels.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to the pen's widths first"
+)]
+pub fn nearest_width(px: f32) -> u8 {
+    px.clamp(f32::from(WIDTH_MIN), f32::from(WIDTH_MAX)).round() as u8
+}
+
 /// A colour typed as hex: six digits, with or without a leading `#`. `None` for anything else.
 #[must_use]
 pub fn parse_hex(text: &str) -> Option<[u8; 3]> {
@@ -87,28 +96,51 @@ pub fn width_points(width_px: u8, page_w: f32, fit_px: f32) -> f32 {
     f32::from(width_px) * page_w / fit_px
 }
 
-/// Whether one of the stroke's points is within `radius` points of `at` (the erase test: a stroke is erased when the eraser
-/// touches it).
+/// A smooth curve through the points of a drag. The mouse reports a cell at a time, so the raw points sit on a grid and a
+/// stroke drawn between them looks like straight robotic steps; this averages each point with its neighbours (the ends
+/// stay put) and cuts the corners twice (Chaikin), which keeps the curve inside the hull of the points.
 #[must_use]
-pub fn erase_hit(stroke: &InkStroke, at: [f32; 2], radius: f32) -> bool {
-    stroke.points.iter().any(|p| {
-        let (dx, dy) = (p[0] - at[0], p[1] - at[1]);
-        dx * dx + dy * dy <= radius * radius
-    })
+pub fn smooth(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for p in points {
+        if pts.last() != Some(p) {
+            pts.push(*p);
+        }
+    }
+    if pts.len() < 3 {
+        return pts;
+    }
+    // A moving average of three: the staircase of the cell grid becomes a slope.
+    let averaged: Vec<[f32; 2]> = (0..pts.len())
+        .map(|i| {
+            if i == 0 || i + 1 == pts.len() {
+                pts[i]
+            } else {
+                [
+                    (pts[i - 1][0] + pts[i][0] * 2.0 + pts[i + 1][0]) / 4.0,
+                    (pts[i - 1][1] + pts[i][1] * 2.0 + pts[i + 1][1]) / 4.0,
+                ]
+            }
+        })
+        .collect();
+    let mut out = averaged;
+    for _ in 0..2 {
+        let mut next = Vec::with_capacity(out.len() * 2);
+        next.push(out[0]);
+        for w in out.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
+            next.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+        }
+        next.push(out[out.len() - 1]);
+        out = next;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn stroke(points: &[[f32; 2]]) -> InkStroke {
-        InkStroke {
-            page: 0,
-            points: points.to_vec(),
-            color: [0, 0, 0],
-            width: 2.0,
-        }
-    }
 
     #[test]
     fn the_width_stays_between_one_and_sixteen_pixels() {
@@ -142,9 +174,24 @@ mod tests {
     }
 
     #[test]
-    fn the_eraser_takes_a_stroke_that_passes_within_its_radius() {
-        let s = stroke(&[[10.0, 10.0], [20.0, 10.0]]);
-        assert!(erase_hit(&s, [12.0, 11.0], 3.0));
-        assert!(!erase_hit(&s, [50.0, 50.0], 3.0));
+    fn a_smoothed_stroke_keeps_its_ends_and_stays_inside_its_points() {
+        // A staircase, as a drag over cells reports it.
+        let raw = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [20.0, 20.0], [20.0, 40.0]];
+        let smooth = smooth(&raw);
+        assert_eq!(smooth.first(), raw.first());
+        assert_eq!(smooth.last(), raw.last());
+        assert!(smooth.len() > raw.len(), "more points: a curve, not steps");
+        assert!(
+            smooth
+                .iter()
+                .all(|p| (0.0..=20.0).contains(&p[0]) && (0.0..=40.0).contains(&p[1]))
+        );
+    }
+
+    #[test]
+    fn smoothing_a_dot_or_a_line_changes_nothing() {
+        assert_eq!(smooth(&[[1.0, 2.0]]), vec![[1.0, 2.0]]);
+        assert_eq!(smooth(&[[1.0, 2.0], [1.0, 2.0]]), vec![[1.0, 2.0]]);
+        assert_eq!(smooth(&[[0.0, 0.0], [4.0, 0.0]]), vec![[0.0, 0.0], [4.0, 0.0]]);
     }
 }

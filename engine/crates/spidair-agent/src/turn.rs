@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use spidair_provider::is_context_overflow;
 use spidair_types::{
     AgentEvent, AssistantAccumulator, AssistantEvent, AssistantMessage, CancelToken, CustomMessage, Error, Extra,
-    Message, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome, ToolOutput,
-    ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, without_nulls,
+    Message, RequestWait, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome,
+    ToolOutput, ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, log_line, without_nulls,
 };
 use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::effort;
+use crate::heal;
 use crate::hook::ToolHook;
 use crate::jobs::{self, JobTool, job_result_id};
 use crate::lazy;
@@ -45,12 +46,13 @@ fn enter_turn(agent: &Agent, pending: &mut Vec<Message>, added: &mut Vec<Message
     }
 }
 
-/// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
-async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
+/// The turn loop of [`run`]. Returns the usage limit the run ended on, if it did (see `usage_wait`).
+async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<usage_wait::Limit> {
     agent.with(|st| st.emit(&AgentEvent::AgentStart));
     let mut added: Vec<Message> = Vec::new();
     let mut pending = initial;
     let mut turn = 0;
+    let mut healing = heal::Healing::default();
     loop {
         turn += 1;
         enter_turn(&agent, &mut pending, &mut added);
@@ -62,15 +64,14 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
         first_request_barrier(&agent, turn).await;
         let message = stream_response(&agent, &cancel, turn).await;
         added.push(Message::Assistant(message.clone()));
-        if message.stop_reason == StopReason::Error
-            && let Some(notice) = overflow_retry(&agent, &message, &cancel).await
-        {
-            pending = vec![notice];
-            continue;
-        }
-        if message.stop_reason != StopReason::Error {
-            agent.with(|st| st.overflow_retried = false);
-        }
+        let message = match recover(&agent, message, &mut healing, &cancel).await {
+            Recovery::Retry(notice) => {
+                pending = vec![notice];
+                continue;
+            }
+            Recovery::Stop(message) => keep_error(&mut added, message),
+        };
+        response_judged(&agent, &message, &mut healing);
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             return end_failed_turn(&agent, message, &added, &cancel).await;
         }
@@ -99,6 +100,54 @@ async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> 
             return None;
         }
         pending = next_turn_messages(&agent, &added, &cancel, calls.is_empty()).await?;
+    }
+}
+
+/// What the end of a response settles: an overflow may be retried again after an answer, and the repairs of the conversation
+/// are confirmed by an answer or taken back.
+fn response_judged(agent: &Agent, message: &AssistantMessage, healing: &mut heal::Healing) {
+    if message.stop_reason != StopReason::Error {
+        agent.with(|st| st.overflow_retried = false);
+    }
+    let answered = !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted);
+    heal::settle(agent, healing, answered);
+}
+
+/// The response a run stops at, as the run reports it: the messages it added keep the same response, with its error.
+fn keep_error(added: &mut [Message], message: AssistantMessage) -> AssistantMessage {
+    if let Some(Message::Assistant(last)) = added.last_mut() {
+        *last = message.clone();
+    }
+    message
+}
+
+/// What a failed response leads to: a retry after this notice, or the response as it stands.
+enum Recovery {
+    Retry(Message),
+    Stop(AssistantMessage),
+}
+
+/// The recovery of a failed response: the compact-and-retry of an overflow ([`overflow_retry`]), else the repair of a refused
+/// request ([`heal::after_refusal`]).
+async fn recover(
+    agent: &Agent,
+    message: AssistantMessage,
+    healing: &mut heal::Healing,
+    cancel: &CancelToken,
+) -> Recovery {
+    // The compaction works on what the session holds, so repairs no answer has confirmed are taken back first.
+    let window = agent.with(|st| st.cfg.model.context_window);
+    if message.stop_reason == StopReason::Error && is_context_overflow(&message, window) {
+        heal::settle(agent, healing, false);
+    }
+    if message.stop_reason == StopReason::Error
+        && let Some(notice) = overflow_retry(agent, &message, cancel).await
+    {
+        return Recovery::Retry(notice);
+    }
+    match heal::after_refusal(agent, message, healing, cancel) {
+        heal::Next::Retry(notice) => Recovery::Retry(notice),
+        heal::Next::Stop(message) => Recovery::Stop(message),
     }
 }
 
@@ -149,13 +198,16 @@ async fn next_turn_messages(
 }
 
 /// Ends the run after a response that errored or was aborted: its `turn_end` event, then the settle, then `agent_end`.
-/// Returns the usage limit the response hit, if any (see `usage_wait`).
+/// An error end starts the next run at once with the messages queued meanwhile (the error stays in the conversation);
+/// an aborted run leaves them queued for the host's abort (`Agent::abort_and_send_queued`). Returns the usage limit
+/// the response hit, if any (see `usage_wait`); `None` when queued messages took over the next run.
 async fn end_failed_turn(
     agent: &Agent,
     message: AssistantMessage,
     added: &[Message],
     cancel: &CancelToken,
-) -> Option<String> {
+) -> Option<usage_wait::Limit> {
+    let error = message.stop_reason == StopReason::Error;
     let limit = agent.with(|st| usage_wait::limit_of(st, &message));
     agent.with(|st| {
         st.emit(&AgentEvent::TurnEnd {
@@ -164,18 +216,34 @@ async fn end_failed_turn(
         });
     });
     agent.settle_events(cancel).await;
-    agent.with(|st| agent.end_run(st, added));
-    limit
+    let resume_queued = error && !cancel.is_cancelled();
+    agent.with(|st| {
+        agent.end_run(st, added);
+        let resumed = resume_queued && agent.start_queued_in(st);
+        // Noted in the step that ends the run: a prompt right after it is an input the resume must not come after.
+        limit
+            .filter(|_| !resumed)
+            .map(|text| usage_wait::Limit::ended_run(st, text))
+    })
 }
 
 /// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be
 /// aborted before it starts, and the queued message would be shown as that aborted turn's. They stay queued for the
 /// next run.
-fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
-    if cancel.is_cancelled() {
-        return Vec::new();
+pub(crate) fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
+    // Asked under the lock `Agent::abort` cancels under: an Esc in between would leave the steer in the aborted run.
+    let taken = agent.with(|st| {
+        if cancel.is_cancelled() {
+            Vec::new()
+        } else {
+            st.take_steering()
+        }
+    });
+    let steers = taken.iter().filter(|m| matches!(m, Message::User(_))).count();
+    if steers > 0 {
+        log_line(&format!("queue: {steers} steer(s) taken at a tool boundary"));
     }
-    agent.with(crate::agent::State::take_steering)
+    taken
 }
 
 /// Ends the response in `acc` with `reason` and `error`.
@@ -247,11 +315,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     let thinking = request_effort(agent);
     let (mut req, messages, provider, hook, usage_from) = agent.with(|st| {
         let cfg = &st.cfg;
-        let mut tools: Vec<_> = cfg.tools.iter().map(|t| t.definition()).collect();
-        if cfg.job_tool {
-            tools.push(JobTool(agent.downgrade()).definition());
-        }
-        tools.extend(lazy::declared(cfg).iter().map(|t| t.definition()));
+        let tools = agent.declared_tools(cfg);
         let req = StreamRequest {
             system_prompt: cfg.system_prompt.clone(),
             tools,
@@ -264,6 +328,7 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
                     .is_some_and(|c| c.recovers_overflow() && c.overflow_retry(&cfg.model)),
             session_id: cfg.session_id.clone(),
             tool_loads: cfg.tool_loads.clone(),
+            longest_wait: cfg.longest_wait,
             ..StreamRequest::new(cfg.model.clone())
         };
         let mut messages = st.messages.clone();
@@ -283,8 +348,9 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     let hooks = agent.with(|st| st.cfg.lifecycle_hooks.clone());
     let mut acc = AssistantAccumulator::new(&req.model);
     acc.message_mut().thinking_level = Some(configured.as_str().to_owned());
-    acc.message_mut().request_settings = spidair_provider::request_settings(&req.model, &req.system_prompt);
+    acc.message_mut().request_settings = spidair_provider::request_settings(&req.model, &req.system_prompt, &req.tools);
     let mut start_sent = false;
+    let mut waited = Duration::ZERO;
     if let Err(reason) = hooks.iter().try_for_each(|hook| hook.before_turn(turn)) {
         fail(&mut acc, StopReason::Error, reason);
     } else {
@@ -302,12 +368,13 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
             Ok(messages) => {
                 req.anchor_from = convert_to_llm(&messages[..usage_from.min(messages.len())]).len();
                 req.messages = convert_to_llm(&messages);
-                stream_into(agent, &provider, req, cancel, &mut acc, &mut start_sent).await;
+                waited = stream_into(agent, &provider, req, cancel, &mut acc, &mut start_sent).await;
             }
         }
     }
     let mut message = acc.into_message();
-    message.duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    // The response's own time: hours spent waiting for a usage window are not the model's.
+    message.duration_ms = u64::try_from(started.elapsed().saturating_sub(waited).as_millis()).ok();
     agent.with(|st| {
         if !start_sent {
             st.emit(&AgentEvent::MessageStart {
@@ -322,7 +389,42 @@ async fn stream_response(agent: &Agent, cancel: &CancelToken, turn: u32) -> Assi
     message
 }
 
-/// Feeds the provider's events into `acc` until `done` / `error`, an early end of the stream, or abort.
+/// Follows the waits of one request: tells the subscribers when one starts, changes and ends.
+#[derive(Default)]
+struct WaitWatch {
+    /// When the wait began: the wall clock (epoch ms) for what is told, the timer for the response's own time.
+    since: Option<(u64, Instant)>,
+    /// The time spent waiting, by the timer.
+    total: Duration,
+}
+
+impl WaitWatch {
+    fn started(&mut self, agent: &Agent, wait: RequestWait) {
+        self.since.get_or_insert((ids::now_ms(), Instant::now()));
+        agent.with(|st| {
+            st.request_wait = Some(wait.clone());
+            st.emit(&AgentEvent::RequestWait { wait });
+        });
+    }
+
+    /// The wait is over, if there was one; `resumed` when the request was answered.
+    fn ended(&mut self, agent: &Agent, resumed: bool) {
+        let Some((since, timer)) = self.since.take() else {
+            return;
+        };
+        self.total += timer.elapsed();
+        agent.with(|st| {
+            st.request_wait = None;
+            st.emit(&AgentEvent::RequestWaitEnd {
+                resumed,
+                waited_ms: ids::now_ms().saturating_sub(since),
+            });
+        });
+    }
+}
+
+/// Feeds the provider's events into `acc` until `done` / `error`, an early end of the stream, or abort. Returns how long
+/// the request waited for a usage window or a refusal.
 async fn stream_into(
     agent: &Agent,
     provider: &Arc<dyn spidair_types::Provider>,
@@ -330,7 +432,8 @@ async fn stream_into(
     cancel: &CancelToken,
     acc: &mut AssistantAccumulator,
     start_sent: &mut bool,
-) {
+) -> Duration {
+    let mut wait_watch = WaitWatch::default();
     let recorded = (
         acc.message().thinking_level.clone(),
         acc.message().request_settings.clone(),
@@ -341,7 +444,8 @@ async fn stream_into(
             biased;
             () = cancel.cancelled() => {
                 fail(acc, StopReason::Aborted, Error::Aborted.to_string());
-                return;
+                wait_watch.ended(agent, false);
+                return wait_watch.total;
             }
             ev = rx.recv() => ev,
         };
@@ -351,8 +455,21 @@ async fn stream_into(
                 StopReason::Error,
                 "provider stream ended without a result".to_owned(),
             );
-            return;
+            wait_watch.ended(agent, false);
+            return wait_watch.total;
         };
+        let event = match event {
+            AssistantEvent::Waiting { wait } => {
+                wait_watch.started(agent, wait);
+                continue;
+            }
+            event => event,
+        };
+        if wait_watch.since.is_some() {
+            wait_watch.ended(agent, !matches!(event, AssistantEvent::Error { .. }));
+            // The response starts now, not when its request was first refused.
+            acc.message_mut().timestamp = ids::now_ms();
+        }
         if !*start_sent {
             *start_sent = true;
             let message = Box::new(Message::Assistant(acc.message().clone()));
@@ -362,7 +479,7 @@ async fn stream_into(
         match event {
             AssistantEvent::Done { .. } | AssistantEvent::Error { .. } => {
                 (acc.message_mut().thinking_level, acc.message_mut().request_settings) = recorded;
-                return;
+                return wait_watch.total;
             }
             AssistantEvent::Start => {}
             other => agent.with(|st| {
@@ -566,6 +683,7 @@ async fn run_call(
     mut ctx: ToolContext,
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
+    let cancel = ctx.cancel.clone();
     let (updates, mut rx) = ToolUpdates::channel();
     ctx.updates = updates
         .with_preempt(agent.preempt_flag())
@@ -600,7 +718,7 @@ async fn run_call(
         Ok(ToolOutcome::Done(out)) => out,
         Ok(ToolOutcome::Pending(job)) => {
             let grace = agent.with(|st| st.cfg.job_grace);
-            match jobs::await_grace(job, grace).await {
+            match jobs::await_grace(job, grace, &cancel).await {
                 Ok(out) => out,
                 Err(job) => jobs::register(&agent, job, &call),
             }

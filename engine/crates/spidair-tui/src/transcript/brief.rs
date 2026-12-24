@@ -1,5 +1,7 @@
 //! The workspace brief the engine appends to the first prompt (`\n\n<workspace>\n...\n</workspace>`): the model
 //! gets it, the transcript shows only a one-line chip.
+use spidair_types::ContentBlock;
+
 use crate::text::slice_or_empty;
 
 const OPEN: &str = "<workspace>\n";
@@ -52,6 +54,26 @@ pub(super) fn split(text: &str) -> (&str, Option<Brief>) {
             body: body.to_owned(),
         }),
     )
+}
+
+/// Takes the brief out of a user message's `blocks`: from the last text block that ends with one, wherever images stand (a label
+/// joined after the text would hide the brief's end). A text block that held only the brief goes with it.
+pub(super) fn take(blocks: &mut Vec<ContentBlock>) -> Option<Brief> {
+    for i in (0..blocks.len()).rev() {
+        let Some(ContentBlock::Text(t)) = blocks.get_mut(i) else {
+            continue;
+        };
+        let (user, brief) = split(&t.text);
+        if brief.is_none() {
+            continue;
+        }
+        t.text = user.to_owned();
+        if t.text.is_empty() {
+            blocks.remove(i);
+        }
+        return brief;
+    }
+    None
 }
 
 #[cfg(test)]

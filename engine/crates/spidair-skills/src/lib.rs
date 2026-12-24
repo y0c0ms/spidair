@@ -9,10 +9,15 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod bm25;
+pub mod control;
 mod frontmatter;
 mod load;
+pub mod store;
+
+pub use control::Control;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A skill loaded from a SKILL.md.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +34,14 @@ pub struct Skill {
     hidden: bool,
 }
 
+impl Skill {
+    /// The model never invokes this skill (`disable-model-invocation: true`): it is started by the user only.
+    #[must_use]
+    pub fn user_only(&self) -> bool {
+        self.hidden
+    }
+}
+
 /// The text injected for one prompt: the best-matching skill, as the Node extension stores it after the user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Injection {
@@ -42,6 +55,17 @@ pub struct Injection {
 const MAX_TOKENS: usize = 1200;
 /// `MAX_TOKENS * 3.9`, the cap in UTF-16 units (JavaScript's `length`, as in the Node extension).
 const MAX_CHARS: usize = 4680;
+
+/// A temp file name beside `path` that no other write of this process uses (a counter) and no other process uses (its
+/// pid), so two writers of one state file never share a temp file.
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |f| f.to_string_lossy().into_owned());
+    path.with_file_name(format!("{name}.{}.{n}.tmp", std::process::id()))
+}
 
 /// Loads the skills under the directories, in the given order. An unreadable or invalid SKILL.md is skipped.
 #[must_use]
@@ -217,5 +241,14 @@ mod tests {
         assert!(capped.ends_with("[cut at 1200 tokens. Full file: /s/SKILL.md]"));
         assert_eq!(prefix_utf16("ab\u{1F600}c", 3), "ab");
         assert_eq!(prefix_utf16("short", 99), "short");
+    }
+
+    #[test]
+    fn temp_names_are_unique_per_write_and_beside_the_file() {
+        let path = Path::new("/agent/skills-state.json");
+        let (a, b) = (temp_path(path), temp_path(path));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), path.parent());
+        assert!(a.to_string_lossy().ends_with(".tmp") && a.to_string_lossy().contains("skills-state.json."));
     }
 }

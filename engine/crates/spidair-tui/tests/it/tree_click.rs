@@ -219,7 +219,7 @@ fn drag_from_a_row_copies_panel_text_and_keeps_the_selected_run() {
     let text = copied(&mut app).expect("a drag over text copies it");
     assert!(text.contains("w-1"), "the copy has the row's text: {text:?}");
     assert!(
-        !text.contains(['│', '║']) && !text.contains('├'),
+        !text.contains(['│', '┃']) && !text.contains('├'),
         "only panel text is copied: {text:?}"
     );
 }
@@ -238,7 +238,7 @@ fn press_on_the_divider_resizes_and_selects_nothing() {
     let buf = draw(&mut app);
     assert!(
         (0..WIDE.0)
-            .find(|&x| buf[(x, FIRST_LINE + 5)].symbol() == "║")
+            .find(|&x| buf[(x, FIRST_LINE + 5)].symbol() == "┃")
             .is_some_and(|x| x < BORDER),
         "the divider moved left"
     );
