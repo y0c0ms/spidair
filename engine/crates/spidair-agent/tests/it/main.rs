@@ -10,6 +10,7 @@ mod cache_gate;
 mod cache_replay;
 mod compaction;
 mod heal_scope;
+mod heal_steps;
 mod hook;
 mod lazy;
 mod lifecycle;

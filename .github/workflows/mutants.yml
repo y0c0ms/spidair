@@ -78,6 +78,7 @@ jobs:
     if: needs.plan.outputs.count != '0'
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.changed && 24 || 16 }}   # a full run leaves runners for the merge gate
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
       contents: read   # the called shard workflow checks out the tree

@@ -127,3 +127,21 @@ async fn walk(request: AskRequest, dialogs: Arc<Dialogs>) {
         let _ = reply.send(answers);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tool gave up on its question: what it waited for is forgotten, or every abort would leave one behind for the rest
+    /// of the session.
+    #[tokio::test]
+    async fn a_question_that_is_given_up_is_not_waited_for_any_more() {
+        let (out, mut lines) = mpsc::unbounded_channel();
+        let dialogs = Dialogs::new(out);
+        let asked = dialogs.request(json!({"method": "input"}));
+        let answered = tokio::time::timeout(std::time::Duration::ZERO, asked).await;
+        assert!(answered.is_err(), "nobody answered");
+        assert_eq!(lines.try_recv().unwrap()["method"], "input");
+        assert_eq!(dialogs.waiters().len(), 0);
+    }
+}

@@ -123,4 +123,41 @@ exclude_re = [
     # status_from_name: no section is written as `queued`. The arm only decides whether a report's own line `## queued <time>` gets a
     # backslash, which the reader takes off again.
     'tree\.rs:.*delete match arm "queued" in status_from_name',  # 1
+    # cache_retention, leads_mode: path_named gives only the entries of that type, so the guard never fails.
+    'cache_retention\.rs:.*replace match guard c\.custom_type == RETENTION_ENTRY with true in Session::cache_retention',  # 1
+    'swarm\.rs:.*replace match guard c\.custom_type == SWARM_ENTRY with true in Session::leads_mode',  # 1
+    # context_entries: repeats the compaction; project_sourced skips every compaction after the first entry.
+    'session\.rs:\d+:30: replace \+ with \* in Session::context_entries',  # 1
+    # holders_from: an entry of these two kinds gives exactly one message, so `at` is 0.
+    'session\.rs:.*replace match guard \*at == 0 with true in Session::holders_from',  # 1
+    # Runner::reply: `ended` is set together with taking the child, so a child that is there means that the run has not ended.
+    'runner\.rs:\d+:50: replace && with \|\| in Runner::reply',  # 1
+    # key_path: on Linux it replaces `/` with `/`.
+    'risk\.rs:.*replace == with != in key_path',  # 1
+    # converse: `speak` always sets the deadline first, so this start value is never read.
+    'approve/src/voice\.rs:\d+:55: replace \+ with [-*] in .*converse',  # 2
+    # Output::append: trimming at exactly eight times the limit, or one byte later, keeps the shown end the same.
+    'bash\.rs:.*replace > with >= in Output::append',  # 1
+    # Output::render: every caller passes Some("") for `empty` at that arm.
+    'bash\.rs:.*replace match guard tr\.content\.is_empty\(\) with false in Output::render',  # 1
+    # Output::render: at exactly the limit the text was not cut, and this is reached for a cut one only.
+    'bash\.rs:.*replace > with >= in Output::render',  # 1
+    # closest_match: the minimum of 40 characters holds whenever the snippet does not start at line 1.
+    'edit_diff\.rs:\d+:41: replace - with \+ in closest_match',  # 1
+    # format_display_diff: a gap of 7 or 8 lines is shown whole either way.
+    'edit_diff\.rs:\d+:42: replace \* with \+ in format_display_diff',  # 1
+    # decode_control_escapes: nothing is left at the end of the text. resolve_old_text: 1 has an arm of its own, 0 matches neither form.
+    'escape\.rs:.*replace < with <= in decode_control_escapes',  # 1
+    'escape\.rs:\d+:16: replace > with >= in resolve_old_text',  # 1
+    # Collector::line: reads on after the limit, and shows nothing more.
+    'grep\.rs:\d+:44: replace && with \|\| in Collector::line',  # 1
+    'grep\.rs:\d+:54: replace < with <= in Collector::line',  # 1
+    # FinalKill::drop: the forms differ at one instant of the clock.
+    'platform\.rs:.*replace < with <= in <impl Drop for FinalKill>::drop',  # 1
+    # animated_png: past the end the loop gives false too. is_bmp: the next check refuses the same files. select_lines: one empty pass more.
+    'read\.rs:.*replace > with (==|>=) in animated_png',  # 2
+    'read\.rs:\d+:27: replace < with (==|<=) in is_bmp',  # 2
+    'read\.rs:\d+:19: replace < with <= in select_lines',  # 1
+    # truncate_tail: the sum stays under the limit either way.
+    'truncate\.rs:\d+:30: replace \+ with \* in truncate_tail',  # 1
 ]
