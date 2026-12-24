@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- tests: the mock API every end-to-end test talks to sees a change of the model, the thinking level or an effort marker in the cached prompt, counts the cache by its breakpoints, and fails a test whose request the API would refuse (engine/testkit-cache-check)
 - tests: the mutation check of a branch plans its runs by time, so large branches do not hold up the merges (engine/mutation-shard-time)
 - docs: every capability has a spec made from the full read of the code (docs/engine/specs/README.md), all findings are in one ledger (docs/engine/review/ledger.md), and the gate refuses a spec that names a file that does not exist (engine/coverage-finish-spidair)
 - tests: the changed lines of the spidair crate can be checked by mutation (engine/mutation-spidair-crate)

@@ -604,6 +604,7 @@ async fn answers_the_next_prompt(name: &str, mut turns: Vec<Message>, prompt: &s
         "the first prompt is answered: {first:?}"
     );
     let refused_first = refusals(root.path());
+    mock.expect_refusals(refused_first); // the engine logs every refusal it gets
     if let Some(expect) = expect {
         check_heal(&root.path().join("session.jsonl"), refused_first, expect);
     }
@@ -763,6 +764,7 @@ async fn a_refused_new_prompt_is_dropped_and_the_edited_draft_is_sent_once() {
     let setup = run(root.path(), &session, &mock, "the setup prompt").await;
     assert!(setup.status.success(), "the setup prompt failed: {setup:?}");
 
+    mock.expect_refusals(1);
     let refused = run(root.path(), &session, &mock, "a soh \u{1} the user typed").await;
     assert!(
         !refused.status.success(),

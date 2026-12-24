@@ -32,6 +32,22 @@ pub fn check(body: &Value) -> Result<(), String> {
     check_breakpoints(body)
 }
 
+/// The beta that lets a system turn carry `output_config` (an effort directive), without its date.
+const DIRECTIVE_BETA: &str = "mid-conversation-output-config";
+
+/// Checks what a body needs from the request's headers (names lowercased): an effort directive is an unknown field without its
+/// beta (live 400, 2026-12-16).
+pub fn check_headers(headers: &[(String, String)], body: &Value) -> Result<(), String> {
+    let beta = headers
+        .iter()
+        .any(|(name, value)| name == "anthropic-beta" && value.contains(DIRECTIVE_BETA));
+    let directive = body["messages"].as_array().into_iter().flatten().position(is_directive);
+    match directive {
+        Some(i) if !beta => Err(format!("messages.{i}.output_config: Extra inputs are not permitted")),
+        _ => Ok(()),
+    }
+}
+
 /// The most bytes of text one tool result may carry. The API publishes no per-block limit; the mock assumes this one (the
 /// engine's own tool output cap is 50 KiB, so a result this large only comes from a history written some other way).
 const MAX_TOOL_RESULT_BYTES: usize = 1_048_576;
@@ -153,6 +169,10 @@ fn check_tool_result(path: &str, block: &Value) -> Result<(), String> {
         check_block(&format!("{path}.content.{k}"), b)?;
         bytes += b["text"].as_str().map_or(0, str::len);
         bytes += b.as_str().map_or(0, str::len);
+    }
+    let image = inner.iter().any(|b| b["type"] == "image");
+    if block["is_error"] == true && bytes == 0 && !image {
+        return Err(format!("{path}: content cannot be empty if `is_error` is true"));
     }
     if bytes > MAX_TOOL_RESULT_BYTES {
         return Err(format!(
@@ -292,7 +312,13 @@ fn check_system_turns(turns: &[Value]) -> Result<(), String> {
 
 /// A directive-only system turn: no content, the effort in `output_config` (Pi's effort marker).
 fn is_directive(turn: &Value) -> bool {
-    turn["role"] == "system" && turn.get("output_config").is_some()
+    turn["role"] == "system"
+        && turn.get("output_config").is_some()
+        && match &turn["content"] {
+            Value::Array(blocks) => blocks.is_empty(),
+            Value::String(text) => text.is_empty(),
+            _ => true,
+        }
 }
 
 /// True when the last block of an assistant turn is a server tool result (`web_search_tool_result` and its kin).
@@ -356,27 +382,44 @@ fn block_ids(turn: &Value, kind: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// At most [`MAX_BREAKPOINTS`] blocks carry `cache_control`, across the tools, the system prompt and the messages.
+/// At most [`MAX_BREAKPOINTS`] blocks carry `cache_control`, across the tools, the system prompt and the messages, and in that
+/// order no 1 h breakpoint comes after one of 5 min (the default).
 fn check_breakpoints(body: &Value) -> Result<(), String> {
-    let found: usize = ["tools", "system", "messages"]
-        .iter()
-        .map(|key| count_breakpoints(body.get(*key).unwrap_or(&Value::Null)))
-        .sum();
-    if found > MAX_BREAKPOINTS {
+    let mut found = Vec::new();
+    for key in ["tools", "system", "messages"] {
+        collect_breakpoints(&body[key], &mut found);
+    }
+    if found.len() > MAX_BREAKPOINTS {
         return Err(format!(
-            "A maximum of {MAX_BREAKPOINTS} blocks with cache_control may be provided. Found {found}."
+            "A maximum of {MAX_BREAKPOINTS} blocks with cache_control may be provided. Found {}.",
+            found.len()
         ));
+    }
+    let long: Vec<bool> = found.iter().map(|cc| cc["ttl"] == "1h").collect();
+    if long.windows(2).any(|pair| pair == [false, true]) {
+        return Err("a ttl='1h' cache_control block must not come after a ttl='5m' cache_control block".into());
     }
     Ok(())
 }
 
-fn count_breakpoints(value: &Value) -> usize {
+/// Every `cache_control` in `value`, in the order of the request.
+fn collect_breakpoints<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
     match value {
         Value::Object(map) => {
-            usize::from(map.contains_key("cache_control")) + map.values().map(count_breakpoints).sum::<usize>()
+            for (key, inner) in map {
+                if key == "cache_control" {
+                    found.push(inner);
+                } else {
+                    collect_breakpoints(inner, found);
+                }
+            }
         }
-        Value::Array(items) => items.iter().map(count_breakpoints).sum(),
-        _ => 0,
+        Value::Array(items) => {
+            for item in items {
+                collect_breakpoints(item, found);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -638,6 +681,76 @@ mod tests {
         let mut five = four;
         five["messages"][1]["content"] = json!([{"type": "text", "text": "b", "cache_control": cc()}]);
         assert!(check(&five).unwrap_err().contains("Found 5"));
+    }
+
+    #[test]
+    fn a_long_breakpoint_does_not_come_after_a_short_one() {
+        let ttls = |system: &str, user: &str| {
+            check(&json!({
+                "model": "m",
+                "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": system}}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": user}}]}],
+            }))
+        };
+        for (system, user) in [("1h", "5m"), ("1h", "1h"), ("5m", "5m")] {
+            assert_eq!(ttls(system, user), Ok(()));
+        }
+        assert!(ttls("5m", "1h").unwrap_err().contains("must not come after"));
+    }
+
+    #[test]
+    fn a_failed_tool_result_says_something() {
+        let result = |content: Value, is_error: bool| {
+            check(&body(json!([
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": content, "is_error": is_error}]},
+            ])))
+        };
+        for empty in [json!(""), json!([]), Value::Null] {
+            assert_eq!(result(empty.clone(), false), Ok(()));
+            let error = result(empty, true).unwrap_err();
+            assert!(
+                error.contains("messages.2.content.0: content cannot be empty"),
+                "{error}"
+            );
+        }
+        assert_eq!(result(json!("no such file"), true), Ok(()));
+        let image = image_turn("image/png", &spidair_image::to_base64(&png_bytes()))["content"].clone();
+        assert_eq!(result(image, true), Ok(()));
+    }
+
+    #[test]
+    fn an_effort_directive_needs_its_beta_and_carries_no_text() {
+        let directive = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [], "output_config": {"effort": "high"}},
+        ]));
+        let beta = |value: &str| [("anthropic-beta".to_owned(), value.to_owned())];
+        assert_eq!(
+            check_headers(
+                &beta("other-2026-01-01,mid-conversation-output-config-2026-07-01"),
+                &directive
+            ),
+            Ok(())
+        );
+        for headers in [&beta("other-2026-01-01")[..], &[]] {
+            let error = check_headers(headers, &directive).unwrap_err();
+            assert_eq!(error, "messages.1.output_config: Extra inputs are not permitted");
+        }
+        assert_eq!(
+            check_headers(&[], &body(json!([{"role": "user", "content": "a"}]))),
+            Ok(())
+        );
+        // A system turn with text keeps the position rules, whatever else it carries.
+        let with_text = body(json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "system", "content": "text", "output_config": {"effort": "high"}},
+        ]));
+        assert!(check(&with_text).unwrap_err().contains("must follow a 'user' message"));
     }
 
     #[test]
