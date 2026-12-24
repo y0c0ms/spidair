@@ -1,0 +1,6 @@
+id = "thinking-guard"
+name = "Thinking guard"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Stops runaway thinking: thinking-token cap and repetition detection in the reasoning stream."
