@@ -1,0 +1,11 @@
+flowchart TD
+    start([Start run]) --> check{Lock file present?}
+    check -- yes --> wait[Wait 5s and retry]
+    wait --> check
+    check -- no --> acquire[Write lock file]
+    acquire --> build[Run gate fast]
+    build --> ok{Exit 0?}
+    ok -- yes --> push[Commit and report]
+    ok -- no --> fail[Report failure]
+    fail --> release[Remove lock]
+    push --> release
