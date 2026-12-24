@@ -181,3 +181,20 @@ fn vm08_open_mic_setting_is_refused_without_a_healthy_canceller() {
     );
     assert_eq!(resolve_mode(ModeSetting::Auto, AecState::Missing), Ok(Mode::PushToTalk));
 }
+
+/// The helper has no TLS: the setting to change is named.
+#[test]
+fn an_https_endpoint_is_named_by_its_setting() {
+    let named = |settings: &Value| {
+        let config = VoiceConfig::from_map(&map(settings)).expect("a valid configuration");
+        spidair_voice::config::https_endpoint(&config)
+    };
+    let http = "http://127.0.0.1:9000";
+    assert_eq!(named(&json!({"voice.sttUrl": http, "voice.ttsUrl": http})), None);
+    assert_eq!(named(&json!({})), None);
+    for key in ["voice.sttUrl", "voice.sttFallbackUrl", "voice.ttsUrl"] {
+        for url in ["https://localhost:9000", " HTTPS://localhost"] {
+            assert_eq!(named(&json!({key: url})), Some(key), "{url}");
+        }
+    }
+}

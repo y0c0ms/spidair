@@ -31,6 +31,8 @@ use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use self::talk::{Act, Manners, Talk, voice_prompt};
 use super::Controls;
 
+#[cfg(test)]
+mod config_tests;
 mod talk;
 
 /// The helper's file name (the install puts it beside spidair, as `spidair-pdf` is).
@@ -83,7 +85,11 @@ fn read_config(agent_dir: &Path) -> Result<VoiceConfig, String> {
         .into_iter()
         .map(|(key, value)| (format!("voice.{key}"), value))
         .collect();
-    VoiceConfig::from_map(&flat).map_err(|e| e.to_string())
+    let config = VoiceConfig::from_map(&flat).map_err(|e| e.to_string())?;
+    match spidair_voice::config::https_endpoint(&config) {
+        Some(key) => Err(format!("{key}: no https:// yet, use http://")),
+        None => Ok(config),
+    }
 }
 
 /// What the host reaches the app and the agent with. Cheap to clone; the command channel is weak, so a host that outlives

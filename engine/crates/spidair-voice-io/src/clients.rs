@@ -8,12 +8,17 @@ use serde_json::json;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const CONNECT: Duration = Duration::from_secs(2);
 const IO: Duration = Duration::from_secs(120);
 /// The answer to the first transcription of a session may wait this long: a server may load its model for that call.
 const FIRST_STT: Duration = Duration::from_secs(20);
+/// A main transcription service that did not answer in time is asked after its fallback for this long.
+const HUNG_FOR: Duration = Duration::from_secs(60);
+/// The bytes of a second of the audio sent (16 kHz, 16 bit, mono).
+const WAV_SECOND: usize = 32_000;
 
 /// Why a service call failed. The messages name the failure, never the text sent or received.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub enum ClientError {
     Malformed(&'static str),
     /// The endpoint URL is not `http://host:port[/base]`.
     Url,
+    /// The endpoint's host name has no address.
+    Lookup,
 }
 
 impl ClientError {
@@ -38,7 +45,7 @@ impl ClientError {
     #[must_use]
     pub fn fails_over(&self) -> bool {
         match self {
-            Self::Refused | Self::Timeout | Self::Io => true,
+            Self::Refused | Self::Timeout | Self::Io | Self::Lookup => true,
             Self::Status(code) => *code >= 500,
             Self::Malformed(_) | Self::Url => false,
         }
@@ -54,6 +61,7 @@ impl std::fmt::Display for ClientError {
             Self::Status(code) => write!(f, "the service answered with status {code}"),
             Self::Malformed(what) => write!(f, "the service answer is not usable: {what}"),
             Self::Url => write!(f, "the service URL is not http://host:port"),
+            Self::Lookup => write!(f, "the service's host name was not found"),
         }
     }
 }
@@ -67,7 +75,8 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Parses `http://host:port[/base]`.
+    /// Parses `http://host:port[/base]`. A base that ends in `/v1`, as many clients want it, is the same service: the
+    /// requests name `/v1` themselves. An IPv6 host is in brackets (`http://[::1]:8880`).
     ///
     /// # Errors
     /// When the URL has another scheme, no host, or a port that is not a number.
@@ -77,10 +86,20 @@ impl Endpoint {
             Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
             None => (rest, ""),
         };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| ClientError::Url)?),
-            None => (authority, 80),
+        let base = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, port) = bracketed.split_once(']').ok_or(ClientError::Url)?;
+                (
+                    host,
+                    (!port.is_empty()).then_some(port.strip_prefix(':').unwrap_or(port)),
+                )
+            }
+            None => authority
+                .rsplit_once(':')
+                .map_or((authority, None), |(host, port)| (host, Some(port))),
         };
+        let port = port.map_or(Ok(80), |port| port.parse::<u16>().map_err(|_| ClientError::Url))?;
         if host.is_empty() {
             return Err(ClientError::Url);
         }
@@ -90,17 +109,31 @@ impl Endpoint {
             base: base.to_owned(),
         })
     }
+
+    /// The `Host` header: an IPv6 address is in brackets there.
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 /// The speech-to-text service of a session: the main endpoint, the model name sent to it, and an optional fallback
-/// endpoint. The fallback is tried once, without the model, when the main one fails over (see `fails_over`). The first
-/// request of the session waits up to 20 s for its answer.
+/// endpoint. The fallback is tried once, without the model, when the main one fails over (see `fails_over`). With a
+/// fallback, and for the first request of the session, the main one has 20 s and the length of the clip for its answer;
+/// after a main one that did not answer in time, the fallback is asked first for a minute.
 #[derive(Debug)]
 pub struct Stt {
     main: Endpoint,
     model: Option<String>,
     fallback: Option<Endpoint>,
     started: AtomicBool,
+    /// The short wait for an answer.
+    short: Duration,
+    /// Until when the main endpoint counts as hung.
+    hung_until: Mutex<Option<Instant>>,
 }
 
 impl Stt {
@@ -112,7 +145,31 @@ impl Stt {
             model,
             fallback,
             started: AtomicBool::new(false),
+            short: FIRST_STT,
+            hung_until: Mutex::new(None),
         }
+    }
+
+    /// How long the main endpoint may take for `wav`: a long clip takes longer to recognise.
+    fn main_wait(&self, wav: &[u8]) -> Duration {
+        let clip = Duration::from_secs(u64::try_from(wav.len() / WAV_SECOND).unwrap_or(0));
+        let first = !self.started.swap(true, Ordering::Relaxed);
+        if first || self.fallback.is_some() {
+            self.short + clip
+        } else {
+            IO.max(self.short + clip)
+        }
+    }
+
+    fn hung(&self, now: Instant) -> bool {
+        self.hung_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| now < until)
+    }
+
+    fn mark_hung(&self, now: Instant) {
+        *self.hung_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(now + HUNG_FOR);
     }
 }
 
@@ -131,12 +188,18 @@ pub fn transcribe(stt: &Stt, wav: &[u8]) -> Result<String, ClientError> {
 /// # Errors
 /// As `transcribe`, for the fallback's answer when it was asked.
 pub fn transcribe_prompted(stt: &Stt, wav: &[u8], prompt: Option<&str>) -> Result<String, ClientError> {
-    let wait = if stt.started.swap(true, Ordering::Relaxed) {
-        IO
-    } else {
-        FIRST_STT
-    };
-    let answer = transcribe_at(&stt.main, stt.model.as_deref(), wav, prompt, wait);
+    if let Some(fallback) = stt.fallback.as_ref()
+        && stt.hung(Instant::now())
+    {
+        match transcribe_at(fallback, None, wav, prompt, IO) {
+            Err(error) if error.fails_over() => {}
+            answer => return answer,
+        }
+    }
+    let answer = transcribe_at(&stt.main, stt.model.as_deref(), wav, prompt, stt.main_wait(wav));
+    if answer == Err(ClientError::Timeout) {
+        stt.mark_hung(Instant::now());
+    }
     match (answer, stt.fallback.as_ref()) {
         (Err(error), Some(fallback)) if error.fails_over() => {
             crate::rig::emit(&Event::Notice {
@@ -408,14 +471,20 @@ pub fn reachable(endpoint: &Endpoint) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// A connection to the endpoint's address.
+/// A connection to the endpoint: each address of its name in turn (`localhost` is `::1` first, and many services listen
+/// on `127.0.0.1` only), and the last failure when none accepts.
 fn connect(endpoint: &Endpoint) -> Result<TcpStream, ClientError> {
-    let addr = (endpoint.host.as_str(), endpoint.port)
+    let addresses = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
-        .map_err(|_| ClientError::Url)?
-        .next()
-        .ok_or(ClientError::Url)?;
-    TcpStream::connect_timeout(&addr, CONNECT).map_err(|e| classify(&e))
+        .map_err(|_| ClientError::Lookup)?;
+    let mut failure = ClientError::Lookup;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, CONNECT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => failure = classify(&e),
+        }
+    }
+    Err(failure)
 }
 
 /// One POST over a fresh connection (HTTP/1.1, `Connection: close`); returns the body of a 2xx answer. `wait` bounds the
@@ -431,10 +500,9 @@ fn request(
     stream.set_read_timeout(Some(wait)).map_err(|e| classify(&e))?;
     stream.set_write_timeout(Some(IO)).map_err(|e| classify(&e))?;
     let head = format!(
-        "POST {}{path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {}{path} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         endpoint.base,
-        endpoint.host,
-        endpoint.port,
+        endpoint.authority(),
         body.len()
     );
     stream.write_all(head.as_bytes()).map_err(|e| classify(&e))?;
@@ -504,9 +572,136 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, ClientError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientError, classify, stt_event, tts_event};
+    use super::{ClientError, Endpoint, IO, Stt, WAV_SECOND, classify, reachable, stt_event, transcribe, tts_event};
     use crate::protocol::Event;
-    use std::io::{Error, ErrorKind};
+    use std::io::{Error, ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn every_way_to_write_a_local_address_is_the_same_service() {
+        let plain = Endpoint::parse("http://127.0.0.1:9000").unwrap();
+        for url in [
+            "http://127.0.0.1:9000/",
+            "http://127.0.0.1:9000/v1",
+            "http://127.0.0.1:9000/v1/",
+        ] {
+            assert_eq!(Endpoint::parse(url).unwrap(), plain, "{url}");
+        }
+        assert_eq!(Endpoint::parse("http://h/api/v1").unwrap().base, "/api");
+        assert_eq!(Endpoint::parse("http://h/v12").unwrap().base, "/v12");
+        let six = Endpoint::parse("http://[::1]:8880/v1").unwrap();
+        assert_eq!(
+            (six.host.as_str(), six.port, six.authority().as_str()),
+            ("::1", 8880, "[::1]:8880")
+        );
+        assert_eq!(Endpoint::parse("http://[::1]").unwrap().port, 80);
+        assert_eq!(plain.authority(), "127.0.0.1:9000");
+        for url in ["http://[::1", "http://[::1]:x", "http://[]:1", "http://[::1]:"] {
+            assert_eq!(Endpoint::parse(url), Err(ClientError::Url), "{url}");
+        }
+    }
+
+    /// `localhost` is `::1` first here, and the service listens on `127.0.0.1` only.
+    #[test]
+    fn a_service_on_one_of_the_addresses_of_its_name_is_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            reachable(&Endpoint::parse(&format!("http://localhost:{port}")).unwrap()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_name_with_no_address_is_said_as_that() {
+        let nowhere = Endpoint::parse("http://no-such-host.invalid:1").unwrap();
+        assert_eq!(reachable(&nowhere), Err(ClientError::Lookup));
+        assert!(ClientError::Lookup.fails_over() && ClientError::Lookup.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn the_wait_for_an_answer_follows_the_clip_and_is_short_when_there_is_a_fallback() {
+        let main = || Endpoint::parse("http://127.0.0.1:1").unwrap();
+        let minute = vec![0; WAV_SECOND * 60];
+        let secs = |n| Duration::from_secs(n);
+        let alone = Stt::new(main(), None, None);
+        assert_eq!(alone.main_wait(&minute), secs(80), "the first request");
+        assert_eq!(alone.main_wait(&minute), IO);
+        assert_eq!(
+            alone.main_wait(&vec![0; WAV_SECOND * 600]),
+            secs(620),
+            "ten minutes of speech"
+        );
+        let backed = Stt::new(main(), None, Some(main()));
+        let _ = backed.main_wait(&[]);
+        assert_eq!(backed.main_wait(&minute), secs(80));
+        let now = Instant::now();
+        assert!(!backed.hung(now));
+        backed.mark_hung(now);
+        assert!(backed.hung(now + secs(59)) && !backed.hung(now + secs(60)));
+    }
+
+    /// Answers with `text`; without one the stream comes back unanswered.
+    fn reply(mut stream: TcpStream, text: Option<&str>) -> Option<TcpStream> {
+        let Some(text) = text else { return Some(stream) };
+        // To the end of the form: closing with some of it unread resets the connection.
+        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+        while !request.ends_with(b"boundary--\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                _ => return None,
+            }
+        }
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{{\"text\":\"{text}\"}}");
+        None
+    }
+
+    /// A service that takes every request and answers with `text`, or never. The count is of its requests.
+    fn service(text: Option<&'static str>) -> (Endpoint, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            // A stream kept here stays open with no answer.
+            let mut open = Vec::new();
+            for stream in listener.incoming().map_while(Result::ok) {
+                seen.fetch_add(1, Ordering::SeqCst);
+                open.extend(reply(stream, text));
+            }
+        });
+        (Endpoint::parse(&url).unwrap(), count)
+    }
+
+    /// A main service that hangs cost its full wait again for every utterance.
+    #[test]
+    fn after_a_main_service_that_hangs_the_fallback_is_asked_first() {
+        let (main, asked) = service(None);
+        let (fallback, _) = service(Some("heard"));
+        let mut stt = Stt::new(main, None, Some(fallback));
+        stt.short = Duration::from_millis(200);
+        for _ in 0..3 {
+            assert_eq!(transcribe(&stt, &[0; 44]).as_deref(), Ok("heard"));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the main one hung once");
+        // A fallback that answers, but with no usable text, has answered: the main one is not asked for the same clip.
+        let (main, asked) = service(Some("main"));
+        let (fallback, _) = service(Some("\""));
+        let stt = Stt::new(main, None, Some(fallback));
+        stt.mark_hung(Instant::now());
+        assert!(matches!(transcribe(&stt, &[0; 44]), Err(ClientError::Malformed(_))));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        // A fallback that is down leaves the main one.
+        let (main, asked) = service(Some("main"));
+        let gone = Endpoint::parse("http://no-such-host.invalid:1").unwrap();
+        let stt = Stt::new(main, None, Some(gone));
+        stt.mark_hung(Instant::now());
+        assert_eq!(transcribe(&stt, &[0; 44]).as_deref(), Ok("main"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
 
     /// A refused connection is a clean error event on every OS (F12, F13): the OS error kind maps to `Refused`, and the
     /// events name the service with no text. Deterministic and without a network: the end-to-end refusals of a released

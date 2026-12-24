@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- voice: speech services on `localhost` that listen on IPv4 only are reached, an address may end in `/v1` or be an IPv6 one, an `https://` address says that it does not work yet, a main transcription service that hangs costs one wait instead of two minutes per sentence, and an allowed remote address is no longer shown as refused in the settings (engine/voice-service-address)
 - extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)
 - browser: a check of the browser view that is interrupted leaves no copy of the profile and no browser behind (engine/browser-agent-cleanup)
 - release: the next release run can start and its Linux archive passes its smoke test (a missing permission and a wrong path of the voice helper stopped both), a moved release tag runs every test, the nightly gate can mount its dead share, and all nine fuzz targets run (engine/release-workflow-checks)

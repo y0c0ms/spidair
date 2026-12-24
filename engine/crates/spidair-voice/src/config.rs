@@ -198,6 +198,23 @@ impl VoiceConfig {
     }
 }
 
+/// The first endpoint setting with an `https://` address, which the helper cannot use: it has no TLS.
+#[must_use]
+pub fn https_endpoint(config: &VoiceConfig) -> Option<&'static str> {
+    [
+        ("voice.sttUrl", &config.stt_url),
+        ("voice.sttFallbackUrl", &config.stt_fallback_url),
+        ("voice.ttsUrl", &config.tts_url),
+    ]
+    .into_iter()
+    .find(|(_, url)| {
+        url.as_deref()
+            .and_then(|url| url.trim().get(..8))
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    })
+    .map(|(key, _)| key)
+}
+
 /// Whether a URL names this machine: `localhost`, a loopback IP address (127.x, `::1`). A URL with no host is not local.
 #[must_use]
 pub fn is_local_endpoint(url: &str) -> bool {
