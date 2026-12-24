@@ -1932,11 +1932,19 @@ mod tests {
         let mut progress = job.progress.take().unwrap();
         let sleeper = first_line(&mut progress).await;
         stop_for_hand_over(&agent, None).await;
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
-        assert!(
-            stat.is_err() || stat.is_ok_and(|stat| stat.contains(") Z")),
-            "the job's process {sleeper} still runs"
-        );
+        // The SIGKILL is the last thing the hand-over does to it, and the kernel ends the process a moment later. Without one
+        // it would sleep for 30 s.
+        let runs = || {
+            std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim())).is_ok_and(|stat| !stat.contains(") Z"))
+        };
+        let sent = Instant::now();
+        while runs() {
+            assert!(
+                sent.elapsed() < Duration::from_secs(5),
+                "the job's process {sleeper} still runs"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// The text of a tool result, for substring checks (its blocks' debug form).
