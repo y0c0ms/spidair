@@ -57,18 +57,30 @@ pub(super) enum Reply {
     OpenNote {
         path: PathBuf,
         title: String,
+        /// The file the question named: the one a yes discards.
+        discard: PathBuf,
     },
     /// A file asked for while the pane's buffer had unsaved edits ([`App::open_edit_view`](App)): a yes opens it as the
     /// clean path would, anything else keeps the buffer.
-    OpenEditView(EditOpen),
+    OpenEditView {
+        open: EditOpen,
+        /// The file the question named.
+        discard: PathBuf,
+    },
     /// The edit pane's own `[`/`]`, asked about because the buffer had unsaved edits
     /// ([`App::switch_edit_view`](App)): a yes opens the file in the pane, anything else keeps the buffer.
     SwitchEdit {
         path: PathBuf,
+        /// The file the question named.
+        discard: PathBuf,
     },
     /// A file's tab closed with unsaved edits (its `×`, or a middle click): a yes drops the buffer with the tab,
     /// anything else keeps both ([`App::close_file_tab`](App)).
     CloseTab(PathBuf),
+    /// Quitting with unsaved file buffers: a yes quits ([`App::quit_request`](App)).
+    Quit,
+    /// A save held back because the file changed on disk ([`App::ask_save_conflict`](App)).
+    SaveConflict(PathBuf),
     /// The Jobs tab's `x` on background job `id`: a yes cancels it (see [`App::finish_dialog`]).
     StopJob(String),
     /// The Jobs tab's `x` on subagent run `id`: a yes stops it for good (see [`App::finish_dialog`]).
@@ -110,9 +122,11 @@ impl Reply {
                 | Self::Attach(_)
                 | Self::AttachPaste(..)
                 | Self::OpenNote { .. }
-                | Self::OpenEditView(..)
+                | Self::OpenEditView { .. }
                 | Self::SwitchEdit { .. }
                 | Self::CloseTab(_)
+                | Self::Quit
+                | Self::SaveConflict(_)
                 | Self::StopJob(_)
                 | Self::StopRun(_)
                 | Self::RunMessage(_),

@@ -1346,65 +1346,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_of_another_provider_or_api_gets_no_effort_marker() {
-        // Its level was never sent as a marker to this provider.
-        for (provider, api) in [("opencode", "anthropic-messages"), ("anthropic", "openai-responses")] {
-            let mut req = StreamRequest::new(mid_convo_model());
-            req.thinking = ThinkingLevel::High;
-            let mut other = mid_convo_model();
-            other.provider = provider.into();
-            other.api = api.into();
-            req.messages = vec![
-                UserMessage::new("q1").into(),
-                answer_at(&other, "a1", ThinkingLevel::Medium),
-                UserMessage::new("q2").into(),
-            ];
-            let (v, _) = body(&req, &Auth::ApiKey(Secret("k".into())));
-            assert_eq!(
-                roles(&v),
-                ["user", "assistant", "user", "system"],
-                "{provider} {api}: only the request's own marker"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tool_loaded_after_a_tool_result_is_declared_after_it_and_cached_before_the_effort_marker() {
-        let mut compat = native_compat();
-        compat["supportsMidConvoEffort"] = json!(true);
-        let changes = ToolChanges::default();
-        let mut req = req_with(Some(compat), vec![tool("read", "reads")]);
-        req.session_id = Some("s".into());
-        req.thinking = ThinkingLevel::High;
-        let _ = session_body(&req, &changes);
-        let mut call = assistant_text("Looking.");
-        if let Message::Assistant(a) = &mut call {
-            a.content
-                .push(ContentBlock::ToolCall(ToolCall::new("t1", "read", json!({}))));
-        }
-        req.messages.push(call);
-        req.messages.push(
-            ToolResultMessage {
-                tool_call_id: "t1".into(),
-                tool_name: "read".into(),
-                content: vec![ContentBlock::text("found")],
-                ..ToolResultMessage::default()
-            }
-            .into(),
-        );
-        req.tools.push(tool("web_search", "searches"));
-        let (v, _, _) = session_body(&req, &changes);
-        assert_eq!(roles(&v), ["user", "assistant", "user", "system", "system"], "{v}");
-        let change = &v["messages"][3]["content"];
-        assert!(change.to_string().contains("web_search"), "{v}");
-        assert_eq!(v["messages"][4]["output_config"]["effort"], "high");
-        // The next request reads the cache up to here: both the result and the change after it are marked.
-        assert_eq!(v["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
-        let last = change.as_array().and_then(|c| c.last()).expect("the change");
-        assert_eq!(last["cache_control"]["type"], "ephemeral", "{v}");
-    }
-
-    #[test]
     fn only_a_mid_convo_model_sends_the_mid_conversation_betas() {
         let auth = Auth::ApiKey(Secret("k".into()));
         let betas = [

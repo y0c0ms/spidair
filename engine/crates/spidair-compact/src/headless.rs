@@ -1556,24 +1556,4 @@ mod tests {
         });
         assert_eq!(pi_message_tokens(&bash), 1);
     }
-
-    /// Notes over six turns with a 200-unit conclusion each, after an oldest one of `oldest` units.
-    fn notes_after_six_turns(oldest: usize) -> String {
-        let mut msgs = vec![user("start"), reply_text(&"z".repeat(oldest))];
-        for letter in ["a", "b", "c", "d", "e", "f"] {
-            msgs.push(user("go on"));
-            msgs.push(reply_text(&letter.repeat(200)));
-        }
-        build_notes(&msgs, None)
-    }
-
-    #[test]
-    fn a_decision_that_exactly_fills_the_notes_budget_is_kept_and_one_unit_more_drops_it() {
-        // Header 17, title 50 and six lines of 203 (bullet, text, newline) leave the oldest line 213 units.
-        let fits = notes_after_six_turns(210);
-        assert!(fits.ends_with(&format!("\n- {}", "z".repeat(210))), "{fits}");
-        assert_eq!(jlen(&fits), 1499);
-        let over = notes_after_six_turns(211);
-        assert!(over.ends_with(&format!("\n- {}", "a".repeat(200))), "{over}");
-    }
 }

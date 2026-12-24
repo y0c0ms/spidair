@@ -14,7 +14,6 @@ use serde_json::Value;
 
 use super::{App, AppCommand, Reply};
 use crate::clipboard_image::ClipboardImage;
-use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
@@ -95,16 +94,14 @@ impl App {
 
     /// Opens the compare view of `branch` with `current` in the main area, in a tab of its own (keyed by a name no file
     /// has). The Git tab stays on its side.
-    pub(super) fn open_compare(&mut self, branch: String, current: String, now: Instant) {
-        let Some(cwd) = self.session_cwd.clone() else {
-            self.widgets.notify("No repository to compare in", Level::Error, now);
-            return;
-        };
-        self.edit.set_repo(cwd.clone());
-        let key = cwd.join(format!("compare {branch}"));
+    pub(super) fn open_compare(&mut self, repo: PathBuf, branch: String, current: String) {
+        if let Some(cwd) = &self.session_cwd {
+            self.edit.set_repo(cwd.clone());
+        }
+        let key = repo.join(format!("compare {branch}"));
         let opened = self
             .edit
-            .open_tab(key, |view, key| view.open_compare_view(key, branch, current));
+            .open_tab(key, |view, key| view.open_compare_view(key, repo, branch, current));
         self.show_main(Current::File(opened));
         self.reveal_edit_side(false);
     }
@@ -122,15 +119,12 @@ impl App {
         self.open_edit_path(open, true, now);
     }
 
-    /// Opens a commit of the compare view: its diff, in a tab of its own.
-    fn open_commit(&mut self, hash: &str, subject: &str) {
-        let Some(cwd) = self.session_cwd.clone() else {
-            return;
-        };
-        let key = cwd.join(format!("commit {hash}"));
+    /// Opens a commit of the compare view or the graph: its diff, in a tab of its own.
+    fn open_commit(&mut self, repo: PathBuf, hash: &str, subject: &str) {
+        let key = repo.join(format!("commit {hash}"));
         let opened = self
             .edit
-            .open_tab(key, |view, key| view.open_patch_view(key, hash, subject));
+            .open_tab(key, |view, key| view.open_patch_view(key, repo, hash, subject));
         self.show_main(Current::File(opened));
     }
 
@@ -141,10 +135,17 @@ impl App {
     /// `<file>` and open `<note>`?") and only a yes opens the note ([`Reply::OpenNote`]). Clean, it opens at once, as it
     /// did before.
     pub(super) fn open_note(&mut self, path: PathBuf, title: String, now: Instant) {
-        if self.edit.is_open() && self.edit.dirty() {
+        // The note's own unsaved text is no question: its tab is shown as it is.
+        if self.edit.is_open()
+            && self.edit.dirty()
+            && path.exists()
+            && let Some(discard) = self.edit.path().map(Path::to_path_buf)
+            && discard != path
+        {
             let reply = Reply::OpenNote {
                 path,
                 title: title.clone(),
+                discard,
             };
             self.ask_discard(&title, reply);
             return;
@@ -162,8 +163,8 @@ impl App {
 
     /// The note the operator agreed to open after the confirm dialog (see [`App::open_note`]): the same open the clean
     /// path takes, with the answer behind it.
-    pub(super) fn open_note_discarding(&mut self, path: PathBuf, title: String, now: Instant) {
-        self.discard_current_tab();
+    pub(super) fn open_note_discarding(&mut self, path: PathBuf, title: String, discard: &Path, now: Instant) {
+        self.discard_tab(discard, Some(&path));
         let open = EditOpen {
             path: Some(path),
             line: None,
@@ -178,45 +179,9 @@ impl App {
     /// The open the operator agreed to after the confirm dialog (see [`App::open_edit_view`]): the same open the clean
     /// path takes, with the answer behind it. The yes was about the dirty buffer the question named, so that tab goes
     /// with it — its text was just discarded, and an empty pane left open would say the opposite.
-    pub(super) fn open_edit_view_discarding(&mut self, open: EditOpen, now: Instant) {
-        self.discard_current_tab();
+    pub(super) fn open_edit_view_discarding(&mut self, open: EditOpen, discard: &Path, now: Instant) {
+        self.discard_tab(discard, open.path.as_deref());
         self.open_edit_path(open, false, now);
-    }
-
-    /// Drops the tab of the buffer on show when that buffer is dirty: the answer to a discard confirm was yes.
-    fn discard_current_tab(&mut self) {
-        if self.edit.dirty()
-            && let Some(path) = self.edit.path().map(Path::to_path_buf)
-        {
-            self.close_file_tab(&path, Current::Agent);
-        }
-    }
-
-    /// The edit pane's `[`/`]` on a dirty buffer ([`EditView::take_switch`](crate::panel::edit::EditView::take_switch)): asks once ("Discard the changes to `<file>`
-    /// and open `<file>`?") and only a yes opens the file, so the text typed into the buffer is never lost to a walk. The
-    /// open is the pane's own, so the side column is left exactly as the operator has it.
-    pub(super) fn switch_edit_view(&mut self, path: PathBuf) {
-        let what = self.edit.display_path(&path);
-        self.ask_discard(&what, Reply::SwitchEdit { path });
-    }
-
-    /// The file `[`/`]` asked for, opened after the confirm dialog (see [`App::switch_edit_view`]).
-    pub(super) fn switch_edit_discarding(&mut self, path: PathBuf) {
-        self.discard_current_tab();
-        let opened = self.edit.open(path, None);
-        self.show_main(Current::File(opened));
-    }
-
-    /// Puts "Discard the changes to `<open file>` and open `<what>`?" in front of the operator, with `reply` answering it.
-    /// Enter is "no": the buffer is the thing that cannot be got back.
-    fn ask_discard(&mut self, what: &str, reply: Reply) {
-        let open = self.edit.title_text();
-        let confirm = Confirm::new_default_no(
-            "Discard the changes?",
-            format!("Discard the changes to {open} and open {what}?"),
-        );
-        self.dialogs.push_back((Dialog::Confirm(confirm), reply));
-        self.dirty = true;
     }
 
     /// The body of [`App::open_edit_view`] and [`App::open_note`]: `guard` says whether a dirty buffer of another file
@@ -234,31 +199,30 @@ impl App {
         // so a bare `/edit`, ctrl+alt+e or the Git tab's `enter` would otherwise hand the pane a list this session never
         // scanned (`not a changed file` on a file that is changed). This keypress waits for one git scan; a failed one
         // (no repository) keeps the list, and the pane opens the file as the file.
+        // An open that does not come from the list leaves the panes their list: an empty one stopped `[`/`]` and the
+        // counts in every tab.
         let files = side == EditSide::Files;
-        if files {
-            self.refresh_files_now();
-        }
-        // What the pane reads: the session's changed files and the folder their paths are relative to.
         let cwd = self.session_cwd.clone();
-        let changes = if files {
-            self.side
-                .view::<FilesView>()
-                .map(|files| files.changes().to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        self.edit.set_changes(changes.clone());
         if let Some(cwd) = &cwd {
             self.edit.set_repo(cwd.clone());
         }
+        if files {
+            self.refresh_files_now();
+            self.sync_edit_changes();
+        }
         let target = match path {
             Some(path) => Some(resolve_edit_path(&path, cwd.as_deref())),
-            None => self.edit.last().map(Path::to_path_buf).or_else(|| {
-                changes
-                    .first()
-                    .map(|change| resolve_edit_path(Path::new(&change.path), cwd.as_deref()))
-            }),
+            None => self
+                .edit
+                .last()
+                // A closed compare tab's name is no file.
+                .filter(|path| path.exists())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let listed = self.side.view::<FilesView>().filter(|_| files)?;
+                    let first = listed.changes().first()?;
+                    Some(listed.changes_root().join(&first.path))
+                }),
         };
         let Some(target) = target else {
             self.widgets.notify("No changed file to open", Level::Info, now);
@@ -281,17 +245,20 @@ impl App {
         }
         // Another file is opened in its own tab; the one on show keeps its text there, but the operator asked for a
         // file while this one held unsaved edits, and the question is the one the pane has always asked.
-        if guard && self.edit.dirty() {
+        if guard
+            && self.edit.dirty()
+            && let Some(discard) = self.edit.path().map(Path::to_path_buf)
+        {
             let what = self.edit.display_path(&target);
-            let reply = Reply::OpenEditView(EditOpen {
+            let open = EditOpen {
                 path: Some(target),
                 line,
                 side,
                 title,
                 marked,
                 marks_base,
-            });
-            self.ask_discard(&what, reply);
+            };
+            self.ask_discard(&what, Reply::OpenEditView { open, discard });
             return;
         }
         // The file gets a tab of its own (a new one the first time) and that tab becomes the main area's view: opening
@@ -392,8 +359,8 @@ impl App {
         match request {
             ViewRequest::OpenEditView { path, line } => self.open_edit_view(Some(path), line, now),
             ViewRequest::OpenMarked { path } => self.open_marked(path, now),
-            ViewRequest::OpenCompare { branch, current } => self.open_compare(branch, current, now),
-            ViewRequest::OpenCommit { hash, subject } => self.open_commit(&hash, &subject),
+            ViewRequest::OpenCompare { repo, branch, current } => self.open_compare(repo, branch, current),
+            ViewRequest::OpenCommit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
             ViewRequest::OpenNote { path, title } => self.open_note(path, title, now),
             ViewRequest::InsertPrompt(text) => self.insert_picked(&text, now),
             ViewRequest::CopyText(text) => self.copy_text(&text, now),
@@ -508,9 +475,13 @@ impl App {
         let mut drained = false;
         if let Some(open) = self.edit.take_compare_open() {
             match open {
-                compare::Open::Commit { hash, subject } => self.open_commit(&hash, &subject),
+                compare::Open::Commit { repo, hash, subject } => self.open_commit(repo, &hash, &subject),
                 compare::Open::File { path, branch } => self.open_against(path, branch, now),
             }
+            drained = true;
+        }
+        if let Some(path) = self.edit.take_conflict() {
+            self.ask_save_conflict(path);
             drained = true;
         }
         while let Some((text, level)) = self.edit.take_notice() {

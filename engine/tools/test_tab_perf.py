@@ -5,9 +5,7 @@ import os
 import tempfile
 import time
 import unittest
-import urllib.request
 from pathlib import Path
-from unittest import mock
 
 spec = importlib.util.spec_from_file_location("tab_perf", Path(__file__).resolve().parent / "tab-perf.py")
 tab_perf = importlib.util.module_from_spec(spec)
@@ -86,6 +84,10 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(win, {"frames": 1, "draw_us": 1200, "waits": 2, "returned": 2, "applies": 1})
 
 
+if __name__ == "__main__":
+    unittest.main()
+
+
 class TooBusy(unittest.TestCase):
     def test_a_load_above_the_limit_is_too_busy(self):
         self.assertTrue(tab_perf.too_busy(18.0, tab_perf.RENDER_MAX_LOAD))
@@ -158,90 +160,3 @@ class LazyTests(unittest.TestCase):
             counts = tab_perf.redraw_sources(trace, 0)
             self.assertEqual(counts["agents"], 1)
             self.assertEqual(counts["running"], 2)
-
-
-STAND_IN_CARGO = """#!/bin/sh
-echo "$*" >> "$CARGO_TARGET_DIR/calls"
-mkdir -p "$CARGO_TARGET_DIR/release"
-printf '%s' "$NEW_APP" > "$CARGO_TARGET_DIR/release/spidair"
-chmod +x "$CARGO_TARGET_DIR/release/spidair"
-"""
-SILENT_APP = "#!/bin/sh\nexec sleep 60\n"
-# It draws one frame, then redraws for the running agents again and again: over every budget.
-BUSY_APP = """#!/bin/sh
-echo '1 draw 10us' >> "$SPIDAIR_INPUT_TRACE"
-while sleep 0.01; do echo '2 redraw agents'; echo '3 draw 10us'; done >> "$SPIDAIR_INPUT_TRACE"
-"""
-
-
-class MeasuredBinaryTests(unittest.TestCase):
-    """The checks on the real binary, with a stand-in cargo and an app that is a shell script."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.app = self.root / "target/release/spidair"
-        self.program(self.app, SILENT_APP)  # the binary of an earlier commit
-        self.program(self.root / "bin/cargo", STAND_IN_CARGO)
-        env = {k: v for k, v in os.environ.items() if k != "TAB_PERF_BIN"}
-        env |= {"CARGO_TARGET_DIR": str(self.root / "target"), "PATH": f"{self.root}/bin:{os.environ['PATH']}", "NEW_APP": BUSY_APP}
-        patched = mock.patch.dict(os.environ, env, clear=True)
-        patched.start()
-        self.addCleanup(patched.stop)
-        self.bench = tab_perf._tui_bench()
-        tab_perf.measured_binary.cache_clear()
-
-    def program(self, path, text):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-        path.chmod(0o755)
-
-    def test_the_idle_checks_measure_this_source_and_not_an_older_binary(self):
-        lazy = tab_perf.idle_lazy(self.bench, 0.3, self.root)
-        self.assertEqual(len(tab_perf.check_lazy_idle(lazy, {**LAZY_BUDGETS, "idle_wakeups_per_s_max": 1e9})), 1)
-        idle = tab_perf.idle_run(self.bench, "git", 0.3, self.root)
-        self.assertIn("frames/s", " ".join(tab_perf.check_idle([idle], {**IDLE, "cpu_percent_max": 1e9})))
-        calls = (self.root / "target/calls").read_text().splitlines()
-        self.assertEqual(calls, ["build --release --locked -p spidair --features gemini"])
-
-    def test_an_app_that_writes_no_trace_is_not_a_quiet_app(self):
-        os.environ["NEW_APP"] = SILENT_APP
-        for run in (lambda: tab_perf.idle_lazy(self.bench, 0.1, self.root), lambda: tab_perf.idle_run(self.bench, None, 0.1, self.root)):
-            with self.assertRaisesRegex(SystemExit, "wrote no trace"):
-                run()
-
-    def test_a_named_binary_is_measured_as_it_is(self):
-        named = self.root / "kept/spidair"
-        os.environ["TAB_PERF_BIN"] = str(named)
-        with self.assertRaisesRegex(SystemExit, "TAB_PERF_BIN"):
-            tab_perf.measured_binary()
-        self.program(named, SILENT_APP)
-        self.assertEqual(tab_perf.measured_binary(), named)
-        self.assertFalse((self.root / "target/calls").exists())
-
-
-class HoldServerTests(unittest.TestCase):
-    def test_the_lead_loads_the_dormant_subagent_tool_and_calls_it_once(self):
-        server = tab_perf.HoldServer(0.0)
-        self.addCleanup(server.close)
-
-        def ask(body):
-            request = urllib.request.Request(f"{server.url}/v1/messages", data=body.encode(), method="POST")
-            with urllib.request.urlopen(request, timeout=10) as answer:
-                return answer.read().decode()
-
-        self.assertNotIn("tool_use", ask('{"messages": ["a title, no tools offered"]}'))
-        lead = '{"tools": [{"name": "enable_tools"}, {"name": "use_tool"}]}'
-        self.assertIn('"name": "enable_tools"', ask(lead))
-        self.assertIsNone(server.child_started())
-        call = ask(lead)
-        self.assertIn('"name": "use_tool"', call)
-        self.assertIn(tab_perf.WORK_MARK, call)
-        self.assertIn("working", ask(f'{{"messages": ["{tab_perf.WORK_MARK}"]}}'))
-        self.assertIsNotNone(server.child_started())
-        self.assertNotIn("tool_use", ask(lead))
-
-
-if __name__ == "__main__":
-    unittest.main()

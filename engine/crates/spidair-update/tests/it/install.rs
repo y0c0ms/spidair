@@ -389,34 +389,3 @@ async fn a_restart_preflight_that_exits_2_for_another_reason_blocks_the_install(
         .to_string();
     assert!(error.contains("--restart-preflight failed"), "{error}");
 }
-
-/// The reason is the end of what the new engine wrote, on one line: the start of a long output says little.
-#[tokio::test]
-async fn a_failed_restart_preflight_shows_the_last_lines_of_its_error() {
-    let fixture = Fixture::new("0.1.1", "");
-    let script = "#!/bin/sh\n\
-                  case \"$1\" in\n\
-                    --version) echo 'spidair 0.1.1 (cafebabe)';;\n\
-                    --restart-preflight) printf 'one\\ntwo\\nthree\\nno provider is signed in\\n' >&2; exit 1;;\n\
-                  esac\n";
-    let archive = tar_gz("spidair", script.as_bytes());
-    let manifest = sums_manifest(&[(asset_name(&fixture.version).as_str(), &archive)]);
-    let signature = release_key::sign(&fixture.key.seed, manifest.as_bytes()).unwrap();
-    let server = fixture.serve(&archive, &manifest, &signature).await;
-    let (_home, layout) = home();
-    let error = install(
-        &client(&server, None),
-        &layout,
-        &fixture.trust(),
-        None,
-        &Version::new(0, 1, 0),
-    )
-    .await
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(
-        error.ends_with("--restart-preflight failed: two | three | no provider is signed in"),
-        "{error}"
-    );
-}

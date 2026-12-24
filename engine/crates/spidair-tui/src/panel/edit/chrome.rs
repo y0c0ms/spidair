@@ -1,8 +1,12 @@
 //! The edit pane's words: the title row (the path and the chips, the counts, the reload age), the foot's line, and the
 //! line and scroll numbers the foot and the scroll show. Nothing here reads or writes; it reads the pane's state.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::{EditView, Mode, SAVED_SHOW};
 use crate::editor::Area;
@@ -38,6 +42,21 @@ impl EditView {
             ),
             None => path.display().to_string(),
         }
+    }
+
+    /// What the title says instead of the counts while the diff or marked view compares with another base than
+    /// `HEAD`: the base, and the marked view's change counter.
+    pub(super) fn base_note(&self) -> Option<String> {
+        if self.base_index == 0 || !matches!(self.mode, Mode::Diff | Mode::Marked) {
+            return None;
+        }
+        let mut text = format!("vs {}", self.base_label()?);
+        if self.mode == Mode::Marked
+            && let Some((at, of)) = self.change_position()
+        {
+            let _ = write!(text, " · change {at}/{of}");
+        }
+        Some(text)
     }
 
     /// The line counts of the open changed file, as `(added, removed)`.
@@ -115,6 +134,32 @@ impl EditView {
             return 100;
         }
         u16::try_from(self.top().min(span).saturating_mul(100) / span).unwrap_or(100)
+    }
+}
+
+/// `s` cut from the left to at most `max` columns with a leading `…` when cut: the end of a path is what stays.
+pub(crate) fn fit_left(s: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max {
+        return s.to_owned();
+    }
+    match max {
+        0 => String::new(),
+        _ => {
+            let keep = max - 1;
+            let mut used = 0;
+            let mut tail: Vec<&str> = Vec::new();
+            for grapheme in s.graphemes(true).rev() {
+                let width = UnicodeWidthStr::width(grapheme);
+                if used + width > keep {
+                    break;
+                }
+                used += width;
+                tail.push(grapheme);
+            }
+            let mut out = String::from("…");
+            out.extend(tail.iter().rev().copied());
+            out
+        }
     }
 }
 

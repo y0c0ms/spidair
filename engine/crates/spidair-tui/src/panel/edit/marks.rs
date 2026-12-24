@@ -257,8 +257,7 @@ fn clean(line: &str) -> String {
 /// The path is not a file in a git repository, is not UTF-8 text, or git fails to run.
 pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
     let shown = path.display().to_string();
-    let path = fs::canonicalize(path).map_err(|err| format!("{shown}: {err}"))?;
-    let path = PathBuf::from(strip_verbatim(&path.to_string_lossy()));
+    let path = resolve_for_git(path).map_err(|err| format!("{shown}: {err}"))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let top = PathBuf::from(status::git(dir, &["rev-parse", "--show-toplevel"], READ)?.trim_end_matches('\n'));
     let bytes = super::jobs::read_file(&path)?;
@@ -267,31 +266,21 @@ pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
         .strip_prefix(&top)
         .map_err(|_| format!("{shown} is outside the repository"))?
         .to_string_lossy()
-        .replace('\\', "/");
+        .into_owned();
+    // A backslash separates folders on Windows only; elsewhere it is part of the file's name.
+    let rel = if cfg!(windows) { rel.replace('\\', "/") } else { rel };
     let tracked = base.is_some() || status::git(&top, &["ls-files", "--error-unmatch", "--", &rel], READ).is_ok();
     let mut against_head = false;
     let diff = if let Some(base) = base {
-        parse(&status::git(
-            &top,
-            &["diff", "--no-color", "--no-ext-diff", "-U0", base, "--", &rel],
-            READ,
-        )?)
+        parse(&patch_diff(&top, &[base], &rel)?)
     } else if tracked {
-        let unstaged = parse(&status::git(
-            &top,
-            &["diff", "--no-color", "--no-ext-diff", "-U0", "--", &rel],
-            READ,
-        )?);
+        let unstaged = parse(&patch_diff(&top, &[], &rel)?);
         // A file whose changes are all staged has nothing unstaged to mark: its changes are marked against HEAD.
         let staged = status::git(&top, &["diff", "--cached", "--name-only", "--", &rel], READ)
             .is_ok_and(|names| !names.trim().is_empty());
         if unstaged.hunks.is_empty() && staged {
             against_head = true;
-            parse(&status::git(
-                &top,
-                &["diff", "--no-color", "--no-ext-diff", "-U0", "HEAD", "--", &rel],
-                READ,
-            )?)
+            parse(&patch_diff(&top, &["HEAD"], &rel)?)
         } else {
             unstaged
         }
@@ -308,6 +297,40 @@ pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
         rows,
         changes,
     })
+}
+
+/// The `-U0` diff of `rel` that the patches of a stage or a discard are cut from. The operator's git settings must not
+/// change its shape: with `diff.noprefix`, `git apply` drops the first folder of the path and can change another file,
+/// and text a `textconv` made cannot be applied.
+fn patch_diff(top: &Path, revs: &[&str], rel: &str) -> Result<String, String> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U0",
+    ];
+    args.extend_from_slice(revs);
+    args.extend(["--", rel]);
+    status::git(top, &args, READ)
+}
+
+/// `path` as git names it: canonical, except that a symlink git does not track stays the link itself, so deleting it
+/// deletes the link and not the file it points at.
+fn resolve_for_git(path: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    let untracked_link = path.is_symlink()
+        && path.parent().zip(path.file_name()).is_some_and(|(dir, name)| {
+            let name = name.to_string_lossy();
+            status::git(dir, &["ls-files", "--error-unmatch", "--", &name], READ).is_err()
+        });
+    let real = match (untracked_link, path.parent(), path.file_name()) {
+        (true, Some(dir), Some(name)) => fs::canonicalize(dir)?.join(name),
+        _ => real,
+    };
+    Ok(PathBuf::from(strip_verbatim(&real.to_string_lossy())))
 }
 
 #[cfg(test)]

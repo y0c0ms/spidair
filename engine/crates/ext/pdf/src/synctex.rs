@@ -14,9 +14,6 @@ use crate::highlight::normalize;
 
 /// The most of a `.tex` source the match reads, in bytes.
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
-/// The most of an unpacked `SyncTeX` file that is read: the input that names the source is at its start, and a small
-/// file can unpack to any size.
-const MAX_SYNCTEX_BYTES: u64 = 8 * 1024 * 1024;
 /// How many characters at the start and at the end of a quote are searched for in the source.
 const EDGE_CHARS: usize = 40;
 
@@ -27,15 +24,14 @@ pub fn sidecar_path(pdf: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// The start of the text of a gzipped `SyncTeX` file. Bytes that are not UTF-8 (a path in an old encoding) are replaced.
+/// The text of a gzipped `SyncTeX` file.
 pub fn read_text(gz: &Path) -> Result<String, String> {
     let file = fs::File::open(gz).map_err(|e| format!("cannot open {}: {e}", gz.display()))?;
-    let mut bytes = Vec::new();
+    let mut text = String::new();
     GzDecoder::new(file)
-        .take(MAX_SYNCTEX_BYTES)
-        .read_to_end(&mut bytes)
+        .read_to_string(&mut text)
         .map_err(|e| format!("cannot read {}: {e}", gz.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(text)
 }
 
 /// The `.tex` source the `SyncTeX` text names first, resolved against the folder of the PDF. A `SyncTeX` `Input:` line is
@@ -158,28 +154,6 @@ mod tests {
         enc.write_all(SYNCTEX.as_bytes()).expect("written");
         enc.finish().expect("finished");
         assert_eq!(read_text(&gz).expect("read"), SYNCTEX);
-    }
-
-    #[test]
-    fn a_synctex_file_is_read_only_so_far_and_in_any_encoding() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let gz = dir.path().join("big.synctex.gz");
-        let file = fs::File::create(&gz).expect("created");
-        let mut enc = GzEncoder::new(file, Compression::default());
-        let filler = vec![b'\n'; 1024 * 1024];
-        // A Latin-1 path, then 2 MB before the source is named, then more than is read.
-        enc.write_all(b"Input:1:/x/caf\xe9.sty\n").expect("written");
-        for _ in 0..2 {
-            enc.write_all(&filler).expect("written");
-        }
-        enc.write_all(b"Input:2:/x/main.tex\n").expect("written");
-        for _ in 0..10 {
-            enc.write_all(&filler).expect("written");
-        }
-        enc.finish().expect("finished");
-        let text = read_text(&gz).expect("read");
-        assert!(text.len() < 9 * 1024 * 1024, "{} bytes", text.len());
-        assert_eq!(tex_source(&text, Path::new("/d")), Some(PathBuf::from("/x/main.tex")));
     }
 
     #[test]

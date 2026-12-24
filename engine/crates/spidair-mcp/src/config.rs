@@ -408,32 +408,4 @@ mod tests {
         let cfg = McpConfig::load(&path).expect("loads");
         assert_eq!(cfg.servers.len(), 1);
     }
-
-    /// The type and the entry contradict each other: guessing would start a command the user meant as a URL, or the reverse.
-    #[test]
-    fn a_type_that_contradicts_the_entry_is_refused() {
-        let error = |entry: &str| {
-            let text = format!(r#"{{"mcpServers": {{"s": {entry}}}}}"#);
-            McpConfig::parse(&text).unwrap_err().to_string()
-        };
-        let http = error(r#"{"type": "http", "command": "npx"}"#);
-        assert!(
-            http.ends_with("server s: type is http but the entry has command, not url"),
-            "{http}"
-        );
-        let stdio = error(r#"{"type": "stdio", "url": "https://h/mcp"}"#);
-        assert!(
-            stdio.ends_with("server s: type is stdio but the entry has url, not command"),
-            "{stdio}"
-        );
-    }
-
-    #[test]
-    fn a_config_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("mcp.json");
-        std::fs::create_dir(&path).expect("mkdir");
-        let err = McpConfig::load(&path).unwrap_err().to_string();
-        assert!(err.contains("mcp.json"), "{err}");
-    }
 }

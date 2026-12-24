@@ -443,6 +443,21 @@ impl FilesView {
         }
     }
 
+    /// The folder the paths of [`FilesView::changes`] are relative to: the repository's top, or the session's folder
+    /// outside a repository.
+    #[must_use]
+    pub fn changes_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The recorded contents the change list is made from, outside a repository.
+    pub(crate) fn local_baselines(&self) -> Option<&EditBaselines> {
+        match &self.source {
+            Source::Local(baselines) => Some(baselines),
+            Source::Git(_) | Source::Starting(..) => None,
+        }
+    }
+
     /// Whether the view marks edit and write calls only (no git repository).
     #[must_use]
     pub fn is_local(&self) -> bool {

@@ -22,31 +22,22 @@ pub fn todo_tool(session: Option<&Session>) -> Result<Arc<TodoTool>> {
 /// entries are parsed (a resumed 64 MB branch of tool output costs what its few todo lines cost). A failed read gives an
 /// empty list.
 pub fn session_state(session: &Session) -> TodoState {
-    session_list(session).unwrap_or_default()
-}
-
-/// [`session_state`], `None` when the path holds no list of the engine's tool and no clear entry: nothing was ever written,
-/// or by another tool.
-pub fn session_list(session: &Session) -> Option<TodoState> {
-    let entries = session.path_named(&[TOOL_NAME], &[CLEAR_ENTRY], false).ok()?;
-    last_state(entries)
+    session
+        .path_named(&[TOOL_NAME], &[CLEAR_ENTRY], false)
+        .map_or_else(|_| TodoState::default(), branch_state)
 }
 
 /// The list at the end of `entries` (a session's active path, in order): the `state` of the last `todo` tool result,
 /// and a `/todo clear` entry empties it. Node's `stateFromBranch`.
 pub fn branch_state(entries: impl IntoIterator<Item = Entry>) -> TodoState {
-    last_state(entries).unwrap_or_default()
-}
-
-fn last_state(entries: impl IntoIterator<Item = Entry>) -> Option<TodoState> {
-    let mut state = None;
+    let mut state = TodoState::default();
     for entry in entries {
         match entry {
-            Entry::Custom(c) if c.custom_type == CLEAR_ENTRY => state = Some(TodoState::default()),
+            Entry::Custom(c) if c.custom_type == CLEAR_ENTRY => state = TodoState::default(),
             Entry::Message(m) => match m.message {
                 Message::ToolResult(r) if r.tool_name == TOOL_NAME => {
                     if let Some(s) = r.details.as_ref().and_then(TodoState::from_details) {
-                        state = Some(s);
+                        state = s;
                     }
                 }
                 _ => {}

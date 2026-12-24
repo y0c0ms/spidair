@@ -199,7 +199,11 @@ impl GitView {
         let Some(node) = shown.get(index).and_then(|&at| self.graph.get(at)) else {
             return false;
         };
+        let Some(repo) = self.status.as_ref().map(|status| status.repo.clone()) else {
+            return false;
+        };
         self.request = Some(ViewRequest::OpenCommit {
+            repo,
             hash: node.commit.hash.clone(),
             subject: node.commit.subject.clone(),
         });

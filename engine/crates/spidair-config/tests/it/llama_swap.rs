@@ -128,20 +128,3 @@ async fn no_saved_entry_registers_nothing() {
     );
     assert_eq!(ids(&config), Vec::<String>::new());
 }
-
-/// The start lists the saved models at once and asks the server later.
-#[test]
-fn the_saved_entry_is_registered_without_asking_the_server() {
-    let dir = Dir::new();
-    let file = dir.write_saved("http://127.0.0.1:1", &["qwen3-8b", "inkling-2-mini"]);
-    let mut config = dir.config();
-    config.register_llama_swap(&file).unwrap();
-    assert_eq!(ids(&config), ["qwen3-8b", "inkling-2-mini"]);
-    let model = config.resolve(Some("llama-swap/qwen3-8b")).unwrap().model;
-    assert_eq!(model.base_url, "http://127.0.0.1:1/v1");
-
-    std::fs::write(&file, "not json").unwrap();
-    let mut config = dir.config();
-    assert!(config.register_llama_swap(&file).is_err(), "a broken file is reported");
-    assert_eq!(ids(&config), Vec::<String>::new());
-}

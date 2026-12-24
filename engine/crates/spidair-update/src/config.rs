@@ -263,29 +263,4 @@ mod tests {
         let config = UpdateConfig::new("http://h:1/", "o/r", None);
         assert_eq!(config.releases_url(), "http://h:1/api/v1/repos/o/r/releases?limit=50");
     }
-
-    /// The environment belongs to the whole process, so each case is this test again in a process of its own.
-    #[test]
-    fn a_token_in_the_environment_replaces_the_saved_one_and_a_blank_one_does_not() {
-        const EXPECTED: &str = "SPIDAIR_TEST_EXPECTED_TOKEN";
-        if let Ok(expected) = std::env::var(EXPECTED) {
-            let config = UpdateConfig::from_process(&json!({"token": "saved"}));
-            assert_eq!(config.token(), Some(expected.as_str()));
-            return;
-        }
-        for (set, expected) in [("fresh", "fresh"), (" ", "saved")] {
-            let name = "config::tests::a_token_in_the_environment_replaces_the_saved_one_and_a_blank_one_does_not";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .env(TOKEN_VAR, set)
-                .env(EXPECTED, expected)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{set:?}: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-    }
 }

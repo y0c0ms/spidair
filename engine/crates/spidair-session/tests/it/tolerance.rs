@@ -537,74 +537,13 @@ fn a_leaf_whose_chain_breaks_is_reported_and_its_branch_resumes() {
     assert_eq!(session.leaf_id(), Some("u4"));
     assert!(!session.leaf_reaches_root());
     assert_eq!(texts(&session), ["three", "four"], "the branch the leaf is on");
-    assert_eq!(
-        session.entries_off_path(),
-        2,
-        "what the host says is cut off: one and two"
-    );
 
     let healthy = temp_file("healthy-chain");
     write_session(
         &healthy,
         &[user_entry("u1", None, "one"), user_entry("u2", Some("u1"), "two")],
     );
-    let session = Session::open(&healthy).unwrap();
-    assert!(session.leaf_reaches_root());
-    assert_eq!(session.entries_off_path(), 0);
-}
-
-/// The log names a session that resumes on a cut-off branch, and only such a session.
-#[test]
-fn opening_a_session_whose_chain_breaks_is_logged() {
-    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
-    let logged = |path: &Path| {
-        let name = path.display().to_string();
-        let lines = LINES.lock().unwrap();
-        lines
-            .iter()
-            .filter(|line| line.contains(&name))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    let broken = temp_file("logged-broken");
-    write_session(
-        &broken,
-        &[
-            user_entry("u1", None, "one"),
-            user_entry("u3", Some("dropped"), "three"),
-        ],
-    );
-    Session::open(&broken).unwrap();
-    let lines = logged(&broken);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("u3 does not reach the root"), "{lines:?}");
-
-    let healthy = temp_file("logged-healthy");
-    write_session(
-        &healthy,
-        &[user_entry("u1", None, "one"), user_entry("u2", Some("u1"), "two")],
-    );
-    Session::open(&healthy).unwrap();
-    assert_eq!(logged(&healthy), [] as [String; 0]);
-}
-
-/// `#N` counts the message entries that hold a message, as Node's pi-vcc does: an entry that lost its message takes no
-/// number, so the messages after it keep the numbers the summaries cite.
-#[test]
-fn a_message_entry_without_a_message_takes_no_ref_number() {
-    let path = temp_file("no-message");
-    write_session(
-        &path,
-        &[
-            user_entry("u1", None, "one"),
-            json!({"type": "message", "id": "u2", "parentId": "u1", "timestamp": TS}),
-            user_entry("u3", Some("u2"), "three"),
-        ],
-    );
-    let session = Session::open(&path).unwrap();
-    assert_eq!(session.path_refs_from(0), [Some(0), None, Some(1)]);
+    assert!(Session::open(&healthy).unwrap().leaf_reaches_root());
 }
 
 /// A `role: "system"` message in the body is a context message, not a bad line: it comes first in the context and

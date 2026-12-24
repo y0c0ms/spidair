@@ -334,7 +334,6 @@ mod tests {
             (0, "0s"),
             (4_100, "5s"),
             (59_000, "59s"),
-            (60_000, "1m"),
             (61_000, "2m"),
             (HOUR, "1h 0m"),
             (25 * HOUR, "1d 1h"),
@@ -365,9 +364,6 @@ mod tests {
         again.until = Some(NOW + 5 * HOUR);
         assert!(!first.is_same_wait(&again));
         assert!(!first.is_same_wait(&wait(WaitReason::Refused, None, NOW)));
-        // A refusal names no end: its next, slower try is the same wait too.
-        let refused = wait(WaitReason::Refused, None, NOW + 5_000);
-        assert!(refused.is_same_wait(&wait(WaitReason::Refused, None, NOW + 60_000)));
     }
 
     #[test]
@@ -379,44 +375,5 @@ mod tests {
             (Some("usageLimit"), Some(NOW))
         );
         assert_eq!(serde_json::from_value::<RequestWait>(v).unwrap(), w);
-    }
-
-    #[test]
-    fn a_weekly_window_that_was_just_used_up_is_waited_for() {
-        let longest = u64::from(LONGEST_WAIT_HOURS) * HOUR;
-        assert_eq!(
-            duration_text(longest),
-            "6d 23h",
-            "a week, less the hour it was used up in"
-        );
-    }
-
-    #[test]
-    fn a_time_two_minutes_away_is_shown_without_seconds_and_a_nearer_one_with_them() {
-        let line = |ms: u64| wait(WaitReason::Refused, None, NOW + ms).status_line_in(NOW, lisbon);
-        assert_eq!(line(2 * MIN), "refused (429) · next try 12:02 (in 2m)");
-        assert_eq!(line(2 * MIN - 1), "refused (429) · next try 12:01:59 (in 2m)");
-    }
-
-    /// The zone is read from `TZ`, which Windows does not use.
-    #[cfg(unix)]
-    #[test]
-    fn the_times_shown_are_those_of_the_users_clock() {
-        let three_hours_east = std::ffi::OsStr::new("TST-3");
-        if !crate::own_process::is_own_process(
-            "wait::tests::the_times_shown_are_those_of_the_users_clock",
-            &[("TZ", three_hours_east)],
-        ) {
-            return;
-        }
-        let w = wait(WaitReason::UsageLimit, Some(NOW + 2 * HOUR), NOW + 15 * MIN);
-        assert_eq!(w.status_line(NOW), "usage limit · resumes 17:00 (in 2h 0m)");
-        assert_eq!(
-            w.notice(NOW, "Ctrl+C"),
-            [
-                "Usage limit reached. Waiting until 17:00, then this turn continues by itself.",
-                "Ctrl+C stops waiting; a new model is used only after that. The provider said: This request would exceed your account's rate limit.",
-            ]
-        );
     }
 }

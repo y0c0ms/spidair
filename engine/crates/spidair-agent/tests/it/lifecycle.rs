@@ -220,20 +220,6 @@ async fn refused_prompt_starts_no_run() {
     assert_eq!(*log.lock().unwrap(), ["a prompt forbidden"]);
 }
 
-/// The editor is empty after a prompt was sent: the user has to be told why nothing happens.
-#[tokio::test]
-async fn a_refused_prompt_is_shown_to_the_user_with_the_hooks_reason() {
-    let mock = Mock::new(Vec::new());
-    let shown: Log = Arc::default();
-    let sink = Arc::clone(&shown);
-    let mut cfg = AgentConfig::new(mock.clone(), crate::common::model());
-    cfg.lifecycle_hooks = vec![recorder("a", &Log::default(), true, None)];
-    cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
-    let agent = Agent::new(cfg);
-    agent.prompt(UserMessage::new("forbidden")).await;
-    assert_eq!(*shown.lock().unwrap(), ["prompt refused by a hook: no prompts today"]);
-}
-
 #[tokio::test]
 async fn before_turn_error_ends_the_run_as_an_error_response() {
     let log: Log = Arc::default();

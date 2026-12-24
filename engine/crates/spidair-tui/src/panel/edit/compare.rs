@@ -8,7 +8,7 @@
 //!
 //! The compare is read on a thread like every read of the pane, and its reply carries the job id it was asked under.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
@@ -62,6 +62,8 @@ impl Line {
 /// The compare view's state: the two branch names, the read (`None` while it runs) and the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct State {
+    /// The repository both branches are in: the one the Git tab showed, which may not be the session's.
+    pub(super) repo: PathBuf,
     /// The branch the view is about.
     pub(super) branch: String,
     /// The checked-out branch it is compared with.
@@ -108,6 +110,7 @@ impl State {
                     Side::Behind => compare.behind.get(index),
                 }?;
                 Some(Open::Commit {
+                    repo: self.repo.clone(),
                     hash: commit.hash.clone(),
                     subject: commit.subject.clone(),
                 })
@@ -126,6 +129,8 @@ impl State {
 pub(crate) enum Open {
     /// A commit's diff (`git show`).
     Commit {
+        /// The repository the commit is in.
+        repo: PathBuf,
         /// The abbreviated hash.
         hash: String,
         /// The subject, for the tab's title.
@@ -143,11 +148,12 @@ pub(crate) enum Open {
 impl EditView {
     /// Opens the compare view of `branch` with `current` under `key` (its tab's path): the view takes the keys, the
     /// compare is read on a thread, and nothing reads `key` from disk.
-    pub(crate) fn open_compare_view(&mut self, key: PathBuf, branch: String, current: String) {
+    pub(crate) fn open_compare_view(&mut self, key: PathBuf, repo: PathBuf, branch: String, current: String) {
         self.job = self.job.wrapping_add(1);
         self.open_tab(key, Mode::Compare);
         self.title_override = Some(format!("compare {branch} with {current}"));
         self.compare = Some(State {
+            repo,
             branch,
             current,
             read: None,
@@ -159,11 +165,11 @@ impl EditView {
     }
 
     /// Opens a commit's diff under `key` (its tab's path), in [`Mode::Patch`].
-    pub(crate) fn open_patch_view(&mut self, key: PathBuf, hash: &str, subject: &str) {
+    pub(crate) fn open_patch_view(&mut self, key: PathBuf, repo: PathBuf, hash: &str, subject: &str) {
         self.job = self.job.wrapping_add(1);
         self.open_tab(key, Mode::Patch);
         self.title_override = Some(format!("commit {hash} {subject}"));
-        self.start_patch(hash.to_owned());
+        self.start_patch(repo, hash.to_owned());
     }
 
     /// The shared part of the two read-only tabs: shown, focused on Nav, the file state cleared, the mode set.
@@ -184,11 +190,7 @@ impl EditView {
         let Some(state) = self.compare.as_ref() else {
             return;
         };
-        let (branch, current) = (state.branch.clone(), state.current.clone());
-        let Some(repo) = self.repo.clone() else {
-            self.set_compare_read(Err("no repository to compare in".to_owned()));
-            return;
-        };
+        let (repo, branch, current) = (state.repo.clone(), state.branch.clone(), state.current.clone());
         let (id, jobs) = (self.job, self.tx.clone());
         let _ = std::thread::Builder::new()
             .name("edit-compare".to_owned())
@@ -207,10 +209,7 @@ impl EditView {
     }
 
     /// Starts a commit's diff on a thread: `git show` of the commit, drawn as the diff rows of [`Mode::Patch`].
-    fn start_patch(&mut self, hash: String) {
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
+    fn start_patch(&mut self, repo: PathBuf, hash: String) {
         let (id, jobs) = (self.job, self.tx.clone());
         let _ = std::thread::Builder::new()
             .name("edit-patch".to_owned())
@@ -222,9 +221,10 @@ impl EditView {
                     "--format=commit %H%nAuthor: %an%nDate: %ad%n%n%s%n%b",
                     hash.as_str(),
                 ];
-                let lines: Vec<String> = status::git(&repo, &args, status::TIMEOUT)
-                    .map(|text| text.lines().map(str::to_owned).collect())
-                    .unwrap_or_default();
+                let lines: Vec<String> = status::git(&repo, &args, status::TIMEOUT).map_or_else(
+                    |error| vec![format!("could not read the commit: {error}")],
+                    |text| text.lines().map(str::to_owned).collect(),
+                );
                 let _ = jobs.send(Reply::Diffed {
                     id,
                     rows: diff_rows(lines),
@@ -304,17 +304,23 @@ impl EditView {
 
     /// Runs a branch write on a thread of its own; its reply lands in [`Reply::Wrote`] and refreshes the compare.
     fn run_compare_write(&mut self, write: act::Act) {
-        let Some(repo) = self.repo.clone() else {
+        let Some(state) = &self.compare else {
             return;
         };
+        if self.writing {
+            self.notice = Some(("a write is still running".to_owned(), Level::Warning));
+            return;
+        }
+        let (repo, current) = (state.repo.clone(), state.current.clone());
         let (id, jobs) = (self.job, self.tx.clone());
-        let _ = std::thread::Builder::new()
+        self.writing = std::thread::Builder::new()
             .name("edit-write".to_owned())
             .spawn(move || {
                 let verb = write.name();
-                let result = act::run(&repo, &write);
+                let result = write_on(&repo, &current, &write);
                 let _ = jobs.send(Reply::Wrote { id, verb, result });
-            });
+            })
+            .is_ok();
     }
 
     /// The keys of the read-only tabs in Nav: the compare view's cursor, the commit's scroll. Nothing else reaches the
@@ -390,6 +396,17 @@ impl EditView {
             draw_line(lines[index], compare, line_rect, buf, theme, selected);
         }
     }
+}
+
+/// Runs `write` while `current`, the branch its question named, is still checked out: the agent may have switched
+/// since the view opened, and the write would then go into another branch.
+fn write_on(repo: &Path, current: &str, write: &act::Act) -> Result<String, String> {
+    let head = status::git(repo, &["rev-parse", "--abbrev-ref", "HEAD"], status::TIMEOUT)?;
+    let head = head.trim();
+    if head != current {
+        return Err(format!("the branch is now {head}: nothing was done"));
+    }
+    act::run(repo, write)
 }
 
 /// Draws one row of the compare view.

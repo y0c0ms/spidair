@@ -34,9 +34,6 @@ pub struct CompactInput<'a> {
     pub dropped: &'a [Source<'a>],
     /// Summary of the previous compaction, if any.
     pub previous_summary: Option<&'a str>,
-    /// The session's todo list as it is now, one line per item; `Some("")` for a list that was emptied. `None` when the
-    /// session has none of the engine's own: it is then read from the dropped calls (sessions of older tools).
-    pub todo: Option<&'a str>,
 }
 
 /// Target size of a summary in tokens (hard cap).
@@ -45,29 +42,16 @@ pub const SUMMARY_MAX_TOKENS: usize = 8000;
 /// Tokens (estimated) of the recent tail a compaction keeps verbatim.
 pub const TAIL_TOKENS: usize = 22_000;
 
-/// The largest tail (estimated) a cut keeps to start at a user message: 2.5 times [`TAIL_TOKENS`], as pi-vcc's cut. Past it
-/// the cut goes by the budget, inside the turn.
-const USER_TAIL_TOKENS: usize = TAIL_TOKENS / 2 * 5;
-
 /// Builds the summary text for `input` (no model call). Never panics on malformed messages.
 pub fn compact(input: &CompactInput<'_>) -> String {
-    let mut fresh = extract::sections(&normalize::items(input.dropped));
-    let mut prev = input.previous_summary.map(merge::parse).unwrap_or_default();
-    if let Some(todo) = input.todo {
-        // The tool answers a call with a receipt ("Set 8 todos."), so the calls do not tell the list.
-        fresh.todo = todo
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_owned)
-            .collect();
-        prev.todo.clear();
-    }
+    let fresh = extract::sections(&normalize::items(input.dropped));
+    let prev = input.previous_summary.map(merge::parse).unwrap_or_default();
     merge::summary(prev, fresh)
 }
 
 /// Index of the first entry to keep: the kept tail holds at least [`TAIL_TOKENS`] (estimated) and starts at a
 /// user message, or at an assistant message when no user message qualifies (a run with one prompt and a long tool
-/// loop, or a last prompt so far back that its tail is over [`USER_TAIL_TOKENS`]). A cut keeps each tool result with its call, since a result follows the call that asked for it. 0 when there
+/// loop). A cut keeps each tool result with its call, since a result follows the call that asked for it. 0 when there
 /// is nothing to drop.
 pub fn cut_index(entries: &[Source<'_>]) -> usize {
     let mut tail = 0;
@@ -80,32 +64,27 @@ pub fn cut_index(entries: &[Source<'_>]) -> usize {
     0
 }
 
-/// The newest user message at or before `at` whose tail is within [`USER_TAIL_TOKENS`], else the newest assistant message,
-/// that drops something. The context starts with the summaries of earlier compactions (and the system message a Pi
-/// compaction carries); a cut at or before the first message after them drops only those (0 when no later cut exists).
+/// The newest user message, else the newest assistant message, at or before `at`, that drops something. The context
+/// starts with the summaries of earlier compactions; a cut at or before the first message after them drops only those
+/// summaries (0 when no later cut exists).
 fn cut_at_or_before(entries: &[Source<'_>], at: usize) -> usize {
-    use spidair_types::Message;
-    let head = entries
+    let summaries = entries
         .iter()
-        .take_while(|e| matches!(e.message, Message::CompactionSummary(_) | Message::System(_)))
+        .take_while(|e| matches!(e.message, spidair_types::Message::CompactionSummary(_)))
         .count();
-    if at <= head {
+    if at <= summaries {
         return 0;
     }
-    // A cut at `c` drops `entries[..c]`: the first droppable cut is `head + 1`.
-    let window = &entries[head + 1..=at];
-    let newest = |is_cut: fn(&Message) -> bool| window.iter().rposition(|e| is_cut(e.message)).map(|r| head + 1 + r);
-    let user = newest(|m| matches!(m, Message::User(_)));
-    let assistant = newest(|m| matches!(m, Message::Assistant(_)));
-    let tail = |cut: usize| -> usize {
-        entries[cut..]
+    // A cut at `c` drops `entries[..c]`: the first droppable cut is `summaries + 1`.
+    let window = &entries[summaries + 1..=at];
+    let newest = |is_cut: fn(&spidair_types::Message) -> bool| {
+        window
             .iter()
-            .map(|e| normalize::message_tokens(e.message))
-            .sum()
+            .rposition(|e| is_cut(e.message))
+            .map(|r| summaries + 1 + r)
     };
-    user.filter(|&cut| tail(cut) <= USER_TAIL_TOKENS)
-        .or(assistant)
-        .or(user)
+    newest(|m| matches!(m, spidair_types::Message::User(_)))
+        .or_else(|| newest(|m| matches!(m, spidair_types::Message::Assistant(_))))
         .unwrap_or(0)
 }
 
@@ -128,38 +107,6 @@ mod tests {
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
         assert_eq!(compact(&CompactInput::default()), "");
-    }
-
-    #[test]
-    fn the_todo_list_of_the_session_is_the_summarys() {
-        let calls = [
-            user("go"),
-            call(
-                "t",
-                "todo",
-                json!({"action": "set", "items": [{"text": "wire the cache"}]}),
-            ),
-            result("t", "Set 1 todos.\n0/1 done.", None),
-        ];
-        let dropped = sources(&calls, 0);
-        let summary = |todo, previous_summary| {
-            compact(&CompactInput {
-                dropped: &dropped,
-                previous_summary,
-                todo,
-            })
-        };
-        let first = summary(Some("[ ] #1 wire the cache\n[x] #2 read the plan"), None);
-        assert!(
-            first.contains("[ ] #1 wire the cache") && first.contains("[x] #2 read the plan"),
-            "{first}"
-        );
-        assert!(!first.contains("Set 1 todos"), "{first}");
-        let emptied = summary(Some(""), Some(&first));
-        assert!(
-            !emptied.contains("wire the cache") && !emptied.contains("[Todo]"),
-            "{emptied}"
-        );
     }
 
     /// One chunk of a session: `users` plain user turns, each with a reply, a read, an edit and a test run.
@@ -201,7 +148,6 @@ mod tests {
             summary = compact(&CompactInput {
                 dropped: &src,
                 previous_summary: (round > 0).then_some(&summary),
-                todo: None,
             });
             msgs = chunk(100 * (round + 1), 20);
         }
@@ -216,7 +162,6 @@ mod tests {
         let again = compact(&CompactInput {
             dropped: &[],
             previous_summary: Some(&summary),
-            todo: None,
         });
         assert_eq!(again, summary);
     }
@@ -234,7 +179,6 @@ mod tests {
         let summary = compact(&CompactInput {
             dropped: &src,
             previous_summary: Some(&foreign),
-            todo: None,
         });
         let tokens = estimate_tokens(&summary);
         assert!((6000..=SUMMARY_MAX_TOKENS).contains(&tokens), "{tokens}");
@@ -300,65 +244,5 @@ mod tests {
             result("2", &big, None),
         ];
         assert_eq!(cut_index(&sources(&msgs, 0)), 2);
-    }
-
-    #[test]
-    fn cut_index_leaves_a_far_back_prompt_and_cuts_by_the_budget() {
-        // Two short turns, then one prompt whose tool loop fills the context. Cutting at that prompt drops the short turn
-        // and keeps the whole loop, so an overflow compacted that way overflows again.
-        let mut msgs = vec![user("hi"), said("hello"), user("do the big job")];
-        for i in 0..100 {
-            msgs.push(call(&i.to_string(), "read", json!({"path": "a"})));
-            msgs.push(result(&i.to_string(), &"x".repeat(8000), None));
-        }
-        let cut = cut_index(&sources(&msgs, 0));
-        let kept: usize = msgs[cut..].iter().map(normalize::message_tokens).sum();
-        assert!(matches!(msgs[cut], Message::Assistant(_)), "cut at {cut}");
-        assert!((TAIL_TOKENS..=USER_TAIL_TOKENS).contains(&kept), "kept {kept} tokens");
-        // A prompt whose tail is within the limit is still where the cut goes: 20 results of 2,000 tokens.
-        assert_eq!(cut_index(&sources(&msgs[..43], 0)), 2);
-    }
-
-    #[test]
-    fn cut_index_counts_images() {
-        // Screenshots with a word of text each: 1,200 tokens an image, so 100 of them are far over the tail.
-        let shot = |i: usize| -> Message {
-            serde_json::from_value(json!({"role": "user", "timestamp": 1, "content": [
-                {"type": "text", "text": format!("shot {i}")},
-                {"type": "image", "data": "AAAA", "mimeType": "image/png"}]}))
-            .expect("user message")
-        };
-        let msgs: Vec<Message> = (0..100).flat_map(|i| [shot(i), said("ok")]).collect();
-        let cut = cut_index(&sources(&msgs, 0));
-        assert!((160..200).contains(&cut), "cut at {cut} of 200");
-        // The same in a tool result (the read tool returns a picture as an image block).
-        let read = |i: usize| -> Message {
-            serde_json::from_value(
-                json!({"role": "toolResult", "toolCallId": i.to_string(), "toolName": "read",
-                "isError": false, "timestamp": 1,
-                "content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]}),
-            )
-            .expect("tool result")
-        };
-        let msgs: Vec<Message> = (0..100)
-            .flat_map(|i| [call(&i.to_string(), "read", json!({"path": "a.png"})), read(i)])
-            .collect();
-        assert!(cut_index(&sources(&msgs, 0)) > 0);
-    }
-
-    #[test]
-    fn cut_index_never_drops_only_a_system_message_and_a_summary() {
-        // A Pi compaction carries the session's system message: the context starts with it, then the summary.
-        let big = "x".repeat(60_000);
-        let msgs = [
-            Message::System(spidair_types::SystemMessage::default()),
-            Message::CompactionSummary(spidair_types::CompactionSummaryMessage::default()),
-            user("go"),
-            call("1", "read", json!({"path": "a"})),
-            result("1", &big, None),
-            call("2", "read", json!({"path": "b"})),
-            result("2", &big, None),
-        ];
-        assert_eq!(cut_index(&sources(&msgs, 0)), 3);
     }
 }

@@ -11,7 +11,6 @@ use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed
 use spidair_agent::{CompactOutcome, Compaction, context_tokens};
 use spidair_compact::{CompactInput, Source};
 use spidair_session::{Entry, NewCompaction, Session};
-use spidair_todo::{TodoItem, TodoState, TodoStatus};
 use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result, log_line};
 
 use crate::compact_headless;
@@ -107,26 +106,14 @@ impl Policy {
         previous: Option<&str>,
     ) -> Result<String> {
         Ok(match self {
-            Policy::Vcc => {
-                let todo = crate::todo::session_list(session).map(|list| todo_lines(&list));
-                spidair_compact::compact(&CompactInput {
-                    dropped,
-                    previous_summary: previous,
-                    todo: todo.as_deref(),
-                })
-            }
+            Policy::Vcc => spidair_compact::compact(&CompactInput {
+                dropped,
+                previous_summary: previous,
+            }),
             // The guard's notes and todo list read the whole path before the cut.
             Policy::Headless => compact_headless::summary(&session.path_entries()?, first_kept, dropped, previous),
         })
     }
-}
-
-/// The todo list for a summary, a line per item, the open ones first: a long list is cut at its end. Empty for no items.
-fn todo_lines(list: &TodoState) -> String {
-    let (open, done): (Vec<&TodoItem>, Vec<&TodoItem>) =
-        list.items.iter().partition(|item| item.status != TodoStatus::Done);
-    let lines: Vec<String> = open.into_iter().chain(done).map(TodoItem::line).collect();
-    lines.join("\n")
 }
 
 /// Compacts `messages` (the agent's context) into one persisted compaction entry of `session`, with the interactive
@@ -602,51 +589,6 @@ pub(crate) mod tests {
         );
         let context = session.build_context().expect("context").messages;
         assert_every_result_has_its_call(&context, round);
-    }
-
-    /// One call of the real todo tool, and its result, as a run saves them.
-    async fn todo_call(session: &mut Session, tool: &dyn Tool, args: Value) {
-        let call = ToolCall::new("todo", spidair_todo::TOOL_NAME, args.clone());
-        session
-            .append_message(assistant(vec![ContentBlock::ToolCall(call)]))
-            .expect("append");
-        let Ok(ToolOutcome::Done(out)) = tool.execute("todo".into(), args, ToolContext::default()).await else {
-            panic!("the todo tool answers at once");
-        };
-        session
-            .append_message(Message::ToolResult(out.into_message("todo", spidair_todo::TOOL_NAME)))
-            .expect("append");
-    }
-
-    /// Every one of the 28 summaries the engine had written held the tool's receipt ("0/8 done") in place of the list.
-    #[tokio::test]
-    async fn a_summary_holds_the_todo_list_and_not_the_tools_receipt() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
-        let tool = crate::todo::todo_tool(None).expect("tool");
-        let calls = [
-            json!({"action": "set", "items": [{"text": "wire the cache"}, {"text": "tune the pool"}, {"text": "write the record"}]}),
-            json!({"action": "update", "id": 1, "status": "done"}),
-        ];
-        for args in calls {
-            todo_call(&mut session, tool.as_ref(), args).await;
-        }
-        tool_turns(&mut session, 0, 12);
-        let messages = session.build_context().expect("context").messages;
-        let summary = compact_session(&mut session, &messages).expect("compact").summary;
-        for text in ["wire the cache", "tune the pool", "write the record"] {
-            assert!(summary.contains(text), "{text} is lost:\n{summary}");
-        }
-        assert!(!summary.contains("/3 done"), "{summary}");
-
-        session.append_custom(crate::todo::CLEAR_ENTRY, None).expect("clear");
-        tool_turns(&mut session, 12, 12);
-        let messages = session.build_context().expect("context").messages;
-        let summary = compact_session(&mut session, &messages).expect("compact").summary;
-        assert!(
-            !summary.contains("tune the pool"),
-            "a cleared list is not carried on:\n{summary}"
-        );
     }
 
     #[test]

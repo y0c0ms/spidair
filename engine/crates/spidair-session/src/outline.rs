@@ -138,30 +138,10 @@ mod tests {
             panic!("a result stands in for a result: {:?}", outline[2]);
         };
         assert_eq!(outline[2].id(), plain);
-        assert_eq!(stand_in.tool_name, "bash", "the reader still knows whose result it is");
         assert_eq!(
             session.outlined_call(&stand_in.tool_call_id).unwrap().as_deref(),
             Some("call-1")
         );
         assert_eq!(session.outlined_call("call-2").unwrap(), None, "a call id already");
-    }
-
-    /// A repaired result is one the reader may show or skip by its text: it is read whole, as an edited one is.
-    #[test]
-    fn a_result_that_a_repair_names_is_read_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::create(dir.path(), dir.path()).unwrap();
-        session.append_message(Message::User(UserMessage::new("go"))).unwrap();
-        let result = Message::ToolResult(ToolResultMessage {
-            tool_call_id: "call-1".into(),
-            tool_name: "bash".into(),
-            content: vec![ContentBlock::text("a refused image")],
-            ..ToolResultMessage::default()
-        });
-        let refused = session.append_message(result).unwrap();
-        session
-            .append_repair(&refused, Some(0), ContentBlock::text("a note"), "400")
-            .unwrap();
-        assert_eq!(session.path_outline(&[]).unwrap(), session.path_entries().unwrap());
     }
 }

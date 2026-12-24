@@ -53,6 +53,9 @@ mod settings_tests;
 mod side;
 mod slash;
 mod term;
+mod unsaved;
+#[cfg(test)]
+mod unsaved_tests;
 pub mod view_names;
 #[cfg(test)]
 mod view_names_tests;

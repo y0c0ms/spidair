@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Mock, call, calls, model, result_of, result_text, text};
 use serde_json::{Value, json};
-use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction, LAZY_TOOLS_TYPE, declares_mid_conversation};
+use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction, LAZY_TOOLS_TYPE};
 use spidair_lazy::{Bundle, Registry};
 use spidair_types::{
     BoxFuture, CancelToken, Message, Model, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
@@ -193,16 +193,6 @@ async fn one_mid_conversation_flag_alone_keeps_the_dispatcher_mode() {
             "{compat}: a model needs both flags to declare loaded tools at once"
         );
     }
-}
-
-/// A resumed session's tool changes are read from its file only for such a model (the host asks this).
-#[test]
-fn only_a_model_with_both_flags_on_the_anthropic_api_declares_tools_mid_conversation() {
-    assert!(declares_mid_conversation(&native_model()));
-    assert!(!declares_mid_conversation(&model()));
-    let mut other_api = native_model();
-    other_api.api = "openai-completions".into();
-    assert!(!declares_mid_conversation(&other_api));
 }
 
 #[tokio::test]

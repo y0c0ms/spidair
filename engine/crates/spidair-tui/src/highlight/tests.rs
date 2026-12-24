@@ -366,3 +366,19 @@ fn the_threshold_is_pinned_and_one_byte_over_it_is_plain() {
     assert!(syntax.rows(0, 6, 1).is_none(), "with no colours at all");
     assert_eq!(Plain::Large.note(), Some(LARGE_NOTE));
 }
+
+/// A comment or a fenced block that runs past the window's last row (a panic before: the paint ran off the end).
+#[test]
+fn a_block_that_runs_past_the_window_is_coloured_inside_it() {
+    for (language, doc) in [
+        ("rs", "/* a\nb\nc\n*/\nfn f() {}\n"),
+        ("md", "```\nb\nc\n```\ntext\n"),
+        ("py", "\"\"\"a\nb\nc\n\"\"\"\n"),
+    ] {
+        let syntax = Syntax::new(Some(language), doc);
+        let end = doc.match_indices('\n').nth(1).map_or(0, |(at, _)| at + 1);
+        let rows = syntax.rows(0, end, 2).expect("coloured");
+        assert_eq!(rows.len(), 2, "{language}");
+        assert!(rows[1][0].style.fg.is_some(), "{language}: the block is coloured");
+    }
+}

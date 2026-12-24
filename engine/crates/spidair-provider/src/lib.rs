@@ -380,58 +380,6 @@ mod tests {
         assert_eq!(format!("{token:?}"), "BearerToken(..)");
     }
 
-    /// A reasoning model of `api` with the `compat` switches of its catalogue entry.
-    fn model_of(api: &str, compat: serde_json::Value) -> Model {
-        Model {
-            id: "m".into(),
-            api: api.into(),
-            provider: "p".into(),
-            reasoning: true,
-            compat: Some(compat),
-            ..Model::default()
-        }
-    }
-
-    #[test]
-    fn thinking_off_changes_the_request_of_a_reasoning_model_unless_an_external_program_serves_it() {
-        let none = serde_json::json!({});
-        assert!(off_changes_the_request(&model_of("anthropic-messages", none.clone())));
-        assert!(!off_changes_the_request(&model_of(
-            external::EXTERNAL_API,
-            none.clone()
-        )));
-        let plain = Model {
-            reasoning: false,
-            ..model_of("anthropic-messages", none)
-        };
-        assert!(
-            !off_changes_the_request(&plain),
-            "a model without reasoning has no such parameter"
-        );
-    }
-
-    #[test]
-    fn a_level_change_keeps_the_cache_only_where_the_catalogue_says_so() {
-        let keeps = |compat| keeps_cache_on_level_change(&model_of("openai-completions", compat));
-        assert!(keeps(serde_json::json!({"levelChangeKeepsCache": true})));
-        assert!(!keeps(serde_json::json!({"levelChangeKeepsCache": false})));
-        assert!(!keeps(serde_json::json!({})), "an unmeasured model asks first");
-    }
-
-    #[test]
-    fn the_recorded_request_settings_read_the_same_in_every_build() {
-        // The string is in session files: another one for the same request asks the user about a cache bust at resume.
-        let compat = serde_json::json!({"supportsMidConvoEffort": true});
-        let native = model_of("anthropic-messages", compat);
-        assert_eq!(
-            request_settings(&native, "", &[]).as_deref(),
-            Some("mid-convo-effort-1/e3b0c44298fc1c14/4f53cda18c2baa0c"),
-            "the version, then the start of the SHA-256 of the prompt and of the tools"
-        );
-        let plain = model_of("anthropic-messages", serde_json::json!({}));
-        assert_eq!(request_settings(&plain, "", &[]), None);
-    }
-
     #[test]
     fn the_fuzz_decoder_counts_the_events_it_accepts() {
         let chunks: [&[u8]; 2] = [b"data: [DONE]\n\n", b"data: [DONE]\n\n"];

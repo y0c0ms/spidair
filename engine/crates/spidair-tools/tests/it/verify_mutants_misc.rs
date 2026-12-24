@@ -159,19 +159,3 @@ async fn find_ignore_rules_above_a_repo_stop_at_its_root() {
     let (text, _) = run(&FindTool, &outer.path().join("plain"), json!({"pattern": "?.*"})).await;
     assert_eq!(text, "d.txt");
 }
-
-/// A model calls a tool by the arguments its definition declares.
-#[test]
-fn find_and_ls_say_what_they_do_and_which_arguments_they_take() {
-    let arguments = |parameters: &Value| -> Vec<String> {
-        let mut names: Vec<String> = parameters["properties"].as_object().unwrap().keys().cloned().collect();
-        names.sort();
-        names
-    };
-    let find = FindTool.definition();
-    assert_eq!(arguments(&find.parameters), ["limit", "path", "pattern"]);
-    assert_eq!(find.parameters["required"], json!(["pattern"]));
-    let ls = LsTool.definition();
-    assert_eq!(arguments(&ls.parameters), ["limit", "path"]);
-    assert!(ls.description.contains("Includes dotfiles"), "{}", ls.description);
-}

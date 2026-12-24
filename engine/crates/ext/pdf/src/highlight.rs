@@ -14,8 +14,6 @@ use spidair_pdf::annot::{Annot, Shape};
 
 /// The most of a quote the agent gets, in characters; a longer one is cut with an ellipsis.
 pub const QUOTE_CHARS: usize = 300;
-/// The longest run of lines an old notes file is read with: more than a page has, and little enough for memory.
-const MAX_RUN_LINES: usize = 10_000;
 
 /// One highlight: the lines of page `page` (0-based) that `lines` names (0-based, ascending), the text they quote and an
 /// optional note. The lines are a run when the keyboard picked them, or any set the mouse's drag covered.
@@ -52,9 +50,7 @@ impl From<HighlightFile> for Highlight {
     fn from(file: HighlightFile) -> Self {
         let lines = match (file.lines, file.first, file.last) {
             (Some(lines), _, _) => lines,
-            (None, Some(first), Some(last)) => {
-                (first..=last.clamp(first, first.saturating_add(MAX_RUN_LINES - 1))).collect()
-            }
+            (None, Some(first), Some(last)) => (first..=last.max(first)).collect(),
             (None, _, _) => Vec::new(),
         };
         Self {
@@ -111,10 +107,9 @@ pub fn quote(lines: &[String], picked: &[usize]) -> String {
 }
 
 /// Finds `quote` in the page's `lines` again, as the (first, last) line indexes that hold it, `None` when it is not on the
-/// page. The comparison ignores case and the spacing between words; a quote that spans lines matches across them. A quote
-/// that is on the page more than once is the one nearest to the line `was`, where it started before.
+/// page. The comparison ignores case and the spacing between words; a quote that spans lines matches across them.
 #[must_use]
-pub fn reanchor(lines: &[String], quote: &str, was: usize) -> Option<(usize, usize)> {
+pub fn reanchor(lines: &[String], quote: &str) -> Option<(usize, usize)> {
     let needle = normalize(quote);
     if needle.is_empty() {
         return None;
@@ -126,13 +121,11 @@ pub fn reanchor(lines: &[String], quote: &str, was: usize) -> Option<(usize, usi
         joined.push_str(&normalize(line));
         joined.push(' ');
     }
-    let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
-    let (first, at) = joined
-        .match_indices(&needle)
-        .map(|(at, _)| (line_of(at), at))
-        .min_by_key(|(line, _)| line.abs_diff(was))?;
-    // The byte after the quote is still on its last line: each line ends with a space.
-    Some((first, line_of(at + needle.len())))
+    let at = joined.find(&needle)?;
+    let last_byte = at + needle.len() - 1;
+    let first = starts.partition_point(|&s| s <= at).saturating_sub(1);
+    let last = starts.partition_point(|&s| s <= last_byte).saturating_sub(1).max(first);
+    Some((first, last))
 }
 
 /// The text the agent gets for a highlight: `[thesis.pdf p2 p2.t14–t16 → main.tex:212–218] "quote"`. `source` is the
@@ -219,20 +212,10 @@ pub fn load(pdf: &Path) -> Result<Notes, String> {
     }
 }
 
-/// [`load`], with `None` for a PDF that has no sidecar.
-pub fn load_if_there(pdf: &Path) -> Result<Option<Notes>, String> {
-    if sidecar_path(pdf).exists() {
-        load(pdf).map(Some)
-    } else {
-        Ok(None)
-    }
-}
-
 /// Writes `notes` to the sidecar of `pdf` through a temporary file, so a reader never sees half of it.
 pub fn save(pdf: &Path, notes: &Notes) -> Result<(), String> {
     let path = sidecar_path(pdf);
-    // Without spaces: the file is written at every change, and indented it is four times as large.
-    let text = serde_json::to_string(notes).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
     let tmp = spidair_types::temp_beside(&path);
     fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|e| {
@@ -279,31 +262,13 @@ mod tests {
     #[test]
     fn a_quote_is_found_again_across_a_changed_line_break() {
         let before = lines(&["Energy per request falls", "with batching on every node."]);
-        assert_eq!(reanchor(&before, "falls with batching", 0), Some((0, 1)));
+        assert_eq!(reanchor(&before, "falls with batching"), Some((0, 1)));
         let moved = lines(&["Intro", "Energy per request", "falls with batching on every node."]);
         assert_eq!(
-            reanchor(&moved, "Energy per request falls with batching on every node.", 0),
+            reanchor(&moved, "Energy per request falls with batching on every node."),
             Some((1, 2))
         );
-        assert_eq!(reanchor(&moved, "a sentence that was removed", 0), None);
-    }
-
-    #[test]
-    fn a_quote_that_is_twice_on_the_page_is_found_where_it_was() {
-        let page = lines(&["Results", "of the run", "Results", "of the run", "Results"]);
-        assert_eq!(reanchor(&page, "Results", 2), Some((2, 2)));
-        assert_eq!(reanchor(&page, "Results", 4), Some((4, 4)));
-        assert_eq!(reanchor(&page, "Results of", 3), Some((2, 3)));
-        assert_eq!(reanchor(&page, "Results of", 0), Some((0, 1)));
-        assert_eq!(reanchor(&page, "Results", 9), Some((4, 4)), "the nearest");
-    }
-
-    #[test]
-    fn a_run_of_lines_in_a_notes_file_is_not_read_without_end() {
-        let hostile = r#"{"highlights":[{"page":0,"first":5,"last":18446744073709551615,"quote":"q"}]}"#;
-        let notes: Notes = serde_json::from_str(hostile).expect("reads");
-        assert_eq!(notes.highlights[0].lines.len(), MAX_RUN_LINES);
-        assert_eq!(notes.highlights[0].lines.first(), Some(&5));
+        assert_eq!(reanchor(&moved, "a sentence that was removed"), None);
     }
 
     #[test]

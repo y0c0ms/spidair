@@ -165,36 +165,3 @@ fn garbage_and_unknown_lines_another_handle_appended_are_counted_here() {
     assert_eq!(a.garbage_lines(), 2);
     assert_eq!(a.unknown_lines(), 1);
 }
-
-/// An import that is brought up to date replaces its copy: the next open reads the new conversation, also when an index of
-/// the old one was written.
-#[test]
-fn a_replaced_session_file_opens_with_the_new_conversation() {
-    let dir = crate::common::temp_dir().join("replace");
-    let mut old = Session::create(&dir, &dir).unwrap();
-    // Over the size from which an open writes an index beside the file.
-    old.append_message(Message::User(UserMessage::new("old ".repeat(300_000))))
-        .unwrap();
-    let path = old.path().to_path_buf();
-    drop(old);
-    drop(Session::open(&path).unwrap());
-    let mut fresh = Session::create(&dir.join("fresh"), &dir).unwrap();
-    for text in ["new one", "new two"] {
-        fresh.append_message(Message::User(UserMessage::new(text))).unwrap();
-    }
-    let bytes = fs::read(fresh.path()).unwrap();
-
-    let claim = spidair_session::claim(&path).unwrap().expect("nobody has it open");
-    spidair_session::replace_session_file(&claim, &path, &bytes).unwrap();
-    drop(claim);
-
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let texts: Vec<String> = Session::open(&path)
-        .unwrap()
-        .user_messages()
-        .unwrap()
-        .into_iter()
-        .map(|user| user.text)
-        .collect();
-    assert_eq!(texts, ["new two", "new one"], "most recent first");
-}

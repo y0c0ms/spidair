@@ -8,8 +8,8 @@ use common::{Mock, agent, call, calls, kind, roles, text, until};
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, JOB_TOOL_NAME, JobStatus};
 use spidair_types::{
-    AgentEvent, BoxFuture, Job, Message, Result, StreamRequest, Tool, ToolContext, ToolDef, ToolLoad, ToolLoads,
-    ToolOutcome, ToolOutput, UserMessage, blocks_text,
+    AgentEvent, BoxFuture, Job, Message, Result, StreamRequest, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    UserMessage, blocks_text,
 };
 
 /// `drop`: starts a background job and drops its completer at once (a tool that crashed).
@@ -57,66 +57,6 @@ async fn request_carries_max_tokens_and_session_id() {
     let req = mock.request(0);
     assert_eq!(req.max_tokens, Some(77));
     assert_eq!(req.session_id.as_deref(), Some("sess-1"));
-}
-
-/// The first request of a resumed session places its earlier tool changes where they were, or the cached prompt is read again.
-#[tokio::test]
-async fn the_tool_changes_of_a_resumed_session_go_with_its_next_request() {
-    let mock = Mock::new(vec![text("hi")]);
-    let agent = agent(&mock);
-    let loads = ToolLoads {
-        session: "sess-1".into(),
-        first: vec!["echo".into()],
-        loads: vec![ToolLoad {
-            anchor: None,
-            names: vec!["web_search".into()],
-        }],
-        ..ToolLoads::default()
-    };
-    agent.set_tool_loads(Some(loads.clone()));
-    agent.prompt(UserMessage::new("go")).await;
-    assert_eq!(mock.request(0).tool_loads, Some(loads));
-}
-
-/// `where`: answers the folder it runs in.
-struct Where;
-
-impl Tool for Where {
-    fn definition(&self) -> ToolDef {
-        ToolDef {
-            name: "where".into(),
-            description: "mock where".into(),
-            parameters: json!({"type": "object"}),
-            ..Default::default()
-        }
-    }
-
-    fn execute(&self, _id: String, _args: Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
-        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::text(ctx.cwd.display().to_string()))) })
-    }
-}
-
-/// Resuming a session of another folder: its commands and edits must not land in the folder the engine started in.
-#[tokio::test]
-async fn tools_run_in_the_folder_the_agent_was_moved_to() {
-    let mock = Mock::new(vec![
-        calls(vec![call("c1", "where", json!({}))]),
-        text("ok"),
-        calls(vec![call("c2", "where", json!({}))]),
-        text("ok"),
-    ]);
-    let mut cfg = AgentConfig::new(mock.clone(), common::model());
-    cfg.tools = vec![Arc::new(Where)];
-    cfg.cwd = "/work/first".into();
-    let agent = Agent::new(cfg);
-    agent.prompt(UserMessage::new("go")).await;
-    agent.set_cwd("/work/second");
-    agent.prompt(UserMessage::new("again")).await;
-    let folder = |id: &str| common::result_text(&common::result_of(&agent, id));
-    assert_eq!(
-        (folder("c1").as_str(), folder("c2").as_str()),
-        ("/work/first", "/work/second")
-    );
 }
 
 #[tokio::test]

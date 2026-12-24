@@ -6,10 +6,7 @@
 //! result is checked before it takes the file's place (see [`save`]), and it takes it in one step: a crash leaves the old file
 //! or the new one.
 //!
-//! An annotation is this program's when its name (`/NM`) starts with [`NAME_PREFIX`](crate::annot::NAME_PREFIX) and it reads
-//! as a mark. The others are never touched.
-
-mod names;
+//! An annotation is this program's when its name (`/NM`) starts with [`NAME_PREFIX`]. The others are never touched.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,12 +18,10 @@ use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::{Array, Dict, String as PdfString};
 use hayro::kurbo::{Affine, Point, Rect};
-use lopdf::xref::XrefRecovery;
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId, decode_text_string, dictionary, text_string};
 use serde::{Deserialize, Serialize};
 
-use self::names::{Names, is_ours, name_of};
-use crate::annot::{Annot, Shape};
+use crate::annot::{Annot, NAME_PREFIX, Shape};
 use crate::appearance;
 use crate::render::page_sizes;
 use crate::wire::AnnotNote;
@@ -56,7 +51,7 @@ pub fn has_marks(pdf: &Pdf) -> bool {
             annots
                 .iter::<Dict<'_>>()
                 .filter_map(|annot| annot.get::<PdfString<'_>>("NM"))
-                .any(|name| is_ours(name.as_bytes()))
+                .any(|name| name.as_bytes().starts_with(NAME_PREFIX.as_bytes()))
         })
     })
 }
@@ -133,14 +128,10 @@ pub fn split(bytes: &[u8], pdf: &Pdf) -> Result<(Vec<Annot>, Vec<u8>), String> {
 /// This program's annotations in `doc`, page by page.
 fn read(doc: &Document, maps: &[Affine]) -> Vec<Annot> {
     let mut out = Vec::new();
-    let mut names = Names::default();
     for ((number, page), map) in doc.get_pages().into_iter().zip(maps) {
         for entry in &annots_of(doc, page).1 {
             let dict = doc.dereference(entry).ok().and_then(|(_, o)| o.as_dict().ok());
-            if let Some(mut mark) = dict.and_then(|dict| parse(doc, dict, number - 1, map.inverse())) {
-                mark.id = names.unique(&mark.id);
-                out.push(mark);
-            }
+            out.extend(dict.and_then(|dict| parse(doc, dict, number - 1, map.inverse())));
         }
     }
     out
@@ -153,6 +144,11 @@ fn annots_of(doc: &Document, page: ObjectId) -> (Option<ObjectId>, Vec<Object>) 
         return (None, Vec::new());
     };
     (id, array.as_array().cloned().unwrap_or_default())
+}
+
+fn name_of(dict: &Dictionary) -> Option<String> {
+    let name = decode_text_string(dict.get(b"NM").ok()?).ok()?;
+    name.starts_with(NAME_PREFIX).then_some(name)
 }
 
 fn array_of<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Vec<Object>> {
@@ -178,13 +174,8 @@ fn parse(doc: &Document, dict: &Dictionary, page: u32, to_view: Affine) -> Optio
     let rect = numbers(doc, dict, b"Rect").filter(|r| r.len() == 4)?;
     // The line of a square or a circle is inside its box.
     let boxed = || {
-        let r = Rect::new(rect[0], rect[1], rect[2], rect[3]).abs();
-        // `/RD` says how far the shape is inside the box (left, top, right, bottom; the top is the larger y). Without it
-        // the line's middle is half its width in.
-        let r = match numbers(doc, dict, b"RD").filter(|d| d.len() == 4) {
-            Some(d) => Rect::new(r.x0 + d[0], r.y0 + d[3], r.x1 - d[2], r.y1 - d[1]),
-            None => r.inset(-f64::from(width) / 2.0),
-        };
+        let inset = f64::from(width) / 2.0;
+        let r = Rect::new(rect[0], rect[1], rect[2], rect[3]).abs().inset(-inset);
         let r = to_view.transform_rect_bbox(r);
         [r.x0, r.y0, r.x1, r.y1].map(narrow)
     };
@@ -312,7 +303,6 @@ fn update(
     let mut out = IncrementalDocument::create_from(bytes.to_vec(), doc);
     let pages = out.get_prev_documents().get_pages();
     let mut changed = false;
-    let mut names = Names::default();
     for ((number, page), map) in pages.into_iter().zip(maps) {
         let on_page = |p: u32| p == number - 1;
         let wanted: Vec<&Annot> = marks.iter().filter(|m| on_page(m.page)).collect();
@@ -320,45 +310,35 @@ fn update(
         let mut kept = Vec::with_capacity(entries.len());
         let mut there = HashSet::new();
         for entry in &entries {
-            let prev = out.get_prev_documents();
-            // One that does not read as a mark is not drawn by the tab: it stays in the file and in the page's picture.
-            let ours = prev.dereference(entry).ok().and_then(|(id, object)| {
-                let dict = object.as_dict().ok()?;
-                parse(prev, dict, 0, Affine::IDENTITY)?;
-                Some((id, name_of(dict)?, dict.clone()))
-            });
-            let Some((id, stored, dict)) = ours else {
+            let ours = out
+                .get_prev_documents()
+                .dereference(entry)
+                .ok()
+                .and_then(|(id, object)| Some((id, name_of(object.as_dict().ok()?)?)));
+            let Some((id, name)) = ours else {
                 kept.push(entry.clone());
                 continue;
             };
-            let name = names.unique(&stored);
             let Some(mark) = wanted.iter().find(|m| m.id == name) else {
                 continue;
             };
-            if name == stored && had.get(&name).is_some_and(|old| old.looks_like(mark)) {
+            if had.get(&name).is_some_and(|old| old.looks_like(mark)) {
                 kept.push(entry.clone());
-            } else if let Some(id) = id.filter(|_| name == stored) {
-                write_mark(&mut out, Some(id), dict, mark, page, *map);
+            } else if let Some(id) = id {
+                write_mark(&mut out, Some(id), mark, page, *map)?;
                 changed = true;
                 kept.push(entry.clone());
             } else {
-                // Another program put it in the list itself, or copied it under this name: it becomes an object of its own.
-                kept.push(Object::Reference(write_mark(&mut out, None, dict, mark, page, *map)));
+                // Another program put it in the list itself: it becomes an object of its own.
+                kept.push(Object::Reference(write_mark(&mut out, None, mark, page, *map)?));
             }
             there.insert(name);
         }
         for mark in wanted.iter().filter(|m| !there.contains(&m.id)) {
-            kept.push(Object::Reference(write_mark(
-                &mut out,
-                None,
-                Dictionary::new(),
-                mark,
-                page,
-                *map,
-            )));
+            kept.push(Object::Reference(write_mark(&mut out, None, mark, page, *map)?));
         }
-        for (nth, note) in (0_u16..).zip(notes.iter().filter(|n| on_page(n.page))) {
-            let id = out.new_document.add_object(note_annotation(note, nth, *map));
+        for note in notes.iter().filter(|n| on_page(n.page)) {
+            let id = out.new_document.add_object(note_annotation(note, *map));
             kept.push(Object::Reference(id));
         }
         if kept == entries {
@@ -393,16 +373,23 @@ fn set_annots(
         .map_err(|e| format!("cannot change a page: {e}"))
 }
 
-/// Writes the annotation of `mark` as the object `id` (a new one for `None`), from `dict`, what it was. What another reader
-/// added to it stays: a comment, an author, a reply, a lock.
+/// Writes the annotation of `mark` as the object `id` (a new one for `None`). What another reader added to it stays: a
+/// comment, an author, a reply.
 fn write_mark(
     out: &mut IncrementalDocument,
     id: Option<ObjectId>,
-    mut dict: Dictionary,
     mark: &Annot,
     page: ObjectId,
     to_page: Affine,
-) -> ObjectId {
+) -> Result<ObjectId, String> {
+    let mut dict = match id {
+        Some(id) => out
+            .get_prev_documents()
+            .get_dictionary(id)
+            .cloned()
+            .map_err(|e| format!("cannot change an annotation: {e}"))?,
+        None => Dictionary::new(),
+    };
     let [left, top, right, bottom] = mark.bounds();
     let mut shown = Rect::new(left.into(), top.into(), right.into(), bottom.into());
     if !matches!(mark.shape, Shape::Text { .. }) {
@@ -420,9 +407,7 @@ fn write_mark(
     dict.set("Type", "Annot");
     dict.set("NM", text_string(&mark.id));
     dict.set("P", Object::Reference(page));
-    // Printed (4) and not hidden (2), whatever else is set.
-    let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
-    dict.set("F", (flags | 4) & !2);
+    dict.set("F", 4);
     dict.set("Rect", reals([rect.x0, rect.y0, rect.x1, rect.y1]));
     dict.set("AP", dictionary! { "N" => Object::Reference(look) });
     let color = mark.color.map(|c| f64::from(c) / 255.0);
@@ -436,12 +421,12 @@ fn write_mark(
         );
     }
     set_kind(&mut dict, mark, to_page);
-    if let Some(id) = id {
+    Ok(if let Some(id) = id {
         out.new_document.set_object(id, dict);
         id
     } else {
         out.new_document.add_object(dict)
-    }
+    })
 }
 
 /// Sets the entries of the mark's own kind.
@@ -490,11 +475,9 @@ fn set_kind(dict: &mut Dictionary, mark: &Annot, to_page: Affine) {
     }
 }
 
-/// A Text annotation for one highlight: a closed note icon at the top left of the page with the note as its contents. The
-/// `nth` note of a page is below the ones before it, so that each can be opened.
-fn note_annotation(note: &AnnotNote, nth: u16, to_page: Affine) -> Dictionary {
-    let top = 36.0 + 28.0 * f64::from(nth);
-    let r = to_page.transform_rect_bbox(Rect::new(36.0, top, 60.0, top + 24.0));
+/// A Text annotation for one highlight: a closed note icon at the top left of the page with the note as its contents.
+fn note_annotation(note: &AnnotNote, to_page: Affine) -> Dictionary {
+    let r = to_page.transform_rect_bbox(Rect::new(36.0, 36.0, 60.0, 60.0));
     dictionary! {
         "Type" => "Annot",
         "Subtype" => "Text",
@@ -539,19 +522,10 @@ pub fn save(
             "the PDF is damaged (its pages cannot be counted): nothing was written".into()
         });
     }
-    // A table that lopdf had to rebuild has no offset an update can point back to: a reader that trusts the update's own
-    // table would find no pages.
-    if doc.xref_recovery == Some(XrefRecovery::Reconstructed) {
-        return Err("damaged PDF: nothing written, your marks are in its notes".into());
-    }
     let written = update(&bytes, doc, &maps, marks, notes)?;
     let count = check(&bytes, &pdf, &written, marks)?;
     replace(out, &written, (input, before))?;
-    let on_pages = notes
-        .iter()
-        .filter(|n| usize::try_from(n.page).is_ok_and(|p| p < maps.len()))
-        .count();
-    Ok(count + on_pages)
+    Ok(count + notes.len())
 }
 
 fn open(bytes: &[u8]) -> Result<Pdf, String> {
@@ -600,11 +574,10 @@ fn replace(out: &Path, bytes: &[u8], original: (&Path, Stamp)) -> Result<(), Str
     let temp = beside(&out);
     let write = || -> std::io::Result<()> {
         let mut file = fs::File::options().write(true).create_new(true).open(&temp)?;
-        // Narrowed before anything is in it, and a new copy of a private PDF is as private as the PDF.
-        if let Ok(meta) = fs::metadata(&out).or_else(|_| fs::metadata(original.0)) {
+        file.write_all(bytes)?;
+        if let Ok(meta) = fs::metadata(&out) {
             file.set_permissions(meta.permissions())?;
         }
-        file.write_all(bytes)?;
         file.sync_all()
     };
     let result = write().map_err(failed).and_then(|()| {
@@ -620,22 +593,22 @@ fn replace(out: &Path, bytes: &[u8], original: (&Path, Stamp)) -> Result<(), Str
     result
 }
 
-/// A name beside `out` that no other save uses. It does not hold the name of `out`, which may already be as long as a
-/// name can be.
+/// A name beside `out` that no other save uses.
 fn beside(out: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    out.with_file_name(format!(".spidair-pdf.{}-{nanos}.tmp", std::process::id()))
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    out.with_file_name(format!(".{name}.{}-{nanos}.tmp", std::process::id()))
 }
-
-#[cfg(test)]
-mod save_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annot::{NAME_PREFIX, tick};
+    use crate::annot::tick;
     use crate::fixture::{write_hello, write_page};
 
     fn mark(id: &str, shape: Shape) -> Annot {

@@ -22,27 +22,12 @@ def shard(root, name, outcomes, status="complete"):
 
 
 class Plan(unittest.TestCase):
-    NO_TESTS = ["--exclude", "**/tests/**", "--exclude", "crates/spidair-testkit/**"]
+    NO_TESTS = ["--exclude", "**/tests/**"]
 
-    def test_a_shard_holds_the_mutants_of_a_time_not_of_a_number(self):
-        include, rows = m.matrix_of({"spidair-tui": 24, "spidair-types": 24, "spidair-voice": 0}, 600, 32)
-        self.assertEqual(include, [{"crate": "spidair-tui", "shard": 0, "shards": 2}, {"crate": "spidair-tui", "shard": 1, "shards": 2},
-                                   {"crate": "spidair-types", "shard": 0, "shards": 1}])
-        self.assertEqual(rows[2], "| spidair-voice | 0 | 0 | - |")
-
-    def test_a_large_run_takes_longer_shards_instead_of_more_runners(self):
-        shards = m.shards_for({"spidair": 500, "spidair-types": 3}, 600, 24)
-        self.assertLessEqual(sum(shards.values()), 24)
-        self.assertGreaterEqual(shards["spidair"], 20)
-        self.assertEqual(shards["spidair-types"], 1)
-
-    def test_every_crate_with_mutants_has_a_shard_even_above_the_most_runners(self):
-        self.assertEqual(m.shards_for({c: 1 for c in "abc"}, 600, 2), {"a": 1, "b": 1, "c": 1})
-
-    def test_a_mutant_belongs_to_the_crate_of_its_folder(self):
-        packages = {"crates/spidair-types": "spidair-types", "crates/ext/pdf": "ext-pdf"}
-        groups = m.by_crate(["crates/ext/pdf/src/a.rs:1:1: x", "crates/spidair-types/src/b/c.rs:1:1: y"], packages)
-        self.assertEqual({k: len(v) for k, v in groups.items()}, {"ext-pdf": 1, "spidair-types": 1})
+    def test_a_crate_gets_enough_shards_and_an_empty_one_gets_none(self):
+        include, rows = m.matrix_of({"a": 401, "b": 0}, 200)
+        self.assertEqual(include, [{"crate": "a", "shard": k, "shards": 3} for k in range(3)])
+        self.assertEqual(rows, ["| a | 401 | 3 | about 134 |", "| b | 0 | 0 | - |"])
 
     def test_a_crate_with_a_file_scope_is_mutated_only_there(self):
         baselines = {"spidair-tui": {"files": ["crates/spidair-tui/src/text.rs"]}, "spidair-types": {}}
@@ -50,9 +35,10 @@ class Plan(unittest.TestCase):
         self.assertEqual(m.selection("spidair-types", baselines, None, "a\n\nb"), ["-p", "spidair-types", *self.NO_TESTS, "--re", "a", "--re", "b"])
 
     def test_a_changed_lines_run_covers_every_crate_not_only_those_with_a_baseline(self):
-        baselines = {"spidair-tui": {"files": ["crates/spidair-tui/src/text.rs"]}}
-        self.assertEqual(m.selection(None, baselines, "/tmp/changed.diff")[:3], ["--workspace", "--in-diff", "/tmp/changed.diff"])
-        self.assertNotIn("--file", m.selection("spidair-tui", baselines, "/tmp/changed.diff"))
+        args = m.selection(m.CHANGED_LABEL, {"spidair-types": {}}, "/tmp/changed.diff")
+        self.assertIn("--workspace", args)
+        self.assertNotIn("-p", args)
+        self.assertEqual(args[-2:], ["--in-diff", "/tmp/changed.diff"])
 
 
 class Exclusions(unittest.TestCase):
@@ -103,13 +89,6 @@ class UnbuiltCode(unittest.TestCase):
 
 
 class Shards(unittest.TestCase):
-    def test_a_mutant_that_grows_without_end_is_killed_before_the_runner_is(self):
-        argv = m.contained(["cargo", "mutants"], True)
-        self.assertEqual(argv[-2:], ["cargo", "mutants"])
-        self.assertIn("MemoryMax=11G", argv)
-        self.assertIn("OOMPolicy=continue", argv)   # stop, the default, would end the whole run with the one test
-        self.assertEqual(m.contained(["cargo"], False), ["cargo"])
-
     PLANNED = [{"crate": "spidair-types", "shard": k, "shards": 2} for k in range(2)]
 
     def test_a_shard_is_complete_only_when_every_mutant_has_an_outcome(self):
@@ -131,14 +110,11 @@ class Shards(unittest.TestCase):
             self.assertEqual((scores[0]["caught"], scores[0]["missed"], scores[0]["score"], scores[0]["shards_incomplete"]), (2, 1, 66.7, []))
             self.assertEqual(missed, ["# spidair-types: b.rs (1 missed)", "  b.rs:2:1: z"])
 
-    def test_an_excluded_field_deletion_does_not_count_although_cargo_mutants_tests_it(self):
-        gone, kept = "a.rs:3:9: delete field base_url from struct Model expression in f", "a.rs:4:9: delete field id from struct Model expression in f"
+    def test_a_changed_lines_run_counts_each_mutant_for_its_own_crate(self):
         with tempfile.TemporaryDirectory() as root:
-            config = pathlib.Path(root) / "mutants.toml"
-            config.write_text("exclude_re = [\n    'a\\.rs:.*delete field base_url .* in f$',  # 1\n]\n")
-            shard(root, "mutants-spidair-types-0-a1", [outcome(gone, "MissedMutant"), outcome(kept, "CaughtMutant")])
-            _, scores, missed = m.summarize(self.PLANNED[:1], root, "", lambda names: m.not_counted(names, pathlib.Path(root), config))
-        self.assertEqual((scores[0]["caught"], scores[0]["missed"], missed), (1, 0, []))
+            shard(root, "mutants-changed-0-a1", [outcome("a.rs:1:1: x", "CaughtMutant"), outcome("c.rs:1:1: y", "MissedMutant", "spidair-guard")])
+            _, scores, _ = m.summarize([{"crate": m.CHANGED_LABEL, "shard": 0, "shards": 1}], root)
+            self.assertEqual([(s["crate"], s["score"]) for s in scores], [("spidair-guard", 0.0), ("spidair-types", 100.0)])
 
 
     def test_an_excluded_field_deletion_does_not_count_although_cargo_mutants_tests_it(self):
@@ -178,16 +154,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("OUT: ${{ runner.temp }}/mutants/mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}\n", shard_file)
         self.assertRegex(shard_file, r"path: \$\{\{ runner.temp \}\}/mutants( |\n)")
         self.assertEqual(run_file.count("pattern: mutants-*"), run_file.count("merge-multiple: true"))
-        self.assertIsNotNone(m.shard_key(pathlib.Path("shards/mutants-ext-pdf-0-a1")))
-
-    def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
-        # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.
-        workflows = m.ENGINE.parent / ".github" / "workflows"
-        gate, shard_file = (workflows / "ci.yml").read_text(), (workflows / "mutants-shard.yml").read_text()
-        job = gate[gate.index("\n  test-linux:\n"):gate.index("\n  test-linux-docs:\n")]
-        prepared = [line.strip() for line in job.splitlines() if line.strip().startswith("run: ") and "gate.sh" not in line]
-        self.assertIn("run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", prepared)
-        self.assertEqual([line for line in prepared if line not in shard_file], [])
+        self.assertIsNotNone(m.shard_key(pathlib.Path("shards/mutants-changed-0-a1")))
 
     def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
         # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.

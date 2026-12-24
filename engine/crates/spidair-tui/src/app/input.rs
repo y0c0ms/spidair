@@ -154,8 +154,7 @@ impl App {
         }
         let handled = match action {
             Some(key @ (Action::Dequeue | Action::PasteImage)) if editing => Some(self.prompt_key(key, now)),
-            Some(Action::Clear) => Some(self.clear_key(now)),
-            Some(Action::Exit) if self.editor.is_empty() => Some(Some(self.sent(AppCommand::Quit))),
+            Some(Action::Exit) if editing && self.editor.is_empty() => Some(self.quit_request()),
             Some(Action::CycleForward) if editing => Some(self.cycle_model(true, now)),
             Some(Action::CycleBackward) if editing => Some(self.cycle_model(false, now)),
             Some(Action::SelectModel) if editing => Some(self.run_command("/model", now)),
@@ -401,6 +400,7 @@ impl App {
                 self.open_settings_tab();
                 None
             }
+            CommandOutcome::Send(AppCommand::Quit) => self.quit_request(),
             CommandOutcome::Send(command) => Some(self.sent(command)),
             CommandOutcome::Overlay(overlay) => {
                 self.open_overlay(*overlay);
@@ -493,19 +493,26 @@ impl App {
             let command = self.answer_attach(offer, &outcome, now);
             return Some(self.sent(command));
         }
-        if let Reply::OpenNote { path, title } = reply {
+        if let Reply::Quit = reply {
+            return (outcome == DialogOutcome::Confirmed(true)).then(|| self.sent(AppCommand::Quit));
+        }
+        if let Reply::SaveConflict(path) = reply {
+            self.answer_save_conflict(&path, &outcome, now);
+            return None;
+        }
+        if let Reply::OpenNote { path, title, discard } = reply {
             // The answer to "Discard the changes to <file> and open <note>?": a yes opens the note, anything else
             // (no, Esc) keeps the buffer as it is.
             if outcome == DialogOutcome::Confirmed(true) {
-                self.open_note_discarding(path, title, now);
+                self.open_note_discarding(path, title, &discard, now);
             }
             return None;
         }
-        if let Reply::OpenEditView(open) = reply {
+        if let Reply::OpenEditView { open, discard } = reply {
             // The answer to "Discard the changes to <file> and open <file>?": a yes opens the file as the clean path
             // would, anything else keeps the buffer.
             if outcome == DialogOutcome::Confirmed(true) {
-                self.open_edit_view_discarding(open, now);
+                self.open_edit_view_discarding(open, &discard, now);
             }
             return None;
         }
@@ -525,11 +532,11 @@ impl App {
         if matches!(reply, Reply::StopJob(_) | Reply::StopRun(_) | Reply::RunMessage(_)) {
             return Self::answer_run_box(reply, outcome);
         }
-        if let Reply::SwitchEdit { path } = reply {
+        if let Reply::SwitchEdit { path, discard } = reply {
             // The same question from the edit pane's own `[`/`]`: a yes opens the file in the pane, anything else
             // keeps the buffer.
             if outcome == DialogOutcome::Confirmed(true) {
-                self.switch_edit_discarding(path);
+                self.switch_edit_discarding(path, &discard);
             }
             return None;
         }
@@ -871,7 +878,8 @@ impl App {
         }
     }
 
-    /// Ctrl+C: the first press keeps the text and asks for a second; a second within [`QUIT_WINDOW`] quits. It does
+    /// Ctrl+C: the first press keeps the text and asks for a second; a second within [`QUIT_WINDOW`] quits (see
+    /// [`App::quit_request`]). It does
     /// not abort a running agent (Esc does).
     pub(super) fn clear_key(&mut self, now: Instant) -> Option<AppCommand> {
         // The window counts the time the UI was free between the presses: a draw in between (a long transcript after a
@@ -883,7 +891,7 @@ impl App {
             .last_ctrl_c
             .is_some_and(|since| free(since, self.busy) < QUIT_WINDOW)
         {
-            return Some(self.sent(AppCommand::Quit));
+            return self.quit_request();
         }
         self.last_ctrl_c = Some((now, self.busy));
         // The prompt frame shows its quit hint for the same window the second press is counted in.

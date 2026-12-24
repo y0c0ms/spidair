@@ -17,8 +17,6 @@ mod log_file;
 mod log_hook;
 mod message;
 mod model;
-#[cfg(test)]
-mod own_process;
 mod path_dirs;
 mod provider;
 mod repair;

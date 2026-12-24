@@ -195,20 +195,4 @@ mod tests {
         let exe = dir.path().join("bin/spidair");
         assert_eq!(settings(None, Some(&exe)).depth_limit(), 3);
     }
-
-    /// The host says which file the settings came from, but only when the user did not name it and it changed something.
-    #[test]
-    fn a_searched_file_is_named_only_when_its_settings_differ_from_the_defaults() {
-        let dir = scratch();
-        let exe = layout(dir.path(), true);
-        let file = dir.path().join(CONFIG_FILE);
-        assert_eq!(settings_found(None, Some(&exe)), (Settings::default(), None));
-        std::fs::write(&file, r#"{"subagents": {"mode": "lead"}}"#).unwrap();
-        let (settings, searched) = settings_found(None, Some(&exe));
-        assert_eq!(settings.depth_limit(), 3);
-        assert_eq!(searched, Some(file.clone()));
-        let (settings, searched) = settings_found(file.to_str(), Some(&exe));
-        assert_eq!(settings.depth_limit(), 3);
-        assert_eq!(searched, None, "SPIDAIR_CONFIG named it");
-    }
 }

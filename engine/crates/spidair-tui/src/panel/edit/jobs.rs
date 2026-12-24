@@ -7,10 +7,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Instant, SystemTime};
 
-use super::{DIFF_LINES, EditView, Focus, Mode, POLL, TAB_WIDTH, marks};
-use crate::editor::Area;
-use crate::highlight;
-use crate::panel::changes;
+use super::disk::{read_file_stamped, read_stamped, stamp_of};
+use super::{EditView, marks};
 use crate::panel::git::act;
 use crate::widgets::Level;
 
@@ -32,8 +30,10 @@ pub(super) struct DiffRow {
 pub(super) enum Reply {
     /// The file's bytes, with the stamp they were read under.
     Loaded { id: u64, text: String, stamp: Stamp },
-    /// The file could not be read as text.
-    LoadFailed { id: u64, error: String },
+    /// The file could not be read as text; `stamp` is the one the read was tried under.
+    LoadFailed { id: u64, error: String, stamp: Stamp },
+    /// The file changed since the buffer was read: the save wrote nothing.
+    Conflict { id: u64 },
     /// The buffer was written to the file, which now stamps as `stamp`.
     Saved { id: u64, text: String, stamp: Stamp },
     /// The write failed and the file is unchanged.
@@ -103,19 +103,13 @@ impl EditView {
         self.loading = true;
         self.error = None;
         let spawned = std::thread::Builder::new().name("edit-read".to_owned()).spawn(move || {
-            let reply = match read_file(&path) {
-                Ok(bytes) => String::from_utf8(bytes).map_or_else(
-                    |_| Reply::LoadFailed {
-                        id,
-                        error: format!("{} is not UTF-8 text", path.display()),
-                    },
-                    |text| Reply::Loaded {
-                        id,
-                        text,
-                        stamp: stamp_of(&path),
-                    },
-                ),
-                Err(error) => Reply::LoadFailed { id, error },
+            let (stamp, bytes) = read_file_stamped(&path);
+            let text = bytes.and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))
+            });
+            let reply = match text {
+                Ok(text) => Reply::Loaded { id, text, stamp },
+                Err(error) => Reply::LoadFailed { id, error, stamp },
             };
             let _ = jobs.send(reply);
         });
@@ -137,8 +131,7 @@ impl EditView {
         let spawned = std::thread::Builder::new()
             .name("edit-marks".to_owned())
             .spawn(move || {
-                let stamp = stamp_of(&path);
-                let result = marks::read(&path, base.as_deref());
+                let (stamp, result) = read_stamped(&path, |path| marks::read(path, base.as_deref()));
                 let _ = jobs.send(Reply::Marks { id, stamp, result });
             });
         if spawned.is_err() {
@@ -166,74 +159,27 @@ impl EditView {
         };
         let repo = marks.repo.clone();
         let rel = marks.rel.clone();
+        let Some(file) = self.path.clone() else {
+            return;
+        };
+        let read_under = self.marks_stamp;
         let id = self.job;
         let jobs = self.tx.clone();
         self.writing = true;
         let spawned = std::thread::Builder::new()
             .name("edit-write".to_owned())
             .spawn(move || {
-                let result = run_write(&repo, &rel, write, patch.as_deref());
+                // The patch names lines by number: a file written since the marks were read would be changed elsewhere.
+                let result = if stamp_of(&file) == read_under {
+                    run_write(&repo, &rel, write, patch.as_deref())
+                } else {
+                    Err("the file changed: check the change and try again".to_owned())
+                };
                 let _ = jobs.send(Reply::Written { id, write, result });
             });
         if spawned.is_err() {
             self.writing = false;
         }
-    }
-
-    /// Starts a background diff of the open file, when it is one of the changed files.
-    pub(super) fn start_diff(&mut self) {
-        if let Some(rev) = self.base_rev().map(str::to_owned) {
-            self.start_base_diff(rev);
-            return;
-        }
-        let (Some(repo), Some(change)) = (self.repo.clone(), self.change().cloned()) else {
-            return;
-        };
-        let id = self.job;
-        let jobs = self.tx.clone();
-        let _ = std::thread::Builder::new().name("edit-diff".to_owned()).spawn(move || {
-            let rows = diff_rows(changes::diff(&repo, &change, DIFF_LINES));
-            let _ = jobs.send(Reply::Diffed { id, rows });
-        });
-    }
-
-    /// Writes the buffer to the file on a background thread; true when the key is the pane's either way.
-    pub(super) fn save(&mut self, now: Instant) -> bool {
-        let Some(path) = self.path.clone() else {
-            return false;
-        };
-        if self.saving {
-            return true;
-        }
-        let Some(text) = self.area.as_ref().map(Area::text) else {
-            return true;
-        };
-        if !self.dirty {
-            return true;
-        }
-        self.saving = true;
-        self.saved_at = None;
-        self.next_check = Some(now + POLL);
-        let id = self.job;
-        let jobs = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("edit-save".to_owned()).spawn(move || {
-            let reply = match write_atomic(&path, &text) {
-                Ok(()) => Reply::Saved {
-                    id,
-                    text,
-                    stamp: stamp_of(&path),
-                },
-                Err(err) => Reply::SaveFailed {
-                    id,
-                    error: err.to_string(),
-                },
-            };
-            let _ = jobs.send(reply);
-        });
-        if spawned.is_err() {
-            self.saving = false;
-        }
-        true
     }
 
     /// Applies every reply that has arrived, without waiting; true when one of them changed the pane.
@@ -255,27 +201,13 @@ impl EditView {
     pub(super) fn apply(&mut self, reply: Reply, now: Instant) -> bool {
         match reply {
             Reply::Loaded { id, text, stamp } if id == self.job => {
-                let mut area = Area::with_text(&text);
-                area.set_tab_width(TAB_WIDTH);
-                area.set_language(self.path.as_deref().and_then(highlight::language_of));
-                area.set_read_only(self.focus != Focus::Edit);
-                if let Some(line) = self.goto.take() {
-                    area.goto_line(line);
-                }
-                self.area = Some(area);
-                self.base = text;
-                self.dirty = false;
-                self.loaded = true;
-                self.loading = false;
-                self.external = false;
-                self.error = None;
-                self.stamp = stamp;
-                self.loaded_at = Some(now);
+                self.adopt_text(text, stamp, now);
                 true
             }
-            Reply::LoadFailed { id, error } if id == self.job => {
+            Reply::LoadFailed { id, error, stamp } if id == self.job => {
                 self.loading = false;
                 self.loaded = false;
+                self.seen = stamp;
                 self.notice = Some((error.clone(), Level::Error));
                 self.error = Some(error);
                 true
@@ -284,6 +216,7 @@ impl EditView {
                 self.saving = false;
                 self.base = text;
                 self.stamp = stamp;
+                self.seen = stamp;
                 self.saved_at = Some(now);
                 self.loaded_at = Some(now);
                 self.external = false;
@@ -295,16 +228,17 @@ impl EditView {
                 self.notice = Some((format!("save failed: {error}"), Level::Error));
                 true
             }
+            Reply::Conflict { id } if id == self.job => {
+                self.saving = false;
+                self.external = true;
+                self.conflict = true;
+                true
+            }
             Reply::Bases { id, bases } if id == self.job => self.adopt_bases(bases),
             Reply::Diffed { id, rows } if id == self.job => self.adopt_diff(rows),
-            Reply::Wrote { id, verb, result } if id == self.job => {
-                match result {
-                    Ok(_) => {
-                        self.notice = Some((format!("{verb} done"), Level::Info));
-                        self.start_compare();
-                    }
-                    Err(error) => self.notice = Some((format!("{verb} failed: {error}"), Level::Error)),
-                }
+            // The result of a merge or rebase is told even when the view was read again meanwhile.
+            Reply::Wrote { id, verb, result } => {
+                self.finish_compare_write(id, verb, result);
                 true
             }
             Reply::Compared { id, result } if id == self.job => {
@@ -313,7 +247,7 @@ impl EditView {
             }
             Reply::Marks { id, stamp, result } if id == self.job => {
                 self.loading = false;
-                self.stamp = stamp;
+                self.marks_stamp = stamp;
                 self.loaded_at = Some(now);
                 match result {
                     Ok(marks) => self.adopt_marks(marks),
@@ -339,12 +273,31 @@ impl EditView {
         if marks.changes.is_empty() && !marks.untracked {
             self.notice = Some(("no unstaged changes in this file".to_owned(), Level::Info));
         }
+        // The question counted the change by its place in the old marks: after a new read it may be another change.
+        if self.confirm.is_some() && self.marks.as_ref() != Some(&marks) {
+            self.confirm = None;
+            self.notice = Some(("the file changed: press x again to discard".to_owned(), Level::Warning));
+        }
         let last = marks.changes.len().saturating_sub(1);
         self.marks = Some(marks);
         self.change = self.change.min(last);
         if std::mem::take(&mut self.marks_jump) {
             self.change = 0;
             self.scroll_to_change();
+        }
+    }
+
+    /// A merge or rebase finished: its notice, and the compare read again when the view that asked is still on it.
+    fn finish_compare_write(&mut self, id: u64, verb: &str, result: Result<String, String>) {
+        self.writing = false;
+        match result {
+            Ok(_) => {
+                self.notice = Some((format!("{verb} done"), Level::Info));
+                if id == self.job {
+                    self.start_compare();
+                }
+            }
+            Err(error) => self.notice = Some((format!("{verb} failed: {error}"), Level::Error)),
         }
     }
 
@@ -367,38 +320,6 @@ impl EditView {
                 self.notice = Some((format!("{} failed: {error}", write.name()), Level::Error));
             }
         }
-    }
-
-    /// Asks the file's stamp once a second: a different one re-reads the file, or warns when the buffer is dirty.
-    pub(super) fn check_stamp(&mut self, now: Instant) -> bool {
-        let readable = self.loaded || self.marks.is_some();
-        if !self.open || !readable || self.loading || self.saving {
-            return false;
-        }
-        let Some(due) = self.next_check else {
-            return false;
-        };
-        if now < due {
-            return false;
-        }
-        self.next_check = Some(now + POLL);
-        let Some(path) = self.path.clone() else {
-            return false;
-        };
-        if stamp_of(&path) == self.stamp {
-            let changed = std::mem::take(&mut self.external);
-            return changed;
-        }
-        if self.dirty {
-            let changed = !std::mem::replace(&mut self.external, true);
-            return changed;
-        }
-        if self.mode == Mode::Marked {
-            self.start_marks();
-        } else {
-            self.start_read();
-        }
-        true
     }
 
     /// Recomputes `dirty` from the buffer's text: true while it differs from the text read or written last.
@@ -446,36 +367,6 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     fs::read(path).map_err(failed)
-}
-
-/// The stamp of `path`: its modified time and length; `None` when the file is not there (or has no readable time).
-pub(super) fn stamp_of(path: &Path) -> Stamp {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
-/// Writes `text` to `path` atomically: a temp file in the same directory, then a rename over the file, so a reader
-/// sees either the old file or the new one and never half of either.
-pub(super) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let name = path
-        .file_name()
-        .map_or_else(|| "edit".to_owned(), |name| name.to_string_lossy().into_owned());
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let temp = dir.join(format!(".{name}.spidair-{}-{nanos}", std::process::id()));
-    fs::write(&temp, text.as_bytes())?;
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(&temp);
-            Err(err)
-        }
-    }
 }
 
 /// The diff's lines, numbered for the gutter: every hunk header gives the number its `+` and context lines follow.

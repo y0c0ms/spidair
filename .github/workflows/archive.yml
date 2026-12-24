@@ -69,7 +69,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ matrix.archive == 'windows' && '1.100.0-x86_64-pc-windows-gnu' || '1.100.0' }}
+          toolchain: ${{ matrix.archive == 'windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
       - name: mingw gcc (the gnu host's linker)
         if: matrix.archive == 'windows'
         shell: pwsh
@@ -192,7 +192,7 @@ jobs:
       - name: the voice helper is in the archive and answers its protocol (both OSes)
         run: |
           set -eu
-          helper="${SPIDAIR_SMOKE_VOICE_HELPER//\\//}"
+          helper="${SPIDAIR_SMOKE_VOICE_HELPER//\//}"
           test -f "$helper" || { echo "no spidair-voice-io in the archive" >&2; exit 1; }
           # A probe before open opens no device: the helper answers with an error of kind not_open, then exits 0 on close.
           reply=$(printf '%s\n' '{"cmd":"probe","tone_ms":100}' '{"cmd":"close"}' | "$helper")
@@ -203,7 +203,7 @@ jobs:
           esac
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ matrix.archive == 'windows' && '1.100.0-x86_64-pc-windows-gnu' || '1.100.0' }}
+          toolchain: ${{ matrix.archive == 'windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
       - name: mingw gcc (the gnu host's linker)
         if: matrix.archive == 'windows'
         shell: pwsh

@@ -396,37 +396,6 @@ async fn an_image_among_parallel_results_does_not_split_the_answers() {
 }
 
 #[tokio::test]
-async fn the_image_turn_of_a_gemini_two_result_holds_no_function_response() {
-    // Two calls of one turn; the first result is an image, which Gemini 2.5 takes only in a user turn of its own.
-    let mock = Mock::start(vec![Reply::Sse(vec![
-        chunk(&json!([{"text": "x"}])),
-        finish("STOP", &usage()),
-    ])])
-    .await;
-    let m = gemini(&mock.url, "gemini-2.5-flash");
-    let mut req = request(&m);
-    let calls = ["c1", "c2"].map(|id| ToolCall::new(id, "read", json!({})));
-    req.messages.push(calls_turn(&m, calls.into()).into());
-    req.messages
-        .push(result("c1", "read", vec![ContentBlock::image("R0lG", "image/gif")]).into());
-    req.messages
-        .push(result("c2", "read", vec![ContentBlock::text("ok")]).into());
-    collect(provider(&m).as_ref(), req).await;
-    let contents = mock.seen()[0].body["contents"].clone();
-    let turns = contents.as_array().unwrap();
-    let responses: Vec<usize> = turns
-        .iter()
-        .map(|turn| {
-            let parts = turn["parts"].as_array().unwrap();
-            let count = parts.iter().filter(|p| p.get("functionResponse").is_some()).count();
-            assert!(count == 0 || count == parts.len(), "a mixed turn: {turn}");
-            count
-        })
-        .collect();
-    assert_eq!(responses.iter().sum::<usize>(), 2, "both results are sent: {contents}");
-}
-
-#[tokio::test]
 async fn each_tool_call_opens_its_own_block_numbered_after_the_one_before() {
     let mock = Mock::start(vec![Reply::Sse(vec![
         data(&json!({"candidates": [{"content": {"parts": [

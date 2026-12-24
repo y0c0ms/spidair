@@ -51,7 +51,7 @@ fn enter_on_a_branch_row_asks_for_the_compare_view_of_that_branch_with_the_curre
     view.select(Row::Branch(1));
     assert!(view.on_key(key(KeyCode::Enter)));
     match view.take_request() {
-        Some(ViewRequest::OpenCompare { branch, current }) => {
+        Some(ViewRequest::OpenCompare { branch, current, .. }) => {
             assert_eq!(branch, "feat/edit-view");
             assert_eq!(current, "main");
         }

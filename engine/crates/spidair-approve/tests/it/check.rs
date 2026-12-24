@@ -414,27 +414,3 @@ async fn vm87_a_child_mutating_call_is_refused_and_the_parent_is_not_asked() {
         "the child's call does not reach the parent's channel"
     );
 }
-
-/// `/resume` of a session of another folder: the question shows the file that the edit will change, and an "allow for this
-/// session" is for the folder it was seen in.
-#[tokio::test]
-async fn after_a_move_the_question_and_its_grant_are_about_the_new_folder() {
-    let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    std::fs::write(old.path().join("a.rs"), "old\n").unwrap();
-    std::fs::write(new.path().join("a.rs"), "new\n").unwrap();
-    let app = Approver::new(old.path(), Mode::Cached);
-    let record = Record {
-        seen: std::sync::Mutex::new(Vec::new()),
-    };
-    app.set_cwd(new.path());
-    let write = json!({"path": "a.rs", "content": "mine\n"});
-    app.check("write", &write, Some(&record)).await.expect("allowed");
-    let seen = record.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(seen[0].detail.ends_with("-new\n+mine"), "{}", seen[0].detail);
-    assert_eq!(app.grants(), [("write".to_owned(), ".".to_owned())]);
-    let in_old = json!({"path": old.path().join("a.rs"), "content": "mine\n"});
-    assert!(
-        matches!(app.decide("write", &in_old), spidair_approve::Decision::Ask(_)),
-        "the folder left behind is not covered"
-    );
-}

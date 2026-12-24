@@ -645,9 +645,22 @@ impl App {
         self.mark_moved_files();
     }
 
+    /// Hands the file panes the Files tab's changed files and where they came from.
+    pub(super) fn sync_edit_changes(&mut self) {
+        let Some(files) = self.side.view::<FilesView>().filter(|_| self.session_cwd.is_some()) else {
+            return;
+        };
+        let (changes, root) = (files.changes().to_vec(), files.changes_root().to_path_buf());
+        let baselines = files.local_baselines().cloned();
+        self.edit.set_change_source(root, baselines);
+        self.edit.set_changes(changes);
+    }
+
     /// The Files tab gets a dot when its change list changed while it is not current.
     fn mark_moved_files(&mut self) {
         if self.side.view_mut::<FilesView>().is_some_and(FilesView::take_moved) {
+            // The open panes' counts, diffs and `[`/`]` follow the list.
+            self.sync_edit_changes();
             self.side.mark_unseen("files");
         }
     }

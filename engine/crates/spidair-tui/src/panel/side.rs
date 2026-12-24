@@ -234,6 +234,8 @@ pub enum ViewRequest {
     },
     /// Open a commit's diff in the main area, in a tab of its own: the graph's `enter` or click on a commit.
     OpenCommit {
+        /// The repository the Git tab shows, which may not be the session's.
+        repo: PathBuf,
         /// The full hash.
         hash: String,
         /// The subject, for the tab's title.
@@ -242,6 +244,8 @@ pub enum ViewRequest {
     /// Open the compare view of `branch` with `current` (the checked-out branch) in the main area: the Git tab's `enter`
     /// or click on a branch row.
     OpenCompare {
+        /// The repository the Git tab shows, which may not be the session's.
+        repo: PathBuf,
         /// The branch to compare.
         branch: String,
         /// The branch it is compared with.
