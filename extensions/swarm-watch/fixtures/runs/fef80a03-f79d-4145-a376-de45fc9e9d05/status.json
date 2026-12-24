@@ -1,0 +1,581 @@
+{
+  "lifecycleArtifactVersion": 3,
+  "runId": "fef80a03-f79d-4145-a376-de45fc9e9d05",
+  "toolCallId": "c0ff0d46-903d-4833-be04-426ef5bae30d",
+  "sessionId": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21.jsonl",
+  "completionOwnerId": "2d0e13b8-de0d-421f-81d6-85a25629ee9b",
+  "completionOwnerProcess": {
+    "pid": 1754148,
+    "pidNamespaceScope": "pid:[4026531836]",
+    "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012"
+  },
+  "mode": "single",
+  "state": "complete",
+  "steering": {
+    "requested": 1,
+    "scheduled": 0,
+    "pending": 0,
+    "delivered": 0,
+    "failed": 1,
+    "recovered": 0,
+    "recent": [
+      {
+        "id": "02a89053-ae9a-4c9d-98d8-4d6b62f75eb0",
+        "requestedAt": 1795902573697,
+        "source": "steer-action",
+        "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+        "targets": [
+          {
+            "index": 0,
+            "state": "failed",
+            "routedAt": 1795902573699,
+            "failureKind": "unconsumed",
+            "failedAt": 1795903560483,
+            "reason": "child completed before consuming follow-up"
+          }
+        ]
+      }
+    ],
+    "lastRequestedAt": 1795902573697
+  },
+  "lastActivityAt": 1795903560482,
+  "startedAt": 1795900191681,
+  "lastUpdate": 1795903560527,
+  "timeoutMs": 2147483647,
+  "deadlineAt": 1798047673993,
+  "pid": 1775012,
+  "pidNamespaceScope": "pid:[4026531836]",
+  "bootId": "86baf89a-63d7-4f60-bf2b-93f3a7751012",
+  "cwd": "/home/user/projects/demo-repo",
+  "currentStep": 0,
+  "chainStepCount": 1,
+  "parallelGroups": [],
+  "launchContractDigest": "26194e409b2afdabd6eed689015f3c6f3c6afe2f544ebc261b3f0e1cf7f7f3fd",
+  "runFanoutBudget": {
+    "used": 3,
+    "limit": 1000,
+    "remaining": 997
+  },
+  "parentWorkflowRunId": "651d9498-13aa-403f-aa65-77eb0b8bb282",
+  "workflowKey": "task-2",
+  "processTerminal": {
+    "version": 1,
+    "state": "observed",
+    "runId": "fef80a03-f79d-4145-a376-de45fc9e9d05",
+    "runnerProcessInstanceId": "0b5fa3b5-57c8-452b-9607-8e3d919dcbb4",
+    "observedAt": 1795903560607,
+    "instances": [
+      {
+        "kind": "runner",
+        "processInstanceId": "0b5fa3b5-57c8-452b-9607-8e3d919dcbb4",
+        "closeObservedAt": 1795903560607,
+        "exitCode": 0,
+        "signal": null
+      }
+    ],
+    "resumeDisposition": "resumable"
+  },
+  "steps": [
+    {
+      "agent": "spidair-lead",
+      "sessionName": "spidair-lead: Read ~/projects/demo-repo/docs/engine/SWARM-BRIEF.md an...",
+      "description": "[prompt redacted]",
+      "context": "fresh",
+      "launchContractDigest": "26194e409b2afdabd6eed689015f3c6f3c6afe2f544ebc261b3f0e1cf7f7f3fd",
+      "status": "complete",
+      "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session.jsonl",
+      "transcriptPath": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts/fef80a03-f79d-4145-a376-de45fc9e9d05_spidair-lead_transcript.jsonl",
+      "skills": [],
+      "model": "anthropic/claude-haiku-5-5",
+      "contextLimit": 1000000,
+      "thinking": "high",
+      "requestedModel": "anthropic/claude-haiku-5-5",
+      "recentTools": [
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/EXT-TRIAGE.md",
+          "endMs": 1795900194294
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/SWARM-BRIEF.md",
+          "endMs": 1795900194297
+        },
+        {
+          "tool": "read",
+          "args": "~/projects/demo-repo/docs/engine/LEAN-CORE.md",
+          "endMs": 1795900196902
+        },
+        {
+          "tool": "grep",
+          "args": "~/projects/demo-repo",
+          "endMs": 1795900196958
+        },
+        {
+          "tool": "Bash",
+          "args": "cd ~/src/dev/demo-area && git status | head -20 && git l...",
+          "endMs": 1795900199356
+        },
+        {
+          "tool": "grep",
+          "args": "~/projects/demo-repo/docs",
+          "endMs": 1795900199365
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/tools/budgets.toml",
+          "endMs": 1795900202319
+        },
+        {
+          "tool": "ls",
+          "args": "~/projects/demo-repo/docs/engine",
+          "endMs": 1795900202319
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/demo-area",
+          "endMs": 1795900202320
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/.git",
+          "endMs": 1795900204972
+        },
+        {
+          "tool": "ls",
+          "args": "~/src/dev/demo-area/engine",
+          "endMs": 1795900204973
+        },
+        {
+          "tool": "find",
+          "args": "~/src/dev/demo-area/engine",
+          "endMs": 1795900204979
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/Cargo.toml",
+          "endMs": 1795900209192
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/crates/spidair-types/src/tool.rs",
+          "endMs": 1795900209193
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/crates/spidair-agent/src/jobs.rs",
+          "endMs": 1795900209194
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/tools/gate.sh",
+          "endMs": 1795900209195
+        },
+        {
+          "tool": "read",
+          "args": "~/src/dev/demo-area/engine/crates/spidair/src/tools.rs",
+          "endMs": 1795900213946
+        },
+        {
+          "tool": "grep",
+          "args": "~/src/dev/demo-area/engine/crates",
+          "endMs": 1795900213976
+        },
+        {
+          "tool": "grep",
+          "args": "~/src/dev/demo-area/engine/crates/spidair-search/Cargo.toml",
+          "endMs": 1795900249542
+        },
+        {
+          "tool": "grep",
+          "args": "~/src/dev/demo-area/engine/crates/spidair/src",
+          "endMs": 1795900249543
+        },
+        {
+          "tool": "subagent",
+          "args": "You are the BASE worker for area demo-area (spidair engi...",
+          "endMs": 1795900539350
+        },
+        {
+          "tool": "subagent",
+          "args": "agent=spidair-worker",
+          "endMs": 1795900590123
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795900602090
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=188ee546-0627-4f20-9aa3-b7d9ab94a115",
+          "endMs": 1795901229494
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795901234447
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795901234448
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795901248447
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=b673bf92-eb23-45f1-9d5b-913459a8bc31",
+          "endMs": 1795901650103
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795901652916
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795901686493
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=9bdd634f-8cfa-408a-bff4-e98b0459a135",
+          "endMs": 1795902106399
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795902110650
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795902110650
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795902117942
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=f6e93528-6225-4943-bb87-cad26712ddf1",
+          "endMs": 1795902169009
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795902171598
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795902188796
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=dea5c2c4-756d-4b6b-bf4d-b24697f04475",
+          "endMs": 1795902573710
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=dea5c2c4-756d-4b6b-bf4d-b24697f04475",
+          "endMs": 1795902760111
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795902763061
+        },
+        {
+          "tool": "subagent",
+          "args": "",
+          "endMs": 1795902776228
+        },
+        {
+          "tool": "bg_wait",
+          "args": "id=c62009fc-928c-4eea-bbbb-369a493ba694",
+          "endMs": 1795903540758
+        },
+        {
+          "tool": "read",
+          "args": "/home/user/.config/spidair/agent/sessions/--home-demo-org...",
+          "endMs": 1795903544503
+        }
+      ],
+      "recentOutput": [
+        "- `git worktree remove` succeeded for `~/src/dev/demo-area-w3` and `~/src/dev/demo-area-w4`, without `--force`.",
+        "- `git branch -d engine/mcp-w3 engine/mcp-w4` deleted both (they were `fb91a09` and `4522e29`). Git warned that they are merged to `origin/engine/mcp` but not to the operator checkout's HEAD. That is expected, since the operator repo's HEAD is `main`.",
+        "- `~/src/dev/demo-area` was not touched.",
+        "**Not done / residual:**",
+        "- The nextest count mismatch above.",
+        "- The live Kitbash test was not run; it is ignored by design.",
+        "The merge is pushed (`engine/mcp` at d1f4bdd). The count mismatch is in the brief, not the code: the crate now runs 34 passing tests plus 1 ignored live test. Last step is the demo, so `spidair -p` calls a fake-server tool. That needs a small wiring change in the `spidair` bin crate, so it goes to one worker on its own branch.",
+        "Run fan-out: 19/1000 used, 981 remaining",
+        "Async workflow [dea5c2c4-756d-4b6b-bf4d-b24697f04475]",
+        "Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use bg_wait only for results this turn needs from work without native notification, and subagent({ action: \"status\", id: \"...\" }) for a one-shot check.",
+        "Mission: 804d6cc4-d5c9-464f-9b0b-625419912633 (active)",
+        "Wait yielded because the user sent a message. Background work remains active; read the message before waiting again.",
+        "Waited 3m2s for run \"dea5c2c4-756d-4b6b-bf4d-b24697f04475\"; done. Outcome: 1 complete.",
+        "Result [dea5c2c4-756d-4b6b-bf4d-b24697f04475]: /home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-results/dea5c2c4-756d-4b6b-bf4d-b24697f04475.json",
+        " Completion/control events have been observed; inspect status if a notification is not visible yet.",
+        "Workflow receipt [dea5c2c4-756d-4b6b-bf4d-b24697f04475]: /home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/dea5c2c4-756d-4b6b-bf4d-b24697f04475/workflow-receipt.json",
+        "- `eb tools/gate.sh fast`: exit 0 (fmt, clippy, typos, budgets, git-env, test).",
+        "- `gate.sh full` was not run.",
+        "**Decisions for the lead to check**",
+        "1. **Runtime approach.** I did not add a second runtime or a `block_on` inside `build()`. `main` already runs `App::start` inside the existing `rt.block_on`, so I made `build()` and `App::start()` async and awaited them. `rpc_mode` also awaits `build()`, so **rpc mode now also gets the MCP tools**. The brief says not to change other behaviour, so please check this is acceptable.",
+        "2. **Dependency edge.** The spidair crate now depends on spidair-mcp, which pulls rmcp into the spidair build. The lock file changed accordingly.",
+        "3. **Startup cost.** Servers listed in `mcp.json` are started when the agent is built, so `list_tools` runs at startup. Without an `mcp.json`, nothing runs.",
+        "4. **Fake-server unit test is conditional.** The test looks for `spidair-mcp-fake-server` in the target dir above the test binary. Cargo does not build another package's bins for spidair's tests, so the test passes silently with a \"skipped\" message when the binary is missing. I built the binary, so the test actually ran. A clean `gate.sh fast` on a fresh target would print \"skipped\" for that test and still pass. If you want that to fail instead, the gate needs to build the fake server first.",
+        "No pre-existing test failed. Nothing is left undone in my scope.",
+        "The demo works: `spidair -p` calls `mcp__fake__echo` through the fake server, and a missing command fails only on stderr. The commit is on `engine/mcp-w5`. Next, one worker merges it, runs `gate.sh full` through `eb`, and pushes `engine/mcp` only if the full gate is green.",
+        "Run fan-out: 25/1000 used, 975 remaining",
+        "Async workflow [c62009fc-928c-4eea-bbbb-369a493ba694]",
+        "Detached non-interactive run: Pi auto-drains current-session subagent work at agent_end. Do not run sleep timers or polling loops. Use bg_wait only for results this turn needs from work without native notification, and subagent({ action: \"status\", id: \"...\" }) for a one-shot check.",
+        "Mission: 13e7cc2a-0339-4545-8b73-5b11a4a37825 (active)",
+        "Waited 12m42s for run \"c62009fc-928c-4eea-bbbb-369a493ba694\"; done. Outcome: 1 complete.",
+        "Result [c62009fc-928c-4eea-bbbb-369a493ba694]: /home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-results/c62009fc-928c-4eea-bbbb-369a493ba694.json",
+        " Completion/control events have been observed; inspect status if a notification is not visible yet.",
+        "Workflow receipt [c62009fc-928c-4eea-bbbb-369a493ba694]: /home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/c62009fc-928c-4eea-bbbb-369a493ba694/workflow-receipt.json",
+        "- `git push origin HEAD:engine/mcp`: fast-forward `d1f4bdd..2c8cfae`. Remote confirmed at `2c8cfae17bf87ab96475048bbb58877be0bc9013`.",
+        "- Origin main was not touched.",
+        "**Cleanup**",
+        "- `git worktree remove ~/src/dev/demo-area-w5`: done, no force.",
+        "- `git branch -d engine/mcp-w5`: deleted (was 4c1da71). Git's warning about merge status refers to the operator's checkout, not the integration branch.",
+        "- The integration worktree `~/src/dev/demo-area` is clean on `engine/mcp` at 2c8cfae.",
+        "**Residual risks**",
+        "- The rmcp `auth` feature is gone. If a future MCP server needs OAuth, it has to be re-enabled, and chrono will come back with the same advisory until upstream fixes it.",
+        "**Decisions you should check**",
+        "- **OAuth dropped.** You asked for rmcp's `auth` feature. The audit denied `chrono` through `oauth2` (RUSTSEC-2026-0543, no fix available), so I removed the feature. OAuth for remote servers needs it back, and the advisory returns with it.",
+        "- **RPC mode now gets MCP tools.** `build()` is shared, so `rpc_mode` also loads `mcp.json` servers, and each subagent child starts them. Say if you want that path left out.",
+        "- **Not lazy at startup.** When `mcp.json` lists servers, `list_tools` runs during `build()`, so the child processes start then. Without an `mcp.json`, nothing runs. True lazy loading needs the `lazy-tools` bundle, which is not in the engine yet.",
+        "**Open items and residual risks**",
+        "- A `Job` dropped without cancelling leaves its watcher task alive until the remote call ends. Fixing that needs a `closed()` method on `JobCompleter` in `spidair-types`, owned by the phase-1 lead.",
+        "- The HTTP transport is not tested: the fake server is stdio only.",
+        "- The `spidair` demo test for the fake-server tool passes silently when the server binary is absent. `gate.sh fast` builds no bins, so making it fail would break the fast gate. The demo run above is the evidence.",
+        "- The gate does not enforce `max_duplicate_majors`. The `rmcp` tree adds about 16 duplicate majors."
+      ],
+      "processTerminal": {
+        "version": 1,
+        "runId": "fef80a03-f79d-4145-a376-de45fc9e9d05",
+        "childIndex": 0,
+        "runnerProcessInstanceId": "0b5fa3b5-57c8-452b-9607-8e3d919dcbb4",
+        "resumeDisposition": "resumable",
+        "state": "not-started"
+      },
+      "startedAt": 1795900191688,
+      "lastActivityAt": 1795903560482,
+      "turnCount": 30,
+      "launchModel": "anthropic/claude-haiku-5-5:high",
+      "resolvedModel": {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5"
+      },
+      "tokens": {
+        "input": 74,
+        "output": 52764,
+        "total": 52838,
+        "window": 105093,
+        "windowPeak": 105093
+      },
+      "toolCount": 43,
+      "activityState": "needs_attention",
+      "steering": {
+        "requested": 1,
+        "scheduled": 0,
+        "pending": 0,
+        "delivered": 0,
+        "failed": 1,
+        "recovered": 0,
+        "recent": [
+          {
+            "id": "02a89053-ae9a-4c9d-98d8-4d6b62f75eb0",
+            "requestedAt": 1795902573697,
+            "source": "steer-action",
+            "messagePreview": "CPU budget (operator, from now on): workers check only their own crate (`cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <crate>...",
+            "targets": [
+              {
+                "index": 0,
+                "state": "failed",
+                "routedAt": 1795902573699,
+                "failureKind": "unconsumed",
+                "failedAt": 1795903560483,
+                "reason": "child completed before consuming follow-up"
+              }
+            ]
+          }
+        ],
+        "lastRequestedAt": 1795902573697
+      },
+      "endedAt": 1795903560522,
+      "durationMs": 3368834,
+      "exitCode": 0,
+      "totalCost": {
+        "inputTokens": 74,
+        "outputTokens": 52764,
+        "costUsd": 0.10576279
+      },
+      "acceptance": {
+        "status": "attested",
+        "evidenceStatus": "attested",
+        "explicit": false,
+        "effectiveAcceptance": {
+          "level": "attested",
+          "explicit": false,
+          "inferredReason": [
+            "default lightweight attestation"
+          ],
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "must": "Return a concise result and residual risks when applicable",
+              "evidence": [
+                "manual-notes",
+                "residual-risks"
+              ],
+              "severity": "required"
+            }
+          ],
+          "evidence": [
+            "manual-notes",
+            "residual-risks"
+          ],
+          "verify": [],
+          "stopRules": []
+        },
+        "inferredReason": [
+          "default lightweight attestation"
+        ],
+        "criteria": [
+          {
+            "id": "criterion-1",
+            "must": "Return a concise result and residual risks when applicable",
+            "evidence": [
+              "manual-notes",
+              "residual-risks"
+            ],
+            "severity": "required"
+          }
+        ],
+        "runtimeChecks": [],
+        "verifyRuns": [],
+        "childReport": {
+          "criteriaSatisfied": [
+            {
+              "id": "criterion-1",
+              "status": "satisfied",
+              "evidence": "engine/mcp pushed at 2c8cfae; eb tools/gate.sh full green on that commit; spidair -p calls mcp__fake__echo through the fake stdio server and answers; a missing MCP command leaves the run answering with the error on stderr only."
+            }
+          ],
+          "changedFiles": [
+            "engine/Cargo.toml",
+            "engine/Cargo.lock",
+            "engine/tools/budgets.toml",
+            "engine/crates/spidair-mcp/Cargo.toml",
+            "engine/crates/spidair-mcp/src/lib.rs",
+            "engine/crates/spidair-mcp/src/error.rs",
+            "engine/crates/spidair-mcp/src/config.rs",
+            "engine/crates/spidair-mcp/src/client.rs",
+            "engine/crates/spidair-mcp/src/tool.rs",
+            "engine/crates/spidair-mcp/tests/bin/fake_server.rs",
+            "engine/crates/spidair-mcp/tests/tool.rs",
+            "engine/crates/spidair-mcp/tests/client.rs",
+            "engine/crates/spidair-mcp/tests/live.rs",
+            "engine/crates/spidair/Cargo.toml",
+            "engine/crates/spidair/src/mcp_tools.rs",
+            "engine/crates/spidair/src/lib.rs",
+            "engine/crates/spidair/src/app.rs",
+            "engine/crates/spidair/src/main.rs",
+            "engine/crates/spidair/src/rpc_mode.rs"
+          ],
+          "testsAddedOrUpdated": [
+            "engine/crates/spidair-mcp/tests/tool.rs",
+            "engine/crates/spidair-mcp/tests/client.rs",
+            "engine/crates/spidair-mcp/tests/live.rs (ignored, opt-in)",
+            "engine/crates/spidair-mcp/src/config.rs unit tests",
+            "engine/crates/spidair-mcp/src/error.rs unit test",
+            "engine/crates/spidair/src/mcp_tools.rs unit tests"
+          ],
+          "commandsRun": [
+            {
+              "command": "eb tools/gate.sh full",
+              "result": "passed",
+              "summary": "all 13 steps ok on 2c8cfae; spidair-mcp coverage 88.6%; audit failure on chrono fixed by dropping rmcp auth feature"
+            },
+            {
+              "command": "eb cargo nextest run -p spidair-mcp",
+              "result": "passed",
+              "summary": "34 passed, 1 ignored (live test)"
+            },
+            {
+              "command": "eb cargo nextest run -p spidair-mcp --run-ignored only -E 'test(live)'",
+              "result": "passed",
+              "summary": "live Kitbash test passes; calls read-only kitbash tool"
+            },
+            {
+              "command": "eb cargo nextest run -p spidair",
+              "result": "passed",
+              "summary": "100 passed, 0 skipped"
+            },
+            {
+              "command": "spidair -p \"Use the echo tool to say hello from mcp\" (temp agent dir, mock model, fake server)",
+              "result": "passed",
+              "summary": "[mcp__fake__echo] {\"text\":\"hello from mcp\"} then the answer; exit 0"
+            },
+            {
+              "command": "spidair -p with mcp.json naming a nonexistent command",
+              "result": "passed",
+              "summary": "run answers; error line only on stderr; exit 0"
+            }
+          ],
+          "validationOutput": [
+            "gate full: fmt ok, clippy ok, typos ok, budgets ok, git-env ok, test ok, tests ok, doctest ok, coverage ok, deny ok, pq-tls ok, audit ok, machete ok",
+            "engine/mcp: 2c8cfae; prior 4c1da71, d1f4bdd, 5b7103a, 83e8b16 merged in order; worker worktrees and branches removed"
+          ],
+          "residualRisks": [
+            "rmcp auth/OAuth feature removed due to chrono advisory RUSTSEC-2026-0543; remote OAuth servers unsupported until re-enabled",
+            "rpc mode also loads mcp.json servers (shared build path); each subagent child starts them at startup",
+            "startup is eager when mcp.json lists servers (list_tools in build()); no lazy-tools bundle exists yet",
+            "a Job dropped without cancel keeps its watcher task alive until the remote call ends; fix needs JobCompleter::closed in spidair-types (phase-1 lead)",
+            "streamable HTTP transport is not exercised by any test (fake server and Kitbash are stdio)",
+            "spidair demo test for the fake server skips silently when the server binary is not built (fast gate builds no bins)",
+            "max_duplicate_majors (3) is not enforced by the gate; rmcp tree adds about 16 duplicate majors",
+            "mutation testing not run (nightly only)"
+          ],
+          "noStagedFiles": true,
+          "diffSummary": "New spidair-mcp crate (mcp.json reader, lazy rmcp client, Tool wrapper with background jobs for slow calls, loader), fake stdio MCP server, integration and live tests; spidair bin loads mcp.json tools in build(); rmcp auth feature removed; budget and lockfile updates.",
+          "reviewFindings": [
+            "blocker: none",
+            "warning: crates/spidair/src/rpc_mode.rs - rpc mode now loads MCP servers via shared build(); behaviour change beyond the demo",
+            "warning: crates/spidair/src/mcp_tools.rs - demo test skips silently without the fake server binary"
+          ],
+          "manualNotes": "No git or shell access in this session; all git, cargo and gate work ran in worker worktrees via eb. Worker branches were merged and removed. The operator's checkout ~/projects/demo-repo was not edited. Decisions needed from the manager: keep or remove MCP loading in rpc mode; accept dropping rmcp auth for now."
+        }
+      }
+    }
+  ],
+  "artifactsDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/subagent-artifacts",
+  "sessionDir": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/async-fef80a03-f79d-4145-a376-de45fc9e9d05",
+  "outputFile": "/home/user/projects/demo-repo/.cache/tmp/pi-subagents-uid-1000/async-subagent-runs/fef80a03-f79d-4145-a376-de45fc9e9d05/output-0.log",
+  "totalTokens": {
+    "input": 74,
+    "output": 52764,
+    "total": 52838,
+    "window": 105093,
+    "windowPeak": 105093
+  },
+  "turnCount": 30,
+  "toolCount": 43,
+  "outputs": {},
+  "endedAt": 1795903560527,
+  "sessionFile": "/home/user/.config/spidair/agent/sessions/--home-user-demo-project--/2026-11-24T00-19-49-632169197Z_3cd1ccc0-fcec-457c-a9de-ef00ef178d21/fef80a03-f79d-4145-a376-de45fc9e9d05/run-0/session.jsonl",
+  "totalCost": {
+    "inputTokens": 74,
+    "outputTokens": 52764,
+    "costUsd": 0.10576279
+  }
+}

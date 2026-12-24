@@ -1,0 +1,199 @@
+# Mutation tests on GitHub-hosted runners: cargo mutants, one shard per job, one summary at the end. Every step is
+# engine/tools/mutants.py (its header explains the two kinds of run, the scopes and the exclusions).
+#
+#   weekly (schedule)      the crates with a file in .github/mutants-baseline/, each in shards of its own. The compare job is red
+#                          when a crate's score falls below its stored baseline, a shard is lost twice, or an exclusion of
+#                          engine/.cargo/mutants.toml no longer hides what it says. The maintainer's watcher reports a red run.
+#   changed (by hand)      `changed: true` mutates only the lines the head commit of the ref changes, in every crate. merge-lead
+#                          pushes a base tree and a branch's tree as two commits to mutate/<name> and starts this run; it reads the
+#                          mutants-summary artifact. The run is red only when a shard was lost: survivors are merge-lead's to judge.
+#   by hand                `crates`, `regex`: a part of the weekly run, without the comparison when a regex is given.
+#
+# No secrets, read-only token, no pull_request_target. A shard whose runner was lost is run once more (attempt 2).
+name: mutants
+run-name: "mutants ${{ inputs.changed && 'changed lines' || inputs.regex && 'by regex' || inputs.crates || 'all crates' }} (${{ github.ref_name }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: "crates to mutate, space-separated (empty: every crate with a baseline file)"
+        type: string
+        required: false
+        default: ""
+      regex:
+        description: "only the mutants whose name matches (one regex per line)"
+        type: string
+        required: false
+        default: ""
+      changed:
+        description: "only the lines the head commit changes, in every crate"
+        type: boolean
+        required: false
+        default: false
+      mutants_per_shard:
+        description: "mutants per shard (each shard ~10-25 min at 200)"
+        type: number
+        required: false
+        default: 200
+  schedule:
+    - cron: "23 2 * * 0"
+
+# No token permissions by default: each job asks for what it needs and nothing else.
+permissions: {}
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan (the shard matrix, the mutant counts, the exclusions)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      stale: ${{ steps.plan.outputs.stale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2   # the head commit's diff
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: the shard matrix and the mutant counts (cargo mutants --list, no build)
+        id: plan
+        working-directory: engine
+        env:
+          CRATES: ${{ inputs.crates }}
+          REGEX: ${{ inputs.regex }}
+          CHANGED: ${{ inputs.changed || false }}
+          PER_SHARD: ${{ inputs.mutants_per_shard || 200 }}
+        run: python3 tools/mutants.py plan
+
+  mutants:
+    name: "mutants ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }}"
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read   # the called shard workflow checks out the tree
+    uses: ./.github/workflows/mutants-shard.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+    with:
+      crate: ${{ matrix.crate }}
+      shard: ${{ matrix.shard }}
+      shards: ${{ matrix.shards }}
+      changed: ${{ inputs.changed || false }}
+      regex: ${{ inputs.regex }}
+      attempt: 1
+
+  lost:
+    name: lost shards (no complete status after attempt 1)
+    needs: [plan, mutants]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read     # download the shard artifacts of this run
+      contents: read
+    outputs:
+      retry_matrix: ${{ steps.lost.outputs.retry_matrix }}
+      retry_needed: ${{ steps.lost.outputs.retry_needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-*
+          path: ${{ runner.temp }}/shards
+      - name: the shards without a complete status (lost runner, timeout, failed baseline, partial outcomes)
+        id: lost
+        env:
+          PLANNED: ${{ needs.plan.outputs.matrix }}
+          SHARDS_DIR: ${{ runner.temp }}/shards
+        run: python3 engine/tools/mutants.py lost
+
+  retry:
+    name: "retry ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }} (attempt 2)"
+    needs: lost
+    # always(): a failed shard upstream would otherwise skip this job, which exists for exactly that case
+    if: always() && needs.lost.result == 'success' && needs.lost.outputs.retry_needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.lost.outputs.retry_matrix) }}
+    permissions:
+      contents: read   # the called shard workflow checks out the tree
+    uses: ./.github/workflows/mutants-shard.yml  # zizmor: ignore[self-repository] (this repository's own file, at the same commit)
+    with:
+      crate: ${{ matrix.crate }}
+      shard: ${{ matrix.shard }}
+      shards: ${{ matrix.shards }}
+      changed: ${{ inputs.changed || false }}
+      regex: ${{ inputs.regex }}
+      attempt: 2
+
+  summary:
+    name: summary (one table per crate and file, missed.txt, scores.json)
+    needs: [plan, mutants, lost, retry]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read     # download the shard artifacts of this run
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.plan.outputs.count != '0'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-*
+          path: ${{ runner.temp }}/shards   # one directory per shard artifact
+      - name: one summary of every shard (the best attempt of each)
+        env:
+          SHARDS_DIR: ${{ runner.temp }}/shards
+          SUMMARY_DIR: ${{ runner.temp }}/summary
+          PLANNED: ${{ needs.plan.outputs.matrix }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 engine/tools/mutants.py summary
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-summary
+          path: ${{ runner.temp }}/summary
+          if-no-files-found: error
+          retention-days: 30
+
+  compare:
+    name: scores against the stored baselines, and the exclusions
+    needs: [plan, summary]
+    # A changed-lines or regex run measures a part of each crate: its score says nothing about the baseline.
+    if: always() && needs.summary.result == 'success' && !inputs.changed && inputs.regex == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read     # download the summary artifact of this run
+      contents: read    # the baselines are in the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-summary
+          path: ${{ runner.temp }}/summary
+      - name: each crate's score against .github/mutants-baseline/<crate>.json
+        env:
+          SCORES: ${{ runner.temp }}/summary/scores.json
+          STALE: ${{ needs.plan.outputs.stale }}
+        run: python3 engine/tools/mutants.py compare

@@ -1,0 +1,188 @@
+--- a/vendor/crossterm/Cargo.toml
++++ b/vendor/crossterm/Cargo.toml
+@@ -212,6 +212,7 @@
+ [target."cfg(unix)".dependencies.rustix]
+ version = "1"
+ features = [
++    "event",
+     "std",
+     "stdio",
+     "termios",
+--- a/vendor/crossterm/src/event/source/unix/mio.rs
++++ b/vendor/crossterm/src/event/source/unix/mio.rs
+@@ -6,9 +6,10 @@
+ #[cfg(feature = "event-stream")]
+ use crate::event::sys::Waker;
+ use crate::event::{
+-    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
++    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent, KeyCode,
+ };
+ use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
++use rustix::event::{poll, PollFd, PollFlags, Timespec};
+ 
+ // Tokens to identify file descriptor
+ const TTY_TOKEN: Token = Token(0);
+@@ -69,6 +70,12 @@
+         if let Some(event) = self.parser.next() {
+             return Ok(Some(event));
+         }
++        // Checked directly, not only on the edge: an edge consumed by an earlier poll (a batch that also had a resize)
++        // would leave the input unread until the next key press.
++        read_tty(&self.tty_fd, &mut self.tty_buffer, &mut self.parser);
++        if let Some(event) = self.parser.next() {
++            return Ok(Some(event));
++        }
+ 
+         let timeout = PollTimeout::new(timeout);
+ 
+@@ -91,34 +98,7 @@
+ 
+             for token in self.events.iter().map(|x| x.token()) {
+                 match token {
+-                    TTY_TOKEN => {
+-                        loop {
+-                            match self.tty_fd.read(&mut self.tty_buffer) {
+-                                Ok(read_count) => {
+-                                    if read_count > 0 {
+-                                        self.parser.advance(
+-                                            &self.tty_buffer[..read_count],
+-                                            read_count == TTY_BUFFER_SIZE,
+-                                        );
+-                                    }
+-                                }
+-                                Err(e) => {
+-                                    // No more data to read at the moment. We will receive another event
+-                                    if e.kind() == io::ErrorKind::WouldBlock {
+-                                        break;
+-                                    }
+-                                    // once more data is available to read.
+-                                    else if e.kind() == io::ErrorKind::Interrupted {
+-                                        continue;
+-                                    }
+-                                }
+-                            };
+-
+-                            if let Some(event) = self.parser.next() {
+-                                return Ok(Some(event));
+-                            }
+-                        }
+-                    }
++                    TTY_TOKEN => read_tty(&self.tty_fd, &mut self.tty_buffer, &mut self.parser),
+                     SIGNAL_TOKEN => {
+                         if self.signals.pending().next() == Some(signal_hook::consts::SIGWINCH) {
+                             // TODO Should we remove tput?
+@@ -128,10 +108,12 @@
+                             // not a really long time from the absolute time point of view, but
+                             // it's a really long time from the mio, async-std/tokio executor, ...
+                             // point of view.
++                            // Queued, not returned: a token after this one in the same batch still has to be read
++                            // (its edge is consumed by this poll).
+                             let new_size = crate::terminal::size()?;
+-                            return Ok(Some(InternalEvent::Event(Event::Resize(
++                            self.parser.internal_events.push_back(InternalEvent::Event(Event::Resize(
+                                 new_size.0, new_size.1,
+-                            ))));
++                            )));
+                         }
+                     }
+                     #[cfg(feature = "event-stream")]
+@@ -145,6 +127,10 @@
+                 }
+             }
+ 
++            if let Some(event) = self.parser.next() {
++                return Ok(Some(event));
++            }
++
+             // Processing above can take some time, check if timeout expired
+             if timeout.elapsed() {
+                 return Ok(None);
+@@ -158,6 +144,29 @@
+     }
+ }
+ 
++/// How long a read that ends in an ESC byte waits for the rest of an escape sequence before the byte is the Esc key. A
++/// network or a multiplexer can split a sequence there; what a terminal sends for one key comes far closer together.
++const ESCAPE_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
++/// No wait: only what the tty has now.
++const NO_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
++
++/// Parses all the input the tty has now. Input left unread would not wake a later poll: the edge is consumed here or by an
++/// earlier poll. The tty is not non-blocking, so a read on an empty tty would wait: ask first. Input that ends in an ESC
++/// byte is waited on for [`ESCAPE_WAIT`]: with nothing after it, it is the Esc key.
++fn read_tty(fd: &FileDesc<'_>, buffer: &mut [u8], parser: &mut Parser) {
++    let mut wait = NO_WAIT;
++    while tty_has_input(fd, &wait) {
++        match fd.read(buffer) {
++            Ok(0) => break,
++            Ok(read_count) => parser.advance(&buffer[..read_count]),
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(_) => break,
++        }
++        wait = if parser.ends_in_escape() { ESCAPE_WAIT } else { NO_WAIT };
++    }
++    parser.finish_escape();
++}
++
+ //
+ // Following `Parser` structure exists for two reasons:
+ //
+@@ -195,13 +204,38 @@
+ }
+ 
+ impl Parser {
+-    fn advance(&mut self, buffer: &[u8], more: bool) {
+-        for (idx, byte) in buffer.iter().enumerate() {
+-            let more = idx + 1 < buffer.len() || more;
++    /// Whether the input so far ends in an ESC byte that starts nothing yet: the Esc key, or a sequence cut there.
++    fn ends_in_escape(&self) -> bool {
++        self.buffer == b"\x1B"
++    }
+ 
++    /// Nothing followed the ESC byte the input ended in: it is the Esc key.
++    fn finish_escape(&mut self) {
++        if self.ends_in_escape() {
++            self.push_escape();
++            self.buffer.clear();
++        }
++    }
++
++    fn push_escape(&mut self) {
++        self.internal_events
++            .push_back(InternalEvent::Event(Event::Key(KeyCode::Esc.into())));
++    }
++
++    fn advance(&mut self, buffer: &[u8]) {
++        for byte in buffer {
+             self.buffer.push(*byte);
+ 
+-            match parse_event(&self.buffer, more) {
++            // Two ESC bytes: the first is the Esc key, the second may start a sequence (or be the key again). parse_event
++            // makes one key of the pair and drops the second byte.
++            if self.buffer == b"\x1B\x1B" {
++                self.push_escape();
++                self.buffer.pop();
++                continue;
++            }
++
++            // An ESC byte alone is never complete here: read_tty decides (see ends_in_escape).
++            match parse_event(&self.buffer, true) {
+                 Ok(Some(ie)) => {
+                     self.internal_events.push_back(ie);
+                     self.buffer.clear();
+@@ -227,3 +261,15 @@
+         self.internal_events.pop_front()
+     }
+ }
++
++/// Whether the tty has input (or a hangup) to read within `wait`.
++fn tty_has_input(fd: &FileDesc<'_>, wait: &Timespec) -> bool {
++    loop {
++        let mut fds = [PollFd::new(fd, PollFlags::IN)];
++        match poll(&mut fds, Some(wait)) {
++            Ok(ready) => return ready > 0,
++            Err(rustix::io::Errno::INTR) => continue,
++            Err(_) => return false,
++        }
++    }
++}
