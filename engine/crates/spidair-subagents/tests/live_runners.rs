@@ -12,7 +12,7 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use spidair_subagents::model::RunStatus;
 use spidair_subagents::runner::{LaunchRequest, Runner, kill_children_for_restart, stop_live};
-use spidair_subagents::settings::Settings;
+use spidair_subagents::settings::{Settings, mark_restarted};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -88,4 +88,32 @@ async fn a_restart_kills_the_children_of_every_runner_and_leaves_their_records()
         assert!(!node.output.exists(), "no section is written for the killed run");
     }
     assert_eq!(kill_children_for_restart(), 0, "nothing is left to kill");
+}
+
+/// An `exec` keeps the pid, so the runs of the engine before look as if their owner lived: only a restarted engine may take
+/// them over.
+#[tokio::test]
+async fn only_an_engine_marked_as_restarted_takes_over_the_runs_of_its_own_pid() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let runs = dir.path().join("runs");
+        let runner = Runner::new(Settings::default(), vec![], runs, dir.path().to_path_buf(), 0, None);
+        runner.set_session(Some("session"));
+        runner
+    };
+    let before = start();
+    let run = before
+        .registry()
+        .add(None, "delegate", "work", 1, dir.path().to_path_buf(), None, None, false);
+    let id = run.unwrap().id;
+    assert!(start().registry().get(&id).is_none(), "its owner is alive");
+    mark_restarted();
+    let adopted = start().registry().get(&id).unwrap();
+    assert_eq!(adopted.status, RunStatus::Interrupted);
+    assert!(
+        adopted.activity.contains("the engine restarted"),
+        "{}",
+        adopted.activity
+    );
 }

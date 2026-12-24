@@ -2652,6 +2652,51 @@ mod tests {
         assert_eq!((reopened.garbage_lines(), reopened.is_read_only()), (0, false));
     }
 
+    /// The footer warns while the conversation is not in the file.
+    #[test]
+    fn a_session_takes_messages_unless_it_is_full_lost_or_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        save_user(&mut session, "one").unwrap();
+        assert!(session.takes_messages());
+        DISK_FULL.set(true);
+        save_user(&mut session, "two").unwrap_err();
+        assert!(!session.takes_messages(), "a message is held");
+        DISK_FULL.set(false);
+        save_user(&mut session, "three").unwrap();
+        assert!(session.takes_messages(), "the disk has room again");
+
+        let odd = dir.path().join("odd.jsonl");
+        fs::write(&odd, [fs::read(&path).unwrap().as_slice(), b"[1]\n"].concat()).unwrap();
+        assert!(!Session::open(&odd).unwrap().takes_messages(), "read-only");
+
+        let mut handed_over = Session::open(&path).unwrap();
+        handed_over.release_hold();
+        assert!(handed_over.takes_messages(), "the new engine saves it");
+
+        fs::remove_file(&path).unwrap();
+        save_user(&mut session, "four").unwrap_err();
+        assert!(!session.takes_messages(), "the file is gone");
+    }
+
+    /// A large session opens from its index, which covers the whole file: nothing is torn, so the append is its line only.
+    #[test]
+    fn an_append_to_a_session_opened_from_its_index_adds_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 2 << 20);
+        drop(Session::open(&path).unwrap());
+        assert!(index::index_path(&path).exists(), "the first open wrote the index");
+        let before = fs::read(&path).unwrap();
+        let mut session = Session::open(&path).unwrap();
+        save_user(&mut session, "next").unwrap();
+        let after = fs::read(&path).unwrap();
+        let added = after.strip_prefix(before.as_slice()).unwrap();
+        assert_eq!(added.first(), Some(&b'{'), "no empty line before it");
+        let lines: Vec<&[u8]> = added.split(|b| *b == b'\n').collect();
+        assert!(matches!(lines.as_slice(), [_, []]), "one line and its end");
+    }
+
     #[test]
     fn a_hand_over_writes_the_held_messages_or_is_refused() {
         let dir = tempfile::tempdir().unwrap();
