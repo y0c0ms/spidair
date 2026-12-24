@@ -1,0 +1,13 @@
+---
+source: crates/spidair-tui/src/voice/tests.rs
+assertion_line: 409
+expression: shown
+---
+
+
+
+ ● Heard: why are the staging pods restarting every few minutes
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ you · mic open  00:42                        [mute mic] [stop speaking] [1x] │
+│ you   why are the staging pods restarting every few minutes                  │
+╰──────────────────────────────────────────────────────────────────────────────╯

@@ -1,0 +1,460 @@
+//! Randomised schedules of the subagent runs, with `shuttle`: the runner itself runs (launch, driver, slot queue, reply,
+//! revival, suspend, stop), with a scheduling point before each lock of a run and of the registry, and its waits on tokio's
+//! semaphore and channels as they are (see `spidair_testkit::race`). Only the child process is pretended
+//! (`child/pretend.rs`).
+//!
+//! What a run must keep, whatever comes at the same moment: one child at a time, no turn of it cut off by a second prompt, a
+//! slot held only while it works, and an end that everybody who waits for it sees.
+
+use spidair_testkit::race;
+
+use super::*;
+use crate::child::pretend::{ASK, HANG, Seen, children_of, forget_children};
+use crate::tool::{Remaining, allocation_of, launch_allocated};
+
+thread_local! {
+    /// The folder of a test's schedules. A schedule that deadlocks leaves its own behind; this one goes with the test's thread.
+    static BASE: tempfile::TempDir = tempfile::tempdir().expect("a folder");
+}
+
+/// A runner with `slots` active-run slots, and its folder.
+struct Rig {
+    runner: Arc<Runner>,
+    dir: tempfile::TempDir,
+}
+
+impl Rig {
+    fn new(slots: usize) -> Self {
+        forget_children();
+        let dir = BASE.with(|base| tempfile::tempdir_in(base.path())).expect("a folder");
+        let settings = Settings {
+            max_active_runs: slots,
+            child_command: vec!["pretended".into()],
+            ..Settings::default()
+        };
+        let runner = Runner::with_timeout(
+            settings,
+            Vec::new(),
+            dir.path().join("runs"),
+            dir.path().to_path_buf(),
+            0,
+            None,
+            None,
+            None,
+        );
+        Self { runner, dir }
+    }
+
+    fn req(&self, task: &str) -> LaunchRequest {
+        LaunchRequest {
+            agent: None,
+            task: task.into(),
+            cwd: self.dir.path().to_path_buf(),
+            worktree: false,
+            model: None,
+            thinking: None,
+            budget: None,
+        }
+    }
+
+    fn launch(&self, task: &str) -> RunId {
+        self.runner.launch(self.req(task)).expect("a launch")
+    }
+
+    /// Runs `work` with the runner as a task of its own, from some moment on.
+    fn beside<F>(&self, work: impl FnOnce(Arc<Runner>) -> F) -> shuttle::future::JoinHandle<F::Output>
+    where
+        F: Future<Output: Send + 'static> + Send + 'static,
+    {
+        let work = work(Arc::clone(&self.runner));
+        race::spawn(async move {
+            race::some_time(10).await;
+            work.await
+        })
+    }
+
+    fn reply(&self, id: &RunId, text: &'static str) -> shuttle::future::JoinHandle<Result<()>> {
+        let id = id.clone();
+        self.beside(|runner| async move { runner.reply(&id, text).await })
+    }
+
+    async fn segment(&self, id: &str) -> Segment {
+        self.runner.wait(id).await.expect("a segment")
+    }
+
+    fn status(&self, id: &str) -> RunStatus {
+        self.runner.registry.get(id).expect("the run").status
+    }
+
+    /// The engine quits: every run ends, no child is left, and no slot is held.
+    async fn quit(&self, slots: usize) {
+        self.runner.stop_all().await;
+        race::quiet().await;
+        let ids: Vec<RunId> = self.runner.lock().keys().cloned().collect();
+        for id in ids {
+            let status = self.status(&id);
+            assert!(
+                !matches!(status, RunStatus::Running | RunStatus::Queued),
+                "a run is shown as {status:?} after the engine's exit"
+            );
+            assert!(
+                children_of(&id).iter().all(|child| !child.alive()),
+                "a child outlives the engine"
+            );
+        }
+        let mut free = Vec::new();
+        for _ in 0..slots {
+            free.push(self.runner.budget.slot().await);
+        }
+    }
+}
+
+// Two replies to one waiting run: the operator's in the Jobs tab and the agent's.
+
+/// A reply, as the runner takes it or as it did before.
+type Reply = fn(Arc<Runner>, RunId, &'static str) -> BoxFuture<'static, Result<()>>;
+
+fn reply(runner: Arc<Runner>, id: RunId, text: &'static str) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move { runner.reply(&id, text).await })
+}
+
+/// The reply as it was: what it knows of the run and of its budget is from before the wait for a slot.
+fn reply_on_old_knowledge(runner: Arc<Runner>, id: RunId, text: &'static str) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let run = runner.run(&id)?;
+        let child = run.live().child.clone();
+        let child = child.ok_or_else(|| Error::Child(format!("run {id} has ended")))?;
+        let (left, spent) = runner.prompt_limits(&id)?;
+        let slot = runner.budget.slot().await;
+        let mut live = run.live();
+        if live.ended {
+            return Err(Error::Child(format!("run {id} has ended")));
+        }
+        live.slot = Some(slot);
+        live.spent_at_prompt = spent;
+        let _ = runner.registry.set_status(&id, RunStatus::Running);
+        run.segment.send_replace(None);
+        child.resume(&left, text)
+    })
+}
+
+async fn two_replies(reply: Reply) {
+    let rig = Rig::new(2);
+    let asks = rig.launch(ASK);
+    assert_eq!(rig.segment(&asks).await.status, RunStatus::Waiting);
+    // Other runs have both slots, so the replies wait, and get one each.
+    let busy = [rig.launch("work"), rig.launch("work")];
+    let replies = ["this one", "that one"].map(|text| {
+        let id = asks.clone();
+        rig.beside(|runner| reply(runner, id, text))
+    });
+    let mut taken = 0;
+    for reply in replies {
+        // The second one is refused when the run has already ended with the first one's answer.
+        taken += usize::from(reply.await.expect("a reply").is_ok());
+    }
+    assert!(taken >= 1, "nobody's reply was taken");
+    let end = rig.segment(&asks).await;
+    assert_eq!(end.status, RunStatus::Done, "the working run was cut off: {}", end.text);
+    for id in &busy {
+        rig.segment(id).await;
+    }
+    rig.quit(2).await;
+}
+
+#[test]
+fn two_replies_to_a_waiting_run_leave_it_working() {
+    race::explore(|| two_replies(reply));
+}
+
+#[test]
+#[should_panic(expected = "the working run was cut off")]
+fn a_reply_that_does_not_look_again_is_found_by_exploration() {
+    race::find(|| two_replies(reply_on_old_knowledge));
+}
+
+/// Two replies to a run that has finished, with one slot: the first revives it, and the second must not wait for the slot
+/// that the revived run holds.
+#[test]
+fn a_second_reply_to_a_finished_run_does_not_wait_for_its_end() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch("work");
+        assert_eq!(rig.segment(&id).await.status, RunStatus::Done);
+        // The revived run hangs, so a reply that waited for its slot would never return.
+        for reply in [rig.reply(&id, HANG), rig.reply(&id, HANG)] {
+            let _ = reply.await.expect("a reply");
+        }
+        rig.quit(1).await;
+    });
+}
+
+// The state a reply shows while it waits for a slot.
+
+/// Two replies again, to a run that then works for long: it is shown as running, whoever of the two came first.
+async fn shown_after_two_replies(second: Reply) {
+    let rig = Rig::new(2);
+    let id = rig.launch(ASK);
+    rig.segment(&id).await;
+    let target = id.clone();
+    let replies = [rig.reply(&id, HANG), rig.beside(|runner| second(runner, target, HANG))];
+    for reply in replies {
+        reply.await.expect("a reply").expect("the reply is taken");
+    }
+    let works = rig.runner.run(&id).expect("the run").segment.borrow().is_none();
+    let shown = rig.status(&id);
+    assert!(
+        !works || shown == RunStatus::Running,
+        "a working run is shown as {shown:?}"
+    );
+    rig.quit(2).await;
+}
+
+#[test]
+fn a_run_that_works_again_is_shown_as_running() {
+    race::explore(|| shown_after_two_replies(reply));
+}
+
+/// The wait as it was: the status is changed whatever the run does by then, and put back to what it was before.
+fn reply_that_marks_a_working_run(runner: Arc<Runner>, id: RunId, _: &'static str) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let before = runner.registry.get(&id).expect("the run").status;
+        runner.registry.set_status(&id, RunStatus::Queued)?;
+        race::pause().await;
+        if runner.registry.get(&id).is_some_and(|n| n.status == RunStatus::Queued) {
+            runner.registry.set_status(&id, before)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[should_panic(expected = "a working run is shown as")]
+fn a_wait_that_marks_a_working_run_is_found_by_exploration() {
+    race::find(|| shown_after_two_replies(reply_that_marks_a_working_run));
+}
+
+// A run suspended while it was queued, then revived.
+
+/// A start that has asked for its slot.
+type Start = fn(Arc<Runner>, RunId, SlotRequest) -> BoxFuture<'static, ()>;
+
+/// A run waits for its first slot, is suspended (its launching call was aborted) and revived by a reply. Its first start,
+/// which still stands in the slot queue, must not start a second child beside the revival's. `also` is one more start that
+/// stands there.
+async fn revived_from_the_queue(also: Option<Start>) {
+    let rig = Rig::new(2);
+    let busy = [rig.launch("work"), rig.launch("work")];
+    let queued = rig.launch(HANG);
+    if let Some(start) = also {
+        let (id, slot) = (queued.clone(), rig.runner.budget.request_slot());
+        race::spawn(start(Arc::clone(&rig.runner), id, slot));
+    }
+    rig.runner.suspend(&queued).await.expect("suspended");
+    let reply = rig.reply(&queued, HANG);
+    for id in &busy {
+        rig.segment(id).await;
+    }
+    reply.await.expect("the reply").expect("the run is revived");
+    race::quiet().await;
+    let second = children_of(&queued).iter().any(|child| child.second);
+    assert!(!second, "a second child was started on the session file of a live one");
+    rig.quit(2).await;
+}
+
+#[test]
+fn a_run_revived_from_the_queue_gets_one_child() {
+    race::explore(|| revived_from_the_queue(None));
+}
+
+/// The first start as it was: it only asks whether the run has ended, which a revival takes back.
+fn start_unless_ended(runner: Arc<Runner>, id: RunId, slot: SlotRequest) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let _slot = slot.wait().await;
+        let run = runner.run(&id).expect("the run");
+        let (ended, round) = {
+            let live = run.live();
+            (live.ended, live.round)
+        };
+        if !ended {
+            let cwd = runner.cwd.clone();
+            let _ = runner.spawn_child(&run, &id, round, &cwd, None).await;
+        }
+    })
+}
+
+#[test]
+#[should_panic(expected = "a second child was started")]
+fn a_first_start_that_outlives_its_round_is_found_by_exploration() {
+    race::find(|| revived_from_the_queue(Some(start_unless_ended)));
+}
+
+// The budget of a reply that waits for a slot.
+
+fn tokens(max: u64) -> Limits {
+    Limits {
+        max_tokens: Some(max),
+        ..Limits::NONE
+    }
+}
+
+/// The parent changes the run's allocation while a reply to it waits for a slot, and once more: the child ends up with the
+/// limit the registry shows.
+async fn allocations_during_a_reply(reply: Reply) {
+    let rig = Rig::new(1);
+    let id = rig.launch(ASK);
+    rig.runner.set_allocation(&id, tokens(1_000)).await.expect("allocated");
+    rig.segment(&id).await;
+    let target = id.clone();
+    let reply = rig.beside(|runner| reply(runner, target, HANG));
+    let changes = [2_000, 3_000].map(|max| {
+        let id = id.clone();
+        rig.beside(|runner| async move { runner.set_allocation(&id, tokens(max)).await })
+    });
+    reply.await.expect("the reply").expect("the reply is taken");
+    for change in changes {
+        change.await.expect("a change").expect("allocated");
+    }
+    race::quiet().await;
+    let node = rig.runner.registry.get(&id).expect("the run");
+    let shown = node.allocation.and_then(|a| a.max_tokens);
+    let child: Arc<Seen> = children_of(&id).pop().expect("a child");
+    let last = child.told("budget").last().and_then(|line| line["maxTokens"].as_u64());
+    assert_eq!(last, shown, "the child works with another limit than the one shown");
+    rig.quit(1).await;
+}
+
+#[test]
+fn the_child_ends_up_with_the_allocation_the_registry_shows() {
+    race::explore(|| allocations_during_a_reply(reply));
+}
+
+#[test]
+#[should_panic(expected = "the child works with another limit than the one shown")]
+fn a_limit_read_before_the_wait_is_found_by_exploration() {
+    race::find(|| allocations_during_a_reply(reply_on_old_knowledge));
+}
+
+// The end of a run whose caller goes away.
+
+/// Esc drops the call that suspends a run half a second later, wherever it is; then the engine quits. A run left half ended
+/// would make that wait for ever, which the exploration reports as a deadlock.
+async fn a_dropped_end(suspend: fn(Arc<Runner>, RunId) -> BoxFuture<'static, ()>) {
+    let rig = Rig::new(1);
+    let id = rig.launch(HANG);
+    race::quiet().await;
+    let target = id.clone();
+    let call = rig.beside(|runner| suspend(runner, target));
+    race::some_time(20).await;
+    call.abort();
+    let _ = call.await;
+    rig.quit(1).await;
+    assert_eq!(rig.status(&id), RunStatus::Interrupted);
+}
+
+#[test]
+fn an_end_goes_through_when_its_caller_is_dropped() {
+    race::explore(|| {
+        a_dropped_end(|runner, id| {
+            Box::pin(async move {
+                let _ = runner.suspend(&id).await;
+            })
+        })
+    });
+}
+
+/// The end as it was: all of it in the call, so a dropped call leaves the run ended for some and running for others.
+fn suspend_within_the_call(runner: Arc<Runner>, id: RunId) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let run = runner.run(&id).expect("the run");
+        let child = {
+            let mut live = run.live();
+            live.ended = true;
+            live.child.take()
+        };
+        if let Some(child) = child {
+            child.stop().await;
+        }
+        let mut live = run.live();
+        let text = EXIT_TEXT.to_owned();
+        write_segment(&runner.registry, &run, &mut live, &id, RunStatus::Interrupted, text);
+        run.stopped.send_replace(true);
+    })
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn an_end_that_lives_in_its_call_is_found_by_exploration() {
+    race::find(|| a_dropped_end(suspend_within_the_call));
+}
+
+// Anything at once.
+
+/// A reply, a stop, a suspend and an interrupt reach one run together, and the engine quits.
+#[test]
+fn whatever_reaches_a_run_at_once_the_engine_can_quit() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch(ASK);
+        rig.launch("work");
+        let first = rig.reply(&id, HANG);
+        let second = rig.reply(&id, "go on");
+        let [a, b, c] = [id.clone(), id.clone(), id.clone()];
+        let suspend = rig.beside(|runner| async move { runner.suspend(&a).await });
+        let interrupt = rig.beside(|runner| async move { runner.interrupt(&b).await });
+        let third = rig.beside(|runner| async move {
+            race::pause().await;
+            runner.reply(&c, HANG).await
+        });
+        // Each may be refused, by the state it finds; none may hang.
+        for call in [first, second, suspend, interrupt, third] {
+            let _ = call.await.expect("a call");
+        }
+        let second = children_of(&id).iter().any(|child| child.second);
+        assert!(!second, "a second child was started on the session file of a live one");
+        rig.quit(1).await;
+    });
+}
+
+// Two launches from one budget.
+
+/// Two `subagent` calls of one response each take 600 of the 1,000 tokens the parent has left: one of them is refused.
+async fn two_launches(launch: fn(&Arc<Runner>, LaunchRequest) -> Result<RunId>) {
+    let rig = Rig::new(2);
+    let calls = [(); 2].map(|()| {
+        let req = LaunchRequest {
+            budget: Some(tokens(600)),
+            ..rig.req(HANG)
+        };
+        rig.beside(|runner| async move { launch(&runner, req) })
+    });
+    let mut launched = 0;
+    for call in calls {
+        launched += usize::from(call.await.expect("a call").is_ok());
+    }
+    assert_eq!(launched, 1, "the parent's rest was given away twice");
+    rig.quit(2).await;
+}
+
+/// What a parent with 1,000 tokens for its runs has left.
+fn rest_of(runner: &Arc<Runner>) -> Remaining {
+    let registry = Arc::clone(&runner.registry);
+    Arc::new(move || tokens(1_000_u64.saturating_sub(committed(&registry).tokens)))
+}
+
+#[test]
+fn two_launches_at_once_do_not_share_one_rest() {
+    race::explore(|| two_launches(|runner, req| launch_allocated(runner, Some(&rest_of(runner)), req)));
+}
+
+/// The rest read, and the launch after it, with nothing held.
+#[test]
+#[should_panic(expected = "the parent's rest was given away twice")]
+fn a_rest_read_before_the_launch_is_found_by_exploration() {
+    race::find(|| {
+        two_launches(|runner, req| {
+            let allocation = allocation_of(Some(&rest_of(runner)), req.budget).map_err(Error::Budget)?;
+            runner.launch_with(req, allocation)
+        })
+    });
+}
