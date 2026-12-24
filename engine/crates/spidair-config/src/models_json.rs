@@ -228,6 +228,17 @@ mod tests {
         assert_eq!(subagent(&file, "p", "m"), None);
     }
 
+    /// Only a missing file may be started afresh: a file saved in another encoding holds the operator's providers and keys.
+    #[test]
+    fn a_file_that_is_not_utf_8_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        let latin1 = b"{\"providers\": {\"\xe9\": {\"apiKey\": \"k\"}}}";
+        std::fs::write(&file, latin1).unwrap();
+        assert!(set_subagent(&file, "p", "m", Some(false)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), latin1);
+    }
+
     /// The text of `path` as a reader sees it while writers replace the file: a rename that another writer's rename
     /// refuses on Windows is retried, a read that gets a whole file is returned.
     fn read_whole(path: &Path) -> String {

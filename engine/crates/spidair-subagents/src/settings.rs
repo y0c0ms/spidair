@@ -621,4 +621,38 @@ mod tests {
         };
         assert_eq!(capped.offered(1), (true, true));
     }
+
+    #[test]
+    fn the_limit_of_the_parent_replaces_only_the_depth_limit_of_the_child() {
+        let own = || Settings {
+            max_depth: 1,
+            max_active_runs: 9,
+            ..Settings::default()
+        };
+        let inherited = Settings {
+            max_depth: 3,
+            max_active_runs: 9,
+            ..Settings::default()
+        };
+        assert_eq!(own().with_inherited_limit(Some("3")), inherited);
+        assert_eq!(own().with_inherited_limit(None), own());
+        assert_eq!(own().with_inherited_limit(Some("x")), own());
+    }
+
+    /// A child must not run without the limits its parent gave it.
+    #[test]
+    fn the_budget_from_the_environment_is_read_or_refused() {
+        assert_eq!(budget_of(None).unwrap(), Limits::NONE);
+        assert_eq!(
+            budget_of(Some(r#"{"maxTurns": 5, "maxTokens": 300, "maxCost": 0.5}"#)).unwrap(),
+            Limits {
+                max_turns: Some(5),
+                max_tokens: Some(300),
+                max_cost_usd: Some(0.5),
+            }
+        );
+        for bad in ["", "no json", r#"{"maxTurn": 5}"#, r#"{"maxTokens": 0}"#] {
+            assert!(budget_of(Some(bad)).is_err(), "{bad}");
+        }
+    }
 }

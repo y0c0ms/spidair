@@ -688,6 +688,18 @@ mod tests {
         req.anchor_from = 2;
         assert_eq!(anchor_index(&req), None);
         assert_eq!(clamp_to_context(&req, 8192), 8192);
+        // The next answer is one: its usage (20,000) and the message after it (200) leave 35,704 of the 60,000.
+        let answered = AssistantMessage {
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input: 20_000,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        };
+        req.messages
+            .extend([answered.into(), UserMessage::new("z".repeat(700)).into()]);
+        assert_eq!(clamp_to_context(&req, 60_000), 35_704);
     }
 
     #[test]

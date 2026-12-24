@@ -184,3 +184,23 @@ fn known_role_with_bad_fields_is_kept_raw() {
     let block: ContentBlock = serde_json::from_value(json!({"type": "text"})).unwrap();
     assert!(matches!(block, ContentBlock::Other(_)));
 }
+
+#[test]
+fn an_answer_brought_over_from_another_tool_says_so() {
+    let answer = |extra: Value| -> spidair_types::AssistantMessage {
+        let mut line = json!({
+            "role": "assistant", "content": [{"type": "text", "text": "Done."}], "api": "anthropic-messages",
+            "provider": "anthropic", "model": "claude", "stopReason": "stop", "timestamp": 1,
+            "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2},
+        });
+        line.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap());
+        match serde_json::from_value(line).unwrap() {
+            Message::Assistant(a) => a,
+            other => panic!("not an answer: {other:?}"),
+        }
+    };
+    assert!(answer(json!({"importedFrom": "claude"})).is_imported());
+    assert!(!answer(json!({})).is_imported(), "an answer of this engine");
+}

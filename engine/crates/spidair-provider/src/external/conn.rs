@@ -543,9 +543,17 @@ mod tests {
     #[test]
     fn an_idle_check_asks_nothing_of_a_program_that_is_closed() {
         let sh = shared();
+        let stop = sh.stop.subscribe();
         lock(&sh.tables).closed = true;
         assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow(), "a closed program is not asked to stop");
+        assert!(!*stop.borrow(), "a closed program is not asked to stop");
+    }
+
+    #[test]
+    fn an_idle_check_does_not_wait_on_for_a_program_that_is_stopping() {
+        let sh = shared();
+        lock(&sh.tables).stopping = true;
+        assert_eq!(sh.idle_check(Duration::from_mins(1)), None);
     }
 
     #[test]
@@ -599,7 +607,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             "a request in flight does not count as idle"
         );
-        assert!(!*sh.stop.borrow());
+        assert!(!*stop.borrow());
         drop(guard);
 
         lock(&sh.tables).last = Some(ten_seconds_ago());
@@ -615,14 +623,6 @@ mod tests {
         };
         lock(&sh.tables).last = Some(ten_seconds_ago());
         assert_eq!(sh.idle_check(Duration::from_secs(5)), Some(Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn a_closed_program_is_never_stopped_by_the_idle_check() {
-        let sh = shared();
-        lock(&sh.tables).closed = true;
-        assert_eq!(sh.idle_check(Duration::ZERO), None);
-        assert!(!*sh.stop.borrow());
     }
 
     #[tokio::test]

@@ -406,6 +406,21 @@ mod tests {
         assert_eq!(parse_iso_ms("not a time"), None);
     }
 
+    /// A provider's window may report a reset that is not a time. Text after the sign that is not plain digits is no offset,
+    /// also when a character of several bytes stands there.
+    #[test]
+    fn a_reset_that_is_not_a_time_is_no_reset() {
+        for resets_at in ["2026-11-25T18:30:00+€1", "2026-11-25T18:30:00-soon", "+12€"] {
+            let window = UsageWindow {
+                label: "5h window".into(),
+                utilization_pct: 100.0,
+                resets_at: Some(resets_at.into()),
+                detail: None,
+            };
+            assert_eq!(exhausted_reset_at(&[window]), None, "{resets_at}");
+        }
+    }
+
     #[test]
     fn with_no_reset_time_the_probe_waits_15_then_30_then_60_minutes() {
         let probe = |resumes| plan_resume(&[], "rate_limit_error", NOW, resumes);

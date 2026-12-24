@@ -489,6 +489,28 @@ async fn a_program_silent_after_accepting_a_stream_ends_it_as_a_retryable_stall(
     p.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_shutdown_closes_the_programs_input_and_waits_until_it_has_ended() {
+    need_node!();
+    let dir = Scratch::new();
+    let js = r"
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = require('readline').createInterface({input: process.stdin});
+rl.on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.type === 'hello') send({type:'response',id:m.id,command:'hello',success:true,data:{protocol:1,name:'x',capabilities:{}}});
+});
+rl.on('close', () => { require('fs').writeFileSync(process.argv[1], 'saved'); process.exit(0); });";
+    let saved = dir.file("saved.txt");
+    let mut spec = ExternalSpec::new("saver", "node");
+    spec.args = vec!["-e".into(), js.into(), saved.to_string_lossy().into_owned()];
+    let p = ExternalProvider::new(spec);
+    p.hello().await.unwrap();
+    assert!(!saved.exists(), "it runs on until it is asked to stop");
+    p.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&saved).unwrap_or_default(), "saved");
+}
+
 /// A login UI that answers from a script and records what it was asked.
 struct Script {
     answers: Mutex<VecDeque<Option<String>>>,
