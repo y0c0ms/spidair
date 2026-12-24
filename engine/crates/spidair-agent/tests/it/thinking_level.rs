@@ -76,6 +76,22 @@ async fn a_changed_level_reaches_the_next_request_of_a_responses_model_that_take
 }
 
 #[tokio::test]
+async fn a_level_the_model_lacks_is_kept_as_the_choice_while_another_is_sent() {
+    let mock = Mock::new(vec![text("one")]);
+    let agent = agent(&mock);
+    agent.set_thinking_as(ThinkingLevel::Xhigh, ThinkingLevel::High);
+    agent.prompt(UserMessage::new("first")).await;
+    assert_eq!(mock.request(0).thinking, ThinkingLevel::High);
+    assert_eq!(agent.chosen_thinking(), ThinkingLevel::Xhigh);
+    agent.set_thinking(ThinkingLevel::Low);
+    assert_eq!(
+        agent.chosen_thinking(),
+        ThinkingLevel::Low,
+        "the new choice replaces it"
+    );
+}
+
+#[tokio::test]
 async fn a_compaction_fixes_the_chosen_level_again() {
     let mock = Mock::new(vec![text("one"), text("two")]);
     let agent = agent(&mock);
