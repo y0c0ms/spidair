@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -136,10 +135,6 @@ pub struct Child {
     tree: Arc<Mutex<ProcessTree>>,
     /// Dropped with the `Child`: tells the wait task to kill the group.
     _kill: oneshot::Sender<()>,
-    /// Set by the reader while the child ended its reply and waits for its jobs: its agent is idle then.
-    held: Arc<AtomicBool>,
-    /// Tells the reader to give that wait up (see [`Child::abort`]).
-    interrupt: mpsc::UnboundedSender<()>,
 }
 
 impl Child {
@@ -200,8 +195,6 @@ impl Child {
         let (tail_tx, tail) = watch::channel(Vec::new());
         tokio::spawn(stderr_tail(stderr, tail_tx));
         let (tx, rx) = mpsc::unbounded_channel();
-        let held = Arc::new(AtomicBool::new(false));
-        let (interrupt, interrupts) = mpsc::unbounded_channel();
         let reader = Reader {
             replies: commands.downgrade(),
             log,
@@ -210,9 +203,6 @@ impl Child {
             jobs: BTreeSet::new(),
             asked: false,
             held: None,
-            holding: Arc::clone(&held),
-            interrupts,
-            heard: Instant::now(),
         };
         tokio::spawn(reader.run(stdout, tail, exit.clone()));
         let child = Self {
@@ -221,8 +211,6 @@ impl Child {
             exit,
             tree,
             _kill: kill,
-            held,
-            interrupt,
         };
         Ok((child, rx))
     }
@@ -275,13 +263,8 @@ impl Child {
         self.send(&prompt_command(text))
     }
 
-    /// Sends a steering message for the running turn. A child that waits for its jobs is idle and a `steer` would stay in
-    /// its queue until one ends: it gets a prompt, which starts a run (and is a steer when a job's end just has).
+    /// Sends a steering message for the running turn.
     pub async fn steer(&self, text: &str) -> Result<()> {
-        if self.held.load(Ordering::Acquire) {
-            return self
-                .send(&json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"}));
-        }
         self.send(&json!({"type": "steer", "message": text}))
     }
 
@@ -292,12 +275,8 @@ impl Child {
         self.send(&prompt_command(text))
     }
 
-    /// Aborts the running turn; the child stays alive. A child that waits for its jobs has no turn to abort: the reader
-    /// ends the wait.
+    /// Aborts the running turn; the child stays alive.
     pub async fn abort(&self) -> Result<()> {
-        if self.held.load(Ordering::Acquire) && self.interrupt.send(()).is_ok() {
-            return Ok(());
-        }
         self.send(&json!({"type": "abort"}))
     }
 
@@ -429,15 +408,8 @@ struct Reader {
     jobs: BTreeSet<String>,
     /// The child asked its supervisor something that is not answered yet.
     asked: bool,
-    /// The child ended its reply while jobs run: their results start its next run, so this is not its report yet. Set
-    /// with [`Reader::hold`].
+    /// The child ended its reply while jobs run: their results start its next run, so this is not its report yet.
     held: Option<Held>,
-    /// Whether `held` is set, for the [`Child`].
-    holding: Arc<AtomicBool>,
-    /// Interrupts of the child while it is held (see [`Child::abort`]).
-    interrupts: mpsc::UnboundedReceiver<()>,
-    /// When the child was last reported as heard (see [`ChildEvent::Heard`]), at first its start.
-    heard: Instant,
 }
 
 /// A settled child that waits for its jobs.
@@ -452,10 +424,6 @@ struct Held {
 const JOBS_SILENT: Duration = Duration::from_mins(30);
 /// How long the run that an ended job starts may take to begin, once no other job is left.
 const NEXT_RUN: Duration = Duration::from_secs(10);
-/// How often at most a child that prints is reported as heard.
-const HEARD_EVERY: Duration = Duration::from_mins(1);
-/// The id of a steer sent as a prompt: a refusal of it, or a prompt handled at once, ends no run.
-const STEER_ID: &str = "steer";
 
 impl Reader {
     /// Reads stdout until EOF, or until the process exited and [`DRAIN`] passed (a descendant may keep stdout open),
@@ -500,7 +468,6 @@ impl Reader {
                 }
                 // A line cut by this branch stays in `line`, and the next read goes on with it.
                 () = give_up(until) => self.release_held(),
-                Some(()) = self.interrupts.recv() => self.interrupted(),
             }
         }
     }
@@ -515,30 +482,14 @@ impl Reader {
         if self.jobs.is_empty() || self.asked || aborted || failed {
             return self.emit(idle(last));
         }
-        let until = Instant::now() + JOBS_SILENT;
-        self.hold(Some(Held { last, until }));
         self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
-    }
-
-    /// Sets or ends the wait for the child's jobs; returns the wait there was.
-    fn hold(&mut self, held: Option<Held>) -> Option<Held> {
-        self.holding.store(held.is_some(), Ordering::Release);
-        std::mem::replace(&mut self.held, held)
-    }
-
-    /// An interrupt of a held child: what it said last ends the segment, and its jobs go on. When a job's end has started a
-    /// run meanwhile, that run is aborted as any other.
-    fn interrupted(&mut self) {
-        if let Some(held) = self.hold(None) {
-            self.emit(idle(held.last));
-        } else if let Some(replies) = self.replies.upgrade() {
-            let _ = replies.send(line(&json!({"type": "abort"})));
-        }
+        let until = Instant::now() + JOBS_SILENT;
+        self.held = Some(Held { last, until });
     }
 
     /// Ends the wait for the child's jobs: what it said last is its report, with a word about the jobs that end with it.
     fn release_held(&mut self) {
-        let Some(held) = self.hold(None) else { return };
+        let Some(held) = self.held.take() else { return };
         let mut event = idle(held.last);
         if let ChildEvent::Idle { text, .. } = &mut event
             && !self.jobs.is_empty()
@@ -565,7 +516,7 @@ impl Reader {
             Some("job_started") => drop(self.jobs.insert(id())),
             Some("job_finished") => drop(self.jobs.remove(&id())),
             // The result of a job (or a steer) goes on with the conversation: a new report comes.
-            Some("agent_start") => drop(self.hold(None)),
+            Some("agent_start") => self.held = None,
             _ => {}
         }
         let silence = if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT };
@@ -575,10 +526,6 @@ impl Reader {
     }
 
     fn line(&mut self, raw: &[u8]) {
-        if self.heard.elapsed() >= HEARD_EVERY {
-            self.heard = Instant::now();
-            self.emit(ChildEvent::Heard);
-        }
         let value = serde_json::from_slice::<Value>(raw).ok();
         // A progress snapshot holds everything the call has printed so far, several times a second: nine tenths of a log. The
         // event that ends the call or the message has the same text once.
@@ -641,18 +588,16 @@ impl Reader {
             "response" if v["success"] == false => {
                 let error = v["error"].as_str().unwrap_or_default();
                 match v["command"].as_str() {
-                    Some("prompt") if v["id"] != STEER_ID => self.emit(ChildEvent::Idle {
+                    Some("prompt") => self.emit(ChildEvent::Idle {
                         text: error.to_owned(),
                         is_error: true,
                     }),
-                    Some("prompt" | "steer") => self.emit(ChildEvent::Activity(format!("steer rejected: {error}"))),
+                    Some("steer") => self.emit(ChildEvent::Activity(format!("steer rejected: {error}"))),
                     _ => {}
                 }
             }
             // A prompt handled at once (e.g. an extension command) starts no run, so no agent_settled follows.
-            "response" if v["command"] == "prompt" && v["id"] != STEER_ID && v["data"]["disposition"] == "handled" => {
-                self.emit(idle(None));
-            }
+            "response" if v["command"] == "prompt" && v["data"]["disposition"] == "handled" => self.emit(idle(None)),
             "extension_ui_request" if DIALOGS.contains(&v["method"].as_str().unwrap_or_default()) => {
                 return Some(json!({"type": "extension_ui_response", "id": v["id"], "cancelled": true}));
             }
@@ -935,7 +880,7 @@ pub(crate) mod tests {
         );
     }
 
-    pub(super) fn reader() -> (Reader, mpsc::UnboundedReceiver<ChildEvent>) {
+    fn reader() -> (Reader, mpsc::UnboundedReceiver<ChildEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = Reader {
             replies: mpsc::unbounded_channel().0.downgrade(),
@@ -945,9 +890,6 @@ pub(crate) mod tests {
             jobs: BTreeSet::new(),
             asked: false,
             held: None,
-            holding: Arc::default(),
-            interrupts: mpsc::unbounded_channel().1,
-            heard: tokio::time::Instant::now(),
         };
         (reader, rx)
     }
@@ -1442,13 +1384,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// The prompt on which the fake child starts a background job and ends its reply.
-    pub(crate) const WAIT_FOR_JOB: &str = "wait for a job";
-
-    fn job_ended() {
-        out(&json!({"type": "job_finished", "jobId": "job-1"}));
-    }
-
     /// The fake child's answer to a prompt, chosen by its text.
     #[expect(clippy::exit, reason = "the fake child must exit with a chosen code")]
     #[expect(
@@ -1525,10 +1460,6 @@ pub(crate) mod tests {
                     .collect();
                 keys.sort();
                 agent_end(&format!("env:{}", keys.join(",")), "stop");
-            }
-            WAIT_FOR_JOB => {
-                out(&json!({"type": "job_started", "jobId": "job-1"}));
-                agent_end("I will report when it ends.", "stop");
             }
             // reports the spawn depth it was given and the prompt its parent appended
             "level" => {
@@ -1635,27 +1566,13 @@ pub(crate) mod tests {
         // revived from it.
         let args: Vec<String> = std::env::args().collect();
         let session = args.windows(2).find(|w| w[0] == "--session").map(|w| w[1].clone());
-        // Set by the `wait for a job` prompt: the engine's agent is idle then, so a steer only queues and an abort does
-        // nothing. A prompt with `streamingBehavior` starts a run.
-        let mut waits_for_job = false;
         for line in std::io::stdin().lock().lines() {
             let line = line.unwrap();
             let cmd: Value = serde_json::from_str(&line).unwrap();
             let message = cmd["message"].as_str().unwrap_or_default();
             match cmd["type"].as_str().unwrap() {
-                "steer" | "abort" if waits_for_job => {}
-                // The run a steer starts stops the job (its end is told) and reports.
-                "prompt" if waits_for_job && cmd["streamingBehavior"] == "steer" => {
-                    waits_for_job = false;
-                    out(&json!({"type": "agent_start"}));
-                    job_ended();
-                    agent_end(&format!("steered: {message}"), "stop");
-                }
                 "prompt" => {
                     touch(session.as_deref());
-                    // A later prompt finds the job ended.
-                    waits_for_job.then(job_ended);
-                    waits_for_job = message == WAIT_FOR_JOB;
                     fake_prompt(message);
                 }
                 "steer" => {
@@ -1894,7 +1811,3 @@ pub(crate) mod tests {
         assert_eq!(events(&[ended(false)]).0, [], "a cancelled wait goes on with nothing");
     }
 }
-
-#[cfg(test)]
-#[path = "child/held_tests.rs"]
-mod held_tests;

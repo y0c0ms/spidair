@@ -13,7 +13,6 @@ mod afk_note_pty;
 mod archive_workflow;
 mod board_pty;
 mod browser_setup;
-mod build_watch;
 mod builtin_agents;
 mod cache_idle_pty;
 mod cache_switch_pty;

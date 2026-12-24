@@ -399,6 +399,22 @@ mod tests {
     }
 
     #[test]
+    fn lines_left_out_before_an_addition_are_counted_once() {
+        let rows = parse_display_diff("+5 new\n 5 next");
+        assert_eq!(
+            rows,
+            vec![
+                DiffRow::Gap { count: 4 },
+                DiffRow::Change {
+                    left: None,
+                    right: Some(line(DiffKind::Added, 5, "new"))
+                },
+                ctx(5, 6, "next"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_gap_in_the_middle_of_the_diff_is_counted_from_the_numbers() {
         let rows = parse_display_diff(" 1 a\n   ...\n 9 z");
         assert_eq!(rows, vec![ctx(1, 1, "a"), DiffRow::Gap { count: 7 }, ctx(9, 9, "z")]);

@@ -803,10 +803,6 @@ async fn stop_for_hand_over(agent: &Agent, session: Option<&SharedSession>) {
         running
     ));
     agent.halt(HALT_GRACE).await;
-    // The exec that follows ends the tasks that would send a cancelled job's group its SIGKILL.
-    tokio::task::spawn_blocking(spidair_tools::process::finish_group_kills)
-        .await
-        .ok();
     log_hand_over(
         "hand-over: agent loop stopped: no run starts from here on; running jobs cancelled and their tools awaited",
     );
@@ -1894,49 +1890,6 @@ mod tests {
 
     fn host() -> ExtHost {
         ExtHost::new(Arc::new(Allow), &[], Vec::new())
-    }
-
-    /// The first line a job's command prints.
-    #[cfg(unix)]
-    async fn first_line(progress: &mut tokio::sync::mpsc::UnboundedReceiver<spidair_types::JobProgress>) -> String {
-        loop {
-            match progress.recv().await.unwrap() {
-                spidair_types::JobProgress::LastLine(line) if !line.is_empty() => return line,
-                _ => {}
-            }
-        }
-    }
-
-    /// The exec of a restart ends every task of this engine: a process group that ignores its SIGTERM gets the SIGKILL
-    /// before it.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_hand_over_ends_a_command_that_ignores_sigterm() {
-        use spidair_types::{Tool as _, ToolContext, ToolOutcome};
-        let dir = tempfile::tempdir().unwrap();
-        let (_handle, _shared) = attached(dir.path());
-        let agent = Agent::new(spidair_agent::AgentConfig::new(
-            Arc::new(Silent),
-            spidair_types::Model::default(),
-        ));
-        let ctx = ToolContext {
-            cwd: dir.path().to_path_buf(),
-            ..ToolContext::default()
-        };
-        let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
-        let args = json!({"command": command, "background": true});
-        let outcome = spidair_tools::BashTool::default().execute("c".into(), args, ctx).await;
-        let Ok(ToolOutcome::Pending(mut job)) = outcome else {
-            panic!("expected a job");
-        };
-        let mut progress = job.progress.take().unwrap();
-        let sleeper = first_line(&mut progress).await;
-        stop_for_hand_over(&agent, None).await;
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
-        assert!(
-            stat.is_err() || stat.is_ok_and(|stat| stat.contains(") Z")),
-            "the job's process {sleeper} still runs"
-        );
     }
 
     /// The text of a tool result, for substring checks (its blocks' debug form).

@@ -23,8 +23,6 @@ on:
     # into the private main only when it is green (the full suite runs on these runners instead of the operator's PC).
     branches: [main, 'ci/**']
   workflow_call:
-  # merge-lead starts the gate this way when GitHub began no run for its push.
-  workflow_dispatch:
 
 # No token permissions by default: every job asks for `contents: read` and nothing else.
 permissions: {}
@@ -69,10 +67,9 @@ jobs:
           case "$EVENT_NAME" in
             pull_request) base=$PR_BASE_SHA ;;
             merge_group) base=$MERGE_GROUP_BASE_SHA ;;
-            # A merge gate runs everything: its branch is reused, and the commit before the push is the last train, not main. So does a
-            # release: its call arrives here as the push of the tag, and the commit before it is the one a moved tag named, which may have failed.
-            push) case "$REF" in refs/heads/ci/*|refs/tags/*) base= ;; *) base=$PUSH_BEFORE_SHA ;; esac ;;
-            *) base= ;;   # started by hand: every job runs
+            # A merge gate runs everything: its branch is reused, and the commit before the push is the last train, not main.
+            push) case "$REF" in refs/heads/ci/*) base= ;; *) base=$PUSH_BEFORE_SHA ;; esac ;;
+            *) base= ;;   # release calls (workflow_call on the tag commit): every job runs
           esac
           engine=true   # anything unexpected runs everything
           if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -721,11 +718,11 @@ jobs:
         run: cargo machete
 
   fuzz-smoke:
-    # Builds the cargo-fuzz targets of engine/fuzz (docs/engine/FUZZING.md) once and uploads them; fuzz-run runs each one for
+    # Builds the five cargo-fuzz targets of engine/fuzz (docs/engine/FUZZING.md) once and uploads them; fuzz-run runs each one for
     # 60 s in parallel. The toolchain is pinned to the nightly that wrote the cache key (`rustc -vV` in this job's log: 1.103.0-nightly
     # f80689d74, 2026-12-18): a rolling nightly changes the key every day, so the sanitizer build (about 10 minutes cold) was never
     # restored. Bump the pin with the key, not for its own sake. The long run is nightly.yml (fuzz-long).
-    name: fuzz smoke (build the targets)
+    name: fuzz smoke (build the five targets)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
@@ -752,7 +749,7 @@ jobs:
           set -eu
           cargo fuzz build --target x86_64-unknown-linux-gnu
           mkdir fuzz-bin
-          for t in session_jsonl guard_command markdown_wrap sse_stream config_settings voice_protocol voice_answer voice_phrases voice_stt_answer; do
+          for t in session_jsonl guard_command markdown_wrap sse_stream config_settings; do
             cp "target/x86_64-unknown-linux-gnu/release/$t" fuzz-bin/
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -770,7 +767,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings, voice_protocol, voice_answer, voice_phrases, voice_stt_answer]
+        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

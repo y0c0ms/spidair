@@ -43,9 +43,7 @@ use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::{self, IconMode};
 use crate::text;
 use crate::theme::{Theme, Token};
-use clock::Clock;
 
-mod clock;
 mod shell;
 pub mod shell_detect;
 
@@ -226,8 +224,6 @@ pub struct JobsView {
     offset: usize,
     /// Rows the last render could show (the body height in rows).
     capacity: usize,
-    /// The wheel moved the list since the last key: a render leaves the selected row where it is.
-    wheeled: bool,
     /// Whether the finished rows are listed (`f`).
     show_finished: bool,
     /// The order of the rows (`s`).
@@ -238,8 +234,8 @@ pub struct JobsView {
     filter: String,
     /// Whether the filter line takes the keys (after `/`, until `enter`).
     filtering: bool,
-    /// Turns an instant into the rows' unix times.
-    clock: Clock,
+    /// The clock: the instant and the unix time it stood at, which turns an instant into the rows' unix times.
+    clock: (Instant, u64),
     /// The last time the elapsed times were refreshed (see [`JobsView::tick`]).
     refreshed: Instant,
     /// `enter`, `x` or `r` was pressed: the request the app takes (see [`SideView::take_request`]).
@@ -272,13 +268,12 @@ impl JobsView {
             selected: None,
             offset: 0,
             capacity: 0,
-            wheeled: false,
             show_finished: false,
             sort: Sort::default(),
             usage: UsageWatch::default(),
             filter: String::new(),
             filtering: false,
-            clock: Clock::new(now, unix_ms(SystemTime::now())),
+            clock: (now, unix_ms(SystemTime::now())),
             refreshed: now,
             request: None,
             failed_unseen: false,
@@ -304,7 +299,7 @@ impl JobsView {
 
     /// Milliseconds from the view's clock to `now`: the phase of a running row's breath.
     fn breath_ms(&self, now: Instant) -> u64 {
-        u64::try_from(self.clock.since_start(now).as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(now.saturating_duration_since(self.clock.0).as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Whether a running row's mark breathes now: a row runs and motion is on.
@@ -314,7 +309,7 @@ impl JobsView {
 
     /// Pins the clock: `at` is unix time `unix_ms` (tests, replays).
     pub fn set_clock(&mut self, at: Instant, unix_ms: u64) {
-        self.clock = Clock::new(at, unix_ms);
+        self.clock = (at, unix_ms);
         self.refreshed = at;
     }
 
@@ -322,6 +317,13 @@ impl JobsView {
     #[cfg(all(test, feature = "tab-bench"))]
     pub(crate) fn record_usage(&mut self, readings: Vec<(String, Usage)>) {
         self.usage.record(readings);
+    }
+
+    /// The unix time `now` stands at.
+    fn unix_at(&self, now: Instant) -> u64 {
+        let (anchor, unix) = self.clock;
+        let ahead = now.saturating_duration_since(anchor);
+        unix.saturating_add(u64::try_from(ahead.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// True when there are no rows at all (the column is not drawn for an empty tab).
@@ -353,7 +355,7 @@ impl JobsView {
         if self.row(id).is_some() {
             return;
         }
-        let started_ms = self.clock.unix_at(now);
+        let started_ms = self.unix_at(now);
         self.rows.push(Row {
             id: id.to_owned(),
             kind: Kind::Job,
@@ -402,7 +404,7 @@ impl JobsView {
         exit_code: Option<i32>,
         now: Instant,
     ) -> bool {
-        let ended_ms = self.clock.unix_at(now);
+        let ended_ms = self.unix_at(now);
         let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.kind == Kind::Job) else {
             return false;
         };
@@ -549,7 +551,6 @@ impl JobsView {
     pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
         self.usage.set_active(shown);
         let read = self.usage.poll();
-        self.clock.catch_up(now, SystemTime::now());
         if !shown || self.running_count() == 0 {
             return false;
         }
@@ -656,9 +657,8 @@ impl JobsView {
 
     /// The row (line `y` of the body) a click lands on, if any.
     fn row_at(&self, area: Rect, y: u16) -> Option<String> {
-        let line = usize::from(y.checked_sub(area.y)? / ROW_HEIGHT);
-        // The legend and the spare lines under the rows hold none.
-        let index = self.offset + Some(line).filter(|line| *line < self.capacity)?;
+        let line = y.checked_sub(area.y)?;
+        let index = self.offset + usize::from(line / ROW_HEIGHT);
         self.visible().get(index).map(|r| r.id.clone())
     }
 
@@ -712,7 +712,7 @@ impl JobsView {
         };
         let elapsed = row
             .ended_ms
-            .unwrap_or_else(|| self.clock.unix_at(now))
+            .unwrap_or_else(|| self.unix_at(now))
             .saturating_sub(row.started_ms);
         let full = theme.color(row.state.mark_token());
         let mark_style = if row.state == State::Running {
@@ -833,17 +833,9 @@ impl SideView for JobsView {
             let visible = self.visible();
             (visible.len(), self.selected_index(&visible))
         };
-        if self.wheeled {
-            self.offset = self.offset.min(total.saturating_sub(self.capacity.max(1)));
-        } else {
-            self.scroll_to_selection(total, selected);
-        }
+        self.scroll_to_selection(total, selected);
         let visible = self.visible();
-        // While the shell is the selection, no row is marked as one too.
-        let selected_id = visible
-            .get(selected)
-            .filter(|_| self.shell_focus != shell::ShellFocus::Selected)
-            .map(|r| r.id.clone());
+        let selected_id = visible.get(selected).map(|r| r.id.clone());
         let picked: Vec<Row> = visible
             .iter()
             .skip(self.offset)
@@ -890,7 +882,6 @@ impl SideView for JobsView {
         if self.shell_focus == shell::ShellFocus::Focused {
             return self.shell_key(key);
         }
-        self.wheeled = false;
         if self.split_key(key) {
             return true;
         }
@@ -909,8 +900,6 @@ impl SideView for JobsView {
                 true
             }
             KeyCode::Enter => self.request_for("enter"),
-            // The rows' own keys: while the shell is the selection they act on none.
-            KeyCode::Char('x' | 'r') if self.shell_focus == shell::ShellFocus::Selected => false,
             KeyCode::Char('x') if plain => self.request_for("x"),
             KeyCode::Char('r') if plain => self.request_for("r"),
             KeyCode::Char('f') if plain => self.toggle_finished(),
@@ -937,12 +926,10 @@ impl SideView for JobsView {
         let (_, area) = shell::split(area, self.split_pct);
         match ev.kind {
             MouseEventKind::ScrollUp => {
-                self.wheeled = true;
                 self.offset = self.offset.saturating_sub(usize::from(wheel.rows));
                 true
             }
             MouseEventKind::ScrollDown => {
-                self.wheeled = true;
                 let max = self.visible().len().saturating_sub(self.capacity.max(1));
                 self.offset = (self.offset + usize::from(wheel.rows)).min(max);
                 true
@@ -1167,7 +1154,3 @@ fn ago_ms(ago: Duration) -> u64 {
 #[cfg(test)]
 #[path = "jobs_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "jobs/list_tests.rs"]
-mod list_tests;

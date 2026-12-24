@@ -627,6 +627,107 @@ mod tests {
         );
     }
 
+    /// The list as drawn on 80 columns, each row cut to its mark and its first word.
+    fn drawn(c: &mut Completion) -> Vec<String> {
+        let area = Rect::new(0, 0, 80, c.height(80));
+        let mut buf = Buffer::empty(area);
+        c.render(area, &mut buf, &Theme::default());
+        (0..area.height)
+            .map(|y| {
+                let mark: String = (0..2).map(|x| buf[(x, y)].symbol()).collect();
+                let rest: String = (2..80).map(|x| buf[(x, y)].symbol()).collect();
+                format!("{mark}{}", rest.split(' ').next().unwrap())
+            })
+            .collect()
+    }
+
+    fn typed(text: &str) -> Completion {
+        let mut c = Completion::default();
+        c.set_text(text, text.len());
+        c
+    }
+
+    #[test]
+    fn a_list_that_fits_shows_every_match_one_highlight_and_no_count() {
+        let mut c = typed("/co");
+        assert_eq!(
+            drawn(&mut c),
+            ["→ copy", "  compact", "  auto-compact", "  clone", "  changelog"]
+        );
+        assert_eq!(drawn(&mut typed("/afk")), ["→ afk"]);
+    }
+
+    #[test]
+    fn the_end_of_a_long_list_still_shows_the_count() {
+        let mut c = typed("/");
+        c.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            drawn(&mut c),
+            ["  afk", "  auto-compact", "  plan", "  loop", "→ edit", "  (39/39)"]
+        );
+    }
+
+    #[test]
+    fn up_goes_back_one_row_and_enter_runs_the_highlighted_command() {
+        let mut c = typed("/co");
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Up] {
+            c.handle_key(key(code));
+        }
+        assert_eq!(
+            drawn(&mut c),
+            ["  copy", "→ compact", "  auto-compact", "  clone", "  changelog"]
+        );
+        // The app hands the same text over again before a key: the highlight stays.
+        c.set_text("/co", 3);
+        c.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            c.take_accept(),
+            Some(Accept::Submit {
+                name: "compact",
+                token: 0..3
+            })
+        );
+    }
+
+    #[test]
+    fn deleting_the_character_under_the_cursor_updates_the_list() {
+        // Delete changes the text and leaves the cursor where it is.
+        let mut c = Completion::default();
+        c.set_text("/xafk", 1);
+        assert!(!c.is_open());
+        c.set_text("/afk", 1);
+        assert_eq!(names(&c), ["afk"]);
+    }
+
+    #[test]
+    fn a_letter_typed_twice_needs_two_of_them_in_the_name() {
+        assert_eq!(names(&typed("/q")), ["quit"]);
+        assert!(!typed("/qq").is_open(), "no command has two q");
+    }
+
+    #[test]
+    fn suggestions_put_word_starts_and_unbroken_runs_before_scattered_letters() {
+        // The start of the name, then the start of a word inside it, then the letters apart (the closer the better).
+        assert_eq!(
+            names(&typed("/co")),
+            ["copy", "compact", "auto-compact", "clone", "changelog"]
+        );
+        // `op` unbroken, the earlier the better; then `o` and `p` apart, `p` at the start of a word first.
+        assert_eq!(
+            names(&typed("/op")),
+            ["copy", "loop", "import-providers", "compact", "auto-compact"]
+        );
+        // `e` at the start of the name first, then `et` unbroken, then the letters apart.
+        assert_eq!(
+            names(&typed("/et")),
+            ["edit", "export", "settings", "restart", "revert"]
+        );
+        // The run `ert` first, then `rt` after an `e` that starts the name, then after an `e` inside it.
+        assert_eq!(names(&typed("/ert")), ["revert", "export", "restart"]);
+        // A gap of two letters after the start of the name beats one of three.
+        assert_eq!(names(&typed("/tin")), ["thinking", "settings"]);
+    }
+
     #[test]
     fn a_token_after_whitespace_lists_only_the_inline_commands() {
         let mut c = Completion::default();

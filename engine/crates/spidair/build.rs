@@ -4,10 +4,8 @@
 //!
 //! The commit is read from git at build time; a build outside a checkout (a shipped tarball) says `unknown`.
 //! `SPIDAIR_BUILD_COMMIT` overrides it, and the release workflow sets it, which makes the build a release (`kind`).
-//! The script reruns when the git `HEAD` moves (its log says so: on a branch the file `HEAD` itself stays the same), so a
-//! commit made before a rebuild is what the new binary reports, and on any file of this crate, so an edit is a rebuild
-//! even without a commit. It watches no file that does not exist: cargo takes a missing one as changed and rebuilt this
-//! crate, and every test binary of it, on each command. A dirty flag only changes on a rebuild of
+//! The script reruns when the git `HEAD` moves, so a commit made before a rebuild is what the new binary reports, and
+//! on any file of this crate, so an edit is a rebuild even without a commit. A dirty flag only changes on a rebuild of
 //! this crate: an edit to another crate after the last build is not seen until this one rebuilds.
 //!
 //! It also extracts the operator's rules (the `## Operator rules` section of the repo's `DECISIONS.md`) into `OUT_DIR`,
@@ -15,7 +13,7 @@
 //! `operator_rules.md` beside this crate's manifest, which the export writes; a build with neither warns and compiles an
 //! empty section.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,10 +21,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const OPERATOR_RULES_HEADING: &str = "## Operator rules";
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SPIDAIR_BUILD_COMMIT");
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| Path::new(".").to_path_buf(), Into::into);
-    for path in watched(&manifest) {
-        println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rerun-if-changed=src");
+    if let Ok(git_dir) = git(&manifest, &["rev-parse", "--git-dir"]) {
+        let git_dir = if Path::new(&git_dir).is_absolute() {
+            Path::new(&git_dir).to_path_buf()
+        } else {
+            manifest.join(&git_dir)
+        };
+        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
     }
     let release = std::env::var("SPIDAIR_BUILD_COMMIT").is_ok_and(|value| !value.trim().is_empty());
     let commit = std::env::var("SPIDAIR_BUILD_COMMIT")
@@ -48,33 +53,13 @@ fn main() {
     write_operator_rules(&manifest);
 }
 
-/// The files and folders a change of which reruns this script.
-pub(crate) fn watched(manifest: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![manifest.join("build.rs"), manifest.join("src")];
-    if let Ok(git_dir) = git(manifest, &["rev-parse", "--git-dir"]) {
-        // An absolute path (a worktree's) replaces the manifest's in the join.
-        let git_dir = manifest.join(git_dir);
-        paths.extend([git_dir.join("HEAD"), git_dir.join("logs/HEAD")]);
-    }
-    paths.retain(|path| path.exists());
-    // With neither file the missing one stays watched: the script runs each time, until there are rules to compile in.
-    let [root, export] = rules_files(manifest);
-    paths.push(if root.is_file() { root } else { export });
-    paths
-}
-
-/// Where the operator rules come from: the repo's `DECISIONS.md`, else the copy the public export writes.
-fn rules_files(manifest: &Path) -> [PathBuf; 2] {
-    [
-        manifest.join("../../../DECISIONS.md"),
-        manifest.join("operator_rules.md"),
-    ]
-}
-
 /// Writes the operator rules to `OUT_DIR/operator_rules.md`: the root `DECISIONS.md`'s section when that file exists, else
 /// the export's `operator_rules.md`. With neither file the section is empty and the build says so with a `cargo:warning`.
 fn write_operator_rules(manifest: &Path) {
-    let [root, export] = rules_files(manifest);
+    let root = manifest.join("../../../DECISIONS.md");
+    let export = manifest.join("operator_rules.md");
+    println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", export.display());
     let rules = if root.is_file() {
         let text = std::fs::read_to_string(&root).unwrap_or_else(|e| panic!("reading {}: {e}", root.display()));
         operator_rules_section(&text).unwrap_or_else(|| {

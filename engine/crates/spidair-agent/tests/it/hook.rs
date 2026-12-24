@@ -496,3 +496,43 @@ async fn turn_start_runs_before_the_first_call_of_each_turn() {
         "a turn starts before its first before_call, so per-turn state is reset in time"
     );
 }
+
+/// Writes the tool it was told into each result.
+struct NamesTool;
+
+impl ToolHook for NamesTool {
+    fn before(&self, _tool: &str, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn after(&self, tool: &str, mut out: ToolOutput) -> ToolOutput {
+        out.content
+            .push(spidair_types::ContentBlock::text(format!("[after {tool}]")));
+        out
+    }
+}
+
+/// A hook goes by the tool's name (what to redact, which command to run), so it must not hear another job's.
+#[tokio::test]
+async fn the_hook_hears_the_tool_of_the_job_that_ended_not_of_an_older_one_still_running() {
+    let mock = Mock::new(vec![
+        calls(vec![
+            call("c1", "bg", json!({"ms": 600_000})),
+            call("c2", "leakjob", json!({})),
+        ]),
+        text("started"),
+        text("got it"),
+    ]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(common::Bg), Arc::new(LeakJob)];
+    cfg.tool_hook = Some(Arc::new(NamesTool));
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.start(UserMessage::new("go"));
+    let finished = until(&mut rx, |e| kind(e) == "job_finished").await;
+    let AgentEvent::JobFinished { result, .. } = finished else {
+        panic!("not job_finished")
+    };
+    let ended = result.content.last().and_then(|block| block.as_text());
+    assert_eq!(ended, Some("[after leakjob]"));
+}

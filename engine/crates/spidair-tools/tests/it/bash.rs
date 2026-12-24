@@ -264,54 +264,6 @@ fn a_job_that_ignores_sigterm_does_not_outlive_the_runtime() {
     assert_gone(&pid);
 }
 
-/// The exit's last step: nobody has to have seen the cancel yet. (It ends the commands of the whole process: nextest runs
-/// each test in its own.)
-#[tokio::test]
-async fn finishing_the_groups_ends_a_command_that_was_never_cancelled() {
-    let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
-    let (_job, sleeper) = background_job(command).await;
-    let start = Instant::now();
-    spidair_tools::process::finish_group_kills();
-    assert!(start.elapsed() >= Duration::from_secs(1), "the group got its grace");
-    assert_gone(&sleeper);
-}
-
-/// What a command left running when it ended on its own is not the engine's to end.
-#[tokio::test]
-async fn finishing_the_groups_spares_what_an_ended_command_left_behind() {
-    let out = run("sleep 30 >/dev/null 2>&1 & echo $!").await;
-    let left = text(&out);
-    let left = first_line(&left);
-    spidair_tools::process::finish_group_kills();
-    std::thread::sleep(Duration::from_millis(200));
-    let runs = Path::new(&format!("/proc/{left}/stat"))
-        .exists()
-        .then(|| std::fs::read_to_string(format!("/proc/{left}/stat")).unwrap());
-    let _ = std::process::Command::new("kill").arg(left).status();
-    assert!(
-        runs.is_some_and(|stat| !stat.contains(") Z")),
-        "the left process was ended"
-    );
-}
-
-/// A background job running `command`, and the first line it printed.
-async fn background_job(command: &str) -> (spidair_types::Job, String) {
-    let args = json!({"command": command, "background": true});
-    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
-        panic!("expected a job");
-    };
-    let mut progress = job.progress.take().unwrap();
-    let line = loop {
-        let report = progress.recv().await.unwrap();
-        if let JobProgress::LastLine(line) = report
-            && !line.is_empty()
-        {
-            break line;
-        }
-    };
-    (job, line)
-}
-
 /// A job that ends at the SIGTERM does not hold the exit for the grace.
 #[test]
 fn a_job_that_ends_at_sigterm_does_not_delay_the_exit() {

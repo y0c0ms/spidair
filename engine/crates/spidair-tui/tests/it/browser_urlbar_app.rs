@@ -301,6 +301,18 @@ fn esc_in_the_url_line_returns_the_keys_to_the_prompt() {
     assert_eq!(f.app.editor_mut().text(), "hi", "the prompt has the keys again");
 }
 
+/// Alt+V is the prompt's voice key: while the URL line has the keys it turns no microphone on.
+#[test]
+fn the_voice_key_waits_while_the_url_line_has_the_keys() {
+    let mut f = streaming();
+    mouse(&mut f.app, MouseEventKind::Down(MouseButton::Left), FIELD, HEADER_ROW);
+    assert!(url_focused(&f.app));
+    assert_eq!(key(&mut f.app, KeyCode::Char('v'), KeyModifiers::ALT), None);
+    key(&mut f.app, KeyCode::Esc, KeyModifiers::NONE);
+    let sent = key(&mut f.app, KeyCode::Char('v'), KeyModifiers::ALT);
+    assert!(matches!(sent, Some(AppCommand::Voice(_))), "{sent:?}");
+}
+
 #[test]
 fn ctrl_l_with_the_prompt_focused_stays_the_model_selector_even_without_a_stream() {
     let mut f = idle_browser_tab();

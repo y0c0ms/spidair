@@ -1379,9 +1379,6 @@ async fn expiry(deadline: Option<Instant>) {
 mod race;
 
 #[cfg(test)]
-mod held_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::child::tests::{allow_spending, fake_program};

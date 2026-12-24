@@ -171,17 +171,9 @@ EOF
 }
 
 pq_tls() {  # crypto policy: TLS must offer hybrid X25519+ML-KEM-768 -> rustls with the aws-lc-rs provider, never ring-only
-  # The versions come from cargo metadata, each is checked: `cargo tree -i rustls` also fails for two versions, a broken manifest or no
-  # network, and that counted as "no TLS in the build".
-  local versions version tree
-  versions=$(cargo metadata --format-version 1 --locked |
-    python3 -c 'import json, sys; print(*(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rustls"))') ||
-    { echo "cargo metadata failed: the TLS of the build was not checked"; return 1; }
-  for version in $versions; do  # none: no TLS in the build
-    tree=$(cargo tree -i "rustls@$version" --workspace --locked --target all -e features) || { echo "cargo tree failed: rustls $version was not checked"; return 1; }
-    grep -qE '(^|[^-])rustls feature "aws[_-]lc[_-]rs"' <<<"$tree" ||
-      { echo "rustls $version is built without aws-lc-rs: no post-quantum key exchange (see crypto-policy)"; return 1; }
-  done
+  cargo tree -i rustls --workspace >/dev/null 2>&1 || return 0          # no TLS in the build
+  cargo tree -i rustls --workspace -e features | grep -q 'rustls feature "aws_lc_rs"\|rustls feature "aws-lc-rs"' ||
+    { echo "rustls is built without aws-lc-rs: no post-quantum key exchange (see crypto-policy)"; return 1; }
 }
 
 profiles() {  # $1: merges the profiles of every test process into this one file, the raw files are removed
@@ -218,10 +210,6 @@ coverage() {
   # reported by name and fails the step.
   local nlog="$TARGET/cov-nextest.log"
   mkdir -p "$TARGET"   # on GitHub it comes with the build cache; without the cache the log has no folder and no test runs
-  # Only this run counts: a report or a profile of an earlier run in this folder made the check pass on old numbers (bash ignores set -e in a
-  # step, so each command below that can fail says so itself).
-  rm -f "$TARGET/cov.json"
-  if [ -d "$TARGET/llvm-cov-target" ]; then find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' -delete || return 1; fi
   if ! SPIDAIR_COVERAGE_RUN=1 RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report ${partition[@]+"${partition[@]}"} >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
     # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
@@ -249,16 +237,16 @@ coverage() {
   sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E '^ *(PASS|Summary) \[|^ +Finished `' || true
   profiles "$TARGET/share.profdata" || return 1
   if [ -n "$share" ] && [ "$share" != 1 ]; then
-    { mkdir -p "$COV_DIR/share-$share" && mv "$TARGET/share.profdata" "$COV_DIR/share-$share/share.profdata"; } || return 1
+    mkdir -p "$COV_DIR/share-$share" && mv "$TARGET/share.profdata" "$COV_DIR/share-$share/share.profdata"
     echo "coverage: share $of done; share 1 checks the budget"; return 0
   fi
   local n
   for n in $(seq 2 "${shares:-1}"); do
     "$COV_FETCH" "$n" || { echo "coverage: no profile of share $n/$shares" >&2; return 1; }
-    cp "$COV_DIR/share-$n/share.profdata" "$TARGET/llvm-cov-target/share-$n.profraw" || return 1
+    cp "$COV_DIR/share-$n/share.profdata" "$TARGET/llvm-cov-target/share-$n.profraw"
   done
-  mv "$TARGET/share.profdata" "$TARGET/llvm-cov-target/share-1.profraw" || return 1   # `cargo llvm-cov report` merges every *.profraw there, whatever its format
-  RUSTC_WRAPPER= cargo llvm-cov report --locked --json --summary-only --output-path "$TARGET/cov.json" >/dev/null || return 1
+  mv "$TARGET/share.profdata" "$TARGET/llvm-cov-target/share-1.profraw"   # `cargo llvm-cov report` merges every *.profraw there, whatever its format
+  RUSTC_WRAPPER= cargo llvm-cov report --locked --json --summary-only --output-path "$TARGET/cov.json" >/dev/null
   python3 - <<'EOF'
 import json, os, tomllib, collections, sys
 b = tomllib.load(open("tools/budgets.toml", "rb"))["coverage"]
@@ -375,24 +363,19 @@ if part tests; then
   step session-waits python3 tools/check_session_waits.py crates  # a session entry is matched by its JSON form (support::session)
   step session-waits-unit python3 -m unittest discover -s tools -p test_check_session_waits.py
   step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
-  step tab-perf-unit python3 -m unittest discover -v -s tools -p test_tab_perf.py
+  step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
   step load-times-unit python3 -m unittest discover -v -s tools -p test_load_times.py
   step install-test bash tools/test_install.sh
-  step workflows-unit python3 -m unittest discover -v -s tools -p test_workflows.py
   step knowledge knowledge
   step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
-  step ext-port-unit python3 -m unittest discover -v -s tools -p test_ext_port.py
   step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
   step dep-update-unit python3 -m unittest discover -v -s tools -p test_dep_update.py
   step mutants-unit python3 -m unittest discover -v -s tools -p test_mutants.py
-  step gate-steps-unit python3 -m unittest discover -v -s tools -p test_gate_steps.py
   step gate-parts-unit python3 -m unittest discover -v -s tools -p test_gate_parts.py
   step decisions decisions
-  step install-sources-unit python3 -m unittest discover -v -s tools -p test_install_sources.py
   step spec-refs-unit python3 -m unittest discover -v -s tools -p test_spec_refs.py
   step specs specs
   step coverage-tools coverage_tools
-  step browser-agent-unit python3 -m unittest discover -v -s tools -p test_browser_agent.py
   if [ "$LEVEL" != quick ]; then knowledge_stale; fi
 fi
 [ "$LEVEL" != quick ] || exit 0

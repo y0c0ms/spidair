@@ -16,11 +16,9 @@ use spidair_types::{
     BoxFuture, CancelToken, Job, Model, Result, SubagentModel as _, ThinkingLevel, Tool, ToolContext, ToolDef,
     ToolOutcome, ToolOutput, supported_thinking_levels,
 };
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::agents::{self, DEFAULT_AGENT};
-use crate::job_progress::reporting;
 use crate::model::{AgentDef, RunId, RunNode, RunStatus, Segment};
 use crate::runner::{LaunchRequest, Runner, lists_subagent};
 use crate::tree::render;
@@ -527,13 +525,9 @@ impl SubagentTool {
             .map(|node| node.session_file())
             .collect();
         runner.registry().expect_delivery(&plan.launched, &job.id);
-        let ids = Arc::new(Mutex::new(plan.launched.clone()));
-        let (lines, progress) = mpsc::unbounded_channel();
-        job.progress = Some(progress);
         tokio::spawn(async move {
-            let registry = Arc::clone(runner.registry());
-            let work = finish(runner, plan, Arc::clone(&ids), completer.cancel.clone());
-            completer.complete(reporting(&registry, &ids, lines, work).await);
+            let out = finish(runner, plan, Arc::default(), completer.cancel.clone()).await;
+            completer.complete(out);
         });
         ToolOutcome::Pending(job)
     }
@@ -1028,10 +1022,8 @@ async fn foreground(runner: Arc<Runner>, plan: Plan, ctx: ToolContext) -> ToolOu
                 .map(|node| node.session_file())
                 .collect();
             runner.registry().expect_delivery(&runs, &job.id);
-            let (lines, progress) = mpsc::unbounded_channel();
-            job.progress = Some(progress);
             tokio::spawn(async move {
-                completer.complete(reporting(runner.registry(), &ids, lines, work).await);
+                completer.complete(work.await);
             });
             ToolOutcome::Pending(job)
         }
@@ -1321,9 +1313,9 @@ mod tests {
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub(super) const LONG: Duration = Duration::from_secs(20);
+    const LONG: Duration = Duration::from_secs(20);
 
-    pub(super) fn runner(dir: &Path, cap: u32) -> Arc<Runner> {
+    fn runner(dir: &Path, cap: u32) -> Arc<Runner> {
         let worker = AgentDef {
             name: "worker".into(),
             description: "Does work".into(),
@@ -1355,7 +1347,7 @@ mod tests {
     }
 
     /// A reader that answers `models` at every read.
-    pub(super) fn fixed(models: Vec<Model>) -> ModelReader {
+    fn fixed(models: Vec<Model>) -> ModelReader {
         Arc::new(move || -> std::result::Result<Vec<Model>, String> { Ok(models.clone()) })
     }
 
@@ -1370,7 +1362,7 @@ mod tests {
     }
 
     /// The host's catalogue, with two marked models and one that is not (its metadata is silent).
-    pub(super) fn catalogue() -> Vec<Model> {
+    fn catalogue() -> Vec<Model> {
         vec![
             model("a", "m", Some(true)),
             model("a", "tiny", None),
@@ -2172,14 +2164,14 @@ mod tests {
         );
     }
 
-    pub(super) fn ctx(dir: &Path) -> ToolContext {
+    fn ctx(dir: &Path) -> ToolContext {
         ToolContext {
             cwd: dir.to_path_buf(),
             ..ToolContext::default()
         }
     }
 
-    pub(super) async fn call(tool: &dyn Tool, args: Value, ctx: ToolContext) -> ToolOutcome {
+    async fn call(tool: &dyn Tool, args: Value, ctx: ToolContext) -> ToolOutcome {
         tokio::time::timeout(LONG, tool.execute("c1".into(), args, ctx))
             .await
             .unwrap()
@@ -3417,7 +3409,3 @@ mod tests {
         assert!(next(&r, &failed).await.is_error);
     }
 }
-
-#[cfg(test)]
-#[path = "tool/progress_tests.rs"]
-mod progress_tests;

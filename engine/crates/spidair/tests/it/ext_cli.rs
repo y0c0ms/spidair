@@ -309,6 +309,26 @@ fn a_non_default_user_extension_is_on_and_disable_then_enable_round_trips() {
     );
 }
 
+/// Turning the pdf pack on says where its helper is; turning it on again, or off, says what changed.
+#[test]
+fn installing_the_pdf_pack_turns_it_on_and_names_its_helper() {
+    let sb = Sandbox::new();
+    sb.write_settings(&serde_json::json!({ "theme": "dark" }));
+    let helper = [("SPIDAIR_PDF_HELPER", "/opt/tools/spidair-pdf")];
+    let lines = |args: &[&str]| {
+        let out = sb.run_env(args, &helper, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out).lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let on = lines(&["ext", "install", "pdf"]);
+    assert_eq!(on, ["pdf: on", "helper: /opt/tools/spidair-pdf"]);
+    assert_eq!(sb.settings(), serde_json::json!({ "theme": "dark", "packs": ["pdf"] }));
+    let again = lines(&["ext", "install", "pdf"]);
+    assert_eq!(again, ["pdf: on (no change)", "helper: /opt/tools/spidair-pdf"]);
+    assert_eq!(lines(&["ext", "disable", "pdf"]), ["pdf: off"]);
+    assert_eq!(sb.settings()["packs"], serde_json::json!([]));
+}
+
 fn write_manifest(dir: &Path, id: &str, version: &str, default_on: bool) {
     let text = format!(
         "id = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi = \"^1\"\ndefault_on = {default_on}\ndescription = \"d\"\n"

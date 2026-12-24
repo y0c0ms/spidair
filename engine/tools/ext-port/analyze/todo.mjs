@@ -93,20 +93,6 @@ export function installTodo(C) {
     };
   };
 
-  /** One TODO(port) line: the first line of a statement whose inside is translated (the condition around a handler). */
-  const headTodo = (node, why, scope) => {
-    const category = categoryOf(node, why, scope);
-    return {
-      lines: [todoMarker(category, stmtLines(node)[0])],
-      stats: statsOf({
-        todoStatements: 1,
-        todoLines: 1,
-        todoReasons: { [why]: { statements: 1, lines: 1, at: [lineOf(node)] } },
-        todoCategories: { [category]: { statements: 1, lines: 1 } },
-      }),
-    };
-  };
-
   /** TODO(port) lines for a node (a helper declaration kept as TODO). Nothing is declared or written here. */
   const todoLinesOf = (node, why) => placeholder(node, why);
 
@@ -128,5 +114,5 @@ export function installTodo(C) {
     return { ...placeholder(node, why, scope, opts.cause), done: false };
   };
 
-  return { specificReason, headTodo, todoLinesOf, todoStmt, failClosedMarker, categoryOf };
+  return { specificReason, todoLinesOf, todoStmt, failClosedMarker, categoryOf };
 }

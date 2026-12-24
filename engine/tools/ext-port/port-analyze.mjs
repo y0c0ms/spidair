@@ -20,8 +20,6 @@
 //   Effect::Unsupported with the detail string the Node replay records.
 // - Dropped exit: a TODO statement whose text contains return, throw or await makes every LATER statement of the same
 //   block TODO too.
-// - A handler may be a function given by name. A pi.on("tool_call") that is not translated becomes a handler that blocks
-//   every call. The condition or loop around a pi.on is a TODO: its handlers are registered without it.
 // - Fail-closed: in a tool_call handler, a dropped exit emits `return {block: true, reason: "ext-port: untranslated
 //   guard in <ext>"}` at that point, with a TODO(port) marker, and is listed in `failClosed`.
 // - Writes: a field written by a TODO statement (or inside an opaque callback) is unavailable everywhere. The whole
@@ -56,14 +54,14 @@ export { MAPPED_CTX, MAPPED_PI };
  */
 export function analyzeSource(text, options) {
   const excluded = new Set();
-  for (;;) {
-    // Every pass but the last adds a name of the file, so this ends. A result before the last one is not usable: a guard in
-    // it reads a field that untranslated code writes.
-    const result = analyzeOnce(text, { ...options, excluded });
+  let result;
+  for (let pass = 0; pass < 25; pass++) {
+    result = analyzeOnce(text, { ...options, excluded });
     const more = [...result.todoWritten].filter((name) => !excluded.has(name));
-    if (more.length === 0) return result;
+    if (more.length === 0) break;
     for (const name of more) excluded.add(name);
   }
+  return result;
 }
 
 /** One analysis pass. The modules of analyze/ share the context C (see analyze/context.mjs). */
@@ -86,7 +84,7 @@ function analyzeOnce(text, { fileName = "index.ts", ext = "ext", events, exclude
     excluded,
     lineOf,
     stmtLines,
-    ...scanFile(ts, sf, excluded),
+    ...scanFile(ts, sf),
     // Closure state: fields of the struct. `fields` is what the emitter declares; `usedFields` keeps Rust names unique.
     fields: [],
     usedFields: new Set(),

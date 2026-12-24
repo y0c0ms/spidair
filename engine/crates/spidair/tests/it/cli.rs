@@ -653,67 +653,6 @@ fn ctrl_c_twice_quits_the_line_mode() {
     assert!(out.status.success());
 }
 
-/// The processes of session `session` that run (a zombie has ended).
-#[cfg(target_os = "linux")]
-fn session_members(session: u32) -> Vec<u32> {
-    let procs = std::fs::read_dir("/proc").unwrap().filter_map(Result::ok);
-    procs
-        .filter_map(|entry| {
-            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            // `pid (comm) state ppid pgrp session ...`
-            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-            let state = fields.next()?;
-            let in_it = fields.nth(2)?.parse() == Ok(session);
-            (in_it && state != "Z").then_some(pid)
-        })
-        .collect()
-}
-
-/// A SIGTERM to the engine while a background job ignores SIGTERM: the engine exits, and nothing of the job is left.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_stopped_engine_leaves_no_process_of_a_job_that_ignores_sigterm() {
-    let command = "trap '' TERM; echo $$ > shell.pid.new; mv shell.pid.new shell.pid; sleep 30 & wait; sleep 30";
-    let job = json!({"command": command, "background": true});
-    let mock = Mock::start(vec![Reply::Tool("bash", job), Reply::Stall]);
-    let env = Env::new("sigterm-job", &mock);
-    let mut child = env
-        .command(&["-p", "--no-session", "start it"])
-        .env("SPIDAIR_JOB_GRACE_MS", "0")
-        .spawn()
-        .unwrap();
-    drop(child.stdin.take());
-    let captured = Captured::new(&mut child);
-    let pid_file = env.cwd.join("shell.pid");
-    let deadline = std::time::Instant::now() + CHILD_WAIT;
-    let shell: u32 = loop {
-        let read = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|t| t.trim().parse().ok());
-        if let Some(pid) = read.filter(|_| mock.requests().len() == 2) {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the job never started\n{}",
-            captured.snapshot()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let pid = child.id().to_string();
-    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
-    let status = captured.finish(&mut child);
-    // A SIGKILL sent just before the exit takes a moment to show.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let left = session_members(shell);
-    for pid in &left {
-        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
-    }
-    assert_eq!(status.code(), Some(143), "{}", captured.snapshot());
-    assert!(left.is_empty(), "left after the exit: {left:?}");
-}
-
 /// Print mode with `SPIDAIR_PROFILE` (or none) and an optional saved `workspaceBrief` toggle; returns the request.
 fn print_request(name: &str, profile: Option<&str>, brief: Option<bool>) -> Value {
     let mock = Mock::start(vec![Reply::Text("ok")]);

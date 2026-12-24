@@ -273,6 +273,11 @@ mod tests {
         );
         assert_eq!(go("a b.test").as_deref(), Ok("https://duckduckgo.com/?q=a%20b.test"));
         assert_eq!(go("hello.").as_deref(), Ok("https://duckduckgo.com/?q=hello."));
+        assert_eq!(
+            go("margin:10px").as_deref(),
+            Ok("https://duckduckgo.com/?q=margin%3A10px"),
+            "what follows the colon is no port"
+        );
     }
 
     #[test]
@@ -323,6 +328,16 @@ mod tests {
         line.backspace();
         line.backspace();
         assert_eq!(line.text(), "", "backspace at the start is a no-op");
+    }
+
+    #[test]
+    fn the_end_key_goes_after_the_last_character_where_delete_does_nothing() {
+        let mut line = UrlLine::new("a.test");
+        line.home();
+        line.end();
+        assert_eq!(line.cursor(), 6);
+        line.delete();
+        assert_eq!((line.text().as_str(), line.cursor()), ("a.test", 6));
     }
 
     #[test]

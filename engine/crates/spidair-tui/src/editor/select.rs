@@ -286,4 +286,52 @@ mod tests {
         let (editor, area) = drawn("a中b", 12);
         assert_eq!(editor.selection_cells(area, (0, 1), (0, 1)), [Rect::new(1, 1, 2, 1)]);
     }
+
+    #[test]
+    fn the_text_cells_of_a_narrow_or_a_short_area() {
+        let (mut editor, _) = drawn("a\nb\nc\nd\ne", 12);
+        assert_eq!(
+            editor.text_area(Rect::new(0, 0, 1, 5)),
+            None,
+            "one column draws nothing"
+        );
+        assert_eq!(
+            editor.text_area(Rect::new(0, 0, 2, 5)),
+            Some(Rect::new(0, 1, 2, 3)),
+            "two columns do"
+        );
+        assert_eq!(
+            editor.text_area(Rect::new(0, 0, 12, 4)),
+            Some(Rect::new(0, 1, 12, 2)),
+            "two of the five lines fit between the borders"
+        );
+    }
+
+    #[test]
+    fn selection_cells_stop_at_the_end_of_a_wrapped_row() {
+        // "hello world " on the first row, "foo" on the second, then the line "ab".
+        let (editor, area) = drawn("hello world foo\nab", 12);
+        for (end, rows) in [((0, 13), 2), ((1, 0), 3)] {
+            let cells = editor.selection_cells(area, (0, 6), end);
+            assert_eq!(cells.len(), rows, "one rect per row up to {end:?}");
+            assert_eq!(cells[0], Rect::new(6, 1, 6, 1), "`world ` and no cell past the row");
+        }
+    }
+
+    #[test]
+    #[ignore = "bug: the cells of a wrapped row are placed as if the row started at the line's first column"]
+    fn selection_cells_of_a_wrapped_row_start_at_its_left_edge() {
+        let (editor, area) = drawn("hello world foo", 12);
+        assert_eq!(
+            editor.selection_cells(area, (0, 6), (0, 13)),
+            [Rect::new(6, 1, 6, 1), Rect::new(0, 2, 2, 1)]
+        );
+    }
+
+    #[test]
+    fn a_selected_zero_width_char_has_no_cells() {
+        let (editor, area) = drawn("a\u{200b}b", 12);
+        assert!(editor.selection_cells(area, (0, 1), (0, 1)).is_empty());
+        assert_eq!(editor.selection_cells(area, (0, 0), (0, 2)), [Rect::new(0, 1, 2, 1)]);
+    }
 }

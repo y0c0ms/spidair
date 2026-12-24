@@ -55,11 +55,10 @@ pub(super) fn divider_row(area: Rect, pct: u16) -> Option<u16> {
     split(area, pct).0.map(|shell| shell.bottom() - 1)
 }
 
-/// The share of `area` the shell takes when its divider is on `row`. Rounded up: [`split`] rounds the share down again,
-/// so the divider lands on the row.
+/// The share of `area` the shell takes when its divider is on `row`.
 fn pct_for_row(area: Rect, row: u16) -> u16 {
     let height = u32::from(row.saturating_add(1).saturating_sub(area.y));
-    let pct = (height * 100).div_ceil(u32::from(area.height.max(1)));
+    let pct = height * 100 / u32::from(area.height.max(1));
     u16::try_from(pct)
         .unwrap_or(u16::MAX)
         .clamp(*SPLIT_PCT_RANGE.start(), *SPLIT_PCT_RANGE.end())
@@ -104,10 +103,9 @@ pub(super) enum Grip {
     Dragging,
 }
 
-/// The keys that give the shell back to the prompt: `ctrl+\` and `alt+←`. Without the kitty keyboard protocol `ctrl+\`
-/// arrives as `ctrl+4` (crossterm's reading of the byte 0x1c).
+/// The keys that give the shell back to the prompt: `ctrl+\` and `alt+←`.
 fn is_leave(key: KeyEvent) -> bool {
-    (matches!(key.code, KeyCode::Char('\\' | '4')) && key.modifiers == KeyModifiers::CONTROL)
+    (key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL)
         || (key.code == KeyCode::Left && key.modifiers == KeyModifiers::ALT)
 }
 

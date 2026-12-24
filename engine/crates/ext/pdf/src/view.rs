@@ -14,8 +14,6 @@
 mod marking;
 #[cfg(test)]
 mod marking_tests;
-#[cfg(test)]
-mod review_tests;
 mod saving;
 
 use std::any::Any;
@@ -232,10 +230,8 @@ pub struct PdfView {
     shown_pages: Vec<usize>,
     /// Who signed the PDF, when it is signed.
     signed: Option<Signed>,
-    /// When `w` was last pressed while the warning before a signed PDF is changed is up, `None` while it is not.
-    confirm_signed: Option<Instant>,
-    /// The notes file as this view last had it: what differs from it here is what this view changed.
-    synced: highlight::Notes,
+    /// Whether the warning before a signed PDF is changed is on the hint row.
+    confirm_signed: bool,
     /// The marks on their way into the PDF.
     saving: Option<Vec<Annot>>,
     /// Whether the terminal was asked to send Shift with the mouse (it keeps it for its own selection otherwise).
@@ -314,8 +310,7 @@ impl PdfView {
             live_rev: 0,
             shown_pages: Vec::new(),
             signed: None,
-            confirm_signed: None,
-            synced: highlight::Notes::default(),
+            confirm_signed: false,
             saving: None,
             shift_asked: false,
             pen: Pen::default(),
@@ -363,10 +358,6 @@ impl PdfView {
 
     /// Makes the document `path` the open one: the helper reads its page sizes, and the view starts at its first page.
     pub fn open_path(&mut self, path: &Path) {
-        // A text being typed on the document that goes is kept with it.
-        self.keep_typed();
-        self.notice = None;
-        self.synced = highlight::Notes::default();
         self.pages.clear();
         self.layout = None;
         self.top = 0;
@@ -404,12 +395,10 @@ impl PdfView {
         self.error.clone_from(&self.notes_error);
         let notes = notes.unwrap_or_default();
         self.highlights.clone_from(&notes.highlights);
-        self.synced.highlights.clone_from(&notes.highlights);
         self.noted = Some(notes);
-        self.texts.forget_asked();
         self.drag = None;
         self.typing = None;
-        self.confirm_signed = None;
+        self.confirm_signed = false;
         self.saving = None;
         self.live_rev += 1;
         let Some(helper) = helper_path() else {
@@ -533,14 +522,8 @@ impl PdfView {
                 self.lines.insert(page, lines);
                 self.boxes.insert(page, boxes);
             }
-            failed => {
-                self.error = Some(match failed {
-                    Ok(reply) => reply.error.unwrap_or_else(|| "the page has no text".into()),
-                    Err(e) => e,
-                });
-                // Not asked again until the file is read again: each answer draws the screen, which would ask once more.
-                self.lines.insert(page, Vec::new());
-            }
+            Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the page has no text".into())),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -721,11 +704,6 @@ impl PdfView {
         let (Some(path), Some(_)) = (self.path.clone(), self.worker.as_ref()) else {
             return;
         };
-        // Between a change of the file and the helper's answer the page sizes are the old file's: a picture asked for
-        // now would be scaled for them and kept.
-        if self.noted.is_some() {
-            return;
-        }
         let near = near_pages(visible, self.pages.len());
         let missing: Vec<usize> = near
             .iter()
@@ -743,18 +721,14 @@ impl PdfView {
             }
             let scale = layout::scale(self.pages[page].w, layout.cols, layout.cell.0, self.zoom);
             self.asked.insert(page, (key, scale));
-            let w = u32::from(layout.cols) * u32::from(layout.cell.0);
-            let h = layout.slots[page].rows * u32::from(layout.cell.1);
-            // A window over the helper's limits (a very long page, a high zoom) is drawn smaller and stretched.
-            let small = layout::render_factor(w, h);
             let request = Request::Render {
                 path: path.clone(),
                 page: u32::try_from(page).unwrap_or(0),
-                scale: scale * small,
-                x: layout::shrunk(key.pan, small),
+                scale,
+                x: key.pan,
                 y: 0,
-                w: layout::shrunk(w, small),
-                h: layout::shrunk(h, small),
+                w: u32::from(layout.cols) * u32::from(layout.cell.0),
+                h: layout.slots[page].rows * u32::from(layout.cell.1),
                 annots: Vec::new(),
                 marks: Vec::new(),
             };
@@ -862,8 +836,7 @@ impl PdfView {
             let scale = layout::scale(self.pages[s.page].w, layout.cols, layout.cell.0, self.zoom);
             if !self.pictures.draw(&key, scale, spot, &holes, buf) {
                 let width = usize::from(spot.area.width);
-                let why = self.no_picture_text(s.page, &key);
-                buf.set_stringn(spot.area.x, spot.area.y, why, width, theme.fg(Token::Dim));
+                buf.set_stringn(spot.area.x, spot.area.y, "rendering…", width, theme.fg(Token::Dim));
             }
             if plan == Plan::HalfBlock {
                 self.overlay.blend(s.page, spot, buf, self.caps);
@@ -878,15 +851,6 @@ impl PdfView {
         }
         if plan == Plan::Kitty {
             self.overlay.show(&spots, page_area, &holes, layout.cell);
-        }
-    }
-
-    /// What stands where a page has no picture yet.
-    fn no_picture_text(&self, page: usize, key: &PageKey) -> &'static str {
-        if self.failed.get(&page) == Some(key) {
-            "this page cannot be drawn"
-        } else {
-            "rendering…"
         }
     }
 
@@ -932,7 +896,7 @@ impl PdfView {
         self.drag = None;
         self.keep_typed();
         self.shapes.close();
-        self.confirm_signed = None;
+        self.confirm_signed = false;
         if mode != Mode::Scroll {
             self.marks.select(None);
         }
@@ -1112,8 +1076,7 @@ impl PdfView {
     /// Finds the page's highlights again by their quotes after the page's text arrived.
     fn reanchor_page(&mut self, page: usize, lines: &[String]) {
         for h in self.highlights.iter_mut().filter(|h| h.page == page) {
-            let was = h.lines.first().copied().unwrap_or(0);
-            if let Some((first, last)) = highlight::reanchor(lines, &h.quote, was) {
+            if let Some((first, last)) = highlight::reanchor(lines, &h.quote) {
                 h.lines = (first..=last).collect();
             }
         }
@@ -1189,14 +1152,10 @@ impl PdfView {
         // The save that is on its way changes the file too: its reply takes the new stamp.
         // A drag or a text being typed is finished first.
         let busy = self.saving.is_some() || self.drag.is_some() || self.typing.is_some();
-        // A file that was not there when it was read has no stamp: it is there now.
-        if busy || self.stamp.is_some_and(|old| old == stamp) {
+        if busy || self.stamp.is_none_or(|old| old == stamp) {
             return false;
         }
-        let said = self.error.take();
         self.read_document(&path);
-        // What was said before (a save that was refused because the file changed, say) stays until the next key.
-        self.error = said.or_else(|| self.error.take());
         true
     }
 }
@@ -1604,16 +1563,9 @@ impl SideView for PdfView {
 
     fn tick_shown(&mut self, now: Instant, shown: bool) -> bool {
         let mut changed = false;
-        // The app takes one request a tick: the next reply waits until the request before it is taken.
-        while self.request.is_none()
-            && let Some(done) = self.worker.as_ref().and_then(Worker::try_next)
-        {
+        while let Some(done) = self.worker.as_ref().and_then(Worker::try_next) {
             self.finish(done);
             changed = true;
-        }
-        // A click on another tab does not take the focus from the view: what was typed is kept all the same.
-        if !shown {
-            self.keep_typed();
         }
         changed |= self.check_file(now);
         self.free_when_hidden(now, shown);
@@ -1621,9 +1573,10 @@ impl SideView for PdfView {
     }
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
-        // A reply the helper has not sent is polled for too: nothing else wakes the screen for it.
-        let busy = self.worker.as_ref().is_some_and(Worker::busy);
-        let decoding = (shown && (self.decoding() || busy)).then(|| now + REDRAW);
+        // A render the helper has not sent back is polled for too: nothing else wakes the screen for its reply.
+        let decoding = (shown
+            && (self.decoding() || !self.asked.is_empty() || self.texts.waiting() || self.saving.is_some()))
+        .then(|| now + REDRAW);
         let freed = (!shown && !self.pictures.is_empty())
             .then(|| (self.hidden_since.unwrap_or(now) + FREE_HIDDEN_AFTER).max(now));
         [decoding, freed].into_iter().flatten().min()
@@ -1655,8 +1608,8 @@ impl SideView for PdfView {
             }
             return true;
         }
-        if key.code == KeyCode::Esc && self.confirm_signed.is_some() {
-            self.confirm_signed = None;
+        if key.code == KeyCode::Esc && self.confirm_signed {
+            self.confirm_signed = false;
             return true;
         }
         if key.code == KeyCode::Esc && self.picker_open {
@@ -1734,11 +1687,7 @@ impl SideView for PdfView {
                 }
                 self.drag_to(ev)
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                // The release's pixel position is taken too: the next press in this cell would get it.
-                let _ = take_mouse_cells(ev.column, ev.row);
-                self.pick_drag.take().is_some() || self.release()
-            }
+            MouseEventKind::Up(MouseButton::Left) => self.pick_drag.take().is_some() || self.release(),
             MouseEventKind::ScrollUp => {
                 self.scroll_rows(-i64::from(wheel.lines));
                 true
@@ -1794,10 +1743,7 @@ impl PdfView {
             return true;
         }
         if at(self.save_mark) {
-            // While the warning is up only `w` answers it: the second press of a double click would not have read it.
-            if self.confirm_signed.is_none() {
-                self.save_in_pdf();
-            }
+            self.save_in_pdf();
             return true;
         }
         if at(self.pen_mark) {
