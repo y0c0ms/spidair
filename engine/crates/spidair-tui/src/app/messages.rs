@@ -526,7 +526,7 @@ pub enum UiRequest {
     /// The history of the session before what [`UiRequest::AppendHistory`] gave: the transcript reads it when the view
     /// scrolls up to it or searches (see [`OlderHistory`](crate::transcript::OlderHistory)). Sent after that history.
     OlderHistory(Box<dyn crate::transcript::OlderHistory>),
-    /// Puts `text` in the editor when the editor is empty (Pi's editor text after a tree navigation).
+    /// Puts `text` in the editor (Pi's editor text after a tree navigation), ahead of what was typed since.
     PrefillEditor(String),
     /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
     Dequeued(Vec<String>),

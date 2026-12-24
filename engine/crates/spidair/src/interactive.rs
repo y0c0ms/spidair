@@ -1617,9 +1617,10 @@ fn input_source(text: &str) -> &'static str {
     }
 }
 
-/// Delivers the results the session is owed from an earlier engine. They start a run, so the operator is asked first when that
-/// re-writes the cached prompt; not now leaves them for the next message's run.
-async fn deliver_owed(controls: &Controls, owed: Vec<(String, spidair_types::ToolOutput)>) {
+/// Delivers the results the session is owed: from an earlier engine, or from jobs that ended while another session was open.
+/// They start a run, so the operator is asked first when that re-writes the cached prompt; not now leaves them for the next
+/// message's run.
+async fn deliver_owed(controls: &Controls, owed: Vec<spidair_types::Message>) {
     if owed.is_empty() {
         return;
     }
@@ -1627,13 +1628,13 @@ async fn deliver_owed(controls: &Controls, owed: Vec<(String, spidair_types::Too
     if let Some(late) = &controls.late {
         late.before(&AppCommand::StartQueued).await;
     }
-    let deliver = if predicted_bust::before_own_run(controls).await {
-        spidair_agent::deliver_recovered
-    } else {
-        spidair_agent::deliver_recovered_later
-    };
-    for (id, result) in &owed {
-        deliver(&controls.agent, id, setup::SUBAGENT_TOOL, result);
+    let now = predicted_bust::before_own_run(controls).await;
+    for result in owed {
+        if now {
+            controls.agent.deliver(result);
+        } else {
+            controls.agent.notice(result);
+        }
     }
 }
 
@@ -1747,6 +1748,8 @@ mod tests {
 
     use super::*;
     use spidair_types::UserMessage;
+
+    mod switches;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {

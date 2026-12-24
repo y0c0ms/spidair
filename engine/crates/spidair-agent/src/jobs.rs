@@ -228,20 +228,33 @@ fn returned_result(st: &mut State, id: &str, ended: bool) {
     }
 }
 
-/// Delivers the result of a job that an earlier engine process finished and never delivered (`job_id` is the id it
-/// delivers under, `tool_name` the tool that ran it). The message is the one [`finish`] delivers: the agent starts a run
-/// with it when idle, else it waits for the active run's next batch boundary.
-pub fn deliver_recovered(agent: &Agent, job_id: &str, tool_name: &str, out: &ToolOutput) {
-    let message = recovered(job_id, tool_name, out);
-    agent.with(|st| agent.start_or_deliver(st, message));
+impl Agent {
+    /// Delivers `result` (see [`recovered_result`]) to the conversation in place: the agent starts a run with it when idle, else
+    /// it waits for the active run's next batch boundary, as the result of a job does.
+    pub fn deliver(&self, result: Message) {
+        self.with(|st| self.start_or_deliver(st, result));
+    }
+
+    /// Delivers `result` to `session`: now when it is the one in place, else when it is opened again (see
+    /// [`Agent::deliver_owed`]), and the user is told that it waits. For work that outlasts the conversation it was asked in.
+    pub fn deliver_to(&self, session: Option<String>, result: Message) {
+        self.with(|st| {
+            if session == st.cfg.session_id {
+                return self.start_or_deliver(st, result);
+            }
+            st.owed.push(Owed {
+                session,
+                message: result,
+                told: false,
+            });
+            tell_owed(st);
+        });
+    }
 }
 
-/// [`deliver_recovered`] without a run of its own: the result joins the next request the agent makes anyway.
-pub fn deliver_recovered_later(agent: &Agent, job_id: &str, tool_name: &str, out: &ToolOutput) {
-    agent.notice(recovered(job_id, tool_name, out));
-}
-
-fn recovered(job_id: &str, tool_name: &str, out: &ToolOutput) -> Message {
+/// The message that delivers a result no job of this process brings: of a run an earlier engine process finished, or of one the
+/// operator answered. `job_id` is the id it delivers under, `tool_name` the tool that ran it.
+pub fn recovered_result(job_id: &str, tool_name: &str, out: &ToolOutput) -> Message {
     let info = JobInfo {
         id: job_id.to_owned(),
         tool_call_id: String::new(),

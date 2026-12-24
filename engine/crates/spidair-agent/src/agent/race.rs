@@ -168,7 +168,7 @@ where
     let compaction = race::spawn(compact(agent.clone()));
     let prompt = beside(&agent, |agent| agent.steer_or_start(UserMessage::new("go on")));
     let job = beside(&agent, |agent| {
-        jobs::deliver_recovered(agent, "job-1", "bash", &ToolOutput::text("done"));
+        agent.deliver(jobs::recovered_result("job-1", "bash", &ToolOutput::text("done")));
     });
     for task in [compaction, prompt, job] {
         task.await.expect("a task");

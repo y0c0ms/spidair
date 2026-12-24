@@ -9,10 +9,19 @@ use std::fs;
 use serde_json::{Value, json};
 use spidair_testkit::mock_anthropic::Reply;
 
-use crate::interactive_pty::{Harness, MODEL};
+use crate::cache_switch_pty::{answered_session, price_models_with_native};
+use crate::interactive_pty::{ESC, Harness, MODEL, wait_for_requests};
 use crate::night_sessions_kill::{complete_lines, the_session_file, wait_for_file};
 
 const REPORT: &str = "REPORT-OF-THE-WORKER: all four tests pass.";
+
+/// Whether the record of that run says that its report reached the model.
+fn delivered(h: &Harness) -> bool {
+    let text = fs::read_to_string(h.agent.join("subagents/runs/run-0badcafe/run.json")).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["delivered"]
+        .as_bool()
+        .unwrap()
+}
 
 /// Writes the record of a finished run of session `session` whose result was not delivered.
 fn leave_a_finished_run(h: &Harness, session: &str) {
@@ -60,4 +69,46 @@ fn a_result_recovered_at_a_start_is_in_the_session_file_and_on_the_screen() {
         .filter(|line| line.contains("\"job_result\"") && line.contains(REPORT))
         .count();
     assert_eq!(results, 1, "the model has read it, so the file must hold it");
+}
+
+/// "Not now" to the report's question, then `/new`: the report went to the new conversation, and its own never got it.
+#[test]
+fn a_report_put_off_does_not_go_to_the_session_opened_next() {
+    let h = Harness::new(vec![Reply::Text("fresh answer".into())]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "owed", 40_000, 10_000, None);
+    leave_a_finished_run(&h, "owed");
+    let mut term = h.spawn_sized(&["--session", session.to_str().unwrap()], &[], 160, 40);
+    term.wait_for("Go ahead");
+    term.send(ESC);
+    term.wait_until_gone("Go ahead");
+    term.type_line("/new");
+    term.wait_for("New session started");
+    term.type_line("fresh prompt");
+    term.wait_for("fresh answer");
+    let requests = wait_for_requests(&h.mock, 1);
+    term.quit();
+    assert!(!requests[0].to_string().contains(REPORT), "{}", requests[0]);
+    assert!(!delivered(&h), "the next start of its session delivers it");
+}
+
+/// `spidair -p` without a prompt gave the report to the model's conversation and ended before the file had it: it was lost.
+#[test]
+fn print_mode_without_a_prompt_leaves_an_owed_report_for_the_next_start() {
+    let h = Harness::new(vec![Reply::Text("one answer".into())]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "owed", 40_000, 10_000, None);
+    leave_a_finished_run(&h, "owed");
+    let file = session.to_str().unwrap();
+    let term = h.spawn(&["-p", "--session", file]);
+    term.wait_for("no prompt");
+    assert!(!delivered(&h), "nobody has it yet");
+
+    // With a prompt the report joins its run: one request, one answer.
+    let term = h.spawn(&["-p", "--session", file, "what did it say?"]);
+    term.wait_for("one answer");
+    let requests = wait_for_requests(&h.mock, 1);
+    let sent = requests[0]["messages"].to_string();
+    assert!(sent.contains(REPORT) && sent.contains("what did it say?"), "{sent}");
+    wait_for_file(&session, REPORT);
 }

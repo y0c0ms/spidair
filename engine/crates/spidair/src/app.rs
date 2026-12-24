@@ -142,6 +142,8 @@ pub(crate) struct App {
     /// The hooks, plan mode and budget of the agent; the system prompt without the plan section (see `wiring`).
     wiring: Wiring,
     base_prompt: String,
+    /// Runs the subagents; `None` when the tool is not offered. It knows the reports the session is still owed.
+    runner: Option<Arc<spidair_subagents::runner::Runner>>,
 }
 
 /// Forwards every Ctrl-C to a channel (the first aborts a run, the next one quits).
@@ -244,7 +246,6 @@ impl App {
         }
         let brief = spidair_brief::brief_enabled_for_print(config.settings().workspace_brief.enabled);
         let events = agent.subscribe_effects();
-        subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
         let sink = Sink {
             renderer: Renderer::new(args.json(), std::io::stdout(), std::io::stderr()),
             session,
@@ -274,6 +275,7 @@ impl App {
             rewind,
             wiring,
             base_prompt,
+            runner,
         })
     }
 
@@ -408,6 +410,11 @@ impl App {
         }
         self.sink.emit_session_start();
         self.sink.emit_ext(EventName::BeforeAgentStart, json!({"prompt": text}));
+        // The reports the session is owed join the prompt's run, so there is one answer. Not before the prompt is known: a
+        // report the model was given counts as delivered, and without a prompt this process ends before its file has it.
+        for report in subagents::owed_runs(self.runner.as_ref(), self.sink.session.as_ref()) {
+            self.agent.notice(report);
+        }
         self.run_prompt(&text).await;
         self.wait_open_jobs().await;
         // The answer and its jobs are done: the pane waits for the operator before the session ends.
@@ -463,6 +470,7 @@ impl App {
     pub(crate) async fn lines(mut self) -> u8 {
         self.sink.renderer.note(&format!("approval: {}", self.approver.mode()));
         self.sink.emit_session_start();
+        subagents::deliver_owed_runs(self.runner.as_ref(), self.sink.session.as_ref(), &self.agent);
         loop {
             self.sink.renderer.prompt();
             let Some(line) = self.next_line().await else {

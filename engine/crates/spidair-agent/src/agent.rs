@@ -60,6 +60,9 @@ pub(crate) struct State {
     follow_up: VecDeque<Message>,
     /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).
     riders: Vec<Message>,
+    /// The notices of sessions left behind, each with its session: they join that session's next request once it is in place
+    /// again (see [`Agent::set_session_id`]).
+    left_riders: Vec<(Option<String>, Message)>,
     /// Finished job results waiting for the next batch boundary.
     pub(crate) deliveries: Vec<Message>,
     /// Results of jobs that another session started (see [`Agent::deliver_owed`]).
@@ -236,6 +239,7 @@ impl Agent {
             messages: Vec::new(),
             steering: VecDeque::new(),
             riders: Vec::new(),
+            left_riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
             input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
@@ -463,7 +467,8 @@ impl Agent {
 
     /// Adds `message` to the next request the agent sends anyway: the next turn of the active run, else the next run's
     /// first request. Unlike [`Agent::steer`] it never makes a run take another turn, so a notice costs no request of
-    /// its own (the engine's prompt-cache bust notice).
+    /// its own (the engine's prompt-cache bust notice). It is for the session in place: when another one is opened first, it
+    /// waits until this one is back.
     pub fn notice(&self, message: impl Into<Message>) {
         self.lock().riders.push(message.into());
     }
@@ -527,14 +532,24 @@ impl Agent {
     }
 
     fn deliver_owed_in(&self, st: &mut State) {
+        for message in Self::take_owed_in(st) {
+            self.start_or_deliver(st, message);
+        }
+    }
+
+    /// Takes the results [`Agent::deliver_owed`] would deliver, for a host that asks before a run starts with them. It hands
+    /// each back: with [`Agent::deliver`], or as a [`Agent::notice`] when no run may start for it.
+    pub fn take_owed(&self) -> Vec<Message> {
+        Self::take_owed_in(&mut self.lock())
+    }
+
+    fn take_owed_in(st: &mut State) -> Vec<Message> {
         let owed = std::mem::take(&mut st.owed);
         let (now, later) = owed.into_iter().partition::<Vec<_>, _>(|owed| {
             owed.session == st.cfg.session_id || crate::jobs::belongs_to(&owed.message, &st.messages)
         });
         st.owed = later;
-        for owed in now {
-            self.start_or_deliver(st, owed.message);
-        }
+        now.into_iter().map(|owed| owed.message).collect()
     }
 
     /// Ends what runs, as [`Agent::abort`] does, and keeps the agent idle until the returned [`Held`] is dropped, so a host can
@@ -870,6 +885,7 @@ impl Agent {
         st.steering.retain(|m| !withdrawn(m));
         st.follow_up.retain(|m| !withdrawn(m));
         st.riders.retain(|m| !withdrawn(m));
+        st.left_riders.retain(|(_, m)| !withdrawn(m));
         let left = st.steering.len() + st.follow_up.len() + st.riders.len();
         st.emit_queues();
         queued - left
@@ -1127,7 +1143,8 @@ impl Agent {
 
     /// Sends `id` as the session id from the next request on (`None` for no session): after `/new` or `/resume` the
     /// provider sees the session that is now in place, not the one the agent started with.
-    /// Results of the session before that still wait for a run stay that session's (see [`Agent::deliver_owed`]).
+    /// Results of the session before that still wait for a run stay that session's (see [`Agent::deliver_owed`]), and so do
+    /// its notices (see [`Agent::notice`]): a report the user put off is no news to another conversation.
     pub fn set_session_id(&self, id: Option<String>) {
         let mut st = self.lock();
         if st.cfg.session_id == id {
@@ -1140,6 +1157,14 @@ impl Agent {
             message,
             told: false,
         }));
+        let riders = std::mem::take(&mut st.riders);
+        let mut left = std::mem::take(&mut st.left_riders);
+        left.extend(riders.into_iter().map(|message| (before.clone(), message)));
+        let (back, left) = left
+            .into_iter()
+            .partition::<Vec<_>, _>(|(session, _)| *session == st.cfg.session_id);
+        st.riders = back.into_iter().map(|(_, message)| message).collect();
+        st.left_riders = left;
     }
 
     /// Sets the hook told each background job whose result reaches the conversation (see [`JobDelivered`]). It runs
