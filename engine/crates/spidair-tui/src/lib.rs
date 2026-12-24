@@ -20,6 +20,7 @@ pub mod editor;
 pub mod external_editor;
 pub mod find;
 pub mod footer;
+mod git_child;
 pub mod git_status;
 mod highlight;
 pub mod keys;
@@ -35,6 +36,7 @@ pub mod source;
 pub mod text;
 pub mod todo_widget;
 pub mod transcript;
+pub mod voice;
 pub mod widgets;
 
 pub use component::{Component, Handled};

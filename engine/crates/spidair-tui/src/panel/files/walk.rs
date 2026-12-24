@@ -12,7 +12,7 @@
 //! nothing). The `..` row is never sorted: it stays at the top, and it is only drawn when the folder has children.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -115,24 +115,36 @@ impl Listing {
     }
 
     /// Re-sorts the rows in place, without reading the disk (`s` on the tab). Each folder's children are sorted on
-    /// their own, then re-walked depth-first, so a sort never re-parents an entry.
+    /// their own, then re-walked depth-first, so a sort never re-parents an entry. One pass groups the entries by folder:
+    /// looking for the children of each folder among all the entries took 18 seconds for 20,000 folders, on the thread
+    /// that draws the screen.
     pub fn sort(&mut self, sort: Sort) {
         self.sort = sort;
+        let mut children: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (at, entry) in self.entries.iter().enumerate() {
+            if let Some(parent) = entry.path.parent() {
+                children.entry(parent).or_default().push(at);
+            }
+        }
+        let names: Vec<String> = self.entries.iter().map(|entry| entry.name.to_lowercase()).collect();
+        for group in children.values_mut() {
+            group.sort_by(|&a, &b| {
+                compare_kind(&self.entries[a], &self.entries[b], sort)
+                    .then_with(|| names[a].cmp(&names[b]))
+                    .then_with(|| self.entries[a].name.cmp(&self.entries[b].name))
+            });
+        }
         let mut order = Vec::with_capacity(self.entries.len());
-        self.collect_sorted(&self.root, &mut order);
+        self.collect_sorted(&self.root, &children, &mut order);
         self.order = order;
     }
 
-    /// Appends the depth-first display order of `parent`'s children to `out`.
-    fn collect_sorted(&self, parent: &Path, out: &mut Vec<usize>) {
-        let mut children: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| self.entries[i].path.parent() == Some(parent))
-            .collect();
-        children.sort_by(|&a, &b| compare(&self.entries[a], &self.entries[b], self.sort));
-        for &i in &children {
-            out.push(i);
-            if self.entries[i].dir {
-                self.collect_sorted(&self.entries[i].path, out);
+    /// Appends the depth-first display order of `parent`'s children to `out`, from the sorted `children` of each folder.
+    fn collect_sorted(&self, parent: &Path, children: &HashMap<&Path, Vec<usize>>, out: &mut Vec<usize>) {
+        for &at in children.get(parent).into_iter().flatten() {
+            out.push(at);
+            if self.entries[at].dir {
+                self.collect_sorted(&self.entries[at].path, children, out);
             }
         }
     }
@@ -245,23 +257,19 @@ fn keep_chain(keep: &mut [bool], stack: &[usize]) {
     }
 }
 
-/// The order of two sibling entries under `sort`.
-fn compare(x: &Entry, y: &Entry, sort: Sort) -> Ordering {
+/// The order of two sibling entries under `sort`, before their names decide.
+fn compare_kind(x: &Entry, y: &Entry, sort: Sort) -> Ordering {
     // Folders first, always: a folder of ten thousand files never buries its subfolders.
     if x.dir != y.dir {
         return if x.dir { Ordering::Less } else { Ordering::Greater };
     }
-    let key = match sort {
+    match sort {
         // `Some` sorts above `None`, so this is newest first with a file of unknown time last.
         Sort::Mtime => y.mtime.cmp(&x.mtime),
         Sort::Size if !x.dir => y.size.cmp(&x.size),
         // By name, and folders by name whatever the sort: nothing else orders them.
         Sort::Name | Sort::Size => Ordering::Equal,
-    };
-    key.then_with(|| {
-        let (a, b) = (x.name.to_lowercase(), y.name.to_lowercase());
-        a.cmp(&b).then_with(|| x.name.cmp(&y.name))
-    })
+    }
 }
 
 /// Reads `folder` into a listing in `sort` order; `up` asks for the `..` row (see [`Listing::new`]). Only the folders
@@ -278,7 +286,7 @@ pub fn read<S: BuildHasher>(
     open: &HashSet<PathBuf, S>,
 ) -> Result<Listing, String> {
     let mut entries = Vec::new();
-    read_dir_into(folder, 0, sort, open, &mut entries)?;
+    read_dir_into(folder, 0, open, &mut entries)?;
     Ok(Listing::new(entries, sort, up, folder.to_path_buf()))
 }
 
@@ -286,7 +294,6 @@ pub fn read<S: BuildHasher>(
 fn read_dir_into<S: BuildHasher>(
     folder: &Path,
     depth: usize,
-    sort: Sort,
     open: &HashSet<PathBuf, S>,
     out: &mut Vec<Entry>,
 ) -> Result<(), String> {
@@ -317,13 +324,12 @@ fn read_dir_into<S: BuildHasher>(
             kind: icons::kind_of(&name, dir, &path),
         });
     }
-    children.sort_by(|a, b| compare(a, b, sort));
     for child in children {
         let path = child.path.clone();
         let dir = child.dir;
         out.push(child);
         if dir && open.contains(&path) {
-            read_dir_into(&path, depth + 1, sort, open, out)?;
+            read_dir_into(&path, depth + 1, open, out)?;
         }
     }
     Ok(())
@@ -528,6 +534,38 @@ mod tests {
         read(dir, Sort::Name, true, &open).expect("read")
     }
 
+    /// The glyph of an extensionless file is read from its first line: a pipe has none until something writes to it, and a
+    /// disk image has no line end. Neither may keep the folder from being listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_and_a_huge_file_without_an_extension_do_not_hold_the_listing() {
+        use crate::panel::changes::tests::{mkfifo, within_seconds};
+
+        let dir = tree(&[("a.txt", ""), ("run", "#!/usr/bin/env python3\n")]);
+        mkfifo(&dir.path().join("pipe"));
+        let disk = fs::File::create(dir.path().join("disk")).expect("create");
+        // Sparse, and longer than the memory of the machine where the file system allows it.
+        if disk.set_len(1 << 42).is_err() {
+            disk.set_len(1 << 30).expect("set_len");
+        }
+        let root = dir.path().to_path_buf();
+        let listing = within_seconds(move || read_all(&root, &[])).expect("the folder is listed");
+        assert_eq!(names(&listing), ["..", "a.txt", "disk", "pipe", "run"]);
+        let kind = |name: &str| {
+            listing
+                .entries()
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.kind)
+        };
+        assert_eq!(
+            kind("run"),
+            Some(Kind::Python),
+            "a script is still told by its first line"
+        );
+        assert_eq!((kind("pipe"), kind("disk")), (Some(Kind::Plain), Some(Kind::Plain)));
+    }
+
     fn names(listing: &Listing) -> Vec<String> {
         (0..listing.len())
             .filter_map(|row| listing.row(row))
@@ -548,6 +586,31 @@ mod tests {
         assert_eq!(listing.sort_mode(), Sort::Name);
         assert!(listing.row(1).is_some_and(|r| matches!(r, Row::Entry(e) if e.dir)));
         assert!(listing.row(3).is_some_and(|r| matches!(r, Row::Entry(e) if !e.dir)));
+    }
+
+    /// The listing of a folder of folders is sorted when it is read and again on every `s`. The bound is wide for a debug
+    /// build on a loaded machine; comparing every entry with every folder took minutes there.
+    #[test]
+    fn a_folder_of_twenty_thousand_folders_sorts_at_once() {
+        let root = PathBuf::from("/big");
+        let entries: Vec<Entry> = (0..20_000_u64)
+            .map(|n| Entry {
+                name: format!("folder-{n:05}"),
+                path: root.join(format!("folder-{n:05}")),
+                dir: true,
+                size: 0,
+                mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(n)),
+                depth: 0,
+                kind: Kind::Folder,
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut listing = Listing::new(entries, Sort::Name, true, root);
+        listing.sort(Sort::Mtime);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "two sorts took {took:?}");
+        assert_eq!(listing.len(), 20_001);
+        assert_eq!(names(&listing)[1], "folder-19999", "newest first");
     }
 
     #[test]

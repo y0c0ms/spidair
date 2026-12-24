@@ -13,7 +13,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use spidair_boot::kitty::Support;
 use spidair_boot::kitty_path::{KittyPath, decide};
-use spidair_boot::player::{Outcome, SPIDAIR, Surface, play};
+use spidair_boot::player::{Boot, Outcome, SPIDAIR, Surface, play};
+use spidair_boot::pose;
 use spidair_boot::scene;
 use spidair_theme::Theme;
 
@@ -141,11 +142,17 @@ fn check_frame(write: &[u8], live: &mut Vec<u32>) -> usize {
     1
 }
 
+/// The real animation at its own pace: its ending alone has fewer frames than these tests count.
+const WHOLE: Boot = Boot {
+    pose_while: |t, _, rows| (t < pose::duration_ms(rows)).then(|| (pose::pose_at(t, rows), t < pose::LAUNCH_MS)),
+    ..SPIDAIR
+};
+
 #[test]
 fn each_frame_transmits_places_then_deletes_the_previous_image() {
     let mut fake = Fake::new((10, 20));
     let mut path = KittyPath::default();
-    let outcome = play(&mut fake, &SPIDAIR, &mut base, &Theme::default(), Some(&mut path)).expect("play");
+    let outcome = play(&mut fake, &WHOLE, &mut base, &Theme::default(), Some(&mut path)).expect("play");
     assert_eq!(outcome, Outcome::Played);
     assert!(
         fake.writes.len() > 50,
@@ -165,7 +172,7 @@ fn each_frame_transmits_places_then_deletes_the_previous_image() {
 fn the_last_frame_is_the_ui_alone_and_the_image_is_gone() {
     let mut fake = Fake::new((10, 20));
     let mut path = KittyPath::default();
-    play(&mut fake, &SPIDAIR, &mut base, &Theme::default(), Some(&mut path)).expect("play");
+    play(&mut fake, &WHOLE, &mut base, &Theme::default(), Some(&mut path)).expect("play");
 
     let (last, cursor) = fake.frames.last().expect("frames");
     assert!(*cursor, "the UI frame shows the cursor");
@@ -183,7 +190,7 @@ fn the_last_frame_is_the_ui_alone_and_the_image_is_gone() {
 #[test]
 fn the_text_path_writes_no_escapes() {
     let mut fake = Fake::new((10, 20));
-    play(&mut fake, &SPIDAIR, &mut base, &Theme::default(), None).expect("play");
+    play(&mut fake, &WHOLE, &mut base, &Theme::default(), None).expect("play");
     assert!(fake.writes.is_empty(), "no kitty escapes without the kitty path");
     assert!(fake.frames.len() > 50, "the text frames are drawn");
 }
@@ -218,7 +225,7 @@ fn the_label_is_on_row_zero_of_the_kitty_path_launcher_only() {
     // the climb has it.
     let mut fake = Fake::new((10, 20));
     let mut path = KittyPath::default();
-    play(&mut fake, &SPIDAIR, &mut base, &Theme::default(), Some(&mut path)).expect("play");
+    play(&mut fake, &WHOLE, &mut base, &Theme::default(), Some(&mut path)).expect("play");
     let row0 = |buf: &Buffer| -> String { (0..COLS).map(|x| buf[(x, 0)].symbol()).collect() };
     let first = &fake.frames.first().expect("frames").0;
     assert!(

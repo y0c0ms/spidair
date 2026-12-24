@@ -84,6 +84,8 @@ impl PlanGate {
                 None => Err(refusal("\"use_tool\" call has no tool name")),
                 Some(name) => self.check(name, &dispatched_arguments(args)),
             },
+            // The name Node gave a tool, which a session's summary still says (`vcc_recall`): the engine's own tool runs.
+            _ if spidair_lazy::engine_tool(tool).is_some_and(|engine| READ_ONLY_TOOLS.contains(&engine)) => Ok(()),
             // `job` is judged by its action: waiting for or reading a job is read-only, stopping one is not.
             "job" => match args.get("action").and_then(Value::as_str) {
                 Some("wait" | "status") => Ok(()),

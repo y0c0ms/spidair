@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, AgentEvents};
 use spidair_types::{
     AgentEvent, AssistantAccumulator, AssistantEvent, BoxFuture, CancelToken, Error, Job, Message, Model, Provider,
-    Result, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    Refusal, RequestWait, Result, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome,
+    ToolOutput,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -29,8 +30,12 @@ pub(crate) enum Reply {
     Hang,
     /// Fails with an error event.
     Fail(String),
+    /// Fails with an error event that names where the provider refused the request.
+    Refuse(String, Refusal),
     /// Closes the stream without `done`.
     Truncated,
+    /// Tells these waits, then plays the reply.
+    Waits(Vec<RequestWait>, Box<Reply>),
     /// Waits for the notify, then plays the reply.
     Gate(Arc<Notify>, Box<Reply>),
 }
@@ -98,10 +103,19 @@ impl Provider for Mock {
 fn play(reply: Reply, model: Model, cancel: CancelToken, tx: mpsc::Sender<AssistantEvent>) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let mut acc = AssistantAccumulator::new(&model);
+        if let Reply::Refuse(_, refusal) = &reply {
+            acc.message_mut().set_refusal(refusal);
+        }
         let mut events = vec![AssistantEvent::Start];
         let (reason, error) = match reply {
             Reply::Gate(gate, inner) => {
                 gate.notified().await;
+                return play(*inner, model, cancel, tx).await;
+            }
+            Reply::Waits(waits, inner) => {
+                for wait in waits {
+                    let _ = tx.send(AssistantEvent::Waiting { wait }).await;
+                }
                 return play(*inner, model, cancel, tx).await;
             }
             Reply::Text(t) => {
@@ -133,7 +147,7 @@ fn play(reply: Reply, model: Model, cancel: CancelToken, tx: mpsc::Sender<Assist
                 });
                 (StopReason::Aborted, Some("aborted".to_owned()))
             }
-            Reply::Fail(m) => (StopReason::Error, Some(m)),
+            Reply::Fail(m) | Reply::Refuse(m, _) => (StopReason::Error, Some(m)),
             Reply::Truncated => {
                 let _ = tx.send(AssistantEvent::Start).await;
                 return;
@@ -287,6 +301,17 @@ pub(crate) fn drain(rx: &mut AgentEvents) -> Vec<AgentEvent> {
         out.push(ev);
     }
     out
+}
+
+/// The error the run ended with, as `events` report it (the last response of the last `AgentEnd`).
+pub(crate) fn run_error(events: &[AgentEvent]) -> Option<String> {
+    events.iter().rev().find_map(|event| match event {
+        AgentEvent::AgentEnd { messages } => match messages.last() {
+            Some(Message::Assistant(a)) => a.error_message.clone(),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// Waits (5 s at most) for an event matching `pred`.

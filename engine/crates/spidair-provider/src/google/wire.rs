@@ -353,25 +353,43 @@ fn tool_result(r: &ToolResultMessage, model: &Model, out: &mut Vec<Value>) {
         resp["id"] = json!(r.tool_call_id);
     }
     let part = json!({"functionResponse": resp});
-    // All function responses of a turn go in one user content.
-    match out.last_mut() {
-        Some(last)
-            if last["role"] == "user"
-                && last["parts"]
-                    .as_array()
-                    .is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some())) =>
-        {
-            if let Some(p) = last["parts"].as_array_mut() {
-                p.push(part);
-            }
-        }
-        _ => out.push(json!({"role": "user", "parts": [part]})),
+    // All function responses of a turn go in one user content, right after the calls. The images that cannot be nested in them
+    // go in one turn behind it: a response that came after an image started a new turn, and Gemini refuses a turn that
+    // answers fewer calls than were made.
+    let images_at = out.last().filter(|last| is_image_turn(last)).map(|_| out.len() - 1);
+    let answers_at = images_at.unwrap_or(out.len()).checked_sub(1);
+    let answers = answers_at
+        .and_then(|at| out.get_mut(at))
+        .filter(|content| holds_answers(content));
+    if let Some(parts) = answers.and_then(|content| content["parts"].as_array_mut()) {
+        parts.push(part);
+    } else {
+        out.push(json!({"role": "user", "parts": [part]}));
     }
-    if !images.is_empty() && !nested {
-        let mut parts = vec![json!({"text": "Tool result image:"})];
+    if images.is_empty() || nested {
+        return;
+    }
+    if let Some(parts) = images_at.and_then(|at| out[at]["parts"].as_array_mut()) {
         parts.extend(images);
-        out.push(json!({"role": "user", "parts": parts}));
+        return;
     }
+    let mut parts = vec![json!({"text": IMAGE_TURN})];
+    parts.extend(images);
+    out.push(json!({"role": "user", "parts": parts}));
+}
+
+/// The text the turn of tool images starts with.
+const IMAGE_TURN: &str = "Tool result image:";
+
+fn is_image_turn(content: &Value) -> bool {
+    content["role"] == "user" && content["parts"][0]["text"] == IMAGE_TURN
+}
+
+/// Whether a content is the user turn of function responses.
+fn holds_answers(content: &Value) -> bool {
+    let parts = content["parts"].as_array();
+    content["role"] == "user"
+        && parts.is_some_and(|parts| parts.iter().any(|part| part.get("functionResponse").is_some()))
 }
 
 /// The block being streamed.

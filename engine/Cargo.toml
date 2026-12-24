@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 spidair-types = { path = "crates/spidair-types" }
 spidair-session = { path = "crates/spidair-session" }
+spidair-voice = { path = "crates/spidair-voice" }
 spidair-provider = { path = "crates/spidair-provider" }
 spidair-agent = { path = "crates/spidair-agent" }
 spidair-tools = { path = "crates/spidair-tools" }
@@ -57,6 +58,7 @@ spidair-rolebash = { path = "crates/spidair-rolebash" }
 spidair-import = { path = "crates/spidair-import" }
 spidair-proctree = { path = "crates/spidair-proctree" }
 spidair-http = { path = "crates/spidair-http" }
+spidair-image = { path = "crates/spidair-image" }
 spidair-update = { path = "crates/spidair-update" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
@@ -73,6 +75,8 @@ stats_alloc = "0.1.10"
 shuttle = "0.9.12"
 # Property tests (dev only, spidair-testkit::hostile): PROPTEST_CASES raises the default 64 cases per property.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+# Interleavings of the voice question state (spidair-voice, feature `loom`) and of the ext-voice registry and run gate (cfg(loom)).
+loom = "0.7"
 # content hashes of checkpoint blobs (sha2 0.11 is already in Cargo.lock); reuse_scout: KITBASH with sha2
 sha2 = "0.11"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "string"] }
@@ -84,7 +88,7 @@ rat-text = { version = "3.1", default-features = false }
 # The TUI's unix event loop (spidair-tui app/run/inbox): one poll over the terminal input, a SIGWINCH self-pipe and a
 # waker. Both are already in the lock file through crossterm and tokio; no new packages.
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 unicode-width = "0.2.3"
 # browser view stream client (spidair-browser-view): localhost ws:// only, no TLS feature; reuses tungstenite 0.28 from the lock
 tokio-tungstenite = { version = "0.28.0", default-features = false }
@@ -127,6 +131,9 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 # The Mozilla roots bundled for the HTTP clients when the platform store is empty (spidair-http). DER, so reqwest's own
 # TLS configuration is used as it is; already in Cargo.lock through rustls-platform-verifier.
 webpki-root-certs = "1.0.12"
+# The system's CA certificates, read once for all HTTP clients on Linux (spidair-http); already in Cargo.lock through
+# rustls-platform-verifier, which reads them for each client.
+rustls-native-certs = "0.8.5"
 dom_smoothie = "0.20.0"
 dom_query = "0.30.0"
 htmd = "0.6.1"
@@ -161,7 +168,7 @@ toml = { version = "1.2", default-features = false, features = ["std", "serde", 
 semver = { version = "1.0.28", features = ["serde"] }
 
 # read-only open of omp's agent.db for /import-providers (MIT; bundled so Windows needs no system sqlite)
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 
 # crossterm 0.29.0 with one fix (vendor/crossterm.patch): the tty reader returned after the first parsed event and left the
 # rest of the input unread under edge-triggered polling, so a burst of input stalled until the next key.
@@ -176,6 +183,79 @@ strip = "debuginfo"
 [profile.dev]
 debug = "line-tables-only"
 
+# The P3 helper's speech models (Silero on tract-onnx, the noise suppressor nnnoiseless) run per 32 ms frame. At opt-level 0
+# the helper falls behind real time on the Windows-target build node, and the timing tests fail there (the P3 change record,
+# Test run). Only the speech packages (the tract tree and nnnoiseless with its FFT) are optimised in dev builds; everything
+# else stays at opt-level 0.
+[profile.dev.package.tract-onnx]
+opt-level = 1
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 1
+
+[profile.dev.package.tract-core]
+opt-level = 1
+
+[profile.dev.package.tract-data]
+opt-level = 1
+
+[profile.dev.package.tract-extra]
+opt-level = 1
+
+[profile.dev.package.tract-hir]
+opt-level = 1
+
+[profile.dev.package.tract-linalg]
+opt-level = 1
+
+[profile.dev.package.tract-nnef]
+opt-level = 1
+
+[profile.dev.package.nnnoiseless]
+opt-level = 1
+
+[profile.dev.package.easyfft]
+opt-level = 1
+
+# P5: the helper's rig (the echo path's 5600-tap convolution and the 4096-tap canceller) runs per 32 ms frame too. At opt-level
+# 0 it falls behind real time while a reply plays, so the rig tests lose frames; opt-level 1 keeps it real time.
+[profile.dev.package.spidair-voice-io]
+opt-level = 1
+
+# The image codecs scale a refused photo to the size a provider takes. At opt-level 0 one 5 MB PNG takes 30-47 s on a CI runner:
+# poison_corpus's random test draws it twice in some runs and then went over its 60 s limit (7 red merge gates, 21-23 December).
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.base64]
+opt-level = 2
+
+# The boot animation draws while the engine loads: at opt-level 0 one of its frames takes up to 0.4 s, and the terminal
+# tests that watch it for still moments (opening_pty) would time the compiler, not the start.
+[profile.dev.package.spidair-boot]
+opt-level = 1
+
 # cargo mutants (mutants-night.sh --profile mutants -- --lib): no debug info; docs/engine/BUILD-SPEED-MEASURE.md
 [profile.mutants]
 inherits = "dev"
@@ -183,6 +263,7 @@ debug = 0
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }  # the loom model of ext-voice (tests/loom.rs)
 missing_docs = "warn"            # public items of library crates are documented
 future_incompatible = { level = "warn", priority = -1 }
 nonstandard_style = { level = "warn", priority = -1 }

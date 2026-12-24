@@ -190,6 +190,146 @@ async fn timeout_after_shell_exit_names_background_writers() {
     assert!(t.ends_with("but background processes it started kept writing output until the timeout."));
 }
 
+/// A command whose background writer left the process group (`setsid`), so the kill does not reach it: it writes every
+/// 20 ms for `secs` seconds. The shell waits until it writes: on a busy machine it starts later than the shell ends.
+fn escaped_writer(secs: u32) -> String {
+    let writes = secs * 50;
+    format!("setsid sh -c 'for i in $(seq {writes}); do echo tick; sleep 0.02; done' & sleep 0.3; echo started")
+}
+
+#[tokio::test]
+async fn a_writer_that_left_the_group_does_not_hold_the_call_past_its_timeout() {
+    let start = Instant::now();
+    let out = settled(json!({"command": escaped_writer(8), "timeout": 0.5})).await;
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert!(
+        text(&out).contains("Command timed out after 0.5 seconds"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn a_writer_that_left_the_group_does_not_hold_a_cancelled_call() {
+    let ctx = ctx();
+    let cancel = ctx.cancel.clone();
+    let start = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    });
+    let out = run_in(json!({"command": escaped_writer(8)}), ctx).await;
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert!(text(&out).ends_with("Command aborted"), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn a_flood_of_output_does_not_hold_off_the_timeout() {
+    let start = Instant::now();
+    let out = settled(json!({"command": "yes", "timeout": 1})).await;
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(text(&out).contains("Command timed out after 1 seconds"));
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The engine exits right after it stopped its jobs: the runtime ends before the two seconds a terminated group gets.
+#[test]
+fn a_job_that_ignores_sigterm_does_not_outlive_the_runtime() {
+    let runtime = runtime();
+    let pid = runtime.block_on(async {
+        let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
+        let args = json!({"command": command, "background": true});
+        let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+            panic!("expected a job");
+        };
+        let mut progress = job.progress.take().unwrap();
+        let pid = loop {
+            match progress.recv().await.unwrap() {
+                JobProgress::LastLine(line) if !line.is_empty() => break line,
+                _ => {}
+            }
+        };
+        job.cancel.cancel();
+        // The command's task sees the cancel and sends the SIGTERM.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pid
+    });
+    drop(runtime);
+    assert_gone(&pid);
+}
+
+/// The exit's last step: nobody has to have seen the cancel yet. (It ends the commands of the whole process: nextest runs
+/// each test in its own.)
+#[tokio::test]
+async fn finishing_the_groups_ends_a_command_that_was_never_cancelled() {
+    let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
+    let (_job, sleeper) = background_job(command).await;
+    let start = Instant::now();
+    spidair_tools::process::finish_group_kills();
+    assert!(start.elapsed() >= Duration::from_secs(1), "the group got its grace");
+    assert_gone(&sleeper);
+}
+
+/// What a command left running when it ended on its own is not the engine's to end.
+#[tokio::test]
+async fn finishing_the_groups_spares_what_an_ended_command_left_behind() {
+    let out = run("sleep 30 >/dev/null 2>&1 & echo $!").await;
+    let left = text(&out);
+    let left = first_line(&left);
+    spidair_tools::process::finish_group_kills();
+    std::thread::sleep(Duration::from_millis(200));
+    let runs = Path::new(&format!("/proc/{left}/stat"))
+        .exists()
+        .then(|| std::fs::read_to_string(format!("/proc/{left}/stat")).unwrap());
+    let _ = std::process::Command::new("kill").arg(left).status();
+    assert!(
+        runs.is_some_and(|stat| !stat.contains(") Z")),
+        "the left process was ended"
+    );
+}
+
+/// A background job running `command`, and the first line it printed.
+async fn background_job(command: &str) -> (spidair_types::Job, String) {
+    let args = json!({"command": command, "background": true});
+    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+        panic!("expected a job");
+    };
+    let mut progress = job.progress.take().unwrap();
+    let line = loop {
+        let report = progress.recv().await.unwrap();
+        if let JobProgress::LastLine(line) = report
+            && !line.is_empty()
+        {
+            break line;
+        }
+    };
+    (job, line)
+}
+
+/// A job that ends at the SIGTERM does not hold the exit for the grace.
+#[test]
+fn a_job_that_ends_at_sigterm_does_not_delay_the_exit() {
+    let runtime = runtime();
+    runtime.block_on(async {
+        let args = json!({"command": "sleep 30", "background": true});
+        let ToolOutcome::Pending(job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+            panic!("expected a job");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        job.cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    let start = Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+}
+
 #[tokio::test]
 async fn cancel_kills_the_group() {
     let c = ctx();
@@ -544,4 +684,99 @@ async fn the_command_script_is_private_and_removed_after_the_run() {
     let path = first_line(&t);
     assert!(out.is_error);
     assert!(!Path::new(path).exists(), "{path} is left behind");
+}
+
+/// `server &` in a command: what it leaves running is left alone when the command ends.
+#[tokio::test]
+async fn a_process_the_command_left_behind_keeps_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("alive");
+    let command = format!(
+        "(sleep 0.3; echo alive > '{}') >/dev/null 2>&1 & echo started",
+        file.display()
+    );
+    let out = run(&command).await;
+    assert_eq!((text(&out).as_str(), out.is_error), ("started\n", false));
+    let start = Instant::now();
+    while std::fs::read_to_string(&file).unwrap_or_default() != "alive\n" {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it was ended with the command"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Starts `command` as a background job and waits for its first output line.
+async fn started_job(command: &str) -> (spidair_types::Job, String) {
+    let args = json!({"command": command, "background": true});
+    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+        panic!("expected a job");
+    };
+    let mut progress = job.progress.take().unwrap();
+    loop {
+        match progress.recv().await.unwrap() {
+            JobProgress::LastLine(line) if !line.is_empty() => return (job, line),
+            _ => {}
+        }
+    }
+}
+
+/// The engine ends without a cancel (its runtime stops): the job's whole group goes with it, not only its shell.
+#[test]
+fn a_running_job_does_not_outlive_the_runtime() {
+    let runtime = runtime();
+    let (_job, pid) = runtime.block_on(started_job("sleep 30 & echo $!; wait"));
+    drop(runtime);
+    assert_gone(&pid);
+}
+
+/// A job that cleans up on SIGTERM (a server that removes its lock) gets to finish that when the engine exits meanwhile.
+#[test]
+fn a_job_that_cleans_up_on_sigterm_is_given_the_time_when_the_engine_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cleaned");
+    let runtime = runtime();
+    runtime.block_on(async {
+        let command = format!(
+            "(trap 'sleep 0.3; echo cleaned > \"{}\"; exit' TERM; echo ready; while :; do sleep 0.05; done) & wait",
+            file.display()
+        );
+        let (job, _) = started_job(&command).await;
+        job.cancel.cancel();
+        // The command's task sees the cancel and sends the SIGTERM.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    drop(runtime);
+    assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "cleaned\n");
+}
+
+/// The notice of a job names a log with its output so far.
+#[tokio::test]
+async fn the_log_of_a_job_holds_its_output() {
+    let args = json!({"command": "echo first; sleep 0.2; echo second", "background": true});
+    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+        panic!("expected a job");
+    };
+    let log = job.logs[0].clone();
+    assert!(job.receipt.contains(&log.display().to_string()), "{}", job.receipt);
+    // The reports end once the log has the last output.
+    let mut progress = job.progress.take().unwrap();
+    while progress.recv().await.is_some() {}
+    let written = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(written, "first\nsecond\n");
+}
+
+/// Binary output with no start of a character in it: the call still ends, and all of it is in the file.
+#[tokio::test]
+async fn output_that_is_no_text_at_all_is_saved_whole() {
+    let out = run("head -c 420000 /dev/zero | tr '\\0' '\\200'").await;
+    assert!(!out.is_error, "{}", text(&out));
+    let details = out.details.unwrap();
+    let path = details["fullOutputPath"].as_str().unwrap();
+    let saved = std::fs::read(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved.len(), 420_000);
+    assert!(saved.iter().all(|b| *b == 0x80));
 }

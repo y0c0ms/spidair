@@ -384,6 +384,11 @@ fn sum(list: &[String]) -> usize {
     list.iter().map(|i| tokens(i)).sum()
 }
 
+/// The tokens of an earlier block's lines: they are rendered as they are, each with its newline (no `- `, see [`sum`]).
+fn earlier_size(lines: &[String]) -> usize {
+    lines.iter().map(|l| estimate_tokens(l) + 1).sum()
+}
+
 /// The longest prefix of `list` within `budget` tokens.
 fn head_within(mut list: Vec<String>, budget: usize) -> Vec<String> {
     let mut used = 0;
@@ -442,7 +447,11 @@ pub(crate) fn summary(prev: Sections, fresh: Sections) -> String {
         else {
             return text;
         };
-        let earlier = s.earlier.iter().map(|(h, l)| estimate_tokens(h) + 1 + sum(l)).sum();
+        let earlier = s
+            .earlier
+            .iter()
+            .map(|(h, l)| estimate_tokens(h) + 1 + earlier_size(l))
+            .sum();
         let used = [sum(&s.brief), sum(&s.user), earlier, sum(&s.instructions)];
         let budgets = [&mut b.brief, &mut b.user, &mut b.earlier, &mut b.instructions];
         for (budget, used) in budgets.into_iter().zip(used) {
@@ -509,7 +518,7 @@ fn trim_earlier(blocks: Vec<(String, Vec<String>)>, budget: usize) -> Vec<(Strin
                 .filter(|l| *l != SEPARATOR)
                 .map(|l| clip(l, EARLIER_LINE_CHARS))
                 .collect();
-            let size = lines.iter().map(|l| estimate_tokens(l) + 1).sum();
+            let size = earlier_size(&lines);
             (h, lines, size)
         })
         .collect();
@@ -844,6 +853,7 @@ mod tests {
         let text = crate::compact(&crate::CompactInput {
             dropped: &sources(&msgs, 30_122),
             previous_summary: None,
+            todo: None,
         });
         let kept = parse(&text).instructions;
         assert_eq!(kept.len(), 3, "{text}");
@@ -923,6 +933,29 @@ mod tests {
         assert!(text.contains("MARKER-HERE"), "len {}", text.len());
     }
 
+    /// Many short earlier lines were budgeted as larger than they are, so none was dropped, and the final clip cut the end off.
+    #[test]
+    fn many_short_earlier_lines_make_room_so_that_the_recall_note_stays() {
+        let lines: Vec<String> = (0..900).map(|n| format!("line {n}")).collect();
+        let text = summary(
+            Sections {
+                earlier: vec![("[Earlier]".into(), lines)],
+                ..Default::default()
+            },
+            Sections {
+                working: vec![format!("src/a.rs R {}", "x".repeat(26_000))],
+                ..Default::default()
+            },
+        );
+        assert!(
+            text.contains("Before re-reading files"),
+            "{}",
+            &text[text.len() - 200..]
+        );
+        assert!(text.contains("line 0"), "the oldest lines stay, the last ones go");
+        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS);
+    }
+
     #[test]
     fn a_summary_with_lists_but_no_brief_keeps_the_recall_note() {
         let text = summary(
@@ -956,5 +989,30 @@ mod tests {
         let text = summary(prev, fresh);
         let tokens = estimate_tokens(&text);
         assert!(tokens <= SUMMARY_MAX_TOKENS, "{tokens}");
+    }
+
+    #[test]
+    fn an_oversized_summary_drops_only_as_many_earlier_lines_as_it_has_to_and_keeps_the_recall_note() {
+        // 22 earlier lines of 100 tokens each, and many headings with nothing under them.
+        let mut earlier = vec![("## Notes".to_owned(), vec!["l".repeat(399); 22])];
+        earlier.extend(vec![("## s".to_owned(), Vec::new()); 101]);
+        let summary_with_card = |len: usize| {
+            let prev = Sections {
+                earlier: earlier.clone(),
+                ..Default::default()
+            };
+            let fresh = Sections {
+                working: vec!["p".repeat(len)],
+                ..Default::default()
+            };
+            summary(prev, fresh)
+        };
+        // A long working-set card brings the summary to 33,000 characters: 250 tokens over the 8,000 cap.
+        let without_card = summary_with_card(1).chars().count() - 1;
+        let text = summary_with_card(33_000 - without_card);
+        let kept = text.lines().filter(|l| l.starts_with("lll")).count();
+        assert_eq!(kept, 19, "three lines of 100 tokens cover the excess");
+        assert!(estimate_tokens(&text) <= SUMMARY_MAX_TOKENS);
+        assert!(text.ends_with(RECALL_NOTE));
     }
 }

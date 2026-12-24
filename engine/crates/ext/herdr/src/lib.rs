@@ -79,6 +79,9 @@ pub struct PortedExt {
     seq_last: u64,
     /// `runActive`: an agent run is going on.
     run_active: bool,
+    /// Present when the host says when the session waits for the operator (`defer_idle`): a settled run alone is then
+    /// not `idle`.
+    watched: Option<Watched>,
     /// `promptOpen`: how many blocking UI prompts are open.
     prompt_open: usize,
     /// `promptTitle`: the cleaned title of the outermost open prompt.
@@ -96,6 +99,24 @@ pub struct PortedExt {
     meta_due: Option<u64>,
     /// `stopped`: set on shutdown, cleared on the next session start.
     stopped: bool,
+}
+
+/// What the port keeps for a host that watches for quiet.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The host's last verdict; a new run resets it to `false`. `None` while a held start waits for the first one.
+    quiet: Option<bool>,
+    /// The next session start follows a restart: it claims no state before the host's first verdict.
+    hold_start: bool,
+    /// A session report was kept back with the state, and follows the first state report.
+    session_held: bool,
+}
+
+impl Watched {
+    /// Whether a held start still waits for the host's first verdict.
+    fn undecided(&self) -> bool {
+        self.quiet.is_none()
+    }
 }
 
 /// Wall-clock milliseconds since the Unix epoch (`Date.now`).
@@ -121,6 +142,7 @@ impl PortedExt {
             last_session: None,
             seq_last: 0,
             run_active: false,
+            watched: None,
             prompt_open: 0,
             prompt_title: None,
             first_prompt: None,
@@ -156,6 +178,14 @@ impl PortedExt {
         let Some(session_id) = self.session_id.clone() else {
             return;
         };
+        // herdr refuses a session report from a reporter that does not hold the pane, and only a state report takes it.
+        // With the state held back at a start, the session follows the first one (see `report_state`).
+        if self.last_sent.is_none()
+            && let Some(watched) = self.watched.as_mut().filter(|w| w.undecided())
+        {
+            watched.session_held = true;
+            return;
+        }
         let file = self.session_file.clone();
         let key = format!("{session_id}|{}", file.as_deref().unwrap_or(""));
         if self.last_session.as_deref() == Some(key.as_str()) {
@@ -225,11 +255,12 @@ impl PortedExt {
         self.seq_last
     }
 
-    /// `blocked` while a dialog is open, otherwise `working` during a run, otherwise `idle`.
+    /// `blocked` while a dialog is open, otherwise `working` during a run or while the host says more work is coming,
+    /// otherwise `idle`. Herdr's `working` to `idle` is what notifies the operator, so `idle` means it is their turn.
     fn state_now(&self) -> AgentState {
         if self.prompt_open > 0 {
             AgentState::Blocked
-        } else if self.run_active {
+        } else if self.run_active || self.watched.as_ref().is_some_and(|w| w.quiet == Some(false)) {
             AgentState::Working
         } else {
             AgentState::Idle
@@ -242,6 +273,10 @@ impl PortedExt {
             return;
         };
         let state = self.state_now();
+        // A restarted engine may be about to continue the run: an `idle` before the host's first verdict would notify.
+        if state == AgentState::Idle && self.watched.as_ref().is_some_and(Watched::undecided) {
+            return;
+        }
         let message = (state == AgentState::Blocked)
             .then(|| format!("waiting: {}", self.prompt_title.as_deref().unwrap_or("decision")));
         let key = format!(
@@ -263,6 +298,13 @@ impl PortedExt {
         let seq = self.next_seq();
         let args = state_args(&pane, state, seq, message.as_deref(), resume.as_deref());
         self.run_herdr(args, cx);
+        if self
+            .watched
+            .as_mut()
+            .is_some_and(|w| std::mem::take(&mut w.session_held))
+        {
+            self.report_session(cx);
+        }
     }
 
     /// Presentation only. Throttled to one report per `META_INTERVAL_MS`; a trailing report is armed for the end of
@@ -309,6 +351,13 @@ impl PortedExt {
         self.last_session = None;
         self.model = self.host.model.clone();
         self.run_active = false;
+        if let Some(watched) = &mut self.watched {
+            let held = std::mem::take(&mut watched.hold_start);
+            watched.quiet = (!held).then_some(true);
+            if held {
+                self.last_sent = None;
+            }
+        }
         self.prompt_open = 0;
         self.prompt_title = None;
         self.adopt_session(cx);
@@ -468,6 +517,22 @@ impl Extension for PortedExt {
             )
     }
 
+    fn defer_idle(&mut self, hold_start: bool) -> bool {
+        self.watched = self.herdr.is_some().then(|| Watched {
+            hold_start,
+            ..Watched::default()
+        });
+        self.watched.is_some()
+    }
+
+    fn set_quiet(&mut self, quiet: bool, cx: &mut Cx<'_>) {
+        let Some(watched) = &mut self.watched else {
+            return;
+        };
+        watched.quiet = Some(quiet);
+        self.report_state(false, cx);
+    }
+
     fn set_session(&mut self, session: &Value) {
         self.host.session_id = session.get("id").and_then(Value::as_str).map(str::to_owned);
         self.host.session_file = session.get("file").and_then(Value::as_str).map(str::to_owned);
@@ -486,6 +551,9 @@ impl Extension for PortedExt {
             EventName::SessionSwitch => self.session_switch(cx),
             EventName::AgentStart => {
                 self.run_active = true;
+                if let Some(watched) = &mut self.watched {
+                    watched.quiet = Some(false);
+                }
                 self.report_state(false, cx);
             }
             EventName::AgentSettled => {

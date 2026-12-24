@@ -87,7 +87,9 @@ function mirrorRoot(rootDir, outDir) {
     for (const entry of readdirSync(dir)) {
       if (entry === "node_modules" || entry.startsWith(".")) continue;
       const full = join(dir, entry);
-      if (statSync(full).isDirectory()) {
+      const stat = statSync(full, { throwIfNoEntry: false });
+      if (!stat) continue; // a dangling link
+      if (stat.isDirectory()) {
         walk(full);
         continue;
       }
@@ -115,22 +117,19 @@ function mirrorRoot(rootDir, outDir) {
   if (existsSync(modules)) symlinkSync(modules, join(outDir, "node_modules"), "dir");
 }
 
-/** Loads the extension factory from `<extDir>/index.ts`, importing it from a mirror of the repo root. */
-async function loadFactory(extDir) {
+/**
+ * Loads the extension factory from `<extDir>/index.ts`, importing it from a mirror of the repo root. The caller removes the
+ * mirror (`tmp`) after the replay: a handler may import another file of it.
+ */
+async function loadFactory(extDir, tmp) {
   const ext = resolve(extDir);
   const entry = join(ext, "index.ts");
   if (!statSync(entry, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`no index.ts in ${extDir}`);
   }
   const root = findRepoRoot(ext);
-  const tmp = mkdtempSync(join(tmpdir(), "replay-node-"));
-  let mod;
-  try {
-    mirrorRoot(root, tmp);
-    mod = await import(pathToFileURL(join(tmp, relative(root, ext), "index.mjs")).href);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  mirrorRoot(root, tmp);
+  const mod = await import(pathToFileURL(join(tmp, relative(root, ext), "index.mjs")).href);
   if (typeof mod.default !== "function") {
     throw new Error(`${basename(entry)} has no default-export function`);
   }
@@ -293,20 +292,22 @@ export async function replayNode(extDir, eventsText) {
   const realNow = Date.now;
   const clock = { ms: CLOCK_BASE_MS };
   Date.now = () => clock.ms;
+  const tmp = mkdtempSync(join(tmpdir(), "replay-node-"));
   try {
-    return await replay(extDir, eventsText, clock);
+    return await replay(extDir, eventsText, clock, tmp);
   } finally {
     Date.now = realNow;
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 
 /** The replay body. `clock.ms` is the value Date.now returns; it is set per line (see replayNode). */
-async function replay(extDir, eventsText, clock) {
+async function replay(extDir, eventsText, clock, tmp) {
   const effects = [];
   const handlers = new Map();
   const commands = new Map();
-  const factory = await loadFactory(extDir);
-  factory(makePi(effects, handlers, commands));
+  const factory = await loadFactory(extDir, tmp);
+  await factory(makePi(effects, handlers, commands));
   const loadEffects = effects.splice(0, effects.length);
 
   const lines = eventsText.split("\n").map((text) => text.trim()).filter((text) => text.length > 0);
@@ -373,15 +374,14 @@ async function main(argv) {
   const result = await replayNode(extDir, readFileSync(eventsPath, "utf8"));
   const json = `${JSON.stringify(result, null, 2)}\n`;
   if (outPath) writeFileSync(outPath, json);
-  else process.stdout.write(json);
+  else await new Promise((done) => process.stdout.write(json, done));
   return 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   main(process.argv).then(
-    (code) => {
-      process.exitCode = code;
-    },
+    // The output is written: a timer the extension left running would keep the process for ever.
+    (code) => process.exit(code),
     (error) => {
       process.stderr.write(`replay-node: ${error.message}\n`);
       process.exitCode = 1;

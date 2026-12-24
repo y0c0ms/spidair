@@ -5,16 +5,10 @@
 //! A page is fitted to the column's width at 100 % (one column of margin on each side); a zoom scales it from that.
 //! The cell is taken as `cell.0 x cell.1` pixels, the same cell the image widget uses.
 
-use spidair_pdf::wire::PageSize;
+use spidair_pdf::wire::{MAX_PIXELS, MAX_SIDE, PageSize};
 
 /// Rows left between two pages.
 pub const GAP_ROWS: u32 = 1;
-/// The lowest zoom, in percent of the fitted width.
-pub const ZOOM_MIN: u16 = 50;
-/// The highest zoom, in percent of the fitted width.
-pub const ZOOM_MAX: u16 = 400;
-/// One zoom step (`+`, `-`, Ctrl+wheel), in percent.
-pub const ZOOM_STEP: u16 = 10;
 
 /// One page's place in the document: its first row and its height in rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +52,32 @@ pub struct Layout {
 pub fn scale(page_w: f32, cols: u16, cell_w: u16, zoom: u16) -> f32 {
     let fit = f32::from(cols) * f32::from(cell_w);
     fit * f32::from(zoom) / 100.0 / page_w
+}
+
+/// How much smaller than `w x h` pixels a page's window is drawn so that the helper takes it: 1 for one within its
+/// limits. The picture is stretched to its place.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "a factor from 0 to 1: the last digits of a pixel count do not matter"
+)]
+pub fn render_factor(w: u32, h: u32) -> f32 {
+    let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let sides = f64::from(MAX_SIDE) / w.max(h);
+    let area = (MAX_PIXELS as f64 / (w * h)).sqrt();
+    sides.min(area).min(1.0) as f32
+}
+
+/// `pixels` pixels made smaller by `factor` (see [`render_factor`]).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a pixel count times a factor from 0 to 1"
+)]
+pub fn shrunk(pixels: u32, factor: f32) -> u32 {
+    (f64::from(pixels) * f64::from(factor)) as u32
 }
 
 /// The rows a page of `page` points takes at `zoom` in a column `cols` cells wide.
@@ -160,6 +180,27 @@ impl Layout {
     }
 }
 
+/// A pixel position on a page as a float.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a pixel of a page, far below the 2^24 an f32 holds exactly"
+)]
+pub fn pixels(n: u32) -> f32 {
+    n as f32
+}
+
+/// The cell a position in cells falls in, `None` when it is left of or above the window, or far outside it.
+#[must_use]
+pub fn whole_cell(at: f32) -> Option<u16> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked to be in the range first"
+    )]
+    (-0.5..f32::from(u16::MAX)).contains(&at).then_some(at.max(0.0) as u16)
+}
+
 /// The horizontal window of a page `page_w` points wide at a zoom: the largest left offset `pan` (in pixels) that keeps
 /// the `cols x cell_w` window inside the scaled page. Zero when the page fits.
 #[must_use]
@@ -175,17 +216,6 @@ pub fn max_pan(page_w: f32, cols: u16, cell_w: u16, zoom: u16) -> u32 {
         let r = room as u32;
         r
     }
-}
-
-/// Zooms one step: `in_` raises the zoom by [`ZOOM_STEP`], else lowers it, within [`ZOOM_MIN`]..=[`ZOOM_MAX`].
-#[must_use]
-pub fn step_zoom(zoom: u16, in_: bool) -> u16 {
-    let next = if in_ {
-        zoom.saturating_add(ZOOM_STEP)
-    } else {
-        zoom.saturating_sub(ZOOM_STEP)
-    };
-    next.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
 #[cfg(test)]
@@ -276,10 +306,16 @@ mod tests {
     }
 
     #[test]
-    fn the_zoom_steps_by_ten_within_its_range() {
-        assert_eq!(step_zoom(100, true), 110);
-        assert_eq!(step_zoom(100, false), 90);
-        assert_eq!(step_zoom(ZOOM_MAX, true), ZOOM_MAX);
-        assert_eq!(step_zoom(ZOOM_MIN, false), ZOOM_MIN);
+    fn a_window_within_the_helpers_limits_is_drawn_as_it_is_and_one_over_them_smaller() {
+        assert!((render_factor(800, 1000) - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (render_factor(3000, 4000) - 1.0).abs() < f32::EPSILON,
+            "12 million pixels"
+        );
+        assert!((render_factor(6000, 8000) - 0.5).abs() < 1e-6, "four times too many");
+        let tall = render_factor(500, 16_000);
+        assert!((tall - 0.5).abs() < 1e-6, "too tall: {tall}");
+        assert_eq!(shrunk(16_000, tall), 8000);
+        assert_eq!(shrunk(500, 1.0), 500);
     }
 }

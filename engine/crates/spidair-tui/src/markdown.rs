@@ -586,10 +586,11 @@ impl Renderer<'_> {
                 .collect()
         });
         let width = self.width.saturating_sub(self.prefix_width() + CODE_INDENT.len());
+        let shades = highlight::Shades::new(self.theme);
         let mut widest = 0;
         for row in rows {
             widest = widest.max(row_string(&row).width());
-            for spans in code_row(row, style, width) {
+            for spans in code_row(row, style, shades, width) {
                 self.line(spans);
             }
         }
@@ -751,11 +752,13 @@ fn row_string(row: &[Span<'_>]) -> String {
 
 /// A highlighted code row cut to `width` columns; each piece starts with [`CODE_INDENT`]. Spans without a colour of
 /// their own take `style`.
-fn code_row(row: Vec<Span<'static>>, style: Style, width: usize) -> Vec<Vec<Span<'static>>> {
+fn code_row(row: Vec<Span<'static>>, style: Style, shades: highlight::Shades, width: usize) -> Vec<Vec<Span<'static>>> {
     let row: Vec<Span<'static>> = row
         .into_iter()
         .map(|s| {
-            let st = style.patch(s.style);
+            let mut own = s.style;
+            own.fg = own.fg.map(|colour| shades.of(colour));
+            let st = style.patch(own);
             s.style(st)
         })
         .collect();
@@ -844,6 +847,7 @@ impl OpenCode {
         lines: &mut Vec<Line<'static>>,
     ) -> bool {
         let style = theme.fg(Token::MdCodeBlock);
+        let shades = highlight::Shades::new(theme);
         let code_width = usize::from(width.max(1)).saturating_sub(CODE_INDENT.len());
         if self.committed == 0 {
             // The first call: what is in `lines` before the block stays.
@@ -875,7 +879,7 @@ impl OpenCode {
             if hidden_last && i + 1 == rows.len() {
                 continue;
             }
-            let laid = code_row(row.clone(), style, code_width);
+            let laid = code_row(row.clone(), style, shades, code_width);
             self.rows += laid.len();
             lines.extend(pad(laid.into_iter().map(Line::from).collect(), base));
         }

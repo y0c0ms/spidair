@@ -14,8 +14,14 @@ mod browser_tab_tests;
 mod dialogs;
 mod draw;
 mod edit;
+#[cfg(test)]
+mod files_pin_tests;
+#[cfg(test)]
+mod files_search_tests;
 mod find;
 mod focus;
+#[cfg(test)]
+mod git_tab_tests;
 #[cfg(test)]
 mod glyph_tier_tests;
 mod inbox;
@@ -24,14 +30,19 @@ mod jobs;
 #[cfg(test)]
 mod jobs_shell_tests;
 mod main_views;
+#[cfg(test)]
+mod mcp_tests;
 mod messages;
 mod notes;
+mod opening;
 mod overlay;
 mod paste;
 mod plan;
 mod plan_tab;
 mod prompt;
 mod queue;
+#[cfg(test)]
+mod refused_prompt_tests;
 mod resize;
 mod run;
 mod run_keys;
@@ -42,6 +53,10 @@ mod settings_tests;
 mod side;
 mod slash;
 mod term;
+pub mod view_names;
+#[cfg(test)]
+mod view_names_tests;
+mod voice;
 #[cfg(test)]
 mod welcome_tests;
 #[cfg(test)]
@@ -61,19 +76,21 @@ use serde_json::Value;
 use spidair_anim::FRAME_CAP;
 use spidair_plan::PlanMode;
 use spidair_todo::{TOOL_NAME, TodoState};
-use spidair_types::{AgentEvent, Message};
+use spidair_types::{AgentEvent, Message, REFUSED_PROMPT_KEY};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use self::approval::{ApprovalId, approval_bridge};
 use self::dialogs::Reply;
-pub use self::messages::{AppCommand, Handover, UiRequest};
+pub use self::messages::{
+    AppCommand, HANDOVER_EXIT_CODE, Handover, LAUNCHER_HANDOVER_ENV, RESTART_DRAFT_ENV, UiRequest, ready_marker,
+};
+pub use self::opening::{LoadStep, Look, Opening, StepTimes, animates, follow_marks};
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
 use self::prompt::Stats;
 use self::side::SideMouse;
-pub use self::term::LoadScreen;
-pub use self::term::set_panic_log;
+pub use self::term::{set_panic_log, terminal_taken};
 use crate::boot::first_frame::FirstFrame;
 use crate::boot::glyph::GlyphTier;
 use crate::boot::welcome_data::{self, WelcomeInfo};
@@ -103,7 +120,7 @@ use crate::panel::tabs;
 use crate::panel::viewer::ViewerConfig;
 use crate::paste_file::PasteFileConfig;
 use crate::prompt_frame::icons::IconMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 use crate::transcript::Transcript;
 use crate::widgets::{Level, Widgets};
 use run_tab::RunTranscript;
@@ -137,6 +154,8 @@ pub struct App {
     /// The glyph tier the welcome and the boot animation draw with: the icon mode's (see [`App::set_icon_mode`]).
     glyph_tier: GlyphTier,
     editor: Editor,
+    /// The text of the last prompt the run took: a refused prompt goes back to the editor (see `App::handle_agent`).
+    submitted_prompt: Option<String>,
     widgets: Widgets,
     footer: Footer,
     /// The prompt frame's values: run timer, tokens, timing, git status (see [`prompt`]).
@@ -144,12 +163,12 @@ pub struct App {
     /// The instant frames are painted at when a test fixes it; `None` is the wall clock.
     draw_clock: Option<Instant>,
     dialogs: VecDeque<(Dialog, Reply)>,
-    /// Commands the app itself raised outside a key press (the Inbox tab's seen marks): the run loop sends them.
+    /// Commands the app itself raised outside a key press: the run loop sends them.
     outbox: Vec<AppCommand>,
-    /// The reply chip in the prompt: the thread the next message joins (see [`inbox::ReplyChip`]).
-    reply: Option<inbox::ReplyChip>,
     /// The overlay panel over the chat, while one is open (see [`crate::overlay`]).
     overlay: Option<crate::overlay::Overlay>,
+    /// The voice panel above the prompt: its strip, controls and focus (see [`voice`]).
+    voice: voice::VoiceUi,
     /// The open fade of the overlay, and low motion (see [`overlay::OverlayFade`]).
     overlay_fade: overlay::OverlayFade,
     running: bool,
@@ -163,6 +182,8 @@ pub struct App {
     /// The last Esc the prompt got, and whether a run went on then: an Esc counts toward a stop only after one of the same
     /// kind.
     last_escape: Option<(Instant, bool)>,
+    /// When the last key went into the prompt's text; `None` once it was sent (see [`App::typed_ahead`]).
+    last_typed: Option<Instant>,
     /// A `/` the side column holds while the word after it decides between its filter and the prompt (see [`slash`]).
     slash: Option<slash::SlashWord>,
     /// Width of the last drawn prompt frame (0 before the first draw): decides where the quit hint goes.
@@ -248,6 +269,8 @@ pub struct App {
     /// Set by a restart check (see [`UiRequest::RestartCheck`]) and taken by the UI loop: `true` stops reading the
     /// terminal keys, `false` reads them again.
     input_pause: Option<bool>,
+    /// The prompt's draft the restart that started this build carried (see [`RESTART_DRAFT_ENV`]), shown once at the start.
+    restart_draft: Option<String>,
 }
 
 impl App {
@@ -265,13 +288,14 @@ impl App {
             boot: None,
             glyph_tier: GlyphTier::Nerd,
             editor: Editor::new(),
+            submitted_prompt: None,
             footer: Footer::new(FooterData::default()),
             prompt: Stats::new(Instant::now()),
             draw_clock: None,
             dialogs: VecDeque::new(),
             outbox: Vec::new(),
-            reply: None,
             overlay: None,
+            voice: voice::VoiceUi::default(),
             overlay_fade: overlay::OverlayFade::default(),
             running: false,
             working: None,
@@ -283,6 +307,7 @@ impl App {
             last_ctrl_c: None,
             busy: Duration::ZERO,
             last_escape: None,
+            last_typed: None,
             slash: None,
             frame_width: 0,
             queue: queue::QueueView::default(),
@@ -325,6 +350,7 @@ impl App {
             find_area: Rect::default(),
             handover: None,
             input_pause: None,
+            restart_draft: None,
         }
     }
 
@@ -440,10 +466,26 @@ impl App {
         &mut self.editor
     }
 
+    /// The prompt starts with `draft`: the text a restart carried into this build (see [`RESTART_DRAFT_ENV`]). Empty means
+    /// none.
+    #[must_use]
+    pub fn with_restart_draft(mut self, draft: Option<String>) -> Self {
+        self.restart_draft = draft.filter(|draft| !draft.is_empty());
+        self
+    }
+
     /// The folder the user's themes are in: the Settings tab's Theme row lists and previews them from there.
     #[must_use]
     pub fn with_themes_dir(mut self, dir: PathBuf) -> Self {
         self.themes_dir = Some(dir);
+        self
+    }
+
+    /// Whether the voice endpoints are set. With them, the mic shows on a prompt line of at least
+    /// `OFF_BUTTON_MIN_WIDTH` columns while voice is off; without them, nothing of voice shows with voice off.
+    #[must_use]
+    pub fn with_voice_configured(mut self, configured: bool) -> Self {
+        self.voice.configured = configured;
         self
     }
 
@@ -562,9 +604,41 @@ impl App {
                 _ => {}
             }
         }
+        match ev {
+            AgentEvent::MessageEnd { message } => {
+                if let Message::User(user) = message.as_ref() {
+                    self.submitted_prompt = Some(spidair_types::without_voice_note(&user.content.text()).to_owned());
+                }
+            }
+            // A refused new prompt ends its turn with the refusal (its response was streamed with the provider's message).
+            AgentEvent::TurnEnd { message, .. } => {
+                if let Message::Assistant(msg) = message.as_ref()
+                    && msg.extra.contains_key(REFUSED_PROMPT_KEY)
+                {
+                    self.restore_refused_prompt(msg.error_message.as_deref().unwrap_or_default(), now);
+                }
+            }
+            _ => {}
+        }
         self.transcript.push(ev, now);
         self.show_drawing();
         self.dirty = true;
+    }
+
+    /// The provider refused the new prompt and nothing was changed: the refusal is shown, and the prompt goes back to the
+    /// editor as a draft, before any text the user has typed since, so no text is lost.
+    fn restore_refused_prompt(&mut self, refusal: &str, now: Instant) {
+        self.transcript.push_note(refusal, Token::Muted, now);
+        let Some(prompt) = self.submitted_prompt.take() else {
+            return;
+        };
+        let typed = self.editor.text();
+        let draft = if typed.is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n\n{typed}")
+        };
+        self.editor.set_text(&draft);
     }
 
     /// Applies the events of a session's history that the host read from its file (a resume, an opened session).
@@ -668,14 +742,21 @@ impl App {
                 self.dirty = true;
                 self.first_frame.input_seen();
                 let key = self.typed_key(key);
-                self.handle_key(key, now)
+                if self.is_foreign_chord(key) {
+                    None
+                } else {
+                    self.handle_key(key, now)
+                }
             }
             Event::Paste(text) => {
                 self.dirty = true;
                 self.first_frame.input_seen();
                 self.paste(&text, now)
             }
-            Event::Mouse(m) => self.mouse(m, now),
+            Event::Mouse(m) => {
+                let m = pixel_mouse_to_cells(m);
+                self.mouse(m, now)
+            }
             Event::Resize(..) => {
                 self.dirty = true;
                 self.browser_cell = cell_px();
@@ -687,6 +768,10 @@ impl App {
         // have changed the text.
         let text = self.editor.text();
         self.completion.set_text(&text, self.editor.cursor_offset());
+        // A command brought back from the history opens no list: it would take the Up and Down that browse on.
+        if self.editor.is_browsing() {
+            self.completion.hide();
+        }
         self.editor.set_command_mark(crate::commands::runnable_range(&text));
         out
     }
@@ -707,6 +792,10 @@ impl App {
         {
             self.dirty = true;
             return self.finish_dialog(now);
+        }
+        if self.voice_mouse(m, now) {
+            self.dirty = true;
+            return self.take_voice_command().map(AppCommand::Voice);
         }
         if self.hint_click(m) {
             self.dirty = true;
@@ -834,6 +923,9 @@ impl App {
             ("first-frame", self.first_frame.next_deadline()),
             ("browser", browser),
             ("viewport", self.viewport.next_deadline()),
+            ("voice", self.voice_deadline(now)),
+            ("typing-hold", self.typing_held_until(now)),
+            ("find-read", self.find_read_due().then_some(now)),
         ]
         .into_iter()
         .chain(side)
@@ -863,6 +955,8 @@ impl App {
         let browser = self.poll_browser(now);
         self.sync_viewport(now);
         let widgets = self.widgets.tick(now);
+        let held = self.end_typing_hold(now);
+        let found = self.read_for_find(now);
         let woke = [
             ("transcript", transcript),
             ("edit", edit),
@@ -874,6 +968,8 @@ impl App {
             ("first-frame", recent),
             ("browser", browser),
             ("widgets", widgets),
+            ("typing-hold", held),
+            ("find-read", found),
             ("running", self.running),
         ]
         .into_iter()
@@ -950,4 +1046,54 @@ fn browser_view(settings: &PanelSettings, caps: Caps) -> BrowserView {
     view.set_auto_open(settings.auto_open_browser);
     view.set_search_url(&settings.search_url);
     view
+}
+
+/// With pixel mouse reporting on (mode 1016) a mouse event's column and row are pixels: the event is turned back into the
+/// cell under the pointer, and the fractional position is kept for the views that want the exact point (the PDF pen).
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "a pen stroke: a pixel position is a float that is clamped and floored first, and the handler follows the event kinds"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a pen stroke: a pixel position is a float that is clamped and floored first, and the handler follows the event kinds"
+)]
+fn pixel_mouse_to_cells(mut m: MouseEvent) -> MouseEvent {
+    if !cell::pixel_mouse_on() {
+        return m;
+    }
+    let Some(cell_size) = cell::cell_px_known() else {
+        return m;
+    };
+    let (col, row) = cell::cells_of_pixel((m.column, m.row), cell_size);
+    cell::remember_mouse_cells((col, row));
+    trace_pixel_mouse(m, cell_size, (col, row));
+    m.column = col.floor().max(0.0) as u16;
+    m.row = row.floor().max(0.0) as u16;
+    m
+}
+
+/// `SPIDAIR_MOUSE_TRACE=<file>`: appends each pixel mouse event (raw numbers, the cell size used, the fractional cell) to the
+/// file, to find out what a terminal or a multiplexer really sends. Off unless the variable is set.
+fn trace_pixel_mouse(m: MouseEvent, cell_size: (u16, u16), cells: (f32, f32)) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("SPIDAIR_MOUSE_TRACE")?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    });
+    if let Some(file) = file
+        && let Ok(mut file) = file.lock()
+    {
+        let _ = writeln!(
+            file,
+            "{:?} raw=({},{}) cell={:?} at=({:.2},{:.2})",
+            m.kind, m.column, m.row, cell_size, cells.0, cells.1
+        );
+    }
 }

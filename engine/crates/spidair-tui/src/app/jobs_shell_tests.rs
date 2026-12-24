@@ -153,7 +153,7 @@ fn run_job_and_interrupt(app: &mut App) {
 fn pane_text(screen: &str) -> String {
     screen
         .lines()
-        .filter_map(|line| line.rsplit_once('║').map(|(_, pane)| pane.trim_end()))
+        .filter_map(|line| line.rsplit_once('┃').map(|(_, pane)| pane.trim_end()))
         .collect::<Vec<_>>()
         .join("\n")
 }

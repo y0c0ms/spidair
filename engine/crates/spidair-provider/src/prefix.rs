@@ -75,15 +75,6 @@ impl Fingerprint {
     pub(crate) fn estimate(&self) -> u64 {
         self.components.iter().map(Component::tokens).sum()
     }
-
-    /// The estimated tokens of the tools and the system prompt: the part a change of the thinking setting keeps cached.
-    pub(crate) fn tools_and_system_tokens(&self) -> u64 {
-        self.components
-            .iter()
-            .filter(|c| matches!(c.kind, Kind::Tools | Kind::System))
-            .map(Component::tokens)
-            .sum()
-    }
 }
 
 /// The prefix of one request, as the provider reads it.

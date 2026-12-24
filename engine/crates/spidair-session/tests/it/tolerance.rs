@@ -6,7 +6,7 @@
 use crate::common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::{pi_context, temp_dir};
 use serde_json::{Value, json};
@@ -537,13 +537,74 @@ fn a_leaf_whose_chain_breaks_is_reported_and_its_branch_resumes() {
     assert_eq!(session.leaf_id(), Some("u4"));
     assert!(!session.leaf_reaches_root());
     assert_eq!(texts(&session), ["three", "four"], "the branch the leaf is on");
+    assert_eq!(
+        session.entries_off_path(),
+        2,
+        "what the host says is cut off: one and two"
+    );
 
     let healthy = temp_file("healthy-chain");
     write_session(
         &healthy,
         &[user_entry("u1", None, "one"), user_entry("u2", Some("u1"), "two")],
     );
-    assert!(Session::open(&healthy).unwrap().leaf_reaches_root());
+    let session = Session::open(&healthy).unwrap();
+    assert!(session.leaf_reaches_root());
+    assert_eq!(session.entries_off_path(), 0);
+}
+
+/// The log names a session that resumes on a cut-off branch, and only such a session.
+#[test]
+fn opening_a_session_whose_chain_breaks_is_logged() {
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+    let logged = |path: &Path| {
+        let name = path.display().to_string();
+        let lines = LINES.lock().unwrap();
+        lines
+            .iter()
+            .filter(|line| line.contains(&name))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let broken = temp_file("logged-broken");
+    write_session(
+        &broken,
+        &[
+            user_entry("u1", None, "one"),
+            user_entry("u3", Some("dropped"), "three"),
+        ],
+    );
+    Session::open(&broken).unwrap();
+    let lines = logged(&broken);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("u3 does not reach the root"), "{lines:?}");
+
+    let healthy = temp_file("logged-healthy");
+    write_session(
+        &healthy,
+        &[user_entry("u1", None, "one"), user_entry("u2", Some("u1"), "two")],
+    );
+    Session::open(&healthy).unwrap();
+    assert_eq!(logged(&healthy), [] as [String; 0]);
+}
+
+/// `#N` counts the message entries that hold a message, as Node's pi-vcc does: an entry that lost its message takes no
+/// number, so the messages after it keep the numbers the summaries cite.
+#[test]
+fn a_message_entry_without_a_message_takes_no_ref_number() {
+    let path = temp_file("no-message");
+    write_session(
+        &path,
+        &[
+            user_entry("u1", None, "one"),
+            json!({"type": "message", "id": "u2", "parentId": "u1", "timestamp": TS}),
+            user_entry("u3", Some("u2"), "three"),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    assert_eq!(session.path_refs_from(0), [Some(0), None, Some(1)]);
 }
 
 /// A `role: "system"` message in the body is a context message, not a bad line: it comes first in the context and
@@ -621,7 +682,7 @@ fn missing_usage_and_cost_default_to_zero() {
 
 /// The zero usage and cost of `ctx`'s messages 1 and 2 (see `missing_usage_and_cost_default_to_zero`), and Pi's
 /// shape for them.
-fn assert_usage_zeros(ctx: &Value, path: &std::path::Path) {
+fn assert_usage_zeros(ctx: &Value, path: &Path) {
     let zero_cost = |usage: &Value| {
         ["input", "output", "cacheRead", "cacheWrite", "total"]
             .iter()
@@ -782,5 +843,193 @@ fn a_nul_run_after_the_last_entry_resumes_and_keeps_earlier_entries() {
             ["one", "two", "three"],
             "tail {tail:?}: the new entry reads back"
         );
+    }
+}
+
+/// Opens a session of three user messages whose second line is `odd`, and returns the texts of its context.
+fn context_around(name: &str, odd: &str) -> Vec<String> {
+    let path = temp_file(name);
+    write_lines(
+        &path,
+        &[
+            user_entry("u1", None, "before").to_string(),
+            odd.to_owned(),
+            user_entry("u3", Some("u2"), "after").to_string(),
+        ],
+    );
+    let session = Session::open(&path).unwrap();
+    assert_eq!(session.len(), 3, "the index takes the line as an entry");
+    texts(&session)
+}
+
+/// A tool that cuts a string inside an emoji leaves half a surrogate pair, which JavaScript's `JSON.stringify` writes as
+/// `\ud83d`. The index takes such a line; the session must open too, with the half shown as U+FFFD.
+#[test]
+fn half_an_emoji_in_a_message_does_not_make_the_session_unreadable() {
+    let odd = user_entry("u2", Some("u1"), "cut CUT here").to_string();
+    for half in ["\\ud83d", "\\uDE00", "\\ud83d\\ud83d", "\\ud83dx", "\\ud83d\\n"] {
+        let got = context_around("half-emoji", &odd.replace("CUT", half));
+        assert_eq!(got.len(), 3, "{half}: every message is in the context");
+        assert!(got[1].starts_with("cut \u{fffd}"), "{half}: {:?}", got[1]);
+        assert!(got[1].ends_with("here"), "{half}: {:?}", got[1]);
+    }
+    let whole = context_around("whole-emoji", &odd.replace("CUT", "\\ud83d\\ude00 \\\\ud83d"));
+    assert_eq!(
+        whole[1], "cut \u{1f600} \\ud83d here",
+        "a pair and an escaped backslash stay"
+    );
+}
+
+/// A line the index takes and the entry parser refuses (nesting past the parser's limit, a number no f64 holds) leaves
+/// that one entry out; the rest of the conversation opens.
+#[test]
+fn an_entry_the_parser_refuses_leaves_the_rest_of_the_session_readable() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for (name, value) in [("deep", deep.as_str()), ("huge-number", "1e999")] {
+        let odd = user_entry("u2", Some("u1"), "odd")
+            .to_string()
+            .replacen('{', &format!("{{\"x\":{value},"), 1);
+        let got = context_around(name, &odd);
+        assert_eq!(got, ["before", "after"], "{name}");
+    }
+}
+
+/// The deepest tool arguments a provider's answer can carry are saved inside the entry's own levels: the file the engine
+/// wrote itself must open again.
+#[test]
+fn a_session_the_engine_wrote_with_deep_tool_arguments_opens_again() {
+    let mut deep = json!("x");
+    for _ in 0..125 {
+        deep = json!([deep]);
+    }
+    let path = temp_file("deep-arguments");
+    let mut session = Session::create_at(&path, &temp_dir()).unwrap();
+    session.append_message(user("before")).unwrap();
+    let call = json!({"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "t", "arguments": {"a": deep}}],
+        "api": "a", "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 1,
+        "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2}});
+    session.append_message(serde_json::from_value(call).unwrap()).unwrap();
+    session.append_message(user("after")).unwrap();
+    drop(session);
+    let texts = texts(&Session::open(&path).unwrap());
+    assert_eq!(texts.first().map(String::as_str), Some("before"));
+    assert_eq!(texts.last().map(String::as_str), Some("after"));
+}
+
+/// One entry of each kind, with every field its reader knows.
+fn known_entries() -> Vec<Value> {
+    let assistant = json!({"role": "assistant", "content": [{"type": "text", "text": "t"},
+        {"type": "toolCall", "id": "c", "name": "n", "arguments": {"a": 1}}], "api": "a", "provider": "p", "model": "m",
+        "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2, "cost": {"total": 0.1}},
+        "stopReason": "stop", "timestamp": 1});
+    vec![
+        user_entry("e", Some("u0"), "text"),
+        json!({"type": "message", "id": "e", "parentId": "u0", "timestamp": TS, "message": assistant}),
+        json!({"type": "message", "id": "e", "parentId": "u0", "timestamp": TS, "message": {"role": "toolResult",
+            "toolCallId": "c", "toolName": "n", "content": [{"type": "text", "text": "t"}], "isError": false, "timestamp": 1,
+            "details": {"d": 1}}}),
+        json!({"type": "model_change", "id": "e", "parentId": "u0", "timestamp": TS, "provider": "p", "modelId": "m"}),
+        json!({"type": "thinking_level_change", "id": "e", "parentId": "u0", "timestamp": TS, "thinkingLevel": "high"}),
+        json!({"type": "compaction", "id": "e", "parentId": "u0", "timestamp": TS, "summary": "s", "firstKeptEntryId": "u0",
+            "tokensBefore": 5, "details": {}, "usage": {}, "fromHook": true}),
+        json!({"type": "branch_summary", "id": "e", "parentId": "u0", "timestamp": TS, "fromId": "u0", "summary": "s"}),
+        json!({"type": "custom", "id": "e", "parentId": "u0", "timestamp": TS, "customType": "c", "data": {"d": 1}}),
+        json!({"type": "custom_message", "id": "e", "parentId": "u0", "timestamp": TS, "customType": "c", "content": "t",
+            "display": true}),
+        json!({"type": "context_edit", "id": "e", "parentId": "u0", "timestamp": TS, "targetId": "u0",
+            "replacement": {"content": "r"}}),
+        json!({"type": "repair", "id": "e", "parentId": "u0", "timestamp": TS, "targetId": "u0", "block": 0,
+            "replacement": {"type": "text", "text": "r"}, "reason": "x"}),
+        json!({"type": "session_info", "id": "e", "parentId": "u0", "timestamp": TS, "name": "n"}),
+        json!({"type": "inbox", "id": "e", "parentId": "u0", "timestamp": TS, "item": {"id": "i"}}),
+    ]
+}
+
+/// Every place in `value` (as JSON pointers), its own root left out.
+fn places(value: &Value, at: &str, out: &mut Vec<String>) {
+    let children: Vec<(String, &Value)> = match value {
+        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Value::Array(items) => items.iter().enumerate().map(|(i, v)| (i.to_string(), v)).collect(),
+        _ => Vec::new(),
+    };
+    for (key, child) in children {
+        let pointer = format!("{at}/{key}");
+        places(child, &pointer, out);
+        out.push(pointer);
+    }
+}
+
+/// Every reader reads the session at `path`, and with `write` a session that takes writes takes one that the next open reads
+/// back. `what` names the case.
+fn is_usable(path: &Path, write: bool, what: &str) {
+    let mut session = Session::open(path).unwrap_or_else(|e| panic!("{what}: does not open: {e}"));
+    session.entries().unwrap_or_else(|e| panic!("{what}: entries: {e}"));
+    session
+        .build_context()
+        .unwrap_or_else(|e| panic!("{what}: context: {e}"));
+    session
+        .user_messages()
+        .unwrap_or_else(|e| panic!("{what}: user messages: {e}"));
+    session.stats().unwrap_or_else(|e| panic!("{what}: stats: {e}"));
+    session.session_name().unwrap_or_else(|e| panic!("{what}: name: {e}"));
+    Session::first_user_text(path).unwrap_or_else(|e| panic!("{what}: first text: {e}"));
+    if !write || session.is_read_only() {
+        return;
+    }
+    let before = session.len();
+    session
+        .append_message(user("next"))
+        .unwrap_or_else(|e| panic!("{what}: append: {e}"));
+    let again = Session::open(path).unwrap_or_else(|e| panic!("{what}: does not reopen: {e}"));
+    assert_eq!(again.len(), before + 1, "{what}");
+}
+
+/// A session file that opens can be used: every reader reads it, and a file that takes writes takes one that the next open
+/// reads back. Each field of each entry kind is replaced in turn by each value a foreign or damaged file can hold there. A write
+/// waits for the disk, so one case in five writes: each field with three values, and each value in some field.
+#[test]
+fn a_session_that_opens_is_readable_whatever_one_field_of_one_entry_holds() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let odd = [
+        "null",
+        "true",
+        "-1",
+        "1.5",
+        "1e999",
+        "99999999999999999999999",
+        "\"\"",
+        "\"\\ud83d\"",
+        "\"e\"",
+        "\"u9\"",
+        "[]",
+        "[null]",
+        "{}",
+        "{\"type\":\"text\"}",
+        deep.as_str(),
+    ];
+    let path = temp_file("one-odd-field");
+    for entry in known_entries() {
+        let mut pointers = Vec::new();
+        places(&entry, "", &mut pointers);
+        for (p, pointer) in pointers.iter().enumerate() {
+            let mut marked = entry.clone();
+            *marked.pointer_mut(pointer).unwrap() = json!("@odd@");
+            for (v, value) in odd.into_iter().enumerate() {
+                let line = marked.to_string().replace("\"@odd@\"", value);
+                write_lines(
+                    &path,
+                    &[
+                        user_entry("u0", None, "first").to_string(),
+                        line.clone(),
+                        user_entry("u9", Some("e"), "last").to_string(),
+                    ],
+                );
+                is_usable(
+                    &path,
+                    (p + v) % 5 == 0,
+                    &format!("{pointer} = {value:.40}: {line:.300}"),
+                );
+            }
+        }
     }
 }

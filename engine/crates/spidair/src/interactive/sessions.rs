@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use spidair_session::{Context, DETACHED_MESSAGE, OPEN_ELSEWHERE_MESSAGE, Session, save_history};
+use spidair_session::{Context, OPEN_ELSEWHERE_MESSAGE, SaveNotice, Session, save_history};
 use spidair_todo::TodoState;
 use spidair_tui::app::{AppCommand, UiRequest};
 use spidair_tui::commands::preview;
@@ -15,12 +15,13 @@ use spidair_tui::widgets::Level;
 use spidair_types::{AgentEvent, Error, Message, Result, ThinkingLevel};
 use tokio::sync::oneshot;
 
-use super::{Controls, NO_FILE, lock_state, loop_host};
+use super::{Controls, NO_FILE, deliver_owed, lock_state, loop_host};
 use crate::cmd_session::Branch;
 use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
 use crate::resume_host;
-use crate::session_folder::{self, Folder, folder_for, gone_notice};
+use crate::resumed_effort::resumed_effort;
+use crate::session_folder::{self, Folder, folder_for, gone_notice, silent_notice};
 use crate::session_lookup;
 
 /// Whether a session that records another folder moves the run there: the run moves, or it stays with the reason said.
@@ -36,7 +37,7 @@ impl Controls {
             .sessions_dir()
             .ok_or_else(|| Error::Session("the session directory is unknown".into()))?;
         let cfg = self.agent.config();
-        Session::start(&dir, &self.cwd(), &cfg.model, cfg.thinking)
+        Session::start(&dir, &self.cwd(), &cfg.model, self.agent.chosen_thinking())
     }
 
     /// Shows `events` as the transcript, and the footer's totals of `messages` (the conversation the agent now has).
@@ -63,7 +64,9 @@ impl Controls {
             .session
             .as_ref()
             .map_or_else(TodoState::default, |s| crate::todo::session_state(&lock(s)));
-        self.todo.replace(state);
+        self.todo.replace(state.clone());
+        // The tab follows the tool's results, and a session without one would leave the list of the session before in it.
+        self.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
         self.ext.session_switched(&self.agent, self.session.as_ref());
         // The Jobs tab's shell ran in the session before this one: it ends.
         self.ui.send(UiRequest::SessionSwitched).ok();
@@ -78,18 +81,35 @@ impl Controls {
     /// The reset `/new`, `/fork` and `/clone` share: `session` (when there is one) becomes the session the conversation
     /// is saved to and sent with, and `messages` with `events` are the conversation shown.
     pub(super) fn reset_conversation(&self, session: Option<Session>, messages: &[Message], events: Vec<AgentEvent>) {
+        // `/fork` and `/clone` show a part of the conversation before; `/new` shows none of it.
+        let cut_from = self
+            .session
+            .as_ref()
+            .filter(|_| !messages.is_empty())
+            .map(|shared| lock(shared).id().to_owned());
         if let (Some(shared), Some(session)) = (&self.session, session) {
+            self.save_before_leaving();
             *lock(shared) = session;
         }
         self.session_switched();
+        // The cache lifetime is the session's choice, else the setting: the provider was built with the one before.
+        self.apply_retention();
         self.agent.replace_messages(messages.to_vec());
-        self.conversation_replaced();
+        self.conversation_replaced(cut_from);
         self.show_conversation(messages, events);
     }
 
-    /// `/new`: a fresh session for this directory, the conversation cleared. Pi ends the answer in progress first.
+    /// `/new`: a fresh session for this directory, the conversation cleared. Pi ends the answer in progress first. Messages
+    /// that were queued for the conversation left behind go to the editor: they are not the new one's.
     pub(super) async fn new_session(&self) {
-        self.settle().await;
+        let queued = self.take_queued();
+        self.start_new_session().await;
+        self.prefill_editor(None, queued);
+    }
+
+    async fn start_new_session(&self) {
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
             Ok(fresh) => fresh,
             Err(e) => return self.notify(format!("New session not started: {e}"), Level::Error),
@@ -104,30 +124,52 @@ impl Controls {
         self.notify(saved.into(), Level::Info);
     }
 
-    /// The failed save of the session: logged with its path and operation (`spidair.log`), then said once, in plain
-    /// words, with the way to keep the conversation. The session is detached after this: nothing more is written to it.
-    pub(super) fn session_lost(&self, error: &Error) {
-        crate::ext_host::log_line(&format!("session not saved: {error}"));
-        self.notify(
-            format!("{DETACHED_MESSAGE}. Run /clone to save this conversation to a new session file."),
-            Level::Error,
-        );
+    /// Says what happened to the saving of the session.
+    pub(super) fn save_notice(&self, notice: &SaveNotice) {
+        let level = if *notice == SaveNotice::SavedAgain {
+            Level::Info
+        } else {
+            Level::Error
+        };
+        self.notify(crate::setup::save_notice(notice), level);
     }
 
-    /// A save that failed while the session file did not exist yet (its first write): the file was not created, the
-    /// session is not detached, and the next save tries again. The message that failed is not saved.
-    pub(super) fn first_write_failed(&self, error: &Error) {
-        crate::ext_host::log_line(&format!("session not saved: {error}"));
-        self.notify(
-            format!("{error}; this message was not saved, and the next one tries the file again."),
-            Level::Error,
-        );
+    /// Writes the messages the session in place still holds in memory, before another session takes its place.
+    fn save_before_leaving(&self) {
+        let Some(shared) = &self.session else { return };
+        let mut session = lock(shared);
+        if let Err(e) = session.save_unsaved() {
+            let text = format!(
+                "{} message(s) of the session left behind are not saved in {}: {e}",
+                session.unsaved(),
+                session.path().display()
+            );
+            drop(session);
+            self.notify(text, Level::Error);
+        }
+    }
+
+    /// Whether the conversation holds what the session's file does not: the session is not saved any more, or it is read-only
+    /// and nothing of this run was written. A copy of the file would then lose it.
+    pub(super) fn is_ahead_of(&self, session: &SharedSession) -> bool {
+        let held = self.agent.messages().len();
+        let session = lock(session);
+        session.is_detached()
+            || (session.is_read_only() && !session.build_context().is_ok_and(|file| file.messages.len() == held))
     }
 
     /// `/clone` of a session that is no longer saved: the conversation the agent holds goes to a new session file, which
-    /// then takes the saves. The lost file cannot be branched from, so the copy is written from memory.
+    /// then takes the saves. The lost file cannot be branched from, so the copy is written from memory. Queued messages go to
+    /// the editor, as for `/clone`.
     pub(super) async fn save_copy(&self) {
-        self.settle().await;
+        let queued = self.take_queued();
+        self.write_copy().await;
+        self.prefill_editor(None, queued);
+    }
+
+    async fn write_copy(&self) {
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let messages = self.agent.messages();
         if messages.is_empty() {
             return self.notify("Nothing to clone yet: no messages.".into(), Level::Info);
@@ -145,19 +187,28 @@ impl Controls {
     }
 
     /// `/fork` and `/clone`: the branch's session is the one now in place, its conversation shown, the chosen
-    /// message's text back in the editor for `/fork`. The model stays as it is.
+    /// message's text back in the editor for `/fork`, and the queued messages below it. The model stays as it is.
     pub(super) async fn take_branch(&self, branch: Branch) {
-        self.settle().await;
+        let queued = self.take_queued();
+        let editor = self.show_branch(branch).await;
+        self.prefill_editor(editor.as_deref(), queued);
+    }
+
+    /// Puts the branch in place and returns the text it wants in the editor.
+    async fn show_branch(&self, branch: Branch) -> Option<String> {
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
-            Err(e) => return self.notify(format!("Branch not opened: {e}"), Level::Error),
+            Err(e) => {
+                self.notify(format!("Branch not opened: {e}"), Level::Error);
+                return None;
+            }
         };
         let events = replay_messages(context.messages.clone());
         self.reset_conversation(Some(branch.session), &context.messages, events);
-        if let Some(text) = branch.editor {
-            self.ui.send(UiRequest::PrefillEditor(text)).ok();
-        }
         self.notify(branch.notice, Level::Info);
+        branch.editor
     }
 
     /// `/resume`: the session `id` of any folder under the store replaces the conversation, as Pi's `switchSession`. Its
@@ -202,7 +253,8 @@ impl Controls {
     /// Opens the session file at `path` and makes it the current session: its conversation is shown, its model and
     /// thinking level come back, and the agent follows it. A session that records another folder which exists moves the
     /// run into that folder first (see [`Controls::enter_folder`]), so its tools, prompt and footer are the folder's. One
-    /// whose recorded folder is gone opens here, and the one notice says so.
+    /// whose recorded folder is gone opens here, and the one notice says so. Messages queued for the session left behind go to
+    /// the editor. What the opened session is owed is delivered last, after the question a costly first request needs.
     pub(super) async fn switch_to(&self, path: &Path) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -211,35 +263,50 @@ impl Controls {
             Ok(session) => session,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
-        self.settle().await;
+        let queued = self.take_queued();
+        let opened = self.put_in_place(shared, session).await;
+        self.prefill_editor(None, queued);
+        match opened {
+            Ok(owed) => deliver_owed(self, owed).await,
+            Err(why) => self.notify(format!("Session not opened: {why}"), Level::Error),
+        }
+    }
+
+    /// Makes `session` the current one (see [`Controls::switch_to`]). Returns the results it is owed: by jobs of this process
+    /// that ended while another was open, and by an earlier process.
+    async fn put_in_place(&self, shared: &SharedSession, session: Session) -> Result<Vec<Message>> {
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
-        let context = match session.build_context() {
-            Ok(context) => context,
-            Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
-        };
+        let context = session.build_context()?;
         let (gone, moved, stayed) = match folder_for(session.cwd(), &self.cwd()) {
             Folder::Here => (None, None, None),
             Folder::Enter(folder) => match self.folder_move(&session, &folder).await {
-                FolderMove::Enter => match self.enter_folder(&folder) {
-                    Ok(()) => (None, Some(folder), None),
-                    Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
-                },
+                FolderMove::Enter => {
+                    self.enter_folder(&folder)?;
+                    (None, Some(folder), None)
+                }
                 FolderMove::Stay(why) => (None, None, Some(why)),
             },
             Folder::Gone(folder) => (Some(folder), None, None),
+            Folder::Silent(folder) => (None, None, Some(silent_notice(&folder))),
         };
         let cut_off = (!session.leaf_reaches_root()).then(|| (session.entries_off_path(), session.len()));
         let open_elsewhere = session.is_open_elsewhere();
         let warn = cut_off.is_some() || open_elsewhere || stayed.is_some();
+        self.save_before_leaving();
         *lock(shared) = session;
         self.approver.clear_grants();
         self.session_switched();
         self.replace_conversation(&context);
-        self.conversation_replaced();
+        self.conversation_replaced(None);
         // The empty replacement clears the screen; the branch is then read from the file in chunks, as a resume does
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
         self.show_conversation(&context.messages, Vec::new());
         crate::cmd_session::replay_session(shared, &self.ui);
+        // Taken while the agent is held: letting go of it would start a run with them, before the question.
+        let mut owed = self.agent.take_owed();
+        owed.extend(crate::subagents::owed_runs(self.runner.as_ref(), self.session.as_ref()));
         let mut text = match (gone, moved, stayed) {
             (Some(folder), _, _) => gone_notice(&folder),
             (None, Some(folder), _) => format!("Resumed session in {}.", folder.display()),
@@ -256,6 +323,7 @@ impl Controls {
         }
         let level = if warn { Level::Warning } else { Level::Info };
         self.notify(text, level);
+        Ok(owed)
     }
 
     /// Whether the run moves into `folder`, the folder `session` records. A session brought over from another tool names a
@@ -290,43 +358,53 @@ impl Controls {
         }
     }
 
-    /// Replaces the conversation with `context`'s (a resume, a tree or rewind move) and restores its settings. The request
-    /// effort is fixed from the restored messages first, so the restored level is checked against the effort the cached
-    /// requests of this conversation were sent with; a model switch then clears it (`Agent::set_selection`).
+    /// Replaces the conversation with `context`'s (a resume, a tree or rewind move) and restores its settings: the session's
+    /// model first, then the effort its cached requests were sent with on that model (see [`resumed_effort`]), then the
+    /// level, which is checked against that effort. `self.session` is the session of `context` by then.
     fn replace_conversation(&self, context: &Context) {
         self.agent.replace_messages(context.messages.clone());
-        self.agent
-            .set_request_thinking(spidair_agent::fixed_request_thinking(&context.messages));
-        self.restore_settings(context);
+        self.restore_model(context);
+        let after = self
+            .session
+            .as_ref()
+            .map(|session| lock(session).after_last_reply())
+            .unwrap_or_default();
+        let model = self.agent.config().model;
+        self.agent.set_request_thinking(resumed_effort(context, after, &model));
+        self.restore_level(context);
     }
 
-    /// Model and thinking level of a resumed conversation (Pi restores them with the session). A model that cannot
-    /// be used is said and the current one kept.
-    pub(super) fn restore_settings(&self, context: &Context) {
+    /// The model of a resumed conversation (Pi restores it with the session). A model that cannot be used is said and the
+    /// current one kept.
+    fn restore_model(&self, context: &Context) {
         // The session's own prompt-cache lifetime comes back first, so a model switch below builds with it.
         self.apply_retention();
         if let Some(model) = &context.model {
             let current = self.agent.config().model;
             let same = model.provider == current.provider && model.model_id == current.id;
-            if !same
-                && let Err(message) =
-                    spidair_rpc::switch_model(&self.agent, self.host.as_ref(), &model.provider, &model.model_id)
-            {
-                self.notify(message, Level::Error);
+            if !same {
+                match spidair_rpc::switch_model(&self.agent, self.host.as_ref(), &model.provider, &model.model_id) {
+                    Ok(_) => self.model_changed(),
+                    Err(message) => self.notify(message, Level::Error),
+                }
             }
         }
-        if let Some(level) = context
-            .thinking_level
-            .as_deref()
-            .and_then(|l| l.parse::<ThinkingLevel>().ok())
-        {
-            // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
-            // chosen level becomes the request effort, which is what the requests send.
-            if spidair_rpc::set_thinking(&self.agent, level).is_err()
-                && let Some(effort) = self.agent.request_thinking()
-            {
-                self.agent.set_thinking(effort);
-            }
+    }
+
+    /// The thinking level of a resumed conversation.
+    fn restore_level(&self, context: &Context) {
+        let recorded = context.thinking_level.as_deref();
+        let Some(level) = recorded.and_then(|l| l.parse::<ThinkingLevel>().ok()) else {
+            return;
+        };
+        // A level the cached requests cannot take (the conversation was sent with thinking off or on) is refused: the
+        // chosen level becomes the request effort, which is what the requests send.
+        if spidair_rpc::set_thinking(&self.agent, level).is_ok() {
+            // The session's level is the operator's choice, also on a model that sends another for it.
+            let sent = spidair_rpc::sent_level(&self.agent.config().model, level);
+            self.agent.set_thinking_as(level, sent);
+        } else if let Some(effort) = self.agent.request_thinking() {
+            self.agent.set_thinking(effort);
         }
     }
 
@@ -369,7 +447,8 @@ impl Controls {
         };
         // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
         let queued = self.take_queued();
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         match self.navigate_to(shared, id) {
             Some(text) => {
                 self.prefill_editor(Some(prompt_text(&text)), queued);
@@ -386,12 +465,10 @@ impl Controls {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
         };
-        if !self.agent.is_idle() {
-            loop_host::pause(self);
-        }
         // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
         let queued = self.take_queued();
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let newest = match lock(shared).user_messages() {
             Ok(users) => users.into_iter().next(),
             Err(e) => {
@@ -459,7 +536,8 @@ impl Controls {
         };
         self.session_switched();
         self.replace_conversation(&context);
-        self.conversation_replaced();
+        let cut_from = (!context.messages.is_empty()).then(|| lock(shared).id().to_owned());
+        self.conversation_replaced(cut_from);
         self.show_conversation(&context.messages, replay_messages(context.messages.clone()));
         Some(text)
     }

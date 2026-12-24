@@ -18,7 +18,12 @@ pub(crate) fn print_on_exit(session: Option<&SharedSession>) {
         return;
     };
     let (path, cwd, messages) = {
-        let session = lock(shared);
+        let mut session = lock(shared);
+        if let Err(e) = session.save_unsaved() {
+            let lost = session.unsaved();
+            // As below: a closed stdout is not worth a report.
+            writeln!(io::stdout(), "{lost} message(s) of this session are not saved: {e}").ok();
+        }
         let messages = session.stats().map_or(0, |stats| stats.messages);
         (session.path().to_owned(), PathBuf::from(session.cwd()), messages)
     };

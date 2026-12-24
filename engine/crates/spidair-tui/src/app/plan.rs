@@ -279,6 +279,8 @@ mod tests {
         let (mut app, approver, mut rx) = attached(&mode);
         type_text(&mut app, "half a draft");
         let handle = proposed(&mut app, &approver, &mode, &mut rx, "a plan");
+        // The typing has paused (see `App::typed_ahead`): the key is the plan's answer.
+        app.last_typed = None;
         press(&mut app, KeyCode::Char('c'));
         let feedback = screen(&mut app);
         assert!(feedback.contains("feedback for the model"), "{feedback}");

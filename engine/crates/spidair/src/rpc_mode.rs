@@ -10,7 +10,7 @@ use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_rpc::ServeInfo;
 use spidair_session::{Saver, new_session_id};
-use spidair_types::{AgentEvent, Error, Message, Result, Tool};
+use spidair_types::{AgentEvent, Error, Result, Tool};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 
@@ -46,6 +46,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
     let config = Arc::new(config);
     // The approver of this process: its children start in the mode it has when they are spawned (see `subagents`).
     let approver = approve::approver(args, config.dir().path(), &env, &cwd)?;
+    let grants = Arc::clone(&approver);
     let budget = BudgetLink::new(&config.settings().budget, &args.budget, &env)?;
     let host_budget = budget.clone();
     let (mut tools, runner) =
@@ -89,6 +90,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             cache_stats: spidair_provider::CacheStats::default(),
             edit_baselines: None,
             notify: Some(stderr_notifier()),
+            mcp_late: false,
         },
     )?;
     subagents::serve_session(runner.as_ref(), session.as_ref(), &agent, None);
@@ -102,7 +104,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         session_file: session.as_ref().map(|s| lock(s).path().to_owned()),
         session_name: session.as_ref().and_then(|s| lock(s).session_name().ok().flatten()),
     };
-    ext.set_todo_store(todo);
+    ext.set_todo_store(todo.clone());
     ext.spawn_tick(&agent);
     print_startup_notices();
     // Subscribed before serve starts, so every event of every run reaches the saver and the extensions.
@@ -129,6 +131,25 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         RpcOutput::new(session.clone()),
         ext_stop_rx,
     ));
+    // Everything that saves or answers the agent's events listens now.
+    subagents::deliver_owed_runs(runner.as_ref(), session.as_ref(), &agent);
+    // What `/new` moves to the new session on the screen (`Controls::session_switched`), `new_session` moves here.
+    let switched = {
+        let (runner, session, agent, ext) = (runner.clone(), session.clone(), agent.clone(), ext.clone());
+        move || {
+            grants.clear_grants();
+            subagents::set_runs_session(runner.as_ref(), session.as_ref(), None);
+            todo.replace(
+                session
+                    .as_ref()
+                    .map_or_else(Default::default, |s| crate::todo::session_state(&lock(s))),
+            );
+            let facts = session_facts(session.as_ref());
+            ext.set_session(facts.as_ref().map(|(id, file)| (id.as_str(), file.as_path())));
+            ext.emit(EventName::SessionSwitch, json!({}));
+            ext.apply(&agent, &mut RpcOutput::new(session.clone()));
+        }
+    };
     let host = Arc::new(
         RpcHost::new(
             config.clone(),
@@ -137,8 +158,10 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
             &cwd,
         )
         .with_saver(saver.handle())
+        .with_session_switched(Arc::new(switched))
         .with_budget(host_budget),
     );
+    spidair_types::startup_steps::started();
     let mut stops = signals::stop_requests()?;
     let served = tokio::select! {
         served = spidair_rpc::serve(
@@ -198,18 +221,9 @@ async fn ext_pump(
 }
 
 /// Hands one agent event to the extensions, applies the effects they queue, and writes their quarantine notices to
-/// stderr. A user message starts a run: it is also Pi's `before_agent_start`, which the rpc host sends once per user
-/// message (print mode sends it once per process).
+/// stderr.
 fn deliver(ext: &ExtHost, agent: &Agent, out: &mut RpcOutput, event: &AgentEvent) {
-    if let AgentEvent::MessageStart { message } = event
-        && let Message::User(user) = message.as_ref()
-    {
-        ext.emit(
-            EventName::BeforeAgentStart,
-            json!({"prompt": user.content.text(), "messageType": "user"}),
-        );
-    }
-    ext.on_agent_event(event);
+    ext.on_agent_event(agent, event);
     ext.apply(agent, out);
     for line in ext.take_notices() {
         eprintln!("{line}");

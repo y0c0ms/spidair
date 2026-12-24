@@ -35,6 +35,89 @@ pub fn new_session(cmd: &mut tokio::process::Command) {
 #[cfg(windows)]
 pub use win::pid_alive;
 
+/// Reads the environment variable `key` and removes it from this process's environment, so the children this process
+/// starts do not inherit it. Call it at the start of `main`, before any thread exists: removing a variable races with
+/// another thread's read of the environment.
+#[expect(
+    unsafe_code,
+    reason = "remove_var is unsafe in edition 2024; the caller calls this before any thread starts (see the doc)"
+)]
+pub fn take_env(key: &str) -> Option<std::ffi::OsString> {
+    let value = std::env::var_os(key);
+    if value.is_some() {
+        // SAFETY: the caller is the single-threaded start of the process (see the doc above).
+        unsafe { std::env::remove_var(key) };
+    }
+    value
+}
+
+/// Reads every variable whose name starts with `prefix` and removes it from this process's environment (see
+/// [`take_env`]): the children this process starts do not inherit them. Names that are not Unicode are left alone. Call
+/// it at the start of `main`, before any thread exists.
+pub fn take_env_prefix(prefix: &str) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    // `vars_os` iterates a snapshot of the environment, so removing a variable in the loop does not skip any.
+    let mut taken = Vec::new();
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str().filter(|name| name.starts_with(prefix)) else {
+            continue;
+        };
+        let name = name.to_owned();
+        if let Some(value) = take_env(&name) {
+            taken.push((key, value));
+        }
+    }
+    taken
+}
+
+/// The names of this process's threads (`None` where they are not listed): Linux reads `/proc/self/task`. Used for the
+/// hand-over's log, so a report can say which threads an engine left running.
+#[cfg(target_os = "linux")]
+pub fn thread_names() -> Option<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir("/proc/self/task")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// The names of this process's threads (`None` where they are not listed).
+#[cfg(not(target_os = "linux"))]
+pub fn thread_names() -> Option<Vec<String>> {
+    None
+}
+
+/// Keeps this process running through the console's control events (Ctrl+C, Ctrl+Break, close, logoff, shutdown) while the
+/// guard lives. The console still delivers each event to every process on it, so a child this process started gets it
+/// and handles it as usual; only this process ignores it. Used by the Windows launcher, which waits for its engine.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ConsoleEventHold;
+
+#[cfg(windows)]
+impl ConsoleEventHold {
+    /// Takes the hold. Errors when the process has no console to take it on.
+    ///
+    /// # Errors
+    /// `SetConsoleCtrlHandler` fails.
+    pub fn take() -> std::io::Result<Self> {
+        win::set_console_event_hold(true)?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleEventHold {
+    fn drop(&mut self) {
+        let _ = win::set_console_event_hold(false);
+    }
+}
+
 /// The process ids of `pid` and of every process it started, as they run now. Found through the parent links: `/proc`
 /// on Linux, `ps` on other Unix. Call it while `pid` lives: a process whose parent has exited is no longer found through
 /// it. On Windows it is `pid` alone, since [`kill`] reaches the live tree there with `taskkill /T`.
@@ -123,6 +206,63 @@ pub fn kill(pids: &[u32]) {
     }
 }
 
+/// Ends what a terminal's shell started, and its group. `shell` leads its own session. An interactive shell puts each job
+/// in a process group of its own, so the shell's group is the shell alone: the groups of the processes under it are killed
+/// too, and on Linux those of every process of its session, which finds a job whose parent has exited. A process that left
+/// the session and lost its parent (a daemon) stays. `reaped`: the shell has exited and was waited for.
+#[cfg(unix)]
+pub fn kill_session(shell: u32, reaped: bool) {
+    use nix::sys::signal::{Signal, kill as send, killpg};
+    use nix::unistd::{Pid, getpgid};
+    let Some(leader) = i32::try_from(shell).ok().filter(|pid| *pid > 1) else {
+        return;
+    };
+    let leader = Pid::from_raw(leader);
+    // A reaped shell has given its process id back: a process that has it now is somebody else's.
+    if reaped && send(leader, None).is_ok() {
+        return;
+    }
+    // Read before the first kill: a process whose parent is gone is no longer found under the shell.
+    let mut found = tree_pids(shell);
+    found.extend(session_pids(shell));
+    let mut groups: Vec<Pid> = found
+        .into_iter()
+        .filter_map(|pid| getpgid(Some(Pid::from_raw(i32::try_from(pid).ok()?))).ok())
+        .collect();
+    groups.push(leader);
+    groups.sort_unstable_by_key(|group| group.as_raw());
+    groups.dedup();
+    for group in groups.into_iter().filter(|group| group.as_raw() > 1) {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+}
+
+/// Windows and other platforms: the shell's Job Object ends its tree (see [`ProcessTree`]).
+#[cfg(not(unix))]
+pub fn kill_session(_shell: u32, _reaped: bool) {}
+
+/// The processes of session `leader`.
+#[cfg(target_os = "linux")]
+fn session_pids(leader: u32) -> Vec<u32> {
+    use nix::unistd::{Pid, getsid};
+    parent_links()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .filter(|pid| {
+            i32::try_from(*pid)
+                .ok()
+                .and_then(|pid| getsid(Some(Pid::from_raw(pid))).ok())
+                .is_some_and(|session| u32::try_from(session.as_raw()) == Ok(leader))
+        })
+        .collect()
+}
+
+/// Other Unix: the session of a process is not listed; the process tree alone is used.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_pids(_leader: u32) -> Vec<u32> {
+    Vec::new()
+}
+
 /// Other platforms: the tree is not known, so only `pid` itself is listed; nothing is killed here.
 #[cfg(not(any(unix, windows)))]
 pub fn tree_pids(pid: u32) -> Vec<u32> {
@@ -137,6 +277,44 @@ pub fn kill(_pids: &[u32]) {}
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    /// The variables of a prefix are taken out of this process (and returned with their values), the others stay, and a
+    /// child started after the take sees none of them. The names carry this test's process id, so no other test reads them.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "a test sets variables of its own, under names no other test reads"
+    )]
+    fn take_env_prefix_removes_the_prefixed_variables_and_no_child_sees_them() {
+        let prefix = format!("SPIDAIR_TAKE_TEST_{}_", std::process::id());
+        let other = format!("SPIDAIR_TAKE_OTHER_{}", std::process::id());
+        // SAFETY: no other test of this binary reads or sets these names.
+        unsafe {
+            std::env::set_var(format!("{prefix}ONE"), "1");
+            std::env::set_var(format!("{prefix}TWO"), "2");
+            std::env::set_var(&other, "kept");
+        }
+        let mut taken = take_env_prefix(&prefix);
+        taken.sort();
+        assert_eq!(
+            taken,
+            vec![
+                (format!("{prefix}ONE").into(), "1".into()),
+                (format!("{prefix}TWO").into(), "2".into()),
+            ]
+        );
+        assert!(
+            std::env::var_os(format!("{prefix}ONE")).is_none(),
+            "removed from this process"
+        );
+        assert_eq!(std::env::var(&other).as_deref(), Ok("kept"), "another name is kept");
+        let child = std::process::Command::new("sh").args(["-c", "env"]).output().unwrap();
+        let env = String::from_utf8_lossy(&child.stdout);
+        assert!(!env.contains(&prefix), "a child sees none of them: {env}");
+        assert!(env.contains(&other), "a child keeps the other name");
+        assert!(take_env_prefix(&prefix).is_empty(), "taken once: nothing is left");
+    }
 
     /// Whether `pid` is a live process (a zombie has ended, so it does not count).
     #[cfg(target_os = "linux")]
@@ -180,6 +358,60 @@ mod tests {
         }
         let leftover: Vec<u32> = tree.iter().copied().filter(|pid| alive(*pid)).collect();
         assert!(leftover.is_empty(), "processes left after the kill: {leftover:?}");
+    }
+
+    /// A shell's jobs are each in a group of their own: `kill_session` reaches the one under the shell, and the one whose
+    /// parent has exited.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_session_takes_the_jobs_in_their_own_groups() {
+        use std::io::BufRead as _;
+
+        // `set -m` puts each job in a process group of its own, as an interactive shell does. The second job's parent is a
+        // subshell that exits at once, so only the session still names it. `setsid` execs: the child is no group leader.
+        let mut child = std::process::Command::new("setsid")
+            .args(["bash", "-c", "set -m; sleep 300 & echo $!; (sleep 300 & echo $!); wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("setsid bash");
+        let mut lines = std::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let mut id = || {
+            lines
+                .next()
+                .expect("a line")
+                .expect("text")
+                .parse::<u32>()
+                .expect("a pid")
+        };
+        let jobs = [id(), id()];
+        kill_session(child.id(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while jobs.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let left: Vec<u32> = jobs.into_iter().filter(|pid| alive(*pid)).collect();
+        kill(&left);
+        let _ = child.wait();
+        assert!(left.is_empty(), "jobs left after the kill: {left:?}");
+    }
+
+    /// A process that has the id of a reaped shell is not the shell: it is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_session_spares_whoever_has_a_reaped_shells_id() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut other = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        kill_session(other.id(), true);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let spared = matches!(other.try_wait(), Ok(None));
+        kill_session(other.id(), false);
+        let _ = other.wait();
+        assert!(spared, "the other process was killed");
     }
 
     /// A pid of 0 is never sent a signal (it would be the caller's whole process group).

@@ -3,7 +3,7 @@
 //! original so untouched lines keep their line endings; a display diff and a unified patch for the UI.
 
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use similar::{DiffTag, TextDiff};
@@ -183,9 +183,13 @@ fn closest_match(content: &str, old: &str) -> String {
     let file: Vec<String> = text.iter().map(|l| normalize_for_fuzzy(l)).collect();
     let k = want.len().clamp(1, file.len());
     let want_text = want.join("\n");
+    let deadline = Instant::now() + CLOSEST_LIMIT;
     let (mut best, mut start) = (-1.0f32, 0);
-    for s in 0..=file.len() - k {
-        let ratio = TextDiff::from_chars(want_text.as_str(), file[s..s + k].join("\n").as_str()).ratio();
+    for s in likely_windows(&file, &want, k) {
+        let ratio = TextDiff::configure()
+            .deadline(deadline)
+            .diff_chars(want_text.as_str(), file[s..s + k].join("\n").as_str())
+            .ratio();
         if ratio > best {
             (best, start) = (ratio, s);
         }
@@ -219,6 +223,48 @@ fn closest_match(content: &str, old: &str) -> String {
         let _ = write!(out, "{:>width$} | {line}", first + i);
     }
     out
+}
+
+/// The time the character diffs of [`closest_match`] may take together; past it they are coarse.
+const CLOSEST_LIMIT: Duration = Duration::from_millis(500);
+
+/// How often each of 64 classes of characters is in a line: two lines have at most the characters in common that their counts
+/// share, which is found without a diff.
+type Counts = [u16; 64];
+
+fn counts(line: &str) -> Counts {
+    let mut counts = [0; 64];
+    for b in line.bytes() {
+        let slot: &mut u16 = &mut counts[usize::from(b % 64)];
+        *slot = slot.saturating_add(1);
+    }
+    counts
+}
+
+/// The starts of the windows of `k` lines that share the most characters with `want`, line by line, at most
+/// [`WINDOWS`](likely_windows), in file order. Only these are worth a character diff: one costs as much as all of this.
+fn likely_windows(file: &[String], want: &[String], k: usize) -> Vec<usize> {
+    const WINDOWS: usize = 6;
+    /// Pairs of lines compared at most: a long `want` is sampled.
+    const MAX_PAIRS: usize = 2_000_000;
+    let shared = |a: &Counts, b: &Counts| -> usize { a.iter().zip(b).map(|(a, b)| usize::from(*a.min(b))).sum() };
+    let (file, want): (Vec<Counts>, Vec<Counts>) = (
+        file.iter().map(|line| counts(line)).collect(),
+        want.iter().map(|line| counts(line)).collect(),
+    );
+    let starts = file.len() - k + 1;
+    let step = (starts.saturating_mul(k) / MAX_PAIRS).max(1);
+    let mut scored: Vec<(usize, usize)> = (0..starts)
+        .map(|s| {
+            let lines = (0..k.min(want.len())).step_by(step);
+            (lines.map(|i| shared(&file[s + i], &want[i])).sum(), s)
+        })
+        .collect();
+    scored.sort_by_key(|&(score, s)| (std::cmp::Reverse(score), s));
+    scored.truncate(WINDOWS);
+    let mut windows: Vec<usize> = scored.into_iter().map(|(_, s)| s).collect();
+    windows.sort_unstable();
+    windows
 }
 
 /// Applies sorted, disjoint `replacements` whose offsets are relative to `offset`.
@@ -536,5 +582,81 @@ mod tests {
         assert!(shown.starts_with("    ...\n  6 l6\n"), "{shown}");
         assert!(shown.ends_with(" 14 l14\n    ..."), "{shown}");
         assert!(d["patch"].as_str().unwrap().contains("-l10\n"));
+    }
+
+    /// The hint after the not-found error, its first line apart.
+    fn hint(content: &str, old: &str) -> (String, Vec<String>) {
+        let error = apply_edits(content, &[e(old, "new")], "p").unwrap_err();
+        let mut lines = error.lines().skip(1).map(str::to_owned);
+        (lines.next().unwrap_or_default(), lines.collect())
+    }
+
+    #[test]
+    fn an_edit_of_an_empty_file_has_no_closest_match() {
+        assert_eq!(hint("", "x"), (String::new(), Vec::new()));
+    }
+
+    /// The search must not hold the call on a huge file.
+    #[test]
+    fn a_file_over_twenty_thousand_lines_is_not_searched_for_the_closest_match() {
+        assert!(hint(&"x\n".repeat(20_000), "y").0.starts_with("Closest match at line "));
+        assert_eq!(hint(&"x\n".repeat(20_001), "y").0, "");
+    }
+
+    #[test]
+    fn the_similarity_counts_what_is_equal_between_two_differences() {
+        // 20 of the 22 characters are the same.
+        assert_eq!(
+            hint("alpha bexa gamma dexta\n", "alpha beta gamma delta").0,
+            "Closest match at line 1 (91% similar); first difference at line 1."
+        );
+    }
+
+    /// The model reads the hint to correct its text: the line that differs must be in it.
+    #[test]
+    fn a_difference_late_in_a_long_block_is_the_last_line_shown() {
+        let seasons = "north\nsouth\neast\nwest\nspring\nsummer\nautumn\nwinter";
+        let (first, shown) = hint(&format!("a\nb\n{seasons}\nc\n"), &seasons.replace("autumn", "autumx"));
+        assert_eq!(
+            first,
+            "Closest match at line 3 (98% similar); first difference at line 9."
+        );
+        assert_eq!(
+            shown,
+            [" 5 | east", " 6 | west", " 7 | spring", " 8 | summer", ">9 | autumn"]
+        );
+    }
+
+    #[test]
+    fn the_shown_lines_share_two_hundred_characters() {
+        let (a, b) = ("a".repeat(150), "b".repeat(150));
+        let (_, shown) = hint(&format!("{a}\n{b}\n"), &format!("{a}\n{}c", &b[1..]));
+        assert_eq!(shown, [format!(" 1 | {}", &a[..100]), format!(">2 | {}", &b[..100])]);
+        let (_, shown) = hint(&format!("{a}{a}\n"), &format!("{a}{}c", &a[1..]));
+        assert_eq!(shown, [format!(">1 | {}", "a".repeat(200))], "one line has all of them");
+    }
+
+    /// Blocks that start alike are told apart by their other lines.
+    #[test]
+    fn the_closest_of_many_blocks_with_the_same_first_line_is_found() {
+        let names = [
+            "apple",
+            "brick",
+            "cloud",
+            "drum",
+            "eagle",
+            "flute",
+            "grape",
+            "hotel",
+            "ivory",
+            "watermelon_juice",
+            "kite",
+            "lemon",
+        ];
+        let blocks = names.map(|name| format!("fn handler() {{\n    respond({name});\n}}\n"));
+        let content = blocks.concat();
+        let (first, _) = hint(&content, "fn handler() {\n    respond(watermelon_juice)\n}");
+        assert!(first.starts_with("Closest match at line 28 "), "{first}");
+        assert!(first.ends_with("; first difference at line 29."), "{first}");
     }
 }

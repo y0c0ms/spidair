@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
-use super::status;
+use super::{stash, status};
 
 /// Upper bound for a local write: add, restore, commit, switch.
 pub(crate) const SHORT: Duration = Duration::from_secs(30);
@@ -88,7 +88,8 @@ pub(crate) enum Act {
     },
     /// `git stash push --include-untracked`: stash everything the tree holds.
     StashPush,
-    /// `git stash apply <ref>`: apply a stash and keep it.
+    /// `git stash apply <ref>`: apply a stash and keep it. The three stash verbs name the stash by its commit: its place
+    /// in the list (`stash@{0}`) is another stash's once one is made or dropped, so [`run_output`] looks it up.
     StashApply(String),
     /// `git stash pop <ref>`: apply a stash and drop it.
     StashPop(String),
@@ -237,13 +238,85 @@ pub(crate) fn run_output(repo: &Path, act: &Act) -> Result<status::Output, Strin
     {
         return Err(format!("not a branch name: {branch:?}"));
     }
-    if let Act::StashSwitch(branch) = act {
-        status::git(repo, &["stash", "push", "--include-untracked"], act.timeout())?;
-        return status::git_output(repo, &["switch", branch], act.timeout());
+    match act {
+        Act::StashSwitch(branch) => stash_and_switch(repo, branch, act.timeout()),
+        Act::StashApply(hash) => call(repo, &Act::StashApply(stash::reference_of(repo, hash)?)),
+        Act::StashPop(hash) => call(repo, &Act::StashPop(stash::reference_of(repo, hash)?)),
+        Act::StashDrop(hash) => call(repo, &Act::StashDrop(stash::reference_of(repo, hash)?)),
+        // `git restore --staged` reads the last commit, which a repository without one does not have.
+        Act::UnstageAll if unborn(repo) => status::git_output(repo, &["reset", "-q"], act.timeout()),
+        Act::Unstage(paths) if unborn(repo) => in_batches(paths, |batch| {
+            let args: Vec<&str> = ["reset", "-q", "--"]
+                .into_iter()
+                .chain(batch.iter().map(String::as_str))
+                .collect();
+            status::git_output(repo, &args, act.timeout())
+        }),
+        Act::Stage(paths) => in_batches(paths, |batch| call(repo, &Act::Stage(batch.to_vec()))),
+        Act::Unstage(paths) => in_batches(paths, |batch| call(repo, &Act::Unstage(batch.to_vec()))),
+        Act::Discard(paths) => in_batches(paths, |batch| call(repo, &Act::Discard(batch.to_vec()))),
+        Act::Clean(paths) => in_batches(paths, |batch| call(repo, &Act::Clean(batch.to_vec()))),
+        _ => call(repo, act),
     }
+}
+
+/// One git call with the arguments of `act`.
+fn call(repo: &Path, act: &Act) -> Result<status::Output, String> {
     let args = act.args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     status::git_output(repo, &refs, act.timeout())
+}
+
+/// The most bytes of paths one git call gets. A Windows command line holds 32,767 characters in all, a Linux one about
+/// 2 MB: the group header of a folder nobody ignored yet did not start git at all ("argument list too long").
+pub(super) const BATCH_BYTES: usize = if cfg!(windows) { 24_000 } else { 100_000 };
+
+/// Runs `call` on `paths`, split so that no call gets more than [`BATCH_BYTES`]; the first failure ends it.
+pub(super) fn in_batches(
+    paths: &[String],
+    mut call: impl FnMut(&[String]) -> Result<status::Output, String>,
+) -> Result<status::Output, String> {
+    let mut all = status::Output::default();
+    let mut rest = paths;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let fits = rest
+            .iter()
+            .take_while(|path| {
+                bytes += path.len() + 1;
+                bytes <= BATCH_BYTES
+            })
+            .count();
+        let (batch, after) = rest.split_at(fits.max(1));
+        let output = call(batch)?;
+        all.stdout.push_str(&output.stdout);
+        if !all.warnings.is_empty() && !output.warnings.is_empty() {
+            all.warnings.push('\n');
+        }
+        all.warnings.push_str(&output.warnings);
+        rest = after;
+    }
+    Ok(all)
+}
+
+/// Whether the repository has no commit yet.
+fn unborn(repo: &Path) -> bool {
+    status::git(repo, &["rev-parse", "--verify", "-q", "HEAD"], SHORT).is_err()
+}
+
+/// Stashes everything and switches to `branch`. A switch git refuses (the branch is checked out in another worktree)
+/// puts the changes back: otherwise the tree reads clean and the work sits in a stash nobody asked to keep.
+fn stash_and_switch(repo: &Path, branch: &str, timeout: Duration) -> Result<status::Output, String> {
+    let newest = || status::git(repo, &["rev-parse", "--verify", "-q", "refs/stash"], timeout).ok();
+    let before = newest();
+    status::git(repo, &["stash", "push", "--include-untracked"], timeout)?;
+    let stashed = newest() != before;
+    status::git_output(repo, &["switch", branch], timeout).map_err(|error| {
+        if !stashed || status::git(repo, &["stash", "pop", "--index"], timeout).is_ok() {
+            return error;
+        }
+        format!("{error}\nthe changes are kept in stash@{{0}}")
+    })
 }
 
 /// Stages (`cached`) or discards (`git apply -R` into the working tree) one hunk of a unified diff with `-U0`. The

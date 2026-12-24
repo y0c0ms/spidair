@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use spidair_agent::AgentEvents;
-use spidair_types::{AgentEvent, BoxFuture, Error, Message, Result, ThinkingLevel, log_line};
+use spidair_types::{AgentEvent, BoxFuture, Error, Message, RepairSpec, Result, ThinkingLevel, log_line};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::Session;
 use crate::session::sanitise_name;
 use crate::session_id::new_session_id;
+use crate::{NewCompaction, Session};
 
 /// A session that several parts of a process write to (the saver, the extensions, the compaction). A new session
 /// replaces the one inside it.
@@ -66,32 +66,115 @@ pub fn save_event(session: &mut Session, event: &AgentEvent) -> Result<()> {
         }
         AgentEvent::AgentEnd { .. } => {
             session.inbox_run_ended();
-            Ok(())
+            session.save_unsaved()
         }
         AgentEvent::AgentSettled { aborted } => session.inbox_settled(*aborted),
         AgentEvent::MessageEnd { message } => save_message(session, message),
+        AgentEvent::SessionRepairs { repairs } => save_repairs(session, repairs),
+        AgentEvent::SessionCompaction { first_kept, summary } => save_local_compaction(session, *first_kept, summary),
+        AgentEvent::SessionDrop { first } => save_drop(session, *first),
         _ => Ok(()),
     }
 }
 
-/// Appends one finished message, then what the inbox takes from it.
+/// Records the repairs of the agent (see `AgentEvent::SessionRepairs`). Each repair's entry must hold its message: a repair
+/// never lands on another entry, so one that no entry holds is left out, and the others are written (the error names the
+/// count left out; the run goes on).
+fn save_repairs(session: &mut Session, repairs: &[RepairSpec]) -> Result<()> {
+    // The indices count every message of the conversation, the unsaved ones too.
+    session.save_unsaved()?;
+    let indices: Vec<usize> = repairs.iter().map(|r| r.index).collect();
+    let targets = session.repair_targets(&indices)?;
+    let mut left_out = 0;
+    for (repair, target) in repairs.iter().zip(targets) {
+        match target {
+            Some(id) => {
+                session.append_repair(&id, repair.block, repair.replacement.clone(), &repair.reason)?;
+            }
+            None => left_out += 1,
+        }
+    }
+    if left_out > 0 {
+        return Err(Error::Session(format!(
+            "{left_out} repair(s) had no session entry to hold them"
+        )));
+    }
+    Ok(())
+}
+
+/// Drops the messages from index `first` on (see `AgentEvent::SessionDrop`): each entry that holds one is left out of every
+/// later build. Nothing is dropped when one of them cannot be.
+fn save_drop(session: &mut Session, first: usize) -> Result<()> {
+    session.save_unsaved()?;
+    for id in session.holders_from(first)? {
+        session.append_context_drop(&id)?;
+    }
+    Ok(())
+}
+
+/// Records a local summary (see `AgentEvent::SessionCompaction`): a compaction whose first kept entry is the one holding
+/// message `first_kept`, so the summary replaces everything before it.
+fn save_local_compaction(session: &mut Session, first_kept: usize, summary: &str) -> Result<()> {
+    session.save_unsaved()?;
+    let Some(Some(first_kept_entry_id)) = session.repair_targets(&[first_kept])?.pop() else {
+        return Err(Error::Session(format!(
+            "no session entry holds message {first_kept} to keep after the summary"
+        )));
+    };
+    session
+        .append_compaction(NewCompaction {
+            summary: summary.to_owned(),
+            first_kept_entry_id: Some(first_kept_entry_id),
+            ..NewCompaction::default()
+        })
+        .map(|_| ())
+}
+
+/// Appends one finished message, then what the inbox takes from it. A message the file cannot take now is held, and written
+/// before the next append (see [`Session::save_unsaved`]); the inbox takes nothing from it, since the run it would read it
+/// against is over by then.
 fn save_message(session: &mut Session, message: &Message) -> Result<()> {
-    match append_message_entry(session, message)? {
-        Some(id) if !matches!(message, Message::Custom(_)) => session.inbox_message(&id, message),
-        _ => Ok(()),
+    match append_message_entry(session, message) {
+        Ok(Some(id)) if !matches!(message, Message::Custom(_)) => session.inbox_message(&id, message),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            session.hold_unsaved(message);
+            Err(e)
+        }
     }
 }
 
 /// Writes `messages` into `session` in order, without the inbox: the conversation a session that is no longer saved
 /// keeps in memory, copied into a new session file.
+///
+/// Every message gets an entry that builds the same message again: the agent and the file must agree on each one, or the
+/// next compaction is refused. That includes the summary a compacted conversation starts with, the only record of what came
+/// before it.
 pub fn save_history(session: &mut Session, messages: &[Message]) -> Result<()> {
-    messages
-        .iter()
-        .try_for_each(|message| append_message_entry(session, message).map(|_| ()))
+    let mut rest = messages;
+    // A compaction carries the system message in front of its summary.
+    if let [
+        system @ Message::System(_),
+        Message::CompactionSummary(summary),
+        after @ ..,
+    ] = messages
+    {
+        session.append_kept_summary(summary, Some(system.clone()))?;
+        rest = after;
+    }
+    rest.iter().try_for_each(|message| {
+        match message {
+            Message::CompactionSummary(summary) => session.append_kept_summary(summary, None),
+            Message::BranchSummary(summary) => session.append_branch_summary(summary),
+            Message::Custom(_) => return append_message_entry(session, message).map(|_| ()),
+            _ => session.append_message(message.clone()),
+        }
+        .map(|_| ())
+    })
 }
 
 /// The entry of a message a session keeps, appended; its id. `None` for the messages a session does not keep.
-fn append_message_entry(session: &mut Session, message: &Message) -> Result<Option<String>> {
+pub(crate) fn append_message_entry(session: &mut Session, message: &Message) -> Result<Option<String>> {
     match message {
         Message::Custom(m) => session
             .append_custom_message_at(
@@ -106,6 +189,71 @@ fn append_message_entry(session: &mut Session, message: &Message) -> Result<Opti
             session.append_message(message.clone()).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+/// What a host tells the user about the saving of the session (see [`SaveWatch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveNotice {
+    /// The session stopped being saved for good: its file is gone. Said once.
+    Lost,
+    /// The file cannot take a write now, for this reason: the messages are held and written once it can. Said once.
+    Waiting(String),
+    /// The session is read-only (see [`Session::is_read_only`]), for this reason: nothing of the run is saved. Said once.
+    ReadOnly(String),
+    /// The held messages are written: the session is saved again.
+    SavedAgain,
+    /// Something of this event was not saved, for this reason. Said once for the same reason in a row.
+    Failed(String),
+}
+
+/// Saves the events of a run and says what the user has to know, each thing once. It looks at the state of the session, not
+/// only at the event's own result: another part of the process may have made the write that failed and dropped its error.
+#[derive(Debug, Default)]
+pub struct SaveWatch {
+    /// The session file whose loss was said.
+    lost: Option<PathBuf>,
+    /// The session file that is said to take no writes for now.
+    waiting: Option<PathBuf>,
+    /// The last failure said.
+    failed: Option<String>,
+}
+
+impl SaveWatch {
+    /// Records `event` in `session` (see [`save_event`]), unless the session is not saved any more.
+    pub fn save(&mut self, session: &mut Session, event: &AgentEvent) -> Option<SaveNotice> {
+        let saved = if session.is_detached() {
+            Ok(())
+        } else {
+            save_event(session, event)
+        };
+        if session.is_lost() {
+            self.waiting = None;
+            let said = self.lost.as_deref() == Some(session.path());
+            self.lost = Some(session.path().to_owned());
+            return (!said).then_some(SaveNotice::Lost);
+        }
+        if let Err(e) = &saved {
+            log_line(&format!("session not saved: {e}"));
+        }
+        if session.unsaved() > 0 {
+            let said = self.waiting.replace(session.path().to_owned());
+            let why = saved.err().map_or_else(String::new, |e| e.to_string());
+            return (said.as_deref() != Some(session.path())).then_some(SaveNotice::Waiting(why));
+        }
+        if let Err(e) = saved {
+            let why = e.to_string();
+            let said = self.failed.as_ref() == Some(&why);
+            self.failed = Some(why.clone());
+            let notice = if session.is_read_only() {
+                SaveNotice::ReadOnly(why)
+            } else {
+                SaveNotice::Failed(why)
+            };
+            return (!said).then_some(notice);
+        }
+        // Another session may be in place by now: its saving was never in doubt.
+        (self.waiting.take()? == session.path()).then_some(SaveNotice::SavedAgain)
     }
 }
 
@@ -230,19 +378,20 @@ async fn run<E: EventSource>(
     mut requests: mpsc::UnboundedReceiver<Request>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let mut watch = SaveWatch::default();
     loop {
         tokio::select! {
             biased;
             _ = &mut stop => {
-                save_queued(&mut events, session.as_ref());
+                save_queued(&mut events, session.as_ref(), &mut watch);
                 break;
             }
             Some(request) = requests.recv() => {
-                save_queued(&mut events, session.as_ref());
+                save_queued(&mut events, session.as_ref(), &mut watch);
                 apply(session.as_ref(), request);
             }
             event = events.next_event() => match event {
-                Some(event) => save_one(session.as_ref(), &event),
+                Some(event) => save_one(session.as_ref(), &event, &mut watch),
                 None => break,
             },
         }
@@ -250,20 +399,16 @@ async fn run<E: EventSource>(
 }
 
 /// Writes the events that are already queued, in order.
-fn save_queued<E: EventSource>(events: &mut E, session: Option<&SharedSession>) {
+fn save_queued<E: EventSource>(events: &mut E, session: Option<&SharedSession>, watch: &mut SaveWatch) {
     while let Some(event) = events.queued_event() {
-        save_one(session, &event);
+        save_one(session, &event, watch);
     }
 }
 
-fn save_one(session: Option<&SharedSession>, event: &AgentEvent) {
-    let Some(s) = session else { return };
-    // A detached session is not written again: its failure was reported once (see `Session::is_detached`).
-    if lock(s).is_detached() {
-        return;
-    }
-    if let Err(e) = save_event(&mut lock(s), event) {
-        log_line(&format!("session not saved: {e}"));
+/// Saves one event. This saver has no screen: what went wrong is in the log, where the watch and the session write it.
+fn save_one(session: Option<&SharedSession>, event: &AgentEvent, watch: &mut SaveWatch) {
+    if let Some(s) = session {
+        watch.save(&mut lock(s), event);
     }
 }
 
@@ -273,7 +418,12 @@ fn apply(session: Option<&SharedSession>, request: Request) {
         Request::New(reply) => {
             let identity = match session {
                 Some(shared) => {
-                    let next = lock(shared).next_session();
+                    let mut old = lock(shared);
+                    if let Err(e) = old.save_unsaved() {
+                        log_line(&format!("{} message(s) not saved: {e}", old.unsaved()));
+                    }
+                    let next = old.next_session();
+                    drop(old);
                     next.map(|next| {
                         let identity = identity_of(&next);
                         *lock(shared) = next;

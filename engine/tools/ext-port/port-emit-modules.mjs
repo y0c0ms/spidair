@@ -1,5 +1,6 @@
 // port-emit-modules.mjs: writes src/<name>.rs for one followed module (port.mjs). The items come from analyze/module.mjs.
 import { moduleNameOf } from "./modules.mjs";
+import { LENGTH_FN } from "./analyze/rust-text.mjs";
 
 /**
  * The `use crate::<module>::{...};` lines of a file: the helpers and consts it calls (importedItems) and the types it
@@ -56,6 +57,7 @@ export function emitModule({ ext, rel, name, analysis }) {
     out.push("    }");
     out.push("}");
   }
+  if (analysis.needsLength) out.push("", ...LENGTH_FN);
   return `${out.join("\n")}\n`;
 }
 

@@ -57,6 +57,10 @@ pub struct AgentConfig {
     /// A usage limit that ends a run waits for the reset and resumes it (on by default; see
     /// [`Agent::set_usage_wait_enabled`](crate::Agent::set_usage_wait_enabled)).
     pub usage_wait: bool,
+    /// The longest time one model request may wait, inside the run, for a usage window to reset or for a refusal (403)
+    /// to pass; the same request is then sent again (see [`spidair_types::StreamRequest::longest_wait`]). `None` (the
+    /// default here; the host sets it from `retry` in settings.json): a request does not wait.
+    pub longest_wait: Option<std::time::Duration>,
     /// Looks up the usage windows the wait reads the reset from; `None`: the reset comes from the error text or a
     /// probe.
     pub usage_source: Option<Arc<dyn UsageSource>>,
@@ -95,6 +99,7 @@ impl AgentConfig {
             lifecycle_hooks: Vec::new(),
             compaction: None,
             usage_wait: true,
+            longest_wait: None,
             usage_source: None,
             lazy_tools: None,
             tool_loads: None,

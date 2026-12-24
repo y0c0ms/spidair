@@ -7,7 +7,7 @@ expression: "text(&painted(100, 30, &placeholder()))"
  ##################################   v0.2.11
  ##################################   0 extensions  ·  0 context files
  ##################################
- ##################################   /hotkeys  ·  ctrl+p model  ·  esc interrupt  ·  alt+\ panel
+ ##################################   /hotkeys  ·  ctrl+l model  ·  esc interrupt  ·  alt+\ panel
  ##################################
  ##################################   ─ Usage  no cache · /usage ──────────────────────────────────
  ##################################   no provider connected

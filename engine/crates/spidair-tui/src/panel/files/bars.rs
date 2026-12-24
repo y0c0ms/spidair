@@ -10,8 +10,9 @@ use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::icons::{Chrome, chrome};
-use super::render::{Slots, field};
+use super::render::{Slots, field, fit_right};
 use crate::panel::side::RenderCtx;
+use crate::panel::side::files::folders::There;
 use crate::panel::side::files::roots::{self, Kind};
 use crate::panel::side::files::{FilesView, Focus, Mode};
 use crate::prompt_frame::icons::IconMode;
@@ -24,7 +25,8 @@ pub(crate) enum Target {
     Item(usize),
     /// The `…` button: the buttons that did not fit.
     Overflow,
-    /// The `+ pin` button: the folder shown joins the pins.
+    /// The `+ pin` button: the folder shown joins the pins. It reads `− unpin` and takes the folder out of them when it is
+    /// one already (see [`FilesView::unpins`]).
     Pin,
 }
 
@@ -100,6 +102,7 @@ pub(crate) fn chrome_of(kind: Kind) -> Chrome {
         Kind::Filesystem => Chrome::Filesystem,
         Kind::Pin => Chrome::Pin,
         Kind::Extension => Chrome::Plug,
+        Kind::View => Chrome::View,
     }
 }
 
@@ -118,11 +121,26 @@ impl FilesView {
         self.draw_filters(slots.filters, buf, cx);
     }
 
+    /// A root's label, with what is not known of its folder: still being read, or without an answer.
+    pub(crate) fn root_text(&self, root: &roots::Root) -> String {
+        match root.there {
+            There::Yes | There::No => root.label.clone(),
+            There::Asked if self.icons == IconMode::Ascii => format!("{}...", root.label),
+            There::Asked => format!("{}…", root.label),
+            There::Silent => format!("{} (no answer)", root.label),
+        }
+    }
+
+    /// Whether the button of `item` is of a folder that has not answered: it is drawn dim.
+    fn is_unsure(&self, item: &roots::Item) -> bool {
+        matches!(item, roots::Item::Root(at) if self.roots.get(*at).is_some_and(|root| root.there != There::Yes))
+    }
+
     /// The label of the roots-row button `index`: its number, its glyph and its text.
     fn chip_text(&self, index: usize, item: &roots::Item) -> String {
         let (glyph, label) = match item {
             roots::Item::Root(at) => match self.roots.get(*at) {
-                Some(root) => (chrome_of(root.kind), root.label.clone()),
+                Some(root) => (chrome_of(root.kind), self.root_text(root)),
                 None => (Chrome::Session, String::new()),
             },
             roots::Item::Worktrees(group) => (Chrome::Worktree, format!("worktrees ({})", group.len())),
@@ -143,14 +161,21 @@ impl FilesView {
         }
     }
 
-    /// The roots row: the buttons that fit, numbered, with `…` for the rest and `+ pin` at the right edge.
+    /// The roots row: the buttons that fit, numbered; the `…` button for the rest, beside `+ pin` (or `− unpin`)
+    /// at the right edge.
     fn draw_roots(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
         self.visible_items = 0;
         if area.height == 0 || area.width == 0 {
             return;
         }
-        let pin = " + pin ";
+        let pin = match (self.unpins().is_some(), self.icons) {
+            (false, _) => " + pin ",
+            (true, IconMode::Nerd) => " − unpin ",
+            // The console fonts have no minus sign.
+            (true, IconMode::Unicode | IconMode::Ascii) => " - unpin ",
+        };
         let pin_w = cells(pin);
+        let pin_x = area.right().saturating_sub(pin_w).max(area.x);
         let avail = area.width.saturating_sub(pin_w + 1);
         let texts: Vec<String> = self
             .items
@@ -158,8 +183,8 @@ impl FilesView {
             .enumerate()
             .map(|(at, item)| self.chip_text(at, item))
             .collect();
-        let overflow = format!(" {} ", chrome(Chrome::Overflow, self.icons));
-        let overflow_w = cells(&overflow);
+        // The `…` button is measured for the widest count it can show, so no button runs into it.
+        let overflow_w = cells(&overflow_label(self.icons, texts.len()));
         let widths: Vec<u16> = texts.iter().map(|text| cells(text) + 2).collect();
         let shown = fit(&widths, avail, overflow_w);
         let mut x = area.x;
@@ -171,9 +196,12 @@ impl FilesView {
             let style = if self.lit_item(at) {
                 Style::new()
                     .fg(cx.theme.color(Token::Accent))
+                    .bg(cx.theme.color(Token::SelectedBg))
                     .add_modifier(Modifier::BOLD)
+            } else if self.is_unsure(&self.items[at]) {
+                button(cx.theme, Token::Dim)
             } else {
-                Style::new().fg(cx.theme.color(Token::Text))
+                button(cx.theme, Token::Text)
             };
             buf.set_stringn(x, area.y, format!(" {text} "), usize::from(w), style);
             self.bars.roots.push((x, x + w, Target::Item(at)));
@@ -181,15 +209,14 @@ impl FilesView {
         }
         self.visible_items = shown;
         if shown < texts.len() {
-            if shown > 0 {
-                x += 1;
-            }
-            buf.set_stringn(x, area.y, &overflow, usize::from(overflow_w), cx.theme.fg(Token::Dim));
-            self.bars.roots.push((x, x + overflow_w, Target::Overflow));
+            let label = overflow_label(self.icons, texts.len() - shown);
+            let w = cells(&label).min(area.width);
+            let x = pin_x.saturating_sub(w + 1).max(area.x);
+            buf.set_stringn(x, area.y, &label, usize::from(w), button(cx.theme, Token::Text));
+            self.bars.roots.push((x, x + w, Target::Overflow));
         }
-        let pin_x = area.right().saturating_sub(pin_w);
         if area.width >= pin_w {
-            buf.set_stringn(pin_x, area.y, pin, usize::from(pin_w), cx.theme.fg(Token::Success));
+            buf.set_stringn(pin_x, area.y, pin, usize::from(pin_w), button(cx.theme, Token::Text));
             self.bars.roots.push((pin_x, pin_x + pin_w, Target::Pin));
         }
     }
@@ -202,8 +229,9 @@ impl FilesView {
             return;
         }
         let crumbs = self.crumbs();
-        let sep = format!(" {} ", chrome(Chrome::Separator, self.icons));
-        let sep_w = cells(&sep);
+        // One cell, no blanks around it: the folders keep the cells the blanks would take.
+        let sep = chrome(Chrome::Separator, self.icons);
+        let sep_w = cells(sep);
         let ellipsis_w = cells(chrome(Chrome::Overflow, self.icons)) + sep_w;
         let room = area.width;
         let mut start = 0;
@@ -223,16 +251,18 @@ impl FilesView {
                 cx.theme.fg(Token::Dim),
             );
             x += cells(ellipsis);
-            buf.set_stringn(x, area.y, &sep, usize::from(sep_w), cx.theme.fg(Token::Dim));
+            buf.set_stringn(x, area.y, sep, usize::from(sep_w), cx.theme.fg(Token::Dim));
             x += sep_w;
         }
         let last = crumbs.len().saturating_sub(1);
         for (at, (label, path)) in crumbs.iter().enumerate().skip(start) {
             if at > start {
-                buf.set_stringn(x, area.y, &sep, usize::from(sep_w), cx.theme.fg(Token::Dim));
+                buf.set_stringn(x, area.y, sep, usize::from(sep_w), cx.theme.fg(Token::Dim));
                 x += sep_w;
             }
-            let w = cells(label);
+            // A folder wider than the row left for it is cut with `…`, so the cut is never silent.
+            let label = fit_right(label, usize::from(area.right().saturating_sub(x)));
+            let w = cells(&label);
             let style = if at == last {
                 Style::new()
                     .fg(cx.theme.color(Token::Text))
@@ -240,7 +270,7 @@ impl FilesView {
             } else {
                 Style::new().fg(cx.theme.color(Token::Text))
             };
-            buf.set_stringn(x, area.y, label, usize::from(w), style);
+            buf.set_stringn(x, area.y, &label, usize::from(w), style);
             self.bars.crumbs.push((x, x + w, path.clone()));
             x += w;
         }
@@ -253,10 +283,16 @@ impl FilesView {
         if dir.as_os_str().is_empty() {
             return Vec::new();
         }
+        // The view root starts the path when the folder is in it; otherwise the home folder does.
+        let view = self.view_root.clone().filter(|view| dir.starts_with(view));
         let home = self.home.clone().filter(|home| dir.starts_with(home));
+        let start = view.or_else(|| home.clone());
         let mut folders: Vec<&Path> = dir.ancestors().collect();
         folders.reverse();
-        let mut folders = match home.as_deref().and_then(|home| folders.iter().position(|f| *f == home)) {
+        let mut folders = match start
+            .as_deref()
+            .and_then(|start| folders.iter().position(|f| *f == start))
+        {
             Some(at) => folders.split_off(at),
             None => folders,
         };
@@ -298,7 +334,7 @@ impl FilesView {
             let width = usize::from(cells(error)).min(room / 2);
             if width > 0 {
                 let at = area.right().saturating_sub(u16::try_from(width).unwrap_or(0));
-                let shown = super::render::fit_left(error, width);
+                let shown = fit_right(error, width);
                 buf.set_stringn(at, area.y, &shown, width, cx.theme.fg(Token::Error));
             }
         }
@@ -361,10 +397,19 @@ impl FilesView {
                 cx.theme,
             );
         } else if self.query.text.is_empty() {
-            let placeholder = "search the project  ( / or ctrl+p )";
-            buf.set_stringn(x, y, placeholder, room, cx.theme.fg(Token::Dim));
+            // The longest placeholder the field holds whole; a field narrower than `search` cuts that one with `…`.
+            let name = self.scope_name();
+            let placeholder = [
+                format!("search in {name}  ( / or ctrl+p )"),
+                format!("search in {name}"),
+                "search here".to_owned(),
+            ]
+            .into_iter()
+            .find(|text| usize::from(cells(text)) <= room)
+            .unwrap_or_else(|| "search".to_owned());
+            buf.set_stringn(x, y, fit_right(&placeholder, room), room, cx.theme.fg(Token::Dim));
         } else {
-            buf.set_stringn(x, y, &self.query.text, room, cx.theme.fg(Token::Text));
+            buf.set_stringn(x, y, fit_right(&self.query.text, room), room, cx.theme.fg(Token::Text));
         }
     }
 
@@ -413,8 +458,13 @@ impl FilesView {
         } else {
             "↵ open"
         };
+        // `@ attach` is offered only while a file is selected: on a folder, `..`, a contents hit or a menu it does nothing.
+        let mut acts = vec![(open, Act::Open)];
+        if self.selected_file().is_some() {
+            acts.push(("@ attach", Act::Attach));
+        }
         let mut x = area.x;
-        for (label, act) in [(open, Act::Open), ("@ attach", Act::Attach)] {
+        for (label, act) in acts {
             let w = cells(label) + 2;
             buf.set_stringn(
                 x,
@@ -427,6 +477,16 @@ impl FilesView {
             x += w + 1;
         }
     }
+}
+
+/// The button of the roots row: its text in `token` on the button surface.
+fn button(theme: &Theme, token: Token) -> Style {
+    Style::new().fg(theme.color(token)).bg(theme.color(Token::TabStripBg))
+}
+
+/// The `…` button of the roots row: the ellipsis and the count of the roots it holds back.
+fn overflow_label(icons: IconMode, hidden: usize) -> String {
+    format!(" {} +{hidden} ", chrome(Chrome::Overflow, icons))
 }
 
 /// How many of the roots-row buttons with these widths fit in `avail` cells, leaving room for the `…` button (of

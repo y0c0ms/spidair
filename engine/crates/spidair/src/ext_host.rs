@@ -41,7 +41,7 @@ use spidair_ext::registry::{Extension, Registry, RunningJob, ToolCall as ExtTool
 use spidair_rpc::system_notice;
 use spidair_todo::TodoStore;
 use spidair_types::{
-    AgentEvent, BoxFuture, ContentBlock, Error, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    AgentEvent, BoxFuture, ContentBlock, Error, Message, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput,
     UserMessage,
 };
 
@@ -102,24 +102,30 @@ impl ExtHost {
     /// extension is reported on stderr once and otherwise ignored. A user extension whose name is a built-in's or
     /// another user extension's is reported and not dispatched.
     pub fn new(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Print)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Print)
     }
 
     /// [`ExtHost::new`] for the rpc host: the same extensions, with the rpc rules of the module docs.
     pub fn for_rpc(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Rpc)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Rpc)
     }
 
     /// [`ExtHost::new`] for the interactive TUI, with the TUI rules of the module docs.
     pub fn for_tui(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>) -> Self {
-        Self::with_mode(guard, disabled, extra, Mode::Tui)
+        Self::with_mode(guard, disabled, &Value::Null, extra, Mode::Tui)
     }
 
     #[expect(
         clippy::print_stderr,
         reason = "construction of the extension host, before any screen opens (startup of every mode)"
     )]
-    fn with_mode(guard: Arc<dyn ToolHook>, disabled: &[String], extra: Vec<Box<dyn Extension>>, mode: Mode) -> Self {
+    fn with_mode(
+        guard: Arc<dyn ToolHook>,
+        disabled: &[String],
+        saved: &Value,
+        extra: Vec<Box<dyn Extension>>,
+        mode: Mode,
+    ) -> Self {
         // herdr reports the pane its process runs in. Only modes with a terminal pane of their own have one: an rpc
         // child (a subagent) inherits its parent's HERDR_* variables and would report and release the parent's pane.
         let mut disabled = disabled.to_vec();
@@ -138,7 +144,7 @@ impl ExtHost {
             );
         }
         let mut taken: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
-        let mut slots: Vec<Slot> = ext_builtin::builtin_extensions(&disabled)
+        let mut slots: Vec<Slot> = ext_builtin::builtin_extensions(&disabled, saved)
             .into_iter()
             .map(slot)
             .collect();
@@ -166,9 +172,24 @@ impl ExtHost {
         }
     }
 
-    /// The extensions for the agent directory `agent_dir`: `nativeExtensions.disabled` is read from its `settings.json`.
+    /// The extensions of `mode` as the `nativeExtensions` of `agent_dir`'s `settings.json` wants them: which are off, and the
+    /// settings `spidair ext` and the Settings tab saved for each.
+    fn with_saved(
+        guard: Arc<dyn ToolHook>,
+        agent_dir: &Path,
+        extra: Vec<Box<dyn Extension>>,
+        mode: Mode,
+    ) -> Result<Self> {
+        let disabled = disabled_from_settings(agent_dir)?;
+        let settings = settings_json(agent_dir)?;
+        let saved = settings.pointer("/nativeExtensions/settings").unwrap_or(&Value::Null);
+        Ok(Self::with_mode(guard, &disabled, saved, extra, mode))
+    }
+
+    /// The extensions for the agent directory `agent_dir`: `nativeExtensions.disabled` and the extensions' saved settings are read from its
+    /// `settings.json`.
     pub fn from_settings(guard: Arc<dyn ToolHook>, agent_dir: &Path, extra: Vec<Box<dyn Extension>>) -> Result<Self> {
-        Ok(Self::new(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Print)
     }
 
     /// [`ExtHost::from_settings`] for the interactive TUI.
@@ -177,7 +198,7 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Ok(Self::for_tui(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Tui)
     }
 
     /// [`ExtHost::from_settings`] for the rpc host.
@@ -186,7 +207,7 @@ impl ExtHost {
         agent_dir: &Path,
         extra: Vec<Box<dyn Extension>>,
     ) -> Result<Self> {
-        Ok(Self::for_rpc(guard, &disabled_from_settings(agent_dir)?, extra))
+        Self::with_saved(guard, agent_dir, extra, Mode::Rpc)
     }
 
     /// Delivers `name` with `payload` to every extension that handles it, in load order. Answers are returned
@@ -223,11 +244,9 @@ impl ExtHost {
     /// [`ExtHost::set_agent_model`] left it.
     pub fn set_session(&self, session: Option<(&str, &Path)>) {
         let mut slot = lock(&self.session);
-        let model = slot.get("model").cloned().unwrap_or(Value::Null);
-        *slot = match session {
-            Some((id, file)) => json!({"id": id, "file": file.to_string_lossy(), "model": model}),
-            None => json!({"id": null, "file": null, "model": model}),
-        };
+        let (id, file) = session.unzip();
+        slot["id"] = json!(id);
+        slot["file"] = json!(file.map(Path::to_string_lossy));
     }
 
     /// Gives the extensions the away latch (`Extension::set_away_latch`): set while away mode is on, read by the command
@@ -239,10 +258,13 @@ impl ExtHost {
     }
 
     /// Gives the extensions the agent's model as `provider/id`, with the session (the herdr port reports it as the
-    /// pane's display name). Call it after [`ExtHost::set_session`] and when the model changes.
+    /// pane's display name), and its working directory (away watches the commits there). Call it after
+    /// [`ExtHost::set_session`] and when one of them changes.
     pub fn set_agent_model(&self, agent: &Agent) {
-        let model = agent.config().model;
-        lock(&self.session)["model"] = json!(format!("{}/{}", model.provider, model.id));
+        let cfg = agent.config();
+        let mut session = lock(&self.session);
+        session["model"] = json!(format!("{}/{}", cfg.model.provider, cfg.model.id));
+        session["cwd"] = json!(cfg.cwd.to_string_lossy());
     }
 
     /// The session's task list as the extensions read it (`Extension::set_todo_list`), or `None` until the host hands
@@ -383,14 +405,25 @@ impl ExtHost {
         }
     }
 
-    /// One tick of the extension timer ([`ExtHost::spawn_tick`]): each extension gets `Extension::tick`, and what it
-    /// queued is applied at once, because a reminder that starts a turn has nothing else to apply it while the session
-    /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen.
-    pub fn tick(&self, agent: &Agent) {
+    /// Gives the extensions what `agent` waits for now: its running background jobs and its provider. Read when it is needed: away
+    /// decides by it whether a settled run is woken by itself, and the last tick can be minutes old.
+    fn set_agent_facts(&self, agent: &Agent) {
         let jobs = running_jobs(agent);
-        let mut fresh = Vec::new();
+        let waiting = agent.request_wait().is_some() || agent.pending_resume().is_some();
         for slot in lock(&self.slots).iter_mut() {
             slot.registry.set_running_jobs(&jobs);
+            slot.registry.set_usage_waiting(waiting);
+        }
+    }
+
+    /// One tick of the extension timer ([`ExtHost::spawn_tick`]): each extension gets `Extension::tick`, and what it
+    /// queued is applied at once, because a reminder that starts a turn has nothing else to apply it while the session
+    /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen. What others have
+    /// queued (a tool call, an event) is left for the mode's own [`ExtHost::apply`], which can show and save it.
+    pub fn tick(&self, agent: &Agent) {
+        self.set_agent_facts(agent);
+        let mut fresh = Vec::new();
+        for slot in lock(&self.slots).iter_mut() {
             slot.registry.tick();
             fresh.extend(slot.registry.take_effects().into_iter().map(|effect| Queued::Effect {
                 extension: slot.name.clone(),
@@ -401,8 +434,7 @@ impl ExtHost {
                 self.timer_notice(&format!("[ext {}] {}", notice.extension, notice.message));
             }
         }
-        lock(&self.pending).extend(fresh);
-        self.apply(agent, &mut Ticking);
+        self.apply_batch(fresh, agent, &mut Ticking);
     }
 
     /// Starts the extension timer: every [`TICK`] each extension gets a tick, and its effects are applied. The task
@@ -419,10 +451,77 @@ impl ExtHost {
         });
     }
 
+    /// Watches for the moment the session waits for the operator, for the extensions that ask (herdr, whose `idle`
+    /// notifies them): until then a settled run does not count. Call it before the session start. `pending` answers for
+    /// what the agent does not know (subagent runs, `/loop`). `restarted`: this engine took a session over, so its
+    /// start claims no state yet (`Extension::defer_idle`). `asking`: a dialog of the agent's waits for the operator,
+    /// which the extensions get as a UI prompt (`ui_prompt_start`, `ui_prompt_end`). Without such an extension nothing
+    /// is started. The task stops when the host is gone.
+    pub fn watch_quiet(
+        self: &Arc<Self>,
+        agent: &Agent,
+        restarted: bool,
+        pending: impl Fn() -> bool + Send + 'static,
+        asking: impl Fn() -> bool + Send + 'static,
+    ) {
+        let mut wanted = false;
+        for slot in lock(&self.slots).iter_mut() {
+            wanted |= slot.registry.defer_idle(restarted);
+        }
+        if !wanted {
+            return;
+        }
+        tokio::spawn(watch_until_gone(Arc::downgrade(self), agent.clone(), pending, asking));
+    }
+
+    /// Gives the extensions the verdict of [`ExtHost::watch_quiet`] and runs what they ask at once. Print mode calls it
+    /// with `true` when its jobs are done, before the session ends.
+    pub(crate) fn set_quiet(&self, quiet: bool) {
+        self.run_now(|registry| registry.set_quiet(quiet));
+    }
+
+    /// A dialog of the agent's opened or closed (see [`ExtHost::watch_quiet`]).
+    fn set_asking(&self, asking: bool) {
+        let event = if asking {
+            HostEvent::new(EventName::UiPromptStart, json!({"title": "your answer"}))
+        } else {
+            HostEvent::new(EventName::UiPromptEnd, json!({}))
+        };
+        self.run_now(|registry| {
+            registry.dispatch(&event);
+        });
+    }
+
+    /// Calls `deliver` on each extension and runs the processes it asked for at once: the watcher's calls come while
+    /// no agent event is there to apply them. Anything else waits for the mode that can show it.
+    fn run_now(&self, mut deliver: impl FnMut(&mut Registry)) {
+        let mut run = Vec::new();
+        for slot in lock(&self.slots).iter_mut() {
+            deliver(&mut slot.registry);
+            run.extend(
+                slot.registry
+                    .take_effects()
+                    .into_iter()
+                    .map(|effect| (slot.name.clone(), effect)),
+            );
+        }
+        for (extension, effect) in run {
+            match effect {
+                Effect::RunProcess {
+                    program,
+                    args,
+                    env,
+                    timeout_ms,
+                } => run_logged(&extension, &program, &args, &env, timeout_ms),
+                effect => lock(&self.pending).push(Queued::Effect { extension, effect }),
+            }
+        }
+    }
+
     /// Maps one agent event to the host events the default-on extensions subscribe to, and delivers them.
     /// `agent_settled` is the agent's own event (see [`AgentEvent::AgentSettled`]), so every host that delivers all
     /// events delivers the same settle as its `agent_end`.
-    pub fn on_agent_event(&self, event: &AgentEvent) {
+    pub fn on_agent_event(&self, agent: &Agent, event: &AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
                 self.emit(EventName::AgentStart, json!({}));
@@ -434,6 +533,14 @@ impl ExtHost {
                 );
             }
             AgentEvent::MessageStart { message } => {
+                // Pi's `before_agent_start`, in every mode: each user message as it joins the conversation, whoever sent it. An
+                // extension's own steer comes this way too, so the extension can tell it from the user's.
+                if let Message::User(user) = message.as_ref() {
+                    self.emit(
+                        EventName::BeforeAgentStart,
+                        json!({"prompt": user.content.text(), "messageType": "user"}),
+                    );
+                }
                 self.emit(EventName::MessageStart, json!({"message": to_json(message)}));
             }
             AgentEvent::MessageUpdate {
@@ -473,6 +580,7 @@ impl ExtHost {
                 self.emit(EventName::AgentEnd, json!({"messages": to_json(messages)}));
             }
             AgentEvent::AgentSettled { aborted } => {
+                self.set_agent_facts(agent);
                 self.emit(EventName::AgentSettled, json!({"aborted": aborted}));
             }
             // TurnStart is not dispatched here: `ToolHook::turn_start` dispatches it in the agent's turn, before the
@@ -486,6 +594,10 @@ impl ExtHost {
     /// this runs are left for the next call.
     pub fn apply(&self, agent: &Agent, out: &mut dyn Output) {
         let batch: Vec<Queued> = std::mem::take(&mut *lock(&self.pending));
+        self.apply_batch(batch, agent, out);
+    }
+
+    fn apply_batch(&self, batch: Vec<Queued>, agent: &Agent, out: &mut dyn Output) {
         for item in batch {
             match item {
                 Queued::Effect { extension, effect } => {
@@ -524,6 +636,43 @@ async fn next_tick(every: &mut tokio::time::Interval, host: &Weak<ExtHost>) -> O
     host.upgrade()
 }
 
+/// The task of [`ExtHost::watch_quiet`].
+async fn watch_until_gone(
+    host: Weak<ExtHost>,
+    agent: Agent,
+    pending: impl Fn() -> bool + Send + 'static,
+    asking: impl Fn() -> bool + Send + 'static,
+) {
+    let mut calm: u32 = 0;
+    let mut asked = false;
+    loop {
+        tokio::time::sleep(if calm < QUIET_POLLS { QUIET_POLL } else { CALM_POLL }).await;
+        let Some(host) = host.upgrade() else {
+            break;
+        };
+        // A stopped agent is a restart's hand-over or a quit: whose turn comes next is not this engine's to say.
+        if agent.is_stopped() {
+            continue;
+        }
+        if asking() != asked {
+            asked = !asked;
+            host.set_asking(asked);
+        }
+        calm = if agent.work_pending() || pending() {
+            0
+        } else {
+            calm.saturating_add(1)
+        };
+        // Between two steps nothing may be pending for a moment (a resume not yet scheduled, the next `/loop` round
+        // not yet sent): only a calm that lasts is the operator's turn.
+        if calm == 0 {
+            host.set_quiet(false);
+        } else if calm >= QUIET_POLLS {
+            host.set_quiet(true);
+        }
+    }
+}
+
 /// One registry holding one extension, labelled with the extension's name.
 fn slot(extension: Box<dyn Extension>) -> Slot {
     let name = extension.name().to_owned();
@@ -535,6 +684,13 @@ fn slot(extension: Box<dyn Extension>) -> Slot {
 /// How often the extension timer ticks. away's watchdog looks every `WATCH_INTERVAL_MS` (5 min, `away/index.ts`), so a
 /// tick at that pace is what its port expects from the host.
 pub const TICK: Duration = Duration::from_mins(5);
+
+/// How often [`ExtHost::watch_quiet`] looks, and how many calm looks in a row make the session wait for the operator.
+const QUIET_POLL: Duration = Duration::from_millis(500);
+const QUIET_POLLS: u32 = 3;
+/// The pace once the session waits for the operator (`docs/engine/design/lazy-quiet.md`: an idle session wakes rarely).
+/// No dialog opens and no run comes without the agent working first, so nothing is urgent then.
+const CALM_POLL: Duration = Duration::from_secs(2);
 
 /// A tool an extension registered (`Extension::tools`), as the model's [`Tool`]. The call goes back to the extension
 /// that offers it, in the host that holds it.
@@ -644,6 +800,11 @@ static SPIDAIR_LOG: OnceLock<PathBuf> = OnceLock::new();
 pub fn set_spidair_log(path: PathBuf) {
     SPIDAIR_LOG.set(path).ok();
     spidair_types::set_log_hook(log_line);
+}
+
+/// Sends the lines of refused requests to the log of [`set_spidair_log`]. It reads the credential files of the folder and of the
+/// home folder, to redact what they hold, so it comes after those folders have answered.
+pub fn log_refusals() {
     // A refused request's line carries the start of the request body (the user's text): redacted like every other output.
     let redactor = spidair_guard::Redactor::from_env();
     spidair_provider::set_refusal_log_hook(move |line| log_line(&redactor.redact(line)));
@@ -683,7 +844,9 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
         Effect::WithdrawQueued { texts } => {
             agent.withdraw(&texts);
         }
-        Effect::SendUserMessage { text, .. } if mode != Mode::Print => agent.start(UserMessage::new(text)),
+        Effect::SendUserMessage { text, .. } if mode != Mode::Print => {
+            agent.start(UserMessage::new(text));
+        }
         Effect::SetStatus { key, text } if mode == Mode::Tui => out.set_status(&key, text.as_deref()),
         Effect::AppendEntry { entry_type, data } => {
             if entry_type == ext_builtin::AWAY_ACTIVATION_ENTRY {
@@ -703,10 +866,7 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
             env,
             timeout_ms,
         } => {
-            // An optional integration's failure is logged, not shown: the operator reads it in spidair.log.
-            if let Err(reason) = run_process(&program, &args, &env, timeout_ms) {
-                log_line(&failure_log_line(extension, &program, &args, &reason));
-            }
+            run_logged(extension, &program, &args, &env, timeout_ms);
         }
         // A tool or command registration is a name only; no mode has a tool list or command menu for it.
         // The rpc protocol has no extension UI event (docs/engine/rpc.md), so in rpc mode a notify, a status line
@@ -732,13 +892,27 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
     }
 }
 
+/// Runs an extension's process. An optional integration's failure is logged, not shown: the operator reads it in
+/// spidair.log.
+fn run_logged(
+    extension: &str,
+    program: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    timeout_ms: u64,
+) {
+    if let Err(reason) = run_process(program, args, env, timeout_ms) {
+        log_line(&failure_log_line(extension, program, args, &reason));
+    }
+}
+
 /// The message of an [`Effect::SendMessage`]: a turn when `trigger_turn` and the agent is idle, else a steer. A steer is
 /// listed in the queue and read at the next tool boundary. `start` on a busy agent would queue a follow-up, which waits
 /// for the whole turn to end (#24).
 fn send(agent: &Agent, text: String, trigger_turn: bool) {
     let message = UserMessage::new(text);
-    if trigger_turn && agent.is_idle() {
-        agent.start(message);
+    if trigger_turn {
+        agent.steer_or_start(message);
     } else {
         agent.steer(message);
     }
@@ -799,14 +973,7 @@ impl ToolHook for ExtHost {
 /// is missing, or the file is not valid JSON (the config load reports that as a startup notice). Non-string entries are
 /// skipped.
 pub fn disabled_from_settings(agent_dir: &Path) -> Result<Vec<String>> {
-    let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let Ok(settings) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
-        return Ok(Vec::new());
-    };
+    let settings = settings_json(agent_dir)?;
     let Some(list) = settings.pointer("/nativeExtensions/disabled") else {
         return Ok(Vec::new());
     };
@@ -816,20 +983,39 @@ pub fn disabled_from_settings(agent_dir: &Path) -> Result<Vec<String>> {
     Ok(names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
+/// `settings.json` in `agent_dir`; null when it is missing or is not valid JSON.
+fn settings_json(agent_dir: &Path) -> Result<Value> {
+    let text = match std::fs::read_to_string(agent_dir.join("settings.json")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default())
+}
+
 /// Serialises a value for an extension payload. Serialisation of these types does not fail; `null` if it did.
 fn to_json<T: Serialize + ?Sized>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    #[cfg(test)]
+    spidair_testkit::race::before_lock(mutex);
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
+mod race;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    mod guards;
+    mod waits;
     use spidair_ext::event::HostEvent;
     use spidair_ext::registry::{Cx, Extension, QUARANTINE_AFTER};
+    use std::sync::atomic::Ordering;
 
     fn settings(text: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -933,7 +1119,7 @@ mod tests {
     }
 
     /// A provider that never answers: a tool call under test starts no run.
-    struct Silent;
+    pub(super) struct Silent;
 
     impl spidair_types::Provider for Silent {
         fn stream(
@@ -951,6 +1137,74 @@ mod tests {
             abort_log_line("loop-guard"),
             "[ext loop-guard] aborted the run (ctx.abort)"
         );
+    }
+
+    /// Notes what the host says of the agent's wait before each tick.
+    struct WaitProbe(Arc<Mutex<Vec<bool>>>);
+
+    impl Extension for WaitProbe {
+        fn name(&self) -> &'static str {
+            "wait-probe"
+        }
+
+        fn handles(&self, _name: EventName) -> bool {
+            false
+        }
+
+        fn on_event(&mut self, _event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            Value::Null
+        }
+
+        fn set_usage_waiting(&mut self, waiting: bool) {
+            lock(&self.0).push(waiting);
+        }
+    }
+
+    /// A provider whose request waits until it is aborted.
+    struct Waits;
+
+    impl spidair_types::Provider for Waits {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(async move {
+                let wait = spidair_types::RequestWait {
+                    reason: spidair_types::WaitReason::UsageLimit,
+                    attempt: 1,
+                    since: 0,
+                    next_try: 0,
+                    until: None,
+                    window: None,
+                    status: Some(429),
+                    message: String::new(),
+                };
+                let _ = tx.send(spidair_types::AssistantEvent::Waiting { wait }).await;
+                cancel.cancelled().await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tick_tells_the_extensions_whether_the_agent_waits_for_its_provider() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let host = ExtHost::new(Arc::new(RefuseAll), &[], vec![Box::new(WaitProbe(told.clone()))]);
+        let agent = Agent::new(spidair_agent::AgentConfig::new(
+            Arc::new(Waits),
+            spidair_types::Model::default(),
+        ));
+        host.tick(&agent);
+        let mut events = agent.subscribe();
+        agent.start(UserMessage::new("go"));
+        while !matches!(events.recv().await, Some(AgentEvent::RequestWait { .. }) | None) {}
+        host.tick(&agent);
+        agent.abort();
+        agent.wait_idle().await;
+        host.tick(&agent);
+        assert_eq!(*lock(&told), [false, true, false]);
     }
 
     fn quiet_agent() -> Agent {
@@ -995,6 +1249,87 @@ mod tests {
         }
     }
 
+    /// An extension that takes the watcher's verdicts and writes down what reaches it.
+    struct Watching {
+        seen: Arc<Mutex<Vec<&'static str>>>,
+        /// The last verdict: it comes on every look, and is written down when it changes.
+        verdict: Option<bool>,
+    }
+
+    impl Watching {
+        fn write(&self, what: &'static str) {
+            lock(&self.seen).push(what);
+        }
+    }
+
+    fn word(quiet: bool) -> &'static str {
+        if quiet { "quiet" } else { "busy" }
+    }
+
+    impl Extension for Watching {
+        fn name(&self) -> &'static str {
+            "watching"
+        }
+
+        fn handles(&self, name: EventName) -> bool {
+            matches!(name, EventName::UiPromptStart | EventName::UiPromptEnd)
+        }
+
+        fn on_event(&mut self, event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            let open = event.name == EventName::UiPromptStart;
+            self.write(if open { "asking" } else { "answered" });
+            Value::Null
+        }
+
+        fn defer_idle(&mut self, _hold_start: bool) -> bool {
+            true
+        }
+
+        fn set_quiet(&mut self, quiet: bool, _cx: &mut Cx<'_>) {
+            if self.verdict.replace(quiet) != Some(quiet) {
+                self.write(word(quiet));
+            }
+        }
+    }
+
+    async fn reaches(seen: &Mutex<Vec<&'static str>>, last: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lock(seen).last() != Some(&last) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {last:?}: {:?}", lock(seen)));
+    }
+
+    #[tokio::test]
+    async fn the_watcher_says_quiet_only_when_nothing_is_pending_and_reports_open_dialogs() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let watching = Watching {
+            seen: Arc::clone(&seen),
+            verdict: None,
+        };
+        let extra: Vec<Box<dyn Extension>> = vec![Box::new(watching)];
+        let host = Arc::new(ExtHost::new(Arc::new(Allow), &[], extra));
+        let pending = Arc::new(AtomicBool::new(true));
+        let asking = Arc::new(AtomicBool::new(false));
+        let (subagents, dialog) = (Arc::clone(&pending), Arc::clone(&asking));
+        host.watch_quiet(
+            &quiet_agent(),
+            false,
+            move || subagents.load(Ordering::SeqCst),
+            move || dialog.load(Ordering::SeqCst),
+        );
+        reaches(&seen, "busy").await;
+        asking.store(true, Ordering::SeqCst);
+        reaches(&seen, "asking").await;
+        asking.store(false, Ordering::SeqCst);
+        reaches(&seen, "answered").await;
+        pending.store(false, Ordering::SeqCst);
+        reaches(&seen, "quiet").await;
+        assert_eq!(*lock(&seen), ["busy", "asking", "answered", "quiet"]);
+    }
+
     /// The `afk` call turns away mode on (the answer is Node's rules text), and the status line effect it queued is
     /// applied by the host like any other effect.
     #[tokio::test]
@@ -1013,10 +1348,7 @@ mod tests {
             ToolOutcome::Pending(_) => panic!("afk does not run in the background"),
         };
         assert!(!out.is_error);
-        assert!(
-            latch.load(std::sync::atomic::Ordering::SeqCst),
-            "the command guard sees away mode"
-        );
+        assert!(latch.load(Ordering::SeqCst), "the command guard sees away mode");
         let text = spidair_types::blocks_text(&out.content);
         assert!(text.starts_with("Away mode is on."), "{text}");
         assert!(text.contains("The user is away (away mode)."), "{text}");
@@ -1032,6 +1364,10 @@ mod tests {
             .before_call("c2", "ask_user_question", &json!({"questions": []}))
             .expect_err("away blocks the question");
         assert!(reason.contains("The user is away (away mode)"), "{reason}");
+        let reason = host
+            .before_call("c3", "propose_plan", &json!({"plan": "x"}))
+            .expect_err("nobody can approve it");
+        assert!(reason.contains("nobody can approve a plan"), "{reason}");
         // The agent's settle is read against the task list the host handed over: an open item continues the run.
         let store = TodoStore::new(spidair_todo::TodoState::default());
         store.apply(&spidair_todo::TodoParams {

@@ -335,7 +335,7 @@ fn wait_for_pane_file(pane: &Path, session: &Path) {
 /// A session file of about `bytes` bytes in `dir`: a header and custom entries, chained by their parent. It opens and
 /// loads as any session does; the entries are not messages, so the transcript stays empty.
 #[expect(clippy::expect_used, reason = "test helpers: a failure should fail the test loudly")]
-fn big_session(dir: &Path, bytes: usize) -> PathBuf {
+pub(crate) fn big_session(dir: &Path, bytes: usize) -> PathBuf {
     use std::fmt::Write as _;
     let path = dir.join("big-session.jsonl");
     let pad = "x".repeat(1000);
@@ -444,4 +444,71 @@ fn a_big_session_shows_its_loading_frame_before_the_load() {
     );
     term.wait_for(MODEL);
     term.quit();
+}
+
+/// Alt+Enter: the prompt's text is queued for after the run.
+const ALT_ENTER: &[u8] = b"\x1b\r";
+
+/// A turn that streams for a few seconds, with `/restart next` accepted and one message queued during it.
+fn restart_during_a_turn(h: &Harness, next: &Path) -> crate::interactive_pty::Term {
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    term.type_line("start the long answer");
+    term.wait_for("streamed words");
+    term.type_line(&format!("/restart {}", next.display()));
+    term.wait_for("restarts when this turn ends");
+    term.send(b"queued meanwhile");
+    term.send(ALT_ENTER);
+    term.wait_for("queued meanwhile");
+    term
+}
+
+/// A reply that streams long enough for a restart to be checked during it.
+fn long_reply() -> Reply {
+    Reply::Slow {
+        text: "streamed words ".repeat(120),
+        chunk_delay: Duration::from_millis(30),
+    }
+}
+
+/// The checked build is gone when the turn ends: the engine stopped itself first and quit without a word, and the queued message
+/// was lost.
+#[test]
+fn a_build_removed_before_the_turn_ends_leaves_the_engine_running() {
+    let h = Harness::new(vec![long_reply(), Reply::Text("answer to the queued one".into())]);
+    let next = h.second_build();
+    let mut term = restart_during_a_turn(&h, &next);
+    std::fs::remove_file(&next).unwrap();
+    term.wait_for("restart cancelled: the new build changed or is gone");
+    a_request_carries(&h, "queued meanwhile");
+    term.wait_for("answer to the queued one");
+    term.quit();
+}
+
+/// The new build passes its check and cannot be started (its interpreter is gone): the engine has stopped by then. It says why
+/// on the normal screen, and the next start of the session gives the queued message back.
+#[test]
+fn a_restart_that_fails_to_start_the_build_says_why_and_keeps_the_queued_message() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(vec![long_reply()]);
+    let interpreter = h.cwd.join("shell");
+    std::fs::copy("/bin/sh", &interpreter).unwrap();
+    let next = h.cwd.join("next-spidair");
+    let script = format!("#!{}\necho 'spidair 0.2.0 (feed)'\n", interpreter.display());
+    std::fs::write(&next, script).unwrap();
+    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut term = restart_during_a_turn(&h, &next);
+    std::fs::remove_file(&interpreter).unwrap();
+    term.wait_for("restart failed:");
+    term.wait_for("Resume this session");
+    let deadline = Instant::now() + RESTART_WAIT;
+    while term.is_running() {
+        assert!(Instant::now() < deadline, "the engine ends:\n{}", term.screen());
+        thread::sleep(POLL);
+    }
+
+    let mut again = h.spawn(&["-c"]);
+    again.wait_for("The last restart failed");
+    again.wait_for("queued meanwhile");
+    again.quit();
 }

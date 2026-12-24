@@ -28,19 +28,32 @@ use logic::{
     AWAY_RULES, AwayEvent, AwayState, EventKind, FLOOD_NOTICES, JOB_SIGNAL, TodoItem, TodoState, TodoStatus, Watchdog,
     failure_lines, forget_finished_jobs, has_open_items, hhmm, hold_clock, js_num, js_truthy, new_away_state,
     note_message, note_provider, observe, on_settled, provider_text, record_stall, report, signal_ages, stall_due,
-    stall_text, todo_fingerprint, with_running_jobs,
+    stall_text, todo_fingerprint, with_running_jobs, with_waiting_jobs,
 };
 use scan::{
     default_subagent_dirs, has_tool_call, is_output_file, is_subagent_file, log_bytes, message_text, newest, put,
-    running, todo_from_json,
+    todo_from_json,
 };
 use watch::WatchFile;
 
-const ASK_TOOLS: [&str; 1] = ["ask_user_question"];
+/// The tool of a job that need not end by itself: a command left in the background can be a server.
+const OPEN_ENDED_TOOL: &str = "bash";
 const FAILURE_SCAN_FILES: usize = 5;
 const FAILURE_SCAN_BYTES: u64 = 64 * 1024;
 const ASK_REASON: &str = "The user is away (away mode), so nobody can answer. Pick the option you would recommend, state that assumption \
      in one line of your reply, and continue. The question and your choice are shown to the user when they are back.";
+const PLAN_REASON: &str = "The user is away (away mode), so nobody can approve a plan. Write its steps as todo items and put it to the user \
+     with the ask tool, which does not wait. Set the items that need the approval to blocked with that reason, then go on \
+     with work that needs none.";
+/// The refusal of a tool that waits for an answer of the user, `None` for any other tool.
+fn refusal(tool: &str) -> Option<&'static str> {
+    match tool {
+        "ask_user_question" => Some(ASK_REASON),
+        "propose_plan" => Some(PLAN_REASON),
+        _ => None,
+    }
+}
+
 /// The command name the TUI's inline `/afk` token (a typed single-line prompt) is sent under: the same command as
 /// `/afk`, recorded with the source `inline-token`. It is not a command the operator can type on its own.
 pub const AFK_INLINE_COMMAND: &str = "afk-inline";
@@ -126,6 +139,7 @@ pub struct PortedExt {
     /// `ctx.hasUI` for the current call (host input, see `set_has_ui`).
     has_ui: bool,
     /// `watchCwd`. HOST-READ: ctx.cwd is not in the handler context, so this stays `None`.
+    /// The session's folder, from the host (`set_session`).
     watch_cwd: Option<String>,
     /// `hook.active`, the flag read by the dialog patch through `globalThis.__spidairAway`. HOST-READ (see README).
     hook_active: bool,
@@ -135,11 +149,10 @@ pub struct PortedExt {
     /// todo/list.ts `stateFromBranch`). spidair-ext does not give the branch: the host sets it with `set_todo_list`,
     /// and until then it is empty, so no planned work is ever open.
     todo: TodoState,
-    /// `jobsRunning`, `subagentsRunning`, `usageWaiting`: fed by the bus through `on_bus`.
-    jobs_running: f64,
-    subagents_running: f64,
+    /// `usageWaiting`: set by the host before each tick and each settle (`set_usage_waiting`).
     usage_waiting: bool,
-    /// The session's background jobs that are running, as the host gave them on the last tick (`set_running_jobs`).
+    /// The session's background jobs that are running (commands, subagents), as the host gave them before the last tick or
+    /// settle (`set_running_jobs`).
     running_jobs: Vec<RunningJob>,
     /// The away report while the agent does not have it yet. It is queued as a hidden notice (`Effect::SystemNotice`), so
     /// the operator's Alt+Up cannot take it back; it is kept across a restart until the notice is in the conversation.
@@ -179,8 +192,6 @@ impl PortedExt {
             todo: TodoState::default(),
             hook_active: false,
             away_latch: None,
-            jobs_running: 0.0,
-            subagents_running: 0.0,
             usage_waiting: false,
             running_jobs: Vec::new(),
             sent_prompts: Vec::new(),
@@ -198,7 +209,8 @@ impl PortedExt {
         self.loaded = true;
         // `createAway`: the config namespace is read when the factory loads, and again on a watchdog look when it changed.
         self.cfg = self.cfg_files.read();
-        // `pi.events.on` for spidair:jobs, spidair:swarm-count and spidair:usage-wait. The host delivers them to `on_bus`.
+        // `pi.events.on` for spidair:jobs, spidair:swarm-count and spidair:usage-wait: the host gives the same facts with
+        // `set_running_jobs` and `set_usage_waiting`.
         for _ in 0..3 {
             cx.effects.push(Effect::Unsupported {
                 detail: "pi.events.on".to_string(),
@@ -246,17 +258,6 @@ impl PortedExt {
             "Away mode was already on."
         };
         json!({ "content": [{ "type": "text", "text": format!("{head}\n{AWAY_RULES}") }] })
-    }
-
-    /// A bus message on `channel` (`pi.events.on`): spidair:jobs, spidair:swarm-count or spidair:usage-wait. HOST-READ:
-    /// the host delivers these; the port has no bus.
-    pub fn on_bus(&mut self, channel: &str, data: &Value) {
-        match channel {
-            "spidair:jobs" => self.jobs_running = running(data),
-            "spidair:swarm-count" => self.subagents_running = running(data),
-            "spidair:usage-wait" => self.usage_waiting = js_truthy(data.get("waiting").unwrap_or(&Value::Null)),
-            _ => {}
-        }
     }
 
     /// One watchdog look (the timer callback `runWatch(ctxRef)`). HOST-READ: nothing arms a timer in spidair-ext, so the
@@ -597,8 +598,6 @@ impl PortedExt {
         self.publish_away();
         self.ctx_ref = true;
         self.wd = Watchdog::default();
-        // HOST-READ: `watchCwd = ctx.cwd`. Without it, the git heads are read only for `watchRepos`.
-        self.watch_cwd = None;
         let snap = self.snapshot(cx);
         let at = self.now();
         observe(&mut self.wd, &snap, at);
@@ -701,9 +700,9 @@ impl PortedExt {
             return Value::Null;
         }
         let tool = event.payload.get("toolName").and_then(Value::as_str);
-        if !tool.is_some_and(|t| ASK_TOOLS.contains(&t)) {
+        let Some(reason) = tool.and_then(refusal) else {
             return Value::Null;
-        }
+        };
         let input = event
             .payload
             .get("input")
@@ -723,7 +722,22 @@ impl PortedExt {
                 text: format!("the agent wanted to ask {q}: blocked, it decided itself"),
             });
         }
-        json!({ "block": true, "reason": ASK_REASON })
+        json!({ "block": true, "reason": reason })
+    }
+
+    /// Why a run that settles now is let go without a word: something that runs will wake the agent. A command in the background
+    /// may never end (a server), so with nothing else running the agent is asked once per state of the list, and held after that.
+    fn held(&self) -> Option<String> {
+        let jobs = self.running_jobs.len();
+        let ends_by_itself = self.running_jobs.iter().any(|job| job.tool != OPEN_ENDED_TOOL);
+        let asked = self.st.as_ref().and_then(|st| st.engine.stall().fingerprint());
+        if ends_by_itself || (jobs > 0 && asked == Some(todo_fingerprint(&self.todo).as_str())) {
+            return Some(format!(
+                "held: {jobs} background job(s) still running; their results wake the agent"
+            ));
+        }
+        self.usage_waiting
+            .then(|| "held: the provider's usage limit; the work resumes when it resets".to_owned())
     }
 
     /// `pi.on("agent_settled")`: the run is about to end; keep it going while planned work can still move.
@@ -732,18 +746,8 @@ impl PortedExt {
             return Value::Null;
         }
         let at = self.now();
-        let (jobs, subagents) = (self.jobs_running, self.subagents_running);
-        let held = if jobs > 0.0 || subagents > 0.0 {
-            Some(format!(
-                "held: {} job(s), {} subagent(s) still running; their results wake the agent",
-                js_num(jobs),
-                js_num(subagents)
-            ))
-        } else if self.usage_waiting {
-            Some("held: the provider's usage limit; the work resumes when it resets".to_string())
-        } else {
-            None
-        };
+        Self::read_todo(cx);
+        let held = self.held();
         if let Some(text) = held {
             if let Some(st) = self.st.as_mut() {
                 st.events.push(AwayEvent {
@@ -754,10 +758,10 @@ impl PortedExt {
             }
             return Value::Null;
         }
-        Self::read_todo(cx);
         let aborted = js_truthy(event.payload.get("aborted").unwrap_or(&Value::Null));
         let Some(st) = self.st.as_mut() else { return Value::Null };
         if let Some(next) = on_settled(st, &self.todo, at, aborted) {
+            let next = with_waiting_jobs(next, &self.job_lines());
             self.send_prompt(cx, next, true);
         }
         Value::Null
@@ -961,8 +965,16 @@ impl Extension for PortedExt {
         PortedExt::restore_carried(self, state);
     }
 
+    fn set_session(&mut self, session: &Value) {
+        self.watch_cwd = session.get("cwd").and_then(Value::as_str).map(str::to_owned);
+    }
+
     fn set_running_jobs(&mut self, jobs: &[RunningJob]) {
         self.running_jobs = jobs.to_vec();
+    }
+
+    fn set_usage_waiting(&mut self, waiting: bool) {
+        self.usage_waiting = waiting;
     }
 
     fn note(&mut self, kind: &str, text: &str, cx: &mut Cx<'_>) {

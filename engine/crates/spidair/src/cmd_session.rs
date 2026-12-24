@@ -21,18 +21,35 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::compact_host::{SharedSession, lock};
+use crate::older_history::SessionHistory;
 
 /// Messages of a resumed session sent to the screen per request: enough to fill a screen several times over, so the UI
 /// thread draws between two of them rather than after the whole file.
 const HISTORY_CHUNK: usize = 64;
 
-/// Sends the conversation of the session in `shared` to the screen, so it is shown first (see [`replay`]).
+/// A resume shows at least this many entries, even right after a compaction that kept nothing.
+const SHOWN_MIN: usize = 64;
+
+/// Sends the conversation of the session in `shared` to the screen, so it is shown first (see [`replay`]): from the
+/// context's start on. What came before stays in the file; the screen gets a reader of it ([`SessionHistory`]) and reads it
+/// when the view scrolls up to it or searches, so a long session does not hold its history in memory.
 pub(crate) fn replay_session(shared: &SharedSession, ui: &UnboundedSender<UiRequest>) {
-    let (branch, from) = {
+    let (branch, from, older, todo) = {
         let session = lock(shared);
-        (session.path_reader(), session.context_start())
+        let shown = session.shown_from(SHOWN_MIN);
+        let older = (shown > 0).then(|| SessionHistory::new(session.older_entries(shown)));
+        // The todo list is restored from the history shown; its last result may be in the part that is not.
+        let todo = older.is_some().then(|| crate::todo::session_state(&session));
+        let from = session.context_start().saturating_sub(shown);
+        (session.path_reader_from(shown), from, older, todo)
     };
     replay(branch, from, ui);
+    if let Some(older) = older {
+        ui.send(UiRequest::OlderHistory(Box::new(older))).ok();
+    }
+    if let Some(state) = todo.filter(|state| !state.items.is_empty()) {
+        ui.send(UiRequest::SetTodo(Box::new(state))).ok();
+    }
 }
 
 /// Sends the conversation of a resumed session to the screen, so it is shown first.
@@ -64,8 +81,9 @@ pub(crate) fn replay(branch: impl IntoIterator<Item = Entry>, from: usize, ui: &
 }
 
 /// What a resume keeps of a tool result that is no longer in the model's context: a text line with the bytes of text left
-/// out, and no details. The todo result is kept whole: a resume restores the todo list from its details.
-fn omit_output(message: &mut Message) {
+/// out and where they are (a search does not find them), and no details. The todo result is kept whole: a resume restores
+/// the todo list from its details.
+pub(crate) fn omit_output(message: &mut Message) {
     let Message::ToolResult(result) = message else {
         return;
     };
@@ -81,10 +99,8 @@ fn omit_output(message: &mut Message) {
         })
         .sum();
     result.content = vec![ContentBlock::Text(TextContent {
-        text: format!(
-            "{} output of {bytes} bytes not kept: it is before the session's last compaction",
-            result.tool_name
-        ),
+        // Short enough for one row of a call's box in a 60 column terminal.
+        text: format!("output not loaded: {bytes} bytes in the session file"),
         ..TextContent::default()
     })];
     result.details = None;
@@ -149,7 +165,11 @@ pub(crate) fn fork(
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Message(m) => match &m.message {
-                    Message::User(u) => Some((m.parent_id.clone(), u.content.text())),
+                    // Without the voice note: it is no part of what is forked from.
+                    Message::User(u) => Some((
+                        m.parent_id.clone(),
+                        spidair_types::without_voice_note(&u.content.text()).to_owned(),
+                    )),
                     _ => None,
                 },
                 _ => None,
@@ -204,7 +224,8 @@ pub(crate) fn clone_session(
 
 /// The path to `leaf` written into a new file next to the session's.
 fn branch_file(shared: &SharedSession, leaf: Option<&str>) -> Result<Session> {
-    let session = lock(shared);
+    let mut session = lock(shared);
+    session.save_unsaved()?;
     let dir = session.path().parent().unwrap_or_else(|| Path::new("."));
     session.branch_to_new_file(dir, leaf)
 }
@@ -419,7 +440,16 @@ mod tests {
     use spidair_session::Session;
     use spidair_types::{AssistantMessage, Message, StopReason, ToolCall, ToolResultMessage, UserMessage};
     use std::sync::Arc;
+    use std::time::Instant;
     use tokio::sync::mpsc::unbounded_channel;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Cell;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use spidair_tui::app::App;
+    use spidair_tui::theme::Theme;
+    use spidair_tui::transcript::OlderHistory;
 
     fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> Vec<(String, Level)> {
         let mut out = Vec::new();
@@ -748,8 +778,8 @@ mod tests {
         );
     }
 
-    /// The screen holds the output of the rounds the model still sees, and a line for each round before them: a
-    /// compacted 30 MB session holds 3 MB of tool output, not 30 MB.
+    /// The screen holds the output of the rounds the model still sees, and a line for each round before them that it
+    /// reads from the store: a compacted 30 MB session holds 3 MB of tool output, not 30 MB.
     #[test]
     fn the_output_of_a_compacted_session_is_not_held_by_the_screen() {
         let dir = tempfile::tempdir().unwrap();
@@ -757,19 +787,205 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         replay_session(&shared, &tx);
         drop(tx);
-        let texts = replayed_results(&mut rx);
+        let (shown, older) = resumed(&mut rx);
+        let texts: Vec<String> = [older, shown].concat().into_iter().flat_map(result_texts).collect();
         let kept: Vec<&String> = texts.iter().filter(|t| t.starts_with("round ")).collect();
-        let omitted = texts.iter().filter(|t| t.starts_with("bash output of ")).count();
+        let omitted = texts.iter().filter(|t| t.starts_with("output not loaded: ")).count();
         let held: usize = kept.iter().map(|t| t.len()).sum();
         assert_eq!(kept.len(), ROUNDS - 270, "the rounds of the context, in full");
         assert_eq!(held, (ROUNDS - 270) * round_output(0).len(), "bytes held on the screen");
         assert_eq!(omitted, 270, "one line for each round before the context");
         assert_eq!(*kept.last().unwrap(), &round_output(ROUNDS - 1));
-        assert!(texts.iter().any(|t| t
-            == &format!(
-                "bash output of {} bytes not kept: it is before the session's last compaction",
-                round_output(0).len()
-            )));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == &format!("output not loaded: {} bytes in the session file", round_output(0).len()))
+        );
+    }
+
+    /// Every event of a stored history, oldest first.
+    fn read_all(mut store: Box<dyn OlderHistory>) -> Vec<AgentEvent> {
+        let mut all = Vec::new();
+        let mut end = store.end();
+        while end > 0 {
+            let piece = store.read_before(end);
+            assert_eq!(piece.missing, 0);
+            all.splice(0..0, piece.events);
+            end = piece.start;
+        }
+        all
+    }
+
+    /// What a resume sends the screen: the events shown at once, and every event of the stored history, oldest first.
+    fn resumed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (Vec<AgentEvent>, Vec<AgentEvent>) {
+        let mut shown = Vec::new();
+        let mut older = Vec::new();
+        while let Ok(req) = rx.try_recv() {
+            match req {
+                UiRequest::AppendHistory(events) => shown.extend(events),
+                UiRequest::OlderHistory(store) => older = read_all(store),
+                _ => {}
+            }
+        }
+        (shown, older)
+    }
+
+    /// A resume parses the context and not the history before it: what it reads does not grow with the file. The rest is
+    /// there for the screen to read, and the two together are the events the whole branch gives, in order.
+    #[test]
+    fn a_resume_reads_from_the_context_and_the_stored_history_holds_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let file = std::fs::metadata(lock(&shared).path()).unwrap().len();
+        let (tx, mut rx) = unbounded_channel();
+        let (read, ()) = bytes_read(|| replay_session(&shared, &tx));
+        // 30 of the 300 rounds are in the context, and the shown part reaches back to an answer before them.
+        assert!(read < file / 8, "{read} of {file} bytes read by the resume");
+        let (shown, older) = resumed(&mut rx);
+        assert!(!older.is_empty(), "the history before the context is stored");
+        let (tx, mut rx) = unbounded_channel();
+        let branch = lock(&shared).path_reader();
+        let from = lock(&shared).context_start();
+        replay(branch, from, &tx);
+        let (whole, _) = resumed(&mut rx);
+        // Not `assert_eq`: a failure would print 30 MB twice.
+        assert!([older, shown].concat() == whole, "the two parts are the whole history");
+    }
+
+    /// The todo list comes back though its last result is before the last compaction, where the screen loads nothing.
+    #[test]
+    fn a_resume_restores_the_todo_list_from_before_the_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), 0, None);
+        let state = serde_json::json!({"items": [{"id": 1, "text": "ship it", "status": "pending"}], "nextId": 2});
+        lock(&shared)
+            .append_message(Message::ToolResult(ToolResultMessage {
+                tool_call_id: "todo-1".into(),
+                tool_name: spidair_todo::TOOL_NAME.into(),
+                details: Some(serde_json::json!({"action": "set", "state": state})),
+                ..Default::default()
+            }))
+            .unwrap();
+        for n in 0..100 {
+            let mut session = lock(&shared);
+            session
+                .append_message(Message::User(UserMessage::new(format!("prompt {n}"))))
+                .unwrap();
+            session
+                .append_message(Message::Assistant(AssistantMessage::default()))
+                .unwrap();
+        }
+        lock(&shared)
+            .append_compaction(spidair_session::NewCompaction {
+                summary: "nothing kept".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        replay_session(&shared, &tx);
+        let todo = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|req| match req {
+            UiRequest::SetTodo(state) => Some(state),
+            _ => None,
+        });
+        assert_eq!(todo.expect("the list is sent").items[0].text, "ship it");
+    }
+
+    /// The bytes of session files this thread reads while `f` runs.
+    fn bytes_read<T>(f: impl FnOnce() -> T) -> (u64, T) {
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&read);
+        let result =
+            spidair_session::with_load_progress(std::rc::Rc::new(move |bytes| counter.set(counter.get() + bytes)), f);
+        (read.get(), result)
+    }
+
+    /// The app a resume of `shared` gives, drawn once at 100x30.
+    fn resumed_app(shared: &SharedSession) -> App {
+        let (tx, mut rx) = unbounded_channel();
+        replay_session(shared, &tx);
+        let mut app = App::new(Theme::default());
+        while let Ok(req) = rx.try_recv() {
+            app.handle_ui(req, Instant::now());
+        }
+        screen(&mut app);
+        app
+    }
+
+    /// The app's screen at 100x30.
+    fn screen(app: &mut App) -> String {
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let cells = term.backend().buffer().content().iter();
+        cells.map(Cell::symbol).collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_terminal(Event::Key(KeyEvent::new(code, modifiers)), Instant::now());
+    }
+
+    /// Paging up on a resumed session goes past the last compaction to the first entry of the file.
+    #[test]
+    fn scrolling_a_resumed_session_up_goes_past_the_compaction_to_the_first_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let file = std::fs::metadata(lock(&shared).path()).unwrap().len();
+        let (read, mut app) = bytes_read(|| resumed_app(&shared));
+        assert!(read < file / 8, "{read} of {file} bytes read by the resume");
+        assert!(!screen(&mut app).contains("prompt 0 "));
+        let (read, found) = bytes_read(|| {
+            (0..2000).any(|_| {
+                press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+                screen(&mut app).contains("prompt 0 ")
+            })
+        });
+        assert!(found, "paging up never reached the first entry:\n{}", screen(&mut app));
+        assert!(
+            read > file / 2,
+            "the history was read on the way up: {read} of {file} bytes"
+        );
+    }
+
+    /// A search finds a prompt that only the stored history holds.
+    #[test]
+    fn a_search_on_a_resumed_session_finds_an_entry_before_the_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let file = std::fs::metadata(lock(&shared).path()).unwrap().len();
+        let (read, mut app) = bytes_read(|| resumed_app(&shared));
+        assert!(read < file / 8, "{read} of {file} bytes read by the resume");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        for c in "prompt 7".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        // The history is read from the file after a frame has said so.
+        let shown = screen(&mut app);
+        assert!(shown.contains("reading history"), "{shown}");
+        let (read, ()) = bytes_read(|| app.tick(Instant::now()));
+        assert!(read > file / 2, "the search read the history: {read} of {file} bytes");
+        // "prompt 7" and "prompt 70" to "prompt 79": the first is the oldest, before the compaction.
+        let shown = screen(&mut app);
+        assert!(shown.contains("prompt 7 "), "{shown}");
+        assert!(shown.contains("1/11"), "{shown}");
+    }
+
+    /// The session file is replaced or cut after the resume: scrolling up says that the older history cannot be read, once,
+    /// and what the resume loaded stays.
+    #[test]
+    fn a_session_file_replaced_after_the_resume_is_told_when_scrolling_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = session_of(dir.path(), ROUNDS, Some((280, 270)));
+        let mut app = resumed_app(&shared);
+        let path = lock(&shared).path().to_owned();
+        let older = lock(&shared).shown_from(SHOWN_MIN);
+        drop(shared);
+        std::fs::write(&path, "another file\n").unwrap();
+        let told = format!("{older} older entries could not be read from the session file");
+        let found = (0..2000).any(|_| {
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            screen(&mut app).contains(&told)
+        });
+        assert!(found, "paging up never said it:\n{}", screen(&mut app));
+        assert_eq!(screen(&mut app).matches("could not be read").count(), 1);
     }
 
     /// A session without a compaction keeps every output in full, as a short session always did.

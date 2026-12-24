@@ -20,7 +20,7 @@ impl Provider for Generative {
         let model = req.model.clone();
         let body = match wire::request_body(&req, &model) {
             Ok(b) => b,
-            Err(e) => return crate::http::start::<super::Chunks>(&self.client, Err(e), model, cancel),
+            Err(e) => return crate::http::start::<super::Chunks>(&self.client, Err(e), model, None, cancel),
         };
         let (secret, bearer) = self.auth.parts();
         let (name, value) = if bearer {
@@ -40,6 +40,7 @@ impl Provider for Generative {
             body: &body,
             unwrap: unwrapped,
             fallback_url: None,
+            longest_wait: req.longest_wait,
         };
         stream_gemini(&self.client, &call, req.model.clone(), cancel)
     }

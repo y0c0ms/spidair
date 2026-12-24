@@ -5,7 +5,7 @@
 //!
 //! Results and notices name the server and its tools; tokens, codes and the redirect never appear.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::mcp_auth::Interrupt;
@@ -73,7 +73,8 @@ impl McpLoginTool {
             .collect()
     }
 
-    async fn run(&self, server: &str, ctx: &ToolContext) -> std::result::Result<String, String> {
+    /// Signs in to `server`: what the model reads, and the names of the server's tools, which are loaded now.
+    async fn run(&self, server: &str, ctx: &ToolContext) -> std::result::Result<(String, Vec<String>), String> {
         let Some(bundle) = self.bundles.iter().find(|b| b.name() == server) else {
             return Err(format!(
                 "no MCP server named {server} in mcp.json; the ones that can sign in: {}",
@@ -83,51 +84,28 @@ impl McpLoginTool {
         if !matches!(bundle.server().spec(), ServerSpec::Http { .. }) {
             return Err(format!("{server} is a local (stdio) MCP server: it has no sign-in"));
         }
+        if !bundle.server().enabled() {
+            return Err(format!("{server} is disabled: the user turns it on in /mcp"));
+        }
         if !self.confirm(server).await {
             return Err(format!("The user did not sign in to {server} (declined)."));
         }
-        let ui = self.ui.clone();
-        let name = server.to_owned();
         // The running call's label while the operator finishes in the browser.
         ctx.updates.send(ToolOutput::text(WAITING_TEXT));
         let interrupt = Interrupt {
             cancel: ctx.cancel.clone(),
             input: ctx.updates.input_pending(),
         };
-        let signed = crate::mcp_auth::sign_in(
-            &self.agent_dir,
-            server,
-            move |url| {
-                crate::oauth::open_browser(url);
-                let text = format!("Sign in to {name} in your browser. If it did not open: {url}");
-                ui.send(UiRequest::Notify {
-                    text,
-                    level: Level::Info,
-                })
-                .ok();
-            },
-            interrupt,
-        )
-        .await?;
-        self.ui
-            .send(UiRequest::Notify {
-                text: format!("Signed in to {server}."),
-                level: Level::Info,
-            })
-            .ok();
-        let tools = bundle
-            .load(true)
-            .await
-            .map_err(|e| format!("{signed}, but its tools could not be listed: {e}"))?;
+        let (signed, tools) = sign_in_and_load(&self.agent_dir, bundle, &self.ui, interrupt).await?;
         let names: Vec<String> = tools.iter().map(|t| t.definition().name).collect();
         if let Some(registry) = self.registry.get() {
-            registry.add_bundle(Bundle::new(server, &[], tools));
-            registry.restore(&[server]);
+            load_tools(registry, server, tools, &names);
         }
-        Ok(format!(
+        let text = format!(
             "{signed}. Its tools are loaded in this session: {}.",
             list_or_none(&names)
-        ))
+        );
+        Ok((text, names))
     }
 
     /// Asks the user; no answer (the UI is gone) is a no.
@@ -142,11 +120,58 @@ impl McpLoginTool {
     }
 }
 
+/// Loads the tools `names` of `server` into the session. By name: some can be known already (the `mcp` bundle has the ones of an
+/// expired sign-in), and the server can have the name of another bundle, so its own is named as its tools are.
+fn load_tools(registry: &Registry, server: &str, tools: Vec<Arc<dyn Tool>>, names: &[String]) {
+    registry.add_bundle(Bundle::new(format!("mcp__{server}"), &[], tools));
+    registry.restore(&names.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 fn list_or_none(names: &[impl AsRef<str>]) -> String {
     if names.is_empty() {
         return "none".into();
     }
     names.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(", ")
+}
+
+/// Signs the user in to the OAuth server `bundle` in the browser (the URL is also shown), stores the token, then lists
+/// the server's tools. Returns the sign-in's line and the tools; the caller decides whether they join the session (the
+/// model's `mcp__spidair__login` tool adds them, `/mcp` does not). The model's tool and `/mcp`'s sign-in both run this.
+pub(crate) async fn sign_in_and_load(
+    agent_dir: &Path,
+    bundle: &McpBundle,
+    ui: &UnboundedSender<UiRequest>,
+    interrupt: Interrupt,
+) -> std::result::Result<(String, Vec<Arc<dyn Tool>>), String> {
+    let server = bundle.name();
+    let show_ui = ui.clone();
+    let name = server.to_owned();
+    let signed = crate::mcp_auth::sign_in(
+        agent_dir,
+        server,
+        move |url| {
+            crate::oauth::open_browser(url);
+            let text = format!("Sign in to {name} in your browser. If it did not open: {url}");
+            show_ui
+                .send(UiRequest::Notify {
+                    text,
+                    level: Level::Info,
+                })
+                .ok();
+        },
+        interrupt,
+    )
+    .await?;
+    ui.send(UiRequest::Notify {
+        text: format!("Signed in to {server}."),
+        level: Level::Info,
+    })
+    .ok();
+    let tools = bundle
+        .load(true)
+        .await
+        .map_err(|e| format!("{signed}, but its tools could not be listed: {e}"))?;
+    Ok((signed, tools))
 }
 
 impl Tool for McpLoginTool {
@@ -170,7 +195,9 @@ impl Tool for McpLoginTool {
             let out = match serde_json::from_value::<Args>(args) {
                 Err(e) => ToolOutput::error(format!("bad arguments: {e}")),
                 Ok(a) => match Box::pin(self.run(&a.server, &ctx)).await {
-                    Ok(text) => ToolOutput::text(text).with_details(json!({"server": a.server})),
+                    Ok((text, tools)) => {
+                        ToolOutput::text(text).with_details(json!({"server": a.server, "tools": tools}))
+                    }
                     Err(text) => ToolOutput::error(text),
                 },
             };
@@ -201,6 +228,37 @@ mod tests {
         let (ui, rx) = unbounded_channel();
         let tool = McpLoginTool::new(dir.path().to_path_buf(), bundles, ui, Arc::new(OnceLock::new()));
         (tool, rx, dir)
+    }
+
+    /// A tool of a server, by name.
+    struct Remote(&'static str);
+
+    impl Tool for Remote {
+        fn definition(&self) -> ToolDef {
+            ToolDef {
+                name: self.0.into(),
+                ..ToolDef::default()
+            }
+        }
+
+        fn execute(&self, _call_id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+            Box::pin(async { Ok(ToolOutcome::Done(ToolOutput::text(""))) })
+        }
+    }
+
+    /// The usual sign-in is for a server whose tools are known and answered "login required": it said that they are loaded, and
+    /// loaded none. A server named as a built-in bundle loaded that bundle.
+    #[test]
+    fn a_sign_in_loads_the_servers_tools_whether_they_are_known_or_not() {
+        let remote = |name| Arc::new(Remote(name)) as Arc<dyn Tool>;
+        let known = Bundle::new("mcp", &[], vec![remote("mcp__web__one"), remote("mcp__web__two")]);
+        let web = Bundle::new("web", &[], vec![remote("web_search")]);
+        let registry = Registry::new(Vec::new(), vec![known, web], None);
+        registry.restore(&["mcp__web__one"]);
+        let names = ["mcp__web__one", "mcp__web__two", "mcp__web__new"];
+        let tools = names.map(remote).to_vec();
+        load_tools(&registry, "web", tools, &names.map(str::to_owned));
+        assert_eq!(registry.loaded_tools(), names);
     }
 
     /// The context of a call in the tests: no cancel, no queued message, updates nobody reads.

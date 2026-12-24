@@ -531,6 +531,28 @@ fn progress_is_recorded_and_unread_until_seen() {
     assert!(s.mark_done(&p.id.clone()).is_err(), "progress is seen, not done");
 }
 
+#[test]
+fn a_milestone_a_subagent_run_reports_is_recorded_with_its_run() {
+    let (mut s, _) = fresh("inbox-run-progress");
+    let run = RunRef {
+        id: "run-1".to_owned(),
+        agent: "worker".to_owned(),
+    };
+    s.record_run_progress(
+        run.clone(),
+        "half of the files are done".to_owned(),
+        Some("files".to_owned()),
+    )
+    .unwrap();
+    let progress = s.inbox_items(Some(ItemKind::Progress)).unwrap();
+    let [InboxItem::Progress(p)] = progress.as_slice() else {
+        panic!("one milestone: {progress:?}")
+    };
+    assert_eq!(p.text, "half of the files are done");
+    assert_eq!((p.track.as_deref(), p.run.as_ref()), (Some("files"), Some(&run)));
+    assert_eq!(s.inbox_counts().unwrap().progress, 1, "unread until it is seen");
+}
+
 /// A question the guard could not put to the operator is an unanswered Question of the session's own agent, with no run.
 #[test]
 fn a_guard_question_in_away_mode_is_an_unanswered_question() {

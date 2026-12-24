@@ -1,8 +1,10 @@
 //! `mcp.json` reader: the server list and its transports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,6 +16,8 @@ use crate::McpError;
 pub struct McpConfig {
     /// Servers keyed by the name used in tool names (`mcp__<name>__<tool>`).
     pub servers: BTreeMap<String, ServerSpec>,
+    /// The servers whose entry says `"disabled": true`: they are listed, but no server starts and no tool is offered.
+    pub disabled: BTreeSet<String>,
 }
 
 /// How to reach one server.
@@ -40,7 +44,10 @@ pub enum ServerSpec {
 // Debug never prints env or header values (they may hold credentials); a URL shows without its query string.
 impl fmt::Debug for McpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("McpConfig").field("servers", &self.servers).finish()
+        f.debug_struct("McpConfig")
+            .field("servers", &self.servers)
+            .field("disabled", &self.disabled)
+            .finish()
     }
 }
 
@@ -82,6 +89,8 @@ struct RawEntry {
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default)]
+    disabled: bool,
 }
 
 impl TryFrom<RawEntry> for ServerSpec {
@@ -127,6 +136,7 @@ fn entry_error(name: &str, err: &serde_json::Error) -> McpError {
 impl McpConfig {
     /// Parses the text of an `mcp.json` file.
     pub fn parse(text: &str) -> Result<Self, McpError> {
+        let text = text.trim_start_matches('\u{feff}');
         let file: RawFile = serde_json::from_str(text).map_err(|e| McpError::Config(format!("invalid JSON: {e}")))?;
         let Some(servers) = file.servers else {
             return Ok(Self::default());
@@ -137,6 +147,9 @@ impl McpConfig {
         let mut config = Self::default();
         for (name, value) in entries {
             let raw: RawEntry = serde_json::from_value(value).map_err(|e| entry_error(&name, &e))?;
+            if raw.disabled {
+                config.disabled.insert(name.clone());
+            }
             let spec = ServerSpec::try_from(raw).map_err(|m| McpError::Config(format!("server {name}: {m}")))?;
             config.servers.insert(name, spec);
         }
@@ -151,6 +164,68 @@ impl McpConfig {
             Err(e) => Err(McpError::Config(format!("read {}: {e}", path.display()))),
         }
     }
+}
+
+/// Sets or clears the `"disabled": true` flag of server `name` in the `mcp.json` at `path`. Every other server is kept;
+/// clearing removes the flag. A byte order mark and CRLF line ends are written back as they were. Keys come out in
+/// sorted order (`serde_json`'s map), and numbers in `serde_json`'s form. Callers that write the file at once must
+/// serialise the calls (`McpHost` does).
+pub fn set_disabled(path: &Path, name: &str, disabled: bool) -> Result<(), McpError> {
+    let text = std::fs::read_to_string(path).map_err(|e| McpError::Config(format!("read {}: {e}", path.display())))?;
+    let bom = text.starts_with('\u{feff}');
+    let body = text.trim_start_matches('\u{feff}');
+    let mut root: Value = serde_json::from_str(body).map_err(|e| McpError::Config(format!("invalid JSON: {e}")))?;
+    let entry = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.get_mut(name))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| McpError::Config(format!("no server named {name} in {}", path.display())))?;
+    if disabled {
+        entry.insert("disabled".into(), Value::Bool(true));
+    } else {
+        entry.remove("disabled");
+    }
+    let mut out = serde_json::to_string_pretty(&root).map_err(|e| McpError::Config(e.to_string()))?;
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    if eol == "\r\n" {
+        out = out.replace('\n', eol);
+    }
+    out.push_str(eol);
+    if bom {
+        out.insert(0, '\u{feff}');
+    }
+    replace_file(path, out.as_bytes()).map_err(|e| McpError::Config(format!("write {}: {e}", path.display())))
+}
+
+/// Replaces the file at `path` with `bytes`, through a temp file beside it. The temp name is unique to this write (the
+/// process id and a counter), so two writers never share one. The temp file is created private on unix and then takes
+/// the old file's permissions, so a file that holds credentials keeps its mode. A failed write leaves the old file.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let mode = std::fs::metadata(path)?.permissions();
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = (|| {
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::set_permissions(&tmp, mode)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -249,11 +324,116 @@ mod tests {
     }
 
     #[test]
+    fn set_disabled_round_trips_and_keeps_other_servers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {"fs": {"command": "x", "env": {"T": "v"}}, "web": {"url": "https://h/mcp"}}}"#,
+        )
+        .expect("write");
+        super::set_disabled(&path, "fs", true).expect("disable");
+        let cfg = McpConfig::load(&path).expect("loads");
+        assert!(cfg.disabled.contains("fs") && !cfg.disabled.contains("web"));
+        assert_eq!(cfg.servers.len(), 2, "no server is lost");
+        super::set_disabled(&path, "fs", false).expect("enable");
+        let cfg = McpConfig::load(&path).expect("loads");
+        assert!(cfg.disabled.is_empty());
+        assert!(!std::fs::read_to_string(&path).expect("read").contains("disabled"));
+    }
+
+    #[test]
+    fn set_disabled_keeps_a_byte_order_mark_and_crlf_line_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\r\n  \"mcpServers\": {\"fs\": {\"command\": \"x\"}}\r\n}\r\n",
+        )
+        .expect("write");
+        super::set_disabled(&path, "fs", true).expect("disable");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.starts_with('\u{feff}'), "the BOM stays");
+        assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "every line end stays CRLF: {text:?}"
+        );
+        assert_eq!(McpConfig::load(&path).expect("loads").disabled.len(), 1);
+    }
+
+    #[test]
+    fn set_disabled_leaves_no_temp_file_beside_mcp_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, r#"{"mcpServers": {"fs": {"command": "x"}}}"#).expect("write");
+        super::set_disabled(&path, "fs", true).expect("disable");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["mcp.json"], "the temp file was renamed away");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_disabled_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {"fs": {"command": "x", "env": {"TOKEN": "v"}}}}"#,
+        )
+        .expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        super::set_disabled(&path, "fs", true).expect("disable");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a file that holds credentials stays private");
+    }
+
+    #[test]
+    fn set_disabled_refuses_a_server_the_file_does_not_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, r#"{"mcpServers": {"fs": {"command": "x"}}}"#).expect("write");
+        let err = super::set_disabled(&path, "nope", true).unwrap_err().to_string();
+        assert!(err.contains("no server named nope"), "{err}");
+    }
+
+    #[test]
     fn load_reads_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mcp.json");
         std::fs::write(&path, r#"{"mcpServers": {"fs": {"command": "x"}}}"#).expect("write");
         let cfg = McpConfig::load(&path).expect("loads");
         assert_eq!(cfg.servers.len(), 1);
+    }
+
+    /// The type and the entry contradict each other: guessing would start a command the user meant as a URL, or the reverse.
+    #[test]
+    fn a_type_that_contradicts_the_entry_is_refused() {
+        let error = |entry: &str| {
+            let text = format!(r#"{{"mcpServers": {{"s": {entry}}}}}"#);
+            McpConfig::parse(&text).unwrap_err().to_string()
+        };
+        let http = error(r#"{"type": "http", "command": "npx"}"#);
+        assert!(
+            http.ends_with("server s: type is http but the entry has command, not url"),
+            "{http}"
+        );
+        let stdio = error(r#"{"type": "stdio", "url": "https://h/mcp"}"#);
+        assert!(
+            stdio.ends_with("server s: type is stdio but the entry has url, not command"),
+            "{stdio}"
+        );
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mcp.json");
+        std::fs::create_dir(&path).expect("mkdir");
+        let err = McpConfig::load(&path).unwrap_err().to_string();
+        assert!(err.contains("mcp.json"), "{err}");
     }
 }
