@@ -1,0 +1,12 @@
+---
+source: crates/spidair-tui/tests/it/settings_page.rs
+expression: "text(&page.render(80, &Theme::default()))"
+---
+── Subagents ──
+  mode                       auto
+› parallel                   on
+── Panel ──
+  width                      60
+── Actions ──
+  Save these as defaults
+help of subagents.parallel
