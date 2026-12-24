@@ -1,0 +1,17 @@
+---
+source: crates/spidair-tui/tests/it/editor_render.rs
+expression: buf
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 12, height: 3 },
+    content: [
+        "────────────",
+        "!ls -la     ",
+        "────────────",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Indexed(6), bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 2, fg: Indexed(6), bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
