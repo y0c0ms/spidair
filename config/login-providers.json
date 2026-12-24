@@ -1,0 +1,14 @@
+{
+  "_about": "Base list for the /login panel, in display order. One entry per sign-in method. piProvider is a Pi built-in provider id (docs/providers.md). method: oauth (browser sign-in), api_key (key via Pi's login flow, env var also works), llama-swap (custom local server, detected and confirmed by the user), unsupported (shown, not sign-in-able). To add a provider, add an entry here.",
+  "providers": [
+    { "label": "Anthropic", "piProvider": "anthropic", "method": "oauth", "note": "subscription sign-in in the browser" },
+    { "label": "Anthropic API", "piProvider": "anthropic", "method": "api_key", "env": "ANTHROPIC_API_KEY", "note": "API key from the Anthropic console" },
+    { "label": "OpenAI", "piProvider": "openai", "method": "api_key", "env": "OPENAI_API_KEY", "note": "API key from the OpenAI platform" },
+    { "label": "OpenCode Go", "piProvider": "opencode-go", "method": "api_key", "env": "OPENCODE_API_KEY", "note": "OpenCode Zen and Go key" },
+    { "label": "llama-swap (local)", "piProvider": "llama-swap", "method": "llama-swap", "env": null, "note": "local llama-swap server on this machine or your network" },
+    { "label": "Gemini", "piProvider": "google", "method": "api_key", "env": "GEMINI_API_KEY", "note": "Google AI Studio key" },
+    { "label": "Devin", "piProvider": null, "method": "unsupported", "env": null, "note": "Devin's public API is a sessions API, not a chat-model endpoint, so Pi cannot use it as a model provider" },
+    { "label": "OmniRoute", "piProvider": "omniroute", "method": "api_key", "env": "OMNIROUTE_API_KEY", "note": "key for the OmniRoute gateway; its models are discovered from the gateway" },
+    { "label": "OpenRouter", "piProvider": "openrouter", "method": "api_key", "env": "OPENROUTER_API_KEY", "note": "OpenRouter key" }
+  ]
+}
