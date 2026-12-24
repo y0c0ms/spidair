@@ -1,0 +1,210 @@
+{
+  "name": "operator 200 cols",
+  "cols": 80,
+  "icons": "ascii",
+  "input": {
+    "model": "claude-opus-5-5",
+    "thinking": "medium",
+    "cwdLabel": "~/ops-folder12",
+    "git": {
+      "branch": "main",
+      "dirty": 7
+    },
+    "pulse": false,
+    "totals": {
+      "input": 10,
+      "output": 1200,
+      "cost": 245.223
+    },
+    "latest": {
+      "input": 0,
+      "cacheRead": 1200,
+      "cacheWrite": 0
+    },
+    "context": {
+      "tokens": 35000,
+      "window": 100000,
+      "percent": 35
+    },
+    "contextWarnPct": 70,
+    "lastRunMs": 17000,
+    "swarm": {
+      "total": 18,
+      "blocked": 0
+    },
+    "local": false,
+    "showTtft": false
+  },
+  "top": [
+    [
+      "+- ",
+      "border"
+    ],
+    [
+      "claude-opus-5-5",
+      "text"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "-",
+      "thinkingMedium"
+    ],
+    [
+      " medium",
+      "dim"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "/",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "~/ops-folder12",
+      "text"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "^",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "main",
+      "text"
+    ],
+    [
+      " ?7",
+      "warning"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "$245.223",
+      "text"
+    ],
+    [
+      " ---------+",
+      "border"
+    ]
+  ],
+  "bottom": [
+    [
+      "+- ",
+      "border"
+    ],
+    [
+      "% 35%",
+      "warning"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "swarm 18",
+      "accent"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "@",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "17s",
+      "text"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "^",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "10",
+      "text"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "v",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "1.2k",
+      "text"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      "~",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "100%",
+      "text"
+    ],
+    [
+      " | ",
+      "border"
+    ],
+    [
+      ">",
+      "muted"
+    ],
+    [
+      " ",
+      "text"
+    ],
+    [
+      "-",
+      "text"
+    ],
+    [
+      " --------------------+",
+      "border"
+    ]
+  ]
+}
