@@ -268,6 +268,153 @@ fn a_call_of_another_provider_gets_a_normalized_id() {
     assert_eq!(call, "toolu_abc");
     assert!(item.starts_with("fc_") && item.len() <= 64, "{item}");
     assert_eq!(normalize_call_id("call.9"), "call_9", "an id without an item part");
+    assert_eq!(
+        normalize_call_id("chatcmpl-tool_9f3"),
+        "chatcmpl-tool_9f3",
+        "letters, digits, dashes and underscores are kept"
+    );
+}
+
+#[test]
+fn a_turn_another_model_or_provider_made_gets_no_configuration_update() {
+    // The level such a turn records was never sent to this model: only the request's own update is there.
+    for (provider, api, model_id) in [
+        ("opencode-go", "openai-responses", "gpt-5.6-luna"),
+        ("openai", "openai-responses", "gpt-6-luna"),
+        ("opencode-go", "openai-completions", "gpt-6-luna"),
+    ] {
+        let mut answer = turn(model_id, Some("medium"), vec![ContentBlock::text("Ok.")]);
+        answer.provider = provider.into();
+        answer.api = api.into();
+        let input = input_of(&request(
+            opencode_luna(),
+            vec![
+                Message::User(UserMessage::new("one")),
+                Message::Assistant(answer),
+                Message::User(UserMessage::new("two")),
+            ],
+            spidair_types::ThinkingLevel::High,
+        ));
+        let updates: Vec<usize> = (0..input.len()).filter(|i| is_update(&input[*i])).collect();
+        assert_eq!(updates, [input.len() - 1], "{provider} {api} {model_id}: {input:?}");
+    }
+}
+
+/// The ids of the message items of a conversation whose second message is an answer with `texts`: each text and the id of
+/// its item (none when no signature was stored).
+fn message_ids(texts: &[(&str, Option<&str>)]) -> Vec<String> {
+    let content = texts
+        .iter()
+        .map(|(text, id)| {
+            ContentBlock::Text(TextContent {
+                text: (*text).into(),
+                text_signature: id.map(|id| json!({"v": 1, "id": id}).to_string()),
+            })
+        })
+        .collect();
+    let input = input_of(&request(
+        opencode_luna(),
+        vec![
+            Message::User(UserMessage::new("one")),
+            Message::Assistant(turn("gpt-6-luna", None, content)),
+            Message::User(UserMessage::new("two")),
+        ],
+        spidair_types::ThinkingLevel::Off,
+    ));
+    input
+        .iter()
+        .filter(|i| i["type"] == "message")
+        .map(|i| i["id"].as_str().expect("an id").to_owned())
+        .collect()
+}
+
+#[test]
+fn texts_without_an_item_id_get_ids_that_differ_within_the_turn() {
+    assert_eq!(
+        message_ids(&[("a", None), ("b", None), ("c", None)]),
+        ["msg_pi_1", "msg_pi_1_1", "msg_pi_1_2"]
+    );
+    assert_eq!(
+        message_ids(&[("a", Some("msg_7")), ("b", None)]),
+        ["msg_7", "msg_pi_1_1"]
+    );
+}
+
+#[test]
+fn an_item_id_longer_than_the_api_takes_is_replaced_by_a_short_one_of_its_own() {
+    let longest = format!("msg_{}", "a".repeat(60));
+    let (over, other) = (format!("{longest}a"), format!("{longest}b"));
+    let ids = message_ids(&[("a", Some(&longest)), ("b", Some(&over)), ("c", Some(&other))]);
+    assert_eq!(ids[0], longest, "64 characters are sent as they are");
+    for id in &ids[1..] {
+        assert!(id.starts_with("msg_") && id.len() <= 64, "{id}");
+    }
+    assert_ne!(ids[1], ids[2], "two items keep two ids");
+}
+
+#[test]
+fn the_instructions_are_a_developer_message_only_for_a_reasoning_model_that_takes_one() {
+    let role = |reasoning: bool, compat: Option<Value>| {
+        let mut model = opencode_luna();
+        model.reasoning = reasoning;
+        model.compat = compat;
+        let (body, _) = body_of(
+            &request(model, fixture_history(), spidair_types::ThinkingLevel::Off),
+            &api_key("sk-test"),
+        );
+        body["input"][0]["role"].as_str().expect("a role").to_owned()
+    };
+    assert_eq!(role(true, None), "developer");
+    assert_eq!(role(true, Some(json!({"supportsDeveloperRole": false}))), "system");
+    assert_eq!(role(false, None), "system");
+}
+
+#[test]
+fn a_level_is_sent_under_the_name_the_model_gives_it() {
+    let mut model = opencode_luna();
+    model.thinking_level_map = Some(BTreeMap::from([("high".to_owned(), Some("xhigh".to_owned()))]));
+    let at_high = |model: &Model| {
+        let req = request(model.clone(), fixture_history(), spidair_types::ThinkingLevel::High);
+        body_of(&req, &api_key("sk-test")).0
+    };
+    let with_updates = at_high(&model);
+    assert_eq!(
+        with_updates["input"].as_array().and_then(|i| i.last()),
+        Some(&json!({"type": "configuration_update", "reasoning": {"effort": "xhigh"}}))
+    );
+    model.compat = None;
+    assert_eq!(at_high(&model)["reasoning"]["effort"], "xhigh");
+}
+
+#[test]
+fn only_xai_is_asked_for_the_encrypted_reasoning_with_thinking_off() {
+    let include = |provider: &str| {
+        let model = luna(provider, "https://example.test/v1");
+        let req = request(model, fixture_history(), spidair_types::ThinkingLevel::Off);
+        body_of(&req, &api_key("sk-test")).0.get("include").cloned()
+    };
+    assert_eq!(include("xai"), Some(json!(["reasoning.encrypted_content"])));
+    assert_eq!(include("opencode-go"), None);
+}
+
+#[test]
+fn opencode_is_known_by_its_name_or_by_its_address() {
+    for (provider, base_url) in [
+        ("opencode", "http://localhost:4000/v1"),
+        ("my-zen", "https://opencode.ai/zen/v1"),
+    ] {
+        let req = request(
+            luna(provider, base_url),
+            fixture_history(),
+            spidair_types::ThinkingLevel::Off,
+        );
+        let (_, http) = body_of(&req, &api_key("sk-test"));
+        assert_eq!(
+            http.headers.get("x-opencode-session").and_then(|v| v.to_str().ok()),
+            Some("sess-1"),
+            "{provider} at {base_url}: the router refuses a request without the session"
+        );
+    }
 }
 
 #[test]

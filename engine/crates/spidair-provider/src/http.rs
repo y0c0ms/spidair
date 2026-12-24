@@ -1216,7 +1216,7 @@ mod stall_tests {
 
     /// A local server that answers each request with an SSE head, then `events` `gap` apart, then keeps the socket open
     /// for `hold` (a stall) before it closes. Returns the request URL.
-    async fn sse_server(events: Vec<&'static str>, gap: Duration, hold: Duration) -> String {
+    pub(super) async fn sse_server(events: Vec<&'static str>, gap: Duration, hold: Duration) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
         tokio::spawn(async move {
@@ -1697,6 +1697,7 @@ mod retry_tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
+    use super::stall_tests::sse_server;
     use super::{HttpRequest, StreamLimits, run};
     use crate::anthropic::Stream as AnthropicStream;
 
@@ -1784,6 +1785,25 @@ mod retry_tests {
             count.load(Ordering::SeqCst),
             2,
             "the overloaded request is sent exactly twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_longer_than_the_idle_limit_goes_on_while_its_text_arrives() {
+        // Two seconds of text, 100 ms apart, under limits of one second.
+        let mut events = vec![MESSAGE_START, TEXT_START];
+        events.extend([HALF_TEXT; 20]);
+        events.push(WHOLE_ANSWER);
+        let url = sse_server(events, Duration::from_millis(100), Duration::ZERO).await;
+        let one_second = StreamLimits {
+            idle: Duration::from_secs(1),
+            ..limits(Duration::from_secs(1), false)
+        };
+        let events = run_anthropic(url, one_second).await;
+        assert!(
+            matches!(events.last(), Some(AssistantEvent::Done { message, .. }) if message.text().ends_with("halfFour.")),
+            "{:?}",
+            events.last()
         );
     }
 

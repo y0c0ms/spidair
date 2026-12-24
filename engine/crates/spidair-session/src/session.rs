@@ -1564,16 +1564,16 @@ fn create_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `fs::hard_link`, refused when the test seam says so (see `LINKS_REFUSED`).
 fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if LINKS_REFUSED.with(std::cell::Cell::get) {
-        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    if let Some(kind) = LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(kind.into());
     }
     fs::hard_link(from, to)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// When set, [`hard_link`] fails as a file system without hard links does (the seam of the fallback test).
-    static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, [`hard_link`] fails with this kind: `Unsupported` is what a file system without hard links says.
+    static LINKS_REFUSED: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
 /// Opens the session file for an append: read and append, so the handle that holds the lock can also read the file's
@@ -2989,9 +2989,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let mut session = Session::create_at(&path, dir.path()).unwrap();
-        LINKS_REFUSED.with(|refused| refused.set(true));
+        LINKS_REFUSED.set(Some(std::io::ErrorKind::Unsupported));
         let written = session.append_message(Message::User(UserMessage::new("first")));
-        LINKS_REFUSED.with(|refused| refused.set(false));
+        LINKS_REFUSED.set(None);
         written.unwrap();
         assert!(!session.is_detached());
         assert_eq!(
@@ -3000,6 +3000,42 @@ mod tests {
             "the file holds the first message"
         );
         assert!(!dir.path().join("session.jsonl.tmp").exists(), "no temp file is left");
+    }
+
+    /// The file is made under its name only where links cannot be made at all: after any other failure a write in place could
+    /// leave a torn session under the name.
+    #[test]
+    fn a_first_write_whose_link_fails_on_a_full_disk_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        LINKS_REFUSED.set(Some(std::io::ErrorKind::StorageFull));
+        let written = write_new_file(&path, b"{}\n");
+        LINKS_REFUSED.set(None);
+        assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "no file and no temp file");
+    }
+
+    /// `--session notes.jsonl` names a file in the current directory without a folder part. The current directory belongs to
+    /// the whole process, so the write runs in a child process that starts there.
+    #[test]
+    fn a_session_named_without_a_folder_is_written_in_the_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "session::tests::bare_name_child"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(saved_texts(&dir.path().join("notes.jsonl")), ["hello"]);
+    }
+
+    #[test]
+    #[ignore = "run by a_session_named_without_a_folder_is_written_in_the_current_directory"]
+    fn bare_name_child() {
+        let mut session = Session::create_at(Path::new("notes.jsonl"), Path::new(".")).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("hello")))
+            .unwrap();
     }
 
     // Unix only: a replace over the name is refused by Windows while this session holds the file's identity open.
@@ -3222,6 +3258,14 @@ mod tests {
             "the check reads the tail only: {read} bytes of a {} byte file",
             fs::metadata(&path).unwrap().len()
         );
+        assert!(read > 2_000, "the last entries (1.1 KB each) are read: {read} bytes");
+        assert_eq!(check_opens(&path).unwrap().id, "large");
+    }
+
+    #[test]
+    fn the_open_check_passes_a_session_shorter_than_its_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 3_000);
         assert_eq!(check_opens(&path).unwrap().id, "large");
     }
 

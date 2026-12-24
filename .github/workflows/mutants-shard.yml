@@ -31,12 +31,13 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
+  CARGO_PROFILE_DEV_DEBUG: "0"   # as ci.yml: each mutant is a build and a link, both faster without debug info
 
 jobs:
   shard:
     name: "mutants ${{ inputs.crate }} ${{ inputs.shard }}/${{ inputs.shards }} (attempt ${{ inputs.attempt }})"
     runs-on: ubuntu-24.04
-    # A shard sized to ~200 mutants finishes in 10-25 min; 60 min leaves room for a slow runner, not for a hang.
+    # A shard of 100 mutants finishes in 15-35 min; 60 min leaves room for a slow runner, not for a hang.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -70,6 +71,10 @@ jobs:
         with:
           workspaces: engine
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # As ci.yml: start_hang_pty mounts a dead network share in a user namespace, which Ubuntu 24.04 refuses to programs without an
+      # AppArmor profile.
+      - name: allow user namespaces (the dead share of start_hang_pty)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # In place: each mutant is written into this checkout and taken back (tools/mutants.py says why).
       # The step is bounded (45 min) so a shard that hangs on one mutant ends with the output it has: the upload and the
       # status below still run. A hang in a test whose child process keeps the output pipe open is the likely cause (the

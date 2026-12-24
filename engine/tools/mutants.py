@@ -224,6 +224,13 @@ def stale_exclusions(entries, mutants):
     return problems
 
 
+def not_counted(names, engine=ENGINE, config=CONFIG):
+    """The names that an exclusion hides or that Linux does not build. cargo mutants 27.1 tests a mutant of the kind `delete field ...` whatever
+    its --exclude-re and exclude_re say, so the results are filtered by the same rules once more."""
+    patterns = [re.compile(pattern) for pattern, _ in exclusions(pathlib.Path(config).read_text())]
+    return {name for name in names if any(p.search(name) for p in patterns)} | set(split_unbuilt(names, engine)[1])
+
+
 # ---- plan
 
 def matrix_of(counts, per_shard):
@@ -240,7 +247,7 @@ def plan():
     baselines = load_baselines()
     changed = os.environ.get("CHANGED") == "true"
     regex = os.environ.get("REGEX", "")
-    per_shard = int(os.environ.get("PER_SHARD") or 200)
+    per_shard = int(os.environ.get("PER_SHARD") or 100)
     crates = os.environ.get("CRATES", "").split() or sorted(baselines)
     if not all(re.fullmatch(r"[a-z0-9-]+", c) for c in crates):
         sys.exit("crates: package names, space-separated")
@@ -359,21 +366,24 @@ def score(counts):
     return round(100 * counts["CaughtMutant"] / decided, 1) if decided else None
 
 
-def summarize(planned, root, run_id=""):
-    """(summary lines, scores, missed.txt lines) of the shards under `root`."""
+def summarize(planned, root, run_id="", hidden=lambda names: set()):
+    """(summary lines, scores, missed.txt lines) of the shards under `root`. `hidden` names the mutants that do not count."""
     best = best_attempts(root)
     totals, per_file = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
     missed = collections.defaultdict(list)
+    outcomes = []
     for (_, _), (_, _, directory) in sorted(best.items()):
         for entry in json.loads((directory / "mutants.out" / "outcomes.json").read_text())["outcomes"]:
-            scenario = entry["scenario"]
-            if not isinstance(scenario, dict) or "Mutant" not in scenario:
-                continue  # the baseline
-            mutant, outcome = scenario["Mutant"], entry["summary"]
-            totals[mutant["package"]][outcome] += 1
-            per_file[(mutant["package"], mutant["file"])][outcome] += 1
-            if outcome == "MissedMutant":
-                missed[(mutant["package"], mutant["file"])].append(mutant["name"])
+            if isinstance(entry["scenario"], dict) and "Mutant" in entry["scenario"]:   # else the baseline
+                outcomes.append((entry["scenario"]["Mutant"], entry["summary"]))
+    skipped = hidden([mutant["name"] for mutant, _ in outcomes])
+    for mutant, outcome in outcomes:
+        if mutant["name"] in skipped:
+            continue
+        totals[mutant["package"]][outcome] += 1
+        per_file[(mutant["package"], mutant["file"])][outcome] += 1
+        if outcome == "MissedMutant":
+            missed[(mutant["package"], mutant["file"])].append(mutant["name"])
     unfinished = [s for s in planned if not best.get((s["crate"], s["shard"]), (False,))[0]]
 
     def row(counts):
@@ -409,7 +419,7 @@ def summary():
     out = pathlib.Path(os.environ["SUMMARY_DIR"])
     out.mkdir(parents=True, exist_ok=True)
     planned = json.loads(os.environ["PLANNED"])["include"]
-    lines, scores, missed = summarize(planned, os.environ["SHARDS_DIR"], os.environ.get("RUN_ID", ""))
+    lines, scores, missed = summarize(planned, os.environ["SHARDS_DIR"], os.environ.get("RUN_ID", ""), not_counted)
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     (out / "scores.json").write_text(json.dumps(scores, indent=2) + "\n")
     (out / "missed.txt").write_text("\n".join(missed) + "\n")
