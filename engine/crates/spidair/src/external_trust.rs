@@ -148,6 +148,15 @@ mod tests {
         }
     }
 
+    /// A folder in place of the file: a saved refusal may be there unseen, so it must not read as "never asked".
+    #[test]
+    fn a_store_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
+        let d = dir();
+        std::fs::create_dir(d.path().join("trust.json")).unwrap();
+        let err = Store::new(d.path()).get("k").unwrap_err();
+        assert!(err.starts_with("cannot read ") && err.contains("trust.json"), "{err}");
+    }
+
     #[test]
     fn a_missing_file_has_no_decision() {
         let d = dir();

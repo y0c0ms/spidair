@@ -557,3 +557,62 @@ async fn esc_while_a_failed_run_ends_leaves_the_queued_message_queued() {
     assert_eq!(mock.count(), 1, "no request after Esc");
     assert_eq!(agent.clear_queues().0, ["queued"]);
 }
+
+/// The new engine shows what it was handed, so the old one's queue line has to go, whichever queue held the message.
+#[tokio::test]
+async fn a_hand_over_shows_the_queues_empty_when_either_held_a_message() {
+    let texts = |messages: Vec<Message>| -> Vec<String> {
+        let text = |m: &Message| match m {
+            Message::User(u) => u.content.text(),
+            other => panic!("not a user message: {other:?}"),
+        };
+        messages.iter().map(text).collect()
+    };
+    let emptied = [(Vec::<String>::new(), Vec::<String>::new())];
+
+    let steered = agent(&Mock::new(Vec::new()));
+    steered.steer(UserMessage::new("steer"));
+    let mut events = steered.subscribe();
+    let (steering, follow_up) = steered.take_for_hand_over();
+    assert_eq!((texts(steering), texts(follow_up)), (vec!["steer".to_owned()], vec![]));
+    assert_eq!(queue_updates(&drain(&mut events)), emptied);
+
+    let followed = agent(&Mock::new(Vec::new()));
+    followed.follow_up(UserMessage::new("follow-up"));
+    let mut events = followed.subscribe();
+    let (steering, follow_up) = followed.take_for_hand_over();
+    assert_eq!(
+        (texts(steering), texts(follow_up)),
+        (vec![], vec!["follow-up".to_owned()])
+    );
+    assert_eq!(queue_updates(&drain(&mut events)), emptied);
+
+    let empty = agent(&Mock::new(Vec::new()));
+    let mut events = empty.subscribe();
+    empty.take_for_hand_over();
+    assert!(
+        queue_updates(&drain(&mut events)).is_empty(),
+        "nothing was queued: no change"
+    );
+}
+
+/// Away mode tells the operator that the work is done once nothing is pending.
+#[tokio::test(start_paused = true)]
+async fn work_is_pending_during_a_run_and_while_its_job_runs() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "bg", json!({"ms": 100}))]),
+        text("started"),
+        text("got it"),
+    ]);
+    let agent = agent(&mock);
+    let mut events = agent.subscribe();
+    assert!(!agent.work_pending(), "nothing was asked yet");
+    agent.start(UserMessage::new("go"));
+    assert!(agent.work_pending(), "a run is active");
+    agent.wait_idle().await;
+    assert!(agent.is_idle() && agent.work_pending(), "the job's result starts a run");
+    until(&mut events, |e| matches!(e, AgentEvent::JobFinished { .. })).await;
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 3, "the result was answered");
+    assert!(!agent.work_pending(), "a finished job is no work");
+}

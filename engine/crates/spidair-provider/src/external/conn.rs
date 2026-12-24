@@ -626,6 +626,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_line_goes_on_and_the_end_of_the_output_ends_the_reading() {
+        let mut output = BufReader::new(&b"one\r\n\nlast"[..]);
+        assert_eq!(next_line(&mut output).await.as_deref(), Some("one"));
+        assert_eq!(next_line(&mut output).await.as_deref(), Some(""));
+        assert_eq!(next_line(&mut output).await.as_deref(), Some("last"));
+        assert_eq!(next_line(&mut output).await, None, "the program closed its output");
+    }
+
+    #[tokio::test]
     async fn wait_closed_waits_for_the_close_or_the_limit() {
         let sh = shared();
         let started = Instant::now();
