@@ -1,0 +1,6 @@
+id = "pdf"
+name = "PDF pages"
+version = "0.1.0"
+api = "^1"
+default_on = false
+description = "Shows PDF pages in a side tab: scroll, zoom, send a page or its text to the prompt. Renders with the spidair-pdf helper (hayro, MIT or Apache-2.0)."
