@@ -1,0 +1,22 @@
+{
+  "crate": "spidair-tui",
+  "score": null,
+  "files": [
+    "crates/spidair-tui/src/find/**",
+    "crates/spidair-tui/src/keys/**",
+    "crates/spidair-tui/src/commands/**",
+    "crates/spidair-tui/src/editor/**",
+    "crates/spidair-tui/src/prompt_frame/format.rs",
+    "crates/spidair-tui/src/prompt_frame/fit.rs",
+    "crates/spidair-tui/src/panel/files/fuzzy.rs",
+    "crates/spidair-tui/src/panel/browser/url.rs",
+    "crates/spidair-tui/src/clipboard_image/dib.rs",
+    "crates/spidair-tui/src/transcript/tool/diff.rs",
+    "crates/spidair-tui/src/panel/label.rs",
+    "crates/spidair-tui/src/panel/diagram/fence.rs",
+    "crates/spidair-tui/src/panel/notes/format.rs",
+    "crates/spidair-tui/src/dialog/ask/draft.rs",
+    "crates/spidair-tui/src/overlay/model/rows.rs",
+    "crates/spidair-tui/src/app/focus.rs"
+  ]
+}
