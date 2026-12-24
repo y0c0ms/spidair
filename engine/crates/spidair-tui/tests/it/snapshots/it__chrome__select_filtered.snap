@@ -1,0 +1,49 @@
+---
+source: crates/spidair-tui/tests/it/chrome.rs
+expression: "render(&mut s, 50)"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 50, height: 13 },
+    content: [
+        "──────────────────────────────────────────────────",
+        "                                                  ",
+        " Select model                                     ",
+        " filter gpt                                       ",
+        "   gpt-5              OpenAI                      ",
+        " → gpt-5-mini         OpenAI, cheap               ",
+        "                                                  ",
+        "                                                  ",
+        "                                                  ",
+        "                                                  ",
+        " ↑↓ navigate  type filter  enter select  esc cance",
+        "                                                  ",
+        "──────────────────────────────────────────────────",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 2, fg: Indexed(12), bg: Reset, underline: Reset, modifier: BOLD,
+        x: 13, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 3, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 3, fg: Indexed(12), bg: Reset, underline: Reset, modifier: NONE,
+        x: 11, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 4, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 28, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Indexed(12), bg: Reset, underline: Reset, modifier: NONE,
+        x: 13, y: 5, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 35, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 10, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 10, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 12, y: 10, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 14, y: 10, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 18, y: 10, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 25, y: 10, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 27, y: 10, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 32, y: 10, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 39, y: 10, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 41, y: 10, fg: Indexed(8), bg: Reset, underline: Reset, modifier: NONE,
+        x: 44, y: 10, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 11, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 12, fg: Rgb(91, 110, 225), bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
