@@ -314,7 +314,8 @@ fn anchor_index(req: &StreamRequest) -> Option<usize> {
 }
 
 /// Pi's `estimateContextTokens`: the last good response's usage plus an estimate of what came after it
-/// (3.5 characters per token, 4800 characters per image), plus the system prompt and tools.
+/// (3.5 characters per token, 4800 characters per image). The usage has the system prompt and the tools in it; without one
+/// they are estimated too.
 fn estimate_tokens(req: &StreamRequest) -> u64 {
     let chars = |blocks: &[ContentBlock]| -> usize {
         blocks
@@ -329,15 +330,15 @@ fn estimate_tokens(req: &StreamRequest) -> u64 {
     };
     let start = anchor_index(req);
     let mut tokens = 0;
-    let mut text = system_text(req).chars().count() + serde_json::to_string(&req.tools).map_or(0, |t| t.len());
-    let tail = match start {
-        Some(i) => {
-            if let Message::Assistant(a) = &req.messages[i] {
-                tokens = a.usage.context_tokens() + a.usage.output;
-            }
-            &req.messages[i + 1..]
+    let mut text = 0;
+    let tail = if let Some(i) = start {
+        if let Message::Assistant(a) = &req.messages[i] {
+            tokens = a.usage.context_tokens() + a.usage.output;
         }
-        None => &req.messages[..],
+        &req.messages[i + 1..]
+    } else {
+        text = system_text(req).chars().count() + serde_json::to_string(&req.tools).map_or(0, |t| t.len());
+        &req.messages[..]
     };
     for m in tail {
         text += match m {
@@ -683,7 +684,7 @@ mod tests {
             UserMessage::new("y".repeat(700)).into(),
         ];
         assert_eq!(anchor_index(&req), Some(1));
-        assert_eq!(clamp_to_context(&req, 8192), 703);
+        assert_eq!(clamp_to_context(&req, 8192), 704);
         req.anchor_from = 2;
         assert_eq!(anchor_index(&req), None);
         assert_eq!(clamp_to_context(&req, 8192), 8192);
@@ -1051,7 +1052,11 @@ mod tests {
         };
         let mut req = StreamRequest::new(model());
         req.messages = vec![answered.into(), UserMessage::new("y".repeat(4)).into()];
-        // the response's 1000 input and 100 output tokens, then the 4 characters after it and "[]" (6 / 3.5 rounded up)
+        // the response's 1000 input and 100 output tokens, then the 4 characters after it (4 / 3.5 rounded up)
+        assert_eq!(estimate_tokens(&req), 1100 + 2);
+        // The provider counted the system prompt and the tools in that input. Counted again, they took the room of the
+        // answer away: with 15,000 tokens of them, a request at 180,000 of 200,000 tokens was refused or cut to 904.
+        req.system_prompt = "s".repeat(70_000);
         assert_eq!(estimate_tokens(&req), 1100 + 2);
     }
 

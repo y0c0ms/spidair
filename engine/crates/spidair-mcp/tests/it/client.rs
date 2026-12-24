@@ -263,3 +263,44 @@ async fn a_failed_http_connect_keeps_the_query_string_out_of_the_fault() {
     assert!(!fault.message.contains("SECRET-QUERY-7"), "{}", fault.message);
     assert!(fault.message.contains("127.0.0.1:1/mcp"), "{}", fault.message);
 }
+
+/// `r` in `/mcp` while a call is stuck: the reconnect ends the call, and the call's clean-up ended the new connection.
+#[tokio::test]
+async fn a_call_that_fails_with_its_connection_leaves_the_next_one_alone() {
+    let server = std::sync::Arc::new(fake_server());
+    for round in 0..10 {
+        server.list_tools().await.expect("connected");
+        let stuck = std::sync::Arc::clone(&server);
+        let stuck =
+            tokio::spawn(async move { stuck.call_tool("slow", json!({"ms": 5000}), &CancelToken::new()).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.disconnect().await;
+        let listed = tokio::time::timeout(GUARD, server.list_tools()).await.expect("no hang");
+        assert!(listed.is_ok(), "round {round}: {listed:?}");
+        stuck.await.unwrap().expect_err("its connection is gone");
+        assert!(server.connected(), "round {round}: the new connection was closed");
+    }
+}
+
+/// The start of the engine waits for the list of a server it has no cache of: there was no screen and no message.
+#[tokio::test]
+async fn a_server_that_never_lists_its_tools_is_given_up() {
+    let spec = ServerSpec::Stdio {
+        command: fake(),
+        args: Vec::new(),
+        env: BTreeMap::from([("FAKE_MCP_SILENT_LIST".to_owned(), "1".to_owned())]),
+    };
+    let server = McpServer::new("silent", spec).with_list_limit(Duration::from_secs(1));
+    let listed = tokio::time::timeout(GUARD, server.list_tools())
+        .await
+        .expect("given up");
+    let Err(McpError::Protocol { server: name, message }) = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(
+        (name.as_str(), message.as_str()),
+        ("silent", "no answer to tools/list within 1 s")
+    );
+    assert!(!server.connected());
+    assert!(server.fault().is_some(), "the panel says why");
+}

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -25,6 +25,8 @@ use crate::config::ServerSpec;
 
 /// Time allowed for starting the server and finishing the MCP initialize handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time allowed for all pages of `tools/list`.
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Session = RunningService<RoleClient, ()>;
 
@@ -46,7 +48,12 @@ pub struct Fault {
 pub struct McpServer {
     name: String,
     spec: ServerSpec,
-    session: Mutex<Option<Session>>,
+    /// The connection, with its number: a failed call may end the one it used, and no newer one.
+    session: Mutex<Option<(u64, Session)>>,
+    /// The number of the next connection.
+    next: AtomicU64,
+    /// How long the server may take to list its tools.
+    list_limit: Duration,
     /// Directory of the token files (see [`TokenStore`]). `None` means no stored token is used.
     auth_dir: Option<PathBuf>,
     /// False while the server is disabled: no connection is made, and calls are refused with [`McpError::Disabled`].
@@ -82,6 +89,8 @@ impl McpServer {
             name: name.into(),
             spec,
             session: Mutex::new(None),
+            next: AtomicU64::new(0),
+            list_limit: LIST_TIMEOUT,
             auth_dir: None,
             enabled: AtomicBool::new(true),
             fault: std::sync::Mutex::new(None),
@@ -93,6 +102,13 @@ impl McpServer {
     #[must_use]
     pub fn with_auth_dir(mut self, auth_dir: PathBuf) -> Self {
         self.auth_dir = Some(auth_dir);
+        self
+    }
+
+    /// Gives the server `limit` to list its tools, instead of [`LIST_TIMEOUT`].
+    #[must_use]
+    pub fn with_list_limit(mut self, limit: Duration) -> Self {
+        self.list_limit = limit;
         self
     }
 
@@ -169,11 +185,21 @@ impl McpServer {
 
     /// Lists all tools of the server, following pagination. Connects first if needed.
     pub async fn list_tools(&self) -> Result<Vec<RemoteTool>, McpError> {
-        let peer = self.peer().await?;
-        let tools = match peer.list_all_tools().await {
+        let (number, peer) = self.peer().await?;
+        // A server may shake hands and then never answer. The start of the engine waits for this list.
+        let Ok(listed) = tokio::time::timeout(self.list_limit, peer.list_all_tools()).await else {
+            self.end(number).await;
+            let err = McpError::Protocol {
+                server: self.name.clone(),
+                message: format!("no answer to tools/list within {} s", self.list_limit.as_secs()),
+            };
+            self.note_fault(&err);
+            return Err(err);
+        };
+        let tools = match listed {
             Ok(tools) => tools,
             Err(e) => {
-                self.end_if_broken(&e).await;
+                self.end_if_broken(number, &e).await;
                 let err = self.request_failure(&e, |message| McpError::Protocol {
                     server: self.name.clone(),
                     message,
@@ -200,7 +226,7 @@ impl McpServer {
                 });
             }
         }
-        let peer = self.peer().await?;
+        let (number, peer) = self.peer().await?;
         // `Peer::call_tool` sends `notifications/cancelled` when its future is dropped before the answer.
         let result = tokio::select! {
             biased;
@@ -216,7 +242,7 @@ impl McpServer {
                 })
             }
             Err(e) => {
-                self.end_if_broken(&e).await;
+                self.end_if_broken(number, &e).await;
                 let err = self.request_failure(&e, |message| McpError::Call {
                     tool: tool.to_owned(),
                     message,
@@ -227,8 +253,8 @@ impl McpServer {
         }
     }
 
-    /// The peer of the live connection, connecting first when there is none.
-    async fn peer(&self) -> Result<Peer<RoleClient>, McpError> {
+    /// The live connection's number and peer, connecting first when there is none.
+    async fn peer(&self) -> Result<(u64, Peer<RoleClient>), McpError> {
         if !self.enabled() {
             return Err(McpError::Disabled {
                 server: self.name.clone(),
@@ -241,8 +267,8 @@ impl McpServer {
                 server: self.name.clone(),
             });
         }
-        if let Some(session) = slot.as_ref() {
-            return Ok(session.peer().clone());
+        if let Some((number, session)) = slot.as_ref() {
+            return Ok((*number, session.peer().clone()));
         }
         let session = match self.connect().await {
             Ok(session) => session,
@@ -253,8 +279,9 @@ impl McpServer {
         };
         self.clear_fault();
         let peer = session.peer().clone();
-        *slot = Some(session);
-        Ok(peer)
+        let number = self.next.fetch_add(1, Ordering::SeqCst);
+        *slot = Some((number, session));
+        Ok((number, peer))
     }
 
     async fn connect(&self) -> Result<Session, McpError> {
@@ -293,11 +320,16 @@ impl McpServer {
         }
     }
 
-    /// Forgets the connection when the transport is gone, so the next call reconnects.
-    async fn end_if_broken(&self, err: &ServiceError) {
+    /// Forgets connection `number` when its transport is gone, so the next call reconnects.
+    async fn end_if_broken(&self, number: u64, err: &ServiceError) {
         if matches!(err, ServiceError::TransportClosed | ServiceError::TransportSend(_)) {
-            self.session.lock().await.take();
+            self.end(number).await;
         }
+    }
+
+    /// Ends connection `number`. One that took its place meanwhile (a reconnect, another call's) stays.
+    async fn end(&self, number: u64) {
+        self.session.lock().await.take_if(|(current, _)| *current == number);
     }
 }
 
