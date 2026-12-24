@@ -214,7 +214,10 @@ async fn print_wait_limit_ends_the_wait_and_stops_the_children() {
         "waited far past the limit: {elapsed:?}"
     );
     let stderr = stderr_of(&mut top);
-    assert!(stderr.contains("cancelled them"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("still open after 0.05 min; cancelled them"),
+        "stderr: {stderr}"
+    );
     let left = env.leftover_processes();
     assert!(
         left.is_empty(),

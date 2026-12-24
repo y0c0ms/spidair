@@ -207,6 +207,32 @@ fn git_push_all_mirror_tags_and_a_bare_push_are_refused() {
     refused("git push origin 'refs/heads/*:refs/heads/*'", "push-main");
 }
 
+/// Each of these moved `main` of a scratch remote, or mirrored everything to it.
+#[test]
+fn git_push_to_main_by_another_spelling_is_refused() {
+    refused("git push origin @", "push-head");
+    refused("git push origin '@{-1}'", "push-head");
+    refused("git push -o x origin", "push-option");
+    refused("git push --push-option=x origin", "push-option");
+    refused("git push -o x --mirr origin", "push-option");
+    refused("git push --al origin", "push-option");
+    refused("git push origin :", "push-main");
+    refused("git push origin +:", "push-main");
+    allowed("git push -fu origin feature/x");
+    allowed("git push --force-with-lease=feature/x origin feature/x");
+}
+
+/// Two comments with an apostrophe hid the line between them.
+#[test]
+fn a_comment_hides_no_command() {
+    refused("git status # it's fine\ntouch x # don't", "program");
+    refused("git status # it's fine\ngit reset --hard # don't", "git");
+    allowed("git status # it's fine");
+    allowed("# it's fine\ngit status");
+    allowed("echo a#b");
+    refused("echo a#b; touch x", "program");
+}
+
 #[test]
 fn git_push_to_a_feature_branch_is_allowed() {
     allowed("git push origin lead-bash");

@@ -274,6 +274,28 @@ async fn unknown_profile_exits_2_and_names_the_valid_values() {
     }
 }
 
+/// Nobody watches a print run: one whose budget cannot be read does not go on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_print_run_whose_budget_cannot_be_read_does_not_start() {
+    let env = fixture().await;
+    let settings = env.agent_dir.join("settings.json");
+    std::fs::write(&settings, json!({"budget": {"run": {"maxTurn": 3}}}).to_string()).unwrap();
+    let (code, stderr) = run_status(&env, &["-p", PROMPT], &[]);
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("`budget` cannot be read") && stderr.contains("maxTurn"),
+        "{stderr}"
+    );
+    assert!(env.mock.requests().is_empty(), "no request without the limit");
+    std::fs::write(
+        &settings,
+        json!({"budget": {"run": {"maxTurns": 3}}, "enabledModels": null}).to_string(),
+    )
+    .unwrap();
+    let (code, stderr) = run_status(&env, &["-p", PROMPT], &[]);
+    assert_eq!(code, Some(0), "another bad setting stops nothing: {stderr}");
+}
+
 /// The exit code and stderr of `spidair args` with `vars` in `env` (stdin not a terminal).
 fn run_status(env: &Env, args: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, String) {
     let mut cmd = std::process::Command::new(

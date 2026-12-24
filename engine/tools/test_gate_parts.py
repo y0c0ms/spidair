@@ -42,6 +42,13 @@ class GateParts(unittest.TestCase):
         parts, of = re.search(r"partition: \[([\d, ]+)\]", text)[1], int(re.search(r'--partition count:"\$PARTITION"/(\d+)', text)[1])
         self.assertEqual([int(n) for n in parts.split(",")], list(range(1, of + 1)))
 
+    def test_forgejo_releases_nothing_on_a_tag(self):
+        # The operator's decision of 2026-12-20 (a release is built, signed and published on GitHub), once undone by a merge.
+        workflow = TOOLS.parents[1] / ".forgejo/workflows/release.yml"
+        if not workflow.exists():
+            self.skipTest("the public export has no Forgejo workflows")
+        self.assertIsNone(re.search(r"^  push:", workflow.read_text(), re.M))
+
     def test_a_part_without_the_ci_jobs_is_refused(self):
         env = {**os.environ, "GATE_PART": "docs", "GATE_LIST": "1", "GATE_CI": "0"}
         out = subprocess.run(["bash", str(TOOLS / "gate.sh"), "full"], env=env, capture_output=True, text=True)

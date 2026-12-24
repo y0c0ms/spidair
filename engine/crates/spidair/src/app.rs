@@ -17,7 +17,7 @@ use spidair_brief::add_brief;
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
 use spidair_session::SaveWatch;
-use spidair_types::{AgentEvent, Result, UserMessage};
+use spidair_types::{AgentEvent, Error, Result, UserMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
 
@@ -160,11 +160,21 @@ fn print_wait_limit(env: &Env) -> Result<Option<Duration>> {
             .parse::<f64>()
             .ok()
             .and_then(|minutes| Duration::try_from_secs_f64(minutes * 60.0).ok())
-            .ok_or_else(|| {
-                spidair_types::Error::Config(format!("{PRINT_WAIT_VAR} is not a number of minutes: {text}"))
-            })?,
+            .ok_or_else(|| Error::Config(format!("{PRINT_WAIT_VAR} is not a number of minutes: {text}")))?,
     };
     Ok((!limit.is_zero()).then_some(limit))
+}
+
+/// A print run whose `hooks` or `budget` cannot be read whole does not start: nobody sees the notice that says so, and it
+/// would go on without what is meant to stop it.
+fn refuse_unwatched_without_limits(args: &Args, config: &Config) -> Result<()> {
+    match config.unreadable_limit().filter(|_| args.print_mode()) {
+        None => Ok(()),
+        Some(bad) => Err(Error::Config(format!(
+            "settings.json: `{}` cannot be read, and a print run does not start without it. Correct it or take it out: {}",
+            bad.key, bad.why
+        ))),
+    }
 }
 
 /// Sleeps until `deadline`, forever without one.
@@ -187,6 +197,7 @@ impl App {
         let env = Env::process();
         let mut config = Config::load(AgentDir::locate()?, env.clone())?;
         config.set_profile(args.profile.clone());
+        refuse_unwatched_without_limits(args, &config)?;
         config.discover_models().await;
         register_llama_swap(&mut config, &env).await;
         crate::external_host::register_external(&mut config, &env).await;

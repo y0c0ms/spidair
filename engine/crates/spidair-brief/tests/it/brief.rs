@@ -606,6 +606,31 @@ fn broken_symlink_is_skipped() {
     assert!(block.contains("Tree:\n  a.py (2 B)\n"), "{block}");
 }
 
+/// A cloned repository can hold a link to any file of the machine, and the block goes to the model with the first prompt.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_workspace_is_not_read() {
+    use std::os::unix::fs::symlink;
+    let outside = ws(&[
+        ("private.txt", "OUTSIDE\n"),
+        ("dir/hosts.yml", "OUTSIDE\n"),
+        (".netrc", "OUTSIDE\n"),
+    ]);
+    let dir = ws(&[("docs/guide.md", "inside\n"), (".env", "KEY=OUTSIDE\n")]);
+    let link = |target: &Path, name: &str| symlink(target, dir.path().join(name)).expect("symlink");
+    link(&outside.path().join("private.txt"), "README.md");
+    link(&outside.path().join("dir"), "linked");
+    link(&outside.path().join(".netrc"), "notes.txt");
+    link(&dir.path().join(".env"), "settings.txt");
+    link(&dir.path().join("docs/guide.md"), "GUIDE.md");
+    link(dir.path(), "loop");
+    let block = build_block("", dir.path());
+    for hidden in ["OUTSIDE", "README.md", "hosts.yml", "notes.txt", "settings.txt", "loop"] {
+        assert!(!block.contains(hidden), "{hidden}: {block}");
+    }
+    assert!(block.contains("GUIDE.md") && block.contains("inside"), "{block}");
+}
+
 #[test]
 fn scan_stops_at_the_entry_cap_and_still_builds_a_large_block() {
     let dir = tempfile::tempdir().expect("temp dir");

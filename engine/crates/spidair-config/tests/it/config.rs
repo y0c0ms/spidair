@@ -206,6 +206,69 @@ fn config_broken_settings_fall_back_to_defaults() {
     );
 }
 
+/// One value of the wrong type turned the hooks, the budget and plan mode off with everything else.
+#[test]
+fn a_bad_setting_costs_that_setting_only() {
+    let dir = Dir::new();
+    let hook = |command: &str| json!({"type": "command", "command": command});
+    dir.write(
+        "settings.json",
+        &json!({
+            "defaultProvider": "anthropic",
+            "enabledModels": null,
+            "planMode": "yes",
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "bash", "hooks": [hook("first"), {"command": "slow", "timeout": 1.5}, hook("last")]},
+                    {"matcher": 7, "hooks": [hook("lost")]},
+                ],
+                "Stop": null,
+            },
+            "budget": {"run": {"maxTurn": 3, "maxCost": 2.5}, "session": {"maxTurns": 9}},
+        }),
+    );
+    let cfg = dir.config(&[]);
+    let settings = cfg.settings();
+    assert_eq!(settings.default_provider.as_deref(), Some("anthropic"));
+    assert!(settings.plan_mode, "what cannot be read does not turn plan mode off");
+    let commands: Vec<_> = settings
+        .hooks
+        .pre_tool_use
+        .iter()
+        .flat_map(|g| &g.hooks)
+        .map(|h| h.command.as_str())
+        .collect();
+    assert_eq!(commands, ["first", "last"]);
+    assert_eq!(settings.budget.run.max_cost_usd, Some(2.5));
+    assert_eq!(settings.budget.session.max_turns, Some(9));
+    assert!(cfg.unreadable_limit().is_some());
+    let notices = spidair_types::take_startup_notices();
+    for effect in [
+        "`enabledModels` is left out",
+        "plan mode is on",
+        "a part of `hooks` is left out",
+        "a part of `budget` is left out",
+    ] {
+        let named = notices
+            .iter()
+            .filter(|n| n.starts_with(&format!("settings.json: {effect}")));
+        assert_eq!(named.count(), 1, "{effect}: {notices:?}");
+    }
+}
+
+/// A hook of another type has no `command`: it is skipped when it would run, and is no fault of the file.
+#[test]
+fn a_hook_of_another_type_keeps_the_settings() {
+    let dir = Dir::new();
+    dir.write(
+        "settings.json",
+        &json!({"planMode": true, "hooks": {"PreToolUse": [{"hooks": [{"type": "prompt", "prompt": "x"}]}]}}),
+    );
+    let cfg = dir.config(&[]);
+    assert!(cfg.settings().plan_mode && cfg.unreadable_limit().is_none());
+    assert_eq!(cfg.settings().hooks.pre_tool_use[0].hooks[0].kind, "prompt");
+}
+
 #[test]
 fn credential_order_auth_json_then_models_json_then_env() {
     let dir = Dir::new();

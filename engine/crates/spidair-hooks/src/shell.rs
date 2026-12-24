@@ -147,6 +147,10 @@ impl ShellHooks {
             self.report(event, &format!("type \"{}\" is not supported; skipped", hook.kind));
             return Reply::default();
         }
+        if hook.command.trim().is_empty() {
+            self.report(event, "a hook has no \"command\"; skipped");
+            return Reply::default();
+        }
         let timeout = Duration::from_secs(hook.timeout.max(1));
         let done = match process::run(&hook.command, &self.cwd(), input, timeout) {
             Ok(done) => done,
