@@ -354,6 +354,9 @@ struct GroupGuard {
 impl GroupGuard {
     /// Takes the child's tree right after the spawn, before any await, and holds it until the run ends.
     fn new(pid: Option<u32>) -> Self {
+        if let Some(pid) = pid {
+            platform::group_started(pid);
+        }
         Self {
             pid,
             tree: ProcessTree::assign(pid),
@@ -369,7 +372,9 @@ impl GroupGuard {
 
     /// The command ended on its own: nothing is killed here, so what it left behind keeps running (as on unix).
     fn release(&mut self) {
-        self.pid = None;
+        if let Some(pid) = self.pid.take() {
+            platform::group_ended(pid);
+        }
         self.tree.release();
     }
 }

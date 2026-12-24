@@ -106,7 +106,7 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 # run, 2026-12-08), over ssh and on the WSL box (node00win). SPIDAIR_GLYPHS forces the set (sextant is the nerd set with
 # the sextant art); tests of the detection pass their own environment to the function and are not affected.
 [scripts.setup.pin-glyphs]
-command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"']
+command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"; echo HISTFILE= >> "$NEXTEST_ENV"']
 
 [[profile.default.scripts]]
 filter = 'all()'

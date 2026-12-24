@@ -32,6 +32,8 @@ struct Entry {
     delivered: bool,
     /// Whether the run was launched in a worktree (see [`Registry::add`]).
     worktree_requested: bool,
+    /// How often its child said it printed something (see [`ChildEvent::Heard`]).
+    heard: u64,
 }
 
 /// The file of a run's node and owner: `runs_dir/<id>/run.json`. A run whose owner is gone is adopted at startup.
@@ -227,6 +229,7 @@ impl Registry {
             parent_session: parent_session.clone(),
             delivered: true,
             worktree_requested: worktree,
+            heard: 0,
         };
         let order = self.record_writes_lock();
         let record = Record {
@@ -357,6 +360,7 @@ impl Registry {
             }
             ChildEvent::Question(q) => e.node.question = Some(q.clone()),
             ChildEvent::Answered => e.node.question = None,
+            ChildEvent::Heard => e.heard += 1,
             ChildEvent::Idle { .. } | ChildEvent::Exited { .. } | ChildEvent::Report(_) => {}
         })?;
         // Spend is persisted as it changes, so a restart reads it back (the subtree is only known from the child's
@@ -365,6 +369,11 @@ impl Registry {
             self.persist(id)?;
         }
         Ok(())
+    }
+
+    /// How often run `id` was heard from (see [`ChildEvent::Heard`]); 0 for an unknown run.
+    pub(crate) fn heard(&self, id: &str) -> u64 {
+        self.lock().get(id).map_or(0, |e| e.heard)
     }
 
     /// The run's child process has stopped, and every run it started with it: the ones its last snapshot shows as going on
@@ -455,6 +464,7 @@ impl Registry {
                     parent_session: record.parent_session,
                     delivered: false,
                     worktree_requested: record.worktree_requested,
+                    heard: 0,
                 },
             );
             self.jobs
@@ -534,6 +544,7 @@ impl Registry {
                     parent_session: record.parent_session,
                     delivered: record.delivered,
                     worktree_requested: record.worktree_requested,
+                    heard: 0,
                 },
             );
         }

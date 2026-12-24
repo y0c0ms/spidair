@@ -438,6 +438,8 @@ where
     let code = match tokio::runtime::Runtime::new() {
         Ok(rt) => {
             let code = rt.block_on(run(args, extra, side_views));
+            // The cancelled bash jobs still have their process groups to end.
+            spidair_tools::process::finish_group_kills();
             // stdin is read on a blocking thread that may never return: do not wait for it
             rt.shutdown_background();
             code

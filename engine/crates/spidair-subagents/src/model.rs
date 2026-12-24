@@ -295,6 +295,9 @@ pub enum ChildEvent {
     ToolCall,
     /// The child's own run tree.
     Subtree(Vec<RunNode>),
+    /// The child printed something: said at most once a minute. A call's job passes it on, so whoever waits for that job
+    /// knows the run is at work.
+    Heard,
     /// The child asked its supervisor.
     Question(String),
     /// A message of the supervisor joined the child's conversation: an open question is answered.

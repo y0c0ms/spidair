@@ -235,6 +235,27 @@ fn a_body_too_short_for_the_shell_has_no_shell_pane() {
     assert_eq!(rows.height, 10);
 }
 
+/// Without the kitty keyboard protocol the terminal sends the byte 0x1c, which reads as `ctrl+4`.
+#[test]
+fn ctrl_backslash_read_as_ctrl_4_leaves_the_shell_too() {
+    assert!(is_leave(key(KeyCode::Char('4'), KeyModifiers::CONTROL)));
+    assert!(is_leave(key(KeyCode::Char('\\'), KeyModifiers::CONTROL)));
+    assert!(!is_leave(key(KeyCode::Char('4'), KeyModifiers::NONE)));
+    assert!(!is_leave(key(KeyCode::Char('5'), KeyModifiers::CONTROL)));
+}
+
+#[test]
+fn a_dragged_divider_lands_on_the_pointer() {
+    for height in 20..=60 {
+        let area = Rect::new(0, 3, 40, height);
+        // The rows the split's range and the two panes' minimums allow.
+        for row in area.y + height / 10 + 3..area.y + height * 8 / 10 {
+            let pct = pct_for_row(area, row);
+            assert_eq!(divider_row(area, pct), Some(row), "height {height}");
+        }
+    }
+}
+
 #[test]
 fn the_shell_folder_is_the_session_folder() {
     let mut view = JobsView::new();

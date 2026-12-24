@@ -206,6 +206,63 @@ pub fn kill(pids: &[u32]) {
     }
 }
 
+/// Ends what a terminal's shell started, and its group. `shell` leads its own session. An interactive shell puts each job
+/// in a process group of its own, so the shell's group is the shell alone: the groups of the processes under it are killed
+/// too, and on Linux those of every process of its session, which finds a job whose parent has exited. A process that left
+/// the session and lost its parent (a daemon) stays. `reaped`: the shell has exited and was waited for.
+#[cfg(unix)]
+pub fn kill_session(shell: u32, reaped: bool) {
+    use nix::sys::signal::{Signal, kill as send, killpg};
+    use nix::unistd::{Pid, getpgid};
+    let Some(leader) = i32::try_from(shell).ok().filter(|pid| *pid > 1) else {
+        return;
+    };
+    let leader = Pid::from_raw(leader);
+    // A reaped shell has given its process id back: a process that has it now is somebody else's.
+    if reaped && send(leader, None).is_ok() {
+        return;
+    }
+    // Read before the first kill: a process whose parent is gone is no longer found under the shell.
+    let mut found = tree_pids(shell);
+    found.extend(session_pids(shell));
+    let mut groups: Vec<Pid> = found
+        .into_iter()
+        .filter_map(|pid| getpgid(Some(Pid::from_raw(i32::try_from(pid).ok()?))).ok())
+        .collect();
+    groups.push(leader);
+    groups.sort_unstable_by_key(|group| group.as_raw());
+    groups.dedup();
+    for group in groups.into_iter().filter(|group| group.as_raw() > 1) {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+}
+
+/// Windows and other platforms: the shell's Job Object ends its tree (see [`ProcessTree`]).
+#[cfg(not(unix))]
+pub fn kill_session(_shell: u32, _reaped: bool) {}
+
+/// The processes of session `leader`.
+#[cfg(target_os = "linux")]
+fn session_pids(leader: u32) -> Vec<u32> {
+    use nix::unistd::{Pid, getsid};
+    parent_links()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .filter(|pid| {
+            i32::try_from(*pid)
+                .ok()
+                .and_then(|pid| getsid(Some(Pid::from_raw(pid))).ok())
+                .is_some_and(|session| u32::try_from(session.as_raw()) == Ok(leader))
+        })
+        .collect()
+}
+
+/// Other Unix: the session of a process is not listed; the process tree alone is used.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_pids(_leader: u32) -> Vec<u32> {
+    Vec::new()
+}
+
 /// Other platforms: the tree is not known, so only `pid` itself is listed; nothing is killed here.
 #[cfg(not(any(unix, windows)))]
 pub fn tree_pids(pid: u32) -> Vec<u32> {
@@ -301,6 +358,60 @@ mod tests {
         }
         let leftover: Vec<u32> = tree.iter().copied().filter(|pid| alive(*pid)).collect();
         assert!(leftover.is_empty(), "processes left after the kill: {leftover:?}");
+    }
+
+    /// A shell's jobs are each in a group of their own: `kill_session` reaches the one under the shell, and the one whose
+    /// parent has exited.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_session_takes_the_jobs_in_their_own_groups() {
+        use std::io::BufRead as _;
+
+        // `set -m` puts each job in a process group of its own, as an interactive shell does. The second job's parent is a
+        // subshell that exits at once, so only the session still names it. `setsid` execs: the child is no group leader.
+        let mut child = std::process::Command::new("setsid")
+            .args(["bash", "-c", "set -m; sleep 300 & echo $!; (sleep 300 & echo $!); wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("setsid bash");
+        let mut lines = std::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let mut id = || {
+            lines
+                .next()
+                .expect("a line")
+                .expect("text")
+                .parse::<u32>()
+                .expect("a pid")
+        };
+        let jobs = [id(), id()];
+        kill_session(child.id(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while jobs.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let left: Vec<u32> = jobs.into_iter().filter(|pid| alive(*pid)).collect();
+        kill(&left);
+        let _ = child.wait();
+        assert!(left.is_empty(), "jobs left after the kill: {left:?}");
+    }
+
+    /// A process that has the id of a reaped shell is not the shell: it is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_session_spares_whoever_has_a_reaped_shells_id() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut other = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        kill_session(other.id(), true);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let spared = matches!(other.try_wait(), Ok(None));
+        kill_session(other.id(), false);
+        let _ = other.wait();
+        assert!(spared, "the other process was killed");
     }
 
     /// A pid of 0 is never sent a signal (it would be the caller's whole process group).
