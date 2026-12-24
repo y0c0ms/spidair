@@ -21,33 +21,33 @@ use std::time::{Duration, Instant};
 
 /// One request the fake endpoint read in full.
 #[derive(Debug, Clone)]
-struct Seen {
+pub(super) struct Seen {
     at: Instant,
     host: String,
     path: String,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 /// How the fake endpoint answers one request.
 #[derive(Debug, Clone)]
-struct Reply {
-    status: u16,
-    text: String,
-    delay: Duration,
+pub(super) struct Reply {
+    pub(super) status: u16,
+    pub(super) text: String,
+    pub(super) delay: Duration,
 }
 
 /// Chooses the reply from the request and its index in arrival order.
-type Policy = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
+pub(super) type Policy = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
 
 /// A fake HTTP endpoint on 127.0.0.1 that records the requests it reads.
 #[derive(Clone)]
-struct Fake {
-    url: String,
+pub(super) struct Fake {
+    pub(super) url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl Fake {
-    fn start(policy: Policy) -> Self {
+    pub(super) fn start(policy: Policy) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind a port: {e}"));
         let addr = listener
             .local_addr()
@@ -67,11 +67,11 @@ impl Fake {
         }
     }
 
-    fn requests(&self) -> Vec<Seen> {
+    pub(super) fn requests(&self) -> Vec<Seen> {
         self.seen.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.requests().len()
     }
 
@@ -82,7 +82,7 @@ impl Fake {
 }
 
 /// A policy that answers every request with `text` at once.
-fn fixed(text: &str) -> Policy {
+pub(super) fn fixed(text: &str) -> Policy {
     let text = text.to_owned();
     Arc::new(move |_: &Seen, _: usize| Reply {
         status: 200,
@@ -189,10 +189,10 @@ fn wav_is_16k_mono(body: &[u8]) -> bool {
 }
 
 /// The helper's events with the time each batch arrived.
-type Stamped = (Instant, Value);
+pub(super) type Stamped = (Instant, Value);
 
 /// Reads the helper's events for up to `budget`, stopping early once `done` holds for the events so far.
-fn pump(rig: &mut Rig, budget: Duration, done: impl Fn(&[Stamped]) -> bool) -> Vec<Stamped> {
+pub(super) fn pump(rig: &mut Rig, budget: Duration, done: impl Fn(&[Stamped]) -> bool) -> Vec<Stamped> {
     let deadline = Instant::now() + budget;
     let mut events: Vec<Stamped> = Vec::new();
     while Instant::now() < deadline {
@@ -205,15 +205,15 @@ fn pump(rig: &mut Rig, budget: Duration, done: impl Fn(&[Stamped]) -> bool) -> V
     events
 }
 
-fn count_ev(events: &[Stamped], ev: &str) -> usize {
+pub(super) fn count_ev(events: &[Stamped], ev: &str) -> usize {
     events.iter().filter(|(_, v)| v["ev"] == ev).count()
 }
 
-fn has_error(events: &[Stamped], kind: &str) -> bool {
+pub(super) fn has_error(events: &[Stamped], kind: &str) -> bool {
     events.iter().any(|(_, v)| v["ev"] == "error" && v["kind"] == kind)
 }
 
-fn finals(events: &[Stamped]) -> Vec<Value> {
+pub(super) fn finals(events: &[Stamped]) -> Vec<Value> {
     events
         .iter()
         .filter(|(_, v)| v["ev"] == "transcript" && v["kind"] == "final")
@@ -221,7 +221,7 @@ fn finals(events: &[Stamped]) -> Vec<Value> {
         .collect()
 }
 
-fn first_speech_start(events: &[Stamped]) -> Option<Instant> {
+pub(super) fn first_speech_start(events: &[Stamped]) -> Option<Instant> {
     events
         .iter()
         .find(|(_, v)| v["ev"] == "speech_start")
@@ -229,23 +229,23 @@ fn first_speech_start(events: &[Stamped]) -> Option<Instant> {
 }
 
 /// The requests the endpoint read after the first speech start: the utterance requests (not the startup check).
-fn utterance_requests(fake: &Fake, since: Option<Instant>) -> Vec<Seen> {
+pub(super) fn utterance_requests(fake: &Fake, since: Option<Instant>) -> Vec<Seen> {
     let Some(since) = since else {
         return Vec::new();
     };
     fake.requests().into_iter().filter(|s| s.at >= since).collect()
 }
 
-fn voice(ms: u32, seed: u64) -> Vec<i16> {
+pub(super) fn voice(ms: u32, seed: u64) -> Vec<i16> {
     speech_like(ms, seed)
 }
 
-fn quiet(ms: u32) -> Vec<i16> {
+pub(super) fn quiet(ms: u32) -> Vec<i16> {
     vec![0; samples_for(RATE, ms)]
 }
 
 /// Writes the parts as one WAV in `dir`; returns its path for the `mic_file` field.
-fn clip(dir: &Path, name: &str, parts: &[Vec<i16>]) -> String {
+pub(super) fn clip(dir: &Path, name: &str, parts: &[Vec<i16>]) -> String {
     let path: PathBuf = write_wav(&dir.join(name), &concat(parts), RATE);
     path.display().to_string()
 }
@@ -539,14 +539,15 @@ fn race_endpoint_down_during_partials_stops_the_partial_requests() {
     let down = pump(&mut rig, Duration::from_secs(8), |e| has_error(e, "stt_down"));
     assert!(
         has_error(&down, "stt_down"),
-        "the refused partial makes the helper emit stt_down"
+        "the refused final makes the helper emit stt_down"
     );
     let at_down = stt.count();
     let _ = pump(&mut rig, Duration::from_secs(3), |_| false);
-    assert_eq!(
-        stt.count(),
-        at_down,
-        "the endpoint went down during partials: no request goes out after it"
+    let requests = stt.requests();
+    let refused = &requests[at_down - 1].body;
+    assert!(
+        requests[at_down..].iter().all(|r| r.body == *refused),
+        "the endpoint went down during partials: only the refused recording is sent again after it"
     );
 }
 

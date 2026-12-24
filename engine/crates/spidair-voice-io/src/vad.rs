@@ -145,19 +145,20 @@ impl Segmenter {
         self.state = State::Quiet { run: 0, onset: 0 };
     }
 
-    /// Closes an open utterance at sample `at` (the source stalled, the race test): the utterance ends with the voiced
-    /// audio it has, and the segmenter waits for a new start. None when no utterance is open.
+    /// Closes an open utterance at sample `at` (the source stalled, the mic is muted): the utterance ends with the voiced
+    /// audio it has, and the segmenter waits for a new start. None when no utterance is open. A run of voiced frames that
+    /// is not a start yet is forgotten too: finished after a mute, it would reach back over what was said while muted.
     pub(crate) fn close(&mut self, at: u64) -> Option<Decision> {
+        let before = std::mem::replace(&mut self.state, State::Quiet { run: 0, onset: 0 });
         let State::Speech {
             start: began,
             last_end,
             voiced: count,
             ..
-        } = self.state
+        } = before
         else {
             return None;
         };
-        self.state = State::Quiet { run: 0, onset: 0 };
         Some(Decision::End {
             at,
             voiced_ms: ms_of(count),
@@ -207,6 +208,28 @@ mod p3_red {
             starts(&run(SILENCE_MS, &frames)),
             0,
             "a 60 ms click must not start an utterance (VM-11)"
+        );
+    }
+
+    /// Four voiced frames, a mute, one voiced frame: the fifth frame made a start whose onset was before the mute, and
+    /// the utterance then held what was said while muted.
+    #[test]
+    fn a_run_of_voice_does_not_go_on_after_the_mic_was_closed() {
+        let frame = FRAME as u64;
+        let mut seg = Segmenter::new(SILENCE_MS);
+        for i in 0..4 {
+            assert_eq!(seg.push(i * frame, true), None);
+        }
+        for i in 4..300 {
+            assert_eq!(seg.close(i * frame), None, "nothing is open");
+        }
+        for i in 300..304 {
+            assert_eq!(seg.push(i * frame, true), None, "four frames are no start");
+        }
+        assert_eq!(
+            seg.push(304 * frame, true),
+            Some(Decision::Start { onset: 300 * frame }),
+            "the start is after the mute"
         );
     }
 

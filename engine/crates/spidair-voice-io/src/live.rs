@@ -210,18 +210,22 @@ fn spawn(tool: &str, args: &[String], stdin: Stdio, stdout: Stdio) -> Result<Chi
         .map_err(|e| format!("{tool} cannot be started: {e}"))
 }
 
-/// Follows the server's device events (`pactl subscribe`): each one that may change the route sends `Msg::Devices`.
-/// `None` when `pactl` cannot be started.
+/// Follows the server's device events (`pactl subscribe`): each one that may change the route sends `Msg::Devices`, and
+/// their end (the sound server restarted) `Msg::WatchEnded`. `None` when `pactl` cannot be started.
 pub(crate) fn watch(tx: Sender<Msg>) -> Option<Tool> {
     let mut child = spawn("pactl", &["subscribe".to_owned()], Stdio::null(), Stdio::piped()).ok()?;
     let stdout = child.stdout.take()?;
     let tool = Tool::new(child);
+    let thread_tool = tool.clone();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if crate::route::changes_route(&line) && tx.send(Msg::Devices).is_err() {
                 break;
             }
+        }
+        if !thread_tool.stopped() {
+            let _ = tx.send(Msg::WatchEnded);
         }
     });
     Some(tool)

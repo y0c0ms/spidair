@@ -5,6 +5,8 @@
 
 #![cfg(unix)]
 
+use super::fixtures::concat;
+use super::p3::{quiet, voice};
 use super::{Rig, WAIT, open_cmd};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -15,6 +17,7 @@ use std::time::Instant;
 
 /// `pactl` over files: the sinks and the default the test writes, the module it loads, and the events the test appends.
 const PACTL: &str = r#"#!/bin/sh
+if [ -f "$FAKE/server_down" ] || [ -f "$FAKE/no_pactl" ]; then echo "$*" >> "$FAKE/asked"; exit 1; fi
 case "$*" in
   "-f json list sinks") cat "$FAKE/sinks.json" ;;
   "list short sources") printf '1\tmic\n'; if [ -f "$FAKE/ec_source" ]; then printf '2\t%s\n' "$(cat "$FAKE/ec_source")"; fi ;;
@@ -31,20 +34,29 @@ case "$*" in
     done
     echo "$*" >> "$FAKE/log"; echo 77 ;;
   unload-module*) if [ "$2" = 77 ]; then rm -f "$FAKE/ec_sink" "$FAKE/ec_source"; fi; echo "$*" >> "$FAKE/log" ;;
-  subscribe) exec tail -n +1 -f "$FAKE/events" ;;
+  subscribe) echo $$ > "$FAKE/pactl.pid"; exec tail -n +1 -f "$FAKE/events" ;;
 esac
 "#;
 
-/// A capture that writes silence at about the pace of a mic.
+/// A capture that writes what the room says (`mic.raw`), then silence, at about the pace of a mic. It ends while the
+/// server is down.
 const PAREC: &str = r#"#!/bin/sh
 echo "parec $*" >> "$FAKE/log"
-while :; do head -c 1024 /dev/zero || exit 0; sleep 0.03; done
+if [ -f "$FAKE/server_down" ]; then exit 1; fi
+echo $$ > "$FAKE/parec.pid"
+exec 3< "$FAKE/mic.raw"
+while :; do
+  head -c 1024 <&3 > "$FAKE/frame"
+  if [ -s "$FAKE/frame" ]; then cat "$FAKE/frame" || exit 0; else head -c 1024 /dev/zero || exit 0; fi
+  sleep 0.03
+done
 "#;
 
 /// A playback that takes what it is given; it fails at once while the test asks it to.
 const PAPLAY: &str = r#"#!/bin/sh
 echo "paplay $*" >> "$FAKE/log"
-if [ -f "$FAKE/paplay_fails" ]; then exit 1; fi
+if [ -f "$FAKE/paplay_fails" ] || [ -f "$FAKE/server_down" ]; then exit 1; fi
+echo $$ > "$FAKE/paplay.pid"
 exec cat > /dev/null
 "#;
 
@@ -67,6 +79,7 @@ impl Fake {
         let fake = Self { dir };
         fake.sinks(sinks, default);
         fake.write("events", "");
+        fake.write("mic.raw", "");
         fake
     }
 
@@ -94,6 +107,49 @@ impl Fake {
             .open(self.file("events"))
             .expect("the events file");
         writeln!(events, "Event 'change' on server").expect("append an event");
+    }
+
+    /// What the room says from now on.
+    fn room(&self, parts: &[Vec<i16>]) {
+        let bytes: Vec<u8> = concat(parts).iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(self.file("mic.raw"), bytes).expect("write what the mic hears");
+    }
+
+    /// The process id a stand-in wrote when it started.
+    fn pid_of(&self, tool: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match std::fs::read_to_string(self.file(tool)) {
+                Ok(pid) if pid.ends_with('\n') => return pid,
+                _ => assert!(Instant::now() < deadline, "{tool}: the tool runs"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn kill(&self, tool: &str) {
+        let pid = self.pid_of(tool);
+        let killed = std::process::Command::new("kill").args(["-9", pid.trim()]).status();
+        assert!(killed.is_ok_and(|s| s.success()), "{tool} is stopped");
+        // The next one writes its own.
+        std::fs::remove_file(self.file(tool)).expect("it was there");
+    }
+
+    /// The sound server goes away, and its clients with it.
+    fn server_stops(&self) {
+        // All three run first: one that is still starting would see the server down and never write its pid.
+        let tools = ["parec.pid", "paplay.pid", "pactl.pid"];
+        for tool in tools {
+            self.pid_of(tool);
+        }
+        self.write("server_down", "");
+        for tool in tools {
+            self.kill(tool);
+        }
+    }
+
+    fn server_starts(&self) {
+        std::fs::remove_file(self.file("server_down")).expect("the server was down");
     }
 
     fn log(&self) -> String {
@@ -197,6 +253,11 @@ fn the_default_output_is_followed_and_speakers_get_the_canceller() {
     );
     rig.send(&json!({"cmd": "prepare", "texts": ["Checking.", "On it."], "voice": "v", "speed": 1.0}));
     speak(&mut rig, 1);
+    let so_far = rig.drain(std::time::Duration::from_millis(300));
+    assert!(
+        !so_far.iter().any(|v| v["kind"] == json!("mic_back")),
+        "nothing had failed: {so_far:?}"
+    );
     // The reply came through the canceller: it is not trusted any more.
     rig.send(&json!({"cmd": "distrust_canceller"}));
     wait(&mut rig, "notice", |v| v["kind"] == json!("half_duplex"));
@@ -259,5 +320,104 @@ fn a_playback_that_keeps_failing_is_reported() {
     let mut rig = fake.helper();
     rig.send(&open_cmd(&json!({})));
     wait(&mut rig, "error", |v| v["kind"] == json!("no_output"));
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// The panel said "mic open" and nothing was heard until the headset was back.
+#[test]
+fn the_mic_is_heard_while_the_named_output_is_off_from_the_start() {
+    let fake = Fake::new(&[SPEAKERS], "speakers");
+    fake.room(&[quiet(500), voice(1500, 21), quiet(2000)]);
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(&json!({"device_out": "phones"})));
+    wait(&mut rig, "device", |v| v["event"] == json!("output_lost"));
+    wait(&mut rig, "speech_start", |_| true);
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// A restart of the sound server ends `parec`, `paplay` and `pactl` together: voice stayed deaf and silent.
+#[test]
+fn after_a_restart_of_the_sound_server_it_hears_speaks_and_follows_the_devices_again() {
+    let fake = Fake::new(&[SPEAKERS, PHONES], "phones");
+    fake.room(&[quiet(300), voice(20_000, 22)]);
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(&json!({"tts_url": speech_service()})));
+    output_notice(&mut rig, "Head Set: headphones, echo canceller off");
+    wait(&mut rig, "speech_start", |_| true);
+    fake.server_stops();
+    wait(&mut rig, "speech_end", |_| true);
+    wait(&mut rig, "error", |v| v["kind"] == json!("source_stalled"));
+    rig.send(&json!({"cmd": "speak", "gen": 1, "text": "Checking.", "voice": "v", "speed": 1.0}));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let asked = std::fs::read_to_string(fake.file("asked")).unwrap_or_default();
+    assert!(
+        asked.lines().count() < 8,
+        "asked now and then, not all the time:\n{asked}"
+    );
+    fake.server_starts();
+    wait(&mut rig, "notice", |v| v["kind"] == json!("mic_back"));
+    wait(&mut rig, "speech_start", |_| true);
+    let played = wait(&mut rig, "played", |v| v["gen"] == json!(1));
+    assert_eq!(played["reason"], json!("done"), "the sentence waited for the speaker");
+    // The default changed while nobody listened, or changes now: it is followed again.
+    let watched = Instant::now() + WAIT;
+    while !std::fs::read_to_string(fake.file("pactl.pid"))
+        .is_ok_and(|p| Path::new(&format!("/proc/{}", p.trim())).exists())
+    {
+        assert!(Instant::now() < watched, "the device events are followed again");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fake.sinks(&[SPEAKERS, PHONES], "speakers");
+    fake.changed();
+    output_notice(&mut rig, "Desk Speakers: speakers, echo canceller on");
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// Voice stayed on, deaf and with replies that never played.
+#[test]
+fn a_mic_that_does_not_come_back_ends_voice() {
+    let fake = Fake::new(&[SPEAKERS], "speakers");
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(&json!({})));
+    output_notice(&mut rig, "Desk Speakers: speakers, echo canceller on");
+    fake.server_stops();
+    wait(&mut rig, "error", |v| v["kind"] == json!("source_stalled"));
+    wait(&mut rig, "error", |v| v["kind"] == json!("no_input"));
+    assert!(rig.finish(WAIT), "the helper did not exit after close");
+}
+
+/// Without `pactl` nothing tells of the devices: a tool that stops is started again on the device the settings name.
+#[test]
+fn without_pactl_a_mic_and_a_speaker_that_stop_are_opened_again() {
+    let fake = Fake::new(&[], "");
+    fake.write("no_pactl", "");
+    let mut rig = fake.helper();
+    rig.send(&open_cmd(
+        &json!({"tts_url": speech_service(), "device_in": "desk-mic", "device_out": "desk-speaker"}),
+    ));
+    wait(&mut rig, "ready", |_| true);
+    speak(&mut rig, 1);
+    fake.kill("paplay.pid");
+    fake.pid_of("paplay.pid");
+    rig.send(&json!({"cmd": "speak", "gen": 2, "text": "Checking.", "voice": "v", "speed": 1.0}));
+    let played = wait(&mut rig, "played", |v| v["gen"] == json!(2));
+    assert_eq!(played["reason"], json!("done"), "the first stop is repaired");
+    fake.kill("parec.pid");
+    wait(&mut rig, "error", |v| v["kind"] == json!("source_stalled"));
+    fake.room(&[quiet(300), voice(1500, 23), quiet(1000)]);
+    wait(&mut rig, "notice", |v| v["kind"] == json!("mic_back"));
+    wait(&mut rig, "speech_start", |_| true);
+    let log = fake.log();
+    let opened = |tool: &str, device: &str| {
+        let lines: Vec<&str> = log.lines().filter(|l| l.starts_with(tool)).collect();
+        assert!(lines.iter().all(|l| l.contains(device)), "{log}");
+        lines.len()
+    };
+    assert_eq!(opened("parec ", "--device=desk-mic"), 2);
+    assert_eq!(
+        opened("paplay ", "--device=desk-speaker"),
+        3,
+        "once for its own stop, once with the mic"
+    );
     assert!(rig.finish(WAIT), "the helper did not exit after close");
 }

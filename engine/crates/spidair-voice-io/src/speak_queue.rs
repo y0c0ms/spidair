@@ -41,11 +41,15 @@ fn key(request: &Request) -> Key {
     (request.text.clone(), request.voice.clone(), request.speed.to_bits())
 }
 
+/// The request the speech service works on, by its generation (`None`: a phrase rendered in advance).
+#[derive(Debug, PartialEq, Eq)]
+struct Flight(Option<u64>);
+
 /// The sentences waiting for the speech service, and the kept phrases.
 #[derive(Debug, Default)]
 pub(crate) struct SpeakQueue {
     waiting: VecDeque<Request>,
-    busy: bool,
+    flight: Option<Flight>,
     kept: HashMap<Key, Audio>,
 }
 
@@ -57,14 +61,14 @@ impl SpeakQueue {
     /// The next step, if one can be taken now: nothing while a request is in flight. Speech for a generation goes first,
     /// in the order asked.
     pub(crate) fn next(&mut self) -> Option<Next> {
-        while !self.busy {
+        while self.flight.is_none() {
             let at = self.waiting.iter().position(|r| r.generation.is_some()).unwrap_or(0);
             let request = self.waiting.remove(at)?;
             match (self.kept.get(&key(&request)), request.generation) {
                 (Some(audio), Some(generation)) => return Some(Next::Play(generation, audio.clone())),
                 (Some(_), None) => {}
                 (None, _) => {
-                    self.busy = true;
+                    self.flight = Some(Flight(request.generation));
                     return Some(Next::Ask(request));
                 }
             }
@@ -72,9 +76,12 @@ impl SpeakQueue {
         None
     }
 
-    /// The request in flight came back, with its audio when it can be played.
+    /// A request came back, with its audio when it can be played. The late answer of a stopped sentence does not end the
+    /// request that took its place.
     pub(crate) fn done(&mut self, request: &Request, audio: Option<&Audio>) {
-        self.busy = false;
+        if self.flight == Some(Flight(request.generation)) {
+            self.flight = None;
+        }
         if let Some(audio) = audio
             && request.text.chars().count() <= KEPT_CHARS
             && self.kept.len() < KEPT
@@ -83,8 +90,12 @@ impl SpeakQueue {
         }
     }
 
-    /// Drops the waiting sentences of a stopped generation.
+    /// Drops the waiting sentences of a stopped generation. Its request in flight is not waited for: a speech service that
+    /// hangs on it would hold back the next answer until the request times out.
     pub(crate) fn stop(&mut self, generation: u64) {
+        if self.flight == Some(Flight(Some(generation))) {
+            self.flight = None;
+        }
         self.waiting.retain(|r| r.generation != Some(generation));
     }
 }
@@ -147,5 +158,28 @@ mod tests {
         assert!(matches!(queue.next(), Some(Next::Ask(_))));
         queue.done(&request(Some(1), "First."), None);
         assert_eq!(queue.next(), None);
+    }
+
+    /// The user interrupts while the speech service hangs on a sentence: the next answer waited for that request to end.
+    #[test]
+    fn a_stopped_sentence_in_flight_does_not_hold_back_the_next_answer() {
+        let mut queue = SpeakQueue::default();
+        queue.push(request(Some(1), "First."));
+        assert!(matches!(queue.next(), Some(Next::Ask(_))));
+        queue.push(request(Some(2), "Second."));
+        queue.push(request(Some(3), "Third."));
+        queue.stop(3);
+        assert_eq!(
+            queue.next(),
+            None,
+            "a stop of another sentence leaves the request in flight"
+        );
+        queue.stop(1);
+        queue.push(request(Some(4), "Fourth."));
+        assert_eq!(queue.next(), Some(Next::Ask(request(Some(2), "Second."))));
+        queue.done(&request(Some(1), "First."), None);
+        assert_eq!(queue.next(), None, "the late answer is not the one in flight");
+        queue.done(&request(Some(2), "Second."), None);
+        assert_eq!(queue.next(), Some(Next::Ask(request(Some(4), "Fourth."))));
     }
 }

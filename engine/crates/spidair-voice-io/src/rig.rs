@@ -3,6 +3,7 @@
 //! answers with events on stdout, one JSON object per line (design 4.2).
 
 mod mic;
+mod recover;
 mod session;
 
 use crate::clients::{ClientError, Endpoint, reachable, stt_event, tts_event};
@@ -41,6 +42,8 @@ pub(crate) enum Msg {
     Synth(Synth),
     /// A device, card or default changed (`pactl subscribe`).
     Devices,
+    /// The device events ended without the session stopping them: the sound server went away.
+    WatchEnded,
     /// The playback tool stopped after a failed write: the detail is its exit status.
     OutputFault(String),
 }
@@ -54,8 +57,22 @@ pub(crate) struct Synth {
     pub(crate) result: Result<crate::clients::Timed, ClientError>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The events this thread emitted, for the unit tests.
+    static EMITTED: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The events emitted on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn emitted() -> Vec<Event> {
+    EMITTED.take()
+}
+
 /// Writes one event to stdout as a JSON line.
 pub(crate) fn emit(event: &Event) {
+    #[cfg(test)]
+    EMITTED.with_borrow_mut(|events| events.push(event.clone()));
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(event_line(event).as_bytes());
     let _ = out.flush();
@@ -201,13 +218,18 @@ impl Helper {
                     session.devices_changed(Instant::now());
                 }
             }
-            Msg::MicFault(detail) => {
-                emit(&Event::Error {
-                    kind: "mic_file".into(),
-                    detail,
-                });
+            Msg::WatchEnded => {
                 if let Some(session) = self.session.as_mut() {
-                    session.mic_fault();
+                    session.watch_ended(Instant::now());
+                }
+            }
+            Msg::MicFault(detail) => {
+                if let Some(event) = self
+                    .session
+                    .as_mut()
+                    .and_then(|session| session.mic_fault(detail, Instant::now()))
+                {
+                    emit(&event);
                 }
             }
             Msg::BadLine(detail) => emit(&Event::Error {
@@ -273,13 +295,10 @@ impl Helper {
         let live = self.session.as_ref().is_some_and(Session::mic_live);
         if live && !self.stalled && now.saturating_duration_since(self.last_frame) > STALL {
             self.stalled = true;
-            if let Some(session) = self.session.as_mut() {
-                session.source_stalled();
-            }
-            return Some(Event::Error {
-                kind: "source_stalled".into(),
-                detail: "no capture frames for 1 s".into(),
-            });
+            return self
+                .session
+                .as_mut()
+                .and_then(|session| session.mic_lost("no capture frames for 1 s".into(), now));
         }
         None
     }

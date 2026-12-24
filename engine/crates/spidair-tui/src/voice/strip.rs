@@ -53,6 +53,10 @@ pub enum SpeechEvent {
     Interrupted,
     /// A failure to show on the strip (F13, F16 texts, see [`super::status`]).
     Notice(String),
+    /// A failure that keeps the user from being heard, until [`Self::Recovered`].
+    NotHearing(String),
+    /// What failed works again: the failure's notice goes.
+    Recovered,
     /// A line of information, not a failure: shown once in the text colour (until the next utterance).
     Note(String),
 }
@@ -79,11 +83,17 @@ pub struct Segment {
 
 /// The voice strip's state. Pure: the same events and clock give the same screen.
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the call, not a state machine"
+)]
 pub struct VoiceStrip {
     /// Voice mode is on.
     on: bool,
     /// The mic is muted (VM-97); the phase below is kept under it.
     muted: bool,
+    /// Nothing the user says is heard: the mic or the transcription is down.
+    deaf: bool,
     /// The phase while on and not muted: Listening, Heard, Thinking, Speaking or Interrupted.
     phase: Option<VoiceState>,
     /// The last final transcript (the "Heard" words).
@@ -160,6 +170,12 @@ impl VoiceStrip {
         self.muted
     }
 
+    /// Whether nothing the user says is heard, because the mic or the transcription is down.
+    #[must_use]
+    pub fn deaf(&self) -> bool {
+        self.deaf
+    }
+
     /// Whether a notice is shown (the status line shows it, with voice off too, so the failure text is seen).
     #[must_use]
     pub fn has_notice(&self) -> bool {
@@ -212,6 +228,14 @@ impl VoiceStrip {
             }
             SpeechEvent::OutputBack => self.output_lost = None,
             SpeechEvent::Notice(text) => self.notice = Some(text),
+            SpeechEvent::NotHearing(text) => {
+                self.notice = Some(text);
+                self.deaf = true;
+            }
+            SpeechEvent::Recovered => {
+                self.notice = None;
+                self.deaf = false;
+            }
             SpeechEvent::Note(text) => self.note = Some(text),
             answer => self.apply_answer(answer, now),
         }
@@ -222,6 +246,7 @@ impl VoiceStrip {
         self.on = on;
         self.phase = on.then_some(VoiceState::Listening);
         self.started = on.then_some(now);
+        self.deaf = false;
         if on {
             self.notice = None;
             return;
@@ -324,6 +349,7 @@ impl VoiceStrip {
                     status_text(VoiceState::Speaking, &self.heard, &words)
                 }
             }
+            VoiceState::Listening if self.deaf => "Not listening".to_owned(),
             VoiceState::Listening if self.held.is_some() => "Go on...".to_owned(),
             state => status_text(state, &self.heard, ""),
         }

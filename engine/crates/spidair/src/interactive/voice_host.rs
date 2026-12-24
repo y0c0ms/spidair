@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use spidair_agent::Agent;
 use spidair_tui::app::{AppCommand, UiRequest};
 use spidair_tui::voice::VoiceCommand;
-use spidair_tui::voice::status::{HELPER_STOPPED, TRANSCRIPTION_DOWN};
+use spidair_tui::voice::status::{
+    HELPER_STOPPED, MIC_STOPPED, TRANSCRIPTION_DOWN, TRANSCRIPTION_LOST, TRANSCRIPTION_WAITS,
+};
 use spidair_tui::voice::strip::SpeechEvent;
 use spidair_types::{AgentEvent, AssistantEvent, Message, StopReason, VOICE_NOTE, WaitReason, without_voice_note};
 use spidair_voice::ack::all_phrases;
@@ -42,13 +44,17 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// How often the clock is put to [`talk`] (held sentences, acknowledgements, progress words).
 const TICK: Duration = Duration::from_millis(100);
 
+// The stand-in for the helper is a shell command.
+#[cfg(test)]
+#[cfg(unix)]
+mod helper_tests;
+
 /// The notices the host shows (the strip's texts; the failures name no transcript or answer text).
 const NO_ENDPOINTS: &str = "Voice needs voice.sttUrl and voice.ttsUrl in settings.json";
 const NO_HELPER: &str = "The voice helper spidair-voice-io is not next to spidair";
 const SPEECH_DOWN: &str = "Speech is off: the speech service did not answer; text answers continue";
 const NO_MIC: &str = "No microphone found: voice is off";
 const NO_SPEAKER: &str = "No speaker found: answers stay as text";
-const MIC_STOPPED: &str = "The microphone stopped sending audio";
 const DEVICE_LOST: &str = "The audio device was lost: the default is used";
 const HELPER_ERROR: &str = "The voice helper reported an error";
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
@@ -429,6 +435,7 @@ impl Live {
             }
             Event::Notice { kind, detail } => match kind.as_str() {
                 "push_to_talk" | "not_spoken" => self.link.notice(&detail),
+                "stt_up" | "mic_back" => self.link.show(SpeechEvent::Recovered),
                 "half_duplex" => {
                     self.talk.canceller(false);
                     self.link.show(SpeechEvent::Note(detail));
@@ -474,10 +481,13 @@ impl Live {
     /// A helper fault: its kind names the failure (the detail is the helper's and is not shown). True when voice turns off.
     fn error(&mut self, kind: &str) -> bool {
         match kind {
-            "stt_down" => self.link.notice(TRANSCRIPTION_DOWN),
+            // Before the first utterance it is the check at the start, and the mic goes on.
+            "stt_down" if self.speech_end.is_none() => self.link.notice(TRANSCRIPTION_DOWN),
+            "stt_down" => self.link.show(SpeechEvent::NotHearing(TRANSCRIPTION_WAITS.to_owned())),
+            "stt_lost" => self.link.notice(TRANSCRIPTION_LOST),
             "tts_down" => self.link.notice(SPEECH_DOWN),
             "no_output" => self.link.notice(NO_SPEAKER),
-            "source_stalled" => self.link.notice(MIC_STOPPED),
+            "source_stalled" => self.link.show(SpeechEvent::NotHearing(MIC_STOPPED.to_owned())),
             "no_input" => {
                 self.link.show(SpeechEvent::Power(false));
                 self.link.notice(NO_MIC);

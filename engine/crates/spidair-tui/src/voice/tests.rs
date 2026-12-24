@@ -14,7 +14,9 @@ use crate::theme::{Theme, Token};
 use super::controls::{Controls, Hit, SpeedSetter};
 use super::keys::{self, Focus, VoiceKey};
 use super::render::{self, PanelGlyphs};
-use super::status::{HELPER_STOPPED, TRANSCRIPTION_DOWN, elapsed_text, remote_note_text, status_text};
+use super::status::{
+    HELPER_STOPPED, MIC_STOPPED, TRANSCRIPTION_DOWN, TRANSCRIPTION_WAITS, elapsed_text, remote_note_text, status_text,
+};
 use super::strip::{Segment, Shade, SpeechEvent, VoiceStrip};
 use super::{Speed, VoiceState};
 
@@ -210,7 +212,69 @@ fn transcription_down_text_is_on_the_strip() {
     let t = Instant::now();
     let mut s = on(t);
     s.apply(SpeechEvent::Notice(TRANSCRIPTION_DOWN.into()), t);
-    assert_eq!(s.live_line(t).as_deref(), Some("Transcription is down"));
+    assert_eq!(
+        s.live_line(t).as_deref(),
+        Some("Transcription is down: check voice.sttUrl")
+    );
+    assert!(!s.deaf(), "found at the start: what is said is still heard");
+    s.apply(SpeechEvent::Recovered, t);
+    assert!(!s.has_notice(), "the service answers again");
+}
+
+/// On a narrow screen the clock lost its last digit: "00:3" for 34 seconds.
+#[test]
+fn the_clock_is_shown_whole_or_not_at_all() {
+    let now = Instant::now();
+    let s = call_since(now);
+    let controls = Controls::new();
+    let mut widths = Vec::new();
+    for width in 30..=80 {
+        let view = render::View {
+            strip: &s,
+            controls: &controls,
+            glyphs: PanelGlyphs::of(GlyphTier::Nerd),
+            now,
+        };
+        let area = Rect::new(0, 0, width, 5);
+        let mut buf = Buffer::empty(area);
+        render::paint(area, &mut buf, &Theme::default(), view);
+        let line: String = (0..width).map(|x| buf[(x, 2)].symbol()).collect();
+        assert_eq!(line.contains("00:42"), line.contains(':'), "{width}: {line}");
+        if line.contains("00:42") {
+            widths.push(width);
+        }
+    }
+    // "you · mic open", two spaces and the clock, one space, the controls, the edges and the padding.
+    assert_eq!(widths.first(), Some(&(14 + 7 + 1 + 31 + 4)), "as soon as there is room");
+}
+
+/// The panel said "mic open" and "Listening..." while nothing was heard.
+#[test]
+fn the_panel_says_that_it_does_not_listen_until_what_failed_works_again() {
+    let t = Instant::now();
+    let mut s = on(t);
+    for text in [TRANSCRIPTION_WAITS, MIC_STOPPED] {
+        assert!(text.len() <= 54, "{text} is whole on a screen of 60 columns");
+        s.apply(SpeechEvent::NotHearing(text.into()), t);
+        let shown = panel_text(&s, false, t);
+        assert!(shown.contains(text) && shown.contains("you · not heard"), "{shown}");
+        assert!(shown.contains("You can type") && !shown.contains("mic open"), "{shown}");
+        // The last words may still come: they take the notice's place, and the mic is as it was.
+        s.apply(SpeechEvent::Heard("check the pods".into()), t);
+        assert!(panel_text(&s, false, t).contains("you · not heard"));
+        s.apply(SpeechEvent::Thinking, t);
+        s.apply(SpeechEvent::SpeechDone, t);
+        s.apply(SpeechEvent::Speaking, t);
+        s.apply(SpeechEvent::SpeechDone, t);
+        assert_eq!(s.status(t), "Not listening");
+        s.apply(SpeechEvent::Recovered, t);
+        assert!(!s.deaf() && panel_text(&s, false, t).contains("mic open"));
+        s.apply(SpeechEvent::Power(false), t);
+        s = on(t);
+    }
+    s.apply(SpeechEvent::NotHearing(MIC_STOPPED.into()), t);
+    s.apply(SpeechEvent::Power(true), t);
+    assert!(!s.deaf(), "a new helper hears");
 }
 
 #[test]

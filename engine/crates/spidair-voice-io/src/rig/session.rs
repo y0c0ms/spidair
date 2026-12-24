@@ -2,6 +2,7 @@
 //! canceller and the segmenter. Everything runs on the timeline the mic clock sets; the events it emits are in ms from
 //! `open`.
 
+use super::recover::{AGAIN, Recovery, Step};
 use super::{Msg, emit};
 use crate::canceller::{Canceller, SoftNlms};
 use crate::capture::{FrontEnd, LATENCY};
@@ -34,6 +35,9 @@ const OUTPUT_RETRY: Duration = Duration::from_secs(5);
 /// The generation id that is not a generation: a stop or a play of it is refused with an error (review finding 7). The
 /// probe's tone is not a generation at all: it has a lane of its own in the queue.
 const RESERVED_GEN: u64 = u64::MAX;
+/// The frames dropped after a mute or a released talk key: the front end's output is a frame behind the mic, and the
+/// noise suppressor overlaps into the next one.
+const SHUT_FRAMES: u8 = 2;
 /// The ERLE pass mark of the probe, in dB (design 5.3).
 const PASS_DB: f64 = 20.0;
 /// The sink the rig uses when `open` names none.
@@ -102,6 +106,20 @@ struct Probe {
     sum_near: f64,
 }
 
+/// The state of the live session's device tools.
+#[derive(Debug, Default)]
+struct Repair {
+    /// The devices follow `pactl`'s events (there was a `pactl` when voice turned on).
+    following: bool,
+    /// A tool stopped: the devices are reopened even if the route is the same.
+    stale: bool,
+    last_output_fault: Option<Instant>,
+    /// No playback tool works: sentences are reported as not played, until the devices are opened again.
+    no_speaker: bool,
+    /// The mic stopped and is being opened again.
+    mic: Recovery,
+}
+
 /// One open helper in rig mode.
 #[derive(Debug)]
 #[expect(
@@ -129,9 +147,10 @@ pub(crate) struct Session {
     /// `pactl subscribe`, which tells the session when to look at the route again, and when to.
     watch: Option<live::Tool>,
     devices_due: Option<Instant>,
-    /// The playback tool stopped: the devices are reopened even if the route is the same. When the last one did.
-    output_failed: bool,
-    last_output_fault: Option<Instant>,
+    /// The devices' tools that stopped, and what is done about it.
+    repair: Repair,
+    /// The frames still dropped after the user closed the mic.
+    shut: u8,
     /// `voice.bargeIn`.
     barge_allowed: bool,
     /// `voice.bargeInWithoutCanceller`: an output that does not say what it is counts as headphones.
@@ -212,15 +231,15 @@ impl Session {
             canceller_module: None,
             watch: None,
             devices_due: None,
-            output_failed: false,
-            last_output_fault: None,
+            repair: Repair::default(),
+            shut: 0,
             barge_allowed: open.barge_in.unwrap_or(true),
             unknown_is_headphones: headphones,
             gate_closed: false,
             sink_name: open.sink.clone().unwrap_or_else(|| DEFAULT_SINK.into()),
             linked: open.reference_map.as_deref().unwrap_or("aux") == "aux",
-            // Push to talk until `apply_mode` has checked the canceller state (SHOULD 3).
-            ptt_mode: true,
+            // `apply_mode` says the same with its notice; it is not run while the named output is gone.
+            ptt_mode: open.mode == "push_to_talk",
             requested: if open.mode == "push_to_talk" {
                 Mode::PushToTalk
             } else {
@@ -285,8 +304,11 @@ impl Session {
     fn open_live(&mut self) {
         route::unload_stale();
         if route::snapshot().is_some() {
-            self.watch = live::watch(self.tx.clone());
-            self.reroute();
+            self.repair.following = true;
+            let now = Instant::now();
+            if !self.reroute(now) {
+                self.repair.mic.mic_lost(now);
+            }
             return;
         }
         let (input, output) = (self.named_input.clone(), self.named_output.clone());
@@ -316,11 +338,25 @@ impl Session {
     /// (`no_output`: no speech) and capture still runs.
     fn open_output(&mut self, device: Option<&str>) {
         match live::Output::open(device, self.named_output.is_some(), self.tx.clone()) {
-            Ok(output) => self.output = Some(output),
-            Err(detail) => emit(&Event::Error {
-                kind: "no_output".into(),
-                detail,
-            }),
+            Ok(output) => {
+                self.output = Some(output);
+                self.repair.no_speaker = false;
+            }
+            Err(detail) => {
+                self.give_up_output();
+                emit(&Event::Error {
+                    kind: "no_output".into(),
+                    detail,
+                });
+            }
+        }
+    }
+
+    /// Nothing plays any more: the queued sentences are reported as not played, so nobody waits for their end.
+    fn give_up_output(&mut self) {
+        self.repair.no_speaker = true;
+        for generation in self.queue.drop_all().generations {
+            self.report_played(generation, "no_output");
         }
     }
 
@@ -329,49 +365,91 @@ impl Session {
         self.devices_due.get_or_insert(now + DEVICES_SETTLE);
     }
 
+    /// The device events ended: the sound server went away. The route is looked at until it answers again.
+    pub(crate) fn watch_ended(&mut self, now: Instant) {
+        self.watch = None;
+        self.devices_due.get_or_insert(now + AGAIN);
+    }
+
     /// The playback tool stopped by itself. With a followed route this is most often the device going: the route is
-    /// looked at again, and only a second stop soon after is reported (`no_output`).
+    /// looked at again, else the tool is started again. Only a second stop soon after is reported (`no_output`).
     pub(crate) fn output_fault(&mut self, detail: String, now: Instant) -> Option<Event> {
+        self.output = None;
         let again = self
+            .repair
             .last_output_fault
             .replace(now)
             .is_some_and(|last| now.saturating_duration_since(last) < OUTPUT_RETRY);
-        if self.watch.is_some() && !again {
-            self.output_failed = true;
-            self.devices_changed(now);
+        self.repair.stale = true;
+        if !again {
+            if self.repair.following {
+                self.devices_changed(now);
+            } else {
+                let output = self.named_output.clone();
+                self.open_output(output.as_deref());
+            }
             return None;
         }
+        self.give_up_output();
         Some(Event::Error {
             kind: "no_output".into(),
             detail,
         })
     }
 
-    /// Looks at the route again when an event asked for it. True when the devices were reopened.
+    /// Looks at the route again when an event asked for it, and opens the devices again when the mic stopped. True when
+    /// the devices were reopened.
     pub(crate) fn follow_devices(&mut self, now: Instant) -> bool {
+        match self.repair.mic.step(now) {
+            Step::Wait => {}
+            Step::Reopen => return self.reopen(now),
+            Step::GiveUp => emit(&Event::Error {
+                kind: "no_input".into(),
+                detail: "the microphone did not come back".into(),
+            }),
+        }
         if self.devices_due.is_none_or(|due| now < due) {
             return false;
         }
         self.devices_due = None;
-        self.reroute()
+        self.reroute(now)
+    }
+
+    /// Opens the devices again after the mic stopped.
+    fn reopen(&mut self, now: Instant) -> bool {
+        self.repair.stale = true;
+        if self.repair.following {
+            return self.reroute(now);
+        }
+        self.close_devices();
+        let (input, output) = (self.named_input.clone(), self.named_output.clone());
+        self.open_capture(input.as_deref());
+        self.open_output(output.as_deref());
+        true
     }
 
     /// Opens the devices the route now asks for, when it changed: the echo canceller for speakers, none for headphones,
     /// no output while a named device is gone (the speech waits in the queue). True when anything was reopened.
-    fn reroute(&mut self) -> bool {
+    fn reroute(&mut self, now: Instant) -> bool {
         let Some(snapshot) = route::snapshot() else {
+            // The sound server restarts: it is asked again.
+            self.devices_due = Some(now + AGAIN);
             return false;
         };
+        if self.watch.is_none() {
+            self.watch = live::watch(self.tx.clone());
+        }
         let next = route::resolve(
             &snapshot,
             self.named_output.as_deref(),
             self.named_input.as_deref(),
             self.route.as_ref(),
         );
-        if self.route.as_ref() == Some(&next) && !std::mem::take(&mut self.output_failed) {
+        if self.route.as_ref() == Some(&next) && !self.repair.stale {
             return false;
         }
-        self.output_failed = false;
+        self.repair.stale = false;
+        self.repair.no_speaker = false;
         let was_lost = self.route.as_ref().is_some_and(|r| r.sink.is_none());
         self.close_devices();
         let cancelled = match (&next.source, &next.sink) {
@@ -466,9 +544,10 @@ impl Session {
         self.canceller_module = None;
     }
 
-    /// Whether the named output is gone: the speech waits for it.
+    /// Whether the speech waits: the named output is gone, or the playback tool stopped and is about to be opened again.
     fn output_lost(&self) -> bool {
         self.route.as_ref().is_some_and(|r| r.sink.is_none())
+            || (self.repair.following && self.output.is_none() && !self.repair.no_speaker)
     }
 
     /// The `ready` event: the canceller state and the reference state. Sent after open and after each probe.
@@ -484,13 +563,32 @@ impl Session {
         self.mic_live
     }
 
-    /// The clip cannot be read any more: the watchdog stops.
-    pub(crate) fn mic_fault(&mut self) {
+    /// The clip cannot be read any more, or the capture tool stopped: the watchdog stops. The event to report, if any.
+    pub(crate) fn mic_fault(&mut self, detail: String, now: Instant) -> Option<Event> {
         self.mic_live = false;
+        if self.live {
+            return self.mic_lost(detail, now);
+        }
+        self.close_utterance();
+        Some(Event::Error {
+            kind: "mic_file".into(),
+            detail,
+        })
     }
 
-    /// The source stalled: an open utterance is closed at the stall (its voiced audio so far), not at the end of the source.
-    pub(crate) fn source_stalled(&mut self) {
+    /// The mic sends nothing more: what the user was saying goes to recognition as far as it was heard, and a live
+    /// session opens its devices again. The event to report, once for a fault and its failed repairs.
+    pub(crate) fn mic_lost(&mut self, detail: String, now: Instant) -> Option<Event> {
+        self.close_utterance();
+        let news = !self.live || self.repair.mic.mic_lost(now);
+        news.then(|| Event::Error {
+            kind: "source_stalled".into(),
+            detail,
+        })
+    }
+
+    /// An open utterance is closed here (its voiced audio so far), not at the end of the source.
+    fn close_utterance(&mut self) {
         if let Some(decision) = self.segmenter.close(self.timeline) {
             self.decided(decision, self.timeline);
         }
@@ -527,6 +625,12 @@ impl Session {
     /// segmenter. `near` is the clip's frame (silence once the clip has ended).
     pub(crate) fn frame(&mut self, near: &[i16]) {
         let base = self.timeline;
+        if self.repair.mic.heard() {
+            emit(&Event::Notice {
+                kind: "mic_back".into(),
+                detail: "the microphone sends audio again".into(),
+            });
+        }
         self.keep_alive_tick(base);
         // With the named output gone, nothing is taken: the speech goes on where it was once the device is back.
         let taken = if self.output_lost() {
@@ -584,17 +688,43 @@ impl Session {
                 detail: if gated { "closed (reply)".into() } else { "open".into() },
             });
         }
-        let forwarded = !gated && !self.switches.gate && !self.switches.mute && (!self.ptt_mode || self.switches.ptt);
+        let shut = self.shut();
+        let forwarded = !gated && !shut;
         let voiced = forwarded && self.detect(&fe);
         self.barge_frame(start, voiced);
-        if !self.turn.is_down() {
-            self.turn.push(&fe, start, voiced);
-            if let Some(decision) = self.segment(start, forwarded, voiced) {
-                self.decided(decision, start + FRAME as u64);
-            }
-        }
+        self.hear(&fe, start, forwarded, voiced);
         self.timeline = base + FRAME as u64;
         self.finish_probe();
+    }
+
+    /// Whether the user closed the mic for the audio the front end gives now: muted, gated, or the talk key up.
+    fn shut(&mut self) -> bool {
+        let closed = self.switches.gate || self.switches.mute || (self.ptt_mode && !self.switches.ptt);
+        let shut = closed || self.shut > 0;
+        self.shut = if closed {
+            SHUT_FRAMES
+        } else {
+            self.shut.saturating_sub(1)
+        };
+        shut
+    }
+
+    /// One front-end frame for recognition. A frame that is not `forwarded` is not kept anywhere: neither in the open
+    /// utterance, which it closes, nor in the audio kept from before a start.
+    fn hear(&mut self, fe: &[f32], start: u64, forwarded: bool, voiced: bool) {
+        if !self.turn.listens() {
+            self.segmenter.reset();
+            self.turn.forget();
+            return;
+        }
+        if forwarded {
+            self.turn.push(fe, start, voiced);
+        } else {
+            self.turn.forget();
+        }
+        if let Some(decision) = self.segment(start, forwarded, voiced) {
+            self.decided(decision, start + FRAME as u64);
+        }
     }
 
     /// The segmenter's step for one frame that starts at `start`. A frame that is not forwarded (gate, mute, push to talk
@@ -680,13 +810,10 @@ impl Session {
         }
     }
 
-    /// A speech-to-text answer from its thread: its events go out in order; a refusal stops capture.
+    /// A speech-to-text answer from its thread: its events go out in order.
     pub(crate) fn stt_done(&mut self, done: Done) {
         for event in self.turn.done(done) {
             emit(&event);
-        }
-        if self.turn.is_down() {
-            self.segmenter.reset();
         }
     }
 
@@ -789,13 +916,19 @@ impl Session {
     }
 
     /// `speak`: the sentence joins the synthesis queue; its PCM comes back as `Msg::Synth`, and the main loop queues it
-    /// for playback. Without a speech service the request is refused with a `tts_down` error.
+    /// for playback. Without a speech service the request is refused with a `tts_down` error. Every sentence gets its
+    /// `played`, also one that cannot be played: the host waits for it.
     fn speak(&mut self, generation: u64, text: String, voice: String, speed: f64) {
         if self.tts.is_none() {
             emit(&Event::Error {
                 kind: "tts_down".into(),
                 detail: "no speech service: voice.ttsUrl is not set".into(),
             });
+            self.report_played(generation, "failed");
+            return;
+        }
+        if self.repair.no_speaker {
+            self.report_played(generation, "no_output");
             return;
         }
         self.speech.push(Request {
@@ -879,21 +1012,29 @@ impl Session {
             }
         };
         self.speech.done(&request, audio.as_ref());
-        if let (Some(generation), Some(audio)) = (request.generation, audio) {
-            self.queue_audio(generation, audio);
+        match (request.generation, audio) {
+            (Some(generation), Some(audio)) => self.queue_audio(generation, audio),
+            (Some(generation), None) => self.report_played(generation, "failed"),
+            (None, _) => {}
         }
         self.synthesise();
     }
 
     /// Queues one sentence's audio for playback (a stopped generation refuses it).
     fn queue_audio(&mut self, generation: u64, audio: Audio) {
+        if self.repair.no_speaker {
+            self.report_played(generation, "no_output");
+            return;
+        }
+        let samples: Vec<f32> = audio.pcm.iter().map(|s| f32::from(*s) / 32768.0).collect();
+        if !self.queue.enqueue(generation, resample_tts_to_capture(&samples)) {
+            return;
+        }
         if let Some(ends) = audio.word_ends_ms {
             self.word_ends.insert(generation, ends);
         }
         let ms = u64::try_from(audio.pcm.len()).unwrap_or(0) * 1000 / u64::from(SAMPLE_RATE);
         *self.audio_ms.entry(generation).or_insert(0) += ms;
-        let samples: Vec<f32> = audio.pcm.iter().map(|s| f32::from(*s) / 32768.0).collect();
-        self.queue.enqueue(generation, resample_tts_to_capture(&samples));
     }
 
     fn stop(&mut self, generation: u64) {
@@ -1039,8 +1180,8 @@ impl Session {
             canceller_module: None,
             watch: None,
             devices_due: None,
-            output_failed: false,
-            last_output_fault: None,
+            repair: Repair::default(),
+            shut: 0,
             barge_allowed: true,
             unknown_is_headphones: false,
             gate_closed: false,
@@ -1142,6 +1283,9 @@ fn echo_gain_db() -> f64 {
         .unwrap_or(0.0)
         .clamp(-20.0, 20.0)
 }
+
+#[cfg(test)]
+mod fault_tests;
 
 #[cfg(test)]
 mod tests {

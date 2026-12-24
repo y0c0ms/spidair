@@ -9,6 +9,7 @@
 
 mod aec;
 mod barge;
+mod down;
 mod echo_path;
 mod fixtures;
 mod live_route;
@@ -19,6 +20,7 @@ mod p3;
 mod p3_measure;
 mod race;
 mod services;
+mod shut;
 mod spike;
 mod stdin;
 mod stop;

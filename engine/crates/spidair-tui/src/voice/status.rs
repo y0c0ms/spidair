@@ -4,8 +4,14 @@ use std::time::Duration;
 
 use super::VoiceState;
 
-/// F13: the speech-to-text endpoint refused or does not answer (VM-22).
-pub const TRANSCRIPTION_DOWN: &str = "Transcription is down";
+/// F13: the speech-to-text endpoint refused or does not answer (VM-22), found before anything was said.
+pub const TRANSCRIPTION_DOWN: &str = "Transcription is down: check voice.sttUrl";
+/// F13 for a recording: it is kept and sent again, and nothing new is heard until then.
+pub const TRANSCRIPTION_WAITS: &str = "Transcription is down: last words kept, not listening";
+/// The mic sends nothing, and is opened again.
+pub const MIC_STOPPED: &str = "The microphone stopped: trying to open it again";
+/// The speech service answers, but it will not take one recording.
+pub const TRANSCRIPTION_LOST: &str = "That was not transcribed: say it again";
 /// F16: the voice helper exited; voice is off (the text is this build's; the design gives no quoted text).
 pub const HELPER_STOPPED: &str = "Voice off: the voice helper stopped";
 

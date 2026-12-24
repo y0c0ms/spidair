@@ -1,7 +1,8 @@
 //! The speech-to-text side of a session (design 5.1, 6.1; VM-12, VM-15, VM-20, VM-21, VM-22, F13). The audio of an open
 //! utterance is kept in memory; a partial transcript goes out every 1.5 s while the user speaks; one final goes out per
-//! utterance with at least 500 ms of voice; finals are emitted in utterance order; a refused request stops capture.
-//! Requests run on their own threads and report back through the helper's message channel.
+//! utterance with at least 500 ms of voice; finals are emitted in utterance order; a refused final stops capture until the
+//! same service takes it: the recording is kept and sent again. Requests run on their own threads and report back through
+//! the helper's message channel.
 
 use crate::clients::{self, ClientError, Stt, stt_event};
 use crate::dsp::RATE;
@@ -10,9 +11,10 @@ use crate::protocol::Event;
 use crate::rig::Msg;
 use crate::synth;
 use crate::wav;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 /// Audio kept before a start (1 s): the run of voiced frames that makes a start lies inside it.
 const PRE_ROLL: usize = RATE as usize;
@@ -23,6 +25,10 @@ const LEAD_IN: u64 = RATE as u64 * 2 / 5;
 const PARTIAL_EVERY: u64 = 24_000;
 /// The most audio a partial sends: 20 s (VM-15).
 const PARTIAL_CAP: usize = 20 * RATE as usize;
+/// The longest wait before a refused recording is sent again; the first waits are 2, 4, 8 and 16 s.
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often a recording is sent again when the service answers, but with an error of the request's own (a 400, no text).
+const REFUSALS: u32 = 2;
 /// The vocabulary prompt: the names of the engine's commands and views (design 6.1). The user's own file is P9.
 const VOCAB_PROMPT: &str = "spidair, voice, settings, compact, resume, subagents, approve, cancel that";
 /// The notice when the prompt changed no word (VM-21): it names the server setting that keeps text context.
@@ -54,6 +60,27 @@ pub(crate) enum Done {
 struct Open {
     pcm: Vec<i16>,
     next_partial: u64,
+    /// Partials are asked for: until one fails (it is a preview; the final says whether the service is down).
+    previews: bool,
+}
+
+/// A recording sent for its final and not answered with a text yet.
+#[derive(Debug)]
+struct Sent {
+    wav: Arc<Vec<u8>>,
+    voiced_ms: u64,
+    /// How often it was refused.
+    refused: u32,
+}
+
+/// The wait before a recording that was refused `refused` times is sent again.
+fn retry_wait(refused: u32) -> Duration {
+    Duration::from_secs(1 << refused.min(5)).min(RETRY_MAX)
+}
+
+/// Whether the service may take the same recording a little later: it is down, busy or slow.
+fn passes(error: &ClientError) -> bool {
+    error.fails_over() || matches!(error, ClientError::Status(408 | 429))
 }
 
 /// The speech-to-text state of one open session.
@@ -67,7 +94,10 @@ pub(crate) struct Turn {
     next_seq: u64,
     next_emit: u64,
     ready: BTreeMap<u64, Option<String>>,
-    down: bool,
+    /// The recordings not answered yet, by their order.
+    sent: BTreeMap<u64, Sent>,
+    /// The ones among them that were refused: while there are any, no new utterance is heard (F13).
+    refused: BTreeSet<u64>,
     /// The number of the utterance `start` opened last: a partial carries it, so a partial of an earlier utterance is dropped.
     epoch: u64,
 }
@@ -84,14 +114,33 @@ impl Turn {
             next_seq: 0,
             next_emit: 0,
             ready: BTreeMap::new(),
-            down: false,
+            sent: BTreeMap::new(),
+            refused: BTreeSet::new(),
             epoch: 0,
         }
     }
 
-    /// Whether capture has stopped because the speech service refused a request (F13).
-    pub(crate) fn is_down(&self) -> bool {
-        self.down
+    /// Whether the speech service refused a recording that it has not taken since (F13).
+    fn is_down(&self) -> bool {
+        !self.refused.is_empty()
+    }
+
+    /// Whether the mic's frames are wanted: not while the service is down (F13), but an utterance that was open by then is
+    /// heard to its end.
+    pub(crate) fn listens(&self) -> bool {
+        !self.is_down() || self.open.is_some()
+    }
+
+    /// The mic was closed for a frame (muted, a reply playing, the service down): the audio kept from before a start is
+    /// dropped, so an utterance never holds what was said while it was closed.
+    pub(crate) fn forget(&mut self) {
+        self.tail.clear();
+    }
+
+    /// The audio of the open utterance.
+    #[cfg(test)]
+    pub(crate) fn heard(&self) -> Option<&[i16]> {
+        self.open.as_ref().map(|open| open.pcm.as_slice())
     }
 
     /// The startup check (VM-21): one known clip, sent with and without the vocabulary prompt.
@@ -125,7 +174,8 @@ impl Turn {
                 open.next_partial = now + PARTIAL_EVERY;
             }
             // A partial is sent only while the user is speaking (this frame is voiced) and one is not in flight.
-            if voiced && !self.partial_in_flight && !self.down {
+            let wanted = self.open.as_ref().is_some_and(|open| open.previews);
+            if voiced && wanted && !self.partial_in_flight && !self.is_down() {
                 self.send_partial();
             }
         }
@@ -140,6 +190,7 @@ impl Turn {
         self.open = Some(Open {
             pcm,
             next_partial: onset + PARTIAL_EVERY,
+            previews: true,
         });
     }
 
@@ -148,53 +199,59 @@ impl Turn {
         let Some(open) = self.open.take() else {
             return;
         };
-        if self.down || !sent_to_stt(voiced_ms) {
+        if self.stt.is_none() || !sent_to_stt(voiced_ms) {
             return;
         }
-        let Some(stt) = self.stt.clone() else {
-            return;
-        };
         let seq = self.next_seq;
         self.next_seq += 1;
-        let wav = wav::encode_mono16(&open.pcm, RATE);
+        let recording = Sent {
+            wav: Arc::new(wav::encode_mono16(&open.pcm, RATE)),
+            voiced_ms,
+            refused: 0,
+        };
+        self.sent.insert(seq, recording);
+        self.ask_final(seq, Duration::ZERO);
+    }
+
+    /// Sends the recording `seq` for its final, after `wait`.
+    fn ask_final(&self, seq: u64, wait: Duration) {
+        let (Some(stt), Some(sent)) = (self.stt.clone(), self.sent.get(&seq)) else {
+            return;
+        };
+        let (wav, voiced_ms) = (Arc::clone(&sent.wav), sent.voiced_ms);
         self.spawn(move || {
+            std::thread::sleep(wait);
             let result = clients::transcribe(&stt, &wav);
             Msg::Stt(Done::Final { seq, voiced_ms, result })
         });
     }
 
-    /// Capture stops: the open utterance is dropped with no final (F13).
-    fn stop(&mut self) {
-        self.open = None;
-        self.down = true;
-    }
-
     /// Takes a request's answer; returns the events to send, in order.
     ///
-    /// Once capture is down nothing more is emitted (SHOULD 2). A partial shows only while its own utterance is open: after
-    /// its final, or once a later utterance has started, it would overwrite the final on the live line, so it is dropped.
+    /// A partial shows only while its own utterance is open: after its final, or once a later utterance has started, it
+    /// would overwrite the final on the live line, so it is dropped. A final waits for the refused ones before it.
     pub(crate) fn done(&mut self, done: Done) -> Vec<Event> {
         match done {
             Done::Partial { epoch, result } => {
                 self.partial_in_flight = false;
-                match result {
-                    Err(error) => self.refused(&error),
-                    Ok(text) => self.partial(epoch, text),
+                if let Ok(text) = result {
+                    return self.partial(epoch, text);
                 }
+                if epoch == self.epoch
+                    && let Some(open) = self.open.as_mut()
+                {
+                    open.previews = false;
+                }
+                Vec::new()
             }
-            Done::Final { .. } if self.down => Vec::new(),
             Done::Final { seq, voiced_ms, result } => {
-                let mut events = Vec::new();
-                match result {
+                let mut events = match result {
                     Ok(text) => {
                         let keep = !text.is_empty() && keep_transcript(&text, voiced_ms);
-                        self.ready.insert(seq, keep.then_some(text));
+                        self.settle(seq, keep.then_some(text))
                     }
-                    Err(error) => {
-                        self.ready.insert(seq, None);
-                        events = self.refused(&error);
-                    }
-                }
+                    Err(error) => self.refuse(seq, &error),
+                };
                 events.extend(self.flush());
                 events
             }
@@ -211,7 +268,7 @@ impl Turn {
     /// A partial's text, shown only while its utterance is open and capture is up (SHOULD 2).
     fn partial(&self, epoch: u64, text: String) -> Vec<Event> {
         let current = self.open.is_some() && epoch == self.epoch;
-        if self.down || !current || text.is_empty() {
+        if self.is_down() || !current || text.is_empty() {
             Vec::new()
         } else {
             vec![transcript("partial", text)]
@@ -230,13 +287,38 @@ impl Turn {
         events
     }
 
-    /// A refused request: capture stops and the TUI is told once (F13).
-    fn refused(&mut self, error: &ClientError) -> Vec<Event> {
-        if self.down {
-            return Vec::new();
+    /// The recording `seq` has its answer (`None`: nothing to show). The TUI is told when the service works again.
+    fn settle(&mut self, seq: u64, text: Option<String>) -> Vec<Event> {
+        self.sent.remove(&seq);
+        self.ready.insert(seq, text);
+        if self.refused.remove(&seq) && !self.is_down() {
+            vec![Event::Notice {
+                kind: "stt_up".into(),
+                detail: "the speech service answers again".into(),
+            }]
+        } else {
+            Vec::new()
         }
-        self.stop();
-        vec![stt_event(error)]
+    }
+
+    /// The service refused the recording `seq`: it is kept and sent again, to the same service, and the TUI is told once
+    /// (F13). A recording that a working service will not take is given up after a few tries.
+    fn refuse(&mut self, seq: u64, error: &ClientError) -> Vec<Event> {
+        let told = self.is_down();
+        let refused = self.sent.get_mut(&seq).map_or(0, |sent| {
+            sent.refused += 1;
+            sent.refused
+        });
+        if !passes(error) && refused > REFUSALS {
+            let _ = self.settle(seq, None);
+            return vec![Event::Error {
+                kind: "stt_lost".into(),
+                detail: error.to_string(),
+            }];
+        }
+        self.refused.insert(seq);
+        self.ask_final(seq, retry_wait(refused));
+        if told { Vec::new() } else { vec![stt_event(error)] }
     }
 
     fn send_partial(&mut self) {
@@ -287,9 +369,9 @@ fn to_pcm(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::{Done, Turn};
-    use crate::clients::ClientError;
+    use crate::clients::{ClientError, Endpoint, Stt};
     use crate::protocol::Event;
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
 
     /// The events as `kind: text` or `error kind`, for the assertions.
     fn shown(events: &[Event]) -> Vec<String> {
@@ -361,6 +443,105 @@ mod tests {
             "a final after stt_down emits nothing: {:?}",
             shown(&late_final)
         );
+    }
+
+    /// A speech service that is asked nothing: its port is closed, and the answers are fed by hand.
+    fn with_service() -> Turn {
+        let stt = Stt::new(Endpoint::parse("http://127.0.0.1:1").unwrap(), None, None);
+        Turn::new(Some(Arc::new(stt)), mpsc::channel().0)
+    }
+
+    fn answer(turn: &mut Turn, seq: u64, result: Result<&str, ClientError>) -> Vec<String> {
+        shown(&turn.done(Done::Final {
+            seq,
+            voiced_ms: 1000,
+            result: result.map(str::to_owned),
+        }))
+    }
+
+    /// Ten minutes of speech were lost to one timeout, and nothing was heard until voice was turned off and on.
+    #[test]
+    fn a_refused_final_is_kept_until_the_service_takes_it_and_then_capture_goes_on() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        turn.end(1000);
+        turn.start(2000, 2000);
+        assert_eq!(answer(&mut turn, 0, Err(ClientError::Timeout)), ["error stt_down"]);
+        assert!(turn.sent.contains_key(&0), "the recording is kept");
+        assert!(turn.listens(), "the utterance being said is heard to its end");
+        turn.end(1000);
+        assert!(!turn.listens(), "F13: no new utterance while the service is down");
+        assert_eq!(
+            answer(&mut turn, 1, Err(ClientError::Refused)),
+            Vec::<String>::new(),
+            "told once"
+        );
+        assert!(
+            answer(&mut turn, 1, Ok("the second")).is_empty(),
+            "in order, and still down"
+        );
+        assert!(!turn.listens());
+        let up = answer(&mut turn, 0, Ok("the first"));
+        assert_eq!(up.len(), 3, "{up:?}");
+        assert!(up[0].contains("stt_up"));
+        assert_eq!(up[1..], ["final: the first", "final: the second"]);
+        assert!(turn.listens() && turn.sent.is_empty(), "nothing is left");
+    }
+
+    #[test]
+    fn a_recording_the_working_service_will_not_take_is_given_up_and_said() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        turn.end(1000);
+        assert_eq!(answer(&mut turn, 0, Err(ClientError::Status(400))), ["error stt_down"]);
+        assert_eq!(
+            answer(&mut turn, 0, Err(ClientError::Malformed("no text"))),
+            Vec::<String>::new()
+        );
+        assert_eq!(answer(&mut turn, 0, Err(ClientError::Status(400))), ["error stt_lost"]);
+        assert!(turn.listens() && turn.sent.is_empty());
+        turn.start(2000, 2000);
+        turn.end(1000);
+        assert_eq!(
+            answer(&mut turn, 1, Ok("next")),
+            ["final: next"],
+            "it holds nothing back"
+        );
+        // A service that is down is waited for, however long.
+        turn.start(4000, 4000);
+        turn.end(1000);
+        for error in [500, 503, 429, 408] {
+            answer(&mut turn, 2, Err(ClientError::Status(error)));
+        }
+        assert!(turn.sent.contains_key(&2) && !turn.listens());
+    }
+
+    #[test]
+    fn the_waits_before_a_recording_is_sent_again_grow_to_half_a_minute() {
+        let waits: Vec<u64> = (1..7).map(|n| super::retry_wait(n).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
+    }
+
+    /// A partial is a preview: its failure is no reason to stop, and it says so to nobody.
+    #[test]
+    fn a_failed_partial_only_ends_the_previews_of_its_utterance() {
+        let mut turn = with_service();
+        turn.start(0, 0);
+        let failed = |epoch| Done::Partial {
+            epoch,
+            result: Err(ClientError::Timeout),
+        };
+        assert_eq!(turn.done(failed(1)), []);
+        assert!(turn.listens());
+        assert_eq!(turn.open.as_ref().map(|o| o.previews), Some(false));
+        turn.push(&[0.1; 512], 30_000, true);
+        assert!(!turn.partial_in_flight, "no more previews of this one");
+        turn.end(1000);
+        turn.start(40_000, 40_000);
+        assert_eq!(turn.done(failed(1)), [], "late, of the utterance before");
+        assert_eq!(turn.open.as_ref().map(|o| o.previews), Some(true));
+        turn.push(&[0.1; 512], 70_000, true);
+        assert!(turn.partial_in_flight);
     }
 
     /// SHOULD 2 (review): a partial of an earlier utterance, answered after a later utterance has started, does not reach the

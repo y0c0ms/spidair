@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- voice: what you say while the mic is muted, or while a reply closes it, is no longer in the next message; a recording the speech service refuses is kept and sent again when it answers, and voice then goes on by itself; after a restart of the sound server, or a mic that stops, voice hears and speaks again within seconds, and ends with a notice if no mic comes back; while nothing is heard the panel says so; the mic is heard while a named headset is off; a sentence that could not be spoken no longer leaves the panel on "Speaking" (engine/voice-mic-safe)
 - tests: the mutation check of a branch plans its runs by time, so large branches do not hold up the merges (engine/mutation-shard-time)
 - docs: every capability has a spec made from the full read of the code (docs/engine/specs/README.md), all findings are in one ledger (docs/engine/review/ledger.md), and the gate refuses a spec that names a file that does not exist (engine/coverage-finish-spidair)
 - tests: the changed lines of the spidair crate can be checked by mutation (engine/mutation-spidair-crate)

@@ -187,7 +187,7 @@ pub enum Event {
         generation: u64,
         /// Time of the end in milliseconds from `open`.
         t_ms: u64,
-        /// `done`, `stopped` or `device_lost`.
+        /// `done`, `stopped`, `device_lost`, `failed` (it could not be synthesised) or `no_output` (no speaker works).
         reason: String,
     },
     /// A device changed: `lost`, `fallback` or `restored`.

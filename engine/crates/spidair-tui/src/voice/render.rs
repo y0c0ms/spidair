@@ -294,7 +294,10 @@ fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, 
         String::new()
     };
     let room = left_room.saturating_sub(used);
-    buf.set_stringn(lx, area.y, fit(&elapsed, room), usize::from(room), theme.fg(Token::Dim));
+    // Whole or not at all: "00:3" is another time.
+    if cols(&elapsed) <= room {
+        buf.set_stringn(lx, area.y, &elapsed, usize::from(room), theme.fg(Token::Dim));
+    }
 }
 
 /// The turn line's left part: "you · mic open" or "you · mic muted" (the mic is the user's turn), "agent · thinking",
@@ -309,6 +312,7 @@ fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme) -> Vec<(S
             (String::from(" agent"), text),
         ],
         VoiceState::Thinking => vec![(format!("agent {dot} thinking"), text)],
+        _ if strip.deaf() => vec![(format!("you {dot} not heard"), text)],
         _ if strip.muted() => vec![(format!("you {dot} mic muted"), text)],
         _ => vec![(format!("you {dot} mic open"), text)],
     }
@@ -524,6 +528,8 @@ fn you_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
     } else if words.is_empty() {
         let idle = if strip.muted() {
             "Mic muted. Unmute it to talk."
+        } else if strip.deaf() {
+            "Not listening. You can type."
         } else {
             "Listening. Ask anything."
         };
