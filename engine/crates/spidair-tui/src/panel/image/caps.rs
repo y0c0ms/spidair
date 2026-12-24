@@ -175,11 +175,11 @@ fn find_da1(reply: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 /// Writes [`QUERY`] to the controlling terminal and returns the reply up to DA1, or `None` when there is no terminal
-/// or no reply within `timeout`. The reader thread stops on DA1 itself, so it does not read past the reply; a
-/// terminal that never answers leaves it blocked on the next read (the one stray keystroke risk, documented).
+/// or no reply within `timeout`. A reply that comes later is still taken off the input, for [`LATE`], so it is not typed
+/// into the prompt.
 #[cfg(unix)]
 fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -189,21 +189,43 @@ fn query_tty(timeout: Duration) -> Option<Vec<u8>> {
     tty.flush().ok()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut reply = Vec::new();
-        let mut chunk = [0u8; 256];
-        while find_da1(&reply).is_none() {
-            match tty.read(&mut chunk) {
-                Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
-                _ => break,
-            }
-        }
         // The receiver may have timed out already; the reply is then dropped.
-        let _ = tx.send(reply);
+        let _ = tx.send(read_reply(tty, LATE));
     });
     match rx.recv_timeout(timeout) {
         Ok(reply) if !reply.is_empty() => Some(reply),
         _ => None,
     }
+}
+
+/// How long a reply may still come after the query. Whoever reads the terminal in that time takes the keys too, so it ends:
+/// a terminal that never answers had every later key taken from the app, Ctrl+C included.
+#[cfg(unix)]
+const LATE: Duration = Duration::from_secs(1);
+
+/// The bytes of `tty` up to the DA1 reply, or those that came within `limit`. It never waits in a read.
+#[cfg(unix)]
+fn read_reply(mut tty: impl std::io::Read + std::os::fd::AsFd, limit: Duration) -> Vec<u8> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let until = std::time::Instant::now() + limit;
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 256];
+    while find_da1(&reply).is_none() {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let wait = PollTimeout::try_from(left).unwrap_or(PollTimeout::ZERO);
+        let ready = poll(&mut [PollFd::new(tty.as_fd(), PollFlags::POLLIN)], wait);
+        match ready {
+            // A signal, such as a resize of the terminal. Past the limit the next poll does not wait.
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        match tty.read(&mut chunk) {
+            Ok(n) if n > 0 => reply.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
+    reply
 }
 
 #[cfg(not(unix))]
@@ -214,6 +236,132 @@ fn query_tty(_timeout: Duration) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader waited in `read` for a reply that never came, and took every key typed from then on.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_does_not_answer_keeps_its_keys() {
+        use std::io::{Read as _, Write as _};
+        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut keys = app.try_clone().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(read_reply(app, Duration::from_millis(50)), b"");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        terminal.write_all(b"x").unwrap();
+        let mut key = [0u8; 1];
+        keys.read_exact(&mut key).unwrap();
+        assert_eq!(&key, b"x", "the key after it is the app's");
+
+        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
+        terminal.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            terminal.write_all(b"\x1b[?62;4c").unwrap();
+            terminal
+        });
+        let reply = read_reply(app, Duration::from_secs(5));
+        assert!(
+            parse_reply(&reply).kitty && parse_reply(&reply).sixel,
+            "a slow answer is read whole"
+        );
+        late.join().unwrap();
+    }
+
+    /// A resize signals the process while it waits: the answer was then given up, and typed into the prompt.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_in_pieces_is_read_whole_while_the_window_is_resized() {
+        use std::io::Write as _;
+        use std::os::unix::thread::JoinHandleExt as _;
+        let resized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Without a handler the signal is ignored and interrupts nothing.
+        signal_hook::flag::register(signal_hook::consts::SIGWINCH, std::sync::Arc::clone(&resized)).unwrap();
+        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || read_reply(app, Duration::from_secs(10)));
+        // The mode report is not the end of the answer, and neither is half of DA1.
+        for piece in [&b"\x1b[?1016;2$y"[..], b"\x1b[?6", b"2;4c"] {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                nix::sys::pthread::pthread_kill(reader.as_pthread_t(), nix::sys::signal::Signal::SIGWINCH).unwrap();
+            }
+            // A reader that gave up has closed its end; the assertion below says so.
+            terminal.write_all(piece).ok();
+        }
+        assert_eq!(reader.join().unwrap(), b"\x1b[?1016;2$y\x1b[?62;4c");
+        assert!(resized.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_closes_in_its_answer_is_not_waited_for() {
+        use std::io::Write as _;
+        let (mut terminal, app) = std::os::unix::net::UnixStream::pair().unwrap();
+        terminal.write_all(b"\x1b[?6").unwrap();
+        drop(terminal);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(read_reply(app, Duration::from_secs(60))));
+        let reply = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(reply.as_deref(), Ok(&b"\x1b[?6"[..]), "it ends at once, with what came");
+    }
+
+    /// The file the child of [`the_controlling_terminal_is_asked`] writes its answer to.
+    #[cfg(unix)]
+    const ASKS_ENV: &str = "SPIDAIR_TEST_ASKS_THE_TERMINAL";
+
+    /// The query goes to the controlling terminal, so the test runs itself again in a terminal of its own and plays that
+    /// terminal: one that answers, and one that stays silent.
+    #[cfg(unix)]
+    #[test]
+    fn the_controlling_terminal_is_asked() {
+        use std::io::{Read as _, Write as _};
+        if let Some(out) = std::env::var_os(ASKS_ENV) {
+            crossterm::terminal::enable_raw_mode().unwrap();
+            let silent = query_tty(Duration::from_millis(50));
+            // The next query is not answered to the reader of the first.
+            std::thread::sleep(LATE);
+            let answered = query_tty(Duration::from_secs(20));
+            std::fs::write(
+                out,
+                format!("{silent:?} {:?}", answered.map(|reply| parse_reply(&reply))),
+            )
+            .unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let pty = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+        let name = "panel::image::caps::tests::the_controlling_terminal_is_asked";
+        command.args(["--exact", name, "--nocapture"]);
+        command.env(ASKS_ENV, &out);
+        let mut child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let (mut screen, mut keys) = (
+            pty.master.try_clone_reader().unwrap(),
+            pty.master.take_writer().unwrap(),
+        );
+        // Ends with the child, whose exit closes the terminal.
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 256];
+        let mut answered = false;
+        while let Ok(n @ 1..) = screen.read(&mut chunk) {
+            seen.extend_from_slice(&chunk[..n]);
+            // The first question stays without an answer.
+            if !answered && seen.windows(QUERY.len()).filter(|part| *part == QUERY).count() == 2 {
+                keys.write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c").unwrap();
+                answered = true;
+            }
+        }
+        child.wait().unwrap();
+        let caps = Caps {
+            kitty: true,
+            sixel: true,
+            ..Caps::default()
+        };
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("None {:?}", Some(caps)));
+    }
 
     #[test]
     fn the_pixel_mouse_reply_is_usable_when_the_mode_is_known() {

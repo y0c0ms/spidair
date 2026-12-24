@@ -56,7 +56,7 @@ pub struct TodoView {
     height: u16,
     /// The lines built at a width, which depend on the state, the questions and the width only (the theme is fixed for
     /// the session): `None` until the first render, and again after `set_state` or `set_questions`.
-    rows: Option<(u16, Vec<Line<'static>>)>,
+    rows: Option<(u16, IconMode, Vec<Line<'static>>)>,
     /// How many times the rows were built: the tests count them.
     #[cfg(test)]
     builds: usize,
@@ -181,15 +181,19 @@ impl SideView for TodoView {
             ..area
         };
         self.height = area.height;
-        if self.rows.as_ref().is_none_or(|(width, _)| *width != area.width) {
+        if self
+            .rows
+            .as_ref()
+            .is_none_or(|(width, icons, _)| (*width, *icons) != (area.width, cx.icons))
+        {
             let rows = self.body(cx.theme, area.width, cx.icons);
-            self.rows = Some((area.width, rows));
+            self.rows = Some((area.width, cx.icons, rows));
             #[cfg(test)]
             {
                 self.builds += 1;
             }
         }
-        let rows: &[Line<'static>] = self.rows.as_ref().map_or(&[], |(_, rows)| rows.as_slice());
+        let rows: &[Line<'static>] = self.rows.as_ref().map_or(&[], |(_, _, rows)| rows.as_slice());
         self.len = rows.len();
         self.offset = self.offset.min(self.max_offset());
         for (i, line) in rows.iter().skip(self.offset).take(usize::from(area.height)).enumerate() {
@@ -208,6 +212,8 @@ impl SideView for TodoView {
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.questions.on_key(key) {
+            // The mark or the typed answer changed: what is shown must be what Enter sends.
+            self.rows = None;
             return true;
         }
         match key.code {

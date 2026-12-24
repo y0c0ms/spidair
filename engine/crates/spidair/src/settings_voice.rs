@@ -492,7 +492,7 @@ fn mode_row(saved: &Map<String, Value>) -> SettingRow {
         "Listening mode",
         RowKind::Choice(MODES.iter().map(|(text, _)| (*text).to_owned()).collect()),
         json!(value),
-        "auto: open mic when the echo canceller is healthy, else push to talk. Takes effect at the next start.",
+        "auto, openMic: the mic listens while voice is on. pushToTalk: it starts muted, and alt+u opens and closes it. Takes effect at the next start.",
         warn,
     )
 }

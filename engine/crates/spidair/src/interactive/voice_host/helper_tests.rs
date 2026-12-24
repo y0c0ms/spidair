@@ -23,6 +23,8 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         .unwrap();
     let stdin = child.stdin.take().unwrap();
     let (ui, shown) = unbounded_channel();
+    // The hold on the microphone, in a folder of its own that nothing renews.
+    let dir = tempfile::tempdir().unwrap();
     let live = Live {
         id: 1,
         helper: Helper { child, stdin },
@@ -43,6 +45,7 @@ fn session() -> (Live, UnboundedReceiver<UiRequest>) {
         speech_end: None,
         note_queued: false,
         acknowledge: false,
+        hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
     };
     (live, shown)
 }

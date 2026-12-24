@@ -481,3 +481,32 @@ fn snapshot_todo_with_a_question_at_60_columns() {
         .set_questions(&[question("q1", &["yes", "skip"], Some("skip"))]);
     insta::assert_snapshot!("todo_question_60", screen(&mut p, 60, 14));
 }
+
+/// The mark moved in the state and not on the screen, so Enter sent an answer the operator did not see.
+#[test]
+fn an_answer_key_redraws_the_answer() {
+    let mut p = panel(Some(fixture()));
+    p.set_focused(true);
+    p.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("q", &["yes", "skip"], Some("skip"))]);
+    let text = |p: &mut SidePanel| {
+        let shown = render(p, 50, 20);
+        (0..20).map(|y| row(&shown, y)).collect::<Vec<_>>().join("\n")
+    };
+    let before = text(&mut p);
+    assert!(p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Left)));
+    let picked = text(&mut p);
+    assert_ne!(before, picked, "the mark moved");
+    let view = p.view_mut::<TodoView>().unwrap();
+    for k in [
+        KeyCode::Char('e'),
+        KeyCode::Char('m'),
+        KeyCode::Char('y'),
+        KeyCode::Char('w'),
+    ] {
+        assert!(view.on_key(key(k)));
+    }
+    let typed = text(&mut p);
+    assert!(typed.contains("myw"), "the typed answer is shown:\n{typed}");
+}

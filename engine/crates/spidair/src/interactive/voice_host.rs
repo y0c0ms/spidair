@@ -9,11 +9,13 @@
 //! - What is said and when is [`talk`]'s: the reply turned into speech, the engine's own words while the agent works, held
 //!   half sentences and the echo rule. This module carries out its [`talk::Act`]s.
 //! - Off: the helper is closed.
+//! - One session of this machine at a time has the microphone (`voice-owner.json` in the agent directory): two sessions that
+//!   listen would both act on one sentence.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,7 @@ use spidair_tui::voice::strip::SpeechEvent;
 use spidair_types::{AgentEvent, AssistantEvent, Message, StopReason, VOICE_NOTE, WaitReason, without_voice_note};
 use spidair_voice::ack::all_phrases;
 use spidair_voice::config::{ModeSetting, VoiceConfig};
+use spidair_voice::owner::{Claim, Owner, OwnerFile, pid_alive};
 use spidair_voice::protocol::{Command, Event, Open, command_line, decode_event};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 
@@ -59,6 +62,8 @@ const NO_MIC: &str = "No microphone found: voice is off";
 const NO_SPEAKER: &str = "No speaker found: answers stay as text";
 const DEVICE_LOST: &str = "The audio device was lost: the default is used";
 const HELPER_ERROR: &str = "The voice helper reported an error";
+/// Push to talk without a key of its own: the mute key does it.
+const PUSH_TO_TALK: &str = "Push to talk: the mic starts muted; alt+u opens and closes it";
 const DETECTOR_DOWN: &str = "The speech detector did not load: voice is off";
 
 /// Logs one voice step to `spidair.log` (timings, counts and kinds; never the transcript or the answer text).
@@ -135,6 +140,61 @@ struct Helper {
     stdin: ChildStdin,
 }
 
+/// This session's hold on the microphone, given back when it is dropped.
+struct Hold {
+    file: OwnerFile,
+    me: Owner,
+}
+
+impl Hold {
+    /// How often the hold is renewed: well inside the 20 s after which it counts as abandoned.
+    const BEAT: Duration = Duration::from_secs(5);
+
+    /// Takes the microphone for the session named `name`; `Err` is the notice that names who has it.
+    fn take(agent_dir: &Path, name: String, id: u64) -> Result<Self, String> {
+        let pid = std::process::id();
+        let hold = Self {
+            file: OwnerFile::new(agent_dir.join("voice-owner.json")),
+            me: Owner {
+                session_id: format!("{pid}-{id}"),
+                name,
+                pid,
+                heartbeat_ms: 0,
+            },
+        };
+        hold.renew().map(|()| hold)
+    }
+
+    /// Takes or keeps the microphone. A file that cannot be used does not keep voice from working.
+    fn renew(&self) -> Result<(), String> {
+        let now = spidair_types::ids::now_ms();
+        let me = Owner {
+            heartbeat_ms: now,
+            ..self.me.clone()
+        };
+        // A holder with this very pid is this process before a restart (`exec` keeps the pid): it is gone.
+        let alive = |owner: &Owner| owner.pid != me.pid && pid_alive(owner.pid);
+        match self.file.claim(&me, now, alive) {
+            Ok(Claim::Refused { owner }) => Err(format!(
+                "Voice is on in another session ({owner}): turn it off there first"
+            )),
+            Ok(Claim::Taken) => Ok(()),
+            Err(e) => {
+                log(&format!("the owner file is not usable: {e}"));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Err(e) = self.file.release(&self.me.session_id) {
+            log(&format!("the owner file was not released: {e}"));
+        }
+    }
+}
+
 /// One voice session of the helper: the helper and the conversation as voice follows it.
 struct Live {
     id: u64,
@@ -149,6 +209,8 @@ struct Live {
     note_queued: bool,
     /// `voice.acknowledge`: the engine's phrases are rendered ahead only when it may say them.
     acknowledge: bool,
+    /// The microphone is this session's for as long as the helper runs.
+    hold: Arc<Hold>,
 }
 
 /// The voice runtime of the session. Holds nothing while voice is off.
@@ -156,24 +218,65 @@ struct Live {
 pub(crate) struct Voice {
     live: Mutex<Option<Live>>,
     next_id: AtomicU64,
+    /// The mic is muted. It outlives a helper: a new one listens until it is told, and the panel goes on saying "Muted".
+    muted: AtomicBool,
+    /// The helper to start instead of the installed one.
+    helper: Option<PathBuf>,
 }
 
 impl Voice {
+    /// Renews the hold on the microphone while voice session `id` runs. A machine that slept may have lost it to another
+    /// session: this one then stops listening.
+    fn keep(self: &Arc<Self>, id: u64, hold: &Arc<Hold>) {
+        let (voice, hold) = (Arc::downgrade(self), Arc::downgrade(hold));
+        std::thread::spawn(move || {
+            // `None` once the session is over and its hold is gone.
+            let renewed = || {
+                std::thread::sleep(Hold::BEAT);
+                hold.upgrade().map(|hold| hold.renew())
+            };
+            let ended = std::iter::repeat_with(renewed).find(|renewed| !matches!(renewed, Some(Ok(()))));
+            if let (Some(Some(Err(notice))), Some(voice)) = (ended, voice.upgrade()) {
+                voice.end(id, &notice);
+            }
+        });
+    }
+
+    /// Ends voice session `id`, if it is still the one in place, and says why.
+    fn end(&self, id: u64, notice: &str) {
+        if let Some(live) = self.lock().take_if(|live| live.id == id) {
+            live.link.show(SpeechEvent::Power(false));
+            live.link.notice(notice);
+            live.close();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Live>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts the helper with `config` (voice on). A helper that cannot start turns the strip off with a notice.
-    fn start(self: &Arc<Self>, link: Link, config: &VoiceConfig) {
+    fn start(self: &Arc<Self>, link: Link, config: &VoiceConfig, agent_dir: &Path, name: String) {
         let (Some(stt_url), Some(tts_url)) = (config.stt_url.clone(), config.tts_url.clone()) else {
             link.show(SpeechEvent::Power(false));
             link.notice(NO_ENDPOINTS);
             return;
         };
-        let Some(path) = helper_path() else {
+        let Some(path) = self.helper.clone().or_else(helper_path) else {
             link.show(SpeechEvent::Power(false));
             link.notice(NO_HELPER);
             return;
+        };
+        // The helper of before gives the microphone back first.
+        self.stop();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let hold = match Hold::take(agent_dir, name, id) {
+            Ok(hold) => Arc::new(hold),
+            Err(notice) => {
+                link.show(SpeechEvent::Power(false));
+                link.notice(&notice);
+                return;
+            }
         };
         let mut helper_process = Process::new(&path);
         helper_process
@@ -196,30 +299,18 @@ impl Voice {
             link.notice(NO_HELPER);
             return;
         };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         log(&format!("helper started (pid {}, mode {:?})", child.id(), config.mode));
         let mut helper = Helper { child, stdin };
-        let open = Open {
-            device_in: config.input_device.clone(),
-            device_out: config.output_device.clone(),
-            mode: match config.mode {
-                ModeSetting::PushToTalk => "push_to_talk".to_owned(),
-                ModeSetting::Auto | ModeSetting::OpenMic => "open_mic".to_owned(),
-            },
-            silence_ms: config.silence_ms,
-            mic_file: None,
-            sink: None,
-            reference_map: None,
-            rig_suspend_sink: None,
-            rig_pcm_dir: None,
-            stt_url: Some(stt_url),
-            stt_model: config.stt_model.clone(),
-            stt_fallback_url: config.stt_fallback_url.clone(),
-            tts_url: Some(tts_url),
-            barge_in: Some(config.barge_in),
-            barge_in_without_canceller: Some(config.barge_in_without_canceller),
-        };
-        helper.send(&Command::Open(open));
+        helper.send(&Command::Open(open_of(config, stt_url, tts_url)));
+        if config.mode == ModeSetting::PushToTalk {
+            self.muted.store(true, Ordering::SeqCst);
+            link.show(SpeechEvent::Note(PUSH_TO_TALK.to_owned()));
+        }
+        let muted = self.muted.load(Ordering::SeqCst);
+        if muted {
+            helper.send(&Command::Mute { on: true });
+        }
+        link.show(SpeechEvent::Muted(muted));
         let mut live = Live {
             id,
             helper,
@@ -233,9 +324,11 @@ impl Voice {
             speech_end: None,
             note_queued: false,
             acknowledge: config.acknowledge,
+            hold: Arc::clone(&hold),
         };
         live.prepare_phrases();
         let previous = self.lock().replace(live);
+        self.keep(id, &hold);
         if let Some(previous) = previous {
             previous.close();
         }
@@ -278,6 +371,9 @@ impl Voice {
 
     /// A command of the panel while voice is on.
     fn command(&self, command: VoiceCommand) {
+        if let VoiceCommand::Mute(on) = command {
+            self.muted.store(on, Ordering::SeqCst);
+        }
         let mut guard = self.lock();
         let Some(live) = guard.as_mut() else { return };
         match command {
@@ -324,6 +420,28 @@ impl Voice {
             live.link.notice(HELPER_STOPPED);
             reap(live.helper.child, false);
         }
+    }
+}
+
+/// What the helper is opened with.
+fn open_of(config: &VoiceConfig, stt_url: String, tts_url: String) -> Open {
+    Open {
+        device_in: config.input_device.clone(),
+        device_out: config.output_device.clone(),
+        // Push to talk too: the helper then waits for a talk key, and there is none. The mute key takes its place.
+        mode: "open_mic".to_owned(),
+        silence_ms: config.silence_ms,
+        mic_file: None,
+        sink: None,
+        reference_map: None,
+        rig_suspend_sink: None,
+        rig_pcm_dir: None,
+        stt_url: Some(stt_url),
+        stt_model: config.stt_model.clone(),
+        stt_fallback_url: config.stt_fallback_url.clone(),
+        tts_url: Some(tts_url),
+        barge_in: Some(config.barge_in),
+        barge_in_without_canceller: Some(config.barge_in_without_canceller),
     }
 }
 
@@ -560,10 +678,11 @@ impl Live {
 
     /// Closes the helper: it releases its devices and exits; a helper that does not exit in time is killed.
     fn close(self) {
-        let Live { mut helper, .. } = self;
+        let Live { mut helper, hold, .. } = self;
         helper.send(&Command::Close);
         drop(helper.stdin);
         reap(helper.child, true);
+        drop(hold);
     }
 }
 
@@ -604,7 +723,13 @@ pub(super) fn command(controls: &Controls, command: VoiceCommand) {
 fn start(controls: &Controls) {
     let link = link(controls);
     match read_config(&controls.agent_dir) {
-        Ok(config) => controls.voice.start(link, &config),
+        Ok(config) => {
+            let folder = controls.cwd();
+            let name = folder
+                .file_name()
+                .map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+            controls.voice.start(link, &config, &controls.agent_dir, name);
+        }
         Err(text) => {
             link.show(SpeechEvent::Power(false));
             link.notice(&text);
@@ -637,4 +762,296 @@ fn link(controls: &Controls) -> Link {
 /// The agent's relay passes each event here (the answer's speech).
 pub(super) fn agent_event(controls: &Controls, event: &AgentEvent) {
     controls.voice.agent_event(event);
+}
+
+// The stand-in for the helper is a shell script. Two attributes: clippy's `allow-unwrap-in-tests` knows `cfg(test)`, not `cfg(all(test, unix))`.
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use spidair_types::Model;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+
+    /// A helper that writes the commands it gets to `got`, until its stdin ends. The shell stays (no `exec`): it holds the
+    /// helper's stdout open, whose end means that the helper stopped.
+    fn fake_helper(dir: &Path, got: &Path) -> Arc<Voice> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("helper.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >> '{}'\n", got.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Arc::new(Voice {
+            helper: Some(script),
+            ..Voice::default()
+        })
+    }
+
+    fn test_link() -> (Link, UnboundedReceiver<UiRequest>) {
+        struct Never;
+        impl spidair_types::Provider for Never {
+            fn stream(
+                &self,
+                _req: spidair_types::StreamRequest,
+                _cancel: spidair_types::CancelToken,
+            ) -> tokio::sync::mpsc::Receiver<AssistantEvent> {
+                tokio::sync::mpsc::channel(1).1
+            }
+        }
+        let (ui, shown) = unbounded_channel();
+        let cfg = spidair_agent::AgentConfig::new(Arc::new(Never), Model::default());
+        let link = Link {
+            ui,
+            agent: Agent::new(cfg),
+            commands: unbounded_channel().0.downgrade(),
+        };
+        (link, shown)
+    }
+
+    fn with_services(mode: ModeSetting) -> VoiceConfig {
+        VoiceConfig {
+            stt_url: Some("http://127.0.0.1:1".into()),
+            tts_url: Some("http://127.0.0.1:1".into()),
+            mode,
+            ..VoiceConfig::default()
+        }
+    }
+
+    /// The commands the helpers got, once there are `count` of them; the phrases rendered ahead are not counted.
+    fn commands(got: &Path, count: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(got).unwrap_or_default();
+            let sent: Vec<String> = text
+                .lines()
+                .filter(|l| !l.contains("prepare"))
+                .map(str::to_owned)
+                .collect();
+            if sent.len() >= count || Instant::now() > until {
+                return sent;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn texts(shown: &mut UnboundedReceiver<UiRequest>) -> String {
+        let mut out = String::new();
+        while let Ok(request) = shown.try_recv() {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{request:?}\n"));
+        }
+        out
+    }
+
+    /// The panel said "Muted" and the new helper listened: what was said in the room became a prompt.
+    #[tokio::test]
+    async fn a_mute_outlives_voice_off_and_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let config = with_services(ModeSetting::Auto);
+        voice.start(test_link().0, &config, dir.path(), "a".into());
+        voice.command(VoiceCommand::Mute(true));
+        voice.stop();
+        assert_eq!(commands(&got, 3).len(), 3, "open, mute, close");
+        let (link, mut shown) = test_link();
+        voice.start(link, &config, dir.path(), "a".into());
+        let sent = commands(&got, 5);
+        assert!(
+            sent[3].contains("open") && sent[4].contains("mute") && sent[4].contains("true"),
+            "{sent:?}"
+        );
+        assert!(texts(&mut shown).contains("Muted(true)"));
+        voice.stop();
+    }
+
+    #[tokio::test]
+    async fn push_to_talk_starts_muted_and_says_which_key_talks() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let (link, mut shown) = test_link();
+        voice.start(link, &with_services(ModeSetting::PushToTalk), dir.path(), "a".into());
+        let sent = commands(&got, 2);
+        assert!(sent[0].contains("open_mic") && sent[1].contains("mute"), "{sent:?}");
+        let shown = texts(&mut shown);
+        assert!(shown.contains("Muted(true)") && shown.contains("alt+u"), "{shown}");
+        voice.stop();
+    }
+
+    /// Two sessions with voice on both acted on one sentence.
+    #[tokio::test]
+    async fn one_session_of_the_machine_has_the_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = Process::new("sleep").arg("60").spawn().unwrap();
+        let owner = OwnerFile::new(dir.path().join("voice-owner.json"));
+        let now = spidair_types::ids::now_ms();
+        let them = Owner {
+            session_id: "them".into(),
+            name: "cluster".into(),
+            pid: other.id(),
+            heartbeat_ms: now,
+        };
+        assert_eq!(owner.claim(&them, now, |_| true).unwrap(), Claim::Taken);
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let (link, mut shown) = test_link();
+        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        let said = texts(&mut shown);
+        assert!(
+            said.contains("Power(false)") && said.contains("another session (cluster)"),
+            "{said}"
+        );
+        assert!(!got.exists(), "no second helper listens");
+
+        owner.release("them").unwrap();
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        assert_eq!(owner.holder().unwrap().unwrap().name, "a");
+        voice.stop();
+        assert_eq!(owner.holder().unwrap(), None, "voice off gives it back");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// Another process of this machine that has voice too: the holder it is in the owner file, and its process.
+    fn other_session() -> (Owner, Child) {
+        let process = Process::new("sleep").arg("60").spawn().unwrap();
+        let them = Owner {
+            session_id: "them".into(),
+            name: "cluster".into(),
+            pid: process.id(),
+            heartbeat_ms: spidair_types::ids::now_ms(),
+        };
+        (them, process)
+    }
+
+    /// The panel's own way: the helper listens or not as the panel says, over voice off and on.
+    #[tokio::test]
+    async fn the_helper_is_told_what_the_panel_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let settings = r#"{"voice":{"sttUrl":"http://127.0.0.1:1/stt","ttsUrl":"http://127.0.0.1:1/tts"}}"#;
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let (mut controls, _shown) = crate::interactive::tests::controls(test_link().0.agent, Vec::new());
+        controls.agent_dir = dir.path().to_path_buf();
+        controls.voice = fake_helper(dir.path(), &got);
+        let owner = OwnerFile::new(dir.path().join("voice-owner.json"));
+
+        command(&controls, VoiceCommand::On);
+        assert_eq!(
+            owner.holder().unwrap().unwrap().name,
+            "nowhere",
+            "named after its folder"
+        );
+        command(&controls, VoiceCommand::Mute(true));
+        command(&controls, VoiceCommand::Off);
+        assert_eq!(commands(&got, 3).len(), 3);
+        command(&controls, VoiceCommand::On);
+        assert_eq!(commands(&got, 5).len(), 5);
+        command(&controls, VoiceCommand::Mute(false));
+        command(&controls, VoiceCommand::Off);
+        assert_eq!(commands(&got, 7).len(), 7);
+        command(&controls, VoiceCommand::On);
+        command(&controls, VoiceCommand::Off);
+
+        let told: Vec<String> = commands(&got, 9)
+            .iter()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                format!("{} {}", line["cmd"].as_str().unwrap(), line["on"])
+            })
+            .collect();
+        let first = ["open null", "mute true", "close null"];
+        let still_muted = ["open null", "mute true", "mute false", "close null"];
+        let listening = ["open null", "close null"];
+        assert_eq!(told, [&first[..], &still_muted, &listening].concat());
+        assert!(
+            std::fs::read_to_string(&got)
+                .unwrap()
+                .contains("http://127.0.0.1:1/stt")
+        );
+    }
+
+    /// The hold is renewed: a session that listens for longer than the 20 s of a heartbeat keeps the microphone.
+    #[tokio::test]
+    async fn a_session_that_listens_keeps_the_others_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = fake_helper(dir.path(), &dir.path().join("got"));
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        let owner = OwnerFile::new(dir.path().join("voice-owner.json"));
+        let (them, mut other) = other_session();
+        let refused = Claim::Refused { owner: "a".into() };
+        let alive = |holder: &Owner| pid_alive(holder.pid);
+        assert_eq!(
+            owner.claim(&them, spidair_types::ids::now_ms(), alive).unwrap(),
+            refused
+        );
+
+        let since = owner.holder().unwrap().unwrap().heartbeat_ms;
+        let until = Instant::now() + Hold::BEAT * 4;
+        while owner.holder().unwrap().unwrap().heartbeat_ms == since && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let later = since + spidair_voice::owner::STALE_HEARTBEAT_MS + 1;
+        assert_eq!(owner.claim(&them, later, alive).unwrap(), refused);
+        voice.stop();
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// A machine that slept: its hold was too old and another session took the microphone. Both would listen.
+    #[tokio::test]
+    async fn a_session_that_lost_the_microphone_stops_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let (link, mut shown) = test_link();
+        voice.start(link, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        let owner = OwnerFile::new(dir.path().join("voice-owner.json"));
+        let (them, mut other) = other_session();
+        assert_eq!(owner.claim(&them, them.heartbeat_ms, |_| false).unwrap(), Claim::Taken);
+
+        let until = Instant::now() + Hold::BEAT * 3;
+        while voice.lock().is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let said = texts(&mut shown);
+        assert!(
+            said.contains("Power(false)") && said.contains("another session (cluster)"),
+            "{said}"
+        );
+        assert!(commands(&got, 2)[1].contains("close"), "the helper no longer listens");
+        assert_eq!(owner.holder().unwrap(), Some(them), "the microphone stays theirs");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// A crash or a restart leaves the holder in the file, with a heartbeat of a moment ago.
+    #[tokio::test]
+    async fn a_holder_that_is_gone_does_not_keep_the_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = fake_helper(dir.path(), &dir.path().join("got"));
+        let owner = OwnerFile::new(dir.path().join("voice-owner.json"));
+        let (crashed, mut other) = other_session();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        // `exec` keeps the pid: the session before the restart had this one.
+        let restarted = Owner {
+            pid: std::process::id(),
+            ..crashed.clone()
+        };
+        // Without /proc only the age of the heartbeat tells a crash.
+        let gone = if cfg!(target_os = "linux") {
+            vec![restarted, crashed]
+        } else {
+            vec![restarted]
+        };
+        for before in gone {
+            assert_eq!(
+                owner.claim(&before, before.heartbeat_ms, |_| true).unwrap(),
+                Claim::Taken
+            );
+            voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+            assert_eq!(owner.holder().unwrap().unwrap().name, "a");
+            voice.stop();
+        }
+    }
 }

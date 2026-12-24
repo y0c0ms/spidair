@@ -64,8 +64,9 @@ grep-searcher.workspace = true
 [target.'cfg(unix)'.dependencies]
 mio.workspace = true
 signal-hook.workspace = true
-# The Jobs tab's shell is ended by its process group (`killpg`, panel/side/panel_terminal.rs).
-nix = { workspace = true, features = ["signal"] }
+# The Jobs tab's shell is ended by its process group (`killpg`, panel/side/panel_terminal.rs); the terminal query waits for
+# its reply with a time limit (`poll`, panel/image/caps.rs).
+nix = { workspace = true, features = ["poll", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
 # The Windows clipboard's image (clipboard_image/windows.rs). clipboard-win makes the Win32 clipboard calls, so this crate
@@ -87,7 +88,8 @@ tempfile.workspace = true
 # `test-util` pauses the clock so the approval deadline is tested in milliseconds, not in 30 s.
 tokio = { workspace = true, features = ["rt", "test-util"] }
 
-# The draw budget reads the thread CPU clock (panel_browser_app); the wall clock counts the other tests.
+# The draw budget reads the thread CPU clock (panel_browser_app); the wall clock counts the other tests. `pthread`: a signal to
+# the thread that waits for the terminal's answer (panel/image/caps.rs).
 [target.'cfg(unix)'.dev-dependencies]
-nix = { workspace = true, features = ["time"] }
+nix = { workspace = true, features = ["pthread", "time"] }
 
