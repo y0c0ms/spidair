@@ -1,0 +1,265 @@
+# The archives of a release, built and smoke-tested on their own OS. A reusable workflow: release.yml calls it for a tag (after
+# ci.yml passed on the tag commit), and nightly.yml calls it every night, so the nightly run is the release's own build and
+# smoke test, creating nothing. The archives are the ones a user installs: the Linux tarball (glibc 2.35 or newer) and the
+# Windows zip (x86_64-pc-windows-gnu, the target the updater names). Each archive is unpacked and run on its own OS: `--version`
+# must name the workspace version, the golden path (tests/it/golden_path.rs: the real binary, the mock model, a tool call, a
+# resumed session read back from disk) and cache_prefix_stability run against it. The archive also holds the PDF helper
+# (`spidair-pdf`, the `pdf` extension's renderer) and the voice helper (`spidair-voice-io`, started by spidair when voice turns on)
+# beside `spidair`: the smoke step checks each is there and answers.
+# SHA384SUMS and its build provenance (actions/attest-build-provenance: Sigstore, classical ECDSA P-256, not post-quantum).
+# The ML-DSA-65 signature is made off-CI by the maintainer (release.yml, docs/engine/CI.md).
+name: archive
+
+on:
+  workflow_call:
+
+# No token permissions by default: each job asks for what it needs below. The caller grants id-token and attestations.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: workspace version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          set -eu
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("engine/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "workspace version $version"
+
+  build:
+    name: build (${{ matrix.archive }})
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # ubuntu-22.04: the archive needs glibc 2.35 or newer, which is what the release notes state.
+          - os: ubuntu-22.04
+            archive: linux
+          - os: windows-2025
+            archive: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
+      attestations: write  # stores the build provenance as attestations of this repository
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SPIDAIR_BUILD_COMMIT: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ matrix.archive == 'windows' && '1.100.0-x86_64-pc-windows-gnu' || '1.100.0' }}
+      - name: mingw gcc (the gnu host's linker)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - name: release binary (gemini on, native to this OS)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair --features gemini
+      - name: release helper binaries (spidair-pdf and spidair-voice-io, native to this OS)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair-pdf -p spidair-voice-io
+      - name: archive (the names of public-release.sh, linux)
+        if: matrix.archive == 'linux'
+        working-directory: engine
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/archives" dist
+          cp target/release/spidair dist/spidair
+          cp target/release/spidair-pdf dist/spidair-pdf
+          cp target/release/spidair-voice-io dist/spidair-voice-io
+          tar -C dist -czf "$RUNNER_TEMP/archives/spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz" spidair spidair-pdf spidair-voice-io
+      - name: archive (windows)
+        if: matrix.archive == 'windows'
+        working-directory: engine
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, "$env:RUNNER_TEMP\archives" | Out-Null
+          Copy-Item target\release\spidair.exe dist\spidair.exe
+          Copy-Item target\release\spidair-pdf.exe dist\spidair-pdf.exe
+          Copy-Item target\release\spidair-voice-io.exe dist\spidair-voice-io.exe
+          Compress-Archive -Path dist\spidair.exe, dist\spidair-pdf.exe, dist\spidair-voice-io.exe -DestinationPath "$env:RUNNER_TEMP\archives\spidair-$env:VERSION-x86_64-pc-windows-gnu.zip"
+      - name: provenance for the archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/archives/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.archive }}
+          path: ${{ runner.temp }}/archives/*
+          if-no-files-found: error
+
+  smoke:
+    name: smoke the archive (${{ matrix.archive }})
+    needs: [version, build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            archive: linux
+          - os: windows-2025
+            archive: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-${{ matrix.archive }}
+          path: ${{ runner.temp }}/archives
+      - name: unpack the archive (linux)
+        if: matrix.archive == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/archives"/spidair-*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          {
+            echo "SPIDAIR_SMOKE_BINARY=$RUNNER_TEMP/unpacked/spidair"
+            echo "SPIDAIR_SMOKE_HELPER=$RUNNER_TEMP/unpacked/spidair-pdf"
+            echo "SPIDAIR_SMOKE_VOICE_HELPER=$RUNNER_TEMP/unpacked/spidair-voice-io"
+          } >> "$GITHUB_ENV"
+      - name: unpack the archive (windows)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP unpacked
+          Expand-Archive -Path (Get-ChildItem "$env:RUNNER_TEMP\archives\spidair-*.zip").FullName -DestinationPath $dest
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_BINARY=$dest\spidair.exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_HELPER=$dest\spidair-pdf.exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_VOICE_HELPER=$dest\spidair-voice-io.exe"
+      - name: the unpacked binary is this release (linux)
+        if: matrix.archive == 'linux'
+        run: |
+          set -eu
+          got=$("$SPIDAIR_SMOKE_BINARY" --version | cut -d' ' -f2)
+          test "$got" = "$VERSION" || { echo "--version says $got, the workspace is $VERSION" >&2; exit 1; }
+      - name: the unpacked binary is this release (windows)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          $got = (& $env:SPIDAIR_SMOKE_BINARY --version).Split(' ')[1]
+          if ($got -ne $env:VERSION) { throw "--version says $got, the workspace is $env:VERSION" }
+      - name: the PDF helper is in the archive and answers its protocol (both OSes)
+        run: |
+          set -eu
+          helper="${SPIDAIR_SMOKE_HELPER//\\//}"
+          test -f "$helper" || { echo "no spidair-pdf in the archive" >&2; exit 1; }
+          # The helper takes no flags: it serves JSON lines on stdin. An info request for a file that does not exist is
+          # answered with a failed reply for id 1, and the helper exits 0 when its input closes.
+          reply=$(printf '%s\n' '{"id":1,"op":"info","path":"/nonexistent/smoke.pdf"}' | "$helper")
+          echo "$reply"
+          case "$reply" in
+            *'"id":1'*'"ok":false'*) ;;
+            *) echo "the helper did not answer the protocol" >&2; exit 1 ;;
+          esac
+      - name: the voice helper is in the archive and answers its protocol (both OSes)
+        run: |
+          set -eu
+          helper="${SPIDAIR_SMOKE_VOICE_HELPER//\//}"
+          test -f "$helper" || { echo "no spidair-voice-io in the archive" >&2; exit 1; }
+          # A probe before open opens no device: the helper answers with an error of kind not_open, then exits 0 on close.
+          reply=$(printf '%s\n' '{"cmd":"probe","tone_ms":100}' '{"cmd":"close"}' | "$helper")
+          echo "$reply"
+          case "$reply" in
+            *'"ev":"error"'*'"kind":"not_open"'*) ;;
+            *) echo "the voice helper did not answer the protocol" >&2; exit 1 ;;
+          esac
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ matrix.archive == 'windows' && '1.100.0-x86_64-pc-windows-gnu' || '1.100.0' }}
+      - name: mingw gcc (the gnu host's linker)
+        if: matrix.archive == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      # The test crate is built from the tag's source; the binary it runs is the unpacked archive (SPIDAIR_SMOKE_BINARY).
+      - name: cache_prefix_stability (release stop-ship gate, against the archive binary's test build)
+        working-directory: engine
+        shell: bash
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(cache_prefix_stability)' --no-fail-fast
+      - name: golden path against the unpacked archive binary
+        working-directory: engine
+        shell: bash
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
+      # The Windows console and ConPTY tests (windows_console.rs, windows_conpty.rs, Windows only) against the unpacked zip:
+      # the paste fix of 0.2.8 is proven in the binary the release ships, not only in the build of the tag.
+      - name: ConPTY and console tests against the unpacked archive binary (windows)
+        if: matrix.archive == 'windows'
+        working-directory: engine
+        shell: bash
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/))' --no-fail-fast
+
+  checksums:
+    name: SHA384SUMS
+    needs: [version, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write  # Sigstore identity for the build provenance (attest-build-provenance)
+      attestations: write  # stores the build provenance as attestations of this repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: SHA384SUMS
+        working-directory: dist
+        run: |
+          set -eu
+          sha384sum spidair-*.tar.gz spidair-*.zip > SHA384SUMS
+          cat SHA384SUMS
+      - name: provenance for the sums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/SHA384SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
