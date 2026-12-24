@@ -147,7 +147,11 @@ impl<W: Write> Backend for ScrollBackend<W> {
 
     fn show_cursor(&mut self) -> io::Result<()> {
         self.cursor_visible = true;
-        self.inner.show_cursor()
+        // A terminal that is gone is found by the flush of the same frame. Here an error would reach ratatui's `Drop`, which
+        // prints it to the same dead terminal: that print panics, and the panic report ended the engine with an abort
+        // before its clean-up (two core dumps, 2026-12-24).
+        self.inner.show_cursor().ok();
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::effect::Effect;
 use crate::event::{EventName, HostEvent};
@@ -66,10 +66,17 @@ pub trait Extension: Send {
         let _ = list;
     }
 
-    /// The session's id and file, before an event: `{"id": string|null, "file": string|null}`. The host sets it for each
+    /// The session's id and file, the agent's model and its working directory, before an event: `{"id": string|null, "file":
+    /// string|null, "model": string|null, "cwd": string|null}`. The host sets it for each
     /// event, since an extension cannot read the session manager. The default does nothing.
     fn set_session(&mut self, session: &Value) {
         let _ = session;
+    }
+
+    /// The settings saved for the extension (`nativeExtensions.settings.<name>` of the agent's `settings.json`, what `spidair ext`
+    /// and `/settings` write), given once by the host before the first event. The default does nothing.
+    fn set_settings(&mut self, settings: &Map<String, Value>) {
+        let _ = settings;
     }
 
     /// The latch that is set while away mode is on, given once by the host before the first event: an extension that
@@ -79,13 +86,13 @@ pub trait Extension: Send {
         let _ = latch;
     }
 
-    /// The session's background jobs that are still running (bash commands, async subagents), before a tick. The host
+    /// The session's background jobs that are still running (bash commands, async subagents), before a tick and before `agent_settled`. The host
     /// sets them, since an extension cannot see the agent's job list. The default does nothing.
     fn set_running_jobs(&mut self, jobs: &[RunningJob]) {
         let _ = jobs;
     }
 
-    /// Whether the agent waits for its provider before a tick (a used-up usage window, a refusal): it is busy or idle for
+    /// Whether the agent waits for its provider, before a tick and before `agent_settled` (a used-up usage window, a refusal): it is busy or idle for
     /// hours with nothing wrong, and nobody can make it go faster. The default does nothing.
     fn set_usage_waiting(&mut self, waiting: bool) {
         let _ = waiting;
@@ -309,6 +316,16 @@ impl Registry {
             }
             let latch = Arc::clone(latch);
             let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_away_latch(latch)));
+            if let Err(payload) = outcome {
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+            }
+        }
+    }
+
+    /// Gives every extension its saved settings (see [`Extension::set_settings`]).
+    pub fn set_settings(&mut self, settings: &Map<String, Value>) {
+        for slot in &mut self.extensions {
+            let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_settings(settings)));
             if let Err(payload) = outcome {
                 self.notices.extend(slot.record_panic(payload.as_ref()));
             }

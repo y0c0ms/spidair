@@ -23,6 +23,7 @@ mod config_discovery;
 mod conversation_switch_pty;
 mod dep_updates;
 mod edit_pane_pty;
+mod exit_pty;
 mod exit_resume_hint_pty;
 mod ext_cli;
 mod ext_effects;

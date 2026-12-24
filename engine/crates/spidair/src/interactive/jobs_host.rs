@@ -33,6 +33,9 @@ pub(super) async fn reply_run(controls: &Controls, id: &str, text: &str) {
             RunStatus::Waiting | RunStatus::Interrupted | RunStatus::Done | RunStatus::Failed
         )
     });
+    // The report belongs to the conversation the operator answered in. The run may work for a long time, and another session
+    // may be open when it ends.
+    let session = controls.agent.config().session_id;
     if let Err(e) = runner.reply(id, text).await {
         controls.notify(format!("Could not send to run {id}: {e}"), Level::Error);
         return;
@@ -43,6 +46,7 @@ pub(super) async fn reply_run(controls: &Controls, id: &str, text: &str) {
     if paused {
         runner.registry().expect_delivery(&[id.to_owned()], id);
         let result = next_result(runner, id).await;
-        spidair_agent::deliver_recovered(&controls.agent, id, SUBAGENT_TOOL, &result);
+        let report = spidair_agent::recovered_result(id, SUBAGENT_TOOL, &result);
+        controls.agent.deliver_to(session, report);
     }
 }

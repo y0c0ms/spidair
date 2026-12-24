@@ -193,7 +193,7 @@ fn a_replaced_transcript_shows_only_the_new_events() {
 }
 
 #[test]
-fn a_prefilled_editor_takes_the_text_only_when_empty() {
+fn a_prefilled_editor_keeps_what_was_typed_since() {
     let mut app = App::new(Theme::default());
     let now = Instant::now();
     app.handle_ui(UiRequest::PrefillEditor("again".into()), now);
@@ -205,5 +205,9 @@ fn a_prefilled_editor_takes_the_text_only_when_empty() {
     let mut app = App::new(Theme::default());
     press(&mut app, KeyCode::Char('x'));
     app.handle_ui(UiRequest::PrefillEditor("again".into()), now);
-    assert_eq!(press(&mut app, KeyCode::Enter), Some(AppCommand::Prompt("x".into())));
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::Prompt("again\n\nx".into())),
+        "the text the engine gives back was dropped when something was typed since"
+    );
 }

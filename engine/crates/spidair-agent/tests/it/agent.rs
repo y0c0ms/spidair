@@ -9,7 +9,7 @@ use common::{
 };
 use serde_json::json;
 use spidair_agent::{
-    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered, job_tool,
+    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, job_tool, recovered_result,
 };
 use spidair_types::{
     AgentEvent, BoxFuture, CancelToken, CustomMessage, Error, Job, JobProgress, Message, Result, StopReason,
@@ -347,7 +347,7 @@ async fn a_recovered_job_result_is_sent_once_and_its_job_is_told() {
     let told = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&told);
     agent.set_job_delivered(Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned()))));
-    deliver_recovered(&agent, "run-old", "subagent", &ToolOutput::text("the report"));
+    agent.deliver(recovered_result("run-old", "subagent", &ToolOutput::text("the report")));
     agent.wait_idle().await;
     assert_eq!(mock.count(), 1);
     let sent: String = mock.request(0).messages.iter().map(said).collect();
@@ -1291,6 +1291,38 @@ async fn a_result_of_another_session_waits_for_that_session() {
         .filter(|m| format!("{m:?}").contains("bg done"))
         .count();
     assert_eq!(results, 1);
+}
+
+/// The report of a run the operator answered went to whichever session was open when the run ended.
+#[tokio::test]
+async fn a_result_delivered_to_a_session_waits_until_that_session_is_open() {
+    let mock = Mock::new(vec![text("heard"), text("heard too")]);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.session_id = Some("b".into());
+    let sink = Arc::clone(&told);
+    cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
+    let agent = Agent::new(cfg);
+    let report = |text: &str| recovered_result("run-1", "subagent", &ToolOutput::text(text));
+
+    agent.deliver_to(Some("a".into()), report("the report of a"));
+    assert!(agent.is_idle() && agent.messages().is_empty(), "session b gets no run");
+    assert!(told.lock().unwrap()[0].contains("run-1"), "{told:?}");
+    assert!(agent.take_owed().is_empty(), "nothing is owed to session b");
+
+    agent.deliver_to(Some("b".into()), report("the report of b"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 1, "the session in place gets its own at once");
+    assert_eq!(told.lock().unwrap().len(), 1, "nothing to say about that one");
+
+    agent.set_session_id(Some("a".into()));
+    agent.replace_messages(Vec::new());
+    let owed = agent.take_owed();
+    assert!(agent.is_idle(), "taken, not delivered: the host asks first");
+    assert_eq!(owed.len(), 1);
+    assert!(format!("{:?}", owed[0]).contains("the report of a"));
+    agent.deliver_owed();
+    assert!(agent.is_idle(), "taken once");
 }
 
 /// A job that ends while the host opens another session (a question may be open for minutes): no turn starts, the result waits

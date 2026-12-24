@@ -1,0 +1,187 @@
+//! What a session switch does with what waits for the session left behind: its queued messages, and what the opened session is
+//! owed.
+
+use super::*;
+use crate::cmd_session::Branch;
+
+/// A run over a session of one exchange, with a steer and a follow-up queued.
+fn with_queued(dir: &Path) -> (Controls, UnboundedReceiver<UiRequest>, UnboundedSender<AppCommand>) {
+    let mut here = Session::create(dir, dir).unwrap();
+    chat(&mut here, &["before", "ok"]);
+    let (controls, ui, tx, _commands) = session_controls(dir, Some(here));
+    controls.agent.steer(UserMessage::new("steer of a"));
+    controls.agent.follow_up(UserMessage::new("then this"));
+    (controls, ui, tx)
+}
+
+/// Checks that the queue is empty and its messages are in the editor, below `head`.
+fn assert_in_the_editor(controls: &Controls, ui: &mut UnboundedReceiver<UiRequest>, head: &str) {
+    assert_eq!(controls.agent.clear_queues(), (Vec::new(), Vec::new()));
+    let sent = drain(ui);
+    let wanted = format!("{head}steer of a\n\nthen this");
+    let editors: Vec<_> = sent
+        .iter()
+        .filter_map(|r| match r {
+            UiRequest::PrefillEditor(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(editors, [wanted.as_str()]);
+    assert!(notices(&sent).contains(&("2 queued messages moved to the editor".to_owned(), Level::Info)));
+}
+
+/// Text meant for one conversation was sent in the next one: `/new` left it in the queue, and the first prompt took it along.
+#[tokio::test]
+async fn a_new_session_puts_the_queued_messages_of_the_old_one_in_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx) = with_queued(dir.path());
+    assert!(apply(&controls, AppCommand::NewSession).await);
+    assert_in_the_editor(&controls, &mut ui, "");
+}
+
+#[tokio::test]
+async fn a_resume_puts_the_queued_messages_of_the_old_session_in_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx) = with_queued(dir.path());
+    let mut other = Session::create(dir.path(), dir.path()).unwrap();
+    chat(&mut other, &["elsewhere", "ok"]);
+    let path = other.path().to_owned();
+    drop(other);
+    controls.switch_to(&path).await;
+    assert_in_the_editor(&controls, &mut ui, "");
+}
+
+/// A session that cannot be opened leaves the run and its queue alone.
+#[tokio::test]
+async fn a_resume_that_fails_leaves_the_queue_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx) = with_queued(dir.path());
+    controls.switch_to(&dir.path().join("gone.jsonl")).await;
+    assert!(notices(&drain(&mut ui))[0].0.starts_with("Session not opened"));
+    let queued = (vec!["steer of a".to_owned()], vec!["then this".to_owned()]);
+    assert_eq!(controls.agent.clear_queues(), queued);
+}
+
+#[tokio::test]
+async fn a_fork_puts_the_queued_messages_below_the_chosen_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx) = with_queued(dir.path());
+    let branch = Branch {
+        session: Session::create(dir.path(), dir.path()).unwrap(),
+        editor: Some("chosen".into()),
+        notice: "Forked.".into(),
+    };
+    controls.take_branch(branch).await;
+    assert_in_the_editor(&controls, &mut ui, "chosen\n\n");
+}
+
+#[tokio::test]
+async fn a_copy_of_a_lost_session_puts_the_queued_messages_in_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx) = with_queued(dir.path());
+    controls.agent.replace_messages(vec![UserMessage::new("before").into()]);
+    controls.save_copy().await;
+    assert_in_the_editor(&controls, &mut ui, "");
+}
+
+/// `/resume` of a session that is owed a report started a run at once, and its request re-wrote the whole cached prompt: the
+/// question of a start was not asked.
+#[tokio::test]
+async fn a_resume_asks_before_an_owed_report_rewrites_the_prompt() {
+    let model = Model {
+        provider: "anthropic".into(),
+        id: "claude-haiku-5-5".into(),
+        api: "anthropic-messages".into(),
+        compat: Some(json!({"supportsMidConvoEffort": true})),
+        ..Model::default()
+    };
+    for (choice, sent) in [(Some(0), 1), (None, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owed = Session::create(dir.path(), dir.path()).unwrap();
+        owed.append_message(Message::User(UserMessage::new("hi"))).unwrap();
+        owed.append_message(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::text("ok")],
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            timestamp: 10,
+            usage: spidair_types::Usage {
+                cache_read: 50_000,
+                ..spidair_types::Usage::default()
+            },
+            request_settings: Some("mid-convo-effort-1/0000000000000000".into()),
+            ..AssistantMessage::default()
+        }))
+        .unwrap();
+        let (path, id) = (owed.path().to_owned(), owed.id().to_owned());
+        drop(owed);
+        let here = Session::create(dir.path(), dir.path()).unwrap();
+        let (mut controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(here));
+        let (started, mut requests) = unbounded_channel();
+        let gate = Arc::new(Semaphore::new(10));
+        let agent = Agent::new(AgentConfig::new(Arc::new(Gated { gate, started }), model.clone()));
+        controls.agent = agent.clone();
+        let report = spidair_types::ToolOutput::text("the report");
+        agent.deliver_to(Some(id), spidair_agent::recovered_result("run-1", "subagent", &report));
+
+        let resuming = tokio::spawn(async move { controls.switch_to(&path).await });
+        let (title, reply) = question(&mut ui).await;
+        assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+        assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
+        reply.send(choice).unwrap();
+        resuming.await.unwrap();
+        agent.wait_idle().await;
+        let count = std::iter::from_fn(|| requests.try_recv().ok()).count();
+        assert_eq!(count, sent, "{choice:?}");
+        // Put off, it is in the next request of this session.
+        agent.prompt(UserMessage::new("go on")).await;
+        assert!(agent.messages().iter().any(|m| format!("{m:?}").contains("the report")));
+    }
+}
+
+/// The app sends a steer while it still thinks a run is active, as after a restart that waited for the end of a turn. Only a
+/// prompt was answered; a steer and a follow-up were dropped without a word.
+#[tokio::test]
+async fn text_typed_while_the_engine_stops_goes_back_to_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), None);
+    let _taken = controls.agent.take_for_hand_over();
+    for command in [
+        AppCommand::Prompt("words".into()),
+        AppCommand::Steer("words".into()),
+        AppCommand::FollowUp("words".into()),
+    ] {
+        assert!(apply(&controls, command).await);
+        let sent = drain(&mut ui);
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, UiRequest::Dequeued(texts) if texts == &["words"])),
+            "{sent:?}"
+        );
+        assert!(notices(&sent)[0].0.starts_with("not sent, the engine is stopping"));
+    }
+}
+
+/// `/new` left the provider on the prompt-cache lifetime the session before had chosen, while every cost question counted with
+/// the setting.
+#[tokio::test]
+async fn a_new_session_has_the_cache_lifetime_of_the_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::fixed([(spidair_config::MODELS_DEV_URL, "off")]);
+    let config = Arc::new(Config::load(AgentDir::new(dir.path()), env.clone()).unwrap());
+    let session = Session::create(dir.path(), dir.path()).unwrap();
+    let (mut controls, _ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+    let usage = usage_host::service(dir.path()).unwrap();
+    controls.host = Arc::new(RpcHost::new(config, usage, &env, dir.path()));
+    let configured = controls.long_retention();
+    let other = if configured { "short" } else { "long" };
+    let key = SaveKey::Session {
+        key: SessionKey::CacheRetention,
+    };
+    controls.save_setting(&key, &json!(other)).await;
+    assert_eq!(controls.long_retention(), !configured);
+    assert!(apply(&controls, AppCommand::NewSession).await);
+    assert!(
+        !controls.host.set_long_retention(configured),
+        "the provider is built with the setting already"
+    );
+}
