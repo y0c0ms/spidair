@@ -1,0 +1,19 @@
+---
+source: crates/spidair-tui/tests/it/chrome.rs
+expression: "widgets_buffer(&w, 40)"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 40, height: 2 },
+    content: [
+        " ⠸ Working... (esc to interrupt)        ",
+        "[editor]                                ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 0, fg: Indexed(12), bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 0, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 3, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 7, y: 0, fg: Indexed(7), bg: Reset, underline: Reset, modifier: NONE,
+        x: 32, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
