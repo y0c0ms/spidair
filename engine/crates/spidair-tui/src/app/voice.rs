@@ -1,0 +1,547 @@
+//! The app's side of the voice panel: the state the panel keeps, its keys and mouse (the chords of
+//! [`crate::voice::keys`], the hit areas of [`crate::voice::controls`]), the events the helper sends in, and the paint
+//! of the panel and the round button (see [`crate::voice::render`]).
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
+use super::App;
+use super::prompt::LOCAL_PROVIDERS;
+use crate::boot::glyph::GlyphTier;
+use crate::theme::Theme;
+use crate::voice::Speed;
+use crate::voice::VoiceCommand;
+use crate::voice::controls::{Controls, Hit, SpeedSetter};
+use crate::voice::keys::{self, Focus, VoiceKey};
+use crate::voice::render::{self, BUTTON_WIDTH, NOTICE_ROWS, PANEL_ROWS};
+use crate::voice::strip::{SpeechEvent, VoiceStrip};
+
+/// The panel's state inside the app.
+#[derive(Debug, Clone, Default)]
+pub(super) struct VoiceUi {
+    /// The reducer: the call, the live line and the agent's text.
+    pub(super) strip: VoiceStrip,
+    /// The speed and the picker, and the hit areas of the last frame.
+    pub(super) controls: Controls,
+    /// The last frame drew the panel (it had rows): an idle panel asks for no wake-up (VM-194).
+    pub(super) drawn: bool,
+    /// Voice is configured (both endpoints set): the round button shows at the prompt's end with voice off.
+    pub(super) configured: bool,
+    /// The command the last key or click asked of the host (taken by the caller at once, see `take_voice_command`).
+    pub(super) outbox: Option<VoiceCommand>,
+}
+
+/// Where a picked speed goes: the host, which speaks the next sentence at it. Saving it to `voice.speed` is the settings'
+/// job; until then the speed holds for this run.
+struct SpeedSink<'a>(&'a mut Option<VoiceCommand>);
+
+impl SpeedSetter for SpeedSink<'_> {
+    fn set_speed(&mut self, speed: Speed) {
+        *self.0 = Some(VoiceCommand::Speed(speed));
+    }
+}
+
+impl App {
+    /// The voice strip's state.
+    #[must_use]
+    pub fn voice(&self) -> &VoiceStrip {
+        &self.voice.strip
+    }
+
+    /// The voice controls: the speed and the picker.
+    #[must_use]
+    pub fn voice_controls(&self) -> &Controls {
+        &self.voice.controls
+    }
+
+    /// The command the last voice key or click asked of the host, if any; the caller sends it on the command channel.
+    pub(super) fn take_voice_command(&mut self) -> Option<VoiceCommand> {
+        self.voice.outbox.take()
+    }
+
+    /// A voice event (from the helper, or a test) at `now`.
+    pub fn voice_event(&mut self, event: SpeechEvent, now: Instant) {
+        self.voice.strip.apply(event, now);
+        self.dirty = true;
+    }
+
+    /// The rows the panel takes above the prompt: the status line and the box while voice is on, the status line alone
+    /// when voice is off and a notice shows, else none.
+    pub(super) fn voice_height(&self) -> u16 {
+        if self.voice.strip.is_on() {
+            PANEL_ROWS
+        } else if self.voice.strip.has_notice() {
+            NOTICE_ROWS
+        } else {
+            0
+        }
+    }
+
+    /// The wake-up the panel asks for (VM-194): with voice on and the panel drawn, the next whole second, for the call
+    /// row's elapsed time. Voice off, or a panel with no rows, asks for none.
+    pub(super) fn voice_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.voice.strip.is_on() || !self.voice.drawn {
+            return None;
+        }
+        let into_second = self.voice.strip.elapsed(now).subsec_nanos();
+        let rest = Duration::from_secs(1).saturating_sub(Duration::from_nanos(u64::from(into_second)));
+        // A sentence playing at a known pace moves the highlighted word: wake up often enough to follow it.
+        let rest = if self.voice.strip.is_pacing() {
+            rest.min(Duration::from_millis(120))
+        } else {
+            rest
+        };
+        Some(now + rest)
+    }
+
+    /// Paints the panel into `panel` and the round button at the right end of the prompt line (`prompt`, the full
+    /// width), and keeps the hit areas for the next click. The round button is drawn only when `round` (the prompt line
+    /// is shown, VM-48), with voice off as well as on.
+    pub(super) fn paint_voice(
+        ui: &mut VoiceUi,
+        (panel, prompt): (Rect, Rect),
+        buf: &mut Buffer,
+        theme: &Theme,
+        now: Instant,
+        (round, tier): (bool, GlyphTier),
+    ) {
+        let glyphs = render::PanelGlyphs::of(tier);
+        let mut hits = Vec::new();
+        ui.drawn = panel.height > 0;
+        if ui.drawn && ui.strip.is_on() {
+            let view = render::View {
+                strip: &ui.strip,
+                controls: &ui.controls,
+                glyphs,
+                now,
+            };
+            hits = render::paint(panel, buf, theme, view);
+        } else if ui.drawn
+            && let Some(notice) = ui.strip.live_line(now)
+        {
+            // Voice off: the notice alone, one line, no controls (they would be clickable with nothing behind them).
+            buf.set_stringn(
+                panel.x,
+                panel.y,
+                &notice,
+                usize::from(panel.width),
+                theme.fg(crate::theme::Token::Warning),
+            );
+        }
+        if round {
+            let row = if prompt.height >= 2 { prompt.y + 1 } else { prompt.y };
+            let width = BUTTON_WIDTH.min(prompt.width);
+            let area = Rect::new(prompt.right().saturating_sub(width), row, width, 1);
+            hits.push(render::paint_round(area, buf, theme, ui.strip.is_on(), glyphs));
+        }
+        ui.controls.set_hits(hits);
+    }
+
+    /// A key the voice panel takes before the prompt (VM-95): the picker's keys while it is open, then the chords. The
+    /// keys wait while another box has them (a dialog, the overlay, the side column, the find bar), the picker and the
+    /// chords alike, so Esc, the arrows and Enter go to that box. `true` when the key was used.
+    pub(super) fn voice_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if self.keys_elsewhere() {
+            return false;
+        }
+        if keys::strip_takes_key(Focus::Strip, self.voice.controls.picker_open(), key) {
+            match key.code {
+                KeyCode::Esc => self.voice.controls.close_picker(),
+                KeyCode::Up | KeyCode::Left => self.voice.controls.move_highlight(-1),
+                KeyCode::Down | KeyCode::Right => self.voice.controls.move_highlight(1),
+                _ => {
+                    let value = self.voice.controls.highlight();
+                    self.voice.controls.pick(value, &mut SpeedSink(&mut self.voice.outbox));
+                }
+            }
+            self.dirty = true;
+            return true;
+        }
+        let Some(chord) = keys::voice_key(key) else {
+            return false;
+        };
+        match chord {
+            VoiceKey::Toggle => self.voice_toggle(now),
+            VoiceKey::Speed | VoiceKey::Mute | VoiceKey::Stop if !self.voice.strip.is_on() => return false,
+            VoiceKey::Speed => self.voice.controls.toggle_picker(),
+            VoiceKey::Mute => self.voice_mute(now),
+            VoiceKey::Stop => self.voice_stop(now),
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Voice on or off: the round button's action (VM-48). Turning off closes the picker. Turning on names a remote
+    /// provider, once per session (VM-98): the note is the strip's, and a local model is not named.
+    fn voice_toggle(&mut self, now: Instant) {
+        if self.voice.strip.is_on() {
+            self.voice.controls.close_picker();
+            self.voice.strip.apply(SpeechEvent::Power(false), now);
+            self.voice.outbox = Some(VoiceCommand::Off);
+        } else {
+            self.voice.strip.apply(SpeechEvent::Power(true), now);
+            self.voice.outbox = Some(VoiceCommand::On);
+            let provider = self
+                .footer
+                .data
+                .provider
+                .as_deref()
+                .filter(|p| !LOCAL_PROVIDERS.contains(p));
+            self.voice.strip.remote_note(provider);
+        }
+    }
+
+    /// Mute or unmute the mic: the strip's state, and the host stops the frames while muted.
+    fn voice_mute(&mut self, now: Instant) {
+        let muted = !self.voice.strip.muted();
+        self.voice_event(SpeechEvent::Muted(muted), now);
+        self.voice.outbox = Some(VoiceCommand::Mute(muted));
+    }
+
+    /// Stop speaking: the strip shows "Interrupted", and the host drops the rest of the answer.
+    fn voice_stop(&mut self, now: Instant) {
+        self.voice_event(SpeechEvent::Interrupted, now);
+        self.voice.outbox = Some(VoiceCommand::Stop);
+    }
+
+    /// A mouse press on the round button or a control of the panel (from the last frame). `true` when it was one. A
+    /// dialog or the overlay in front takes the press first (the same guard as the keys' dialog and overlay).
+    pub(super) fn voice_mouse(&mut self, m: MouseEvent, now: Instant) -> bool {
+        if m.kind != MouseEventKind::Down(MouseButton::Left) || !self.dialogs.is_empty() || self.overlay.is_some() {
+            return false;
+        }
+        let Some(hit) = self.voice.controls.hit_at(m.column, m.row) else {
+            return false;
+        };
+        match hit {
+            Hit::Round => self.voice_toggle(now),
+            Hit::Mute => self.voice_mute(now),
+            Hit::Stop => self.voice_stop(now),
+            Hit::Speed => self.voice.controls.toggle_picker(),
+            Hit::Pick(speed) => self.voice.controls.pick(speed, &mut SpeedSink(&mut self.voice.outbox)),
+        }
+        self.dirty = true;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use crossterm::event::KeyModifiers;
+
+    use super::*;
+    use crate::app::{AppCommand, UiRequest};
+    use crate::commands::CommandData;
+    use crate::overlay::{ModelPanel, Overlay};
+    use crate::voice::status::remote_note_text;
+
+    /// A state the test sets up on the app.
+    type Set = fn(&mut App, Instant);
+
+    /// A fresh app drawn on a `width` by `height` screen at `t0`, with voice on or off.
+    fn drawn_app(t0: Instant, on: bool, width: u16, height: u16) -> App {
+        let mut app = App::new(Theme::default());
+        if on {
+            app.voice_event(SpeechEvent::Power(true), t0);
+        }
+        let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        app
+    }
+
+    /// The wake-ups the panel asks for in the five seconds after `t0`, as the run loop would take them: each request
+    /// is the next one after the last.
+    fn requests_in_five_seconds(app: &App, t0: Instant) -> usize {
+        let end = t0 + Duration::from_secs(5);
+        let mut at = t0;
+        let mut count = 0;
+        while let Some(next) = app.voice_deadline(at).filter(|next| *next <= end) {
+            count += 1;
+            at = next;
+        }
+        count
+    }
+
+    #[test]
+    fn vm194_panel_idle_when_off_or_hidden() {
+        let t0 = Instant::now();
+        // Voice off: no panel rows, no wake-up.
+        let off = drawn_app(t0, false, 100, 30);
+        assert!(!off.voice.drawn, "voice off draws no panel");
+        assert_eq!(requests_in_five_seconds(&off, t0), 0, "voice off: no periodic redraw");
+        // Voice on and the panel drawn: the elapsed time ticks once a second (the control of the count above).
+        let shown = drawn_app(t0, true, 100, 30);
+        assert!(shown.voice.drawn, "voice on draws the panel at 100 by 30");
+        assert_eq!(
+            requests_in_five_seconds(&shown, t0),
+            5,
+            "voice on and shown: one wake-up a second"
+        );
+        // Voice on but the panel hidden: a screen with no rows left for it draws none, so it asks for none.
+        let hidden = drawn_app(t0, true, 100, 3);
+        assert!(!hidden.voice.drawn, "a 3-row screen leaves the panel no rows");
+        assert_eq!(
+            requests_in_five_seconds(&hidden, t0),
+            0,
+            "voice on, panel hidden: no periodic redraw"
+        );
+    }
+
+    /// Alt+`letter` through the app's voice key, as the key handler calls it. `true` when the voice handler took it.
+    fn alt(app: &mut App, letter: char, now: Instant) -> bool {
+        app.voice_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::ALT), now)
+    }
+
+    /// The cell where `needle` is drawn on a 100 by 30 screen, after a draw (so the hit areas are the last frame's).
+    fn cell_of(app: &mut App, needle: &str) -> (u16, u16) {
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let buf = term.backend().buffer().clone();
+        (0..30)
+            .find_map(|y| {
+                let row: String = (0..100).map(|x| buf[(x, y)].symbol()).collect();
+                let byte = row.find(needle)?;
+                Some((u16::try_from(row.get(..byte)?.chars().count()).ok()?, y))
+            })
+            .unwrap_or_else(|| panic!("{needle} is on screen"))
+    }
+
+    /// A left press at `(x, y)`.
+    fn press_at(x: u16, y: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// Opens a dialog: a report, which takes every key until it is closed.
+    fn open_dialog(app: &mut App, now: Instant) {
+        app.handle_ui(
+            UiRequest::Report {
+                title: "Notes".into(),
+                lines: vec!["one".into()],
+            },
+            now,
+        );
+    }
+
+    #[test]
+    fn a_remote_provider_is_named_once_when_voice_turns_on() {
+        // VM-98: the app's voice-on path asks the strip for the note; it is said once across off and on.
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.footer.data.provider = Some("opencode".into());
+        let note = remote_note_text("opencode");
+        let mut seen = 0;
+        for step in 0..3 {
+            alt(&mut app, 'v', t0);
+            if app.voice().live_line(t0).as_deref() == Some(note.as_str()) {
+                seen += 1;
+            }
+            assert_eq!(app.voice().is_on(), step % 2 == 0, "the round toggle at step {step}");
+        }
+        assert_eq!(seen, 1, "the note is on the live line once: on, off, on");
+    }
+
+    #[test]
+    fn a_local_provider_is_not_named_when_voice_turns_on() {
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.footer.data.provider = Some("llama-swap".into());
+        alt(&mut app, 'v', t0);
+        assert!(app.voice().is_on());
+        assert_eq!(app.voice().live_line(t0), None, "a local model is not named");
+    }
+
+    #[test]
+    fn with_a_dialog_open_the_picker_keys_go_to_the_dialog() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        alt(&mut app, 's', t0);
+        assert!(app.voice_controls().picker_open());
+        open_dialog(&mut app, t0);
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+        ] {
+            let used = app.voice_key(KeyEvent::new(code, KeyModifiers::NONE), t0);
+            assert!(!used, "{code:?} is the dialog's while a dialog is open");
+        }
+        assert!(app.voice_controls().picker_open(), "the picker keeps its state");
+        assert_eq!(app.voice_controls().speed(), Speed::NORMAL, "no value was picked");
+    }
+
+    #[test]
+    fn with_a_dialog_open_a_click_on_the_panel_is_not_the_panels() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        alt(&mut app, 's', t0);
+        // The cells come from the frame drawn before the dialog: the picker's value and the mute control.
+        let (pick_x, pick_y) = cell_of(&mut app, "1.5x");
+        let (mute_x, mute_y) = cell_of(&mut app, "mute mic");
+        open_dialog(&mut app, t0);
+        assert!(
+            !app.voice_mouse(press_at(pick_x, pick_y), t0),
+            "a pick under a dialog is not taken"
+        );
+        assert_eq!(app.voice_controls().speed(), Speed::NORMAL);
+        assert!(
+            !app.voice_mouse(press_at(mute_x, mute_y), t0),
+            "the mute control under a dialog is not taken"
+        );
+        assert!(!app.voice().muted());
+    }
+
+    #[test]
+    fn with_a_model_overlay_open_a_click_on_the_round_button_is_not_the_panels() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let (x, y) = cell_of(&mut app, "■");
+        app.open_overlay(Overlay::Model(ModelPanel::new(&CommandData::default(), "")));
+        assert!(!app.voice_mouse(press_at(x, y), t0));
+        assert!(
+            app.voice().is_on(),
+            "the round button does not turn voice off under an overlay"
+        );
+    }
+
+    #[test]
+    fn the_voice_chords_wait_for_the_side_views_and_overlays() {
+        // Each chord, with each box that has the keys: the chord is not used and the voice state does not change.
+        let t0 = Instant::now();
+        let states: [(&str, Set); 3] = [
+            ("the side column has the keys", |app, _| app.side.set_focused(true)),
+            ("the /model overlay is open", |app, _| {
+                app.open_overlay(Overlay::Model(ModelPanel::new(&CommandData::default(), "")));
+            }),
+            ("a dialog is open", |app, now| open_dialog(app, now)),
+        ];
+        for (state, set) in states {
+            for (id, _) in keys::CHORDS {
+                let mut app = drawn_app(t0, true, 100, 30);
+                set(&mut app, t0);
+                let letter = id
+                    .strip_prefix("alt+")
+                    .and_then(|k| k.chars().next())
+                    .expect("a letter chord");
+                let state_before = (
+                    app.voice().state(),
+                    app.voice().muted(),
+                    app.voice_controls().picker_open(),
+                );
+                let used = alt(&mut app, letter, t0);
+                let state_after = (
+                    app.voice().state(),
+                    app.voice().muted(),
+                    app.voice_controls().picker_open(),
+                );
+                assert!(!used && state_before == state_after, "{id} waits while {state}");
+            }
+        }
+    }
+
+    /// The host's text for a microphone that is not found: the notice that turns voice off.
+    const NO_MIC: &str = "No microphone found: voice is off";
+
+    /// The whole screen as text (one line per row), after a draw.
+    fn screen_text(app: &mut App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        term.draw(|frame| app.draw(frame)).expect("draw");
+        let buf = term.backend().buffer().clone();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The call row's and the controls' words; none of them may be on screen with voice off.
+    const VOICE_ROWS: [&str; 4] = ["Call", "Listening", "mute mic", "stop speaking"];
+
+    #[test]
+    fn a_helper_error_that_turns_voice_off_hides_the_panel_and_shows_the_notice() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        assert!(
+            screen_text(&mut app, 100, 30).contains("mute mic"),
+            "the panel shows with voice on"
+        );
+        // The host's order for a no_input error: voice off, then the notice.
+        app.voice_event(SpeechEvent::Power(false), t0);
+        app.voice_event(SpeechEvent::Notice(NO_MIC.into()), t0);
+        let screen = screen_text(&mut app, 100, 30);
+        assert!(screen.contains(NO_MIC), "the notice is on screen");
+        for row in VOICE_ROWS {
+            assert!(!screen.contains(row), "{row} is gone with voice off");
+        }
+        assert_eq!(app.voice_height(), 1, "the notice takes one line, not the panel");
+        // The next key clears the notice: nothing of voice is left.
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), t0);
+        assert!(!app.voice().has_notice(), "the notice clears on the next key");
+        assert_eq!(app.voice_height(), 0, "voice off with no notice: no rows");
+    }
+
+    #[test]
+    fn alt_v_after_a_failed_start_asks_the_host_to_start_the_helper_again() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        app.voice_event(SpeechEvent::Power(false), t0);
+        app.voice_event(SpeechEvent::Notice(NO_MIC.into()), t0);
+        let command = app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT), t0);
+        assert_eq!(
+            command,
+            Some(AppCommand::Voice(VoiceCommand::On)),
+            "off -> on starts the helper"
+        );
+        assert!(app.voice().is_on());
+    }
+
+    #[test]
+    fn alt_v_on_then_off_removes_every_voice_row() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, false, 100, 30);
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        assert_eq!(app.handle_key(alt_v, t0), Some(AppCommand::Voice(VoiceCommand::On)));
+        let on = screen_text(&mut app, 100, 30);
+        assert!(on.contains("mute mic"), "the panel shows with voice on");
+        assert_eq!(app.handle_key(alt_v, t0), Some(AppCommand::Voice(VoiceCommand::Off)));
+        let off = screen_text(&mut app, 100, 30);
+        for row in VOICE_ROWS {
+            assert!(!off.contains(row), "{row} is gone after off");
+        }
+        assert_eq!(app.voice_height(), 0, "no panel rows with voice off");
+        let glyphs = render::PanelGlyphs::of(app.glyph_tier);
+        assert!(
+            !off.contains(glyphs.round_on),
+            "no round button on with voice off and no configuration"
+        );
+    }
+
+    #[test]
+    fn a_configured_voice_shows_the_mic_button_at_the_prompt_end_and_a_click_starts_it() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, false, 100, 30);
+        app.handle_ui(UiRequest::VoiceConfigured(true), t0);
+        let glyphs = render::PanelGlyphs::of(app.glyph_tier);
+        let (x, y) = cell_of(&mut app, glyphs.round_off);
+        assert!(x >= 90, "the mic is at the prompt line's right end, not at column {x}");
+        assert_eq!(
+            app.mouse(press_at(x, y), t0),
+            Some(AppCommand::Voice(VoiceCommand::On)),
+            "a click on the mic starts voice"
+        );
+    }
+}
