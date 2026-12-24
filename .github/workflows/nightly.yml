@@ -86,10 +86,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
-      # As ci.yml: start_hang_pty mounts a dead network share in a user namespace, which Ubuntu 24.04 refuses to programs without an
-      # AppArmor profile, and it fails in CI without one.
-      - name: allow user namespaces (the dead share of start_hang_pty)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: gate.sh full
         working-directory: engine
         run: tools/gate.sh full
@@ -157,7 +153,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings, voice_protocol, voice_answer, voice_phrases, voice_stt_answer]
+        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

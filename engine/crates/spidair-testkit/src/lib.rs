@@ -12,7 +12,6 @@ pub mod cache_invariant;
 pub mod console;
 pub mod hostile;
 pub mod mock_anthropic;
-mod prefix_cache;
 pub mod race;
 pub mod repertoire;
 pub mod request_shape;

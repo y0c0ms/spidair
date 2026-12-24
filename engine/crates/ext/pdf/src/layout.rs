@@ -5,7 +5,7 @@
 //! A page is fitted to the column's width at 100 % (one column of margin on each side); a zoom scales it from that.
 //! The cell is taken as `cell.0 x cell.1` pixels, the same cell the image widget uses.
 
-use spidair_pdf::wire::{MAX_PIXELS, MAX_SIDE, PageSize};
+use spidair_pdf::wire::PageSize;
 
 /// Rows left between two pages.
 pub const GAP_ROWS: u32 = 1;
@@ -52,32 +52,6 @@ pub struct Layout {
 pub fn scale(page_w: f32, cols: u16, cell_w: u16, zoom: u16) -> f32 {
     let fit = f32::from(cols) * f32::from(cell_w);
     fit * f32::from(zoom) / 100.0 / page_w
-}
-
-/// How much smaller than `w x h` pixels a page's window is drawn so that the helper takes it: 1 for one within its
-/// limits. The picture is stretched to its place.
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "a factor from 0 to 1: the last digits of a pixel count do not matter"
-)]
-pub fn render_factor(w: u32, h: u32) -> f32 {
-    let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
-    let sides = f64::from(MAX_SIDE) / w.max(h);
-    let area = (MAX_PIXELS as f64 / (w * h)).sqrt();
-    sides.min(area).min(1.0) as f32
-}
-
-/// `pixels` pixels made smaller by `factor` (see [`render_factor`]).
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a pixel count times a factor from 0 to 1"
-)]
-pub fn shrunk(pixels: u32, factor: f32) -> u32 {
-    (f64::from(pixels) * f64::from(factor)) as u32
 }
 
 /// The rows a page of `page` points takes at `zoom` in a column `cols` cells wide.
@@ -303,19 +277,5 @@ mod tests {
             600,
             "the 1200 px page minus the 600 px window"
         );
-    }
-
-    #[test]
-    fn a_window_within_the_helpers_limits_is_drawn_as_it_is_and_one_over_them_smaller() {
-        assert!((render_factor(800, 1000) - 1.0).abs() < f32::EPSILON);
-        assert!(
-            (render_factor(3000, 4000) - 1.0).abs() < f32::EPSILON,
-            "12 million pixels"
-        );
-        assert!((render_factor(6000, 8000) - 0.5).abs() < 1e-6, "four times too many");
-        let tall = render_factor(500, 16_000);
-        assert!((tall - 0.5).abs() < 1e-6, "too tall: {tall}");
-        assert_eq!(shrunk(16_000, tall), 8000);
-        assert_eq!(shrunk(500, 1.0), 500);
     }
 }

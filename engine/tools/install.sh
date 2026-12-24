@@ -27,8 +27,8 @@
 # The private repository needs a token: SPIDAIR_UPDATE_TOKEN, or `update.token` in the engine's settings.json.
 set -euo pipefail
 
-BASE_URL=${SPIDAIR_UPDATE_URL:-}   # empty: the settings' server, else GitHub (below)
-REPO=${SPIDAIR_UPDATE_REPO:-}
+BASE_URL=${SPIDAIR_UPDATE_URL:-https://github.com}
+REPO=${SPIDAIR_UPDATE_REPO:-y0c0ms/spidair}
 VERSION=
 FROM=
 PRUNE=1
@@ -55,40 +55,25 @@ lib="$home/.local/lib/spidair"
 bin="$home/.local/bin"
 mkdir -p "$lib/versions" "$bin"
 
-# The server, the repository and the token belong together (`update` in the engine's settings.json), as in the engine's own updater. The
-# settings' token goes to the settings' server only: with another one (SPIDAIR_UPDATE_URL, --base-url) the settings are not used. The
-# environment's token is for the server in use. A token is never printed, and never an argument of a program: any local user can read those.
+# The token for the private releases API: the environment first, else the engine's settings.json (`update.token`).
+# It is never printed; the API and the downloads need it.
 token=${SPIDAIR_UPDATE_TOKEN:-}
-set_url='' set_repo='' set_token=''
-if [ -f "$home/.config/spidair/agent/settings.json" ]; then
-  { IFS= read -r set_url; IFS= read -r set_repo; IFS= read -r set_token; } < <(python3 - "$home/.config/spidair/agent/settings.json" <<'PY'
+if [ -z "$token" ] && [ -f "$home/.config/spidair/agent/settings.json" ]; then
+  token=$(python3 - "$home/.config/spidair/agent/settings.json" <<'PY'
 import json, sys
 try:
-    block = dict(json.load(open(sys.argv[1])).get("update") or {})
+    block = json.load(open(sys.argv[1])).get("update") or {}
 except Exception:
     block = {}
-for key in ("baseUrl", "repo", "token"):
-    value = block.get(key)
-    print(value.strip().replace("\n", "") if isinstance(value, str) else "")
+print(block.get("token") or "")
 PY
-  ) || true
+)
 fi
-set_url=${set_url:-https://github.com}
-BASE_URL=${BASE_URL:-$set_url}; BASE_URL=${BASE_URL%/}
-if [ "$BASE_URL" = "${set_url%/}" ]; then
-  REPO=${REPO:-$set_repo}; token=${token:-$set_token}
-fi
-REPO=${REPO:-y0c0ms/spidair}
 
-# What an install that stops half way leaves behind is removed.
-work='' staging=''
-trap 'rm -rf ${work:+"$work"} ${staging:+"$staging"}' EXIT
-
-# place <archive-or-binary> <version>: stage, preflight, place, swap. The archive is already verified. An empty version takes the one the
-# binary reports.
+# work <archive-or-binary> <version>: stage, preflight, place, swap. The archive is already verified.
 place() {
-  local source=$1 version=$2 line reported dirname commit
-  staging="$lib/versions/.install-${version:-new}.$$"
+  local source=$1 version=$2 staging tmp line reported dirname commit
+  staging="$lib/versions/.install-$version.$$"
   rm -rf "$staging"; mkdir -p "$staging"
   case "$source" in
     *.tar.gz) tar -xzf "$source" -C "$staging" ;;
@@ -107,9 +92,6 @@ place() {
   chmod 755 "$candidate"
   line=$("$candidate" --version 2>/dev/null | awk 'NR==1') || die "the new binary does not run"
   reported=$(printf '%s\n' "$line" | awk '{print $2}')
-  version=${version:-$reported}
-  # It names a folder, so it has to be a version.
-  [[ "$reported" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "the new binary reports no version: $line"
   [ "$reported" = "$version" ] || die "the archive reports spidair $reported, expected $version"
   dirname=$version
   commit=$(printf '%s\n' "$line" | sed -n 's/^spidair [^ ]* (dev, \([^,+ )]*\).*/\1/p')
@@ -119,7 +101,7 @@ place() {
     # Replacing an installed version (a repair): it must not be the one running.
     rm -rf "$target"
   fi
-  mv "$staging" "$target"; staging=''
+  mv "$staging" "$target"
   local old tmp_link
   old=$(readlink "$lib/current" 2>/dev/null | sed 's#^versions/##' || true)
   tmp_link="$lib/.current.tmp.$$"
@@ -203,10 +185,9 @@ PY
 
 # The newest stable release (or the named one) from the API: prints "<version> <asset name> <asset path>".
 pick_release() {
-  INSTALL_TOKEN=$token python3 - "$BASE_URL" "$REPO" "$VERSION" <<'PY'
-import json, os, sys, urllib.request
-base, repo, wanted = sys.argv[1:4]
-token = os.environ["INSTALL_TOKEN"]
+  python3 - "$BASE_URL" "$REPO" "$token" "$VERSION" <<'PY'
+import json, sys, urllib.request
+base, repo, token, wanted = sys.argv[1:5]
 if base.rstrip("/") == "https://github.com":
     listing = f"https://api.github.com/repos/{repo}/releases?per_page=50"
 else:
@@ -247,22 +228,26 @@ if [ -n "$FROM" ]; then
   # A directory is the binary it holds: `--from dist` and `--from target/release`.
   [ -d "$FROM" ] && FROM="$FROM/spidair"
   [ -f "$FROM" ] || die "no such file: $FROM"
-  place "$FROM" "$VERSION"
+  case "$FROM" in
+    *.tar.gz|*.zip) version=${VERSION:-${FROM##*/spidair-}}; version=${version%%-*} ;;
+    *) version=${VERSION:-$("$FROM" --version | awk 'NR==1 {print $2}')} ;;
+  esac
+  [ -n "$version" ] || die "cannot tell the version; pass --version"
+  place "$FROM" "$version"
   prune
   exit 0
 fi
 
-release=$(pick_release) || die "no release was found at $BASE_URL ($REPO)"
-read -r version asset path <<<"$release"
-work=$(mktemp -d)
+read -r version asset path <<<"$(pick_release)"
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 echo "downloading spidair $version from $BASE_URL"
+auth=()
+if [ -n "$token" ]; then
+  auth=(-H "Authorization: token $token" )
+fi
 # -L: GitHub answers a release download with a redirect to its asset host (without it the file is empty).
-fetch() {  # <path on the server> <file>; the token's header comes on stdin
-  if [ -n "$token" ]; then curl -fsSL --proto '=http,https' -H @- -o "$2" "$BASE_URL$1" <<<"Authorization: token $token"
-  else curl -fsSL --proto '=http,https' -o "$2" "$BASE_URL$1"; fi
-}
-fetch "$path" "$work/$asset"
-fetch "$(dirname "$path")/SHA384SUMS" "$work/SHA384SUMS"
+curl -fsSL --proto '=http,https' "${auth[@]}" -o "$work/$asset" "$BASE_URL$path"
+curl -fsSL --proto '=http,https' "${auth[@]}" -o "$work/SHA384SUMS" "$BASE_URL$(dirname "$path")/SHA384SUMS"
 ( cd "$work" && grep "  $asset\$" SHA384SUMS | sha384sum -c - ) || die "the archive does not match SHA384SUMS"
 place "$work/$asset" "$version"
 prune

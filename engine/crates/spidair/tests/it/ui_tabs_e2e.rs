@@ -310,3 +310,30 @@ fn a_pdf_opened_from_the_files_tab_shows_its_page_count() {
     });
     term.quit();
 }
+
+/// With the pdf pack on, a PDF opened from the Files tab is shown by the Diagrams tab, which hosts the pack's view. Without the
+/// pack the Files tab stays and a notice names the pack. (What the view draws needs the helper program: see the test above.)
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows ConPTY: Esc clears the search query before Enter, as in files_search_takes_the_keys_finds_a_file_and_enter_opens_it"
+)]
+fn a_pdf_opens_in_the_diagrams_tab_when_the_pdf_pack_is_on() {
+    let (_h, mut term) = session(&[("hello.pdf", HELLO_PDF)], 200, &json!({"packs": ["pdf"]}));
+    term.send(&[0x1b, b'3']);
+    wait_screen(&term, "the Files tab shows", |screen| {
+        shows_tab(screen, ViewIcon::Files, "Files")
+    });
+    term.send(b"/hello");
+    wait_screen(&term, "the search finds hello.pdf", |screen| {
+        screen.contains("hello.pdf")
+    });
+    term.send(&[0x1b]);
+    wait_screen(&term, "Esc gives the list the keys", |screen| {
+        screen.contains("Files · list")
+    });
+    enter_until(&mut term, "the Diagrams tab shows the PDF", |screen| {
+        shows_tab(screen, ViewIcon::Diagram, "Diagrams")
+    });
+    term.quit();
+}
