@@ -1,0 +1,115 @@
+{
+  "providers": {
+    "anthropic": { "builtin": true },
+    "omniroute": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "discovery": true,
+      "discoveryScope": "combos",
+      "discoveryKeep": ["claude/claude-haiku-5-5"],
+      "discoveryOverrides": {
+        "opus-latest": { "reasoning": true, "input": ["text", "image"], "maxTokens": 128000 },
+        "sonnet-latest": { "reasoning": true, "input": ["text", "image"], "maxTokens": 128000 },
+        "vision": { "reasoning": true, "input": ["text", "image"] },
+        "claude/claude-haiku-5-5": { "name": "Claude Haiku 5.5 (direct)", "reasoning": true, "input": ["text", "image"], "maxTokens": 64000 }
+      }
+    },
+    "llama-swap": {
+      "baseUrl": "http://198.51.100.3:11435/v1",
+      "api": "openai-completions",
+      "apiKey": "none"
+    }
+  },
+  "profiles": [
+    {
+      "id": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "contextWindow": 1000000,
+      "maxTokens": 64000,
+      "reasoning": true,
+      "compactionThresholdPct": 70,
+      "firstEventTimeoutMs": 120000,
+      "costPerMTok": { "cacheRead": 0.2 }
+    },
+    {
+      "id": "claude-opus-5-5",
+      "provider": "anthropic",
+      "contextWindow": 1000000,
+      "maxTokens": 64000,
+      "reasoning": true,
+      "compactionThresholdPct": 70,
+      "firstEventTimeoutMs": 120000
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "contextWindow": 1000000,
+      "maxTokens": 64000,
+      "reasoning": true,
+      "compactionThresholdPct": 70,
+      "firstEventTimeoutMs": 120000
+    },
+    {
+      "id": "qwen3.8-27b",
+      "provider": "llama-swap",
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "reasoning": false,
+      "cachingStyle": "prefix-cache",
+      "compactionThresholdPct": 80,
+      "firstEventTimeoutMs": 300000,
+      "costPerMTok": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    },
+    {
+      "id": "inkling-2-mini",
+      "provider": "llama-swap",
+      "contextWindow": 131072,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "cachingStyle": "prefix-cache",
+      "compactionThresholdPct": 80,
+      "firstEventTimeoutMs": 300000,
+      "thinkingLevelMap": { "off": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh" },
+      "piCompat": { "thinkingFormat": "chat-template", "chatTemplateKwargs": { "reasoning_effort": { "$var": "thinking.effort" } } },
+      "costPerMTok": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    },
+    {
+      "id": "inkling-2-mini-unbound",
+      "provider": "llama-swap",
+      "contextWindow": 131072,
+      "maxTokens": 65536,
+      "reasoning": true,
+      "cachingStyle": "prefix-cache",
+      "compactionThresholdPct": 80,
+      "firstEventTimeoutMs": 300000,
+      "thinkingLevelMap": { "off": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh" },
+      "piCompat": { "thinkingFormat": "chat-template", "chatTemplateKwargs": { "reasoning_effort": { "$var": "thinking.effort" } } },
+      "costPerMTok": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    },
+    {
+      "id": "qwen4-35b",
+      "provider": "llama-swap",
+      "contextWindow": 262144,
+      "maxTokens": 32768,
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cachingStyle": "prefix-cache",
+      "compactionThresholdPct": 80,
+      "firstEventTimeoutMs": 300000,
+      "thinkingLevelMap": { "off": "off", "minimal": null, "low": "low", "medium": null, "high": "high", "xhigh": "xhigh" },
+      "piCompat": { "thinkingFormat": "chat-template", "chatTemplateKwargs": { "enable_thinking": { "$var": "thinking.enabled" }, "reasoning_effort": { "$var": "thinking.effort" }, "preserve_thinking": true } },
+      "costPerMTok": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    },
+    {
+      "id": "qwen3.6-35b-fast",
+      "provider": "llama-swap",
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "reasoning": false,
+      "cachingStyle": "prefix-cache",
+      "compactionThresholdPct": 80,
+      "firstEventTimeoutMs": 300000,
+      "costPerMTok": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    }
+  ]
+}

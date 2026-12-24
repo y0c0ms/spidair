@@ -1,0 +1,57 @@
+<!--
+  A sanitized copy of one live gemini.google.com answer that cited pages, saved on 2026-12-04 (headless Chrome, the
+  spidair browser profile, the answer to "what is the latest stable release of the Rust programming language").
+
+  Only the shapes matter and only they are kept: the response containers, the answer's `message-content`, the inline
+  citation chips (`source-footnote` + `sources-carousel-inline` > `source-inline-chip` > `source-label-container` >
+  `source-title`), and the empty `sources-list`/`overview-carousel` the page renders in a narrow viewport. The page
+  titles, URLs and metadata ids are invented: the live ones carry the operator's page, and the chip metadata carries
+  response ids and text fragments. Removed here: Angular scope attributes, `jslog`/`data-*` tracking attributes except
+  the chip's `jslog` (the only place a chip's URL exists), event handlers and inline styles.
+
+  The text the model gets must contain none of the chip titles: they are UI, and `innerText` read them as stray lines
+  of the answer ("MojoAuth" between two paragraphs, in the field report). The pages come back from the chips' `jslog`.
+-->
+<model-response class="ng-star-inserted">
+  <div>
+    <response-container class="response-container-with-gpi">
+      <div class="response-container response-container-content">
+        <div class="presented-response-container">
+          <div class="response-container-content">
+            <div class="response-content">
+              <model-response-content>
+                <div class="collapsible-content-wrapper">
+                  <structured-content-container class="model-response-text">
+                    <div class="container">
+                      <message-content id="message-content-id-r_fixture1">
+                        <div class="markdown markdown-main-panel md-content" inline-copy-host dir="ltr">
+                          <p dir="ltr">
+                            <span class="citation-1">The latest stable release of the Rust programming language is </span><b><span class="citation-1">Version 1.100.1</span></b><span class="citation-1 citation-end-1">.<source-footnote><sup class="superscript" data-turn-source-index="1"></sup></source-footnote></span><sources-carousel-inline><source-inline-chip><div class="source-inline-chip-container luminous-sources hide-from-message-actions"><button cdkoverlayorigin class="button multiple-button" aria-label="View source details for citation from Example Documentation. Press Enter to open sources dialog." aria-expanded="false" aria-haspopup="dialog" jslog="262206;track:generic_click,impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTEiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0sbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxbImh0dHBzOi8vZXhhbXBsZS50ZXN0L3J1c3QvcmVsZWFzZXMjOn46dGV4dD1WZXJzaW9uJTIwMS4xMDAuMSUyMHdhcyUyMHJlbGVhc2VkJTIwb24lMjBOb3ZlbWJlciUyMDI3LiJdXQ==;mutable:true"><div dir="auto" class="source-label-container gds-body-s"><span class="source-title">Example Documentation</span></div></button></div></source-inline-chip></sources-carousel-inline>
+                          </p>
+                          <ul dir="ltr" data-citation-layout="consolidated">
+                            <li>
+                              <p dir="ltr"><b>Release Date:</b> <span class="citation-2 citation-end-2">November 27, 2026.<source-footnote><sup class="superscript" data-turn-source-index="2"></sup></source-footnote></span></p>
+                            </li>
+                            <sources-carousel-inline class="consolidated-sources"><source-inline-chip><div class="source-inline-chip-container luminous-sources hide-from-message-actions"><button cdkoverlayorigin class="button multiple-button" aria-label="View source details for citation from Example Changelog. Press Enter to open sources dialog." aria-expanded="false" aria-haspopup="dialog" jslog="262206;track:generic_click,impression,attention;BardVeMetadataKey:W1sicl9maXh0dXJlMSIsImNfZml4dHVyZTIiLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLDEsbnVsbCxudWxsLG51bGwsMF0sbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxudWxsLG51bGwsbnVsbCxbImh0dHBzOi8vZXhhbXBsZS50ZXN0L3J1c3QvY2hhbmdlbG9nIzp+OnRleHQ9V2hhdCUyMGlzJTIwbmV3JTIwaW4lMjAxLjEwMC4iXV0=;mutable:true"><div dir="auto" class="source-label-container gds-body-s"><span class="source-title">Example Changelog</span></div></button></div></source-inline-chip></sources-carousel-inline>
+                          </ul>
+                        </div>
+                      </message-content>
+                    </div>
+                  </structured-content-container>
+                </div>
+              </model-response-content>
+              <div class="response-footer complete">
+                <sources-list class="sources-list"><overview-carousel class="lm-enabled"><div></div></overview-carousel></sources-list>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="response-container-footer">
+          <message-actions class="hide-on-print">
+            <copy-button><button aria-label="Copy">Copy</button></copy-button>
+          </message-actions>
+        </div>
+      </div>
+    </response-container>
+  </div>
+</model-response>
