@@ -189,6 +189,15 @@ mod tests {
             event(KeyCode::BackTab, KeyModifiers::SHIFT),
             Chord::parse("shift+tab").unwrap()
         );
+        assert_eq!(
+            event(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            Chord::parse("ctrl+shift+tab").unwrap()
+        );
+        assert_eq!(
+            event(KeyCode::BackTab, KeyModifiers::NONE),
+            Chord::parse("shift+tab").unwrap(),
+            "a terminal that leaves the Shift flag out"
+        );
         assert_ne!(
             event(KeyCode::Char('c'), KeyModifiers::NONE),
             Chord::parse("ctrl+c").unwrap()

@@ -158,6 +158,8 @@ mod tests {
         assert_eq!(fmt_tokens(999_499.0), "999k");
         assert_eq!(fmt_tokens(999_500.0), "1M");
         assert_eq!(fmt_tokens(1_234_567.0), "1.2M");
+        assert_eq!(fmt_tokens(9_949_999.0), "9.9M");
+        assert_eq!(fmt_tokens(9_950_000.0), "10M");
         assert_eq!(fmt_tokens(12_000_000.0), "12M");
         assert_eq!(fmt_tokens(-5.0), "0");
         assert_eq!(fmt_tokens(f64::NAN), "0");
@@ -168,13 +170,19 @@ mod tests {
         assert_eq!(fmt_elapsed(42_000), "42s");
         assert_eq!(fmt_elapsed(33 * 60_000), "33m");
         assert_eq!(fmt_elapsed(65 * 60_000), "1h05m");
+        assert_eq!(fmt_elapsed(59_999), "59s");
+        assert_eq!(fmt_elapsed(60_000), "1m");
+        assert_eq!(fmt_elapsed(60 * 60_000), "1h00m");
         assert_eq!(fmt_ttft(600.0), "0.6s");
         assert_eq!(fmt_ttft(80.0), "80ms");
+        assert_eq!(fmt_ttft(100.0), "0.1s");
         assert_eq!(fmt_rate(38.46), "38.5");
         assert_eq!(fmt_rate(120.4), "120");
         assert_eq!(fmt_rate(52.0), "52");
         assert_eq!(fmt_cost(0.001), "$0.001");
         assert_eq!(fmt_cost(0.0), "$0.000");
+        // The sum of no costs is `-0.0` in Rust.
+        assert_eq!(fmt_cost(-0.0), "$0.000");
     }
 
     #[test]
@@ -190,6 +198,8 @@ mod tests {
         let t = compute_timing(Some(1000), Some(1400), 2400, 300);
         assert_eq!(t.ttft_ms, Some(400.0));
         assert_eq!(t.decode_tps, Some(300.0));
+        let two_seconds = compute_timing(Some(0), Some(100), 2100, 300);
+        assert_eq!(two_seconds.decode_tps, Some(150.0));
         let short = compute_timing(Some(0), Some(100), 140, 4);
         assert_eq!(
             short,

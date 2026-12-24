@@ -259,6 +259,26 @@ mod tests {
     }
 
     #[test]
+    fn the_current_mark_is_on_one_model_not_on_its_provider_or_a_namesake() {
+        let data = CommandData {
+            models: vec![
+                info("openai", "gpt-5", "GPT-5"),
+                info("openai", "gpt-5-mini", "GPT-5 mini"),
+                info("openrouter", "gpt-5", "GPT-5"),
+            ],
+            ..data()
+        };
+        let model = choices("model", &data).expect("a picker");
+        let current: Vec<&str> = model
+            .items
+            .iter()
+            .filter(|c| c.current)
+            .map(|c| c.apply.as_str())
+            .collect();
+        assert_eq!(current, ["/model openai/gpt-5"]);
+    }
+
+    #[test]
     fn the_thinking_choices_are_the_levels_the_model_supports() {
         let thinking = choices("thinking", &data()).expect("a picker");
         let applies: Vec<&str> = thinking.items.iter().map(|c| c.apply.as_str()).collect();

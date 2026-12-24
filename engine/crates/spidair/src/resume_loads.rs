@@ -434,6 +434,122 @@ mod tests {
         assert_eq!(loads(&session, &outline, &registry()), expected);
     }
 
+    /// The tools a resume of `session` finds, with a bundle every compaction loads (`vcc_recall`) beside those of [`registry`].
+    fn resumed(session: &Session) -> ToolLoads {
+        let registry = registry();
+        registry.add_bundle(Bundle::new("vcc_recall", &[], vec![Arc::new(Remote("recall_tool"))]));
+        loads(session, &session.path_outline(&READ_RESULTS).unwrap(), &registry)
+    }
+
+    /// The turns of the conversation the next request of `session` sends.
+    fn turns(session: &Session) -> Vec<ToolAnchor> {
+        let messages = convert_to_llm(&session.build_context().unwrap().messages);
+        ToolAnchor::turns(&messages)
+            .into_iter()
+            .map(|(_, anchor)| anchor)
+            .collect()
+    }
+
+    fn load(anchor: &ToolAnchor, tool: &str) -> ToolLoad {
+        ToolLoad {
+            anchor: Some(anchor.clone()),
+            names: vec![tool.to_owned()],
+        }
+    }
+
+    /// A prompt that names a bundle is sent with the announcement of its tools after it: that is the last turn of the request
+    /// which declared them, so it is the turn the live record has them on, and the resumed one too.
+    #[test]
+    fn a_prompts_tools_are_declared_again_after_their_announcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "start");
+        round(&mut session, "c1", "bash", None);
+        user(&mut session, "name beta now");
+        session
+            .append_custom_message_at(
+                LAZY_TOOLS_TYPE,
+                "beta_tool is loaded".into(),
+                false,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap();
+        round(&mut session, "c2", "bash", None);
+        let found = resumed(&session).loads;
+        let announcement = ToolAnchor::of(&Message::User(UserMessage {
+            timestamp: 1_700_000_000_000,
+            ..UserMessage::new("beta_tool is loaded")
+        }));
+        assert_eq!(found, [load(&announcement.unwrap(), "beta_tool")]);
+    }
+
+    /// The process was killed after it sent a prompt, and the next one went on with a job's result. The tools were declared
+    /// after the prompt, and stay there whatever follows it in the file.
+    #[test]
+    fn a_message_of_a_later_request_does_not_move_the_tools_of_the_prompt_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "start");
+        round(&mut session, "c1", "bash", None);
+        session
+            .append_compaction(NewCompaction {
+                summary: "summary".into(),
+                ..NewCompaction::default()
+            })
+            .unwrap();
+        user(&mut session, "go on");
+        let prompt = turns(&session).last().unwrap().clone();
+        let expected = [load(&prompt, "recall_tool")];
+        assert_eq!(resumed(&session).loads, expected, "killed before the answer");
+        session
+            .append_custom_message("job_result", "job 1 is done".into(), true, None)
+            .unwrap();
+        assert_ne!(turns(&session).last(), Some(&prompt));
+        assert_eq!(resumed(&session).loads, expected, "a request later");
+    }
+
+    /// After a compaction: tools whose turn it left out go after the first turn that is left (the summary), tools whose turn it
+    /// kept stay, and the tools it loads itself go after the next prompt, which is the last entry of the file here.
+    #[test]
+    fn a_compaction_moves_only_the_tools_whose_turn_it_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        user(&mut session, "start");
+        round(&mut session, "c1", ENABLE_TOOL, Some(json!({"bundle": "alpha"})));
+        let kept = user(&mut session, "go on");
+        round(&mut session, "c2", ENABLE_TOOL, Some(json!({"bundle": "gamma"})));
+        round(&mut session, "c3", "bash", None);
+        session
+            .append_compaction(NewCompaction {
+                summary: "summary".into(),
+                first_kept_entry_id: Some(kept),
+                ..NewCompaction::default()
+            })
+            .unwrap();
+        session.append_custom("ext", Some(json!({"state": 1}))).unwrap();
+        user(&mut session, "after the compaction");
+        let turns = turns(&session);
+        assert_eq!(turns.len(), 5, "summary, kept prompt, two results, prompt: {turns:?}");
+        assert_eq!(
+            resumed(&session).loads,
+            [
+                load(&turns[0], "alpha_tool"),
+                load(&ToolAnchor::Result("c2".to_owned()), "gamma_tool"),
+                load(&turns[4], "recall_tool"),
+            ]
+        );
+    }
+
+    /// A provider's record of a conversation that came with no loads has the number 0, and only a higher one replaces it: the
+    /// first replay of a process counts too, and each one more than the last.
+    #[test]
+    fn every_replay_replaces_the_record_made_before_it() {
+        let first = signed_in(false).generation;
+        assert!(first > 0, "{first}");
+        assert!(signed_in(false).generation > first);
+    }
+
     /// The same on a copy of a real session: `SPIDAIR_REPLAY_SESSION=<copy> cargo test the_outline_of_a_real -- --ignored`.
     #[test]
     #[ignore = "needs a copy of a session file in SPIDAIR_REPLAY_SESSION"]
