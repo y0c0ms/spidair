@@ -1932,11 +1932,17 @@ mod tests {
         let mut progress = job.progress.take().unwrap();
         let sleeper = first_line(&mut progress).await;
         stop_for_hand_over(&agent, None).await;
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
-        assert!(
-            stat.is_err() || stat.is_ok_and(|stat| stat.contains(") Z")),
-            "the job's process {sleeper} still runs"
-        );
+        // The SIGKILL is sent; on a loaded machine the process is gone a moment later (the test ran red on GitHub, 24 Dec 2026). Without the
+        // SIGKILL it would sleep for 30 s, far past this wait.
+        let gone = || {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
+            stat.is_err() || stat.is_ok_and(|stat| stat.contains(") Z"))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone(), "the job's process {sleeper} still runs");
     }
 
     /// The text of a tool result, for substring checks (its blocks' debug form).
