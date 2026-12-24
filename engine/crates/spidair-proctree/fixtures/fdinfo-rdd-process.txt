@@ -1,0 +1,144 @@
+--- fd 14
+pos:	0
+flags:	02100002
+mnt_id:	40
+ino:	622
+drm-driver:	amdgpu
+drm-client-id:	72479
+drm-pdev:	0000:03:00.0
+pasid:	6960
+drm-total-cpu:	0
+drm-shared-cpu:	0
+drm-resident-cpu:	0
+drm-purgeable-cpu:	0
+drm-total-gtt:	2 MiB
+drm-shared-gtt:	0
+drm-resident-gtt:	2 MiB
+drm-purgeable-gtt:	0
+drm-total-vram:	12 KiB
+drm-shared-vram:	0
+drm-resident-vram:	12 KiB
+drm-purgeable-vram:	0
+drm-total-gds:	0
+drm-shared-gds:	0
+drm-resident-gds:	0
+drm-purgeable-gds:	0
+drm-total-gws:	0
+drm-shared-gws:	0
+drm-resident-gws:	0
+drm-purgeable-gws:	0
+drm-total-oa:	0
+drm-shared-oa:	0
+drm-resident-oa:	0
+drm-purgeable-oa:	0
+drm-total-doorbell:	0
+drm-shared-doorbell:	0
+drm-resident-doorbell:	0
+drm-purgeable-doorbell:	0
+drm-total-mmioremap:	0
+drm-shared-mmioremap:	0
+drm-resident-mmioremap:	0
+drm-purgeable-mmioremap:	0
+drm-memory-vram:	12 KiB
+drm-memory-gtt: 	2048 KiB
+drm-memory-cpu: 	0 KiB
+amd-evicted-vram:	0 KiB
+amd-requested-vram:	12 KiB
+amd-requested-gtt:	2048 KiB
+--- fd 26
+pos:	0
+flags:	02100002
+mnt_id:	40
+ino:	622
+drm-driver:	amdgpu
+drm-client-id:	49488
+drm-pdev:	0000:03:00.0
+pasid:	49487
+drm-total-cpu:	0
+drm-shared-cpu:	0
+drm-resident-cpu:	0
+drm-purgeable-cpu:	0
+drm-total-gtt:	10256 KiB
+drm-shared-gtt:	0
+drm-resident-gtt:	10256 KiB
+drm-purgeable-gtt:	0
+drm-total-vram:	185540 KiB
+drm-shared-vram:	72 MiB
+drm-resident-vram:	185540 KiB
+drm-purgeable-vram:	25344 KiB
+drm-total-gds:	0
+drm-shared-gds:	0
+drm-resident-gds:	0
+drm-purgeable-gds:	0
+drm-total-gws:	0
+drm-shared-gws:	0
+drm-resident-gws:	0
+drm-purgeable-gws:	0
+drm-total-oa:	0
+drm-shared-oa:	0
+drm-resident-oa:	0
+drm-purgeable-oa:	0
+drm-total-doorbell:	0
+drm-shared-doorbell:	0
+drm-resident-doorbell:	0
+drm-purgeable-doorbell:	0
+drm-total-mmioremap:	0
+drm-shared-mmioremap:	0
+drm-resident-mmioremap:	0
+drm-purgeable-mmioremap:	0
+drm-memory-vram:	185540 KiB
+drm-memory-gtt: 	10256 KiB
+drm-memory-cpu: 	0 KiB
+amd-evicted-vram:	0 KiB
+amd-requested-vram:	185540 KiB
+amd-requested-gtt:	10256 KiB
+drm-engine-gfx:	31542045 ns
+drm-engine-compute:	6434181 ns
+drm-engine-enc:	2112825634014 ns
+--- fd 40
+pos:	0
+flags:	02100002
+mnt_id:	40
+ino:	622
+drm-driver:	amdgpu
+drm-client-id:	50380
+drm-pdev:	0000:03:00.0
+pasid:	50379
+drm-total-cpu:	0
+drm-shared-cpu:	0
+drm-resident-cpu:	0
+drm-purgeable-cpu:	0
+drm-total-gtt:	2 MiB
+drm-shared-gtt:	0
+drm-resident-gtt:	2 MiB
+drm-purgeable-gtt:	0
+drm-total-vram:	12 KiB
+drm-shared-vram:	0
+drm-resident-vram:	12 KiB
+drm-purgeable-vram:	0
+drm-total-gds:	0
+drm-shared-gds:	0
+drm-resident-gds:	0
+drm-purgeable-gds:	0
+drm-total-gws:	0
+drm-shared-gws:	0
+drm-resident-gws:	0
+drm-purgeable-gws:	0
+drm-total-oa:	0
+drm-shared-oa:	0
+drm-resident-oa:	0
+drm-purgeable-oa:	0
+drm-total-doorbell:	0
+drm-shared-doorbell:	0
+drm-resident-doorbell:	0
+drm-purgeable-doorbell:	0
+drm-total-mmioremap:	0
+drm-shared-mmioremap:	0
+drm-resident-mmioremap:	0
+drm-purgeable-mmioremap:	0
+drm-memory-vram:	12 KiB
+drm-memory-gtt: 	2048 KiB
+drm-memory-cpu: 	0 KiB
+amd-evicted-vram:	0 KiB
+amd-requested-vram:	12 KiB
+amd-requested-gtt:	2048 KiB
