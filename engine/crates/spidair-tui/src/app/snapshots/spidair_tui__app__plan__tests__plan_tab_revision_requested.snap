@@ -1,0 +1,35 @@
+---
+source: crates/spidair-tui/src/app/plan.rs
+assertion_line: 419
+expression: "screen_of(&mut app, 100, 30)"
+---
+ A Agent P Plan ×
+revision requested
+
+ Migrate the store
+
+ 1. read the schema
+ 2. edit store.rs
+
+ ┌──────┬──────┐
+ │ step │ done │
+ ├──────┼──────┤
+ │ read │ no   │
+ └──────┴──────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+╭─ no-model | /  | $0.000 ─────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+╰─ @ 0s | ↑ 0 | ↓ 0 | ~ - | » - ───────────────────────────────────────────────────────────────────╯
+PLAN

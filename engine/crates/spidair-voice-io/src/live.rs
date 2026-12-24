@@ -1,0 +1,188 @@
+//! The device backend of the live session (an `open` without `mic_file`): capture from a source and playback to a sink through
+//! the `PipeWire` tools `parec` and `paplay` (the `PulseAudio` protocol that `PipeWire` serves). No audio library is linked, so the
+//! helper builds with no native dependency. A null device name is the system default.
+//!
+//! Capture is a thread that reads raw s16le mono at the capture rate and sends frames of 512 samples to the main loop, paced by
+//! the device. Playback is a thread that writes the samples the session takes, so the output is fed in the capture clock.
+//!
+//! Both tools are owned by the session through [`Tool`]: the session kills and reaps them when it closes, so a helper that
+//! is closed (voice off) leaves no `parec` or `paplay` behind. A helper that crashes closes its pipes, and both tools exit on
+//! their next write or read (a broken pipe), so they do not outlive it either.
+
+use crate::rig::Msg;
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The capture rate (VM-10): 16 kHz mono.
+const RATE_HZ: u32 = 16_000;
+/// One capture frame in samples (32 ms at 16 kHz).
+const FRAME: usize = 512;
+/// The capture tool's latency: without it parec buffers about two seconds and writes nothing until it has them.
+const CAPTURE_LATENCY_MS: u32 = 20;
+/// The playback tool's latency: a short one, so a sentence starts at once.
+const PLAYBACK_LATENCY_MS: u32 = 40;
+/// The playback stream's name and client: its own entry in `WirePlumber`'s stream restore, so a saved volume or mute of
+/// another `paplay` (the operator's, 2026-12-21: a saved mute on "paplay" silenced the helper) does not apply to it.
+pub(crate) const STREAM_NAME: &str = "spidair voice";
+const CLIENT_NAME: &str = "spidair-voice";
+
+/// A running tool (`parec` or `paplay`) owned by the session: shared by the thread that reads or writes it and by the
+/// session, which stops it.
+#[derive(Debug, Clone)]
+pub(crate) struct Tool(Arc<Mutex<Child>>);
+
+impl Tool {
+    fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(child)))
+    }
+
+    /// Kills the tool and reaps it. Safe to call after it has exited.
+    pub(crate) fn stop(&self) {
+        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Waits for the tool to exit and returns its status, for the log.
+    fn status(&self) -> String {
+        let mut child = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        child.wait().map_or_else(|e| e.to_string(), |s| s.to_string())
+    }
+}
+
+/// Starts capture from `device` (the default source when None). Frames arrive as `Msg::Frame`; when the tool stops, a
+/// `Msg::MicFault` with its exit status says so.
+///
+/// # Errors
+/// When the capture tool cannot be started (not installed, or no source).
+#[expect(
+    clippy::excessive_nesting,
+    reason = "a worker loop: the nesting is the loop, the receive and the failure branch"
+)]
+pub(crate) fn capture(device: Option<&str>, tx: Sender<Msg>) -> Result<Tool, String> {
+    let mut child = spawn(
+        "parec",
+        &raw_args(device, CAPTURE_LATENCY_MS),
+        Stdio::null(),
+        Stdio::piped(),
+    )?;
+    let mut stdout = child.stdout.take().ok_or("parec has no output")?;
+    let tool = Tool::new(child);
+    let thread_tool = tool.clone();
+    std::thread::spawn(move || {
+        let mut pending: Vec<u8> = Vec::with_capacity(FRAME * 4);
+        let mut chunk = [0u8; FRAME * 2];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            }
+            while pending.len() >= FRAME * 2 {
+                let frame: Vec<i16> = pending[..FRAME * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                pending.drain(..FRAME * 2);
+                if tx.send(Msg::Frame(frame)).is_err() {
+                    thread_tool.stop();
+                    return;
+                }
+            }
+        }
+        // The tool's output ended: its exit status is the reason, so the log says why the microphone stopped.
+        let _ = tx.send(Msg::MicFault(format!("parec stopped: {}", thread_tool.status())));
+    });
+    Ok(tool)
+}
+
+/// The playback side: the samples the session takes go to `paplay` in order.
+#[derive(Debug)]
+pub(crate) struct Output {
+    tx: Sender<Vec<u8>>,
+    tool: Tool,
+}
+
+impl Output {
+    /// Starts playback to `device` (the default sink when None). A write that fails stops the tool and sends its exit status
+    /// as `Msg::OutputFault`.
+    ///
+    /// # Errors
+    /// When the playback tool cannot be started (not installed, or no sink).
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "a worker loop: the nesting is the loop, the receive and the failure branch"
+    )]
+    pub(crate) fn open(device: Option<&str>, faults: Sender<Msg>) -> Result<Self, String> {
+        let mut args = raw_args(device, PLAYBACK_LATENCY_MS);
+        args.extend([
+            format!("--client-name={CLIENT_NAME}"),
+            format!("--stream-name={STREAM_NAME}"),
+            format!("--property=application.name={CLIENT_NAME}"),
+            "--property=media.role=Communication".to_owned(),
+        ]);
+        let mut child = spawn("paplay", &args, Stdio::piped(), Stdio::null())?;
+        let mut stdin = child.stdin.take().ok_or("paplay has no input")?;
+        let tool = Tool::new(child);
+        let thread_tool = tool.clone();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for bytes in rx {
+                if stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_err() {
+                    let _ = faults.send(Msg::OutputFault(format!("paplay stopped: {}", thread_tool.status())));
+                    break;
+                }
+            }
+            // The session dropped its sender (closed): paplay drains what it has, then exits.
+            drop(stdin);
+        });
+        Ok(Self { tx, tool })
+    }
+
+    /// Queues `samples` (16 kHz, in -1..1) for playback.
+    pub(crate) fn write(&self, samples: &[f32]) {
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped to the 16-bit range before the cast"
+            )]
+            let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let _ = self.tx.send(bytes);
+    }
+
+    /// The tool the output runs on, for the session to stop.
+    pub(crate) fn tool(&self) -> &Tool {
+        &self.tool
+    }
+}
+
+/// The arguments of a raw s16le mono stream at the capture rate, on `device` when named, with the tool's latency.
+fn raw_args(device: Option<&str>, latency_ms: u32) -> Vec<String> {
+    let mut args = vec![
+        "--raw".to_owned(),
+        "--format=s16le".to_owned(),
+        format!("--rate={RATE_HZ}"),
+        "--channels=1".to_owned(),
+        format!("--latency-msec={latency_ms}"),
+    ];
+    if let Some(device) = device {
+        args.push(format!("--device={device}"));
+    }
+    args
+}
+
+fn spawn(tool: &str, args: &[String], stdin: Stdio, stdout: Stdio) -> Result<Child, String> {
+    Command::new(tool)
+        .args(args)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{tool} cannot be started: {e}"))
+}
