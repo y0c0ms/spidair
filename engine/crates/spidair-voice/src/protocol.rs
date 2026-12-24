@@ -90,6 +90,18 @@ pub enum Command {
         /// The speaking speed (`voice.speed`), 0.75 to 2.0.
         speed: f64,
     },
+    /// Render these phrases ahead of time (no playback): a later `speak` of one of them plays at once.
+    Prepare {
+        /// The phrases.
+        texts: Vec<String>,
+        /// The voice name (`voice.voice`).
+        voice: String,
+        /// The speaking speed (`voice.speed`).
+        speed: f64,
+    },
+    /// The echo canceller let the reply through (the host heard its own words back): stop trusting it, so the mic closes
+    /// while a reply plays, until the output changes.
+    DistrustCanceller,
     /// Half-duplex gate on or off.
     Gate {
         /// Whether the gate is on.

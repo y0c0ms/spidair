@@ -2,7 +2,7 @@
 //! Each test is named for the requirement or failure it proves; the trace table is in the change record.
 
 use spidair_voice::ack::{self, AckLedger, PHRASES};
-use spidair_voice::answer::{MISSING_MARKER_CHARS, MISSING_MARKER_WORDS, SpokenParser};
+use spidair_voice::answer::{REST_ON_SCREEN, ReplyParser};
 use spidair_voice::playback::{Accepted, Generation, Playback, SILENCE_LIMIT_MS};
 use spidair_voice::speech::{self, Cutter};
 use spidair_voice::tts::{self, NOT_SPOKEN, Speaker};
@@ -15,7 +15,7 @@ fn close(a: f32, b: f32) -> bool {
 }
 
 /// Feeds a text to a parser in `size`-byte steps (on char boundaries) and collects what it speaks.
-fn stream(parser: &mut SpokenParser, text: &str, size: usize) -> Vec<String> {
+fn stream(parser: &mut ReplyParser, text: &str, size: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < text.len() {
@@ -139,192 +139,151 @@ fn vm35_cut_on_sentence_boundary() {
         "Three is here.",
         "Four is here.",
         "Five is here.",
+        "Six is here.",
+        "Seven is here.",
     ]
     .iter()
     .map(|s| (*s).to_owned())
     .collect();
-    assert_eq!(speech::cut(&sentences), &sentences[..3]);
+    assert_eq!(speech::cut(&sentences), &sentences[..6]);
 }
 
 #[test]
-fn f11_long_answer_cut_at_three_sentences_and_400_chars() {
-    let long = "a".repeat(150);
+fn f11_long_answer_cut_at_six_sentences_and_600_chars() {
+    let long = "a".repeat(250);
     let sentences = vec![format!("{long}."), format!("{long}."), format!("{long}.")];
     let kept = speech::cut(&sentences);
-    assert_eq!(kept.len(), 2, "the third sentence would pass 400 characters");
+    assert_eq!(kept.len(), 2, "the third sentence would pass 600 characters");
     let total: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + 1;
-    assert!(total <= 400, "{total}");
+    assert!(total <= 600, "{total}");
     let mut cutter = Cutter::new();
-    assert!(cutter.accept("Short one."));
-    assert!(cutter.accept("Short two."));
-    assert!(cutter.accept("Short three."));
-    assert!(!cutter.accept("Short four."));
+    for n in 1..=6 {
+        assert!(cutter.accept("Short one."), "sentence {n}");
+    }
+    assert!(!cutter.accept("Short seven."));
 }
 
-// ---- VM-32: the spoken block ----
-
-#[test]
-fn vm32_spoken_block_read_full_answer_shown() {
-    let mut parser = SpokenParser::new();
-    let text = "SPOKEN: The tests pass. --- Full: the long text follows here.";
-    let spoken = stream(&mut parser, text, 1000);
-    assert_eq!(spoken, vec!["The tests pass.".to_owned()]);
-    assert_eq!(parser.finish(), Vec::<String>::new());
-    assert_eq!(parser.full_answer(), text, "the whole answer stays on screen");
-}
-
-#[test]
-fn vm32_block_streams_sentence_by_sentence() {
-    let mut parser = SpokenParser::new();
-    assert_eq!(parser.push("SPOKEN: The tests pa"), Vec::<String>::new());
-    assert_eq!(parser.push("ss. Second one"), vec!["The tests pass.".to_owned()]);
-    assert_eq!(
-        parser.push(" here.\n---\nFull text."),
-        vec!["Second one here.".to_owned()]
-    );
-    assert_eq!(parser.finish(), Vec::<String>::new());
-}
-
-#[test]
-fn vm32_block_ends_at_blank_line_without_rule() {
-    let mut parser = SpokenParser::new();
-    let spoken = stream(&mut parser, "SPOKEN: Only this one.\n\nFull answer after.", 7);
-    assert_eq!(spoken, vec!["Only this one.".to_owned()]);
-}
+// ---- The engine turns the reply into speech: no marker, no format (operator, 2026-12-22) ----
 
 /// One push and the finish: the reference for the streamed runs.
 fn one_push(text: &str) -> Vec<String> {
-    let mut parser = SpokenParser::new();
+    let mut parser = ReplyParser::new();
     let mut out = parser.push(text);
     out.extend(parser.finish());
     out
 }
 
 #[test]
-fn vm32_a_period_inside_a_number_does_not_end_a_sentence() {
-    // The next delta may be "10": the answer is 0.2.10, a version, not 0.2.
-    let mut parser = SpokenParser::new();
-    assert!(
-        parser.push("SPOKEN: Upgrade to 0.2.").is_empty(),
-        "a period at the end of a delta is not a sentence end"
+fn the_whole_reply_is_spoken_without_a_marker() {
+    let text = "The tests pass.\n\nThe build is green too.";
+    let mut parser = ReplyParser::new();
+    let mut spoken = stream(&mut parser, text, 1000);
+    spoken.extend(parser.finish());
+    assert_eq!(
+        spoken,
+        vec!["The tests pass.".to_owned(), "The build is green too.".to_owned()]
+    );
+    assert_eq!(parser.full_answer(), text, "the whole answer stays on screen");
+}
+
+#[test]
+fn a_reply_is_spoken_as_plain_words_code_tables_and_links_named() {
+    let spoken = one_push(
+        "## Result\n\n- tests pass\n- build is green\n\n```\ncargo test\n```\nSee [the log](https://x.example/log).",
     );
     assert_eq!(
-        parser.push("10 is out.\n---\nFull text."),
-        vec!["Upgrade to zero point two point ten is out.".to_owned()]
+        spoken,
+        vec![
+            "Result.".to_owned(),
+            "tests pass.".to_owned(),
+            "build is green.".to_owned(),
+            "see the code on screen.".to_owned(),
+            "See a link".to_owned(),
+        ]
     );
 }
 
 #[test]
-fn vm32_every_split_point_gives_the_same_sentences() {
+fn an_old_spoken_label_is_not_read_out() {
+    assert_eq!(one_push("SPOKEN: All good."), vec!["All good.".to_owned()]);
+    let mut parser = ReplyParser::new();
+    let none = Vec::<String>::new();
+    assert_eq!(parser.push("SPOK"), none, "may still become the label");
+    assert_eq!(parser.push("EN: All good. "), none);
+    assert_eq!(parser.finish(), vec!["All good.".to_owned()]);
+}
+
+#[test]
+fn a_sentence_is_spoken_as_soon_as_the_next_one_starts() {
+    let mut parser = ReplyParser::new();
+    assert_eq!(parser.push("The tests pa"), Vec::<String>::new());
+    assert_eq!(parser.push("ss. Second one"), vec!["The tests pass.".to_owned()]);
+    assert_eq!(parser.push(" here."), Vec::<String>::new());
+    assert_eq!(parser.finish(), vec!["Second one here.".to_owned()]);
+}
+
+#[test]
+fn the_first_clause_is_spoken_before_its_sentence_ends() {
+    let mut parser = ReplyParser::new();
+    assert_eq!(
+        parser.push("I checked the build logs, three "),
+        vec!["I checked the build logs,".to_owned()],
+        "the first words go to speech while the sentence is still written"
+    );
+    assert_eq!(parser.push("tests failed."), Vec::<String>::new());
+    assert_eq!(parser.finish(), vec!["three tests failed.".to_owned()]);
+}
+
+#[test]
+fn a_long_reply_ends_with_the_rest_is_on_screen() {
+    let text = (1..=9)
+        .map(|n| format!("Point {n} is plain. "))
+        .collect::<Vec<_>>()
+        .concat();
+    let spoken = one_push(&text);
+    assert_eq!(spoken.len(), 7, "{spoken:?}");
+    assert_eq!(spoken.last().map(String::as_str), Some(REST_ON_SCREEN));
+}
+
+#[test]
+fn a_period_inside_a_number_does_not_end_a_sentence() {
+    // The next delta may be "10": the answer is 0.2.10, a version, not 0.2.
+    let mut parser = ReplyParser::new();
+    assert_eq!(
+        parser.push("Upgrade to 0.2."),
+        Vec::<String>::new(),
+        "a period at the end of a delta is not a sentence end"
+    );
+    let mut got = parser.push("10 is out.");
+    got.extend(parser.finish());
+    assert_eq!(got, vec!["Upgrade to zero point two point ten is out.".to_owned()]);
+}
+
+#[test]
+fn every_split_point_gives_the_same_speech() {
     let samples = [
-        "SPOKEN: Upgrade to 0.2.10 now. Then 10 is out.\n---\nFull text.",
-        "SPOKEN: Upgrade to 0.2. 10 is out.\n---\nFull.",
-        "SPOKEN: Upgrade to 0.2.",
-        "SPOKEN: See [the docs. here](https://example.com/a). Next one!\n\nFull.",
-        "SPOKEN: Call `f(x). y` then stop?\n---\n",
-        "Plain answer without a marker. Second one. Third one here. Fourth.",
+        "Upgrade to 0.2.10 now. Then 10 is out.",
+        "Upgrade to 0.2. 10 is out.",
+        "Upgrade to 0.2.",
+        "See [the docs. here](https://example.com/a). Next one!",
+        "Call `f(x). y` then stop?",
+        "SPOKEN: Plain answer, with a first clause long enough. Second one. Third one here. Fourth.",
+        "I looked at the two failing jobs, and both are flaky. Run them again.",
+        // A call that opens inside a word: the word before it is not final yet (found by the property test).
+        "0.2!a.b(- )~/x\n\n`f(a)",
+        // A link closed before an unfinished one: going back to a space must not leave half of the first.
+        "---[docs:.one. two:[a. b](https://x.io)[a. b](https://x.io)`x. y` three:",
     ];
     for text in samples {
         let whole = one_push(text);
         for (at, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-            let mut parser = SpokenParser::new();
+            let mut parser = ReplyParser::new();
             let mut got = parser.push(&text[..at]);
             got.extend(parser.push(&text[at..]));
             got.extend(parser.finish());
             assert_eq!(got, whole, "split at {at} of {text:?}");
         }
     }
-}
-
-#[test]
-fn vm33_marker_after_the_limit_is_a_missing_marker() {
-    // The marker comes after 40 words: a stream sees no marker in time, so one push must not find it either.
-    let text = format!("{}SPOKEN: Late block. --- Full.", "word ".repeat(45));
-    let whole = one_push(&text);
-    assert!(whole.first().is_some_and(|s| s.starts_with("word")), "{whole:?}");
-    for at in text.char_indices().map(|(at, _)| at) {
-        let mut parser = SpokenParser::new();
-        let mut got = parser.push(&text[..at]);
-        got.extend(parser.push(&text[at..]));
-        got.extend(parser.finish());
-        assert_eq!(got, whole, "split at {at}");
-    }
-}
-
-// ---- F10 and VM-33: the missing marker ----
-
-#[test]
-fn f10_missing_marker_speaks_first_two_sentences() {
-    let words = [
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-        "twenty",
-        "twenty one",
-        "twenty two",
-        "twenty three",
-        "twenty four",
-        "twenty five",
-        "twenty six",
-        "twenty seven",
-        "twenty eight",
-        "twenty nine",
-        "thirty",
-    ];
-    let answer: String = words
-        .iter()
-        .map(|w| format!("Sentence {w} is plain. "))
-        .collect::<Vec<_>>()
-        .concat();
-    let mut parser = SpokenParser::new();
-    let spoken = stream(&mut parser, &answer, 9);
-    assert_eq!(
-        spoken,
-        vec!["Sentence one is plain.".to_owned(), "Sentence two is plain.".to_owned()]
-    );
-    assert!(parser.finish().is_empty(), "the rest is not spoken");
-}
-
-#[test]
-fn vm33_missing_marker_after_40_words_or_400_chars() {
-    assert_eq!(MISSING_MARKER_WORDS, 40);
-    assert_eq!(MISSING_MARKER_CHARS, 400);
-    let mut parser = SpokenParser::new();
-    // Nine sentences of four words, then three more words: 39 words without a marker.
-    let nine = "Alpha beta gamma delta. ".repeat(9);
-    assert_eq!(parser.push(&nine), Vec::<String>::new());
-    assert!(parser.push("Alpha beta gamma").is_empty(), "39 words: still waiting");
-    let spoken = parser.push(" delta.");
-    assert_eq!(
-        spoken,
-        vec![
-            "Alpha beta gamma delta.".to_owned(),
-            "Alpha beta gamma delta.".to_owned()
-        ]
-    );
-}
-
-#[test]
-fn vm33_short_answer_without_marker_is_spoken_at_end() {
-    let mut parser = SpokenParser::new();
-    assert_eq!(parser.push("Hello there."), Vec::<String>::new());
-    assert_eq!(parser.finish(), vec!["Hello there.".to_owned()]);
 }
 
 // ---- VM-30 and VM-31: the acknowledgement ----

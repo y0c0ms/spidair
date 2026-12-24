@@ -47,6 +47,18 @@ pub(crate) struct Taken {
     pub(crate) speaking: Option<u64>,
 }
 
+impl Taken {
+    /// `n` samples of silence: nothing is taken from the queue.
+    pub(crate) fn silence(n: usize) -> Self {
+        Self {
+            samples: vec![0.0; n],
+            done: Vec::new(),
+            probe_at: None,
+            speaking: None,
+        }
+    }
+}
+
 /// What a `drop_all` dropped: the generations of the sentences, and whether the probe's tone was among them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Dropped {

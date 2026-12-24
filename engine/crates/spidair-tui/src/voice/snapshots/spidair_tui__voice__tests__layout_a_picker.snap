@@ -1,6 +1,5 @@
 ---
 source: crates/spidair-tui/src/voice/tests.rs
-assertion_line: 414
 expression: shown
 ---
 
@@ -9,7 +8,5 @@ expression: shown
  ● Listening...                                 │ 0.75x  1x  1.25x  1.5x  2x │
 ╭───────────────────────────────────────────────╰────────────────────────────╯─╮
 │ you · mic open  00:42                        [mute mic] [stop speaking] [1x] │
-│ Listening. Ask anything.                                                     │
-│                                                                              │
-│                                                                              │
+│ you   Listening. Ask anything.                                               │
 ╰──────────────────────────────────────────────────────────────────────────────╯

@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- voice: a reply to speech is read aloud as it is, with no `SPOKEN:` format asked of the model; voice says "Checking." or "One moment." while the agent works and "Still on it." on long work; half sentences are held and joined; interrupting works on speakers (the echo canceller is switched on by itself, none on headphones), the output device is followed and a named one is waited for; the reply stays above your words in a box that grows with them (engine/voice-polish)
 - pdf: a Shapes button (`a`) in the toolbar: rectangle, ellipse, line, arrow, text box, tick and cross from a menu, with colour, width and fill; every mark, pen strokes too, can be selected, moved, resized, changed and deleted, with undo and redo; `w` or Save writes them into the PDF as standard annotations that other readers show and edit, after the original bytes, and asks first when the PDF is signed (engine/pdf-shapes)
 
 ## 2026-12-23

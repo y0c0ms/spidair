@@ -607,7 +607,7 @@ impl App {
         match ev {
             AgentEvent::MessageEnd { message } => {
                 if let Message::User(user) = message.as_ref() {
-                    self.submitted_prompt = Some(user.content.text());
+                    self.submitted_prompt = Some(spidair_types::without_voice_note(&user.content.text()).to_owned());
                 }
             }
             // A refused new prompt ends its turn with the refusal (its response was streamed with the provider's message).

@@ -37,22 +37,18 @@ pub(crate) enum Msg {
     Stt(crate::transcribe::Done),
     /// The mic clip cannot be read (the detail names why).
     MicFault(String),
-    /// A `speak` request synthesised (from its own thread).
+    /// A synthesis request answered (from its own thread).
     Synth(Synth),
+    /// A device, card or default changed (`pactl subscribe`).
+    Devices,
     /// The playback tool stopped after a failed write: the detail is its exit status.
     OutputFault(String),
 }
 
-/// The answer of one synthesis: the generation it was asked for, the sentence's length in characters, and the PCM or
-/// the failure.
+/// The answer of one synthesis: what was asked, and the PCM or the failure.
 #[derive(Debug)]
 pub(crate) struct Synth {
-    /// The order the sentence was asked for in.
-    pub(crate) seq: u64,
-    pub(crate) generation: u64,
-    pub(crate) chars: usize,
-    /// The speed the sentence was synthesised at (the duration check scales by it).
-    pub(crate) speed: f64,
+    pub(crate) request: crate::speak_queue::Request,
     /// How long the synthesis service took (the request alone, not the queue).
     pub(crate) elapsed: Duration,
     pub(crate) result: Result<crate::clients::Timed, ClientError>,
@@ -156,6 +152,13 @@ impl Helper {
             if flow == Flow::Stop {
                 break;
             }
+            if let Some(session) = self.session.as_mut()
+                && session.follow_devices(Instant::now())
+            {
+                // The devices were reopened: the frames that did not come meanwhile are no stall.
+                self.last_frame = Instant::now();
+                self.stalled = false;
+            }
             self.check_stall();
         }
         if let Some(session) = self.session.take() {
@@ -179,13 +182,23 @@ impl Helper {
                     session.stt_done(done);
                 }
             }
-            Msg::OutputFault(detail) => emit(&Event::Error {
-                kind: "no_output".into(),
-                detail,
-            }),
+            Msg::OutputFault(detail) => {
+                if let Some(event) = self
+                    .session
+                    .as_mut()
+                    .and_then(|session| session.output_fault(detail, Instant::now()))
+                {
+                    emit(&event);
+                }
+            }
             Msg::Synth(synth) => {
                 if let Some(session) = self.session.as_mut() {
                     session.synth_done(synth);
+                }
+            }
+            Msg::Devices => {
+                if let Some(session) = self.session.as_mut() {
+                    session.devices_changed(Instant::now());
                 }
             }
             Msg::MicFault(detail) => {

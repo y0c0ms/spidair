@@ -100,7 +100,7 @@ impl App {
             0
         };
         let completion = take(completion_want);
-        let voice = take(self.voice_height());
+        let voice = take(self.voice_height(prompt_width, area.height));
         let footer = take(self.footer.height(width));
         let above = take(self.widgets.height_above(main_width));
         let below = take(self.widgets.height_below(width));
@@ -111,7 +111,9 @@ impl App {
         let in_main_column = |r: Rect| Rect::new(r.x, r.y, main_width, r.height);
         let above = in_main_column(rows.next(above));
         let completion = rows.next(completion);
-        let voice_panel = in_main_column(rows.next(voice));
+        // As wide as the prompt box under it, side column or not (operator, 2026-12-22).
+        let voice_rows = rows.next(voice);
+        let voice_panel = Rect::new(voice_rows.x, voice_rows.y, prompt_width, voice_rows.height);
         let (prompt, below, footer) = (rows.next(input_rows), rows.next(below), rows.next(footer));
         // The editor keeps the columns the round button takes at the prompt line's right end.
         let input = Rect::new(prompt.x, prompt.y, prompt_width, prompt.height);

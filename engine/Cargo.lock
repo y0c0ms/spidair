@@ -5483,6 +5483,7 @@ dependencies = [
  "loom",
  "nnnoiseless",
  "proptest",
+ "serde",
  "serde_json",
  "spidair-voice",
  "tempfile",

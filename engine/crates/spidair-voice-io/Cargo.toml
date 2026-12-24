@@ -11,6 +11,7 @@ publish.workspace = true
 # The barge-in rule and the echo matcher are pure (no I/O): the helper emits the confirm, the rule decides it (P5).
 spidair-voice = { path = "../spidair-voice" }
 # float_roundtrip: an event's f64 (the ERLE) decodes to the exact value it was encoded from.
+serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 # Silero VAD v5 (MIT) runs in process on tract (MIT OR Apache-2.0, pure Rust: no native library and no download at build

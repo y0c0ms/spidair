@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use spidair_anim::FRAME_CAP;
 use spidair_types::{
     AgentEvent, AssistantEvent, AssistantMessage, ContentBlock, Message, RequestWait, StopReason, ToolOutput, ids,
+    without_voice_note,
 };
 
 pub(crate) use self::block::image_label;
@@ -523,6 +524,10 @@ impl Transcript {
             Message::Assistant(a) => self.assistant_end(a),
             Message::User(u) => {
                 let mut blocks = u.content.to_blocks();
+                // The voice note in front of a spoken message is for the model, not for the screen.
+                if let Some(ContentBlock::Text(first)) = blocks.first_mut() {
+                    first.text = without_voice_note(&first.text).to_owned();
+                }
                 let brief = brief::take(&mut blocks);
                 self.add(Kind::User(content_text(&blocks), brief));
             }

@@ -28,6 +28,7 @@ mod stream;
 mod surrogates;
 mod tool;
 mod usage;
+mod voice;
 mod wait;
 
 pub use canonical::canonical_path;
@@ -63,4 +64,5 @@ pub use tool::{
     ToolOutcome, ToolOutput, ToolUpdates,
 };
 pub use usage::{Cost, StopReason, Usage};
+pub use voice::{VOICE_NOTE, VOICE_TAG, is_spoken, without_voice_note};
 pub use wait::{LONGEST_WAIT_HOURS, RequestWait, WAIT_TOO_LONG_KEY, WaitReason};

@@ -1,6 +1,5 @@
 ---
 source: crates/spidair-tui/src/voice/tests.rs
-assertion_line: 421
 expression: shown
 ---
 
@@ -9,7 +8,5 @@ expression: shown
  ● Muted
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ you · mic muted  00:42                     [unmute mic] [stop speaking] [1x] │
-│ Mic muted. Unmute it to talk.                                                │
-│                                                                              │
-│                                                                              │
+│ you   Mic muted. Unmute it to talk.                                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯

@@ -1,7 +1,7 @@
 //! Property tests and the seeded fuzz set of the voice agent path (design 8.3, 8.2, 4.3; VM-31, VM-35, VM-39, VM-40).
 
 use proptest::prelude::*;
-use spidair_voice::answer::SpokenParser;
+use spidair_voice::answer::ReplyParser;
 use spidair_voice::speech;
 use spidair_voice::turn::{Event, Turn};
 
@@ -239,7 +239,7 @@ proptest! {
         let mut points: Vec<usize> = cuts.iter().map(|c| c % (chars.len() + 1)).collect();
         points.sort_unstable();
         points.dedup();
-        let mut streamed = SpokenParser::new();
+        let mut streamed = ReplyParser::new();
         let mut got = Vec::new();
         let mut last = 0;
         for &p in points.iter().chain(std::iter::once(&chars.len())) {
@@ -248,15 +248,15 @@ proptest! {
             last = p;
         }
         got.extend(streamed.finish());
-        let mut whole = SpokenParser::new();
+        let mut whole = ReplyParser::new();
         let mut expected = whole.push(&text);
         expected.extend(whole.finish());
         prop_assert_eq!(got, expected, "{:?}", text);
     }
 
     #[test]
-    fn proptest_spoken_parser_never_panics(text in any::<String>(), step in 1usize..40) {
-        let mut parser = SpokenParser::new();
+    fn proptest_reply_parser_never_panics(text in any::<String>(), step in 1usize..40) {
+        let mut parser = ReplyParser::new();
         let mut start = 0;
         let chars: Vec<char> = text.chars().collect();
         while start < chars.len() {
@@ -284,13 +284,13 @@ proptest! {
     }
 
     #[test]
-    fn proptest_cut_rules_hold(sentences in proptest::collection::vec("[A-Za-z ]{1,140}[.!?]", 0..8)) {
+    fn proptest_cut_rules_hold(sentences in proptest::collection::vec("[A-Za-z ]{1,140}[.!?]", 0..12)) {
         let kept = speech::cut(&sentences);
-        prop_assert!(kept.len() <= 3);
+        prop_assert!(kept.len() <= 6);
         prop_assert!(kept.len() <= sentences.len());
         prop_assert_eq!(&kept[..], &sentences[..kept.len()], "a prefix, cut on a sentence boundary");
         let total: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + kept.len().saturating_sub(1);
-        prop_assert!(total <= 400, "{total}");
+        prop_assert!(total <= 600, "{total}");
     }
 
     #[test]

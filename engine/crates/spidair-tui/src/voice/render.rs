@@ -1,6 +1,7 @@
 //! Painting the voice panel (layout A of the design mock-up, VM-90): the status line over a rounded box, the box's turn
-//! line with its three controls, the three text rows of the call (the words being said, the agent's answer), the speed
-//! picker over the transcript, and the round button on the prompt line (VM-48).
+//! line with its three controls, the text of the call (the agent's last spoken reply above the user's own words, both
+//! wrapped; operator, 2026-12-22), the speed picker over the transcript, and the round button on the prompt line (VM-48).
+//! The box is as tall as its text needs, up to a share of the screen.
 
 use std::time::Instant;
 
@@ -18,18 +19,20 @@ use super::strip::{Shade, VoiceStrip};
 use crate::boot::glyph::GlyphTier;
 use crate::theme::{Theme, Token};
 
-/// The rows the panel takes above the prompt with voice on: the status line, then the box (its two edges, the turn line
-/// and the three text rows).
-pub const PANEL_ROWS: u16 = 7;
+/// The rows of the panel around its text with voice on: the status line, the box's two edges and the turn line.
+pub const FRAME_ROWS: u16 = 4;
+/// The text rows the panel may take: a third of the screen, never fewer than this.
+const MIN_TEXT_ROWS: u16 = 3;
+/// The width from which the text rows are labelled "agent" and "you".
+const LABELLED_WIDTH: u16 = 36;
+/// The labels' column.
+const LABEL_COLUMNS: u16 = 6;
 /// The rows the panel takes with voice off and a failure notice shown: the status line alone.
 pub const NOTICE_ROWS: u16 = 1;
 /// The round button's width on the prompt line: `" <mic> "`.
 pub const BUTTON_WIDTH: u16 = 3;
 /// The narrowest prompt line that shows the mic with voice off (VM-48): narrower screens keep the prompt's columns.
 pub const OFF_BUTTON_MIN_WIDTH: u16 = 60;
-/// The text rows under the turn line.
-const TEXT_ROWS: u16 = 3;
-
 /// The round button's glyph: the microphone (Nerd Font `nf-fa-microphone`) when voice is off, the square end icon when on
 /// (VM-48).
 #[must_use]
@@ -108,7 +111,16 @@ pub struct View<'a> {
     pub now: Instant,
 }
 
-/// Paints the panel into `area` (`PANEL_ROWS` rows, or fewer when the area is shorter) and returns the hit areas it
+/// The rows the panel wants with voice on, on a screen `width` by `height`: its frame and the rows its text takes.
+#[must_use]
+pub fn panel_rows(view: View<'_>, theme: &Theme, width: u16, height: u16) -> u16 {
+    let max = (height / 3).max(MIN_TEXT_ROWS);
+    // Inside the box's edges and its padding.
+    let (reply, you) = share_rows(&sections(view, theme, width.saturating_sub(4)), max);
+    FRAME_ROWS + (reply + you).max(1)
+}
+
+/// Paints the panel into `area` ([`panel_rows`] rows, or fewer when the area is shorter) and returns the hit areas it
 /// drew. With voice off only the status line is drawn, and only when a notice shows.
 pub fn paint(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
@@ -138,9 +150,15 @@ pub fn paint_round(area: Rect, buf: &mut Buffer, theme: &Theme, on: bool, glyphs
 /// The status line: a dot in the state's colour and the state's text, or the failure notice (F13, F16) in error colour.
 fn paint_status(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
     let (strip, now) = (view.strip, view.now);
-    let (dot, text, text_token) = match strip.notice() {
-        Some(notice) => (Token::Error, notice.to_owned(), Token::Error),
-        None => (state_token(strip.state()), strip.status(now), Token::Text),
+    let (dot, text, text_token) = match (strip.notice(), strip.output_lost()) {
+        (Some(notice), _) => (Token::Error, notice.to_owned(), Token::Error),
+        (None, Some(device)) if strip.is_on() => (
+            Token::Error,
+            // What happened first: a narrow screen cuts the device's name, not the news.
+            format!("Output device lost, speech paused: {device}"),
+            Token::Error,
+        ),
+        _ => (state_token(strip.state()), strip.status(now), Token::Text),
     };
     let x = area.x.saturating_add(1);
     buf.set_stringn(
@@ -152,13 +170,13 @@ fn paint_status(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
     );
     let text_x = x.saturating_add(cols(view.glyphs.status_dot) + 1);
     let room = area.right().saturating_sub(text_x);
-    buf.set_stringn(
-        text_x,
-        area.y,
-        fit(&text, room),
-        usize::from(room),
-        theme.fg(text_token),
-    );
+    // A line too long for the screen ends on a mark, not in the middle of a word.
+    let shown = if cols(&text) > room {
+        format!("{}…", fit(&text, room.saturating_sub(1)).trim_end())
+    } else {
+        text
+    };
+    buf.set_stringn(text_x, area.y, shown, usize::from(room), theme.fg(text_token));
 }
 
 /// The colour of a state's status dot.
@@ -285,6 +303,7 @@ fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme) -> Vec<(S
     let text = theme.fg(Token::Text);
     let dot = glyphs.dot;
     match strip.state() {
+        _ if strip.output_lost().is_some() => vec![("speech paused".to_owned(), text)],
         VoiceState::Speaking => vec![
             (glyphs.bars.to_owned(), theme.fg(Token::Accent)),
             (String::from(" agent"), text),
@@ -335,22 +354,89 @@ struct Word {
     style: Style,
 }
 
-/// The text rows: the words being said (the partial or final transcript, or the remote note), else "Working..." while
-/// the prompt is with the agent, else the answer (its spoken words white, the rest dim, the word being said on a
-/// highlight), else the idle copy. A notice is in the status line, not here.
+/// One block of the text rows: its label, its words, the lines they wrap into, and the word the window follows.
+struct Section {
+    label: &'static str,
+    words: Vec<Word>,
+    lines: Vec<Vec<usize>>,
+    anchor: Option<usize>,
+}
+
+impl Section {
+    fn new(label: &'static str, (words, anchor): (Vec<Word>, Option<usize>), width: u16) -> Self {
+        let lines = wrap(&words, usize::from(width));
+        Self {
+            label,
+            words,
+            lines,
+            anchor,
+        }
+    }
+
+    fn rows(&self) -> u16 {
+        u16::try_from(self.lines.len()).unwrap_or(u16::MAX)
+    }
+
+    /// The first of the `rows` lines shown: the window holds the anchor word, with one line of what comes after it.
+    fn window(&self, rows: usize) -> usize {
+        let last = self.lines.len().saturating_sub(rows);
+        let anchor = self
+            .anchor
+            .and_then(|a| self.lines.iter().position(|line| line.contains(&a)));
+        anchor.map_or(0, |line| (line + 2).saturating_sub(rows).min(last))
+    }
+}
+
+/// The columns of the labels in text rows `width` wide: none on a narrow screen.
+fn gutter(width: u16) -> u16 {
+    if width >= LABELLED_WIDTH { LABEL_COLUMNS } else { 0 }
+}
+
+/// The two blocks of the text rows of `width` columns: the agent's reply (empty before the first one) and the user's
+/// words (or what to do, before the first ones).
+fn sections(view: View<'_>, theme: &Theme, width: u16) -> [Section; 2] {
+    // The last column is left for the marks of the lines out of sight.
+    let room = width.saturating_sub(gutter(width) + 2);
+    [
+        Section::new("agent", reply_words(view, theme), room),
+        Section::new("you", you_words(view, theme), room),
+    ]
+}
+
+/// The rows each block gets of at most `max`: the user's words have half when both are long, and either takes what the
+/// other leaves.
+fn share_rows(sections: &[Section; 2], max: u16) -> (u16, u16) {
+    let [reply, you] = sections;
+    let you_floor = you.rows().min((max / 2).max(1));
+    let reply_rows = reply.rows().min(max.saturating_sub(you_floor));
+    let you_rows = you.rows().min(max.saturating_sub(reply_rows));
+    (reply_rows, you_rows)
+}
+
+/// The text rows: the agent's reply above the user's words, each wrapped and labelled. A block too long for its rows
+/// shows the part around the word being said (the reply) or the newest words (the user's), with a mark where more is.
 fn paint_text(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
-    let (words, anchor) = text_words(view, theme);
-    let width = usize::from(area.width);
-    let lines = wrap(&words, width);
-    let rows = usize::from(TEXT_ROWS.min(area.height));
-    // The window follows the word being said (its line is the window's second row when the text is longer than the
-    // rows), else starts at the top.
-    let anchor_line = anchor.and_then(|a| lines.iter().position(|line| line.contains(&a)));
-    let start = match anchor_line {
-        Some(c) if lines.len() > rows => c.saturating_sub(1).min(lines.len() - rows),
-        _ => 0,
-    };
-    for (row, line) in lines.iter().skip(start).take(rows).enumerate() {
+    let gutter = gutter(area.width);
+    let blocks = sections(view, theme, area.width);
+    let (reply_rows, you_rows) = share_rows(&blocks, area.height);
+    let mut y = area.y;
+    for (section, rows) in blocks.iter().zip([reply_rows, you_rows]) {
+        if rows == 0 {
+            continue;
+        }
+        if gutter > 0 {
+            buf.set_stringn(area.x, y, section.label, usize::from(gutter), theme.fg(Token::Muted));
+        }
+        let block = Rect::new(area.x + gutter, y, area.width.saturating_sub(gutter), rows);
+        paint_section(block, buf, theme, section);
+        y = y.saturating_add(rows);
+    }
+}
+
+fn paint_section(area: Rect, buf: &mut Buffer, theme: &Theme, section: &Section) {
+    let rows = usize::from(area.height);
+    let start = section.window(rows);
+    for (row, line) in section.lines.iter().skip(start).take(rows).enumerate() {
         let y = area.y + u16::try_from(row).unwrap_or(0);
         let mut x = area.x;
         for (n, &i) in line.iter().enumerate() {
@@ -363,97 +449,88 @@ fn paint_text(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
             if room == 0 {
                 break;
             }
-            let text = &words[i].text;
-            buf.set_stringn(x, y, text, usize::from(room), words[i].style);
+            let text = &section.words[i].text;
+            buf.set_stringn(x, y, text, usize::from(room), section.words[i].style);
             x = x.saturating_add(cols(text));
         }
     }
+    // A mark at the edge where lines are out of sight.
+    let mark = theme.fg(Token::Muted);
+    let edge = area.right().saturating_sub(1);
+    if start > 0 {
+        buf.set_stringn(edge, area.y, "↑", 1, mark);
+    }
+    if start + rows < section.lines.len() {
+        buf.set_stringn(edge, area.bottom().saturating_sub(1), "↓", 1, mark);
+    }
 }
 
-/// The words of the text rows and the index of the word the window follows, if any.
-fn text_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
+fn plain_words(text: &str, style: Style) -> Vec<Word> {
+    text.split_whitespace()
+        .map(|w| Word {
+            text: w.to_owned(),
+            style,
+        })
+        .collect()
+}
+
+/// The words of the agent's last spoken reply and the one the window follows: spoken words white, the rest dim, the word
+/// being said on a highlight; a reply from before the user's last words is dim as a whole.
+fn reply_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
     let (strip, now) = (view.strip, view.now);
     let dim = theme.fg(Token::Dim);
-    if !strip.has_notice()
-        && let Some(live) = strip.live_line(now)
-    {
-        let style = if strip.state() == VoiceState::Heard {
-            dim
-        } else {
-            theme.fg(Token::Text)
-        };
-        let words: Vec<Word> = live
-            .split_whitespace()
-            .map(|w| Word {
-                text: w.to_owned(),
-                style,
-            })
-            .collect();
-        let last = words.len().checked_sub(1);
-        return (words, last);
-    }
-    if strip.state() == VoiceState::Thinking {
-        // What the user said stays in view while the agent works.
-        let mut words: Vec<Word> = strip
-            .heard_text()
-            .split_whitespace()
-            .map(|w| Word {
-                text: w.to_owned(),
-                style: theme.fg(Token::Text),
-            })
-            .collect();
-        if !words.is_empty() {
-            words.push(Word {
-                text: "·".to_owned(),
-                style: dim,
-            });
-        }
-        words.push(Word {
-            text: "Working…".to_owned(),
-            style: dim,
-        });
-        return (words, None);
-    }
+    let old = strip.answer_is_old();
     let segments = strip.answer_at(Some(now));
-    if !segments.is_empty() {
-        let speaking = strip.state() == VoiceState::Speaking;
-        let spoken = segments.iter().take_while(|s| s.shade == Shade::Spoken).count();
-        let current = (speaking && spoken < segments.len()).then_some(spoken);
-        let words: Vec<Word> = segments
-            .into_iter()
-            .enumerate()
-            .map(|(i, seg)| {
-                let style = if Some(i) == current {
-                    theme.fg(Token::Text).bg(theme.color(Token::SelectedBg))
-                } else {
-                    match seg.shade {
-                        Shade::Spoken => theme.fg(Token::Text),
-                        Shade::Unspoken => dim,
-                        Shade::Mark => theme.fg(Token::Warning).add_modifier(Modifier::ITALIC),
-                    }
-                };
-                Word { text: seg.text, style }
-            })
-            .collect();
-        // The word being said, else the last one spoken, keeps its line in the window.
-        let anchor = current.or_else(|| spoken.checked_sub(1));
-        return (words, anchor);
-    }
-    let idle = match strip.state() {
-        VoiceState::Listening => "Listening. Ask anything.",
-        VoiceState::Muted => "Mic muted. Unmute it to talk.",
-        _ => "",
+    let speaking = strip.state() == VoiceState::Speaking;
+    let spoken = segments.iter().take_while(|s| s.shade == Shade::Spoken).count();
+    let current = (speaking && !old && spoken < segments.len()).then_some(spoken);
+    let words: Vec<Word> = segments
+        .into_iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            let style = if Some(i) == current {
+                theme.fg(Token::Text).bg(theme.color(Token::SelectedBg))
+            } else {
+                match seg.shade {
+                    Shade::Spoken if !old => theme.fg(Token::Text),
+                    Shade::Spoken | Shade::Unspoken => dim,
+                    Shade::Mark => theme.fg(Token::Warning).add_modifier(Modifier::ITALIC),
+                }
+            };
+            Word { text: seg.text, style }
+        })
+        .collect();
+    // The word being said, else the last one said, keeps its line in the window.
+    let anchor = current.or_else(|| spoken.checked_sub(1));
+    (words, anchor)
+}
+
+/// The words of the user's rows: what is being said or was said, "Working…" after them while the agent works, else what
+/// to do. The window follows the newest word.
+fn you_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
+    let strip = view.strip;
+    let dim = theme.fg(Token::Dim);
+    let style = if strip.state() == VoiceState::Heard {
+        dim
+    } else {
+        theme.fg(Token::Text)
     };
-    if idle.is_empty() {
-        return (Vec::new(), None);
+    let mut words = strip.said().map_or_else(Vec::new, |said| plain_words(&said, style));
+    if strip.state() == VoiceState::Thinking {
+        if !words.is_empty() {
+            words.extend(plain_words("·", dim));
+        }
+        words.extend(plain_words("Working…", dim));
+    } else if words.is_empty() {
+        let idle = if strip.muted() {
+            "Mic muted. Unmute it to talk."
+        } else {
+            "Listening. Ask anything."
+        };
+        words = plain_words(idle, dim);
     }
-    (
-        vec![Word {
-            text: idle.to_owned(),
-            style: dim,
-        }],
-        None,
-    )
+    let last = words.len().checked_sub(1);
+    (words, last)
 }
 
 /// The words cut into lines of at most `width` columns: each line is the indices of its words.

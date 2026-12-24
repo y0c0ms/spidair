@@ -215,14 +215,14 @@ fn listening_speech_and_service_rows(
             "voice.bargeIn",
             "Barge-in",
             |c| c.barge_in,
-            "Speaking over the answer stops it. Needs a healthy echo canceller; off keeps the answer to the end.",
+            "Speaking over the answer stops it. On speakers the echo canceller is switched on for this by itself.",
         ),
         toggle_row(
             saved,
             "voice.bargeInWithoutCanceller",
             "Barge-in without canceller",
             |c| c.barge_in_without_canceller,
-            "Use with headphones: lets you interrupt the answer by speaking. With speakers the answer interrupts itself.",
+            "Headphones and speakers are told apart by themselves. On: an output that does not say what it is counts as headphones.",
         ),
         // Speech (VM-37, VM-30, VM-96, VM-142, VM-64).
         speed_row(saved),
@@ -231,7 +231,7 @@ fn listening_speech_and_service_rows(
             "voice.acknowledge",
             "Acknowledgements",
             |c| c.acknowledge,
-            "A short spoken check that the request was heard.",
+            "Voice says it is on it when a tool starts or the answer is slow, and now and then on long work.",
         ),
         number_row(
             saved,
@@ -239,7 +239,7 @@ fn listening_speech_and_service_rows(
             "Spoken progress interval (s)",
             |c| c.spoken_progress_sec,
             (10.0, 300.0, 10.0),
-            "How often a long turn says how far it has got, from 10 to 300 seconds.",
+            "Silence on long work before voice says it is still on it (longer each time), from 10 to 300 seconds.",
         ),
         // Services (VM-20, VM-38, VM-133, VM-143, VM-144, VM-197).
         endpoint_row(saved, reach, "voice.sttUrl", "Speech-to-text URL", EndpointKind::Stt),

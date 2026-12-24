@@ -19,8 +19,18 @@ pub enum SpeechEvent {
     Heard(String),
     /// The prompt is with the agent and no speech has started.
     Thinking,
-    /// A new answer's audio starts: the last answer is replaced.
+    /// The next reply has something to say: it replaces the last one on the panel.
     NewAnswer,
+    /// The engine's own words are playing ("Checking."): the status line says them, the reply on the panel stays.
+    Filler(String),
+    /// An unfinished sentence is kept for its rest.
+    Held(String),
+    /// The kept words were dropped (hesitations alone).
+    Dropped,
+    /// The named output device is gone: speech waits for it.
+    OutputLost(String),
+    /// The output device is back.
+    OutputBack,
     /// Agent text that will be read aloud, appended dim.
     Produced(String),
     /// The answer's speech starts.
@@ -80,6 +90,12 @@ pub struct VoiceStrip {
     heard: String,
     /// The partial transcript while the user speaks.
     partial: Option<String>,
+    /// The unfinished sentence that waits for its rest.
+    held: Option<String>,
+    /// The engine's own words being said.
+    filler: Option<String>,
+    /// The named output device that is gone.
+    output_lost: Option<String>,
     /// The final transcript and when it arrived: shown for two seconds.
     final_line: Option<(String, Instant)>,
     /// A failure notice (F13, F16) for the live line, until the next utterance (or the next power on).
@@ -99,6 +115,8 @@ pub struct VoiceStrip {
 struct Answer {
     /// A new answer started (its audio may not have).
     open: bool,
+    /// The user said something after this answer: it is of the turn before, and drawn so.
+    old: bool,
     words: Vec<String>,
     spoken: usize,
     interrupted: bool,
@@ -162,21 +180,7 @@ impl VoiceStrip {
     /// Applies one event at `now`.
     pub fn apply(&mut self, event: SpeechEvent, now: Instant) {
         match event {
-            SpeechEvent::Power(true) => {
-                self.on = true;
-                self.phase = Some(VoiceState::Listening);
-                self.started = Some(now);
-                self.notice = None;
-            }
-            SpeechEvent::Power(false) => {
-                self.on = false;
-                self.phase = None;
-                self.started = None;
-                self.partial = None;
-                self.final_line = None;
-                // The remote note was said this session (VM-98): it does not come back with the next power on.
-                self.note = None;
-            }
+            SpeechEvent::Power(on) => self.power(on, now),
             SpeechEvent::Muted(muted) => self.muted = muted,
             // An utterance is the next thing the call says: a failure notice (F13) and the note give way to it.
             SpeechEvent::Partial(text) => {
@@ -184,15 +188,68 @@ impl VoiceStrip {
                 self.note = None;
                 self.partial = Some(text);
             }
-            SpeechEvent::Heard(text) => {
-                self.notice = None;
-                self.note = None;
+            SpeechEvent::Heard(text) => self.heard_final(text, now),
+            SpeechEvent::Held(text) => {
                 self.partial = None;
-                self.phase = Some(VoiceState::Heard);
-                self.final_line = Some((text.clone(), now));
-                self.heard = text;
+                self.held = Some(text);
+                self.phase = Some(VoiceState::Listening);
             }
+            SpeechEvent::Dropped => self.held = None,
             SpeechEvent::Thinking => self.phase = Some(VoiceState::Thinking),
+            SpeechEvent::Speaking => {
+                self.filler = None;
+                self.phase = Some(VoiceState::Speaking);
+            }
+            SpeechEvent::Filler(text) => {
+                self.filler = Some(text);
+                self.phase = Some(VoiceState::Speaking);
+            }
+            SpeechEvent::OutputLost(name) => {
+                // The speech stops where it is: the highlight does not run on without it.
+                self.answer.spoken = self.spoken_at(now);
+                self.answer.pace = None;
+                self.output_lost = Some(name);
+            }
+            SpeechEvent::OutputBack => self.output_lost = None,
+            SpeechEvent::Notice(text) => self.notice = Some(text),
+            SpeechEvent::Note(text) => self.note = Some(text),
+            answer => self.apply_answer(answer, now),
+        }
+    }
+
+    /// Voice turns on or off.
+    fn power(&mut self, on: bool, now: Instant) {
+        self.on = on;
+        self.phase = on.then_some(VoiceState::Listening);
+        self.started = on.then_some(now);
+        if on {
+            self.notice = None;
+            return;
+        }
+        self.partial = None;
+        self.final_line = None;
+        self.held = None;
+        self.filler = None;
+        self.output_lost = None;
+        // The remote note was said this session (VM-98): it does not come back with the next power on.
+        self.note = None;
+    }
+
+    /// An utterance's final text: the answer on the panel is of the turn before from here.
+    fn heard_final(&mut self, text: String, now: Instant) {
+        self.notice = None;
+        self.note = None;
+        self.partial = None;
+        self.held = None;
+        self.answer.old = true;
+        self.phase = Some(VoiceState::Heard);
+        self.final_line = Some((text.clone(), now));
+        self.heard = text;
+    }
+
+    /// The events of the answer's speech.
+    fn apply_answer(&mut self, event: SpeechEvent, now: Instant) {
+        match event {
             SpeechEvent::NewAnswer => {
                 self.answer = Answer {
                     open: true,
@@ -203,7 +260,6 @@ impl VoiceStrip {
                 self.answer.open = true;
                 self.answer.words.extend(text.split_whitespace().map(str::to_owned));
             }
-            SpeechEvent::Speaking => self.phase = Some(VoiceState::Speaking),
             SpeechEvent::SentenceStart { words, ms, ends } => {
                 if !self.answer.interrupted && ms > 0 {
                     self.answer.pace = Some(Pace {
@@ -224,6 +280,7 @@ impl VoiceStrip {
             }
             SpeechEvent::SpeechDone => {
                 self.answer.pace = None;
+                self.filler = None;
                 if self.phase == Some(VoiceState::Speaking) {
                     self.phase = Some(VoiceState::Listening);
                 }
@@ -232,13 +289,13 @@ impl VoiceStrip {
                 // The words said so far stay said; the rest is cut.
                 self.answer.spoken = self.spoken_at(now);
                 self.answer.pace = None;
+                self.filler = None;
                 self.phase = Some(VoiceState::Interrupted);
                 if self.answer.open {
                     self.answer.interrupted = true;
                 }
             }
-            SpeechEvent::Notice(text) => self.notice = Some(text),
-            SpeechEvent::Note(text) => self.note = Some(text),
+            _ => {}
         }
     }
 
@@ -258,7 +315,24 @@ impl VoiceStrip {
     #[must_use]
     pub fn status(&self, now: Instant) -> String {
         let _ = now;
-        status_text(self.state(), &self.heard, &self.first_words())
+        match self.state() {
+            VoiceState::Speaking => {
+                let words = self.filler.clone().unwrap_or_else(|| self.first_words());
+                if words.is_empty() {
+                    "Speaking...".to_owned()
+                } else {
+                    status_text(VoiceState::Speaking, &self.heard, &words)
+                }
+            }
+            VoiceState::Listening if self.held.is_some() => "Go on...".to_owned(),
+            state => status_text(state, &self.heard, ""),
+        }
+    }
+
+    /// The named output device that is gone, if it is.
+    #[must_use]
+    pub fn output_lost(&self) -> Option<&str> {
+        self.output_lost.as_deref()
     }
 
     /// The start of the answer, for "Speaking: \<first words\>".
@@ -282,6 +356,9 @@ impl VoiceStrip {
         if let Some(partial) = self.partial.as_ref().filter(|_| self.on) {
             return Some(partial.clone());
         }
+        if let Some(held) = self.held.as_ref().filter(|_| self.on) {
+            return Some(format!("{held} …"));
+        }
         // The transcript stays until the next utterance, but not over the answer: once the agent is working or speaking
         // the text rows show "Working..." and the answer.
         if let Some((text, at)) = &self.final_line
@@ -291,6 +368,28 @@ impl VoiceStrip {
             return Some(text.clone());
         }
         self.note.clone()
+    }
+
+    /// What the user is saying or said last, for the panel's "you" rows: the live words, the kept ones, the last
+    /// final; else the note before the first utterance.
+    #[must_use]
+    pub fn said(&self) -> Option<String> {
+        if let Some(partial) = self.partial.as_ref() {
+            return Some(partial.clone());
+        }
+        if let Some(held) = self.held.as_ref() {
+            return Some(format!("{held} …"));
+        }
+        self.final_line
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .or_else(|| self.note.clone())
+    }
+
+    /// Whether the answer on the panel is from before the user's last words.
+    #[must_use]
+    pub fn answer_is_old(&self) -> bool {
+        self.answer.old
     }
 
     /// The last final transcript (what the user said), empty before the first.

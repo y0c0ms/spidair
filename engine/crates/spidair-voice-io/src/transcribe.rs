@@ -16,6 +16,9 @@ use std::sync::mpsc::Sender;
 
 /// Audio kept before a start (1 s): the run of voiced frames that makes a start lies inside it.
 const PRE_ROLL: usize = RATE as usize;
+/// Audio kept from before the onset: 400 ms. A short first word ("Stop.", then a breath) is not five voiced frames in a
+/// row, so the onset is found after it (operator, 2026-12-22: half sentences; reproduced 2026-12-24).
+const LEAD_IN: u64 = RATE as u64 * 2 / 5;
 /// The interval of partial transcripts while the user speaks: 1.5 s (VM-15).
 const PARTIAL_EVERY: u64 = 24_000;
 /// The most audio a partial sends: 20 s (VM-15).
@@ -131,7 +134,7 @@ impl Turn {
     /// An utterance starts at `onset`; `now` is the end of the current frame. Its audio starts with the pre-roll.
     pub(crate) fn start(&mut self, onset: u64, now: u64) {
         self.epoch += 1;
-        let samples = usize::try_from(now.saturating_sub(onset)).unwrap_or(usize::MAX);
+        let samples = usize::try_from(now.saturating_sub(onset) + LEAD_IN).unwrap_or(usize::MAX);
         let take = samples.min(self.tail.len());
         let pcm: Vec<i16> = self.tail.iter().skip(self.tail.len() - take).copied().collect();
         self.open = Some(Open {

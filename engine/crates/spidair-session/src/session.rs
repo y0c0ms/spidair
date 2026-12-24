@@ -10,7 +10,7 @@ use serde_json::Value;
 use spidair_types::ids::{iso_timestamp, new_entry_id_unique, now_iso, now_ms};
 use spidair_types::{
     BranchSummaryMessage, CompactionSummaryMessage, ContentBlock, Error, Extra, Message, Model, Result, ThinkingLevel,
-    UserContent, log_line,
+    UserContent, log_line, without_voice_note,
 };
 
 use crate::context::{AfterReply, Context, ModelRef, current_system_message, iso_ms, project, project_sourced};
@@ -290,7 +290,7 @@ fn first_user_text_of(file: &mut File) -> Result<Option<String>> {
             continue;
         };
         if let Message::User(user) = entry.message {
-            return Ok(Some(user.content.text()));
+            return Ok(Some(without_voice_note(&user.content.text()).to_owned()));
         }
     }
     Ok(None)
