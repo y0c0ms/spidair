@@ -40,16 +40,19 @@ fn assert_history_is_whole(agent: &Agent) {
     assert!(!text.contains(LOCAL_SUMMARY), "{text}");
 }
 
-/// Whether the session was told to change what it holds.
-fn session_changes(events: &mut AgentEvents) -> usize {
-    let mut changes = 0;
-    while let Ok(event) = events.try_recv() {
-        changes += usize::from(matches!(
+/// How often the session was told to change what it holds.
+fn changes_among(events: &[AgentEvent]) -> usize {
+    let changes = |event: &&AgentEvent| {
+        matches!(
             event,
             AgentEvent::SessionRepairs { .. } | AgentEvent::SessionCompaction { .. } | AgentEvent::SessionDrop { .. }
-        ));
-    }
-    changes
+        )
+    };
+    events.iter().filter(changes).count()
+}
+
+fn session_changes(events: &mut AgentEvents) -> usize {
+    changes_among(&common::drain(events))
 }
 
 #[tokio::test]
@@ -84,7 +87,16 @@ async fn repairs_that_did_not_help_are_taken_back() {
     agent.prompt(UserMessage::new("third question")).await;
     assert_eq!(mock.count(), 5, "both repairs were tried");
     assert_history_is_whole(&agent);
-    assert_eq!(session_changes(&mut events), 0, "the session never heard of them");
+    let told = common::drain(&mut events);
+    assert_eq!(changes_among(&told), 0, "the session never heard of them");
+    assert_eq!(
+        common::run_error(&told).as_deref(),
+        Some(
+            "the provider refused the request (Could not process the request), and no repair of the history helped, so \
+             nothing was changed. /compact summarises the history; /tree branches from an earlier entry. The session stays open."
+        ),
+        "the user is told the ways on"
+    );
 
     mock.push(text("works again"));
     agent.prompt(UserMessage::new("fourth question")).await;

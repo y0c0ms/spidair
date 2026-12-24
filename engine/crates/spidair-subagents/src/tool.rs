@@ -3350,4 +3350,62 @@ mod tests {
              amount, or a denial with its reason."
         );
     }
+
+    /// A run that asks ends its call, and stays for the answer: cancelling the finished call must not suspend it.
+    #[tokio::test]
+    async fn a_cancel_after_the_call_ended_leaves_its_waiting_run_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        let spawn = json!({"model": "a/m", "thinking": "off", "task": "ask", "async": true});
+        let ToolOutcome::Pending(job) = call(&tool, spawn, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        let id = waiting_id(&out);
+        let child = r.registry().get(&id).unwrap().pid;
+        job.cancel.cancel();
+        // This runtime has one thread: whatever the cancel started gets its turn here.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        r.reply(&id, "left").await.unwrap();
+        let answered = tokio::time::timeout(LONG, r.wait(&id)).await.unwrap().unwrap();
+        assert_eq!(answered.text, "done: left");
+        assert_eq!(
+            r.registry().get(&id).unwrap().pid,
+            child,
+            "the child that asked got the answer"
+        );
+    }
+
+    async fn next(r: &Runner, id: &str) -> ToolOutput {
+        tokio::time::timeout(LONG, next_result(r, id)).await.unwrap()
+    }
+
+    /// The operator answers a run whose call has returned: the host brings the rest to the conversation with this.
+    #[tokio::test]
+    async fn the_next_result_of_an_answered_run_is_its_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let launch = |task: &str| LaunchRequest {
+            agent: None,
+            task: task.into(),
+            cwd: dir.path().into(),
+            worktree: false,
+            model: None,
+            thinking: None,
+            budget: None,
+        };
+        let id = r.launch(launch("ask")).unwrap();
+        let asked = text(&next(&r, &id).await);
+        assert!(asked.starts_with(&format!("### {id} delegate waiting\n")), "{asked}");
+        assert!(asked.ends_with("asks: which one?"), "{asked}");
+        r.reply(&id, "left").await.unwrap();
+        let out = next(&r, &id).await;
+        assert!(!out.is_error);
+        assert!(text(&out).ends_with("\n\ndone: left"), "{}", text(&out));
+        let failed = r.launch(launch("fail")).unwrap();
+        assert!(next(&r, &failed).await.is_error);
+    }
 }

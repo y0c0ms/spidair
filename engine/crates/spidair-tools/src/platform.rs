@@ -218,3 +218,20 @@ pub(crate) fn exit_code(status: ExitStatus) -> Option<i32> {
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     File::options().write(true).create_new(true).open(path)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The shell of a system without `/bin/bash` (NixOS, some containers) is the one on `PATH`.
+    #[test]
+    fn a_program_is_found_on_path_with_its_folder() {
+        let sh = find_on_path("sh").unwrap();
+        assert!(
+            sh.is_absolute() && sh.is_file() && sh.ends_with("sh"),
+            "{}",
+            sh.display()
+        );
+        assert_eq!(find_on_path("spidair-no-such-program"), None);
+    }
+}

@@ -347,6 +347,38 @@ mod tests {
     }
 
     #[test]
+    fn cut_index_counts_pasted_text_and_every_image_of_a_message() {
+        // Each big message is about 12,000 tokens, so the newest two are over the tail: the cut is at the second of three.
+        let pasted = || "x".repeat(48_000);
+        let images = |n: usize| vec![json!({"type": "image", "data": "AAAA", "mimeType": "image/png"}); n];
+        let of = |value: serde_json::Value| -> Message { serde_json::from_value(value).expect("message") };
+        let cut_of = |big: &dyn Fn() -> Message| {
+            let msgs = [big(), said("ok"), big(), said("ok"), big(), said("ok")];
+            cut_index(&sources(&msgs, 0))
+        };
+        assert_eq!(cut_of(&|| user(&pasted())), 2, "text without an image");
+        let shots = || of(json!({"role": "user", "timestamp": 1, "content": images(10)}));
+        assert_eq!(cut_of(&shots), 2, "ten images in one prompt");
+
+        // What an extension or a background job adds is no place to cut, but it fills the tail as well.
+        let custom = |content: serde_json::Value| {
+            of(
+                json!({"role": "custom", "customType": "job_result", "display": true, "timestamp": 1, "content": content}),
+            )
+        };
+        let msgs = [
+            user("a"),
+            said("ok"),
+            user("b"),
+            custom(json!(pasted())),
+            said("ok"),
+            custom(json!(images(10))),
+            said("ok"),
+        ];
+        assert_eq!(cut_index(&sources(&msgs, 0)), 2);
+    }
+
+    #[test]
     fn cut_index_never_drops_only_a_system_message_and_a_summary() {
         // A Pi compaction carries the session's system message: the context starts with it, then the summary.
         let big = "x".repeat(60_000);
