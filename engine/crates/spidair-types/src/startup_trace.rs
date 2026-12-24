@@ -82,4 +82,20 @@ mod tests {
         mark_first("first_draw", &mut done);
         assert!(done);
     }
+
+    #[test]
+    fn the_first_watcher_is_told_every_step_marked_after_it() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if crate::own_process::is_own_process(
+            "startup_trace::tests::the_first_watcher_is_told_every_step_marked_after_it",
+            &[],
+        ) {
+            mark("boot");
+            watch(Box::new(|step| SEEN.lock().unwrap().push(step.to_owned())));
+            watch(Box::new(|_| panic!("the second watcher")));
+            mark("wiring");
+            mark("first_draw");
+            assert_eq!(*SEEN.lock().unwrap(), ["wiring", "first_draw"]);
+        }
+    }
 }
