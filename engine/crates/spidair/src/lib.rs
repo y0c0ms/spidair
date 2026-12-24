@@ -354,8 +354,13 @@ fn report_slow(line: &str) {
     ext_host::log_line(line);
 }
 
-/// The body of [`run_with_args`], with the side views of [`SideViewsFn`]. Whatever mode runs, the browsers it started
-/// are ended as it returns (their processes do not outlive the engine).
+/// Ends every browser this process started: those of the web search and the one of the browser view, with its daemon.
+pub(crate) fn stop_browsers() {
+    spidair_search::stop_browsers();
+    browser_host::stop_started();
+}
+
+/// The body of [`run_with_args`], with the side views of [`SideViewsFn`].
 fn run_with_views<I, T>(
     args: I,
     extra: Vec<Box<dyn Extension>>,
@@ -366,9 +371,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let code = run_engine(args, extra, user_manifests, side_views);
-    spidair_search::stop_browsers();
-    code
+    run_engine(args, extra, user_manifests, side_views)
 }
 
 #[expect(
@@ -442,6 +445,8 @@ where
             spidair_tools::process::finish_group_kills();
             // stdin is read on a blocking thread that may never return: do not wait for it
             rt.shutdown_background();
+            // Whatever the mode and the outcome: their processes do not outlive the engine.
+            stop_browsers();
             code
         }
         Err(e) => Err(e.into()),

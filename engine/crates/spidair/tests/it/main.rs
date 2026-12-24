@@ -12,6 +12,7 @@ mod support;
 mod afk_note_pty;
 mod archive_workflow;
 mod board_pty;
+mod browser_exit_pty;
 mod browser_setup;
 mod build_watch;
 mod builtin_agents;

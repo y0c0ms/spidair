@@ -821,6 +821,10 @@ async fn stop_for_hand_over(agent: &Agent, session: Option<&SharedSession>) {
         providers.len(),
         providers
     ));
+    // After the agent: no tool call starts a browser from here on. The new build could neither show nor stop this one, and the
+    // profile it holds would keep the new build from starting its own.
+    tokio::task::spawn_blocking(crate::stop_browsers).await.ok();
+    log_hand_over("hand-over: browsers stopped; they start again on the next request");
     log_hand_over("hand-over: MCP servers: not stopped (this build has no MCP shutdown hook)");
     if let Some(session) = session {
         lock(session).release_hold();
