@@ -490,3 +490,21 @@ fn a_store_far_over_the_limit_is_pruned_to_it_by_the_next_turn() {
     assert_eq!((ids.len(), ids[0], ids[49]), (50, 201, 152), "the newest 50");
     assert_eq!(fs::read_dir(&turns).expect("turns").count(), 50);
 }
+
+/// The rewind panel lists what a restore would change before it does: the files of the later turns too, each with the turn that
+/// touched it first.
+#[test]
+fn the_plan_of_a_restore_names_every_file_it_puts_back() {
+    let fx = Fixture::new();
+    let mut cp = three_turns(&fx);
+    let plan = |cp: &Checkpoints, id| cp.plan(id).expect("plan");
+    let file = |name: &str, turn| (name.to_owned(), turn);
+    assert_eq!(plan(&cp, 1), [file("a.txt", 1), file("b.txt", 3), file("c.txt", 2)]);
+    assert_eq!(plan(&cp, 2), [file("a.txt", 2), file("b.txt", 3), file("c.txt", 2)]);
+    assert_eq!(plan(&cp, 3), [file("b.txt", 3)]);
+    assert!(matches!(cp.plan(9), Err(Error::NoTurn(9))));
+    assert_eq!(
+        cp.restore(2, false).expect("restore").restored,
+        ["a.txt", "b.txt", "c.txt"]
+    );
+}

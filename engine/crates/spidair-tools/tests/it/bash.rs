@@ -637,3 +637,98 @@ async fn the_command_script_is_private_and_removed_after_the_run() {
     assert!(out.is_error);
     assert!(!Path::new(path).exists(), "{path} is left behind");
 }
+
+/// `server &` in a command: what it leaves running is left alone when the command ends.
+#[tokio::test]
+async fn a_process_the_command_left_behind_keeps_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("alive");
+    let command = format!(
+        "(sleep 0.3; echo alive > '{}') >/dev/null 2>&1 & echo started",
+        file.display()
+    );
+    let out = run(&command).await;
+    assert_eq!((text(&out).as_str(), out.is_error), ("started\n", false));
+    let start = Instant::now();
+    while std::fs::read_to_string(&file).unwrap_or_default() != "alive\n" {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it was ended with the command"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Starts `command` as a background job and waits for its first output line.
+async fn started_job(command: &str) -> (spidair_types::Job, String) {
+    let args = json!({"command": command, "background": true});
+    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+        panic!("expected a job");
+    };
+    let mut progress = job.progress.take().unwrap();
+    loop {
+        match progress.recv().await.unwrap() {
+            JobProgress::LastLine(line) if !line.is_empty() => return (job, line),
+            _ => {}
+        }
+    }
+}
+
+/// The engine ends without a cancel (its runtime stops): the job's whole group goes with it, not only its shell.
+#[test]
+fn a_running_job_does_not_outlive_the_runtime() {
+    let runtime = runtime();
+    let (_job, pid) = runtime.block_on(started_job("sleep 30 & echo $!; wait"));
+    drop(runtime);
+    assert_gone(&pid);
+}
+
+/// A job that cleans up on SIGTERM (a server that removes its lock) gets to finish that when the engine exits meanwhile.
+#[test]
+fn a_job_that_cleans_up_on_sigterm_is_given_the_time_when_the_engine_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cleaned");
+    let runtime = runtime();
+    runtime.block_on(async {
+        let command = format!(
+            "(trap 'sleep 0.3; echo cleaned > \"{}\"; exit' TERM; echo ready; while :; do sleep 0.05; done) & wait",
+            file.display()
+        );
+        let (job, _) = started_job(&command).await;
+        job.cancel.cancel();
+        // The command's task sees the cancel and sends the SIGTERM.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    drop(runtime);
+    assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "cleaned\n");
+}
+
+/// The notice of a job names a log with its output so far.
+#[tokio::test]
+async fn the_log_of_a_job_holds_its_output() {
+    let args = json!({"command": "echo first; sleep 0.2; echo second", "background": true});
+    let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+        panic!("expected a job");
+    };
+    let log = job.logs[0].clone();
+    assert!(job.receipt.contains(&log.display().to_string()), "{}", job.receipt);
+    // The reports end once the log has the last output.
+    let mut progress = job.progress.take().unwrap();
+    while progress.recv().await.is_some() {}
+    let written = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(written, "first\nsecond\n");
+}
+
+/// Binary output with no start of a character in it: the call still ends, and all of it is in the file.
+#[tokio::test]
+async fn output_that_is_no_text_at_all_is_saved_whole() {
+    let out = run("head -c 420000 /dev/zero | tr '\\0' '\\200'").await;
+    assert!(!out.is_error, "{}", text(&out));
+    let details = out.details.unwrap();
+    let path = details["fullOutputPath"].as_str().unwrap();
+    let saved = std::fs::read(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved.len(), 420_000);
+    assert!(saved.iter().all(|b| *b == 0x80));
+}

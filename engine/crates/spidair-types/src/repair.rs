@@ -159,7 +159,7 @@ fn swap(blocks: &mut [ContentBlock], index: usize, replacement: ContentBlock) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{ToolResultMessage, UserMessage};
+    use crate::message::{CustomMessage, ToolResultMessage, UserMessage};
 
     #[test]
     fn a_note_names_what_was_removed_and_why_and_is_recognised_as_one() {
@@ -229,5 +229,92 @@ mod tests {
         let mut one = Message::ToolResult(result);
         assert!(replace_block(&mut one, Some(1), note("image", "bad")));
         assert_eq!(block_of(&one, Some(0)).and_then(ContentBlock::as_text), Some("a"));
+    }
+
+    /// The two blocks of each kind of message that holds blocks: a user's, a hook's, an answer and a tool output.
+    fn with_two_blocks() -> [Message; 4] {
+        let blocks = || vec![ContentBlock::text("first"), ContentBlock::text("second")];
+        [
+            Message::User(UserMessage::new(blocks())),
+            hook(UserContent::Blocks(blocks())),
+            Message::Assistant(AssistantMessage {
+                content: blocks(),
+                ..AssistantMessage::default()
+            }),
+            Message::ToolResult(ToolResultMessage {
+                content: blocks(),
+                ..ToolResultMessage::default()
+            }),
+        ]
+    }
+
+    fn hook(content: UserContent) -> Message {
+        Message::Custom(CustomMessage {
+            custom_type: "hook_note".into(),
+            content,
+            ..CustomMessage::default()
+        })
+    }
+
+    /// The text of each block of `message`.
+    fn texts(message: &Message) -> Vec<String> {
+        let blocks = match message {
+            Message::User(m) => m.content.to_blocks(),
+            Message::Custom(m) => m.content.to_blocks(),
+            Message::Assistant(m) => m.content.clone(),
+            Message::ToolResult(m) => m.content.clone(),
+            other => panic!("no blocks: {other:?}"),
+        };
+        blocks
+            .iter()
+            .map(|b| b.as_text().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    const NOTE: &str = "[text removed: the provider refused it: bad]";
+
+    #[test]
+    fn a_repair_changes_its_block_of_any_kind_of_message_and_no_other() {
+        for original in with_two_blocks() {
+            let role = original.role().to_owned();
+            let mut message = original.clone();
+            assert!(replace_block(&mut message, Some(1), note("text", "bad")), "{role}");
+            assert_eq!(texts(&message), ["first", NOTE], "{role}");
+            let mut message = original.clone();
+            assert!(!replace_block(&mut message, Some(2), note("text", "bad")), "{role}");
+            assert_eq!(message, original, "{role}: there is no such block");
+            let mut message = original;
+            assert!(replace_block(&mut message, None, note("text", "bad")), "{role}");
+            assert_eq!(texts(&message), [NOTE], "{role}: the whole message");
+        }
+    }
+
+    #[test]
+    fn a_plain_text_is_the_one_block_of_its_message() {
+        for original in [
+            Message::User(UserMessage::new("typed")),
+            hook(UserContent::Text("found".into())),
+        ] {
+            let mut message = original.clone();
+            assert!(!replace_block(&mut message, Some(1), note("text", "bad")));
+            assert_eq!(message, original);
+            assert!(replace_block(&mut message, Some(0), note("text", "bad")));
+            assert_eq!(texts(&message), [NOTE]);
+        }
+    }
+
+    #[test]
+    fn a_named_block_is_found_in_a_prompt_an_answer_and_a_tool_output() {
+        let [user, _, answer, output] = with_two_blocks();
+        for message in [user, answer, output] {
+            let text = |block| block_of(&message, block).and_then(ContentBlock::as_text);
+            assert_eq!(
+                (text(Some(0)), text(Some(1)), text(Some(2))),
+                (Some("first"), Some("second"), None),
+                "{}",
+                message.role()
+            );
+            assert_eq!(text(None), None, "the whole message is no block");
+        }
     }
 }

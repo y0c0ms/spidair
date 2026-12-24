@@ -333,3 +333,21 @@ async fn a_server_turned_off_is_disconnected_and_refuses_until_it_is_on_again() 
     server.set_enabled(true).await;
     call(&server, "echo", json!({"text": "x"})).await.expect("it is on");
 }
+
+/// `/mcp` shows a server with a fault as failed, whatever else it does.
+#[tokio::test]
+async fn a_call_that_succeeds_ends_the_fault_of_an_earlier_one() {
+    let server = fake_server();
+    call(&server, "nope", json!({})).await.expect_err("unknown tool");
+    assert!(server.fault().is_some(), "the panel shows the failure");
+    call(&server, "echo", json!({"text": "x"})).await.expect("echo");
+    assert_eq!(server.fault().map(|fault| fault.message), None);
+}
+
+/// A model may leave out the arguments of a tool that takes none.
+#[tokio::test]
+async fn a_tool_without_parameters_can_be_called_without_arguments() {
+    let server = fake_server();
+    let result = call(&server, "image", Value::Null).await.expect("called");
+    assert!(matches!(result.content.as_slice(), [ContentBlock::Image(_)]));
+}

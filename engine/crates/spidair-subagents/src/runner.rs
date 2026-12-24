@@ -3154,4 +3154,39 @@ mod tests {
             slot.expect("every slot is free again").forget();
         }
     }
+
+    /// Whether git lists a locked worktree in `repo`.
+    fn any_worktree_locked(repo: &Path) -> bool {
+        let list = StdCommand::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&list.stdout).contains("\nlocked")
+    }
+
+    /// The revival locks the worktree before it finds that the budget starts no child: a lock left behind would keep the
+    /// worktree from being pruned.
+    #[tokio::test]
+    async fn a_failed_revival_leaves_the_worktree_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let spent = Limits {
+            max_tokens: Some(5),
+            ..Limits::NONE
+        };
+        let id = r.launch_with(q, spent).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Failed);
+        assert!(!any_worktree_locked(&repo));
+        r.reply(&id, "again").await.unwrap_err();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Failed, "its old end is back");
+        assert!(!any_worktree_locked(&repo));
+    }
 }
