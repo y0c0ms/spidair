@@ -1,0 +1,24 @@
+{
+  "crate": "spidair",
+  "score": null,
+  "files": [
+    "crates/spidair/src/approve.rs",
+    "crates/spidair/src/approval_forward.rs",
+    "crates/spidair/src/guard.rs",
+    "crates/spidair/src/external_trust.rs",
+    "crates/spidair/src/args.rs",
+    "crates/spidair/src/interactive/predicted_bust.rs",
+    "crates/spidair/src/resumed_effort.rs",
+    "crates/spidair/src/restart/argv.rs",
+    "crates/spidair/src/resume_loads.rs",
+    "crates/spidair/src/browser_lookup.rs",
+    "crates/spidair/src/footer_data.rs",
+    "crates/spidair/src/session_lookup.rs",
+    "crates/spidair/src/resume_hint.rs",
+    "crates/spidair/src/build_identity.rs",
+    "crates/spidair/src/packs.rs",
+    "crates/spidair/src/mcp_tools.rs",
+    "crates/spidair/src/input.rs",
+    "crates/spidair/src/skills.rs"
+  ]
+}
