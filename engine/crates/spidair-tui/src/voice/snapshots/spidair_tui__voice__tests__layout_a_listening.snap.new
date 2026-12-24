@@ -1,0 +1,13 @@
+---
+source: crates/spidair-tui/src/voice/tests.rs
+assertion_line: 402
+expression: shown
+---
+
+
+
+ ● Listening...
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ you · mic open  00:42                        [mute mic] [stop speaking] [1x] │
+│ you   Listening. Ask anything.                                               │
+╰──────────────────────────────────────────────────────────────────────────────╯
