@@ -1564,16 +1564,16 @@ fn create_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `fs::hard_link`, refused when the test seam says so (see `LINKS_REFUSED`).
 fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if LINKS_REFUSED.with(std::cell::Cell::get) {
-        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    if let Some(kind) = LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(kind.into());
     }
     fs::hard_link(from, to)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// When set, [`hard_link`] fails as a file system without hard links does (the seam of the fallback test).
-    static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, [`hard_link`] fails with this kind: `Unsupported` is what a file system without hard links says.
+    static LINKS_REFUSED: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
 /// Opens the session file for an append: read and append, so the handle that holds the lock can also read the file's
@@ -2652,6 +2652,51 @@ mod tests {
         assert_eq!((reopened.garbage_lines(), reopened.is_read_only()), (0, false));
     }
 
+    /// The footer warns while the conversation is not in the file.
+    #[test]
+    fn a_session_takes_messages_unless_it_is_full_lost_or_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut session = Session::create_at(&path, dir.path()).unwrap();
+        save_user(&mut session, "one").unwrap();
+        assert!(session.takes_messages());
+        DISK_FULL.set(true);
+        save_user(&mut session, "two").unwrap_err();
+        assert!(!session.takes_messages(), "a message is held");
+        DISK_FULL.set(false);
+        save_user(&mut session, "three").unwrap();
+        assert!(session.takes_messages(), "the disk has room again");
+
+        let odd = dir.path().join("odd.jsonl");
+        fs::write(&odd, [fs::read(&path).unwrap().as_slice(), b"[1]\n"].concat()).unwrap();
+        assert!(!Session::open(&odd).unwrap().takes_messages(), "read-only");
+
+        let mut handed_over = Session::open(&path).unwrap();
+        handed_over.release_hold();
+        assert!(handed_over.takes_messages(), "the new engine saves it");
+
+        fs::remove_file(&path).unwrap();
+        save_user(&mut session, "four").unwrap_err();
+        assert!(!session.takes_messages(), "the file is gone");
+    }
+
+    /// A large session opens from its index, which covers the whole file: nothing is torn, so the append is its line only.
+    #[test]
+    fn an_append_to_a_session_opened_from_its_index_adds_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 2 << 20);
+        drop(Session::open(&path).unwrap());
+        assert!(index::index_path(&path).exists(), "the first open wrote the index");
+        let before = fs::read(&path).unwrap();
+        let mut session = Session::open(&path).unwrap();
+        save_user(&mut session, "next").unwrap();
+        let after = fs::read(&path).unwrap();
+        let added = after.strip_prefix(before.as_slice()).unwrap();
+        assert_eq!(added.first(), Some(&b'{'), "no empty line before it");
+        let lines: Vec<&[u8]> = added.split(|b| *b == b'\n').collect();
+        assert!(matches!(lines.as_slice(), [_, []]), "one line and its end");
+    }
+
     #[test]
     fn a_hand_over_writes_the_held_messages_or_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2989,9 +3034,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let mut session = Session::create_at(&path, dir.path()).unwrap();
-        LINKS_REFUSED.with(|refused| refused.set(true));
+        LINKS_REFUSED.set(Some(std::io::ErrorKind::Unsupported));
         let written = session.append_message(Message::User(UserMessage::new("first")));
-        LINKS_REFUSED.with(|refused| refused.set(false));
+        LINKS_REFUSED.set(None);
         written.unwrap();
         assert!(!session.is_detached());
         assert_eq!(
@@ -3000,6 +3045,42 @@ mod tests {
             "the file holds the first message"
         );
         assert!(!dir.path().join("session.jsonl.tmp").exists(), "no temp file is left");
+    }
+
+    /// The file is made under its name only where links cannot be made at all: after any other failure a write in place could
+    /// leave a torn session under the name.
+    #[test]
+    fn a_first_write_whose_link_fails_on_a_full_disk_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        LINKS_REFUSED.set(Some(std::io::ErrorKind::StorageFull));
+        let written = write_new_file(&path, b"{}\n");
+        LINKS_REFUSED.set(None);
+        assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "no file and no temp file");
+    }
+
+    /// `--session notes.jsonl` names a file in the current directory without a folder part. The current directory belongs to
+    /// the whole process, so the write runs in a child process that starts there.
+    #[test]
+    fn a_session_named_without_a_folder_is_written_in_the_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "session::tests::bare_name_child"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(saved_texts(&dir.path().join("notes.jsonl")), ["hello"]);
+    }
+
+    #[test]
+    #[ignore = "run by a_session_named_without_a_folder_is_written_in_the_current_directory"]
+    fn bare_name_child() {
+        let mut session = Session::create_at(Path::new("notes.jsonl"), Path::new(".")).unwrap();
+        session
+            .append_message(Message::User(UserMessage::new("hello")))
+            .unwrap();
     }
 
     // Unix only: a replace over the name is refused by Windows while this session holds the file's identity open.
@@ -3222,6 +3303,14 @@ mod tests {
             "the check reads the tail only: {read} bytes of a {} byte file",
             fs::metadata(&path).unwrap().len()
         );
+        assert!(read > 2_000, "the last entries (1.1 KB each) are read: {read} bytes");
+        assert_eq!(check_opens(&path).unwrap().id, "large");
+    }
+
+    #[test]
+    fn the_open_check_passes_a_session_shorter_than_its_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_session_file(dir.path(), 3_000);
         assert_eq!(check_opens(&path).unwrap().id, "large");
     }
 

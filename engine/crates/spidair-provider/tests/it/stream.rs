@@ -2,6 +2,8 @@
 
 use crate::common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{Mock, Reply, collect, data, event, last, model};
@@ -635,4 +637,75 @@ async fn parallel_tool_calls_that_all_say_index_zero_stay_separate_calls() {
             ("call_b", "bash", json!({"cmd": "ls"})),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_answer_after_a_retry_keeps_nothing_of_the_failed_attempt() {
+    let failed =
+        data(&json!({"id": "chatcmpl-1", "model": "spare", "choices": [{"delta": {}, "finish_reason": "error"}]}));
+    let answer =
+        data(&json!({"id": "chatcmpl-2", "choices": [{"delta": {"content": "Four."}, "finish_reason": "stop"}]}));
+    let mock = Mock::start(vec![Reply::Sse(vec![failed]), Reply::Sse(vec![answer])]).await;
+    let provider = provider_for(&model(OPENAI, &mock.url), key()).unwrap();
+    let events = collect(provider.as_ref(), request(OPENAI, &mock.url)).await;
+    assert_eq!(mock.seen().len(), 2);
+    let (msg, _) = last(&events);
+    assert_eq!((msg.stop_reason, msg.text().as_str()), (StopReason::Stop, "Four."));
+    assert_eq!(msg.error_message, None, "a good answer carries no error");
+    assert_eq!(msg.response_id.as_deref(), Some("chatcmpl-2"));
+    assert_eq!(msg.response_model, None);
+}
+
+/// Answers every request on `sock` until the client closes it.
+async fn serve_kept_alive(mut sock: tokio::net::TcpStream, reply: String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    loop {
+        // A request is complete with its head and `content-length` bytes of body.
+        let whole = buf.windows(4).position(|w| w == b"\r\n\r\n").and_then(|head| {
+            let text = String::from_utf8_lossy(&buf[..head]).to_lowercase();
+            let len = text.split("content-length: ").nth(1)?.split("\r\n").next()?;
+            Some(head + 4 + len.parse::<usize>().ok()?)
+        });
+        match whole {
+            Some(end) if buf.len() >= end => {
+                buf.drain(..end);
+                if sock.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            _ => match sock.read_buf(&mut buf).await {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_provider_goes_on_with_the_open_connection_of_the_last_one() {
+    // A model switch builds a new provider: it does not pay for another connection and TLS handshake.
+    let answer = data(&json!({"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}));
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{answer}",
+        answer.len()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::clone(&connections);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            opened.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_kept_alive(sock, reply.clone()));
+        }
+    });
+    for _ in 0..10 {
+        let provider = provider_for(&model(OPENAI, &url), key()).unwrap();
+        let events = collect(provider.as_ref(), request(OPENAI, &url)).await;
+        assert_eq!(last(&events).0.text(), "x");
+    }
+    // A connection may still be on its way back to the pool when the next request starts, so not every one is reused.
+    let connections = connections.load(Ordering::SeqCst);
+    assert!(connections < 10, "ten providers opened {connections} connections");
 }

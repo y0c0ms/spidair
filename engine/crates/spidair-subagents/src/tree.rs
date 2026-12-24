@@ -1574,4 +1574,201 @@ mod tests {
         later.apply(&id, &ChildEvent::Subtree(snapshot)).unwrap();
         assert_eq!(later.get(&id).unwrap().spent_tokens(), 110);
     }
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    /// Runs this process owned, as a process that starts later over the same files finds them.
+    fn later(dir: &tempfile::TempDir) -> Arc<Registry> {
+        Registry::new(dir.path().join("runs"))
+    }
+
+    #[test]
+    fn cache_reads_add_up_over_the_messages() {
+        let (_dir, r) = reg();
+        let id = add(&r, None, "worker").id;
+        for cache_read in [5, 7] {
+            let usage = ChildEvent::Usage {
+                tokens: 0,
+                cache_read,
+                cost_usd: 0.0,
+            };
+            r.apply(&id, &usage).unwrap();
+        }
+        assert_eq!(r.get(&id).unwrap().cache_read, 12);
+    }
+
+    /// A pid is used again after its process ended: a run whose recorded owner started at another time has no owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_reused_the_owners_pid_is_not_taken_for_the_owner() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let path = dir.path().join("runs").join(&node.id).join(RECORD_FILE);
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let start = record["owner"]["start"]
+            .as_u64()
+            .expect("the owner's start time is recorded");
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        assert!(fresh.get(&node.id).is_none(), "the owner is alive");
+        record["owner"]["start"] = (start - 1).into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        fresh.adopt_orphans(top_scope());
+        assert_eq!(fresh.get(&node.id).unwrap().status, RunStatus::Interrupted);
+    }
+
+    #[test]
+    fn a_run_of_no_session_is_adopted_for_24_hours_after_its_start() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let record = read_record(&dir.path().join("runs").join(&node.id)).unwrap().unwrap();
+        let start = record.node.started_ms;
+        assert!(top_scope().takes(&record, start + 23 * HOUR_MS));
+        assert!(top_scope().takes(&record, start + 86_399_999));
+        assert!(!top_scope().takes(&record, start + 86_400_000), "24 h old");
+    }
+
+    /// The log says why an old run of this folder is not listed. The runs of other sessions and folders, and all of them in
+    /// a child process, are not this process's to report.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_old_run_of_this_folder_is_logged_as_not_listed() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        let logged = |id: &str| -> Vec<String> {
+            let lines = LINES.lock().unwrap();
+            lines.iter().filter(|l| l.contains(id)).cloned().collect()
+        };
+        let (dir, r) = reg();
+        let two_days_ago = now_ms() - 48 * HOUR_MS;
+        let here = add(&r, None, "worker").id;
+        rewrite_record(&r, &here, "/w", two_days_ago, true);
+        let elsewhere = add(&r, None, "worker").id;
+        rewrite_record(&r, &elsewhere, "/other", two_days_ago, true);
+        r.set_session(Some("sess-a".into()));
+        let of_a_session = add(&r, None, "worker").id;
+        rewrite_record(&r, &of_a_session, "/w", two_days_ago, false);
+
+        let child = Scope {
+            top_level: false,
+            ..top_scope()
+        };
+        later(&dir).adopt_orphans(child);
+        assert_eq!(logged(&here), Vec::<String>::new(), "a child process reports nothing");
+        later(&dir).adopt_orphans(top_scope());
+        assert_eq!(
+            logged(&here),
+            [format!(
+                "legacy run {here} (queued) is older than 24 h: not listed, its record is left on disk"
+            )]
+        );
+        assert_eq!(logged(&elsewhere), Vec::<String>::new());
+        assert_eq!(logged(&of_a_session), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_run_is_not_adopted_by_a_later_process() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        fresh.claim(&node.id).unwrap();
+        let next = later(&dir);
+        next.adopt_orphans(top_scope());
+        assert!(next.get(&node.id).is_none(), "this process owns it now");
+        assert!(matches!(fresh.claim("run-x"), Err(Error::UnknownRun(id)) if id == "run-x"));
+    }
+
+    /// A process adopts at its start and again when its session is known: a run it lists already is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_adopted_already_is_not_adopted_again() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        fresh.apply(&node.id, &ChildEvent::Activity("reading".into())).unwrap();
+        fresh.adopt_orphans(top_scope());
+        assert_eq!(fresh.get(&node.id).unwrap().activity, "reading");
+    }
+
+    /// Makes `r`'s run a finished one of session `sess-a` whose result was not delivered.
+    fn finished_undelivered(r: &Registry, status: RunStatus, report: &str) -> RunNode {
+        r.set_session(Some("sess-a".into()));
+        let node = add(r, None, "worker");
+        r.expect_delivery(std::slice::from_ref(&node.id), "job-1");
+        r.write_output(&node.id, status, report).unwrap();
+        r.set_status(&node.id, status).unwrap();
+        node
+    }
+
+    #[test]
+    fn an_undelivered_failure_or_stop_is_delivered_with_its_text() {
+        for (status, is_error) in [(RunStatus::Failed, true), (RunStatus::Stopped, false)] {
+            let (dir, r) = reg();
+            let node = finished_undelivered(&r, status, "how it ended");
+            // The engine restarted over itself: the run is recorded under the pid of this process.
+            let found = later(&dir).undelivered("sess-a");
+            assert_eq!(found.len(), 1, "{status:?}");
+            assert_eq!(found[0].0.id, node.id);
+            assert_eq!(spidair_types::blocks_text(&found[0].1.content), "how it ended");
+            assert_eq!(found[0].1.is_error, is_error, "{status:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_undelivered_result_is_left_to_its_live_owner_and_a_copied_folder_delivers_nothing() {
+        let (dir, r) = reg();
+        let node = finished_undelivered(&r, RunStatus::Done, "report");
+        let mut owner = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        owned_by(&r, &node.id, owner.id());
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 0, "its owner is alive");
+        // `wait` closes the owner's stdin, which ends it.
+        owner.wait().unwrap();
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 1, "its owner is gone");
+        let runs = dir.path().join("runs");
+        std::fs::rename(runs.join(&node.id), runs.join("a-copy")).unwrap();
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 0, "not the folder of the run");
+    }
+
+    /// A finished run that a reply revived has not ended when its process dies while it works (the revival's own section is
+    /// the last one then) or waits for an answer: it is listed again.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_section_of_the_output_says_whether_a_run_ended() {
+        let (dir, r) = reg();
+        for (last, ended) in [
+            (RunStatus::Running, false),
+            (RunStatus::Waiting, false),
+            (RunStatus::Failed, true),
+            (RunStatus::Stopped, true),
+        ] {
+            let node = add(&r, None, "worker");
+            let first = if ended { RunStatus::Waiting } else { RunStatus::Done };
+            r.write_output(&node.id, first, "before").unwrap();
+            r.write_output(&node.id, last, "after").unwrap();
+            owned_by(&r, &node.id, dead_pid());
+            let fresh = later(&dir);
+            fresh.adopt_orphans(top_scope());
+            assert_eq!(fresh.get(&node.id).is_none(), ended, "{last:?}");
+        }
+    }
+
+    /// Runs made before records existed have none, which is not worth a line in the log; a record that cannot be read is.
+    #[test]
+    fn a_missing_record_is_not_flagged_and_an_unreadable_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(read_record(dir.path()), Ok(None)));
+        std::fs::create_dir(dir.path().join(RECORD_FILE)).unwrap();
+        let flag = read_record(dir.path()).unwrap_err();
+        assert!(flag.contains("cannot be read, its run is not listed"), "{flag}");
+    }
 }

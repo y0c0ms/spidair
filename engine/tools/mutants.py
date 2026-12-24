@@ -11,10 +11,10 @@
 What is mutated. A crate is in the runs when it has a file .github/mutants-baseline/<crate>.json. Its `files` (optional)
 limits the crate to those globs: the pure logic of a crate whose drawing code is not worth a mutant each. Its `score` is
 the baseline. Two kinds of run:
-  full      each crate of CRATES (default: all of them), in shards of its own
+  full      each crate of CRATES (default: all of them)
   changed   CHANGED=true: only the lines the head commit changes (`cargo mutants --in-diff`), in every crate of the
-            workspace, in one pool of shards. The merge step pushes the base tree and the branch's tree as two commits and
-            starts this run.
+            workspace. The merge step pushes the base tree and the branch's tree as two commits and starts this run.
+Each crate has shards of its own, sized by the time its mutants take (COST), so that a run is as long as its longest shard.
 Code that Linux does not build (`#[cfg(windows)]`, `if cfg!(windows)`) is left out, and the plan says how much: no test of
 these runs can see it, so each of its mutants would survive.
 
@@ -34,8 +34,14 @@ import sys
 ENGINE = pathlib.Path(__file__).resolve().parent.parent
 BASELINES = ENGINE.parent / ".github" / "mutants-baseline"
 CONFIG = ENGINE / ".cargo" / "mutants.toml"
-CHANGED_LABEL = "changed"
-MAX_SHARDS = 32
+# Seconds that one mutant takes in place on a runner, build and tests (measured on 24 Dec 2026: runs 51545258040 and 51551167685).
+COST = {"spidair": 120, "spidair-tui": 50, "spidair-voice-io": 40, "spidair-guard": 25, "spidair-agent": 16, "spidair-subagents": 12,
+        "spidair-session": 6, "spidair-types": 4, "spidair-checkpoint": 2}
+COST_DEFAULT = 10
+# The mutants of a shard take about this long; its start (checkout, build, one test run without a mutant) adds 3 to 6 min.
+FULL_SECONDS, CHANGED_SECONDS = 1500, 540
+# A run asks for at most this many runners at once: the merge gate uses the same ones.
+MAX_SHARDS, MAX_CHANGED_SHARDS = 256, 24
 # A shard is stopped after this long, inside the job's limit, so that its outcomes are still uploaded.
 RUN_SECONDS = 2400
 # Below the baseline by more than this many points is a drop. One mutant of a crate of 200 is half a point.
@@ -60,13 +66,15 @@ def crate_args(crates, baselines):
     return args
 
 
-def selection(label, baselines, changed_diff=None, regex=""):
-    """The cargo mutants arguments of one matrix entry."""
-    # The test kit is test code: its mutants are not the product's.
-    args = ["--workspace", "--exclude", "crates/spidair-testkit/**"] if label == CHANGED_LABEL else crate_args([label], baselines)
-    args += ["--exclude", "**/tests/**"]   # a fake server is a binary of a test suite, not the product
-    if changed_diff is not None:
+def selection(crate, baselines, changed_diff=None, regex=""):
+    """The cargo mutants arguments of one crate; None: of the whole workspace."""
+    if changed_diff is None:
+        args = crate_args([crate], baselines)
+    else:
+        args = ["-p", crate] if crate else ["--workspace"]
         args += ["--in-diff", str(changed_diff)]
+    # A fake server is a binary of a test suite, and the test kit is test code: their mutants are not the product's.
+    args += ["--exclude", "**/tests/**", "--exclude", "crates/spidair-testkit/**"]
     for line in regex.splitlines():
         if line.strip():
             args += ["--re", line.strip()]
@@ -83,8 +91,26 @@ def with_linux_code_only(args, engine=ENGINE):
     return args, kept, skipped
 
 
-def shards_for(count, per_shard):
-    return min(MAX_SHARDS, math.ceil(count / per_shard))
+def shards_for(counts, seconds, most):
+    """crate -> shards, for crate -> mutants: about `seconds` of mutants in each, and longer ones when that needs more than `most`."""
+    while True:
+        shards = {crate: math.ceil(n * COST.get(crate, COST_DEFAULT) / seconds) for crate, n in counts.items()}
+        if sum(shards.values()) <= max(most, sum(1 for n in counts.values() if n)):
+            return shards
+        seconds *= 1.1
+
+
+def by_crate(names, packages):
+    """crate -> its mutants, for names that start with a file. `packages`: the crate's folder -> its name."""
+    groups = collections.defaultdict(list)
+    for name in names:
+        groups[packages[name.split("/src/")[0]]].append(name)
+    return dict(sorted(groups.items()))
+
+
+def workspace_packages():
+    out = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], check=True, capture_output=True, text=True, cwd=ENGINE).stdout
+    return {str(pathlib.Path(p["manifest_path"]).parent.relative_to(ENGINE)): p["name"] for p in json.loads(out)["packages"]}
 
 
 def write_changed_diff(path):
@@ -224,15 +250,22 @@ def stale_exclusions(entries, mutants):
     return problems
 
 
+def not_counted(names, engine=ENGINE, config=CONFIG):
+    """The names that an exclusion hides or that Linux does not build. cargo mutants 27.1 tests a mutant of the kind `delete field ...` whatever
+    its --exclude-re and exclude_re say, so the results are filtered by the same rules once more."""
+    patterns = [re.compile(pattern) for pattern, _ in exclusions(pathlib.Path(config).read_text())]
+    return {name for name in names if any(p.search(name) for p in patterns)} | set(split_unbuilt(names, engine)[1])
+
+
 # ---- plan
 
-def matrix_of(counts, per_shard):
-    """counts: label -> mutants. The matrix include list and the table rows."""
+def matrix_of(counts, seconds, most):
+    """counts: crate -> mutants. The matrix include list and the table rows."""
     include, rows = [], []
-    for label, count in counts.items():
-        shards = shards_for(count, per_shard)
-        rows.append(f"| {label} | {count} | {shards} | {f'about {math.ceil(count / shards)}' if shards else '-'} |")
-        include += [{"crate": label, "shard": k, "shards": shards} for k in range(shards)]
+    for crate, shards in shards_for(counts, seconds, most).items():
+        minutes = math.ceil(counts[crate] * COST.get(crate, COST_DEFAULT) / shards / 60) if shards else 0
+        rows.append(f"| {crate} | {counts[crate]} | {shards} | {f'about {minutes} min' if shards else '-'} |")
+        include += [{"crate": crate, "shard": k, "shards": shards} for k in range(shards)]
     return include, rows
 
 
@@ -240,29 +273,28 @@ def plan():
     baselines = load_baselines()
     changed = os.environ.get("CHANGED") == "true"
     regex = os.environ.get("REGEX", "")
-    per_shard = int(os.environ.get("PER_SHARD") or 200)
     crates = os.environ.get("CRATES", "").split() or sorted(baselines)
     if not all(re.fullmatch(r"[a-z0-9-]+", c) for c in crates):
         sys.exit("crates: package names, space-separated")
-    if per_shard < 1:
-        sys.exit("mutants_per_shard: at least 1")
     counts, skipped = {}, 0
     if changed:
         diff = pathlib.Path(os.environ["RUNNER_TEMP"]) / "changed.diff"
         # An empty diff is an error to cargo mutants, not zero mutants.
-        selections = {CHANGED_LABEL: selection(CHANGED_LABEL, baselines, diff, regex) if write_changed_diff(diff) else None}
+        if write_changed_diff(diff):
+            _, kept, unbuilt = with_linux_code_only(selection(None, baselines, diff, regex))
+            counts = {crate: len(names) for crate, names in by_crate(kept, workspace_packages()).items()}
+            skipped = len(unbuilt)
     else:
-        selections = {crate: selection(crate, baselines, None, regex) for crate in crates}
-    for label, args in selections.items():
-        _, kept, unbuilt = with_linux_code_only(args) if args else (None, [], [])
-        counts[label] = len(kept)
-        skipped += len(unbuilt)
-    include, rows = matrix_of(counts, per_shard)
+        for crate in crates:
+            _, kept, unbuilt = with_linux_code_only(selection(crate, baselines, None, regex))
+            counts[crate] = len(kept)
+            skipped += len(unbuilt)
+    include, rows = matrix_of(counts, *((CHANGED_SECONDS, MAX_CHANGED_SHARDS) if changed else (FULL_SECONDS, MAX_SHARDS)))
     stale = stale_exclusions(exclusions(CONFIG.read_text()), list_mutants(["--no-config", "--workspace"]))
     output("matrix", json.dumps({"include": include}))
     output("count", str(sum(counts.values())))
     output("stale", json.dumps(stale))
-    lines = ["## mutants: plan", "", "| crate | mutants | shards | per shard |", "|---|---|---|---|", *rows]
+    lines = ["## mutants: plan", "", "| crate | mutants | shards | mutants of a shard |", "|---|---|---|---|", *rows]
     if skipped:
         lines += ["", f"Left out: {skipped} mutants in code that Linux does not build (`cfg(windows)`)."]
     lines += [f"- exclusion: {s}" for s in stale]
@@ -319,7 +351,7 @@ def status():
 # ---- all shards
 
 def shard_key(directory):
-    """(label, shard, attempt) of an artifact directory `mutants-<label>-<shard>-a<attempt>`, or None."""
+    """(crate, shard, attempt) of an artifact directory `mutants-<crate>-<shard>-a<attempt>`, or None."""
     m = re.fullmatch(r"mutants-(.+)-(\d+)-a(\d+)", directory.name)
     return (m[1], int(m[2]), int(m[3])) if m else None
 
@@ -341,7 +373,7 @@ def lost():
 
 
 def best_attempts(root):
-    """(label, shard) -> (complete?, attempt, directory): the last complete attempt, else the last one with outcomes."""
+    """(crate, shard) -> (complete?, attempt, directory): the last complete attempt, else the last one with outcomes."""
     best = {}
     for directory in sorted(pathlib.Path(root).glob("mutants-*")):
         key = shard_key(directory)
@@ -359,21 +391,24 @@ def score(counts):
     return round(100 * counts["CaughtMutant"] / decided, 1) if decided else None
 
 
-def summarize(planned, root, run_id=""):
-    """(summary lines, scores, missed.txt lines) of the shards under `root`."""
+def summarize(planned, root, run_id="", hidden=lambda names: set()):
+    """(summary lines, scores, missed.txt lines) of the shards under `root`. `hidden` names the mutants that do not count."""
     best = best_attempts(root)
     totals, per_file = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
     missed = collections.defaultdict(list)
+    outcomes = []
     for (_, _), (_, _, directory) in sorted(best.items()):
         for entry in json.loads((directory / "mutants.out" / "outcomes.json").read_text())["outcomes"]:
-            scenario = entry["scenario"]
-            if not isinstance(scenario, dict) or "Mutant" not in scenario:
-                continue  # the baseline
-            mutant, outcome = scenario["Mutant"], entry["summary"]
-            totals[mutant["package"]][outcome] += 1
-            per_file[(mutant["package"], mutant["file"])][outcome] += 1
-            if outcome == "MissedMutant":
-                missed[(mutant["package"], mutant["file"])].append(mutant["name"])
+            if isinstance(entry["scenario"], dict) and "Mutant" in entry["scenario"]:   # else the baseline
+                outcomes.append((entry["scenario"]["Mutant"], entry["summary"]))
+    skipped = hidden([mutant["name"] for mutant, _ in outcomes])
+    for mutant, outcome in outcomes:
+        if mutant["name"] in skipped:
+            continue
+        totals[mutant["package"]][outcome] += 1
+        per_file[(mutant["package"], mutant["file"])][outcome] += 1
+        if outcome == "MissedMutant":
+            missed[(mutant["package"], mutant["file"])].append(mutant["name"])
     unfinished = [s for s in planned if not best.get((s["crate"], s["shard"]), (False,))[0]]
 
     def row(counts):
@@ -390,12 +425,12 @@ def summarize(planned, root, run_id=""):
         names = "; ".join(f"{s['crate']} {s['shard']}/{s['shards']}" for s in unfinished)
         lines += ["", f"Shards with no complete status after both attempts (their crate's score is not a measurement): {names}."]
     scores = []
-    for crate in sorted(set(totals) | {s["crate"] for s in planned if s["crate"] != CHANGED_LABEL}):
+    for crate in sorted(set(totals) | {s["crate"] for s in planned}):
         c = totals[crate]
         scores.append({
             "crate": crate, "caught": c["CaughtMutant"], "missed": c["MissedMutant"], "timeout": c["Timeout"],
             "unviable": c["Unviable"], "score": score(c),
-            "shards_incomplete": [f"{s['shard']}/{s['shards']}" for s in unfinished if s["crate"] in (crate, CHANGED_LABEL)],
+            "shards_incomplete": [f"{s['shard']}/{s['shards']}" for s in unfinished if s["crate"] == crate],
             "run": run_id,
         })
     grouped = []
@@ -409,7 +444,7 @@ def summary():
     out = pathlib.Path(os.environ["SUMMARY_DIR"])
     out.mkdir(parents=True, exist_ok=True)
     planned = json.loads(os.environ["PLANNED"])["include"]
-    lines, scores, missed = summarize(planned, os.environ["SHARDS_DIR"], os.environ.get("RUN_ID", ""))
+    lines, scores, missed = summarize(planned, os.environ["SHARDS_DIR"], os.environ.get("RUN_ID", ""), not_counted)
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     (out / "scores.json").write_text(json.dumps(scores, indent=2) + "\n")
     (out / "missed.txt").write_text("\n".join(missed) + "\n")

@@ -159,7 +159,7 @@ pub trait Provider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::AssistantMessage;
+    use crate::message::{AssistantMessage, ToolResultMessage, UserMessage};
     use crate::stream::AssistantAccumulator;
     use crate::usage::StopReason;
 
@@ -217,6 +217,57 @@ mod tests {
         let _ = tx.send(last).await;
     }
 
+    fn user_at(timestamp: u64, text: &str) -> Message {
+        Message::User(UserMessage {
+            timestamp,
+            ..UserMessage::new(text)
+        })
+    }
+
+    #[test]
+    fn a_tool_change_goes_after_a_user_turn_or_a_tool_result_and_nothing_else() {
+        let result = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "call_1".into(),
+            ..ToolResultMessage::default()
+        });
+        let messages = [
+            user_at(5, "read a.txt"),
+            Message::Assistant(AssistantMessage::default()),
+            result,
+            user_at(9, "and b.txt"),
+        ];
+        let turns = ToolAnchor::turns(&messages);
+        let at: Vec<usize> = turns.iter().map(|(index, _)| *index).collect();
+        assert_eq!(at, [0, 2, 3]);
+        assert!(
+            matches!(turns[0].1, ToolAnchor::User { timestamp: 5, .. }),
+            "{:?}",
+            turns[0]
+        );
+        assert_eq!(turns[1].1, ToolAnchor::Result("call_1".into()));
+        // Compaction moves the turns, not their anchors: a resumed session finds its changes by them.
+        assert_eq!(
+            ToolAnchor::turns(&messages[2..]),
+            [(0, turns[1].1.clone()), (1, turns[2].1.clone())]
+        );
+        assert_eq!(ToolAnchor::of(&messages[1]), None);
+    }
+
+    #[test]
+    fn user_turns_of_one_millisecond_have_an_anchor_each() {
+        // Queued prompts are stamped together; answers to a menu differ in one letter.
+        let anchors: Vec<Option<ToolAnchor>> = ('a'..='z')
+            .map(|c| ToolAnchor::of(&user_at(5, &format!("option {c}"))))
+            .collect();
+        for (i, anchor) in anchors.iter().enumerate() {
+            assert!(anchor.is_some());
+            assert!(
+                !anchors[..i].contains(anchor),
+                "turn {i} has the anchor of another turn"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn provider_stream_feeds_an_accumulator() {
         let model = Model {
@@ -228,8 +279,7 @@ mod tests {
         assert_eq!(req.effective_max_tokens(), 99);
         req.max_tokens = Some(5);
         assert_eq!(req.effective_max_tokens(), 5);
-        req.messages
-            .push(Message::User(crate::message::UserMessage::new("hello")));
+        req.messages.push(Message::User(UserMessage::new("hello")));
         let provider: Box<dyn Provider> = Box::new(Parrot);
         let mut rx = provider.stream(req.clone(), CancelToken::new());
         let mut acc = AssistantAccumulator::new(&req.model);

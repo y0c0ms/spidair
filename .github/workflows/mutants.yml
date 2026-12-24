@@ -31,11 +31,6 @@ on:
         type: boolean
         required: false
         default: false
-      mutants_per_shard:
-        description: "mutants per shard (each shard ~10-25 min at 200)"
-        type: number
-        required: false
-        default: 200
   schedule:
     - cron: "23 2 * * 0"
 
@@ -75,7 +70,6 @@ jobs:
           CRATES: ${{ inputs.crates }}
           REGEX: ${{ inputs.regex }}
           CHANGED: ${{ inputs.changed || false }}
-          PER_SHARD: ${{ inputs.mutants_per_shard || 200 }}
         run: python3 tools/mutants.py plan
 
   mutants:

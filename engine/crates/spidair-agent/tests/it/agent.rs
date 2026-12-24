@@ -12,8 +12,8 @@ use spidair_agent::{
     Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered, job_tool,
 };
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, Error, Job, Message, Result, StopReason, StreamRequest, ThinkingLevel, Tool,
-    ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
+    AgentEvent, BoxFuture, CancelToken, CustomMessage, Error, Job, JobProgress, Message, Result, StopReason,
+    StreamRequest, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserMessage,
 };
 use tokio::sync::{Notify, watch};
 
@@ -1009,6 +1009,9 @@ async fn a_status_check_takes_back_only_the_queued_delivery_of_its_own_job() {
     mock.push(text("done"));
     let mut cfg = AgentConfig::new(mock.clone(), common::model());
     cfg.tools = vec![Arc::new(Held(go))];
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    cfg.job_delivered = Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned())));
     let agent = Agent::new(cfg);
     let mut rx = agent.subscribe();
     agent.start(user("go"));
@@ -1048,6 +1051,11 @@ async fn a_status_check_takes_back_only_the_queued_delivery_of_its_own_job() {
         "only the second job's result is delivered: {delivered:?}"
     );
     assert_eq!(delivered[0]["jobId"].as_str(), Some(second.as_str()));
+    assert_eq!(
+        *told.lock().unwrap(),
+        [first, second],
+        "each job hears once that its result reached the conversation: by the status, then by the delivery"
+    );
 }
 
 #[tokio::test]
@@ -1342,4 +1350,267 @@ async fn a_result_follows_the_conversation_into_a_clone() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     agent.wait_idle().await;
     assert_eq!(mock.count(), 3, "the result started a run in the clone");
+}
+
+/// A job that hears that its result was delivered may drop it (a subagent run marks its report as read): a `job` call that
+/// only says "running" must not tell it.
+#[tokio::test]
+async fn a_job_hears_of_its_delivery_only_when_a_job_call_returns_its_result() {
+    let (release, go) = watch::channel(false);
+    let told = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let told_while_running = Arc::new(std::sync::Mutex::new(None));
+    let mock = Mock::new(vec![calls(vec![call("c1", "held", json!({}))])]);
+    mock.push_fn(|req| {
+        let id = receipt_id_of(req, "c1");
+        calls(vec![
+            call("s", JOB_TOOL_NAME, json!({"action": "status", "id": id})),
+            call("w", JOB_TOOL_NAME, json!({"action": "wait", "id": id, "timeout": 0.05})),
+        ])
+    });
+    let (seen, snapshot) = (Arc::clone(&told), Arc::clone(&told_while_running));
+    mock.push_fn(move |req| {
+        *snapshot.lock().unwrap() = Some(seen.lock().unwrap().clone());
+        release.send_replace(true);
+        let id = receipt_id_of(req, "c1");
+        calls(vec![call("w2", JOB_TOOL_NAME, json!({"action": "wait", "id": id}))])
+    });
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Held(go))];
+    let sink = Arc::clone(&told);
+    cfg.job_delivered = Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned())));
+    let agent = Agent::new(cfg);
+    agent.prompt(user("go")).await;
+
+    let id = agent.jobs()[0].id.clone();
+    assert_eq!(result_text(&result_of(&agent, "w")), format!("Job {id} running"));
+    assert_eq!(*told_while_running.lock().unwrap(), Some(Vec::new()), "still running");
+    assert_eq!(
+        result_text(&result_of(&agent, "w2")),
+        format!("Job {id} done\nheld done")
+    );
+    assert_eq!(*told.lock().unwrap(), [id]);
+}
+
+/// An extension's message may name a job in its details: it is not the job's result.
+#[tokio::test]
+async fn a_message_about_a_job_is_not_its_delivery() {
+    let mock = Mock::new(vec![text("noted")]);
+    let agent = agent(&mock);
+    let told = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&told);
+    agent.set_job_delivered(Some(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_owned()))));
+    let note = CustomMessage {
+        custom_type: "watchdog".into(),
+        content: "job-1 prints nothing".into(),
+        display: true,
+        details: Some(json!({"jobId": "job-1"})),
+        timestamp: 1,
+        extra: spidair_types::Extra::new(),
+    };
+    agent.prompt(Message::Custom(note)).await;
+    assert_eq!(mock.count(), 1, "the message reached the model");
+    assert_eq!(*told.lock().unwrap(), [] as [String; 0]);
+}
+
+/// A restart while the model waits on a job: the wait returns the cancelled job, so no `job_result` message is recorded
+/// beside it, which would stand between the call and its result.
+#[tokio::test]
+async fn a_restart_during_a_job_wait_records_no_second_result() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "bg", json!({"ms": 60_000}))])]);
+    mock.push_fn(|req| {
+        let id = job_id_in(req);
+        calls(vec![call("w", JOB_TOOL_NAME, json!({"action": "wait", "id": id}))])
+    });
+    let agent = agent(&mock);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    until(
+        &mut rx,
+        |e| matches!(e, AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "w"),
+    )
+    .await;
+    // The start is told just before the tool runs: let the call reach its wait.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    agent.halt(std::time::Duration::from_secs(5)).await;
+    assert_eq!(agent.jobs()[0].status, JobStatus::Cancelled);
+    let recorded = roles(&agent.messages());
+    assert_eq!(
+        recorded[..5],
+        ["user", "assistant", "toolResult", "assistant", "toolResult"]
+    );
+    assert!(!recorded.contains(&"custom".to_owned()), "{recorded:?}");
+}
+
+/// Starts a job and hands its completer to the test.
+struct HeldJob(Arc<std::sync::Mutex<Option<spidair_types::JobCompleter>>>);
+
+impl Tool for HeldJob {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "held".into(),
+            ..ToolDef::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            let (job, done) = Job::new("held");
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+            Ok(ToolOutcome::Pending(job))
+        })
+    }
+}
+
+/// A cancelled job whose tool stops before the job's watcher runs ends quietly. The app restores the terminal on a panic of
+/// any task, so a panic here takes the screen away from a session that goes on.
+#[tokio::test]
+async fn a_cancelled_job_whose_tool_stops_at_once_ends_without_a_panic() {
+    static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // The job's receiver panics inside tokio; other tests of this binary panic on purpose elsewhere.
+        if info.to_string().contains("oneshot") {
+            PANICS.lock().unwrap().push(info.to_string());
+        }
+        before(info);
+    }));
+    let mock = Mock::new(vec![calls(vec![call("c1", "held", json!({}))]), text("started")]);
+    let completer = Arc::new(std::sync::Mutex::new(None));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(HeldJob(completer.clone()))];
+    let agent = Agent::new(cfg);
+    agent.start(user("go"));
+    agent.wait_idle().await;
+    // Both in one poll of this task: the job is cancelled, then its tool stops, and only then can the watcher run.
+    tokio::join!(agent.halt(std::time::Duration::from_secs(5)), async {
+        assert_eq!(agent.jobs()[0].status, JobStatus::Cancelled);
+        drop(completer.lock().unwrap().take());
+    });
+    assert_eq!(*PANICS.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A steer ends an input wait as a queued prompt does.
+#[tokio::test]
+async fn a_steer_ends_an_input_wait() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "input", json!({}))]), text("ok")]);
+    let started = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(ListenInput(started.clone()))];
+    let agent = Agent::new(cfg);
+    agent.start(user("go"));
+    started.notified().await;
+    agent.steer(user("never mind"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent.wait_idle())
+        .await
+        .expect("the wait ends");
+    assert_eq!(result_text(&result_of(&agent, "c1")), "input queued");
+}
+
+/// The first request of session `a` starts a `held` job, and the job ends while session `b` is open: its result is owed to `a`.
+/// Returns the agent, still in `b`, and the conversation of `a`.
+async fn with_a_result_owed_to_session_a(mock: &Arc<Mock>) -> (Agent, Vec<Message>) {
+    let (release, go) = watch::channel(false);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Held(go))];
+    cfg.session_id = Some("a".into());
+    let agent = Agent::new(cfg);
+    agent.prompt(user("go")).await;
+    let of_a = agent.messages();
+    let mut rx = agent.subscribe();
+    agent.set_session_id(Some("b".into()));
+    agent.replace_messages(Vec::new());
+    release.send_replace(true);
+    until(&mut rx, |e| kind(e) == "job_finished").await;
+    assert!(agent.is_idle(), "session b gets no run");
+    (agent, of_a)
+}
+
+/// Whether the last request carries the result of the `held` job.
+fn last_request_has_the_result(mock: &Mock) -> bool {
+    let messages = mock.request(mock.count() - 1).messages;
+    messages.iter().any(|m| format!("{m:?}").contains("held done"))
+}
+
+/// The conversation that started the job goes on in a copy: the result follows it there, though the session is another one.
+#[tokio::test]
+async fn an_owed_result_is_delivered_to_a_clone_of_its_conversation() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "held", json!({}))]),
+        text("ok"),
+        text("seen"),
+    ]);
+    let (agent, of_a) = with_a_result_owed_to_session_a(&mock).await;
+    agent.set_session_id(Some("clone of a".into()));
+    agent.replace_messages(of_a);
+    agent.deliver_owed();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 3, "the result starts a run");
+    assert!(last_request_has_the_result(&mock));
+}
+
+/// The session was compacted since the job started, so its conversation no longer holds the call: the result is still its own.
+#[tokio::test]
+async fn an_owed_result_is_delivered_to_its_session_after_a_compaction() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "held", json!({}))]),
+        text("ok"),
+        text("seen"),
+    ]);
+    let (agent, _) = with_a_result_owed_to_session_a(&mock).await;
+    agent.set_session_id(Some("a".into()));
+    agent.replace_messages(vec![user("a summary of what came before").into()]);
+    agent.deliver_owed();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 3, "the result starts a run");
+    assert!(last_request_has_the_result(&mock));
+}
+
+/// `build`: a background job that tells its process and its last output line, then ends.
+struct Tells;
+
+impl Tool for Tells {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "build".into(),
+            description: "mock build".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async {
+            let (mut job, done) = Job::new("building");
+            let (tell, lines) = tokio::sync::mpsc::unbounded_channel();
+            job.progress = Some(lines);
+            tokio::spawn(async move {
+                let _keep = done;
+                tell.send(JobProgress::Pid(4321)).ok();
+                tell.send(JobProgress::LastLine("compiling 3 of 9".into())).ok();
+                std::future::pending::<()>().await;
+            });
+            Ok(ToolOutcome::Pending(job))
+        })
+    }
+}
+
+/// The jobs panel shows a job's last output line, and its process for a kill by hand, while the job runs.
+#[tokio::test]
+async fn what_a_running_job_reports_reaches_the_subscribers() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "build", json!({}))]), text("ok")]);
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(Tells)];
+    let agent = Agent::new(cfg);
+    let mut rx = agent.subscribe();
+    agent.start(user("go"));
+    let told = until(&mut rx, |e| kind(e) == "job_pid").await;
+    let id = agent.jobs()[0].id.clone();
+    assert!(matches!(told, AgentEvent::JobPid { job_id, pid: 4321 } if job_id == id));
+    let told = until(&mut rx, |e| kind(e) == "job_progress").await;
+    assert!(
+        matches!(told, AgentEvent::JobProgress { job_id, last_line } if job_id == id && last_line == "compiling 3 of 9")
+    );
+    assert_eq!(agent.jobs()[0].status, JobStatus::Running);
 }
