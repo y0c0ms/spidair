@@ -1033,4 +1033,89 @@ pub(crate) mod tests {
         assert_eq!(list_item("      - x"), Some("x"));
         assert_eq!(list_item("       - x"), None);
     }
+
+    /// The `#N` refs of brief lines.
+    fn brief_refs(brief: &[String]) -> Vec<u64> {
+        let reference = |l: &String| l.rsplit_once("(#")?.1.strip_suffix(')')?.parse().ok();
+        brief.iter().filter_map(reference).collect()
+    }
+
+    /// A text that makes the brief line of message `#n` exactly `width` characters after a `prefix`.
+    fn brief_text(prefix: &str, n: u64, width: usize) -> String {
+        "x".repeat(width - prefix.len() - format!(" (#{n})").len())
+    }
+
+    #[test]
+    fn the_brief_keeps_the_newest_lines_that_fit_a_thousand_tokens_newlines_included() {
+        // 100 characters are 25 tokens, 26 with the newline: 38 lines fit in 1,000 tokens and a 39th does not.
+        let msgs: Vec<Message> = (0..50).map(|n| user(&brief_text("[user] ", n, 100))).collect();
+        assert_eq!(brief_refs(&fresh(&msgs).brief), (12..50).collect::<Vec<_>>());
+    }
+
+    /// One old request, then `replies` assistant messages whose brief lines are 200 characters (19 lines fit).
+    fn request_then_narration(replies: u64) -> Vec<u64> {
+        let mut msgs = vec![user(&brief_text("[user] ", 0, 200))];
+        msgs.extend((1..=replies).map(|n| said(&brief_text("[assistant] ", n, 200))));
+        brief_refs(&fresh(&msgs).brief)
+    }
+
+    #[test]
+    fn an_old_request_outlives_older_narration_but_not_a_long_run_of_newer_narration() {
+        let kept: Vec<u64> = std::iter::once(0).chain(31..=48).collect();
+        assert_eq!(request_then_narration(48), kept);
+        assert_eq!(request_then_narration(60), (42..=60).collect::<Vec<_>>());
+    }
+
+    /// Where the brief ranks `item` before recency is added.
+    fn rank(item: &Item<'_>, closes_turn: bool, failed: bool) -> i64 {
+        let exits = HashMap::from([("c".to_owned(), i64::from(failed))]);
+        brief_line(item, closes_turn, &exits).unwrap().0
+    }
+
+    fn a_call(args: Args) -> Item<'static> {
+        Item::Call {
+            n: 0,
+            id: "c".into(),
+            name: "tool".into(),
+            args,
+        }
+    }
+
+    #[test]
+    fn the_brief_ranks_answers_edits_builds_and_failures_above_the_request_and_noise_below() {
+        let request = Item::User {
+            n: 0,
+            text: "do it".into(),
+        };
+        let reply = |len: usize| Item::Assistant {
+            n: 0,
+            text: "x".repeat(len),
+        };
+        let bash = |command: &str| {
+            a_call(Args::Bash {
+                command: command.into(),
+            })
+        };
+        let read = a_call(Args::Read { path: "a.rs".into() });
+        let write = a_call(Args::Write {
+            path: "a.rs".into(),
+            lines: 1,
+        });
+        let user = rank(&request, false, false);
+
+        assert!(rank(&reply(120), true, false) > user, "the answer that closes a turn");
+        assert!(rank(&reply(119), true, false) < user, "too short to be an answer");
+        assert!(rank(&reply(500), false, false) < user, "narration before more work");
+        assert!(rank(&reply(500), false, false) > rank(&read, false, false));
+
+        assert!(rank(&write, false, false) > user);
+        assert!(rank(&read, false, false) < user);
+        assert!(rank(&read, false, true) > user, "a failed call");
+
+        assert!(rank(&bash("cargo test"), false, false) > user);
+        assert!(rank(&bash("npm run build"), false, false) > user);
+        assert!(rank(&bash("git status"), false, false) < user);
+        assert!(rank(&bash("git status"), false, false) > rank(&bash("vim x"), false, false));
+        assert!(rank(&bash("git status"), false, false) > rank(&read, false, false));
+    }
 }

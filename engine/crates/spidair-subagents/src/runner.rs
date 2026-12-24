@@ -2390,19 +2390,7 @@ mod tests {
     #[tokio::test]
     async fn worktree_run_reports_its_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("f.txt"), "x").unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@t"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "init"],
-        ] {
-            git(&repo, args);
-        }
+        let repo = repo(dir.path());
         let r = runner(dir.path(), 4, None);
         let mut q = req("hello", &repo);
         q.worktree = true;
@@ -2427,6 +2415,330 @@ mod tests {
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout);
         assert!(!list.contains("locked"), "the ended run's worktree is unlocked: {list}");
+    }
+
+    /// A spend of `cost_usd` dollars, as the child's provider reports it.
+    fn dollars(cost_usd: f64) -> ChildEvent {
+        ChildEvent::Usage {
+            tokens: 0,
+            cache_read: 0,
+            cost_usd,
+        }
+    }
+
+    fn cost_limit(max: f64) -> Limits {
+        Limits {
+            max_cost_usd: Some(max),
+            ..Limits::NONE
+        }
+    }
+
+    /// A git repository at `dir/repo` with one commit.
+    fn repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("f.txt"), "x").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "init"],
+        ] {
+            git(&repo, args);
+        }
+        repo
+    }
+
+    #[test]
+    fn the_runs_are_kept_under_the_agent_dir() {
+        assert_eq!(
+            runs_dir(Path::new("/home/me/agent")),
+            PathBuf::from("/home/me/agent/subagents/runs")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dollars_of_all_live_runs_are_committed_to_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let commitments = Commitments::default();
+        r.track_commitments(&commitments);
+        for cost in [1.0, 0.25] {
+            let id = r.launch_with(req("ask", dir.path()), cost_limit(cost)).unwrap();
+            assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        }
+        assert_eq!(commitments.get().cost_usd, 1.25);
+    }
+
+    /// A run that spent $2.00: half of $4.00 is no reason for a notice, 80 % of $2.50 is, and $2.00 is all of it.
+    #[tokio::test]
+    async fn a_cost_allocation_warns_at_80_percent_and_stops_the_run_at_100() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_spent(&r, &id, 7).await;
+        r.registry().apply(&id, &dollars(2.0)).unwrap();
+        let half = Limits {
+            max_tokens: Some(100),
+            ..cost_limit(4.0)
+        };
+        r.set_allocation(&id, half).await.unwrap();
+        assert_eq!(status(&r, &id), RunStatus::Running);
+        let left = Limits {
+            max_tokens: Some(93),
+            ..cost_limit(2.0)
+        };
+        assert_eq!(r.child_budget(&id).unwrap(), left, "what a next child could spend");
+
+        r.set_allocation(&id, cost_limit(2.5)).await.unwrap();
+        until_child_lines(&r, &id, "notice_seen", 1).await;
+        // The child reads its commands in order, so a notice at half of $4.00 would be the first here.
+        assert_eq!(
+            child_lines(&r, &id, "notice_seen")[0]["message"],
+            "budget: cost $2.00/$2.50 (80%) of your allocation; the run stops at 100%"
+        );
+        assert_eq!(status(&r, &id), RunStatus::Running);
+
+        r.set_allocation(&id, cost_limit(2.0)).await.unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!(
+            (seg.status, seg.text.as_str()),
+            (
+                RunStatus::Failed,
+                "budget: cost $2.00/$2.00 reached the allocation; reply after a top-up resumes it"
+            )
+        );
+    }
+
+    /// A reply without a top-up starts no child: the run stays finished with its last result, and a reply after the top-up
+    /// resumes it.
+    #[tokio::test]
+    async fn a_reply_to_a_run_out_of_budget_is_refused_until_it_is_topped_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let tokens = |max| Limits {
+            max_tokens: Some(max),
+            ..Limits::NONE
+        };
+        let id = r.launch_with(req("hello", dir.path()), tokens(5)).unwrap();
+        let spent = wait(&r, &id).await;
+        assert_eq!(
+            (spent.status, spent.text.as_str()),
+            (
+                RunStatus::Failed,
+                "budget: tokens 10/5 reached the allocation; reply after a top-up resumes it"
+            )
+        );
+        let err = r.reply(&id, "again").await.unwrap_err().to_string();
+        assert!(err.contains("has no tokens left in its allocation; top it up"), "{err}");
+        assert_eq!(wait(&r, &id).await, spent, "the result it had");
+        assert_eq!(status(&r, &id), RunStatus::Failed);
+        r.set_allocation(&id, tokens(1000)).await.unwrap();
+        tokio::time::timeout(LONG, r.reply(&id, "again"))
+            .await
+            .expect("the refused reply gave its slot back")
+            .unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: again");
+    }
+
+    #[tokio::test]
+    async fn a_reply_dropped_while_it_waits_for_a_slot_leaves_the_run_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let asking = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &asking).await.status, RunStatus::Waiting);
+        let working = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &working, RunStatus::Running).await;
+        let (r2, id) = (Arc::clone(&r), asking.clone());
+        let replying = tokio::spawn(async move { r2.reply(&id, "left").await });
+        until_status(&r, &asking, RunStatus::Queued).await;
+        replying.abort();
+        assert!(replying.await.unwrap_err().is_cancelled());
+        assert_eq!(status(&r, &asking), RunStatus::Waiting);
+        r.stop(&working).await.unwrap();
+        r.reply(&asking, "right").await.unwrap();
+        assert_eq!(wait(&r, &asking).await.text, "done: right");
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_an_interrupted_run_goes_to_the_child_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        r.interrupt(&id).await.unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Interrupted);
+        let child = r.registry().get(&id).unwrap().pid;
+        assert!(child.is_some());
+        r.reply(&id, "more").await.unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: more");
+        assert_eq!(r.registry().get(&id).unwrap().pid, child, "no second child was started");
+    }
+
+    #[tokio::test]
+    async fn a_steer_to_a_queued_run_says_that_it_has_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let first = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &first, RunStatus::Running).await;
+        let second = r.launch(req("hello", dir.path())).unwrap();
+        assert_eq!(
+            r.steer(&second, "x").await.unwrap_err().to_string(),
+            format!(
+                "child: run {second} is queued: it waits for a free active-run slot and has not started, so it takes no \
+                 steer yet"
+            )
+        );
+        r.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_before_its_time_limit_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, Some(Duration::from_hours(1)));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        let seg = wait(&r, &id).await;
+        assert_eq!((seg.status, seg.text.as_str()), (RunStatus::Done, "done: hello"));
+    }
+
+    /// The guard is what serves the child (its MCP broker): it must live as long as the child works.
+    #[tokio::test]
+    async fn child_hook_guard_is_kept_while_the_child_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let r = Runner::with_timeout(
+            settings(4),
+            vec![],
+            dir.path().join("runs"),
+            dir.path().to_path_buf(),
+            0,
+            None,
+            None,
+            Some(drop_counting_hook(&drops)),
+        );
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_spent(&r, &id, 7).await;
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the child is working");
+        r.stop(&id).await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a child of the top level is told about its level, under a depth limit of `max_depth`.
+    async fn told_at_limit(max_depth: u32) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = req("level", dir.path());
+        q.agent = Some("lead".into());
+        let lead = AgentDef {
+            name: "lead".into(),
+            prompt: "You lead.".into(),
+            ..AgentDef::default()
+        };
+        let limited = Settings {
+            max_depth,
+            ..settings(4)
+        };
+        let runs = dir.path().join("runs");
+        let r = Runner::new(limited, vec![lead], runs, dir.path().to_path_buf(), 0, None);
+        let id = r.launch(q).unwrap();
+        wait(&r, &id).await.text
+    }
+
+    #[tokio::test]
+    async fn a_child_runs_one_level_down_and_is_told_when_that_is_the_limit() {
+        let at_limit = told_at_limit(1).await;
+        assert!(at_limit.starts_with("depth 1: "), "{at_limit}");
+        assert!(
+            at_limit.contains("You lead.\n\nYou cannot start subagents: this run is at the depth limit 1"),
+            "{at_limit}"
+        );
+        let below = told_at_limit(2).await;
+        assert!(below.starts_with("depth 1: "), "{below}");
+        assert!(below.ends_with("You lead."), "{below}");
+    }
+
+    /// A reply can revive a run before the exit of its old child is read: that exit is not the new child's.
+    #[tokio::test]
+    async fn the_exit_of_a_replaced_child_does_not_end_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let id = r
+            .registry()
+            .add(None, "delegate", "t", 1, dir.path().into(), None, None, false)
+            .unwrap()
+            .id;
+        let start = || {
+            let program = fake_program("rpc");
+            let session = dir.path().join("session.jsonl");
+            command_for(&program, &agents::delegate(), None, None, dir.path(), vec![], &session).unwrap()
+        };
+        let (old, _) = Child::spawn(start(), None).await.unwrap();
+        let (new, _new_events) = Child::spawn(start(), None).await.unwrap();
+        let run = Arc::new(Run {
+            def: agents::delegate(),
+            model: None,
+            thinking: None,
+            live: Mutex::new(Live {
+                child: Some(Arc::new(new)),
+                ..Live::default()
+            }),
+            segment: watch::channel(None).0,
+            stopped: watch::channel(false).0,
+        });
+        r.registry().set_status(&id, RunStatus::Running).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(ChildEvent::Exited {
+            code: Some(0),
+            stderr_tail: String::new(),
+        })
+        .unwrap();
+        tokio::time::timeout(LONG, r.pump(&run, &id, FIRST, Arc::new(old), rx))
+            .await
+            .unwrap();
+        assert_eq!(status(&r, &id), RunStatus::Running);
+        assert_eq!(*run.segment.borrow(), None, "nobody is told that the run ended");
+    }
+
+    #[tokio::test]
+    async fn a_revived_worktree_run_goes_on_in_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 4, None);
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let id = r.launch(q).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        let worktree = r.registry().get(&id).unwrap().worktree.unwrap();
+        r.reply(&id, "more").await.unwrap();
+        assert_eq!(
+            wait(&r, &id).await.text,
+            format!(
+                "done: more\n\nworktree {} (branch subagent/{id}): 0 commits, 0 changed files",
+                worktree.path.display()
+            )
+        );
+    }
+
+    /// A run that was cut while it was queued has no worktree yet: the reply that starts it makes the one it asked for.
+    #[tokio::test]
+    async fn a_worktree_run_that_never_started_gets_its_worktree_when_a_reply_starts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let r = runner(dir.path(), 1, None);
+        let working = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &working, RunStatus::Running).await;
+        let mut q = req("hello", &repo);
+        q.worktree = true;
+        let queued = r.launch(q).unwrap();
+        r.stop_all().await;
+        assert_eq!(status(&r, &queued), RunStatus::Interrupted);
+        r.reply(&queued, "more").await.unwrap();
+        let seg = wait(&r, &queued).await;
+        assert!(seg.text.starts_with("done: hello\n\nmore\n\nworktree "), "{}", seg.text);
+        let worktree = r.registry().get(&queued).unwrap().worktree.unwrap();
+        assert!(worktree.path.join("f.txt").is_file());
     }
 
     /// A runner whose children answer prompts but ignore an abort and a closed stdin, so ending one takes the whole stop

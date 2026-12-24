@@ -300,6 +300,8 @@ fn round_button_glyph_is_the_mic_off_and_the_square_on() {
 const SCREEN_WIDTH: u16 = 80;
 
 fn panel_screen(strip: &VoiceStrip, picker: bool, now: Instant) -> (Buffer, Vec<(Rect, Hit)>) {
+    let area = Rect::new(0, 3, SCREEN_WIDTH, render::PANEL_ROWS);
+    let mut buf = Buffer::empty(Rect::new(0, 0, SCREEN_WIDTH, render::PANEL_ROWS + 3));
     let mut controls = Controls::new();
     if picker {
         controls.open_picker();
@@ -310,14 +312,6 @@ fn panel_screen(strip: &VoiceStrip, picker: bool, now: Instant) -> (Buffer, Vec<
         glyphs: PanelGlyphs::of(GlyphTier::Nerd),
         now,
     };
-    // As tall as its text on a 30-row screen (one row for a notice with voice off).
-    let rows = if strip.is_on() {
-        render::panel_rows(view, &Theme::default(), SCREEN_WIDTH, 30)
-    } else {
-        render::NOTICE_ROWS
-    };
-    let area = Rect::new(0, 3, SCREEN_WIDTH, rows);
-    let mut buf = Buffer::empty(Rect::new(0, 0, SCREEN_WIDTH, rows + 3));
     let hits = render::paint(area, &mut buf, &Theme::default(), view);
     (buf, hits)
 }
@@ -549,14 +543,11 @@ fn layout_a_the_text_rows_follow_the_word_being_said() {
         "the tenth word is said now, and its space is not highlighted"
     );
     let rows: Vec<u16> = highlighted.iter().map(|(_, y)| *y).collect();
-    // The panel starts at row 3 (status line); the reply takes rows 6 to 8, after the "agent" label.
-    assert!(
-        rows.iter().all(|y| (6..=8).contains(y)),
-        "in the reply's rows: {rows:?}"
-    );
-    let spoken = buf[(8, 6)].fg;
+    // The panel starts at row 3 (status line), the box's text rows are rows 6 to 8.
+    assert!(rows.iter().all(|y| (6..=8).contains(y)), "in the text rows: {rows:?}");
+    let spoken = buf[(2, 6)].fg;
     assert_eq!(spoken, theme.color(Token::Text), "the first word is spoken, so white");
-    let unspoken = buf[(8, 8)].fg;
+    let unspoken = buf[(2, 8)].fg;
     assert_eq!(unspoken, theme.color(Token::Dim), "the last line is unspoken, so dim");
 }
 
@@ -567,9 +558,11 @@ fn layout_a_the_text_rows_wrap_at_every_width_and_keep_the_words_whole() {
     s.apply(SpeechEvent::NewAnswer, t);
     s.apply(SpeechEvent::Produced(REPLY.into()), t);
     for tier in [GlyphTier::Nerd, GlyphTier::Unicode, GlyphTier::Ascii] {
-        // The text is the row less the box's edges and padding and the marks' column; a word wider than that is cut, so
-        // the widths start where the longest word (17 columns) fits.
-        for width in 23..=80u16 {
+        // The text is the row less the box's edges and padding (four columns); a word wider than that is cut, so the
+        // widths start where the longest word (17 columns) fits.
+        for width in 21..=60u16 {
+            let area = Rect::new(0, 0, width, render::PANEL_ROWS);
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, render::PANEL_ROWS));
             let controls = Controls::new();
             let view = render::View {
                 strip: &s,
@@ -577,104 +570,27 @@ fn layout_a_the_text_rows_wrap_at_every_width_and_keep_the_words_whole() {
                 glyphs: PanelGlyphs::of(tier),
                 now: t,
             };
-            // A tall screen: the whole reply has its rows.
-            let rows = render::panel_rows(view, &Theme::default(), width, 90);
-            let area = Rect::new(0, 0, width, rows);
-            let mut buf = Buffer::empty(area);
             render::paint(area, &mut buf, &Theme::default(), view);
-            // The text rows are from row 3 (the status line is row 0, the box's edge row 1, its turn line row 2) to the
-            // box's lower edge; its edges, the labels and the idle line under the reply are not the reply's words.
-            // The labels' column is left out (six columns after the edge and its padding, when the panel has it).
-            let gutter = if width >= 40 { 6 } else { 0 };
-            let words: Vec<String> = (3..rows - 1)
+            // The text rows are rows 3 to 5 (the status line is row 0, the box's edge row 1, its turn line row 2), and the
+            // box's edges are not words.
+            let words: Vec<String> = (3..6)
                 .flat_map(|y| {
-                    let row: String = row_text(&buf, y, width).chars().skip(2 + gutter).collect();
-                    row.replace('│', " ")
+                    row_text(&buf, y, width)
+                        .replace('│', " ")
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 })
-                .take_while(|w| w != "Listening.")
                 .collect();
-            assert_eq!(
-                words,
-                REPLY.split(' ').collect::<Vec<_>>(),
-                "{tier:?} at {width} columns: the whole reply, its words whole"
+            assert!(!words.is_empty(), "{tier:?} {width}: some words are drawn");
+            let reply: Vec<&str> = REPLY.split(' ').collect();
+            let shown: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(
+                reply.windows(shown.len()).any(|w| w == shown.as_slice()),
+                "{tier:?} at {width} columns: whole consecutive words, got {shown:?}"
             );
         }
     }
-}
-
-/// Operator, 2026-12-22: the text of what was said was lost from the screen. The reply stays above the user's next
-/// words, and is replaced only when the next reply has something to say.
-#[test]
-fn the_last_reply_stays_above_the_next_words_until_the_next_reply() {
-    let now = Instant::now();
-    let mut s = state_strip("speaking", now);
-    s.apply(SpeechEvent::SpeechDone, now);
-    s.apply(SpeechEvent::Partial("and the logs".into()), now);
-    let text = panel_text(&s, false, now);
-    let reply_at = text.find("Three pods in staging").expect("the reply is on the panel");
-    let words_at = text.find("you   and the logs").expect("the new words are on the panel");
-    assert!(reply_at < words_at, "the reply is above the words:\n{text}");
-    assert!(text.contains("Which do you want?"), "the whole reply, wrapped:\n{text}");
-    s.apply(SpeechEvent::Heard("and the logs".into()), now);
-    s.apply(SpeechEvent::Thinking, now);
-    s.apply(SpeechEvent::Filler("Checking.".into()), now);
-    let text = panel_text(&s, false, now);
-    assert!(
-        text.contains("● Speaking: Checking."),
-        "the engine's words are on the status line:\n{text}"
-    );
-    assert!(text.contains("Three pods in staging"), "and the reply stays:\n{text}");
-    s.apply(SpeechEvent::NewAnswer, now);
-    s.apply(SpeechEvent::Produced("The logs show one error.".into()), now);
-    let text = panel_text(&s, false, now);
-    assert!(
-        text.contains("The logs show one error.") && !text.contains("Three pods"),
-        "{text}"
-    );
-}
-
-/// Operator, 2026-12-22: the box could not show all of what he said. A long utterance grows the box; past its share of
-/// the screen the newest words stay in view, with a mark that more is above.
-#[test]
-fn a_long_utterance_grows_the_box_and_keeps_the_newest_words_in_view() {
-    let now = Instant::now();
-    let mut s = call_since(now);
-    let short = panel_text(&s, false, now).lines().count();
-    let long = (1..=150).map(|n| format!("word{n} ")).collect::<Vec<_>>().concat();
-    s.apply(SpeechEvent::Partial(long), now);
-    let text = panel_text(&s, false, now);
-    assert!(text.lines().count() > short, "the box grew:\n{text}");
-    assert!(text.contains("word150") && !text.contains("word1 "), "{text}");
-    assert!(text.contains('↑'), "lines above are marked:\n{text}");
-}
-
-#[test]
-fn an_unfinished_sentence_shows_as_waiting_for_its_rest() {
-    let now = Instant::now();
-    let mut s = call_since(now);
-    s.apply(SpeechEvent::Held("we need to increase the".into()), now);
-    let text = panel_text(&s, false, now);
-    assert!(text.contains("● Go on..."), "{text}");
-    assert!(text.contains("we need to increase the …"), "{text}");
-}
-
-#[test]
-fn a_lost_output_device_is_on_the_status_line_until_it_is_back() {
-    let now = Instant::now();
-    let mut s = call_since(now);
-    s.apply(SpeechEvent::OutputLost("USB Headset".into()), now);
-    s.apply(SpeechEvent::Partial("hello".into()), now);
-    let text = panel_text(&s, false, now);
-    assert!(
-        text.contains("Output device lost, speech paused: USB Headset"),
-        "{text}"
-    );
-    assert!(text.contains("│ speech paused"), "{text}");
-    s.apply(SpeechEvent::OutputBack, now);
-    assert!(!panel_text(&s, false, now).contains("lost"));
 }
 
 #[test]

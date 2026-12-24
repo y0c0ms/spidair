@@ -9,11 +9,10 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
-- tests: the Windows test of typing across a restart no longer fails by chance (engine/restart-keys-flake)
+- compaction: the summary keeps its note on how to recall what was left out when earlier summaries had many short lines (engine/mutation-survivors)
 - tests: a mutation run of one shard no longer runs twice (engine/mutation-one-shard)
 - tests: the weekly mutation run is red only for a real drop, a lost shard or an exclusion that no longer fits, and can check only the lines a branch changes (engine/mutation-red-runs)
 - sessions: a background job that ends while you open another session no longer starts a turn there, and a `/loop` is paused instead of going on in it; a Todo answer, an away reminder or a prompt that arrives as a run or a compaction ends is answered at once instead of waiting for your next prompt; subagents: a revived run cannot get two children, and two calls cannot share one rest of the budget (engine/shuttle-spidair)
-- voice: a reply to speech is read aloud as it is, with no `SPOKEN:` format asked of the model; voice says "Checking." or "One moment." while the agent works and "Still on it." on long work; half sentences are held and joined; interrupting works on speakers (the echo canceller is switched on by itself, none on headphones), the output device is followed and a named one is waited for; the reply stays above your words in a box that grows with them (engine/voice-polish)
 - pdf: a Shapes button (`a`) in the toolbar: rectangle, ellipse, line, arrow, text box, tick and cross from a menu, with colour, width and fill; every mark, pen strokes too, can be selected, moved, resized, changed and deleted, with undo and redo; `w` or Save writes them into the PDF as standard annotations that other readers show and edit, after the original bytes, and asks first when the PDF is signed (engine/pdf-shapes)
 - prompt: a worktree whose repository is on a network drive that is not connected no longer stops the app: the prompt frame shows no branch until it answers (#108) (engine/git-stamp-off-thread)
 

@@ -167,4 +167,48 @@ mod tests {
         assert!(len - shown < 30, "{shown} of {len}");
         assert_eq!(session.shown_from(len + 5), 0);
     }
+
+    /// A session of `turns` prompts of `bytes` bytes, each with a short answer: the prompts have the even positions.
+    fn chat(dir: &std::path::Path, turns: usize, bytes: usize) -> Session {
+        let mut session = Session::create(dir, dir).unwrap();
+        for _ in 0..turns {
+            session
+                .append_message(Message::User(UserMessage::new("x".repeat(bytes))))
+                .unwrap();
+            session
+                .append_message(Message::Assistant(AssistantMessage::default()))
+                .unwrap();
+        }
+        session
+    }
+
+    /// Scrolling up reads a screenful of pieces at most: a piece per answer would read the file hundreds of times.
+    #[test]
+    fn a_piece_of_short_entries_is_the_256_before_the_end_back_to_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = chat(dir.path(), 300, 10).older_entries(600);
+        assert!(!older.is_empty());
+        let (start, entries) = older.read_before(600);
+        assert_eq!((start, entries.count()), (343, 257), "344 is a prompt, so one more");
+        assert_eq!(older.read_before(343).0, 87);
+        assert_eq!(older.read_before(87).0, 0, "the rest");
+    }
+
+    /// Large entries (tool output, images) end a piece at 2 MiB: one of 256 entries could take hundreds of megabytes.
+    #[test]
+    fn a_piece_of_large_entries_ends_at_two_mebibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = chat(dir.path(), 20, 300_000).older_entries(40);
+        let (start, entries) = older.read_before(40);
+        // Seven prompts (positions 38 down to 26) are 2.1 MB; the answer before the last of them is at 25.
+        assert_eq!((start, entries.count()), (25, 15));
+    }
+
+    #[test]
+    fn a_session_shown_from_its_start_has_nothing_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = chat(dir.path(), 2, 10).older_entries(0);
+        assert!(older.is_empty());
+        assert_eq!(older.read_before(5).0, 0);
+    }
 }

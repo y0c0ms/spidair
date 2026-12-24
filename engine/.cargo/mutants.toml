@@ -65,9 +65,6 @@ exclude_re = [
     'turn\.rs:\d+:\d+: replace next_turn_messages -> Option<Vec<Message>> with Some\(vec!\[\]\)',  # 1
     # Env::process: Env::default() is the same value (fixed: None reads the process environment), so `-> Default::default()` is the same lookup.
     'lib\.rs:.*replace Env::process -> Self with Default::default\(\)',  # 1
-    # Checkpoints::prune: `len - KEEP_TURNS` as `len / KEEP_TURNS`: prune runs after every finish_turn, so at most KEEP_TURNS + 1
-    # turns are listed when it runs, and both forms drop exactly one.
-    'store\.rs:.*replace - with / in Checkpoints::prune',  # 1
     # Session::flush_pending: `on_disk || pending.is_empty()` as `&&`. flush clears pending when it sets on_disk, and a session
     # that is not on disk always holds its header in pending, so the two forms agree on every reachable state.
     'session\.rs:\d+:\d+: replace \|\| with && in Session::flush_pending',  # 1
@@ -82,4 +79,48 @@ exclude_re = [
     # wait_exit: `if !stopping { tree.release() }` as `if stopping { tree.release() }`. On unix ProcessTree is a unit struct and
     # release is a no-op, so the two forms do the same thing here; the Windows job-object effect is not built by this run.
     'conn\.rs:\d+:\d+: delete ! in wait_exit',  # 1
+    # check_opens_with_tail: the comparison only decides whether the cut first line of the tail is parsed, and what a line parses to
+    # is thrown away (the check is that the lines can be read).
+    'session\.rs:.*replace > with (==|<|>=) in check_opens_with_tail',  # 3
+    # auth.rs run: `elapsed > limit` and `>=` differ only when a command takes exactly its limit to the nanosecond.
+    'auth\.rs:.*replace > with >= in run',  # 1
+    # external_model: Model::default() has the same empty base_url.
+    'external\.rs:.*delete field base_url from struct Model expression in external_model',  # 1
+    # select_fuzzy: with `==` the list is always filtered by usable providers. That is another list only when all matches are of one
+    # provider: the filter then keeps all of them or none, and none falls back to all.
+    'resolve\.rs:.*replace != with == in select_fuzzy',  # 1
+    # split_reference: reached only for a model that the catalogue does not list, and model_rejection has refused that spawn before.
+    'tool\.rs:.*replace split_reference -> ',  # 4
+    # plan: the forms differ when a spawn names no model, or both. The first is refused by the shape check, the second just above.
+    'tool\.rs:.*replace && with \|\| in SubagentTool::plan',  # 1
+    # contact_supervisor: with an amount the same reasons reach a later arm with the same text.
+    'tool\.rs:\d+:68: replace match guard a\.amount\.is_none\(\) with (true|false) in <impl Tool for ContactSupervisorTool>::execute',  # 2
+    # Runner::with_timeout: a dead weak reference that stays in LIVE is skipped by every reader (upgrade fails).
+    'runner\.rs:.*replace > with >= in Runner::with_timeout',  # 1
+    # Runner::working: a run holds a slot only while its segment is open (both change under the `live` lock).
+    'runner\.rs:.*replace match guard run\.segment\.borrow\(\)\.is_none\(\) with true in Runner::working',  # 1
+    # release: ProcessTree::release does nothing on unix; the Windows job object is not built by these runs.
+    'child\.rs:.*replace release with \(\)',  # 1
+    # Settings::from_json: "flat" is the default mode, which the last arm gives.
+    'settings\.rs:.*delete match arm Some\("flat"\) in Settings::from_json',  # 1
+    # format_table: the width of the last column only pads its cell, and the row's end is trimmed.
+    'swarm_status\.rs:.*replace \+ with \* in format_table',  # 1
+    # worktree create: joining an empty relative path gives the same folder (with a slash at its end).
+    'worktree\.rs:.*replace match guard !rel\.as_os_str\(\)\.is_empty\(\) with true in create',  # 1
+    # fingerprint: the hashed header line loses only its newline, always the same byte, so the same sessions count as replaced.
+    'index\.rs:\d+:79: replace \+ with \* in fingerprint',  # 1
+    # varint: `v << 7` has its low seven bits clear and `b & 0x7f` has only those, so XOR equals OR.
+    'index\.rs:.*replace \| with \^ in Reader<.a>::varint',  # 1
+    # Doc::push: with no room left the other form appends newlines only, which add no word and which the excerpt collapses.
+    'index\.rs:\d+:17: replace > with >= in Doc::push',  # 1
+    # summary: at exactly the limit each budget is what its section uses already; capping again keeps everything.
+    'merge\.rs:.*replace > with >= in summary',  # 1
+    # request_settings: `value << 8` has its low eight bits clear and the other side is one byte, so XOR equals OR.
+    'provider/src/lib\.rs:.*replace \| with \^ in request_settings',  # 1
+    # wait_exit and live: the forms differ for a crash whose age is the limit to the nanosecond.
+    'conn\.rs:.*replace < with <= in wait_exit',  # 1
+    'external/provider\.rs:.*replace < with <= in ExternalProvider::live',  # 1
+    # status_from_name: no section is written as `queued`. The arm only decides whether a report's own line `## queued <time>` gets a
+    # backslash, which the reader takes off again.
+    'tree\.rs:.*delete match arm "queued" in status_from_name',  # 1
 ]

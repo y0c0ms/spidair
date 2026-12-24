@@ -295,6 +295,7 @@ fn seconds(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::own_process::is_own_process;
 
     const SHARE: &str = "the folder /mnt/share";
     const NONE: [&str; 0] = [];
@@ -390,5 +391,121 @@ mod tests {
         assert_eq!(answer, None);
         assert!(asked.elapsed() < SLOW, "it did not wait for the answer");
         assert_eq!(within(SLOW, "a folder", || 7), Some(7));
+    }
+
+    /// A step of this process that began `secs` ago.
+    fn step_since(secs: u64, what: &str) -> Step {
+        let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        Step(steps().begin(what.into(), true, since))
+    }
+
+    #[test]
+    fn the_step_waited_for_is_the_newest_one_that_is_not_over() {
+        const NAME: &str = "startup_steps::tests::the_step_waited_for_is_the_newest_one_that_is_not_over";
+        if !is_own_process(NAME, &[]) {
+            return;
+        }
+        let shown = || waited_for().map(|(what, _)| what);
+        assert_eq!(shown(), None);
+        let home = waiting("the home folder");
+        let _pin = behind("the pin /mnt/pin");
+        let git = step_since(7, "git --version");
+        let (what, waited) = waited_for().unwrap();
+        assert_eq!(what, "git --version");
+        assert!(waited >= Duration::from_secs(7), "{waited:?}");
+        drop(git);
+        assert_eq!(shown().as_deref(), Some("the home folder"));
+        drop(home);
+        assert_eq!(shown(), None, "the start does not wait for the one behind the screen");
+    }
+
+    #[test]
+    fn the_watchdog_reports_a_slow_step_and_its_end_and_stops_once_the_start_is_over() {
+        const NAME: &str =
+            "startup_steps::tests::the_watchdog_reports_a_slow_step_and_its_end_and_stops_once_the_start_is_over";
+        const PATIENCE: Duration = Duration::from_secs(20);
+        if !is_own_process(NAME, &[]) {
+            return;
+        }
+        let step = step_since(6, SHARE);
+        let (tx, lines) = channel();
+        watch_slow(move |line| {
+            tx.send(line.to_owned()).ok();
+        });
+        let slow = lines.recv_timeout(PATIENCE).unwrap();
+        assert!(slow.contains("waiting for the folder /mnt/share"), "{slow}");
+        drop(step);
+        let over = lines.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            over.starts_with("start: the folder /mnt/share answered after"),
+            "{over}"
+        );
+        started();
+        // The watchdog holds the sender: its end closes the channel.
+        assert_eq!(
+            lines.recv_timeout(PATIENCE),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn the_watchdog_is_silent_while_the_user_is_asked_and_counts_from_the_answer() {
+        const NAME: &str =
+            "startup_steps::tests::the_watchdog_is_silent_while_the_user_is_asked_and_counts_from_the_answer";
+        if !is_own_process(NAME, &[]) {
+            return;
+        }
+        let _step = step_since(6, SHARE);
+        let lines_in = |secs: u64| steps().look(after(Instant::now(), secs)).0;
+        let question = asking();
+        assert_eq!(lines_in(0), NONE);
+        drop(question);
+        assert_eq!(lines_in(0), NONE, "the time of the question is the user's");
+        assert_eq!(lines_in(6).len(), 1);
+    }
+
+    #[test]
+    fn a_marked_step_names_the_part_of_the_start_that_is_slow() {
+        const NAME: &str = "startup_steps::tests::a_marked_step_names_the_part_of_the_start_that_is_slow";
+        if !is_own_process(NAME, &[]) {
+            return;
+        }
+        crate::startup_mark("boot");
+        crate::startup_mark("wiring");
+        let lines = steps().look(after(Instant::now(), 6)).0;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("since \"wiring\""), "{lines:?}");
+    }
+
+    #[test]
+    fn the_log_says_what_the_start_goes_on_without() {
+        const NAME: &str = "startup_steps::tests::the_log_says_what_the_start_goes_on_without";
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if !is_own_process(NAME, &[]) {
+            return;
+        }
+        crate::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        assert_eq!(within(SLOW, "a folder", || 7), Some(7));
+        let (_hold, held) = channel::<()>();
+        assert_eq!(within(Duration::from_millis(50), SHARE, move || held.recv().ok()), None);
+        assert_eq!(
+            *LINES.lock().unwrap(),
+            ["start: no answer from the folder /mnt/share within 0.1 s; going on without it"]
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_step_that_was_given_up_is_not_an_answer() {
+        let (mut steps, t0) = (Steps::new(), Instant::now());
+        let share = steps.begin(SHARE.into(), true, t0);
+        let home = steps.begin("the home folder".into(), true, t0);
+        assert_eq!(steps.look(after(t0, 5)).0.len(), 2);
+        steps.give_up(share);
+        steps.end(share, after(t0, 6));
+        steps.end(home, after(t0, 6));
+        assert_eq!(
+            steps.look(after(t0, 6)).0,
+            ["start: the home folder answered after 6 s"]
+        );
     }
 }

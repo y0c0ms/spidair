@@ -1666,8 +1666,6 @@ async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppC
             continue;
         }
         if let Some(text) = operator_text(&command) {
-            // Voice mode reads aloud only what answers spoken words.
-            controls.voice.typed(text);
             controls.ext.emit(
                 &controls.agent,
                 EventName::Input,

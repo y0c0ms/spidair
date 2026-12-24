@@ -165,11 +165,7 @@ pub(crate) fn fork(
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Message(m) => match &m.message {
-                    // Without the voice note: it is no part of what is forked from.
-                    Message::User(u) => Some((
-                        m.parent_id.clone(),
-                        spidair_types::without_voice_note(&u.content.text()).to_owned(),
-                    )),
+                    Message::User(u) => Some((m.parent_id.clone(), u.content.text())),
                     _ => None,
                 },
                 _ => None,

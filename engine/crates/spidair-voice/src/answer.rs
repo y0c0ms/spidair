@@ -304,118 +304,137 @@ pub fn route_outside_question(utterance: &str) -> Route {
     }
 }
 
-/// What is said when the length cut leaves part of a reply unread.
-pub const REST_ON_SCREEN: &str = "The rest is on screen.";
-/// A label that earlier builds asked the model to write; a resumed conversation may still hold the habit, and the label
-/// is not read out.
-const OLD_LABEL: &str = "SPOKEN:";
+/// Words without a marker after which the first two sentences are spoken (VM-33).
+pub const MISSING_MARKER_WORDS: usize = 40;
+/// Characters without a marker after which the first two sentences are spoken (VM-33).
+pub const MISSING_MARKER_CHARS: usize = 400;
+/// Sentences spoken for an answer without the marker (F10).
+const FALLBACK_SENTENCES: usize = 2;
+/// The marker that starts the spoken block.
+const MARKER: &str = "SPOKEN:";
+/// The line (or the first occurrence) that ends the spoken block.
+const RULE: &str = "---";
 
-/// Streams an assistant message and returns what to speak of it as it completes (operator, 2026-12-22: the model keeps no
-/// format, the engine turns the reply into speech): the reply through the speech text pass, sentence by sentence, under
-/// the length cut. The first sentence's first clause is spoken as soon as it is written, for a shorter wait.
 #[derive(Debug, Default)]
-pub struct ReplyParser {
-    raw: String,
-    /// Sentences handled.
-    emitted: usize,
-    /// The words of the first sentence's first clause, when it was spoken ahead of the sentence.
-    head: usize,
-    cutter: Cutter,
-    done: bool,
+enum Mode {
+    /// No marker yet.
+    #[default]
+    Seeking,
+    /// Inside the block, which starts at this byte of the raw answer.
+    Block { start: usize },
+    /// No marker after 40 words or 400 characters: the first two sentences.
+    Fallback,
+    /// The rest of the answer is not spoken.
+    Done,
 }
 
-impl ReplyParser {
-    /// A parser for a new message.
+/// Streams an answer and returns the sentences to speak as they complete.
+#[derive(Debug, Default)]
+pub struct SpokenParser {
+    raw: String,
+    mode: Mode,
+    emitted: usize,
+    cutter: Cutter,
+}
+
+impl SpokenParser {
+    /// A parser for a new answer.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Feeds one streamed text part; returns what is newly ready to speak.
+    /// Feeds one streamed text part; returns the newly complete sentences to speak.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         self.raw.push_str(delta);
         self.step(false)
     }
 
-    /// The end of the message: a trailing sentence is spoken.
+    /// The end of the answer: the block ends, and a trailing sentence is spoken.
     pub fn finish(&mut self) -> Vec<String> {
         self.step(true)
     }
 
-    /// The whole message as it arrived (shown on screen whatever is spoken, VM-42).
+    /// The whole answer as it arrived (shown on screen whatever is spoken, VM-42).
     #[must_use]
     pub fn full_answer(&self) -> &str {
         &self.raw
     }
 
     fn step(&mut self, ended: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.done {
-            return out;
-        }
-        let Some(body) = unlabelled(&self.raw, ended) else {
-            return out;
-        };
-        let sentences = speech::sentences(&speech::pass(settled(body, ended)));
-        let complete = complete_count(&sentences, ended);
-        for (index, sentence) in sentences.iter().enumerate().take(complete).skip(self.emitted) {
-            if !self.sentence(index, sentence, &mut out) {
-                out.push(REST_ON_SCREEN.to_owned());
-                self.done = true;
-                return out;
+        if matches!(self.mode, Mode::Seeking) {
+            match self.raw.find(MARKER) {
+                // A marker after the limit is a missing marker: a stream falls back before it arrives (VM-33).
+                Some(at) if over_limit(self.raw.get(..at).unwrap_or_default()) => self.mode = Mode::Fallback,
+                Some(at) => {
+                    self.mode = Mode::Block {
+                        start: at + MARKER.len(),
+                    }
+                }
+                None if ended || over_limit(without_partial_marker(&self.raw)) => self.mode = Mode::Fallback,
+                None => return Vec::new(),
             }
         }
-        self.emitted = self.emitted.max(complete);
-        if !ended && self.emitted == 0 && self.head == 0 {
-            self.first_clause(sentences.first().map_or("", String::as_str), &mut out);
+        match self.mode {
+            Mode::Block { start } => self.block(start, ended),
+            Mode::Fallback => self.fallback(ended),
+            Mode::Seeking | Mode::Done => Vec::new(),
         }
-        self.done = ended;
+    }
+
+    fn block(&mut self, start: usize, ended: bool) -> Vec<String> {
+        let rest = self.raw.get(start..).unwrap_or("");
+        let end = [rest.find(RULE), rest.find("\n\n")].into_iter().flatten().min();
+        let closed = end.is_some() || ended;
+        let body = end.map_or(rest, |e| rest.get(..e).unwrap_or(rest));
+        let sentences = speech::sentences(&speech::pass(settled(body, closed)));
+        let complete = complete_count(&sentences, closed);
+        let mut out = Vec::new();
+        for sentence in sentences.iter().take(complete).skip(self.emitted) {
+            let Some(kept) = self.cutter.fit(sentence) else {
+                self.mode = Mode::Done;
+                return out;
+            };
+            out.push(kept);
+        }
+        self.emitted = self.emitted.max(complete);
+        if end.is_some() || ended {
+            self.mode = Mode::Done;
+        }
         out
     }
 
-    /// Speaks one complete sentence (what of it was not spoken ahead); false when the length cut ends the speech here.
-    fn sentence(&mut self, index: usize, sentence: &str, out: &mut Vec<String>) -> bool {
-        if index == 0 && self.head > 0 {
-            let rest: Vec<&str> = sentence.split_whitespace().skip(self.head).collect();
-            let rest = rest.join(" ");
-            if rest.is_empty() {
-                return true;
+    fn fallback(&mut self, ended: bool) -> Vec<String> {
+        let sentences = speech::sentences(&speech::pass(settled(&self.raw, ended)));
+        let complete = complete_count(&sentences, ended);
+        let take = complete.min(FALLBACK_SENTENCES);
+        let mut out = Vec::new();
+        for sentence in sentences.iter().take(take).skip(self.emitted) {
+            match self.cutter.fit(sentence) {
+                Some(kept) => out.push(kept),
+                None => break,
             }
-            let fits = self.cutter.more(&rest);
-            if fits {
-                out.push(rest);
-            }
-            return fits;
         }
-        let Some(kept) = self.cutter.fit(sentence) else {
-            return false;
-        };
-        if index == 0 {
-            out.extend(speech::first_chunks(&kept));
-        } else {
-            out.push(kept);
+        self.emitted = self.emitted.max(take);
+        if self.emitted >= FALLBACK_SENTENCES || ended {
+            self.mode = Mode::Done;
         }
-        true
-    }
-
-    /// The first clause of the first sentence, while the sentence is still being written.
-    fn first_clause(&mut self, sentence: &str, out: &mut Vec<String>) {
-        if let [head, _] = speech::first_chunks(sentence).as_slice()
-            && let Some(kept) = self.cutter.fit(head)
-        {
-            self.head = kept.split_whitespace().count();
-            out.push(kept);
-        }
+        out
     }
 }
 
-/// The message without [`OLD_LABEL`] at its start; `None` while the start of a stream may still become the label.
-fn unlabelled(raw: &str, ended: bool) -> Option<&str> {
-    let text = raw.trim_start();
-    if let Some(rest) = text.strip_prefix(OLD_LABEL) {
-        return Some(rest);
-    }
-    (ended || !OLD_LABEL.starts_with(text)).then_some(text)
+/// The raw text without a trailing part of the marker: "SP" may still become the marker, so it is not counted as a word
+/// yet (a single push counts the words before the marker only, so a stream must not count them either).
+fn without_partial_marker(raw: &str) -> &str {
+    let partial = (1..MARKER.len())
+        .rev()
+        .find(|&k| raw.ends_with(MARKER.get(..k).unwrap_or_default()))
+        .unwrap_or(0);
+    raw.get(..raw.len() - partial).unwrap_or(raw)
+}
+
+fn over_limit(raw: &str) -> bool {
+    raw.split_whitespace().count() >= MISSING_MARKER_WORDS || raw.chars().count() >= MISSING_MARKER_CHARS
 }
 
 /// The part of a streamed text whose sentences are final. A closed text is final whole. An open text is final up to its
@@ -465,21 +484,11 @@ fn stable_len(text: &str) -> usize {
     } else {
         whole_tokens
     };
-    // Cut before what a later delta can still change, then back to a space (a construct can sit inside a word, as in
-    // `0.2!a.b(`, and the word is read as one). Going back can land inside another construct, so it is looked at again;
-    // every round cuts further back.
-    loop {
-        let (chars, offsets) = masked(text.get(..open).unwrap_or(""));
-        let Some(at) = first_open(&chars) else {
-            return open;
-        };
-        let before = text.get(..offsets.get(at).copied().unwrap_or(0)).unwrap_or("");
-        open = before
-            .char_indices()
-            .rev()
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(0, |(at, c)| at + c.len_utf8());
+    let (chars, offsets) = masked(text.get(..whole_tokens).unwrap_or(""));
+    if let Some(at) = first_open(&chars) {
+        open = open.min(offsets.get(at).copied().unwrap_or(0));
     }
+    open
 }
 
 /// The characters of a text as the speech pass sees them before its inline rules, with the byte offset of each: the

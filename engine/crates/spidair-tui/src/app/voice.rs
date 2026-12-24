@@ -16,7 +16,7 @@ use crate::voice::Speed;
 use crate::voice::VoiceCommand;
 use crate::voice::controls::{Controls, Hit, SpeedSetter};
 use crate::voice::keys::{self, Focus, VoiceKey};
-use crate::voice::render::{self, BUTTON_WIDTH, NOTICE_ROWS};
+use crate::voice::render::{self, BUTTON_WIDTH, NOTICE_ROWS, PANEL_ROWS};
 use crate::voice::strip::{SpeechEvent, VoiceStrip};
 
 /// The panel's state inside the app.
@@ -68,17 +68,11 @@ impl App {
         self.dirty = true;
     }
 
-    /// The rows the panel takes above the prompt on a `width` by `height` screen: the status line and the box (as tall
-    /// as its text) while voice is on, the status line alone when voice is off and a notice shows, else none.
-    pub(super) fn voice_height(&self, width: u16, height: u16) -> u16 {
+    /// The rows the panel takes above the prompt: the status line and the box while voice is on, the status line alone
+    /// when voice is off and a notice shows, else none.
+    pub(super) fn voice_height(&self) -> u16 {
         if self.voice.strip.is_on() {
-            let view = render::View {
-                strip: &self.voice.strip,
-                controls: &self.voice.controls,
-                glyphs: render::PanelGlyphs::of(self.glyph_tier),
-                now: self.draw_clock.unwrap_or_else(Instant::now),
-            };
-            render::panel_rows(view, &self.theme, width, height)
+            PANEL_ROWS
         } else if self.voice.strip.has_notice() {
             NOTICE_ROWS
         } else {
@@ -493,11 +487,11 @@ mod tests {
         for row in VOICE_ROWS {
             assert!(!screen.contains(row), "{row} is gone with voice off");
         }
-        assert_eq!(app.voice_height(100, 30), 1, "the notice takes one line, not the panel");
+        assert_eq!(app.voice_height(), 1, "the notice takes one line, not the panel");
         // The next key clears the notice: nothing of voice is left.
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), t0);
         assert!(!app.voice().has_notice(), "the notice clears on the next key");
-        assert_eq!(app.voice_height(100, 30), 0, "voice off with no notice: no rows");
+        assert_eq!(app.voice_height(), 0, "voice off with no notice: no rows");
     }
 
     #[test]
@@ -528,7 +522,7 @@ mod tests {
         for row in VOICE_ROWS {
             assert!(!off.contains(row), "{row} is gone after off");
         }
-        assert_eq!(app.voice_height(100, 30), 0, "no panel rows with voice off");
+        assert_eq!(app.voice_height(), 0, "no panel rows with voice off");
         let glyphs = render::PanelGlyphs::of(app.glyph_tier);
         assert!(
             !off.contains(glyphs.round_on),

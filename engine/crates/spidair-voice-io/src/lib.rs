@@ -20,8 +20,6 @@ mod dsp;
 mod echo_path;
 mod gen_queue;
 mod live;
-mod route;
 mod silero;
-mod speak_queue;
 mod vad;
 mod wav;

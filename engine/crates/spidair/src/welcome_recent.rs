@@ -470,8 +470,7 @@ fn message_text(v: &Value) -> Option<String> {
             .join(" "),
         _ => return None,
     };
-    let shown = spidair_types::without_voice_note(&raw);
-    Some(shown.split_whitespace().collect::<Vec<_>>().join(" "))
+    Some(raw.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// A todo mark: the clear entry, or a `todo` tool result (`toolResult` role, with or without a list).

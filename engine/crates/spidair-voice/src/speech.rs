@@ -4,10 +4,10 @@
 //! spoken forms, and what is left is plain letters and sentence marks. The output has no shape that the speech gate
 //! of docs/VOICE.md rejects (the fuzz test checks it).
 
-/// Most sentences spoken for one answer (rule 9). Six since the whole reply is what is spoken (2026-12-22).
-pub const MAX_SENTENCES: usize = 6;
+/// Most sentences spoken for one answer (rule 9).
+pub const MAX_SENTENCES: usize = 3;
 /// Most characters spoken for one answer, sentence marks and spaces included (rule 9).
-pub const MAX_CHARS: usize = 600;
+pub const MAX_CHARS: usize = 400;
 
 const FENCE_TEXT: &str = "see the code on screen.";
 const TABLE_TEXT: &str = "a table, see the screen.";
@@ -164,7 +164,7 @@ fn below_hundred(n: u64) -> String {
     }
 }
 
-/// The cut (rule 9): at most [`MAX_SENTENCES`] sentences and [`MAX_CHARS`] characters, cut only on a sentence boundary.
+/// The cut (rule 9): at most three sentences and 400 characters, cut only on a sentence boundary.
 #[derive(Debug, Default)]
 pub struct Cutter {
     count: usize,
@@ -176,16 +176,6 @@ impl Cutter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// The rest of a sentence whose start was accepted already: counted as characters, not as a sentence.
-    pub fn more(&mut self, rest: &str) -> bool {
-        let len = rest.chars().count() + 1;
-        let fits = self.chars + len <= MAX_CHARS;
-        if fits {
-            self.chars += len;
-        }
-        fits
     }
 
     /// Accepts the next sentence if it fits; a refused sentence ends the spoken text.
@@ -288,21 +278,9 @@ fn block_lines(text: &str) -> String {
             continue;
         }
         table = false;
-        out.push(as_sentence(line));
+        out.push(strip_list_marker(line).to_owned());
     }
     out.join("\n")
-}
-
-/// A list item or a heading is read as a sentence of its own: it gets a full stop when it has no mark.
-fn as_sentence(line: &str) -> String {
-    let heading = line.trim_start().starts_with('#');
-    let text = strip_list_marker(line);
-    let listed = heading || text.len() < line.trim_start().len();
-    let mut out = text.trim_end().to_owned();
-    if listed && out.chars().last().is_some_and(char::is_alphanumeric) {
-        out.push('.');
-    }
-    out
 }
 
 fn strip_list_marker(line: &str) -> &str {

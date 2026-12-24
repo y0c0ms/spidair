@@ -5,4 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0c6e2ab6ab60e864bec2079a59cc7dd320adf1b017825d2c5d8a8b1a7910fe77 # shrinks to events = [VoiceOn, UtteranceEnd { id: 0, text: "a" }, UtteranceEnd { id: 0, text: "a" }, ToolEnd, VoiceOff]
-cc 45140ff020579a0ab3f28f3f50473b90473ecd46d342aa75697c98d850823962 # shrinks to pieces = ["---", "[docs", "SPOKEN:", ".", "SPOKEN:", "1. ", "SPOKEN:", "SPOKEN:", "[a. b](https://x.io)", "[a. b](https://x.io)", "SPOKEN:", "`x. y`", "SPOKEN:", "SPOKEN:"], cuts = [172]

@@ -92,4 +92,17 @@ mod tests {
         let path = std::env::join_paths(["/a", "/b"]).unwrap();
         assert_eq!(path_dirs_of(&path), [PathBuf::from("/a"), PathBuf::from("/b")]);
     }
+
+    #[test]
+    fn the_folders_of_the_process_are_those_of_its_path_in_order() {
+        const NAME: &str = "path_dirs::tests::the_folders_of_the_process_are_those_of_its_path_in_order";
+        let folders = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([folders.path(), &std::env::temp_dir()]).unwrap();
+        if crate::own_process::is_own_process(NAME, &[("PATH", &path), ("EXPECTED_PATH", &path)]) {
+            let expected = std::env::var_os("EXPECTED_PATH").unwrap();
+            let expected: Vec<PathBuf> = std::env::split_paths(&expected).collect();
+            assert_eq!(expected.len(), 2);
+            assert_eq!(path_dirs(), expected);
+        }
+    }
 }
