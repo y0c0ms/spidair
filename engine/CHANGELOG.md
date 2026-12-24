@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- tests: the Windows test of typing across a restart no longer fails by chance (engine/restart-keys-flake)
 - tests: a mutation run of one shard no longer runs twice (engine/mutation-one-shard)
 - tests: the weekly mutation run is red only for a real drop, a lost shard or an exclusion that no longer fits, and can check only the lines a branch changes (engine/mutation-red-runs)
 - sessions: a background job that ends while you open another session no longer starts a turn there, and a `/loop` is paused instead of going on in it; a Todo answer, an away reminder or a prompt that arrives as a run or a compaction ends is answered at once instead of waiting for your next prompt; subagents: a revived run cannot get two children, and two calls cannot share one rest of the budget (engine/shuttle-spidair)

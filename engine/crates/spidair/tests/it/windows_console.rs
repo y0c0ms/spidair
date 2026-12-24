@@ -717,14 +717,18 @@ fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
     // Typed on at once: the restart is preflighted before the hand-over, so these keys reach the old prompt first. Not in
     // the Enter's burst, which would make them one paste with the command in it.
     thread::sleep(RESTART_TYPE_DELAY);
-    let typed: String = (0..200)
+    // Its end occurs once: the Enter waits for it on the screen. The end of a repeated alphabet is there from the first
+    // cycle on, so the Enter came in one read with the last keys and was a newline of a paste (CI run 51541665858).
+    let end = "0123456789";
+    let typed: String = (0..190)
         .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .chain(end.chars())
         .collect();
     engine.console.type_keys(&typed, FAST_KEY_GAP).unwrap();
     wait_until("the new engine's restart entry", &engine, || {
         holds_entry(&session_files_text(&agent), "engine_restart")
     });
-    submit(&engine, &typed[typed.len() - 10..]);
+    submit(&engine, end);
     wait_until("the new engine's answer", &engine, || {
         answered(&agent, "draft after answer")
     });
