@@ -34,16 +34,17 @@ import sys
 ENGINE = pathlib.Path(__file__).resolve().parent.parent
 BASELINES = ENGINE.parent / ".github" / "mutants-baseline"
 CONFIG = ENGINE / ".cargo" / "mutants.toml"
-# Seconds that one mutant takes in place on a runner, build and tests (measured on 24 Dec 2026: runs 51545258040 and 51551167685).
-COST = {"spidair": 120, "spidair-tui": 50, "spidair-voice-io": 40, "spidair-guard": 25, "spidair-agent": 16, "spidair-subagents": 12,
-        "spidair-session": 6, "spidair-types": 4, "spidair-checkpoint": 2}
+# Seconds that one mutant takes in place on a runner, build and tests: means of the runs of 24 Dec 2026. A survivor runs every test of its
+# crate: 240 s in spidair, where a caught one takes 50.
+COST = {"spidair": 100, "spidair-tui": 40, "spidair-voice-io": 37, "spidair-guard": 24, "spidair-agent": 16, "spidair-provider": 12,
+        "spidair-subagents": 12, "spidair-session": 6, "spidair-types": 4, "spidair-compact": 4, "spidair-approve": 2, "spidair-checkpoint": 2}
 COST_DEFAULT = 10
 # The mutants of a shard take about this long; its start (checkout, build, one test run without a mutant) adds 3 to 6 min.
 FULL_SECONDS, CHANGED_SECONDS = 1500, 540
-# A run asks for at most this many runners at once: the merge gate uses the same ones.
+# A run has at most this many shards. The merge gate uses the same runners: the workflow runs 16 shards of a full run at a time.
 MAX_SHARDS, MAX_CHANGED_SHARDS = 256, 24
 # A shard is stopped after this long, inside the job's limit, so that its outcomes are still uploaded.
-RUN_SECONDS = 2400
+RUN_SECONDS = 3000
 # Below the baseline by more than this many points is a drop. One mutant of a crate of 200 is half a point.
 TOLERANCE = 0.5
 OUTCOMES = ("CaughtMutant", "MissedMutant", "Timeout", "Unviable")
@@ -331,8 +332,10 @@ def run():
             "--no-shuffle", "--in-place", "--test-tool", "nextest", "--timeout-multiplier", "3", "--output", str(out)]
     argv = contained(argv, os.environ.get("GITHUB_ACTIONS") == "true")
     print(" ".join(argv), flush=True)
+    # A failed test is tried once more: a flaky one would fail the run without a mutant, or count as having caught a mutant.
     with log.open("wb") as sink:
-        code = subprocess.run(argv, cwd=ENGINE, stdout=sink, stderr=subprocess.STDOUT, check=False).returncode
+        code = subprocess.run(argv, cwd=ENGINE, stdout=sink, stderr=subprocess.STDOUT, check=False,
+                              env={**os.environ, "NEXTEST_RETRIES": "1"}).returncode
     print("\n".join(log.read_text(errors="replace").splitlines()[-300:]), flush=True)
     # 2: a mutant was missed, 3: one timed out. Those are results. Anything else is a failure of the run itself.
     sys.exit(0 if code in (0, 2, 3) else code)

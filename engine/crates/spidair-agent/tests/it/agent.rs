@@ -9,7 +9,8 @@ use common::{
 };
 use serde_json::json;
 use spidair_agent::{
-    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered, job_tool,
+    Agent, AgentConfig, ContextHook, JOB_RESULT_TYPE, JOB_TOOL_NAME, JobStatus, deliver_recovered,
+    deliver_recovered_later, job_tool,
 };
 use spidair_types::{
     AgentEvent, BoxFuture, CancelToken, CustomMessage, Error, Job, JobProgress, Message, Result, StopReason,
@@ -354,6 +355,19 @@ async fn a_recovered_job_result_is_sent_once_and_its_job_is_told() {
     assert_eq!(sent.matches("the report").count(), 1, "{sent}");
     assert_eq!(*told.lock().unwrap(), ["run-old"]);
     assert_eq!(roles(&agent.messages()), ["custom", "assistant"]);
+}
+
+/// The operator said "not now" to the cost of a run: the owed result costs none, and the model still gets it.
+#[tokio::test]
+async fn a_recovered_result_left_for_later_waits_for_the_next_prompt() {
+    let mock = Mock::new(Vec::new());
+    let agent = agent(&mock);
+    deliver_recovered_later(&agent, "run-old", "subagent", &ToolOutput::text("the report"));
+    assert!(agent.is_idle(), "no run of its own");
+    agent.prompt(user("go on")).await;
+    assert_eq!(mock.count(), 1);
+    let sent: String = mock.request(0).messages.iter().map(said).collect();
+    assert_eq!(sent.matches("the report").count(), 1, "{sent}");
 }
 
 #[tokio::test]

@@ -76,12 +76,12 @@ jobs:
       - name: allow user namespaces (the dead share of start_hang_pty)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # In place: each mutant is written into this checkout and taken back (tools/mutants.py says why).
-      # The step is bounded (45 min) so a shard that hangs on one mutant ends with the output it has: the upload and the
+      # The step is bounded (53 min, the run itself 50) so a shard that hangs on one mutant ends with the output it has: the upload and the
       # status below still run. A hang in a test whose child process keeps the output pipe open is the likely cause (the
       # provider shard 7/8 of run 48910042515 ran past 38 min with no outcomes.json and no log).
       - name: cargo mutants (one shard, nextest as the test tool)
         id: mutants
-        timeout-minutes: 45
+        timeout-minutes: 53
         working-directory: engine
         env:
           CRATE: ${{ inputs.crate }}

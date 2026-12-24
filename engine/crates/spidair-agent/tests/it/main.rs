@@ -17,6 +17,7 @@ mod lifecycle;
 mod overflow_retry;
 mod provider_overflow;
 mod queue;
+mod queue_log;
 mod refused_prompt;
 mod request_wait;
 mod settle;

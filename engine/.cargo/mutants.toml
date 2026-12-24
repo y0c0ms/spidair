@@ -160,4 +160,21 @@ exclude_re = [
     'read\.rs:\d+:19: replace < with <= in select_lines',  # 1
     # truncate_tail: the sum stays under the limit either way.
     'truncate\.rs:\d+:30: replace \+ with \* in truncate_tail',  # 1
+    # mend_surrogates: after a whole pair, 8 instead of 12 bytes on is still inside its second escape, whose digits hold no backslash.
+    'surrogates\.rs:\d+:103: replace \* with \+ in mend_surrogates',  # 1
+    # decode: the high nibble and the low one share no bit, so XOR equals OR.
+    'hex\.rs:.*replace \| with \^ in decode',  # 1
+    # holds_answers: a content is either the model's turn (both sides false) or its answers (both true); a result without its call
+    # became the user's text before.
+    'google/wire\.rs:.*replace && with \|\| in holds_answers',  # 1
+    # after_refusal: each of the four steps of the ladder is offered once in a run, so a fifth try never reaches the counter.
+    'heal\.rs:.*replace match guard healing\.retries < MAX_RETRIES with true in after_refusal',  # 1
+    'heal\.rs:.*replace < with <= in after_refusal',  # 1
+    'heal\.rs:.*replace \+= with \*= in after_refusal',  # 1
+    # claim: the folder was just made with mode 0700 and the engine names the file, so nothing but NotFound can come.
+    'broker\.rs:.*replace match guard e\.kind\(\) == ErrorKind::NotFound with true in unix::claim',  # 1
+    # Reply::error: Self::default() has the same false.
+    'broker_proto\.rs:.*delete field ok from struct Self expression in Reply::error',  # 1
+    # Host::model_sources: the default body is Vec::new().
+    'rpc/src/server\.rs:.*replace Host::model_sources -> Vec<String> with vec!\[\]',  # 1
 ]
