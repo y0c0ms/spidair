@@ -164,8 +164,9 @@ fn score(label: &str, query: &str) -> Option<(u8, usize)> {
 }
 
 impl Component for Select {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(u16::try_from(self.list_rows()).unwrap_or(u16::MAX))
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome
+            .height(u16::try_from(self.list_rows()).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {

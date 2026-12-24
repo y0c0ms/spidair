@@ -4859,6 +4859,7 @@ dependencies = [
  "serde_json",
  "shlex 1.3.0",
  "similar",
+ "spidair-guard",
  "spidair-types",
  "spidair-voice",
  "tempfile",
@@ -4997,6 +4998,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shlex 1.3.0",
+ "spidair-types",
  "tempfile",
  "toml",
 ]

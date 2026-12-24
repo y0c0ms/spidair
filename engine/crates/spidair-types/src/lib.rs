@@ -19,6 +19,7 @@ mod message;
 mod model;
 #[cfg(test)]
 mod own_process;
+pub mod path;
 mod path_dirs;
 mod provider;
 mod repair;

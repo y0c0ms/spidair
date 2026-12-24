@@ -183,6 +183,11 @@ impl Approver {
         (decide(state.mode, &risk, &key, &state.grants), false)
     }
 
+    /// Whether the call changes one of the agent's own files, which takes an answer of its own in every mode.
+    pub fn changes_agent_file(&self, tool: &str, args: &Value) -> bool {
+        self.judge(tool, args).1
+    }
+
     /// Checks a call: `Ok` to run it, `Err(message)` to refuse it (the model gets the message). An `ask` decision goes
     /// to `bridge`; without one it is refused. `AllowSession` stores the key where grants are consulted; a refusal is
     /// not stored.

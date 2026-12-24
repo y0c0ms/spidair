@@ -100,10 +100,11 @@ slow-timeout = { period = "60s", terminate-after = 30 }
 # session's first frame, its history, its todo list). They take 23-35 s on the Windows runner against the 60 s limit of the
 # default below, and in CI partition 1 (of `count:N/3`, so their neighbours in a partition move with the test count) they
 # went past 60 s. This is a timeout change, not a speed-up: the limit is 180 s (3 periods). It applies on every platform
-# (nextest's platform key is not checked on Linux, so it is not used); a hang still fails at 180 s.
+# (nextest's platform key is not checked on Linux, so it is not used). 2026-12-24: 79 s and 119 s on one runner, over 180 s on
+# the next (runs 51570613942 and 51590624162; the other tests took the same time, so its disk was slow): the limit is 300 s.
 [[profile.default.overrides]]
 filter = 'binary_id(spidair::it) & (test(/^night_sessions_truncate::/) | test(/^resume_load::/))'
-slow-timeout = { period = "60s", terminate-after = 3 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 1 }

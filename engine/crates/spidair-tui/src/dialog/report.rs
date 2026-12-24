@@ -57,8 +57,9 @@ impl Report {
 }
 
 impl Component for Report {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(u16::try_from(self.text_rows()).unwrap_or(u16::MAX))
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome
+            .height(u16::try_from(self.text_rows()).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn a_long_report_scrolls_a_page_at_a_time_within_its_lines() {
         let mut report = Report::new("Provider Usage", numbered(MAX_VISIBLE + 5));
-        assert_eq!(report.height(40), report.chrome.height(10));
+        assert_eq!(report.height(40), report.chrome.height(10, 40));
         let first = rendered(&mut report, 40, 16);
         assert!(first.iter().any(|r| r.contains("(1-10/15)")), "{first:?}");
         report.handle_key(key(KeyCode::PageDown));

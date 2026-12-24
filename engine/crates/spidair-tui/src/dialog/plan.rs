@@ -105,8 +105,8 @@ impl PlanChoice {
 }
 
 impl Component for PlanChoice {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(CHOICE_ROWS)
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome.height(CHOICE_ROWS, width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {

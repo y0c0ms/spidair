@@ -63,8 +63,9 @@ impl ApprovalDialog {
 }
 
 impl Component for ApprovalDialog {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(u16::try_from(self.labels.len()).unwrap_or(u16::MAX))
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome
+            .height(u16::try_from(self.labels.len()).unwrap_or(u16::MAX), width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -203,5 +204,44 @@ mod tests {
         let d = ApprovalDialog::new(&request());
         assert_eq!(d.chrome.title, "Allow bash?");
         assert_eq!(d.chrome.description.as_deref(), Some("rm x"));
+    }
+
+    /// The reasons of a dangerous command were cut at the edge of a narrow terminal.
+    #[test]
+    fn a_reason_is_read_to_its_end_at_a_narrow_width() {
+        let mut req = request();
+        req.detail = "git stash drop; rm -rf ~\nRule rm.recursive-force-root-or-home: rm -rf of the root or home directory is always blocked.".into();
+        let mut d = ApprovalDialog::new(&req);
+        let shown = |d: &mut ApprovalDialog, width: u16| {
+            let area = Rect::new(0, 0, width, d.height(width));
+            let mut buf = Buffer::empty(area);
+            d.render(area, &mut buf, &Theme::default());
+            let cells = buf.content().iter().map(ratatui::buffer::Cell::symbol);
+            cells
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let narrow = shown(&mut d, 44);
+        assert!(
+            narrow.contains("home directory is always blocked. Allow once")
+                || narrow.contains("always blocked. → Allow once"),
+            "{narrow}"
+        );
+        assert!(d.height(44) > d.height(130));
+        // Up to 14 rows of reasons are wrapped; a longer text (a diff) keeps one row per line, so the choices stay on the screen.
+        let line = |n: usize| format!("{} end{n}", "word ".repeat(9));
+        let detail = |lines: usize| (1..=lines).map(line).collect::<Vec<_>>().join("\n");
+        req.detail = detail(7);
+        let read = shown(&mut ApprovalDialog::new(&req), 44);
+        assert!(read.contains("end1 word") && read.contains("word end7"), "{read}");
+        req.detail = detail(8);
+        let mut cut = ApprovalDialog::new(&req);
+        assert!(!shown(&mut cut, 44).contains("end1"));
+        assert_eq!(cut.height(44), cut.height(130));
+        req.detail = "x".repeat(60).lines().cycle().take(20).collect::<Vec<_>>().join("\n");
+        let mut d = ApprovalDialog::new(&req);
+        assert_eq!(d.height(44), d.height(130));
     }
 }
