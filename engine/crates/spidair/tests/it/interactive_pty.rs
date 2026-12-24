@@ -180,6 +180,19 @@ impl Harness {
             ROWS,
         )
     }
+
+    /// `spidair` in a pty that nobody reads or answers but the caller, who can close it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_bare(&self) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
+        let home = self.root.path().join("home");
+        let dirs = Dirs {
+            home: &home,
+            agent: &self.agent,
+            cwd: &self.cwd,
+        };
+        start(&binary(), &dirs, &[], &[], COLS, ROWS)
+    }
+
     /// [`Harness::spawn_with`] in a `cols` by `rows` terminal.
     pub(crate) fn spawn_sized(&self, args: &[&str], extra: &[(&str, &str)], cols: u16, rows: u16) -> Term {
         let home = self.root.path().join("home");
@@ -219,6 +232,46 @@ pub(crate) fn spawn_program(
     cols: u16,
     rows: u16,
 ) -> Term {
+    let (child, master) = start(program, dirs, args, extra, cols, rows);
+    let screen = Arc::new(Mutex::new(vt100::Parser::new(
+        NonZeroU16::new(rows).unwrap(),
+        NonZeroU16::new(cols).unwrap(),
+        0,
+    )));
+    let input = Arc::new(Mutex::new(master.take_writer().unwrap()));
+    let output = master.try_clone_reader().unwrap();
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    // The answers to the app's queries go through their own writer: the pump keeps reading the output while a test's
+    // write blocks on a full input queue, which the app cannot drain while its output is backed up (a deadlock).
+    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let answer_input = Arc::clone(&input);
+    thread::spawn(move || {
+        for reply in answers_rx {
+            write_input(&answer_input, &reply);
+        }
+    });
+    let pump_screen = Arc::clone(&screen);
+    let pump_raw = Arc::clone(&raw);
+    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx));
+    Term {
+        child,
+        input,
+        master,
+        screen,
+        raw,
+        log: dirs.agent.join("spidair.log"),
+    }
+}
+
+/// The program in a new pty: the child, and the terminal's end of it.
+fn start(
+    program: &str,
+    dirs: &Dirs<'_>,
+    args: &[&str],
+    extra: &[(&str, &str)],
+    cols: u16,
+    rows: u16,
+) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
     let (home, agent, cwd) = (dirs.home, dirs.agent, dirs.cwd);
     let size = PtySize {
         rows,
@@ -270,34 +323,7 @@ pub(crate) fn spawn_program(
     }
     let child = pair.slave.spawn_command(cmd).unwrap();
     drop(pair.slave);
-    let screen = Arc::new(Mutex::new(vt100::Parser::new(
-        NonZeroU16::new(rows).unwrap(),
-        NonZeroU16::new(cols).unwrap(),
-        0,
-    )));
-    let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-    let output = pair.master.try_clone_reader().unwrap();
-    let raw = Arc::new(Mutex::new(Vec::new()));
-    // The answers to the app's queries go through their own writer: the pump keeps reading the output while a test's
-    // write blocks on a full input queue, which the app cannot drain while its output is backed up (a deadlock).
-    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let answer_input = Arc::clone(&input);
-    thread::spawn(move || {
-        for reply in answers_rx {
-            write_input(&answer_input, &reply);
-        }
-    });
-    let pump_screen = Arc::clone(&screen);
-    let pump_raw = Arc::clone(&raw);
-    thread::spawn(move || pump(output, &pump_screen, &pump_raw, &answers_tx));
-    Term {
-        child,
-        input,
-        master: pair.master,
-        screen,
-        raw,
-        log: agent.join("spidair.log"),
-    }
+    (child, pair.master)
 }
 
 /// The built `spidair` binary the pty tests run (nextest's copy, else cargo's).

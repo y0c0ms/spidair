@@ -4777,6 +4777,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "shuttle",
+ "signal-hook 0.4.6",
  "spidair-agent",
  "spidair-approve",
  "spidair-ask",

@@ -165,7 +165,7 @@ mod usage_tool;
 mod wiring;
 
 use std::ffi::OsString;
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -371,10 +371,6 @@ where
     code
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "the CLI's exit error, printed after the mode returned and the terminal is restored"
-)]
 fn run_engine<I, T>(
     args: I,
     extra: Vec<Box<dyn Extension>>,
@@ -447,10 +443,23 @@ where
         Err(e) => Err(e.into()),
     };
     match code {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) => leave(code),
         Err(e) => {
-            eprintln!("spidair: {e}");
-            ExitCode::FAILURE
+            // Not `eprintln!`: it panics when the terminal is gone.
+            writeln!(std::io::stderr(), "spidair: {e}").ok();
+            leave(1)
         }
     }
+}
+
+/// Ends the process at once. A return from `main` would first run the exit handlers of the C libraries while this engine's
+/// threads still work: one that opened a TLS connection then found the crypto library's locks gone, and the engine ended with
+/// SIGABRT instead of its code (core dump, 2026-12-24). A coverage build writes its counts in such a handler, so it keeps them.
+fn leave(code: u8) -> ExitCode {
+    std::io::stdout().flush().ok();
+    #[cfg(unix)]
+    if std::env::var_os("LLVM_PROFILE_FILE").is_none() {
+        signal_hook::low_level::exit(i32::from(code));
+    }
+    ExitCode::from(code)
 }
