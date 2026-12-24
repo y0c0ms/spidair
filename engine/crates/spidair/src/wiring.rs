@@ -134,6 +134,9 @@ pub(crate) struct Links {
     /// Shows the agent's notices on the screen (see `spidair_agent::AgentConfig::notify`); print, line and rpc modes give
     /// [`stderr_notifier`].
     pub(crate) notify: Option<spidair_agent::Notifier>,
+    /// MCP servers are still being asked for their tools: the `mcp` bundle keeps its place for them (see
+    /// `interactive::mcp_late`).
+    pub(crate) mcp_late: bool,
 }
 
 /// The budget line of a run that has spent `spent` against `run` (see [`BudgetLink::line`]).

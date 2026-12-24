@@ -199,6 +199,14 @@ pub const STANDARD_BUNDLES: &[StandardBundle] = &[
             "restart into the new build",
         ],
     },
+    // The engine's own navigation tool (VM-66, `open_view`): only the interactive TUI registers it, so a print or rpc
+    // process has no bundle to load. Loaded once with `enable_tools`, and its load is anchored to its turn.
+    StandardBundle {
+        id: "ui-navigation",
+        summary: "open or switch to a side view by name",
+        tools: &["open_view"],
+        triggers: &["open a view", "switch view", "side view"],
+    },
 ];
 
 /// The standard bundle `id`, or `None` when there is no such bundle.
@@ -316,15 +324,30 @@ mod tests {
                 "ask_user",
                 "vcc_recall",
                 "describe_image",
-                "restart_engine"
+                "restart_engine",
+                "ui-navigation"
             ]
         );
         assert_eq!(
             STANDARD_BUNDLES.len(),
-            8,
-            "five Node bundles and three engine ones (todo is core, as in Node)"
+            9,
+            "five Node bundles and four engine ones (todo is core, as in Node)"
         );
         assert!(standard_bundle("nope").is_none());
+    }
+
+    #[test]
+    fn vm66_ui_navigation_is_a_standard_lazy_bundle_with_open_view() {
+        // spec: VM-66 (the navigation tool is a lazy bundle loaded once); design 4.4 and V14
+        let bundle = standard_bundle("ui-navigation").expect("ui-navigation is a standard bundle");
+        assert_eq!(bundle.tools, ["open_view"]);
+        assert!(!is_core("open_view"), "the tool is dormant until the bundle loads");
+        assert!(
+            bundle
+                .triggers
+                .iter()
+                .any(|phrase| phrase_in("switch view to git", phrase))
+        );
     }
 
     #[test]

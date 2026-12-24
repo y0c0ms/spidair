@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, AgentEvents};
 use spidair_types::{
     AgentEvent, AssistantAccumulator, AssistantEvent, BoxFuture, CancelToken, Error, Job, Message, Model, Provider,
-    Result, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput,
+    RequestWait, Result, StopReason, StreamRequest, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -31,6 +31,8 @@ pub(crate) enum Reply {
     Fail(String),
     /// Closes the stream without `done`.
     Truncated,
+    /// Tells these waits, then plays the reply.
+    Waits(Vec<RequestWait>, Box<Reply>),
     /// Waits for the notify, then plays the reply.
     Gate(Arc<Notify>, Box<Reply>),
 }
@@ -102,6 +104,12 @@ fn play(reply: Reply, model: Model, cancel: CancelToken, tx: mpsc::Sender<Assist
         let (reason, error) = match reply {
             Reply::Gate(gate, inner) => {
                 gate.notified().await;
+                return play(*inner, model, cancel, tx).await;
+            }
+            Reply::Waits(waits, inner) => {
+                for wait in waits {
+                    let _ = tx.send(AssistantEvent::Waiting { wait }).await;
+                }
                 return play(*inner, model, cancel, tx).await;
             }
             Reply::Text(t) => {

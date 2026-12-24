@@ -82,6 +82,11 @@ impl Completion {
         };
     }
 
+    /// Closes the list until the text changes, as Esc does.
+    pub fn hide(&mut self) {
+        self.hidden = true;
+    }
+
     /// True while the list is shown.
     pub fn is_open(&self) -> bool {
         !self.hidden && !self.matches.is_empty()
@@ -169,7 +174,8 @@ impl Component for Completion {
                     token: self.token.clone(),
                 });
             }
-            KeyCode::Enter if plain => {
+            // Enter alone: Shift+Enter is the editor's newline, with the list open too.
+            KeyCode::Enter if key.modifiers.is_empty() => {
                 self.accept = Some(Accept::Submit {
                     name,
                     token: self.token.clone(),
@@ -397,6 +403,7 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
+                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -418,6 +425,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
+                "skills",
                 "tree",
                 "revert",
                 "compact",
@@ -449,6 +457,7 @@ mod tests {
                 "export",
                 "import",
                 "import-providers",
+                "mcp",
                 "share",
                 "bug",
                 "copy",
@@ -470,6 +479,7 @@ mod tests {
                 "update",
                 "new",
                 "resume",
+                "skills",
                 "tree",
                 "revert",
                 "compact",

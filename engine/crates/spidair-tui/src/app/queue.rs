@@ -19,13 +19,13 @@ const QUEUE_WIDGET: &str = "spidair-queue";
 /// Most lines one queued message takes; the rest is cut with an ellipsis.
 const MAX_MESSAGE_LINES: usize = 3;
 
-/// The queued messages as the agent reported them, and the width and stop state their lines were laid out for (`None`:
-/// not yet, or the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
+/// The queued messages as the agent reported them, and the width, stop state and wait their lines were laid out for
+/// (`None`: not yet, or the texts changed since). The lines wrap to the transcript's column, which the side panel can narrow.
 #[derive(Default)]
 pub(super) struct QueueView {
     steering: Vec<String>,
     follow_up: Vec<String>,
-    laid_out_for: Option<(u16, bool)>,
+    laid_out_for: Option<(u16, bool, bool)>,
 }
 
 impl App {
@@ -41,12 +41,13 @@ impl App {
     }
 
     /// Lays the queue out for `width` columns, the transcript's (the band above the editor is that wide), and for the
-    /// stop state (its hint changes with it). Redone only when the queue, the width or the stop state changed.
+    /// stop state and a waiting request (its hint changes with them). Redone only when one of them or the queue changed.
     pub(super) fn sync_queue(&mut self, width: u16, stop_armed: bool) {
-        if self.queue.laid_out_for == Some((width, stop_armed)) {
+        let state = (width, stop_armed, self.prompt.waiting());
+        if self.queue.laid_out_for == Some(state) {
             return;
         }
-        self.queue.laid_out_for = Some((width, stop_armed));
+        self.queue.laid_out_for = Some(state);
         let lines = if self.queue.steering.is_empty() && self.queue.follow_up.is_empty() {
             None
         } else {
@@ -73,7 +74,16 @@ impl App {
 
     /// The hint under the queued messages: how to take them back, and how to interrupt the run and send them now. Once
     /// one esc press has armed the stop, the esc part says `esc again to stop`.
+    /// While the run's request waits, the messages are sent when the wait ends, and esc gives them back.
     fn queue_hint(&self, stop_armed: bool) -> String {
+        if self.prompt.waiting() {
+            let edit = self
+                .keymap
+                .label(Action::Dequeue)
+                .map(|key| format!(" · {key} to edit"))
+                .unwrap_or_default();
+            return format!("↳ sent when the wait ends · esc stops waiting{edit}");
+        }
         let esc = if stop_armed {
             "esc again to stop"
         } else {

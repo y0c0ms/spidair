@@ -22,6 +22,7 @@ mod resolve;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use spidair_budget::Limits;
@@ -29,7 +30,7 @@ use spidair_hooks::HooksConfig;
 use spidair_models::discovery::{Discovery, catalog_providers};
 use spidair_models::llama_swap::{PROBE_TIMEOUT, SavedLlamaSwap, connection_test, load_saved, models_config};
 use spidair_models::models_dev::{self, Origin, Remote};
-use spidair_types::{Error, Model, Result, ThinkingLevel};
+use spidair_types::{Error, LONGEST_WAIT_HOURS, Model, Result, ThinkingLevel};
 
 pub use auth::AuthSource;
 pub use compaction::{
@@ -181,6 +182,8 @@ pub struct Settings {
     pub enabled_models: Vec<String>,
     /// Session directory override.
     pub session_dir: Option<String>,
+    /// The `retry` block, raw (Pi keeps other keys in it): see [`Settings::longest_wait`]. Null when absent.
+    pub retry: serde_json::Value,
     /// Auto-compaction (`compaction`); a missing or malformed block gives the defaults.
     #[serde(deserialize_with = "compaction::deserialize")]
     pub compaction: CompactionSettings,
@@ -196,6 +199,9 @@ pub struct Settings {
     /// The `paste-file` block, raw: `spidair_tui::paste_file::PasteFileConfig::from_json` reads it. Null when absent.
     #[serde(rename = "paste-file")]
     pub paste_file: serde_json::Value,
+    /// The `voice` block, raw: the endpoints (`sttUrl`, `ttsUrl`) decide whether the prompt line shows the mic with voice
+    /// off (`spidair/src/settings_voice.rs`, `configured`). Null when absent.
+    pub voice: serde_json::Value,
     /// The `/loop` block (`loop.mode`, `loop.conditionTimeoutMs`), raw: `spidair_loop::Settings::from_json` reads it.
     /// Null when absent.
     #[serde(rename = "loop", default)]
@@ -214,6 +220,21 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The longest time a model request may wait for a usage window to reset, or for a refusal (403) to pass
+    /// (`retry.waitForUsageReset`, on unless it is `false`; `retry.maxWaitHours`, 1 to [`LONGEST_WAIT_HOURS`], which is
+    /// also the default and what a value out of range means). `None`: a request does not wait.
+    pub fn longest_wait(&self) -> Option<Duration> {
+        if self.retry["waitForUsageReset"] == false {
+            return None;
+        }
+        let hours = self.retry["maxWaitHours"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok())
+            .filter(|h| (1..=LONGEST_WAIT_HOURS).contains(h))
+            .unwrap_or(LONGEST_WAIT_HOURS);
+        Some(Duration::from_hours(hours.into()))
     }
 
     /// The saved thinking level, when valid.
@@ -270,6 +291,8 @@ pub struct Config {
     env: Env,
     settings: Settings,
     registry: registry::Registry,
+    /// The external providers that listed their models after the start, by name (see [`Config::external_answered`]).
+    late: std::sync::RwLock<std::collections::BTreeMap<String, Vec<Model>>>,
     /// `auth.json`; re-read by [`Config::reload_auth`] after a `/login`.
     auth: std::sync::RwLock<auth::AuthFile>,
     /// The resolved profile of the launch (see [`Config::set_profile`]).
@@ -319,6 +342,7 @@ impl Config {
             env,
             settings,
             registry,
+            late: std::sync::RwLock::default(),
             auth: std::sync::RwLock::new(auth),
             profile: None,
             discovery: std::sync::RwLock::new(None),
@@ -464,9 +488,7 @@ impl Config {
                         .filter(|m| !self.registry.is_runtime(&m.provider))
                         .cloned()
                         .collect();
-                    for (_, _, kept) in self.registry.runtime() {
-                        models.extend(kept);
-                    }
+                    self.add_runtime(&mut models);
                     (models, fresh.config().clone())
                 }
                 Err(e) => {
@@ -507,9 +529,7 @@ impl Config {
             .filter(|m| !self.registry.is_runtime(&m.provider))
             .cloned()
             .collect();
-        for (_, _, kept) in self.registry.runtime() {
-            models.extend(kept);
-        }
+        self.add_runtime(&mut models);
         let remote = self
             .models_dev
             .read()
@@ -619,9 +639,34 @@ impl Config {
         self.registry.set_external(provider, models);
     }
 
-    /// True when `provider` was registered with [`Config::register_external`].
+    /// [`Config::register_external`] for a provider that listed its models after the start, when this config is shared
+    /// already. The next read of the models has them ([`Config::reread_models`], [`Config::refresh_models`]).
+    pub fn external_answered(&self, provider: &str, models: Vec<Model>) {
+        let mut late = self.late.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        late.insert(provider.to_owned(), models);
+    }
+
+    /// Adds the models of the providers registered at run time, which no file has.
+    fn add_runtime(&self, models: &mut Vec<Model>) {
+        let late = self.late.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let early = self.registry.runtime().into_iter();
+        // A provider that answered again is listed as it answered last.
+        models.extend(
+            early
+                .filter(|(name, ..)| !late.contains_key(name))
+                .flat_map(|(.., kept)| kept),
+        );
+        models.extend(late.values().flatten().cloned());
+    }
+
+    /// True when `provider` was registered with [`Config::register_external`] or [`Config::external_answered`].
     pub fn is_external(&self, provider: &str) -> bool {
         self.registry.is_external(provider)
+            || self
+                .late
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(provider)
     }
 
     /// True when `provider` has credentials configured (checked without running `!command`s).

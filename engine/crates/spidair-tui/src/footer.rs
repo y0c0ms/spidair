@@ -30,6 +30,10 @@ fn separator(g: &Glyphs) -> String {
 
 /// What the footer shows. The app updates it from session and agent events.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the footer shows, each read by name"
+)]
 pub struct FooterData {
     /// Plan mode is on: the footer shows the `PLAN` badge.
     pub plan: bool,
@@ -85,6 +89,11 @@ pub struct FooterData {
     pub usage: Option<String>,
     /// Usage wait note (the host's `usage_wait_note`); the prompt frame shows it when set.
     pub wait_note: Option<String>,
+    /// The session is not being saved (its file is gone, takes no writes or is read-only): the prompt frame says so for
+    /// as long as it lasts.
+    pub not_saved: bool,
+    /// A resume after a usage limit is planned while the agent is idle: one Esc at the empty prompt cancels it.
+    pub resume_pending: bool,
     /// Active subagent runs (the host's registry); the prompt frame shows the swarm count when above zero.
     pub swarm: usize,
     /// The current model's runtime state when it is a local one (llama-swap's `starting` or `stopping`, from the
@@ -472,7 +481,9 @@ fn top_items(d: &FooterData, g: &Glyphs, theme: &Theme) -> Vec<Item> {
     }];
     if let Some(level) = &d.thinking_level {
         let (glyph, token) = thinking(level, g);
-        model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
+        if !glyph.is_empty() {
+            model.push(Span::styled(format!(" {glyph}"), theme.fg(token)));
+        }
         model.push(Span::styled(format!(" {level}"), theme.fg(Token::Dim)));
     }
     let mut items = Vec::new();
@@ -937,6 +948,25 @@ mod tests {
         assert!(d.add_event(&end(usage(50, 0, 0.0))));
         assert!(!d.context_edited);
         assert_eq!(d.context_used, Some(50));
+    }
+
+    #[test]
+    fn a_compacted_context_counts_from_its_estimate_not_the_usage_before() {
+        let mut d = FooterData::default();
+        d.add_event(&end(usage(360_000, 0, 0.0)));
+        assert_eq!(d.context_used, Some(360_000));
+        // The compaction's summary and the kept tail carry no usage: the whole context is estimated.
+        d.set_context(&[user("summary"), user("tail")]);
+        d.set_context_edited(true);
+        assert_eq!(d.context_used, Some(3), "7 and 4 characters: 2 and 1 tokens");
+        assert!(d.add_event(&AgentEvent::MessageEnd {
+            message: Box::new(user("prompt"))
+        }));
+        assert_eq!(
+            d.context_used,
+            Some(5),
+            "the prompt's 2 tokens add to the estimate, not to the 360k usage"
+        );
     }
 
     #[test]

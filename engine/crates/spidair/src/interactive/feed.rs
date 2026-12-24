@@ -82,14 +82,29 @@ impl Relay {
         self.controls.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
     }
 
-    /// Sets the footer's wait note and swarm count, and shows the footer when one of them changed.
+    /// Sets the footer's wait note, its swarm count and whether the session is saved, and shows the footer when one of them
+    /// changed.
     pub(super) fn feed(&mut self) {
-        let wait_note = self.controls.agent.usage_wait_note();
+        let resume = self.controls.agent.usage_wait_status();
+        let resume_pending = resume.is_some();
+        let wait_note = resume
+            .map(|status| format!("{status} · esc cancels"))
+            .or_else(|| self.controls.agent.usage_wait_note());
         let swarm = self.runs.active().len();
+        let not_saved = self
+            .controls
+            .session
+            .as_ref()
+            .is_some_and(|s| !lock(s).takes_messages());
         self.update_footer(|f| {
-            let changed = wait_note != f.wait_note || swarm != f.swarm;
+            let changed = wait_note != f.wait_note
+                || swarm != f.swarm
+                || resume_pending != f.resume_pending
+                || not_saved != f.not_saved;
+            f.resume_pending = resume_pending;
             f.wait_note = wait_note;
             f.swarm = swarm;
+            f.not_saved = not_saved;
             changed
         });
     }

@@ -39,6 +39,7 @@ shell.pipe-to-shell: Piping into a shell runs unchecked text. Save it to a file,
 kill.self-match: pkill -f or killall -r would kill a process running now: this shell, the harness or a background job. Check first: pgrep -af PATTERN, then kill <PID>; or bracket the first char: pkill -f \"[r]sync ...\"
 shell.unparsed: The command has unbalanced quotes and cannot be checked. Fix the quoting.
 shell.too-deep: The command nests shells too deeply to be checked. Flatten it.
+input.redaction-marker: The new text holds a redaction marker in place of a value the redactor hid, and the file would lose the real one. Nothing was written. Change only the lines around that value with edit, or ask the user.
 input.malformed: The call has no command or path string and cannot be checked. Send it as a string.
 test.unfiltered-suite: Running a whole test suite with no file, name or pattern can outlast the time limit. Run only the related tests: a file path or a name filter, for example 'npx vitest run path/to/file.test.ts' or 'cargo test <name>'.
 secret.file: The call reads a file that holds secrets. Ask the user for the non-secret part you need.
@@ -81,17 +82,38 @@ pub fn rule_class(rule: &str) -> RuleClass {
     }
 }
 
+/// How bad a broken rule is, the worst first: a call that broke several is blocked by the first of them.
+pub(super) fn severity(rule: &str) -> u8 {
+    match rule_class(rule) {
+        RuleClass::Refuse => 0,
+        RuleClass::Destructive if rule == "rm.recursive-force-root-or-home" => 1,
+        RuleClass::Secret => 2,
+        RuleClass::Destructive => 3,
+    }
+}
+
+/// The message of a rule.
+fn message(rule: &str) -> &'static str {
+    let line = RULES.lines().find_map(|l| l.strip_prefix(rule)?.strip_prefix(": "));
+    line.unwrap_or("Blocked by the command guard.")
+}
+
 /// The verdict for a blocked call: the rule's message, then the blocked call's detail (what it would hit).
 pub(super) fn block(blocked: super::Blocked) -> super::Verdict {
-    let super::Blocked { rule, detail, target } = blocked;
-    let line = RULES.lines().find_map(|l| l.strip_prefix(rule)?.strip_prefix(": "));
-    let message = line.unwrap_or("Blocked by the command guard.");
+    let super::Blocked {
+        rule,
+        detail,
+        target,
+        also,
+    } = blocked;
+    let with = |rule: &str, detail: Option<String>| match detail {
+        Some(detail) => format!("{} {detail}", message(rule)).into(),
+        None => message(rule).into(),
+    };
     super::Verdict::Block {
         rule,
-        reason: match detail {
-            Some(detail) => format!("{message} {detail}").into(),
-            None => message.into(),
-        },
+        reason: with(rule, detail),
         target,
+        also: also.into_iter().map(|b| (b.rule, with(b.rule, b.detail))).collect(),
     }
 }

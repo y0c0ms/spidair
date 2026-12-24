@@ -14,3 +14,9 @@ workspace = true
 reqwest.workspace = true
 spidair-types.workspace = true
 webpki-root-certs.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustls-native-certs.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

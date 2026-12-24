@@ -153,6 +153,8 @@ pub struct FrameInput {
     /// Note while the agent waits for a usage reset, a top border item after the state. Not in Node's frame: shown
     /// only when set.
     pub wait_note: Option<String>,
+    /// The session is not being saved: the top border says `NOT SAVED`, at any width.
+    pub not_saved: bool,
 }
 
 /// A hint at the right end of the top border.
@@ -253,6 +255,21 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
     let budget = cols - FRAME_COLS - hint.map_or(0, |h| cells(h.text));
 
     let mut top = fit_items(items::top_items(input, glyphs, None), budget);
+    // A wait note that does not fit whole keeps only its second part, the time (`resumes 14:05 (in 2h 13m)`), and where that does
+    // not fit either (a reset on another day is `Thu 24 Dec 01:02`) only the countdown (`resumes in 2h 13m`).
+    let mut shortened: Option<FrameInput> = None;
+    for note in input.wait_note.as_deref().map(shorter_wait_notes).unwrap_or_default() {
+        if items::shows_wait_note(&top, shortened.as_ref().unwrap_or(input)) {
+            break;
+        }
+        let next = FrameInput {
+            wait_note: Some(note),
+            ..input.clone()
+        };
+        top = fit_items(items::top_items(&next, glyphs, None), budget);
+        shortened = Some(next);
+    }
+    let input = shortened.as_ref().unwrap_or(input);
     let over = content_width(&top) - budget;
     if over > 0 {
         let name = if input.model.is_empty() {
@@ -266,4 +283,16 @@ pub fn borders(input: &FrameInput, width: u16, glyphs: &Glyphs) -> Borders {
 
     let bottom = fit_items(items::bottom_items(input, glyphs), cols - FRAME_COLS);
     Borders { top, bottom, hint }
+}
+
+/// The shorter forms of a wait note (`5-hour usage limit · resumes Thu 24 Dec 01:02 (in 2h 13m)`), the longest first: its time, then its countdown.
+fn shorter_wait_notes(note: &str) -> Vec<String> {
+    let Some(time) = note.split(" · ").nth(1) else {
+        return Vec::new();
+    };
+    let countdown = time.split_once(" (in ").and_then(|(at, left)| {
+        let verb = at.strip_prefix("next try").map_or("resumes", |_| "next try");
+        Some(format!("{verb} in {}", left.strip_suffix(')')?))
+    });
+    std::iter::once(time.to_owned()).chain(countdown).collect()
 }

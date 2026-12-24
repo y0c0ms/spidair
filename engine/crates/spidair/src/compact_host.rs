@@ -11,6 +11,7 @@ use spidair::config::{CompactionSettings, auto_threshold, overflow_retry_allowed
 use spidair_agent::{CompactOutcome, Compaction, context_tokens};
 use spidair_compact::{CompactInput, Source};
 use spidair_session::{Entry, NewCompaction, Session};
+use spidair_todo::{TodoItem, TodoState, TodoStatus};
 use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result, log_line};
 
 use crate::compact_headless;
@@ -106,14 +107,26 @@ impl Policy {
         previous: Option<&str>,
     ) -> Result<String> {
         Ok(match self {
-            Policy::Vcc => spidair_compact::compact(&CompactInput {
-                dropped,
-                previous_summary: previous,
-            }),
+            Policy::Vcc => {
+                let todo = crate::todo::session_list(session).map(|list| todo_lines(&list));
+                spidair_compact::compact(&CompactInput {
+                    dropped,
+                    previous_summary: previous,
+                    todo: todo.as_deref(),
+                })
+            }
             // The guard's notes and todo list read the whole path before the cut.
             Policy::Headless => compact_headless::summary(&session.path_entries()?, first_kept, dropped, previous),
         })
     }
+}
+
+/// The todo list for a summary, a line per item, the open ones first: a long list is cut at its end. Empty for no items.
+fn todo_lines(list: &TodoState) -> String {
+    let (open, done): (Vec<&TodoItem>, Vec<&TodoItem>) =
+        list.items.iter().partition(|item| item.status != TodoStatus::Done);
+    let lines: Vec<String> = open.into_iter().chain(done).map(TodoItem::line).collect();
+    lines.join("\n")
 }
 
 /// Compacts `messages` (the agent's context) into one persisted compaction entry of `session`, with the interactive
@@ -129,14 +142,10 @@ pub(crate) fn compact_session(session: &mut Session, messages: &[Message]) -> Re
 pub(crate) fn compact_with(session: &mut Session, messages: &[Message], policy: Policy) -> Result<CompactOutcome> {
     let from = session.context_start();
     let branch = session.path_from(from)?;
-    let context = session.context_of(&branch, from)?;
-    let messages = session_order(&context.messages, messages)?;
-    let ids = context_entry_ids(&branch)?;
-    if ids.len() != messages.len() {
-        return Err(Error::Session(
-            "compaction: cannot map the context to session entries".into(),
-        ));
-    }
+    // The entry id behind each context message, from the projection that builds the context: a mapping of its own went
+    // wrong for every entry the projection treats specially (a kept compaction, a dropped prompt).
+    let (ids, context): (Vec<String>, Vec<Message>) = session.sourced_messages(&branch, from).into_iter().unzip();
+    let messages = session_order(&context, messages)?;
     let refs = branch_refs(&branch, session.path_refs_from(from));
     let sources = sources(messages, &ids, &refs)?;
     let cut = policy.cut(messages, &sources);
@@ -311,51 +320,6 @@ fn message_kind(message: &Message) -> String {
     }
 }
 
-/// The entry id behind each message of `build_context`, in the same order: the last compaction first (its system
-/// message, when it has one, and its summary), then the kept range without its system messages, then what follows the
-/// compaction, as `build_context` selects them. Listing the kept range before the compaction paired every kept message
-/// with an entry `1 + system` places later, so a second compaction recorded the entry after the user message it cut
-/// at (a `toolResult` whose call was dropped, which Anthropic refuses on every later request).
-///
-/// `branch` is the path from the context's start (see `Session::context_start`): when the kept range is on the path it
-/// starts the branch, so the search for it stays inside the branch.
-fn context_entry_ids(branch: &[Entry]) -> Result<Vec<String>> {
-    let last = branch.iter().rposition(|e| matches!(e, Entry::Compaction(_)));
-    let mut ids = Vec::new();
-    let Some(c) = last else {
-        ids.extend(branch.iter().flat_map(|e| contributes(e, false)));
-        return Ok(ids);
-    };
-    let Entry::Compaction(compaction) = &branch[c] else {
-        return Err(Error::Session("compaction: entry kind changed".into()));
-    };
-    let kept_start = branch[..c]
-        .iter()
-        .position(|e| e.id() == compaction.first_kept_entry_id);
-    ids.extend(contributes(&branch[c], false));
-    if let Some(start) = kept_start {
-        ids.extend(branch[start..c].iter().flat_map(|e| contributes(e, true)));
-    }
-    ids.extend(branch[c + 1..].iter().flat_map(|e| contributes(e, false)));
-    Ok(ids)
-}
-
-/// The messages `entry` gives to the context, as their entry id (one per message). `kept` drops system messages and
-/// earlier compactions: `build_context` projects only the last compaction (the first entry it selects), so a kept range
-/// that reaches back past an earlier compaction (a compaction soon after another) gives nothing for that entry. Counting
-/// it made the ids one longer than the messages, and the third compaction refused ("cannot map the context").
-fn contributes(entry: &Entry, kept: bool) -> Vec<String> {
-    let id = entry.id().to_owned();
-    match entry {
-        Entry::Message(e) if kept && matches!(e.message, Message::System(_)) => Vec::new(),
-        Entry::Compaction(_) if kept => Vec::new(),
-        Entry::Message(_) | Entry::CustomMessage(_) => vec![id],
-        Entry::BranchSummary(e) if !e.summary.is_empty() => vec![id],
-        Entry::Compaction(e) => vec![id; 1 + usize::from(e.system_message.is_some())],
-        _ => Vec::new(),
-    }
-}
-
 /// The `#N` ref of each entry id of `branch` (see `Session::path_refs_from`, which gives them in the same order). A summary
 /// written here cites the same entry a pi-vcc summary of the same file would: the refs are Node pi-vcc's
 /// (`spidair_compact::counted_entry`), the position among the session's message entries counted over the whole file.
@@ -405,7 +369,7 @@ pub(crate) mod tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-    use super::{HostCompaction, SharedSession, compact_session};
+    use super::{HostCompaction, Policy, SharedSession, compact_session, compact_with};
     use crate::args::Args;
 
     /// Characters per message: big enough that the kept tail is smaller than the conversation.
@@ -546,6 +510,30 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_session_with_a_dropped_prompt_still_compacts() {
+        // A prompt the provider refused is dropped from the context by a `context_edit`; its entry stays in the file. The
+        // compaction counted that entry as a message, so every later compaction of the session refused.
+        for policy in [Policy::Vcc, Policy::Headless] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
+            tool_turns(&mut session, 0, 12);
+            let refused = session
+                .append_message(Message::User(UserMessage::new("refused prompt")))
+                .expect("append");
+            session.append_context_drop(&refused).expect("drop");
+            tool_turns(&mut session, 12, 2);
+            let messages = session.build_context().expect("context").messages;
+            let outcome = compact_with(&mut session, &messages, policy).unwrap_or_else(|e| panic!("{policy:?}: {e}"));
+            assert!(outcome.messages.len() < messages.len());
+            assert!(!outcome.summary.contains("refused prompt"), "{}", outcome.summary);
+            assert_every_result_has_its_call(&outcome.messages, 1);
+            // The kept tail is the end of the conversation as it was: no entry is paired with its neighbour.
+            let kept = &outcome.messages[1..];
+            assert_eq!(kept, &messages[messages.len() - kept.len()..], "{policy:?}");
+        }
+    }
+
     /// One prompt, then `calls` tool calls with results of about 3k tokens each, then an answer: a run with a single
     /// user message.
     fn tool_loop(session: &mut Session, calls: usize) {
@@ -614,6 +602,51 @@ pub(crate) mod tests {
         );
         let context = session.build_context().expect("context").messages;
         assert_every_result_has_its_call(&context, round);
+    }
+
+    /// One call of the real todo tool, and its result, as a run saves them.
+    async fn todo_call(session: &mut Session, tool: &dyn Tool, args: Value) {
+        let call = ToolCall::new("todo", spidair_todo::TOOL_NAME, args.clone());
+        session
+            .append_message(assistant(vec![ContentBlock::ToolCall(call)]))
+            .expect("append");
+        let Ok(ToolOutcome::Done(out)) = tool.execute("todo".into(), args, ToolContext::default()).await else {
+            panic!("the todo tool answers at once");
+        };
+        session
+            .append_message(Message::ToolResult(out.into_message("todo", spidair_todo::TOOL_NAME)))
+            .expect("append");
+    }
+
+    /// Every one of the 28 summaries the engine had written held the tool's receipt ("0/8 done") in place of the list.
+    #[tokio::test]
+    async fn a_summary_holds_the_todo_list_and_not_the_tools_receipt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = Session::create(dir.path(), Path::new("/work")).expect("create");
+        let tool = crate::todo::todo_tool(None).expect("tool");
+        let calls = [
+            json!({"action": "set", "items": [{"text": "wire the cache"}, {"text": "tune the pool"}, {"text": "write the record"}]}),
+            json!({"action": "update", "id": 1, "status": "done"}),
+        ];
+        for args in calls {
+            todo_call(&mut session, tool.as_ref(), args).await;
+        }
+        tool_turns(&mut session, 0, 12);
+        let messages = session.build_context().expect("context").messages;
+        let summary = compact_session(&mut session, &messages).expect("compact").summary;
+        for text in ["wire the cache", "tune the pool", "write the record"] {
+            assert!(summary.contains(text), "{text} is lost:\n{summary}");
+        }
+        assert!(!summary.contains("/3 done"), "{summary}");
+
+        session.append_custom(crate::todo::CLEAR_ENTRY, None).expect("clear");
+        tool_turns(&mut session, 12, 12);
+        let messages = session.build_context().expect("context").messages;
+        let summary = compact_session(&mut session, &messages).expect("compact").summary;
+        assert!(
+            !summary.contains("tune the pool"),
+            "a cleared list is not carried on:\n{summary}"
+        );
     }
 
     #[test]

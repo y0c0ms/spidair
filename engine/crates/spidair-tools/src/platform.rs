@@ -16,8 +16,8 @@ const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The first `name` on `PATH` that exists.
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    spidair_types::path_dirs()
+        .iter()
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
 }
@@ -92,14 +92,55 @@ fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
     }
 }
 
-/// Ends the group led by `pid`: SIGTERM now, SIGKILL after a grace period (for members that ignore SIGTERM).
+/// The SIGKILL that follows a group's SIGTERM, sent when this is dropped. Dropped before its time (the runtime stops: the
+/// engine exits), it gives the group the rest of its grace first, so a command that ignores SIGTERM does not outlive the
+/// engine and one that cleans up on it still can.
+#[cfg(unix)]
+struct FinalKill {
+    pid: u32,
+    at: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl FinalKill {
+    /// Whether the group still has a process. The shell itself is reaped here when it has exited: at the runtime's end
+    /// nobody else does, and a zombie would count as one.
+    fn group_lives(&self) -> bool {
+        let Ok(pid) = i32::try_from(self.pid) else {
+            return false;
+        };
+        let pid = nix::unistd::Pid::from_raw(pid);
+        let _ = nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG));
+        nix::sys::signal::killpg(pid, None).is_ok()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FinalKill {
+    fn drop(&mut self) {
+        while std::time::Instant::now() < self.at {
+            if !self.group_lives() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        signal_group(self.pid, nix::sys::signal::Signal::SIGKILL);
+    }
+}
+
+/// Ends the group led by `pid`: SIGTERM now, SIGKILL after a grace period (for members that ignore SIGTERM), which the
+/// engine's exit does not skip (see [`FinalKill`]).
 #[cfg(unix)]
 pub fn kill_group(pid: u32, _tree: &ProcessTree) {
     signal_group(pid, nix::sys::signal::Signal::SIGTERM);
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let kill = FinalKill {
+            pid,
+            at: std::time::Instant::now() + KILL_GRACE,
+        };
         rt.spawn(async move {
             tokio::time::sleep(KILL_GRACE).await;
-            signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+            drop(kill);
         });
     } else {
         signal_group(pid, nix::sys::signal::Signal::SIGKILL);

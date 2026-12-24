@@ -523,4 +523,32 @@ mod tests {
         assert_eq!(format_tokens(81_400), "81k");
         assert_eq!(format_tokens(1_240_000), "1.2M");
     }
+
+    #[test]
+    fn the_columns_line_up_and_a_parent_shows_the_longest_time_under_it() {
+        let mut parent = node("run-0000000a", "manager", RunStatus::Done, 0, Some(60_000));
+        parent.activity = String::new();
+        let mut child = node("run-0000000b", "w", RunStatus::Waiting, 60_000, None);
+        child.question = Some("left or right?".into());
+        parent.children = vec![child];
+        assert_eq!(
+            format_table(&[parent], None, Only::All, 360_000),
+            "\
+ID               AGENT    LABEL         STATE    ACTIVITY        OWN  SUBTREE  TOKENS
+run-0000000a     manager  do the thing  done     -               1m   5m       12k
+└─ run-0000000b  w        do the thing  waiting  left or right?  5m   5m       12k"
+        );
+    }
+
+    #[test]
+    fn ages_and_token_counts_change_unit_at_the_full_unit() {
+        assert_eq!(format_age(59_999), "59s");
+        assert_eq!(format_age(60_000), "1m");
+        assert_eq!(format_age(3_600_000), "1h00m");
+        assert_eq!(format_age(86_399_999), "23h59m");
+        assert_eq!(format_age(86_400_000), "1d0h");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1000), "1k");
+        assert_eq!(format_tokens(1_000_000), "1.0M");
+    }
 }

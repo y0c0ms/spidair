@@ -35,6 +35,8 @@ pub struct Bar {
     query: String,
     /// The caret's index into the query, in `char`s.
     caret: usize,
+    /// The view is still reading what it searches: the counter says so (see [`Bar::set_reading`]).
+    reading: bool,
     /// The query field's cells at the last render.
     field: Rect,
     /// Where the steps and `Done` were drawn (an empty rect when the row was too narrow for them).
@@ -52,6 +54,12 @@ impl Bar {
     /// The query as typed.
     pub fn text(&self) -> &str {
         &self.query
+    }
+
+    /// Whether the counter says `reading history…` instead of a count: the view has to read older history before it can
+    /// search it, and that takes a moment on a long session.
+    pub fn set_reading(&mut self, on: bool) {
+        self.reading = on;
     }
 
     /// Inserts `c` at the caret, which moves past it. True: the query changed.
@@ -129,6 +137,7 @@ impl Bar {
         );
         let (current, total) = found;
         let counter = match (self.query.is_empty(), total) {
+            _ if self.reading => "reading history…".to_owned(),
             (true, _) => "0/0".to_owned(),
             (false, 0) => "no matches".to_owned(),
             (false, _) => format!("{current}/{total}"),
@@ -167,7 +176,7 @@ impl Bar {
             let cells = Rect::new(x, area.y, width, 1);
             let style = match (button, total) {
                 (Some(Button::Done), _) => Style::new().fg(theme.color(Token::Accent)),
-                (None, 0) => Style::new().fg(theme.color(Token::Error)),
+                (None, 0) if !self.reading => Style::new().fg(theme.color(Token::Error)),
                 _ => muted,
             };
             buf.set_stringn(cells.x, cells.y, label, usize::from(width), style);

@@ -35,10 +35,10 @@ pub trait Extension: Send {
     /// Handles one event. Return `Value::Null` for no answer; any other value is an answer.
     fn on_event(&mut self, event: &HostEvent, cx: &mut Cx<'_>) -> Value;
 
-    /// A registered slash command was run with its argument string `args`. Effects are pushed through `cx`.
-    /// The returned value follows the same one-answer rule as [`Extension::on_event`]: `None` is no answer
-    /// (the `Value::Null` case), `Some` is the answer. The default does nothing, so existing extensions keep
-    /// compiling. The registry does not dispatch commands yet, so nothing calls this method today.
+    /// A registered slash command, or a voice phrase, was run with its argument string `args`. Effects are pushed
+    /// through `cx`. The returned value follows the same one-answer rule as [`Extension::on_event`]: `None` is no answer
+    /// (the `Value::Null` case), `Some` is the answer. The default does nothing, so existing extensions keep compiling.
+    /// [`Registry::command`] calls every extension with a name; [`Registry::command_of`] calls only the owner of a phrase.
     fn command(&mut self, name: &str, args: &str, cx: &mut Cx<'_>) -> Option<Value> {
         let _ = (name, args, cx);
         None
@@ -85,10 +85,33 @@ pub trait Extension: Send {
         let _ = jobs;
     }
 
+    /// Whether the agent waits for its provider before a tick (a used-up usage window, a refusal): it is busy or idle for
+    /// hours with nothing wrong, and nobody can make it go faster. The default does nothing.
+    fn set_usage_waiting(&mut self, waiting: bool) {
+        let _ = waiting;
+    }
+
     /// Called on the host's periodic tick while it runs. The host ticks every few minutes; an extension that has
     /// nothing to look at returns at once. The default does nothing.
     fn tick(&mut self, cx: &mut Cx<'_>) {
         let _ = cx;
+    }
+
+    /// Asked once by a host that watches for the moment the session waits for the operator, before the first event.
+    /// `true` means the extension takes [`Extension::set_quiet`], and no longer counts a settled run as waiting by
+    /// itself: a background job or subagent run may still bring the next run. With `hold_start` (a restarted engine,
+    /// which may be about to continue a run) the next session start claims no state before the first verdict. The
+    /// default does not.
+    fn defer_idle(&mut self, hold_start: bool) -> bool {
+        let _ = hold_start;
+        false
+    }
+
+    /// The host's verdict for an extension that answered [`Extension::defer_idle`]: `true` when the session waits for
+    /// the operator (no run, job, subagent run or scheduled resume), `false` while something will bring a run. The
+    /// default does nothing.
+    fn set_quiet(&mut self, quiet: bool, cx: &mut Cx<'_>) {
+        let _ = (quiet, cx);
     }
 
     /// The state this extension must not lose when the engine hands the session over to a rebuilt binary (the
@@ -384,6 +407,30 @@ impl Registry {
         answers
     }
 
+    /// Runs the command `name` with `args` in the one extension called `owner` (see [`Extension::command`]), its effects
+    /// queued for the host. `None` when no such extension is registered, it is quarantined, or it gives no answer. A voice
+    /// phrase runs its command this way (VM-69), so no other extension sees it. A panic is caught as in [`Registry::dispatch`].
+    pub fn command_of(&mut self, owner: &str, name: &str, args: &str) -> Option<Value> {
+        let slot = self.extensions.iter_mut().find(|slot| slot.extension.name() == owner)?;
+        if slot.is_quarantined() {
+            return None;
+        }
+        let mark = self.effects.len();
+        let mut cx = Cx {
+            ui: &mut self.ui,
+            effects: &mut self.effects,
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.command(name, args, &mut cx)));
+        match outcome {
+            Ok(answer) => answer,
+            Err(payload) => {
+                self.effects.truncate(mark);
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+                None
+            }
+        }
+    }
+
     /// Tells every extension which background jobs are running (see [`Extension::set_running_jobs`]).
     pub fn set_running_jobs(&mut self, jobs: &[RunningJob]) {
         for slot in &mut self.extensions {
@@ -391,6 +438,51 @@ impl Registry {
                 continue;
             }
             let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_running_jobs(jobs)));
+            if let Err(payload) = outcome {
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+            }
+        }
+    }
+
+    /// Tells every extension whether the agent waits for its provider (see [`Extension::set_usage_waiting`]).
+    pub fn set_usage_waiting(&mut self, waiting: bool) {
+        for slot in &mut self.extensions {
+            if slot.is_quarantined() {
+                continue;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_usage_waiting(waiting)));
+            if let Err(payload) = outcome {
+                self.notices.extend(slot.record_panic(payload.as_ref()));
+            }
+        }
+    }
+
+    /// [`Extension::defer_idle`] for every extension; `true` when one of them takes [`Registry::set_quiet`].
+    pub fn defer_idle(&mut self, hold_start: bool) -> bool {
+        let mut any = false;
+        for slot in &mut self.extensions {
+            if slot.is_quarantined() {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| slot.extension.defer_idle(hold_start))) {
+                Ok(wants) => any |= wants,
+                Err(payload) => self.notices.extend(slot.record_panic(payload.as_ref())),
+            }
+        }
+        any
+    }
+
+    /// Gives every extension the host's verdict (see [`Extension::set_quiet`]), its effects queued for the host.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        for slot in &mut self.extensions {
+            if slot.is_quarantined() {
+                continue;
+            }
+            let mut cx = Cx {
+                ui: &mut self.ui,
+                effects: &mut self.effects,
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| slot.extension.set_quiet(quiet, &mut cx)));
             if let Err(payload) = outcome {
                 self.notices.extend(slot.record_panic(payload.as_ref()));
             }

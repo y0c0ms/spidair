@@ -29,6 +29,7 @@ pub mod panel_host;
 pub mod rewind;
 pub mod todo;
 pub mod tools;
+pub mod voice_answer;
 pub mod welcome_recent;
 
 mod app;
@@ -107,12 +108,15 @@ mod footer_data;
 mod google_oauth;
 mod interactive;
 mod jobs_shell;
+#[cfg(windows)]
+mod launcher;
 #[expect(
     clippy::print_stderr,
     clippy::print_stdout,
     reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
 )]
 mod mcp_auth;
+mod mcp_host;
 mod mcp_login;
 #[expect(
     clippy::print_stderr,
@@ -120,8 +124,10 @@ mod mcp_login;
     reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
 )]
 mod mcp_refresh;
+mod navigation_tool;
 pub mod oauth;
 mod oauth_page;
+mod older_history;
 mod paste_file_host;
 mod profile;
 mod prompt;
@@ -132,6 +138,8 @@ mod resume_hint;
 mod resume_host;
 mod resume_loads;
 mod resume_preview;
+mod resume_rows;
+mod resumed_effort;
 #[expect(
     clippy::print_stderr,
     reason = "rpc mode: stdout is the protocol and stderr carries its notices; no TUI runs in this mode"
@@ -145,9 +153,11 @@ mod rpc_mode;
 mod session_folder;
 mod session_lookup;
 mod settings_rows;
+mod settings_voice;
 mod setup;
 mod signals;
 mod skills;
+mod skills_host;
 mod subagents;
 mod swarm_tool;
 mod usage_host;
@@ -155,11 +165,15 @@ mod usage_tool;
 mod wiring;
 
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use spidair_ext::registry::Extension;
 use spidair_extmgr::{ExtConfig, ExtState, Loaded, Manifest, Origin, Scanned, builtin_manifests, check_api, resolve};
+use spidair_tui::app::Opening;
 
 use crate::args::Args;
 
@@ -170,7 +184,11 @@ struct Compiled {
 }
 
 async fn run(args: Args, extra: Vec<Box<dyn Extension>>, side_views: SideViewsFn) -> spidair_types::Result<u8> {
-    let code = run_mode(args, extra, side_views).await;
+    // Before anything is read: whatever holds this start, there is a picture that says so (see `interactive::opening`).
+    let opening = (interactive::wanted(&args) && !args.restart_preflight && args.mode != Some(args::Mode::Rpc))
+        .then(interactive::opening::start)
+        .flatten();
+    let code = run_mode(args, extra, side_views, opening).await;
     // The external provider programs stop with the engine, whatever the mode and the outcome.
     spidair_provider::external::shutdown_all().await;
     code
@@ -180,13 +198,23 @@ async fn run_mode(
     mut args: Args,
     extra: Vec<Box<dyn Extension>>,
     side_views: SideViewsFn,
+    opening: Option<Arc<Opening>>,
 ) -> spidair_types::Result<u8> {
     // The log sink is set before any extension runs, in every mode: a command an extension runs at session start
     // (herdr's first pane report) logs its failure to spidair.log like the later ones. A missing agent dir is reported
     // by the config load below.
     if let Ok(dir) = config::AgentDir::locate() {
         ext_host::set_spidair_log(dir.path().join("spidair.log"));
+        // The folders no start can do without. One on a network drive that is not connected holds the start here, by its name.
+        session_folder::wait_for("the settings folder", dir.path());
     }
+    if let Some(home) = spidair_types::home::home_dir() {
+        session_folder::wait_for("the home folder", &home);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        session_folder::wait_for("the folder", &cwd);
+    }
+    ext_host::log_refusals();
     // A session recorded in another folder is started in that folder, before anything reads the folder. Before the
     // preflight too, so the preflight answers for the start the engine makes.
     session_folder::enter(&mut args)?;
@@ -202,9 +230,10 @@ async fn run_mode(
         return rpc_mode::run(&args, extra).await;
     }
     if interactive::wanted(&args) {
-        return interactive::run(&args, extra, side_views).await;
+        return interactive::run(&args, extra, side_views, opening).await;
     }
     let app = app::App::start(&args, extra).await?;
+    spidair_types::startup_steps::started();
     Ok(if args.print_mode() {
         app.print(&args).await
     } else {
@@ -312,6 +341,19 @@ where
     run_with_views(args, extra, user_manifests, no_side_views)
 }
 
+/// One line of the start's watchdog: to the terminal while neither the loading screen nor the app has it, and to spidair.log. The
+/// terminal is first: the log can be on the drive that does not answer.
+#[expect(
+    clippy::print_stderr,
+    reason = "a start that hangs before anything has the terminal: the line is what the user sees of it"
+)]
+fn report_slow(line: &str) {
+    if std::io::stderr().is_terminal() && !spidair_tui::app::terminal_taken() {
+        eprintln!("spidair: {line}");
+    }
+    ext_host::log_line(line);
+}
+
 /// The body of [`run_with_args`], with the side views of [`SideViewsFn`]. Whatever mode runs, the browsers it started
 /// are ended as it returns (their processes do not outlive the engine).
 fn run_with_views<I, T>(
@@ -349,7 +391,13 @@ where
     };
     // The binary this process was started from, before a rebuild can replace it (a restart resumes it by path).
     restart::remember_exe();
-    let mut args = Args::parse_from(args);
+    let process_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // The restart variables and the launcher's variable are taken before anything else runs, so no child of this engine
+    // inherits them (see `restart::take_start_env`).
+    restart::take_start_env();
+    let launcher_handover = spidair_proctree::take_env(spidair_tui::app::LAUNCHER_HANDOVER_ENV).map(PathBuf::from);
+    let mut args = Args::parse_from(process_args.iter().cloned());
+    args.launcher_handover = launcher_handover;
     if let Some(args::Command::Ext { cmd }) = &args.command {
         return ext_cli::run(cmd, &compiled.manifests);
     }
@@ -377,6 +425,13 @@ where
     if let Err(e) = args.check() {
         e.exit();
     }
+    // Windows: an interactive engine runs under a launcher that owns the console (see `launcher`); the launcher starts this
+    // binary again with the hand-over file, and that engine goes on below.
+    #[cfg(windows)]
+    if launcher::wanted(&args) {
+        launcher::run(&process_args);
+    }
+    spidair_types::startup_steps::watch_slow(report_slow);
     // The profile is resolved once here (--profile, SPIDAIR_PROFILE, else interactive) and read by every mode through the config.
     profile::settle(&mut args, &config::Env::process());
     let extra = skip_incompatible(compiled.extra, &compiled.manifests);

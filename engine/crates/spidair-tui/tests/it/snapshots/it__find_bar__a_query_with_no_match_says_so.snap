@@ -1,5 +1,6 @@
 ---
 source: crates/spidair-tui/tests/it/find_bar.rs
+assertion_line: 190
 expression: screen(&mut app)
 ---
 ? xyzzy                                                                       no matches  ^  v  Done

@@ -192,6 +192,31 @@ impl Checkpoints {
             .to_string())
     }
 
+    /// The files that [`Checkpoints::restore`] of turn `id` puts back, those of the later turns too, each with the turn that
+    /// touched it first (for [`Checkpoints::diff`]).
+    pub fn plan(&self, id: u64) -> Result<Vec<(String, u64)>> {
+        let touches = self.first_touches(self.position(id)?);
+        Ok(touches
+            .into_iter()
+            .map(|(key, (turn, _))| (key.to_owned(), turn))
+            .collect())
+    }
+
+    fn position(&self, id: u64) -> Result<usize> {
+        self.turns.iter().position(|t| t.id == id).ok_or(Error::NoTurn(id))
+    }
+
+    /// Each file touched from the turn at `from` on: the first turn that touched it, and what that turn saw.
+    fn first_touches(&self, from: usize) -> BTreeMap<&str, (u64, &Entry)> {
+        let mut touches = BTreeMap::new();
+        for turn in &self.turns[from..] {
+            for (key, entry) in &turn.files {
+                touches.entry(key.as_str()).or_insert((turn.id, entry));
+            }
+        }
+        touches
+    }
+
     /// Rewinds the files to their state before turn `id`, and drops turn `id` and every later turn. A file is
     /// restored to the content its earliest later touch saw. A file changed since the agent's last write is a
     /// conflict: unless `force`, nothing is written and the conflicts are reported.
@@ -199,13 +224,12 @@ impl Checkpoints {
         if self.open_index().is_some() {
             return Err(Error::TurnOpen);
         }
-        let from = self.turns.iter().position(|t| t.id == id).ok_or(Error::NoTurn(id))?;
-        let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for turn in &self.turns[from..] {
-            for (key, entry) in &turn.files {
-                targets.entry(key.clone()).or_insert_with(|| entry.before.clone());
-            }
-        }
+        let from = self.position(id)?;
+        let targets: BTreeMap<String, Option<String>> = self
+            .first_touches(from)
+            .into_iter()
+            .map(|(key, (_, entry))| (key.to_owned(), entry.before.clone()))
+            .collect();
         let mut report = RestoreReport::default();
         for (key, target) in &targets {
             // A file already at its target was put there by a restore that was cut short: it is not a conflict.

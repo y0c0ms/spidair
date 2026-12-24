@@ -26,7 +26,8 @@ impl Home {
     }
 
     fn file(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.base().join(rel);
+        // Part by part, as the engine builds its paths: on Windows they show with `\`.
+        let path = self.base().join(rel.split('/').collect::<PathBuf>());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         path
@@ -131,6 +132,41 @@ fn broken_duplicate_and_invalid_entries_are_reported_and_skipped() {
     }
 }
 
+/// The operator has to find the declaration that won: the problem names its file, not another provider's.
+#[test]
+fn a_second_declaration_names_the_file_of_the_first() {
+    let h = Home::new();
+    h.file("providers.d/another.json", r#"{"command":"c"}"#);
+    let first = h.file("providers.d/fake.json", r#"{"command":"first"}"#);
+    let second = h.file(
+        "user-settings.json",
+        r#"{"providers":[{"name":"fake","command":"second"}]}"#,
+    );
+    let (_, problems) = load_external_providers(&h.env());
+    assert_eq!(
+        problems,
+        [format!(
+            "{}: provider \"fake\" is already declared in {}",
+            second.display(),
+            first.display()
+        )]
+    );
+}
+
+/// Only a missing file is no declaration: one that cannot be reached for another reason is named.
+#[cfg(unix)]
+#[test]
+fn a_config_folder_that_is_a_file_is_reported() {
+    let h = Home::new();
+    std::fs::create_dir_all(h.0.join(".config")).unwrap();
+    std::fs::write(h.base(), "not a folder").unwrap();
+    let (cfgs, problems) = load_external_providers(&h.env());
+    assert_eq!(names(&cfgs), [] as [&str; 0]);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with(&h.base().join("providers.d").display().to_string()));
+    assert!(problems[1].starts_with(&h.base().join("user-settings.json").display().to_string()));
+}
+
 #[test]
 fn name_length_limit() {
     let h = Home::new();
@@ -232,6 +268,11 @@ fn model_entry_defaults() {
     assert_eq!(m.max_tokens, spidair_types::DEFAULT_MAX_TOKENS);
     let r = external_model("fake", &json!({"id": "r", "reasoning": true})).unwrap();
     assert!(r.thinking_level_map.is_none());
+    let plain = external_model("fake", &json!({"id": "p", "thinkingLevels": ["low"]})).unwrap();
+    assert!(
+        plain.thinking_level_map.is_none(),
+        "levels mean nothing on a model that does not reason"
+    );
 }
 
 #[test]

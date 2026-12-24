@@ -1,10 +1,10 @@
 {
   "crate": "spidair-checkpoint",
-  "score": 81.4,
-  "caught": 70,
-  "missed": 16,
+  "score": 98.9,
+  "caught": 86,
+  "missed": 1,
   "timeout": 0,
   "unviable": 8,
-  "run": "49092278623",
-  "tree": "d3bce46d"
+  "run": "50601869531",
+  "tree": "610334eef4be"
 }

@@ -15,6 +15,13 @@ on:
       shards:
         type: number
         required: true
+      changed:
+        type: boolean
+        required: true
+      regex:
+        type: string
+        required: false
+        default: ""
       attempt:
         type: number
         required: true
@@ -24,12 +31,13 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   SPIDAIR_HARNESS: ${{ github.workspace }}   # the Pi packages of the parity tests: the root node_modules
+  CARGO_PROFILE_DEV_DEBUG: "0"   # as ci.yml: each mutant is a build and a link, both faster without debug info
 
 jobs:
   shard:
     name: "mutants ${{ inputs.crate }} ${{ inputs.shard }}/${{ inputs.shards }} (attempt ${{ inputs.attempt }})"
     runs-on: ubuntu-24.04
-    # A shard sized to ~200 mutants finishes in 10-25 min; 60 min leaves room for a slow runner, not for a hang.
+    # tools/mutants.py plans shards of 10 to 30 min; 60 min leaves room for a slow runner, not for a hang.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -39,10 +47,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2   # the head commit's diff
           persist-credentials: false
-      # cargo mutants -j 2 builds two copies of the workspace. Provider shard 3/4 lost its runner twice ("received a shutdown
-      # signal", exit 143, ~25 min in; 2026-12-11), with no output after its first mutant: the runner's disk is the likely
-      # cause. Drop preinstalled toolsets this job never uses (~30 GB) and log the free space before and after.
+      # The target folder of a mutated workspace is large. Shards lost their runners on 2026-12-11 and a full disk was the likely cause:
+      # drop preinstalled toolsets this job never uses (~30 GB) and log the free space before and after.
       - name: free disk space
         run: |
           df -h / | tail -1
@@ -63,7 +71,11 @@ jobs:
         with:
           workspaces: engine
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # cargo mutants copies the tree for each mutant (no --in-place: the checkout stays clean).
+      # As ci.yml: start_hang_pty mounts a dead network share in a user namespace, which Ubuntu 24.04 refuses to programs without an
+      # AppArmor profile.
+      - name: allow user namespaces (the dead share of start_hang_pty)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # In place: each mutant is written into this checkout and taken back (tools/mutants.py says why).
       # The step is bounded (45 min) so a shard that hangs on one mutant ends with the output it has: the upload and the
       # status below still run. A hang in a test whose child process keeps the output pipe open is the likely cause (the
       # provider shard 7/8 of run 48910042515 ran past 38 min with no outcomes.json and no log).
@@ -75,23 +87,14 @@ jobs:
           CRATE: ${{ inputs.crate }}
           SHARD: ${{ inputs.shard }}
           SHARDS: ${{ inputs.shards }}
-          OUT: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          CHANGED: ${{ inputs.changed }}
+          REGEX: ${{ inputs.regex }}
+          OUT: ${{ runner.temp }}/mutants/mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}
         run: |
-          mkdir -p "$RUNNER_TEMP/mutants"
-          set +e
-          # The step writes the log to a file, so a runner that dies mid-shard keeps the per-mutant logs in the artifact.
-          # A test child that keeps an output pipe open (a hang) would hold a `tee` past the step's 45 min timeout, until the
-          # job timeout (subagents 0/5, runs 49112537926 attempts 1 and 2). The step is bounded by `timeout` and prints the
-          # end of the log.
-          timeout --kill-after=60 2400 cargo mutants -p "$CRATE" --shard "$SHARD/$SHARDS" --no-shuffle -j 2 --test-tool nextest \
-            --timeout-multiplier 3 --output "$OUT" > "$RUNNER_TEMP/mutants-run.log" 2>&1
-          status=$?
-          tail -n 300 "$RUNNER_TEMP/mutants-run.log"
+          status=0
+          python3 tools/mutants.py run || status=$?
           df -h / | tail -1
-          case $status in
-            0 | 2 | 3) exit 0 ;;
-            *) exit "$status" ;;
-          esac
+          exit "$status"
       # complete: cargo mutants finished, it tested mutants (a baseline that fails tests 0 mutants and writes outcomes.json
       # with total_mutants 0, which must not count as complete), and its outcomes.json has an outcome for every mutant (the
       # four counts add up to total_mutants). Anything else is partial, and the lost-shard job retries it (a shard with no
@@ -99,32 +102,13 @@ jobs:
       - name: shard status (complete or partial, written into the artifact)
         if: always()
         env:
-          OUT: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          OUT: ${{ runner.temp }}/mutants/mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}
           STEP: ${{ steps.mutants.outcome }}
-        run: |
-          mkdir -p "$OUT"
-          python3 - <<'EOF'
-          import json, os, pathlib
-          out = pathlib.Path(os.environ["OUT"])
-          outcomes = out / "mutants.out" / "outcomes.json"
-          status = f"partial: the mutants step {os.environ['STEP']} and wrote no outcomes.json"
-          if outcomes.exists():
-              data = json.loads(outcomes.read_text())
-              done = sum(data.get(k, 0) for k in ("caught", "missed", "timeout", "unviable"))
-              total = data.get("total_mutants")
-              if os.environ["STEP"] != "success":
-                  status = f"partial: the mutants step {os.environ['STEP']} ({done} of {total} mutants have an outcome)"
-              elif not total:
-                  status = "partial: no mutants were tested (the unmutated baseline failed)"
-              else:
-                  status = "complete" if done == total else f"partial: {done} of {total} mutants have an outcome"
-          (out / "status.txt").write_text(status + "\n")
-          print(status)
-          EOF
+        run: python3 engine/tools/mutants.py status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}
-          path: ${{ runner.temp }}/mutants/${{ inputs.crate }}-${{ inputs.shard }}
+          path: ${{ runner.temp }}/mutants   # the shard's folder is inside, so one artifact and many unpack alike
           if-no-files-found: warn
           retention-days: 30

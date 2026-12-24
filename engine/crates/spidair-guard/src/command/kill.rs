@@ -115,9 +115,8 @@ fn matches(t: &Target, typed: &str) -> Check {
     let Ok(re) = Regex::new(&t.source) else { return Ok(()) };
     if t.typed && re.is_match(typed) {
         return Err(Blocked {
-            rule: RULE,
             detail: Some("It matches this command line: the shell running it would be killed.".into()),
-            target: None,
+            ..RULE.into()
         });
     }
     let hits: Vec<Proc> = session(t.full)
@@ -138,9 +137,8 @@ fn matches(t: &Target, typed: &str) -> Check {
         })
         .collect();
     Err(Blocked {
-        rule: RULE,
         detail: Some(format!("It would hit {}.", named.join(", "))),
-        target: None,
+        ..RULE.into()
     })
 }
 

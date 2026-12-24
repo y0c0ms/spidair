@@ -3,7 +3,7 @@
 //! original so untouched lines keep their line endings; a display diff and a unified patch for the UI.
 
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use similar::{DiffTag, TextDiff};
@@ -183,9 +183,13 @@ fn closest_match(content: &str, old: &str) -> String {
     let file: Vec<String> = text.iter().map(|l| normalize_for_fuzzy(l)).collect();
     let k = want.len().clamp(1, file.len());
     let want_text = want.join("\n");
+    let deadline = Instant::now() + CLOSEST_LIMIT;
     let (mut best, mut start) = (-1.0f32, 0);
-    for s in 0..=file.len() - k {
-        let ratio = TextDiff::from_chars(want_text.as_str(), file[s..s + k].join("\n").as_str()).ratio();
+    for s in likely_windows(&file, &want, k) {
+        let ratio = TextDiff::configure()
+            .deadline(deadline)
+            .diff_chars(want_text.as_str(), file[s..s + k].join("\n").as_str())
+            .ratio();
         if ratio > best {
             (best, start) = (ratio, s);
         }
@@ -219,6 +223,48 @@ fn closest_match(content: &str, old: &str) -> String {
         let _ = write!(out, "{:>width$} | {line}", first + i);
     }
     out
+}
+
+/// The time the character diffs of [`closest_match`] may take together; past it they are coarse.
+const CLOSEST_LIMIT: Duration = Duration::from_millis(500);
+
+/// How often each of 64 classes of characters is in a line: two lines have at most the characters in common that their counts
+/// share, which is found without a diff.
+type Counts = [u16; 64];
+
+fn counts(line: &str) -> Counts {
+    let mut counts = [0; 64];
+    for b in line.bytes() {
+        let slot: &mut u16 = &mut counts[usize::from(b % 64)];
+        *slot = slot.saturating_add(1);
+    }
+    counts
+}
+
+/// The starts of the windows of `k` lines that share the most characters with `want`, line by line, at most
+/// [`WINDOWS`](likely_windows), in file order. Only these are worth a character diff: one costs as much as all of this.
+fn likely_windows(file: &[String], want: &[String], k: usize) -> Vec<usize> {
+    const WINDOWS: usize = 6;
+    /// Pairs of lines compared at most: a long `want` is sampled.
+    const MAX_PAIRS: usize = 2_000_000;
+    let shared = |a: &Counts, b: &Counts| -> usize { a.iter().zip(b).map(|(a, b)| usize::from(*a.min(b))).sum() };
+    let (file, want): (Vec<Counts>, Vec<Counts>) = (
+        file.iter().map(|line| counts(line)).collect(),
+        want.iter().map(|line| counts(line)).collect(),
+    );
+    let starts = file.len() - k + 1;
+    let step = (starts.saturating_mul(k) / MAX_PAIRS).max(1);
+    let mut scored: Vec<(usize, usize)> = (0..starts)
+        .map(|s| {
+            let lines = (0..k.min(want.len())).step_by(step);
+            (lines.map(|i| shared(&file[s + i], &want[i])).sum(), s)
+        })
+        .collect();
+    scored.sort_by_key(|&(score, s)| (std::cmp::Reverse(score), s));
+    scored.truncate(WINDOWS);
+    let mut windows: Vec<usize> = scored.into_iter().map(|(_, s)| s).collect();
+    windows.sort_unstable();
+    windows
 }
 
 /// Applies sorted, disjoint `replacements` whose offsets are relative to `offset`.

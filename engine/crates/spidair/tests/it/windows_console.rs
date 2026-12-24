@@ -2,10 +2,10 @@
 //! it (its standard streams are that console's buffers, so the engine is a terminal), writes key records into the
 //! console's input as a keyboard does, and reads the session file the engine saved. Windows only.
 //!
-//! `/restart` runs a second build of the binary on the same console. Once it runs, only the new engine may read the
-//! keys: the old process waits for it (it is the new engine's parent, and the only other process of the restart), so
-//! every key typed after the hand-over is in the new engine's session, once. A pasted block with newlines is one
-//! prompt.
+//! The engine runs under its launcher, the same binary, which holds the console and starts the engine as its child (see
+//! `spidair/src/launcher.rs`). `/restart` makes the engine exit, and the launcher starts the new build on the same console.
+//! The old engine is gone before the new one starts, so only the new engine reads the keys: every key typed after the
+//! hand-over is in the new engine's session, once. A pasted block with newlines is one prompt.
 
 #![cfg(windows)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
@@ -37,6 +37,19 @@ const PASTE_WINDOW: Duration = Duration::from_millis(150);
 /// The pause between a restart's Enter and the keys typed after it: longer than a read's gap, so the keys are not read with
 /// the Enter.
 const RESTART_TYPE_DELAY: Duration = Duration::from_millis(50);
+/// How long a shell answer may take once its job is interrupted: the job runs 30 s, so an answer after 20 s is no interrupt.
+const LINE_WAIT: Duration = Duration::from_secs(20);
+/// The console's virtual key of the arrow up, of `C` and of `7`, and its control-key masks (`LEFT_ALT_PRESSED`,
+/// `LEFT_CTRL_PRESSED`): the keys that reach the Jobs tab (`alt+7`, the seventh view), its shell (`↑`, `enter`) and its
+/// `ctrl+c`.
+const VK_UP: u16 = 0x26;
+const VK_C: u16 = 0x43;
+const VK_7: u16 = 0x37;
+const LEFT_ALT_PRESSED: u32 = 0x0002;
+const LEFT_CTRL_PRESSED: u32 = 0x0008;
+/// How long the screen must stay the same before a line is typed into the shell after a Ctrl+C: the console drops the
+/// keys typed in the instant after a `^C` (see the Jobs-shell change record).
+const SETTLE: Duration = Duration::from_millis(400);
 /// The built-in Anthropic model the engine asks for.
 const MODEL: &str = "claude-sonnet-4-5";
 /// Not a secret: the mock does not check it.
@@ -254,6 +267,14 @@ fn submit_paste(engine: &Engine, lines: &[&str]) {
     press_after_paste(engine);
 }
 
+/// Presses Enter after a typed slash command. The command on the screen does not mean all its keys were read: the list that
+/// opens at the `/` names it too. An Enter in the read of the last keys is a paste's newline, and no command runs (CI runs
+/// 51423348759 and 51430225661), so the Enter waits for the paste window to pass.
+fn submit_command(engine: &Engine, command: &str) {
+    wait_in_prompt(engine, &[command]);
+    press_after_paste(engine);
+}
+
 /// The paste's Enter, once the reader's paste window has passed: see [`submit_paste`].
 fn press_after_paste(engine: &Engine) {
     thread::sleep(PASTE_WINDOW);
@@ -265,9 +286,9 @@ fn console_lock() -> MutexGuard<'static, ()> {
     CONSOLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `/restart <copy of this build>`: the hand-over runs a second engine on the console. The old process must stop
-/// reading it, so the keys typed after the hand-over reach the new engine's session exactly once, and one engine
-/// process (the new one) is the old process's only child.
+/// `/restart <copy of this build>`: the hand-over starts the new build on the console once the old engine has exited. The
+/// keys typed after the hand-over reach the new engine's session exactly once, and the launcher's one child is the new
+/// engine (`restart_leaves_one_engine_under_the_launcher` checks the old one has gone).
 #[test]
 fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
     let _console = console_lock();
@@ -292,7 +313,7 @@ fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
         .console
         .write_keys(&format!("/restart {}", candidate.display()))
         .unwrap();
-    submit(&engine, "/restart");
+    submit_command(&engine, "/restart");
     // The new engine has started once it has written its restart entry. Its preflight child is a process too, so the
     // child count alone would say the restart began while the old engine still reads the keys.
     wait_until("the new engine's restart entry", &engine, || {
@@ -302,7 +323,7 @@ fn restart_hands_the_console_over_and_fast_typing_reaches_the_new_engine() {
     assert_eq!(
         pids.len(),
         1,
-        "the old engine's only engine child is the new engine: {pids:?}"
+        "the launcher's only engine child is the new engine: {pids:?}"
     );
 
     // Typed at once after the hand-over, one key record pair per key: nothing else may take them.
@@ -532,7 +553,7 @@ fn revert_puts_the_last_prompt_back_and_the_resent_prompt_leaves_its_answer_out(
     wait_until("the first answer", &engine, || answered(&agent, "revert first answer"));
 
     engine.console.type_keys("/revert", FAST_KEY_GAP).unwrap();
-    submit(&engine, "/revert");
+    submit_command(&engine, "/revert");
     thread::sleep(Duration::from_secs(2));
     // The editor holds the prompt again: sending it (Enter) is the resend.
     submit(&engine, "revert first question");
@@ -589,14 +610,25 @@ fn resume_of_a_session_of_another_folder_continues_it_there() {
     });
 
     // The panel opens with this folder's sessions (none here); Tab moves to the machine's, where the session is, and
-    // Enter opens its row. The Enter comes in its own write, after the gap of a person's key (a fixed gap: no text shows for it).
+    // Enter opens its row. Each key waits for what it acts on: the sessions are read after the panel opens, and on a loaded
+    // runner an Enter after a fixed second came before the row, opened nothing, and the question went into the panel's
+    // filter (CI runs 50669835903 and 51345651865).
+    let screen = |engine: &Engine| engine.console.screen_text();
     engine.console.type_keys("/resume", FAST_KEY_GAP).unwrap();
-    submit(&engine, "/resume");
-    thread::sleep(Duration::from_secs(2));
+    submit_command(&engine, "/resume");
+    wait_until("the resume panel", &engine, || {
+        screen(&engine).contains("this folder 0")
+    });
     engine.console.write_keys("\t").unwrap();
-    thread::sleep(Duration::from_secs(1));
+    wait_until("the session's row", &engine, || {
+        let shown = screen(&engine);
+        shown.contains("all spidair 1") && shown.contains("folder a question")
+    });
     engine.console.write_keys("\r").unwrap();
-    thread::sleep(Duration::from_secs(3));
+    wait_until("the resumed session", &engine, || {
+        let shown = screen(&engine);
+        !shown.contains("this folder 0") && shown.contains("folder a answer")
+    });
     engine.console.type_keys("folder b question", FAST_KEY_GAP).unwrap();
     submit(&engine, "folder b question");
     wait_until("the answer in the other folder", &engine, || {
@@ -685,14 +717,18 @@ fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
     // Typed on at once: the restart is preflighted before the hand-over, so these keys reach the old prompt first. Not in
     // the Enter's burst, which would make them one paste with the command in it.
     thread::sleep(RESTART_TYPE_DELAY);
-    let typed: String = (0..200)
+    // Its end occurs once: the Enter waits for it on the screen. The end of a repeated alphabet is there from the first
+    // cycle on, so the Enter came in one read with the last keys and was a newline of a paste (CI run 51541665858).
+    let end = "0123456789";
+    let typed: String = (0..190)
         .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .chain(end.chars())
         .collect();
     engine.console.type_keys(&typed, FAST_KEY_GAP).unwrap();
     wait_until("the new engine's restart entry", &engine, || {
         holds_entry(&session_files_text(&agent), "engine_restart")
     });
-    submit(&engine, &typed[typed.len() - 10..]);
+    submit(&engine, end);
     wait_until("the new engine's answer", &engine, || {
         answered(&agent, "draft after answer")
     });
@@ -705,8 +741,113 @@ fn keys_typed_across_a_restart_are_one_prompt_in_the_new_engine() {
     );
 }
 
-/// The restart child is in a kill-on-close job: the engine that handed over, killed alone (no `taskkill /T`), takes the new
-/// engine with it within five seconds.
+/// `/restart`: the old engine process has ended and one engine process runs under the launcher, the new build. Once the
+/// new engine has written its restart entry, nothing else of the old engine is left to read the console.
+#[test]
+fn restart_leaves_one_engine_under_the_launcher() {
+    let _console = console_lock();
+    let engine = Engine::start(vec![Reply::Text("one engine first answer".into())]);
+    let agent = engine.agent();
+
+    engine.console.type_keys("one engine question", FAST_KEY_GAP).unwrap();
+    submit(&engine, "one engine question");
+    wait_until("the first answer", &engine, || {
+        answered(&agent, "one engine first answer")
+    });
+    let before = child_pids(engine.child.id(), ENGINE_IMAGE).unwrap();
+    assert_eq!(before.len(), 1, "the launcher starts one engine: {before:?}");
+
+    request_restart(&engine);
+    wait_until("the new engine's restart entry", &engine, || {
+        holds_entry(&session_files_text(&agent), "engine_restart")
+    });
+    let after = child_pids(engine.child.id(), ENGINE_IMAGE).unwrap();
+    assert_eq!(after.len(), 1, "one engine process after the restart: {after:?}");
+    assert_ne!(after, before, "the engine after the restart is a new process");
+    assert!(
+        !spidair_proctree::pid_alive(before[0]),
+        "the engine before the restart has ended (pid {})",
+        before[0]
+    );
+}
+
+/// The Jobs tab's shell, under the launcher: `ctrl+c` in the focused shell interrupts its running job, and the next line
+/// answers at once. The keys are the operator's: `alt+7` (the Jobs tab), `↑` and `enter` (the shell), and the console's
+/// Ctrl+C. The launcher must not leave a Ctrl+C ignore for the engine, or the shell's `^C` would never reach its job.
+#[test]
+fn ctrl_c_in_the_jobs_shell_interrupts_its_job_through_the_launcher() {
+    let _console = console_lock();
+    let engine = Engine::start(Vec::new());
+    let console = &engine.console;
+
+    let start = console.screen_text();
+    console.press_key(VK_7, '7', LEFT_ALT_PRESSED).unwrap();
+    wait_for_screen_to_settle(&engine, &start);
+    console.press_key(VK_UP, '\0', 0).unwrap();
+    console.write_keys("\r").unwrap();
+    wait_for_screen_to_settle(&engine, &start);
+
+    // The shell has started when it answers a product (the typed line does not contain the answer).
+    type_shell_line(&engine, "echo (271*828)");
+    wait_until("the shell's answer 224388", &engine, || {
+        engine.console.screen_text().contains("224388")
+    });
+
+    // A job that runs 30 s: its first line is on the screen, so the job has started.
+    let before_job = console.screen_text();
+    type_shell_line(&engine, "echo (111*3); Start-Sleep -Seconds 30");
+    wait_until("the job's first line", &engine, || {
+        engine.console.screen_text().contains("333")
+    });
+    assert!(before_job.contains("224388"), "the shell answered before the job");
+
+    console.press_key(VK_C, '\u{3}', LEFT_CTRL_PRESSED).unwrap();
+    wait_for_screen_to_settle(&engine, &before_job);
+    type_shell_line(&engine, "echo (123*456)");
+    let asked = Instant::now();
+    wait_until("the shell's answer after the interrupt", &engine, || {
+        engine.console.screen_text().contains("56088")
+    });
+    assert!(
+        asked.elapsed() < LINE_WAIT,
+        "the line answered {:?} after it was typed: the job was not interrupted",
+        asked.elapsed()
+    );
+    assert_eq!(
+        child_pids(engine.child.id(), ENGINE_IMAGE).unwrap().len(),
+        1,
+        "the launcher's one engine is still running after the interrupt"
+    );
+}
+
+/// Types `line` into the focused shell and presses Enter once the shell has echoed it (the screen changed and is still). An
+/// Enter in the typed burst is a paste's newline, so the Enter is a key of its own.
+fn type_shell_line(engine: &Engine, line: &str) {
+    let before = engine.console.screen_text();
+    engine.console.type_keys(line, FAST_KEY_GAP).unwrap();
+    wait_for_screen_to_settle(engine, &before);
+    engine.console.write_keys("\r").unwrap();
+}
+
+/// Waits until the screen has changed from `before` and has then stayed the same for [`SETTLE`]. The Windows console drops
+/// the keys typed in the instant after a `^C`, so a line is typed once the pane is still.
+fn wait_for_screen_to_settle(engine: &Engine, before: &str) {
+    let end = Instant::now() + WAIT;
+    let mut last = engine.console.screen_text();
+    let mut since = Instant::now();
+    while last == before || since.elapsed() < SETTLE {
+        assert!(Instant::now() < end, "the screen did not settle; it shows: {last}");
+        thread::sleep(POLL);
+        let now = engine.console.screen_text();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+}
+
+/// The engine's launcher holds the engine in a kill-on-close job: the launcher, killed alone (no `taskkill /T`), takes the
+/// engine with it within five seconds. After a restart, the engine is the new build.
 #[test]
 fn a_restart_child_ends_when_its_parent_is_killed_alone() {
     let _console = console_lock();

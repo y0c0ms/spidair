@@ -22,7 +22,10 @@ mod sessions;
 mod state;
 mod usage;
 
-pub use models::{checked_thinking, fixed_effort_refusal, set_thinking, supported_thinking_levels, switch_model};
+pub use models::{
+    checked_thinking, fixed_effort_refusal, off_refusal, sent_level, set_thinking, supported_thinking_levels,
+    switch_model,
+};
 
 use std::io;
 use std::path::PathBuf;

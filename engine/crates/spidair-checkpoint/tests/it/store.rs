@@ -456,6 +456,32 @@ fn a_turn_keeps_the_entry_of_its_prompt_across_a_reopen_and_a_steer_does_not_rep
     assert_eq!(turns[0].files, ["a.txt"]);
 }
 
+/// The tools expand `@`, `~` and `file://` before they open a file. The snapshot looked for a file of that very name, found
+/// none, and `/rewind` then "restored" it by deleting nothing.
+#[test]
+fn a_file_is_snapshotted_under_every_spelling_the_tools_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("w");
+    fs::create_dir_all(&cwd).unwrap();
+    let file = cwd.join("f.txt");
+    let url = format!("file://{}", file.display());
+    for (turn, path) in ["@f.txt", url.as_str()].into_iter().enumerate() {
+        if cfg!(windows) && path != "@f.txt" {
+            continue;
+        }
+        fs::write(&file, "original").unwrap();
+        let shared = spidair_checkpoint::open(&dir.path().join(format!("s{turn}")), &cwd).unwrap();
+        shared.lock().unwrap().begin_turn("p").unwrap();
+        let args = serde_json::json!({"path": path, "content": "new"});
+        spidair_checkpoint::hook(&shared).before("write", &args).unwrap();
+        fs::write(&file, "new").unwrap();
+        let mut store = shared.lock().unwrap();
+        store.finish_turn().unwrap();
+        let report = store.restore(1, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original", "{path}: {report:?}");
+    }
+}
+
 #[test]
 fn tagging_with_no_open_turn_changes_nothing() {
     let fx = Fixture::new();
@@ -464,4 +490,29 @@ fn tagging_with_no_open_turn_changes_nothing() {
     cp.finish_turn().expect("finish");
     cp.tag_open_turn("late").expect("a no-op");
     assert_eq!(cp.list()[0].entry, None);
+}
+
+/// A store that holds many more turns than are kept (pruning failed for a while, or an older build kept more) is back at
+/// the limit after one turn.
+#[test]
+fn a_store_far_over_the_limit_is_pruned_to_it_by_the_next_turn() {
+    let fx = Fixture::new();
+    let mut cp = fx.open();
+    cp.begin_turn("turn").expect("begin");
+    cp.finish_turn().expect("finish");
+    let turns = fx.session.path().join("checkpoints/turns");
+    let first = fs::read_to_string(turns.join("1.json")).expect("manifest");
+    assert!(first.contains("\"id\": 1,"), "{first}");
+    for id in 2..=200 {
+        let copy = first.replace("\"id\": 1,", &format!("\"id\": {id},"));
+        fs::write(turns.join(format!("{id}.json")), copy).expect("write manifest");
+    }
+    let mut cp = fx.open();
+    assert_eq!(cp.list().len(), 200);
+
+    cp.begin_turn("the next one").expect("begin");
+    cp.finish_turn().expect("finish");
+    let ids: Vec<u64> = cp.list().iter().map(|t| t.id).collect();
+    assert_eq!((ids.len(), ids[0], ids[49]), (50, 201, 152), "the newest 50");
+    assert_eq!(fs::read_dir(&turns).expect("turns").count(), 50);
 }

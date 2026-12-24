@@ -130,13 +130,103 @@ fn rm_rules() {
         ("rm -rf \"$(pwd)/x\"", Some("rm.recursive-force-dynamic-target")),
         ("rm -rf .git", Some("rm.git-metadata")),
         ("rm .git/hooks/pre-commit", Some("rm.git-metadata")),
-        ("cd / && rm -rf usr", Some("rm.recursive-force-dynamic-target")),
-        ("(cd /; rm -rf usr)", Some("rm.recursive-force-dynamic-target")),
+        ("cd / && rm -rf usr", Some("rm.recursive-force-outside-cwd")),
+        ("(cd /; rm -rf usr)", Some("rm.recursive-force-outside-cwd")),
         ("cd / && rm -rf /tmp/x", None),
-        ("cd sub && rm -rf build", Some("rm.recursive-force-dynamic-target")),
-        ("cd && rm -rf x", Some("rm.recursive-force-dynamic-target")),
+        ("cd sub && rm -rf build", None),
+        ("cd && rm -rf x", Some("rm.recursive-force-outside-cwd")),
         ("cd $X && rm -rf build", Some("rm.recursive-force-dynamic-target")),
         ("cd $X && rm -rf /tmp/y", None),
+    ]);
+}
+
+/// The folder is followed through the command: 131 of 184 refusals named a folder that is written out in the same line.
+#[test]
+fn a_recursive_delete_is_judged_in_the_folder_it_runs_in() {
+    table(&[
+        ("cd /tmp/x && rm -rf build", None),
+        ("cd /work/proj/engine && rm -rf target/debug && cargo build", None),
+        ("mkdir -p /tmp/x; cd /tmp/x; rm -rf build", None),
+        ("cd sub && rm -rf ../../other", Some("rm.recursive-force-outside-cwd")),
+        ("cd ~/build && rm -rf old", Some("rm.recursive-force-outside-cwd")),
+        ("(cd /tmp && ls); rm -rf build", None),
+        ("(cd ~ && ls) && (cd /tmp/x && rm -rf y)", None),
+        ("bash -c 'cd ~'; rm -rf build", None),
+        ("x=$(cd web && pwd); rm -rf dist", None),
+        ("cd ~ | true; rm -rf build", None),
+        ("pushd sub && rm -rf a && popd && rm -rf b", None),
+        // A `cd` that may have failed: both folders count.
+        ("cd build; rm -rf *", Some("rm.recursive-force-cwd-self")),
+        ("cd build && rm -rf *", None),
+        ("cd /tmp/x; rm -rf ../y", Some("rm.recursive-force-outside-cwd")),
+        // Folder changes that were not seen.
+        ("pushd / && rm -rf usr", Some("rm.recursive-force-outside-cwd")),
+        (
+            "pushd /home/u && rm -rf Documents",
+            Some("rm.recursive-force-outside-cwd"),
+        ),
+        ("pushd / ; popd; rm -rf usr", Some("rm.recursive-force-outside-cwd")),
+        ("popd && rm -rf x", Some("rm.recursive-force-dynamic-target")),
+        ("cd - && rm -rf x", Some("rm.recursive-force-dynamic-target")),
+        ("cd ~bob && rm -rf x", Some("rm.recursive-force-dynamic-target")),
+        (
+            "env -C /home/u rm -rf Documents",
+            Some("rm.recursive-force-outside-cwd"),
+        ),
+        (
+            "env --chdir=/home/u rm -rf Documents",
+            Some("rm.recursive-force-outside-cwd"),
+        ),
+        (
+            "sudo -D /home/u rm -rf Documents",
+            Some("rm.recursive-force-outside-cwd"),
+        ),
+        ("env -C /tmp/x rm -rf y; rm -rf build", None),
+    ]);
+}
+
+/// The words are judged as the shell expands them.
+#[test]
+fn a_recursive_delete_is_judged_by_what_its_words_expand_to() {
+    table(&[
+        ("rm -rf .*", Some("rm.git-metadata")),
+        ("rm -rf .g*", Some("rm.git-metadata")),
+        ("rm -rf sub/.??*", Some("rm.git-metadata")),
+        ("rm -rf .{git,cache}", Some("rm.git-metadata")),
+        ("rm -rf .cache*", None),
+        ("rm -rf {a,b}/target", None),
+        ("rm -rf out{1..3}", None),
+        ("rm -rf {../sibling,dist}", Some("rm.recursive-force-outside-cwd")),
+        ("rm -rf {..,x}", Some("rm.recursive-force-outside-cwd")),
+        ("rm -rf {/home/u,x}", Some("rm.recursive-force-root-or-home")),
+        ("rm -rf ~u", Some("rm.recursive-force-dynamic-target")),
+        ("find . -name x -{print,delete}", Some("find.delete")),
+        ("find . $'-delete'", Some("find.delete")),
+        ("d=/tmp/a; rm -rf \"$d\"", None),
+        ("d=build; rm -rf $d/x", None),
+        ("d=$(mktemp -d); touch $d/a; rm -rf \"$d\"", None),
+        (
+            "d=$(mktemp -d); rm -rf \"$d\"/*",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        (
+            "d=$(mktemp -d); rm -rf \"$d/../..\"",
+            Some("rm.recursive-force-root-or-home"),
+        ),
+        ("d=~; rm -rf $d", Some("rm.recursive-force-root-or-home")),
+        // The value at the use is not certain.
+        ("d=/; rm -rf $d; d=/tmp/a", Some("rm.recursive-force-dynamic-target")),
+        ("rm -rf $d; d=/tmp/a", Some("rm.recursive-force-dynamic-target")),
+        ("d=/tmp/a rm -rf $d", Some("rm.recursive-force-dynamic-target")),
+        (
+            "d=/tmp/a; for d in ~ x; do rm -rf $d; done",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        (
+            "test -d x && d=/tmp/a; rm -rf $d",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        ("d=$(cat list); rm -rf $d", Some("rm.recursive-force-dynamic-target")),
     ]);
 }
 
@@ -340,6 +430,148 @@ fn a_quoted_or_commented_heredoc_marker_hides_nothing() {
     ]);
 }
 
+/// `<<` in arithmetic is a shift. It was read as a heredoc that never ends, and the rest of the script went unchecked.
+#[test]
+fn a_shift_in_arithmetic_hides_nothing() {
+    table(&[
+        ("echo $((1<<2))\ngit reset --hard", Some("git.reset-hard")),
+        ("x=$((1<<20))\ngit reset --hard", Some("git.reset-hard")),
+        ("echo \"$((1<<20))\"\ngit reset --hard", Some("git.reset-hard")),
+        ("((x<<=1))\nrm -rf ~", Some("rm.recursive-force-root-or-home")),
+        (
+            "echo $((1<<2)); echo $(( $(git reset --hard) + 1 ))",
+            Some("git.reset-hard"),
+        ),
+        ("$((echo a); (git reset --hard))", Some("git.reset-hard")),
+        ("for ((i=0; i<(1<<3); i++)); do echo $i; done", None),
+        // Everything after a heredoc that never ends would go unchecked.
+        ("cat <<EOF\nx\ngit reset --hard", Some("shell.unparsed")),
+    ]);
+}
+
+/// The shell runs the substitutions of a body whose delimiter is not quoted, whoever reads the body.
+#[test]
+fn the_substitutions_of_an_unquoted_heredoc_are_commands() {
+    table(&[
+        ("cat <<EOF\n$(git reset --hard)\nEOF", Some("git.reset-hard")),
+        (
+            "cat > notes.md <<EOF\nUndo with `git reset --hard`.\nEOF",
+            Some("git.reset-hard"),
+        ),
+        ("cat <<EOF\nit's $(cat .env)\nEOF", Some("secret.file")),
+        ("cat <<'EOF'\n$(git reset --hard)\nEOF", None),
+        // A body inside a substitution belongs to the command in it.
+        ("x=$(bash <<'EOF'\ngit reset --hard\nEOF\n)", Some("git.reset-hard")),
+        ("x=$(cat <<'EOF'\nit's `git reset --hard` (\nEOF\n)", None),
+        (
+            "x=\"$(cat <<EOF\nit's $(git reset --hard)\nEOF\n)\"",
+            Some("git.reset-hard"),
+        ),
+        ("cat <<\\EOF\n$(git reset --hard)\nEOF", None),
+        ("cat <<EOF\n\\$(git reset --hard) and $HOME\nEOF", None),
+        ("bash <<< \"git reset --hard\"", Some("git.reset-hard")),
+        ("sh <<< 'rm -rf ~'", Some("rm.recursive-force-root-or-home")),
+    ]);
+}
+
+/// A redirection needs no space in front of it, and a quoted `>` is text.
+#[test]
+fn a_redirection_is_known_by_its_place_and_not_by_its_spaces() {
+    table(&[
+        ("cat img>/dev/sda", Some("redirect.block-device")),
+        ("cat img >| /dev/sda", Some("redirect.block-device")),
+        ("cat img &>/dev/sda", Some("redirect.block-device")),
+        ("git reset --hard>/dev/null", Some("git.reset-hard")),
+        ("git push --force>/dev/null 2>&1", Some("git.push-force")),
+        ("find . -delete>log", Some("find.delete")),
+        ("git stash clear>/dev/null", Some("git.stash-clear")),
+        ("rm -rf ~>/dev/null", Some("rm.recursive-force-root-or-home")),
+        ("cat<~/.ssh/config", Some("secret.file")),
+        ("grep '>' .env", Some("secret.file")),
+        ("echo a 2>&1 | cat", None),
+        ("cmd >&2 2>/dev/null; echo \"a > .env\"", None),
+        ("env >/tmp/e", None),
+        ("env 2>/tmp/e", Some("secret.dump-environment")),
+    ]);
+}
+
+/// Scripts that are whole for bash: 21 of 39 refusals as "unbalanced quotes" were of such.
+#[test]
+fn valid_quoting_is_read() {
+    table(&[
+        ("x=$(grep -c \"\\\"name\\\"\" package.json)", None),
+        (
+            "gh run view --jq \"$(printf '%s' \".jobs[]|select(.name|startswith(\\\"x\\\"))\")\"",
+            None,
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && cat > n.md <<'EOF'\ndon't\nEOF",
+            None,
+        ),
+        ("echo $'don\\'t'; git reset --hard # that's all", Some("git.reset-hard")),
+        ("echo \"$(echo \"$(echo ')')\")\"", None),
+        ("echo $(( 5 > 3 ))", None),
+        (&format!("echo {}x", "$(".repeat(5000)), Some("shell.unparsed")),
+    ]);
+}
+
+/// A name that is only secret because of its folder is found after a `cd` into it.
+#[test]
+fn a_secret_path_is_read_in_the_folder_the_command_is_in() {
+    table(&[
+        ("cd ~/.ssh && cat config", Some("secret.file")),
+        ("cd ~/.config/spidair/agent && cat auth.json", Some("secret.file")),
+        ("cd ~/.config/spidair/agent; cat auth.json", Some("secret.file")),
+        ("(cd ~/.ssh && ls); cat config", None),
+    ]);
+}
+
+/// One answer allows the whole command, so the block is the worst of what is in it and names the rest.
+#[test]
+fn a_command_is_blocked_for_the_worst_of_it_and_names_the_rest() {
+    let block = |command: &str| match check("bash", &json!({ "command": command }), &cx()) {
+        Verdict::Block { rule, also, target, .. } => (rule, also.into_iter().map(|(rule, _)| rule).collect(), target),
+        Verdict::Allow => ("allowed", Vec::new(), None),
+    };
+    let (rule, also, target) = block("git stash drop; rm -rf ~");
+    assert_eq!(
+        (rule, also),
+        ("rm.recursive-force-root-or-home", vec!["git.stash-drop"])
+    );
+    assert_eq!(target.as_deref(), Some(std::path::Path::new("/home/u")));
+    let (rule, also, _) = block("git reset --hard; git reset --hard; cat .env");
+    assert_eq!((rule, also), ("secret.file", vec!["git.reset-hard"]));
+    let (rule, also, _) = block("git reset --hard; echo 'open");
+    assert_eq!((rule, also), ("shell.unparsed", vec![]));
+}
+
+/// The redactor's marker stands for a value the model did not see: written into a file, it would replace the value.
+#[test]
+fn a_write_or_an_edit_does_not_put_a_marker_into_a_file() {
+    let marker = format!("key = [{}:sk-key-pattern]", "REDACTED");
+    let c = cx();
+    let rule = |tool: &str, input: serde_json::Value| rule_of(tool, &input, &c);
+    let refused = Some("input.redaction-marker");
+    assert_eq!(rule("write", json!({"path": "a.toml", "content": marker})), refused);
+    assert_eq!(
+        rule(
+            "edit",
+            json!({"path": "a.toml", "edits": [{"oldText": "x", "newText": marker}]})
+        ),
+        refused
+    );
+    assert_eq!(
+        rule("edit", json!({"path": "a.toml", "oldText": "x", "newText": marker})),
+        refused
+    );
+    assert_eq!(
+        rule("write", json!({"path": "a.md", "content": "[REDACTED] by hand"})),
+        None
+    );
+    let about_it = json!({"path": "a.md", "edits": [{"oldText": marker, "newText": format!("{marker}!")}]});
+    assert_eq!(rule("edit", about_it), None, "the file holds the marker itself");
+}
+
 #[test]
 fn hash_inside_a_word_is_not_a_comment() {
     table(&[
@@ -352,6 +584,36 @@ fn hash_inside_a_word_is_not_a_comment() {
 #[test]
 fn wrappers_do_not_hide_the_command() {
     table(&[
+        ("/usr/bin/sudo rm -rf /", Some("rm.recursive-force-root-or-home")),
+        ("/usr/bin/env git reset --hard", Some("git.reset-hard")),
+        ("sudo --user root rm -rf /", Some("rm.recursive-force-root-or-home")),
+        ("sudo -Eu root rm -rf /", Some("rm.recursive-force-root-or-home")),
+        ("sudo -uroot rm -rf /", Some("rm.recursive-force-root-or-home")),
+        ("stdbuf -o L git reset --hard", Some("git.reset-hard")),
+        ("setsid git reset --hard", Some("git.reset-hard")),
+        ("flock /tmp/l git push --force", Some("git.push-force")),
+        ("flock -o -w 5 /tmp/l git push --force", Some("git.push-force")),
+        ("flock /tmp/l -c 'git push --force'", Some("git.push-force")),
+        ("flock /tmp/l cargo test one", None),
+        ("env -S \"git reset --hard\"", Some("git.reset-hard")),
+        ("bash -O extglob -c 'git reset --hard'", Some("git.reset-hard")),
+        ("trap 'rm -rf ~' EXIT", Some("rm.recursive-force-root-or-home")),
+        ("trap - EXIT", None),
+        ("d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT", None),
+        ("ls | xargs -0n 1 rm -rf", Some("xargs.rm-recursive-force-dynamic")),
+        (
+            "ls | xargs --max-args 1 rm -rf",
+            Some("xargs.rm-recursive-force-dynamic"),
+        ),
+        (
+            "ls | xargs -I{} sh -c 'rm -rf {}'",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        (
+            "parallel 'rm -rf {}' ::: a b",
+            Some("rm.recursive-force-dynamic-target"),
+        ),
+        ("parallel 'gzip {}' ::: a b", None),
         ("nice -n 5 rm -rf ~", Some("rm.recursive-force-root-or-home")),
         ("ionice -c3 rm -rf ~", Some("rm.recursive-force-root-or-home")),
         ("exec rm -rf ~", Some("rm.recursive-force-root-or-home")),
@@ -591,6 +853,24 @@ fn file_tools() {
     assert_eq!(rule_of("find", &json!({ "pattern": "*.env" }), &c), None);
 }
 
+/// Every spelling the tools take names the file they open.
+#[test]
+fn a_file_tool_is_checked_on_the_file_it_opens() {
+    let c = cx();
+    let path = |tool: &str, p: &str| rule_of(tool, &json!({ "path": p }), &c);
+    for spelled in [
+        "@~/.ssh/config",
+        "file:///home/u/.ssh/config",
+        "file://localhost/home/u/.kube/config",
+        "@.netrc",
+        "file:///p/x%2Eenv",
+        "~/.aws/\u{00A0}x",
+    ] {
+        assert_eq!(path("read", spelled), Some("secret.file"), "{spelled}");
+        assert_eq!(path("edit", spelled), Some("secret.file"), "{spelled}");
+    }
+}
+
 /// Destructive rules are asked, secret rules are refused twice and asked on the third try, and the rest are refused.
 #[test]
 fn rule_classes_split_destructive_secret_and_refused() {
@@ -619,6 +899,7 @@ fn rule_classes_split_destructive_secret_and_refused() {
         "shell.too-deep",
         "shell.pipe-to-shell",
         "input.malformed",
+        "input.redaction-marker",
         "test.unfiltered-suite",
         "kill.self-match",
     ] {

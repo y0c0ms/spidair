@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
-use spidair_lazy::Registry;
+use spidair_lazy::{Bundle, Registry};
 use spidair_provider::{Auth, BustCause, CacheOptions, provider_with_cache};
 use spidair_testkit::mock_anthropic::{MockAnthropic, Reply};
 use spidair_types::{
@@ -260,6 +260,11 @@ struct Replay {
 
 impl Replay {
     async fn start() -> Self {
+        Self::start_with(vec![bundle("plan", "propose_plan"), bundle("web", "web_search")]).await
+    }
+
+    /// The run with the lazy bundles `bundles` (the standard ones of the voice session, or the replay's own).
+    async fn start_with(bundles: Vec<Bundle>) -> Self {
         let mock = MockAnthropic::start(Vec::new()).await;
         let model = native_model(MODEL, &mock.base_url());
         let busts: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -273,11 +278,7 @@ impl Replay {
         };
         let provider =
             provider_with_cache(&model, Auth::ApiKey(Secret("test-key".into())), cache.clone()).expect("provider");
-        let registry = Registry::new(
-            Vec::new(),
-            vec![bundle("plan", "propose_plan"), bundle("web", "web_search")],
-            None,
-        );
+        let registry = Registry::new(Vec::new(), bundles, None);
         let mut cfg = AgentConfig::new(provider, model);
         // A system prompt of the size of a real run (about 3000 tokens): a change in it or in `tools` is reported.
         cfg.system_prompt = "You are a coding assistant running inside spidair.\n".repeat(200);
@@ -473,6 +474,166 @@ async fn cache_replay_a_level_change_keeps_the_thinking_fields_and_the_prefix() 
         "no request busts the cache: {:#?}",
         replay.busts.lock().unwrap()
     );
+    // The operator's hard rule: the request after the change (and every request after that) reads at least the whole
+    // cache of the one before it, apart from the new turn.
+    let cache = replay.mock.cache_usage();
+    for (i, pair) in cache.windows(2).enumerate() {
+        let (previous_read, previous_write) = pair[0];
+        let (read, _) = pair[1];
+        assert!(
+            read >= previous_read + previous_write,
+            "request {} read {read} cached tokens, less than the previous request's cacheRead + cacheWrite = {}",
+            i + 2,
+            previous_read + previous_write
+        );
+    }
+}
+
+/// The conversation after a switch and a switch back. Both switches are allowed busts, the history is kept across
+/// them, and each same-model follow-up reads the whole cache of the previous request (`cacheRead >= previous
+/// cacheRead + cacheWrite`, the operator's hard rule).
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_a_switch_and_a_switch_back_keep_the_conversation_and_the_cache() {
+    let mut replay = Replay::start().await;
+    let large = large();
+    let mut seen = plain_turn(
+        &mut replay,
+        "first turn on the first model",
+        "hello first",
+        "first answer",
+        false,
+        0,
+    )
+    .await;
+    seen = plain_turn(
+        &mut replay,
+        "fill the history before the switch",
+        &large,
+        "filled",
+        false,
+        seen,
+    )
+    .await;
+    switch_to(&mut replay, OTHER_MODEL);
+    seen = plain_turn(
+        &mut replay,
+        "first turn on the other model",
+        "hello other",
+        "other answer",
+        true,
+        seen,
+    )
+    .await;
+    seen = plain_turn(
+        &mut replay,
+        "second turn on the other model",
+        "still other",
+        "other again",
+        false,
+        seen,
+    )
+    .await;
+    assert_last_request_reads_the_previous_cache(&replay.mock, "after the switch to the other model");
+    switch_to(&mut replay, MODEL);
+    seen = plain_turn(
+        &mut replay,
+        "first turn back on the first model",
+        "hello back",
+        "back answer",
+        true,
+        seen,
+    )
+    .await;
+    plain_turn(
+        &mut replay,
+        "second turn back on the first model",
+        "still back",
+        "back again",
+        false,
+        seen,
+    )
+    .await;
+    assert_last_request_reads_the_previous_cache(&replay.mock, "after the switch back");
+    assert_switch_back_kept_the_conversation(&replay);
+}
+
+/// One prompt answered by a text reply through the replay's real provider and capture server.
+async fn plain_turn(
+    replay: &mut Replay,
+    label: &'static str,
+    text: &str,
+    answer: &str,
+    expect_bust: bool,
+    seen: usize,
+) -> usize {
+    replay
+        .prompt(label, user(text), vec![Reply::Text(answer.into())], expect_bust, seen)
+        .await
+}
+
+/// Switches the replay to the model `id`: a declared bust, as the app's model switch is.
+fn switch_to(replay: &mut Replay, id: &'static str) {
+    replay.mock.expect_bust("model switch");
+    replay.model_id = id;
+    replay.agent.set_model(native_model(id, &replay.mock.base_url()));
+}
+
+/// Asserts the request timeline of the switch-and-back session: both models appear in order, the conversation is
+/// kept across both switches, and only the two switches busted the cache.
+fn assert_switch_back_kept_the_conversation(replay: &Replay) {
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let bodies = replay.mock.requests();
+    let models: Vec<&str> = bodies
+        .iter()
+        .map(|body| body["model"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        models,
+        [MODEL, MODEL, OTHER_MODEL, OTHER_MODEL, MODEL, MODEL],
+        "the requests switch to the other model and back"
+    );
+    let after_switch = bodies[2].to_string();
+    assert!(
+        after_switch.contains("hello first") && after_switch.contains("first answer"),
+        "the conversation reaches the other model: {after_switch}"
+    );
+    let after_switch_back = bodies[4].to_string();
+    for kept in [
+        "hello first",
+        "first answer",
+        "hello other",
+        "other answer",
+        "hello back",
+    ] {
+        assert!(
+            after_switch_back.contains(kept),
+            "the conversation after the switch back lost {kept:?}: {after_switch_back}"
+        );
+    }
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        replay.busts.lock().unwrap().len() == 2,
+        "only the two switches busted the cache: {:#?}",
+        replay.busts.lock().unwrap()
+    );
+}
+
+/// Asserts the operator's cache rule for the last request of `mock`: its `cacheRead` is at least the previous
+/// request's `cacheRead + cacheWrite`.
+fn assert_last_request_reads_the_previous_cache(mock: &MockAnthropic, when: &str) {
+    let cache = mock.cache_usage();
+    assert!(cache.len() >= 2, "{when}: at least two requests: {cache:?}");
+    let (previous_read, previous_write) = cache[cache.len() - 2];
+    let (read, _) = cache[cache.len() - 1];
+    assert!(
+        read >= previous_read + previous_write,
+        "{when}: cacheRead {read} < previous cacheRead {previous_read} + cacheWrite {previous_write}"
+    );
 }
 
 /// The session of the marker test: a model that takes mid-conversation effort, two turns at medium, then a change to high
@@ -575,4 +736,365 @@ async fn cache_replay_a_level_change_on_a_mid_convo_model_moves_only_the_markers
         "no request busts the cache: {:#?}",
         replay.busts.lock().unwrap()
     );
+}
+
+// ---- voice mode (design 19.4; spec VM-06, VM-100, VM-106). Each scenario is one process against the scripted mock. ----
+
+/// One voice-session prompt: a text answer, no bust expected (every voice step is an append or nothing).
+async fn voice_turn(replay: &mut Replay, seen: usize, label: &'static str, text: &str, answer: &str) -> usize {
+    replay
+        .prompt(label, user(text), vec![Reply::Text(answer.into())], false, seen)
+        .await
+}
+
+/// No request busted the prompt, and the mock refused none (the voice steps are appends or nothing at all).
+fn assert_no_voice_bust(replay: &Replay, seen: usize) {
+    assert_eq!(replay.busts.lock().unwrap().len(), seen, "no bust beyond the expected");
+}
+
+/// Voice on: one hidden notice carries the contract; turns before and after keep the prefix (VM-06, VM-100, VM-101).
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_on_then_turns() {
+    let mut replay = Replay::start().await;
+    let mut seen = 0;
+    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
+    seen = voice_turn(&mut replay, seen, "plain turn", "again", "again").await;
+    let contract = ext_voice::notice::Contract::new()
+        .set_voice(true)
+        .expect("the contract is due at voice on");
+    replay.agent.tell(notice(contract));
+    seen = voice_turn(&mut replay, seen, "voice turn", "one", "one").await;
+    seen = voice_turn(&mut replay, seen, "voice turn", "two", "two").await;
+    seen = voice_turn(&mut replay, seen, "voice turn", "three", "three").await;
+    assert_no_voice_bust(&replay, seen);
+}
+
+/// Voice off in the middle: the off line is one notice; the turns before and after carry no bust (VM-06, VM-100).
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_off_mid_session() {
+    let mut replay = Replay::start().await;
+    let mut seen = 0;
+    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
+    let mut contract = ext_voice::notice::Contract::new();
+    replay
+        .agent
+        .tell(notice(contract.set_voice(true).expect("contract at voice on")));
+    seen = voice_turn(&mut replay, seen, "voice turn", "one", "one").await;
+    replay
+        .agent
+        .tell(notice(contract.set_voice(false).expect("the off line at voice off")));
+    seen = voice_turn(&mut replay, seen, "plain turn", "two", "two").await;
+    seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
+    assert_no_voice_bust(&replay, seen);
+}
+
+/// A speed change and a voice change: helper and TTS settings only, so the agent's config and the prefix stay (VM-37, VM-100).
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_speed_and_voice_change() {
+    let mut replay = Replay::start().await;
+    let mut seen = 0;
+    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
+    let before = replay.agent.config().model.id.clone();
+    let mut speaker = spidair_voice::tts::Speaker::new();
+    speaker.set_speed(spidair_voice::tts::stepped(speaker.speed(), true));
+    let _ = spidair_voice::tts::voice_for(Some("af_bella"));
+    assert_eq!(
+        replay.agent.config().model.id,
+        before,
+        "a speed or voice change does not touch the model"
+    );
+    seen = voice_turn(&mut replay, seen, "plain turn", "again", "again").await;
+    seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
+    assert_no_voice_bust(&replay, seen);
+}
+
+/// A tool that waits for the test to release it, so a steer can arrive during the run.
+struct Gated {
+    gate: Arc<tokio::sync::Notify>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl Tool for Gated {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "gated".into(),
+            description: "Waits for the test".into(),
+            parameters: json!({"type": "object"}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let (gate, entered) = (Arc::clone(&self.gate), Arc::clone(&self.entered));
+        Box::pin(async move {
+            entered.notify_one();
+            gate.notified().await;
+            Ok(ToolOutcome::Done(ToolOutput::text("ran gated")))
+        })
+    }
+}
+
+/// A steer during a run (VM-106): it is delivered at the tool boundary of the same run, as an appended message, so the
+/// run takes two requests and no bust (design 19.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_steer_during_run() {
+    let mut replay = Replay::start().await;
+    let mut seen = 0;
+    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
+    let (gate, entered) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    replay.agent.set_tools(vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })]);
+    let before = replay.mock.requests().len();
+    replay
+        .mock
+        .push_replies(vec![tool_use("c1", "gated", json!({}), "steered answer")]);
+    replay.agent.start(user("run the tests"));
+    entered.notified().await;
+    replay.agent.steer(user("just check it, don't change anything"));
+    gate.notify_one();
+    replay.agent.wait_idle().await;
+    assert_eq!(
+        replay.mock.requests().len() - before,
+        2,
+        "the steer rides the run's tool boundary: two requests"
+    );
+    let requests = replay.mock.requests();
+    assert!(
+        serde_json::to_string(&requests[requests.len() - 1]).is_ok_and(|s| s.contains("don't change anything")),
+        "the steer is in the request after the tool"
+    );
+    assert_no_voice_bust(&replay, seen);
+}
+
+/// The navigation tool of the `ui-navigation` bundle (VM-66): the TUI registers the real one; the replay only needs its
+/// name and its schema in the request.
+struct OpenView;
+
+impl Tool for OpenView {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "open_view".into(),
+            description: "Open or switch to a side view by name".into(),
+            parameters: json!({"type": "object", "properties": {"view": {"type": "string"}}}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move { Ok(ToolOutcome::Done(ToolOutput::text("opened".to_owned()))) })
+    }
+}
+
+/// A voice session: the steps before the compaction, the compaction, then the first turn after it loads the
+/// `ui-navigation` bundle, and turns after that.
+fn voice_session() -> Vec<Step> {
+    let mut steps = before_compaction();
+    steps.extend([
+        Step::Compact,
+        Step::prompt(
+            "first turn after the compaction loads the navigation bundle (enable_tools ui-navigation)",
+            user("open the git view"),
+            vec![tool_use(
+                "toolu_nav",
+                "enable_tools",
+                json!({"bundle": "ui-navigation"}),
+                "navigation tools are loaded",
+            )],
+        ),
+        Step::prompt(
+            "turn with thinking",
+            user("and now the files"),
+            vec![thinking(9, "files")],
+        ),
+        Step::prompt("turn with thinking", user("keep going"), vec![thinking(10, "going")]),
+        Step::prompt("large turn", user(&large()), vec![thinking(11, "ok")]),
+    ]);
+    steps
+}
+
+/// VM-66 (`voice_bundle_load_after_compaction`): the navigation bundle is loaded in the first turn after a compaction. The
+/// only bust is the compaction; the load is anchored to its turn; and the bundle's tool is declared from the request
+/// after the load.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_replay_voice_bundle_load_after_compaction_busts_only_the_compaction() {
+    let navigation = Bundle::standard("ui-navigation", vec![Arc::new(OpenView) as Arc<dyn Tool>])
+        .expect("ui-navigation is a standard bundle");
+    let mut replay = Replay::start_with(vec![
+        bundle("plan", "propose_plan"),
+        bundle("web", "web_search"),
+        navigation,
+    ])
+    .await;
+    replay.run(voice_session()).await;
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}\nprovider busts: {:#?}",
+        violations.join("\n"),
+        replay.busts.lock().unwrap()
+    );
+    // A native model's `tools` array never grows: a tool loaded later travels as a `tool_addition` block of a
+    // mid-conversation system message (spidair-provider tools_wire, native_tools).
+    let last = replay.mock.requests().pop().expect("the session sent requests");
+    let added = last["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|block| block["type"] == "tool_addition" && block.to_string().contains("open_view"));
+    assert!(added, "open_view travels as a tool_addition block after the load");
+}
+
+/// VM-100 (spec scenario "Speed change"): the speed changes between two requests, through the real settings reader
+/// (`voice.speed` 1.25 saved, read by the core and applied to the helper's speaker). The second request's prefix equals the
+/// first's: the speed is helper-side, so the mock sees the same tools, system prompt and messages. The assert that the
+/// speaker changed makes the test fail if the change were lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm100_speed_change_keeps_the_request_prefix() {
+    let mut replay = Replay::start().await;
+    let seen = voice_turn(&mut replay, 0, "first request", "hello", "hi").await;
+    let saved = serde_json::json!({"voice.speed": 1.25});
+    let config = spidair_voice::VoiceConfig::from_map(saved.as_object().expect("an object")).expect("1.25 accepted");
+    let mut speaker = spidair_voice::tts::Speaker::new();
+    // Speeds are 0.5 to 2.0 in steps of 0.05: exact enough in f32.
+    #[expect(clippy::cast_possible_truncation, reason = "a speed in 0.5..=2.0")]
+    let speed = config.speed.get() as f32;
+    speaker.set_speed(speed);
+    assert!(
+        (speaker.speed() - 1.25).abs() < f32::EPSILON,
+        "the change reached the speaker"
+    );
+    let seen = voice_turn(&mut replay, seen, "second request", "again", "again").await;
+    assert_no_voice_bust(&replay, seen);
+}
+
+/// VM-103, F17: a model switch with voice on. The live order: turns, voice on (the contract notice from `ext_voice`), turns,
+/// a large turn, the switch, turns. The switch's warning is for the screen only: `Contract::model_switched` gives no notice,
+/// so nothing is told to the agent, and no request after the switch carries a second copy of the contract. The switch is
+/// the one bust of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_model_switch_no_notice() {
+    let mut replay = Replay::start().await;
+    let mut contract = ext_voice::notice::Contract::new();
+    let mut seen = replay
+        .prompt("plain turn", user("hello"), vec![thinking(1, "hi")], false, 0)
+        .await;
+    let on = contract.set_voice(true).expect("the contract is due at voice on");
+    replay.agent.tell(notice(on));
+    seen = replay
+        .prompt(
+            "voice on (one contract notice)",
+            user("listening"),
+            vec![thinking(2, "listening")],
+            false,
+            seen,
+        )
+        .await;
+    seen = replay
+        .prompt(
+            "plain turn with voice on",
+            user("how are you"),
+            vec![thinking(3, "fine")],
+            false,
+            seen,
+        )
+        .await;
+    seen = replay
+        .prompt(
+            "large turn with voice on",
+            user(&large()),
+            vec![thinking(4, "ok")],
+            false,
+            seen,
+        )
+        .await;
+    let before = replay.mock.requests().len();
+    replay.mock.expect_bust("model switch");
+    replay.model_id = other_model(replay.model_id);
+    replay
+        .agent
+        .set_model(native_model(replay.model_id, &replay.mock.base_url()));
+    // The Contract is asked what a model switch sends: nothing (VM-103). The screen warning is not part of it.
+    if let Some(notice_text) = contract.model_switched() {
+        replay.agent.tell(notice(notice_text));
+    }
+    assert!(contract.model_switched().is_none(), "a model switch sends no notice");
+    seen = replay
+        .prompt(
+            "first turn after the switch",
+            user("still there?"),
+            vec![thinking(5, "yes")],
+            true,
+            seen,
+        )
+        .await;
+    replay
+        .prompt(
+            "plain turn after the switch",
+            user("and now?"),
+            vec![Reply::Text("fine".into())],
+            false,
+            seen,
+        )
+        .await;
+    assert_eq!(replay.mock.exhausted(), 0, "the script covered every request");
+    let bodies = replay.mock.requests();
+    for (i, body) in bodies[before..].iter().enumerate() {
+        let copies = body.to_string().matches(ext_voice::notice::CONTRACT).count();
+        assert_eq!(
+            copies,
+            1,
+            "request {} after the switch carries {copies} copies of the contract (one, from voice on)",
+            before + i
+        );
+    }
+    let violations = replay.mock.cache_violations();
+    assert!(
+        violations.is_empty(),
+        "the request prefix moved:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// A speed change and a voice change, made the way the Settings tab saves them: the `voice.*` keys are read by the core
+/// (`VoiceConfig::from_map`) and the helper's speaker takes the speed and the voice. Neither reaches the agent, so the
+/// request prefix and the model stay (VM-37, VM-100). The asserts check the change took effect in the helper, so the test
+/// fails if the change were lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_speed_saved_in_settings_changes_the_speaker() {
+    let mut replay = Replay::start().await;
+    let mut seen = 0;
+    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
+    let before = replay.agent.config().model.id.clone();
+    let saved = serde_json::json!({"voice.speed": 1.25, "voice.voice": "af_bella"});
+    let config = spidair_voice::VoiceConfig::from_map(saved.as_object().expect("an object")).expect("both accepted");
+    let mut speaker = spidair_voice::tts::Speaker::new();
+    // Speeds are 0.5 to 2.0 in steps of 0.05: exact enough in f32.
+    #[expect(clippy::cast_possible_truncation, reason = "a speed in 0.5..=2.0")]
+    let speed = config.speed.get() as f32;
+    speaker.set_speed(speed);
+    assert!(
+        (speaker.speed() - 1.25).abs() < f32::EPSILON,
+        "the helper speaks at 1.25 from the next request"
+    );
+    assert_eq!(
+        spidair_voice::tts::voice_for(Some(&config.voice)),
+        "af_bella",
+        "the helper's voice changed"
+    );
+    assert_eq!(
+        replay.agent.config().model.id,
+        before,
+        "a speed or voice change does not touch the model"
+    );
+    seen = voice_turn(&mut replay, seen, "plain turn", "again", "again").await;
+    seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
+    assert_no_voice_bust(&replay, seen);
 }

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -16,25 +17,46 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 use spidair_types::{CancelToken, ContentBlock};
-use tokio::sync::Mutex;
 
 use crate::McpError;
 use crate::auth::{TokenStore, without_query};
 use crate::config::ServerSpec;
+use crate::connection::Connection;
 
 /// Time allowed for starting the server and finishing the MCP initialize handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time allowed for all pages of `tools/list`.
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Session = RunningService<RoleClient, ()>;
+
+/// The text a server's error starts with when it needs a sign-in (see [`login_required`]).
+const LOGIN_REQUIRED: &str = "login required";
+
+/// The last failure of a server, as `/mcp` shows it: the message without the server's name, and whether the server asks
+/// for a sign-in. It is cleared by the next connect or list that works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    /// What went wrong.
+    pub message: String,
+    /// The server needs an OAuth sign-in before it can be used.
+    pub login_required: bool,
+}
 
 /// One MCP server: its spec, and the connection once it is up. Construction does no I/O; the first tool call (or
 /// `list_tools`) connects. Dropping the server ends the connection, which kills a stdio child.
 pub struct McpServer {
     name: String,
     spec: ServerSpec,
-    session: Mutex<Option<Session>>,
+    connection: Connection<Session>,
+    /// How long the server may take to list its tools.
+    list_limit: Duration,
     /// Directory of the token files (see [`TokenStore`]). `None` means no stored token is used.
     auth_dir: Option<PathBuf>,
+    /// False while the server is disabled: no connection is made, and calls are refused with [`McpError::Disabled`].
+    enabled: AtomicBool,
+    /// The last failure, `None` after a connect or list that worked.
+    fault: std::sync::Mutex<Option<Fault>>,
 }
 
 /// A tool of a remote server, as listed by `tools/list`.
@@ -63,8 +85,11 @@ impl McpServer {
         Self {
             name: name.into(),
             spec,
-            session: Mutex::new(None),
+            connection: Connection::none(),
+            list_limit: LIST_TIMEOUT,
             auth_dir: None,
+            enabled: AtomicBool::new(true),
+            fault: std::sync::Mutex::new(None),
         }
     }
 
@@ -74,6 +99,75 @@ impl McpServer {
     pub fn with_auth_dir(mut self, auth_dir: PathBuf) -> Self {
         self.auth_dir = Some(auth_dir);
         self
+    }
+
+    /// Gives the server `limit` to list its tools, instead of [`LIST_TIMEOUT`].
+    #[must_use]
+    pub fn with_list_limit(mut self, limit: Duration) -> Self {
+        self.list_limit = limit;
+        self
+    }
+
+    /// Starts disabled when `enabled` is false (the `mcp.json` entry says `"disabled": true`).
+    #[must_use]
+    pub fn with_enabled(self, enabled: bool) -> Self {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        self
+    }
+
+    /// Whether the server may connect and be called.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Turns the server on or off for this process. Off ends the connection, so the server process stops; calls are
+    /// refused until it is turned on again. The flag is stored while the connection slot is held, so a call that gets
+    /// the slot after this sees it (see [`McpServer::peer`]).
+    pub async fn set_enabled(&self, on: bool) {
+        self.connection
+            .end_if(|| {
+                self.enabled.store(on, Ordering::SeqCst);
+                !on
+            })
+            .await;
+    }
+
+    /// Whether a connection is up right now (not while one is being made).
+    pub fn connected(&self) -> bool {
+        self.connection.is_up()
+    }
+
+    /// Ends the connection, if any. The next call or list connects again.
+    pub async fn disconnect(&self) {
+        self.connection.end_if(|| true).await;
+    }
+
+    /// The last failure of this server, if its last connect, list or call failed.
+    pub fn fault(&self) -> Option<Fault> {
+        self.fault.lock().ok().and_then(|f| f.clone())
+    }
+
+    fn note_fault(&self, err: &McpError) {
+        let message = match err {
+            McpError::Connect { message, .. } | McpError::Protocol { message, .. } | McpError::Call { message, .. } => {
+                message.clone()
+            }
+            other => other.to_string(),
+        };
+        let message = without_url_queries(&message);
+        let login_required = message.starts_with(LOGIN_REQUIRED);
+        if let Ok(mut fault) = self.fault.lock() {
+            *fault = Some(Fault {
+                message,
+                login_required,
+            });
+        }
+    }
+
+    fn clear_fault(&self) {
+        if let Ok(mut fault) = self.fault.lock() {
+            *fault = None;
+        }
     }
 
     /// The name of the server in `mcp.json`.
@@ -88,17 +182,30 @@ impl McpServer {
 
     /// Lists all tools of the server, following pagination. Connects first if needed.
     pub async fn list_tools(&self) -> Result<Vec<RemoteTool>, McpError> {
-        let peer = self.peer().await?;
-        let tools = match peer.list_all_tools().await {
+        let (number, peer) = self.peer().await?;
+        // A server may shake hands and then never answer. The start of the engine waits for this list.
+        let Ok(listed) = tokio::time::timeout(self.list_limit, peer.list_all_tools()).await else {
+            self.connection.end(number).await;
+            let err = McpError::Protocol {
+                server: self.name.clone(),
+                message: format!("no answer to tools/list within {} s", self.list_limit.as_secs()),
+            };
+            self.note_fault(&err);
+            return Err(err);
+        };
+        let tools = match listed {
             Ok(tools) => tools,
             Err(e) => {
-                self.end_if_broken(&e).await;
-                return Err(self.request_failure(&e, |message| McpError::Protocol {
+                self.end_if_broken(number, &e).await;
+                let err = self.request_failure(&e, |message| McpError::Protocol {
                     server: self.name.clone(),
                     message,
-                }));
+                });
+                self.note_fault(&err);
+                return Err(err);
             }
         };
+        self.clear_fault();
         Ok(tools.into_iter().map(remote_tool).collect())
     }
 
@@ -116,7 +223,7 @@ impl McpServer {
                 });
             }
         }
-        let peer = self.peer().await?;
+        let (number, peer) = self.peer().await?;
         // `Peer::call_tool` sends `notifications/cancelled` when its future is dropped before the answer.
         let result = tokio::select! {
             biased;
@@ -124,30 +231,49 @@ impl McpServer {
             result = peer.call_tool(params) => result,
         };
         match result {
-            Ok(result) => Ok(CallResult {
-                content: result.content.into_iter().map(content_block).collect(),
-                is_error: result.is_error.unwrap_or(false),
-            }),
+            Ok(result) => {
+                self.clear_fault();
+                Ok(CallResult {
+                    content: result.content.into_iter().map(content_block).collect(),
+                    is_error: result.is_error.unwrap_or(false),
+                })
+            }
             Err(e) => {
-                self.end_if_broken(&e).await;
-                Err(self.request_failure(&e, |message| McpError::Call {
+                self.end_if_broken(number, &e).await;
+                let err = self.request_failure(&e, |message| McpError::Call {
                     tool: tool.to_owned(),
                     message,
-                }))
+                });
+                self.note_fault(&err);
+                Err(err)
             }
         }
     }
 
-    /// The peer of the live connection, connecting first when there is none.
-    async fn peer(&self) -> Result<Peer<RoleClient>, McpError> {
-        let mut slot = self.session.lock().await;
-        if let Some(session) = slot.as_ref() {
-            return Ok(session.peer().clone());
-        }
-        let session = self.connect().await?;
-        let peer = session.peer().clone();
-        *slot = Some(session);
-        Ok(peer)
+    /// The live connection's number and peer, connecting first when there is none.
+    async fn peer(&self) -> Result<(u64, Peer<RoleClient>), McpError> {
+        // Asked again once the connection's place is held: a turn-off may have stored the flag while this call waited for it.
+        let allowed = || {
+            if self.enabled() {
+                Ok(())
+            } else {
+                Err(McpError::Disabled {
+                    server: self.name.clone(),
+                })
+            }
+        };
+        allowed()?;
+        let connect = async {
+            let made = self.connect().await;
+            match &made {
+                Ok(_) => self.clear_fault(),
+                Err(err) => self.note_fault(err),
+            }
+            made
+        };
+        self.connection
+            .reach(allowed, connect, |live| live.peer().clone())
+            .await
     }
 
     async fn connect(&self) -> Result<Session, McpError> {
@@ -186,12 +312,27 @@ impl McpServer {
         }
     }
 
-    /// Forgets the connection when the transport is gone, so the next call reconnects.
-    async fn end_if_broken(&self, err: &ServiceError) {
+    /// Forgets connection `number` when its transport is gone, so the next call reconnects.
+    async fn end_if_broken(&self, number: u64, err: &ServiceError) {
         if matches!(err, ServiceError::TransportClosed | ServiceError::TransportSend(_)) {
-            self.session.lock().await.take();
+            self.connection.end(number).await;
         }
     }
+}
+
+/// The text with the query string and fragment of every URL in it cut off: a URL in an error can carry a token
+/// (`?key=`), and the panel shows the error. Words without `://` are kept as they are.
+fn without_url_queries(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            if word.contains("://") {
+                without_query(word).to_owned()
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Starts the child with the spec's environment added to ours. Its stderr is discarded so it cannot disturb the
@@ -216,7 +357,7 @@ fn init_text(server: &str, err: &ClientInitializeError) -> String {
 /// (interactive sessions), and anyone can with the CLI.
 fn login_required(server: &str) -> String {
     format!(
-        "login required: call the mcp__spidair__login tool with server \"{server}\" (or run `spidair mcp auth {server}`)"
+        "{LOGIN_REQUIRED}: call the mcp__spidair__login tool with server \"{server}\" (or run `spidair mcp auth {server}`)"
     )
 }
 
@@ -264,7 +405,35 @@ fn remote_tool(tool: Tool) -> RemoteTool {
 fn content_block(block: McpContent) -> ContentBlock {
     match block {
         McpContent::Text(text) => ContentBlock::text(text.text),
-        McpContent::Image(image) => ContentBlock::image(image.data, image.mime_type),
+        McpContent::Image(image) => match spidair_image::fit_base64(&image.data, &image.mime_type) {
+            Some((data, mime)) => ContentBlock::image(data, mime),
+            None => ContentBlock::text("[Image omitted: it is over the size limit and could not be scaled.]"),
+        },
         other => ContentBlock::text(serde_json::to_string(&other).unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_turned_off_while_a_call_waits_for_its_connection_is_not_started() {
+        let spec = ServerSpec::Stdio {
+            command: "/nonexistent/never-run".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let server = Arc::new(McpServer::new("gone", spec));
+        // A connection under way holds the slot. A call that read `enabled` before the switch waits for the slot.
+        let slot = server.connection.place.lock().await;
+        let connecting = Arc::clone(&server);
+        let waiting = tokio::spawn(async move { connecting.peer().await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The switch stores the flag under the slot, as `set_enabled(false)` does.
+        server.enabled.store(false, Ordering::SeqCst);
+        drop(slot);
+        let err = waiting.await.expect("task").expect_err("refused");
+        assert!(matches!(err, McpError::Disabled { .. }), "{err}");
     }
 }

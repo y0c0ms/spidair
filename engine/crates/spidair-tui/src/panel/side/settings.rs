@@ -4,13 +4,14 @@
 //! web-search.json for the search providers), and the rows extensions declare. The rows come from the host
 //! (`settings_rows`) through [`SettingsSide::set_rows`]; the page model ([`SettingsPage`]) moves the cursor and works the
 //! value keys. A change leaves as [`ViewRequest::SaveSetting`] (or a preview of the theme, or the glyph tier) for the app
-//! to carry out, and the tab stays open. `/` filters the rows by their label, group and section; `alt+0` shows the tab
-//! (see `SidePanel`). The tab is always the last one (see [`SideView::stays_last`]). The design is in
-//! `docs/engine/design/settings-tab.md`.
+//! to carry out, and the tab stays open. The wheel scrolls the list and takes the cursor along when its row leaves the
+//! window; `PageUp` and `PageDown` move the cursor by a window, `Home` and `End` to the ends. `/` filters the rows by their
+//! label, group and section; `alt+0` shows the tab (see `SidePanel`). The tab is always the last one (see
+//! [`SideView::stays_last`]). The design is in `docs/engine/design/settings-tab.md`.
 
 use std::any::Any;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::icons::ViewIcon;
 use super::{KeyHelp, RenderCtx, SideView, ViewRequest};
+use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
 use crate::settings::{
     Button, PageAction, RowKind, SaveKey, Section, SettingRow, SettingsPage, Tone, pins, value_text,
@@ -53,6 +55,14 @@ const KEYS: &[KeyHelp] = &[
     KeyHelp {
         key: "/",
         action: "filter",
+    },
+    KeyHelp {
+        key: "pgup pgdn",
+        action: "page",
+    },
+    KeyHelp {
+        key: "home end",
+        action: "first, last",
     },
     KeyHelp {
         key: "esc",
@@ -129,6 +139,14 @@ fn window_start(cursor: usize, total: usize, size: usize) -> usize {
     cursor.saturating_sub(size / 2).min(total.saturating_sub(size))
 }
 
+/// The row on line `line` of the list, `None` on a heading.
+fn row_of(lines: &[Entry], line: usize) -> Option<usize> {
+    match lines.get(line) {
+        Some(Entry::Row(row)) => Some(*row),
+        _ => None,
+    }
+}
+
 /// `text` cut to `cols` columns and padded with spaces to `cols`.
 fn fit(text: &str, cols: usize) -> String {
     let cut = clip_to(text, cols);
@@ -162,6 +180,12 @@ pub struct SettingsSide {
     filtering: bool,
     /// The theme `settings.json` names (the saved one). A Theme row that holds another value is a preview.
     theme_saved: Option<String>,
+    /// The first line of the list the last frame drew, and how many lines it had room for.
+    start: usize,
+    height: usize,
+    /// The wheel put the window where it is: it stays there while the cursor is in it. Until then the cursor's row is
+    /// in the middle.
+    scrolled: bool,
 }
 
 impl Default for SettingsSide {
@@ -180,6 +204,9 @@ impl SettingsSide {
             filter: String::new(),
             filtering: false,
             theme_saved: None,
+            start: 0,
+            height: 0,
+            scrolled: false,
         }
     }
 
@@ -225,6 +252,90 @@ impl SettingsSide {
         self.page.show_only(|row| query.is_empty() || matches(row, &query));
     }
 
+    /// The lines of the list, and the line the cursor's row is on.
+    fn lines(&self) -> (Vec<Entry>, usize) {
+        let lines = entries(self.page.rows(), &self.page.shown_rows());
+        let cursor = self
+            .page
+            .cursor_index()
+            .and_then(|row| lines.iter().position(|line| *line == Entry::Row(row)))
+            .unwrap_or(0);
+        (lines, cursor)
+    }
+
+    /// The first line of a window of `size` lines over `total`: where the wheel put it, moved only as far as the cursor's
+    /// line needs, or else around the cursor's line.
+    fn window(&self, cursor: usize, total: usize, size: usize) -> usize {
+        if !self.scrolled || size == 0 {
+            return window_start(cursor, total, size);
+        }
+        self.start
+            .max((cursor + 1).saturating_sub(size))
+            .min(cursor)
+            .min(total.saturating_sub(size))
+    }
+
+    /// The wheel: the window moves `by` lines, and the cursor goes to the nearest row still in it when its own is not.
+    fn scroll(&mut self, by: isize) {
+        let (lines, cursor) = self.lines();
+        // A number edit stays on its row, and a list that fits has nowhere to go.
+        if self.page.is_editing() || self.height == 0 || lines.len() <= self.height {
+            return;
+        }
+        let start = self
+            .window(cursor, lines.len(), self.height)
+            .saturating_add_signed(by)
+            .min(lines.len() - self.height);
+        self.start = start;
+        self.scrolled = true;
+        let inside = start..start + self.height;
+        if inside.contains(&cursor) {
+            return;
+        }
+        let mut rows = inside.filter_map(|line| row_of(&lines, line));
+        let nearest = if cursor < start { rows.next() } else { rows.next_back() };
+        if let Some(row) = nearest {
+            self.page.select_row(row);
+        }
+    }
+
+    /// The keys that move the cursor over the list: one row, a window (`PageUp`, `PageDown`) or to an end (`Home`,
+    /// `End`). False for another key.
+    fn move_key(&mut self, key: KeyEvent) -> bool {
+        let (lines, cursor) = self.lines();
+        let page = self.height.saturating_sub(1).max(1);
+        let row = |line: usize| row_of(&lines, line);
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let target = match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                self.page_key(key);
+                None
+            }
+            // A window up or down, to the farthest row in it; a window with only headings in it goes on to the next row.
+            KeyCode::PageUp if plain => (cursor.saturating_sub(page)..cursor)
+                .find_map(row)
+                .or_else(|| (0..cursor).rev().find_map(row)),
+            KeyCode::PageDown if plain => (cursor + 1..=cursor + page)
+                .rev()
+                .find_map(row)
+                .or_else(|| (cursor + 1..lines.len()).find_map(row)),
+            KeyCode::Home if plain => (0..lines.len()).find_map(row),
+            KeyCode::End if plain => (0..lines.len()).rev().find_map(row),
+            _ => return false,
+        };
+        if let Some(row) = target {
+            self.page.select_row(row);
+        }
+        // The headings right above the cursor's row come into the window with it.
+        let (lines, cursor) = self.lines();
+        let headings = (0..cursor)
+            .rev()
+            .take_while(|&line| row_of(&lines, line).is_none())
+            .count();
+        self.start = self.start.min(cursor - headings);
+        true
+    }
+
     /// The value text of the row at `index`: the typed number during an edit, else the value, in the arrows of a choice
     /// or a number.
     fn shown_value(&self, index: usize, row: &SettingRow) -> String {
@@ -235,7 +346,7 @@ impl SettingsSide {
         };
         match row.kind {
             RowKind::Toggle | RowKind::Buttons(_) | RowKind::Pin => text,
-            RowKind::Choice(_) | RowKind::Number { .. } => format!("‹ {text} ›"),
+            RowKind::Choice(_) | RowKind::NamedChoice(_) | RowKind::Number { .. } => format!("‹ {text} ›"),
         }
     }
 
@@ -307,8 +418,10 @@ impl SettingsSide {
                 self.filter.push(c);
                 self.apply_filter();
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => self.page_key(key),
-            _ => {}
+            KeyCode::Left | KeyCode::Right => self.page_key(key),
+            _ => {
+                self.move_key(key);
+            }
         }
         true
     }
@@ -447,17 +560,14 @@ impl SettingsSide {
     }
 }
 
-/// A button drawn as a block: a filled accent block, or an outlined ok-coloured label. The focused one is reverse video.
+/// A button drawn as a block: a filled accent block, or an outlined ok-coloured label. The focused one is filled with the
+/// text colour (reverse video).
 fn button_span(button: &Button, focused: bool, cx: &RenderCtx<'_>) -> Span<'static> {
     let style = match button.tone {
-        Tone::Accent => cx.theme.bg(Token::Accent).add_modifier(Modifier::BOLD),
+        Tone::Accent => cx.theme.filled(Token::Accent),
         Tone::Ok => cx.theme.fg(Token::Success).add_modifier(Modifier::BOLD),
     };
-    let style = if focused {
-        style.add_modifier(Modifier::REVERSED)
-    } else {
-        style
-    };
+    let style = if focused { cx.theme.filled(Token::Text) } else { style };
     let text = match button.tone {
         Tone::Accent => format!(" {} ", button.label),
         Tone::Ok => format!("[{}]", button.label),
@@ -512,8 +622,7 @@ impl SideView for SettingsSide {
             height: area.height.saturating_sub(DETAIL_LINES + filter_line),
             ..area
         };
-        let shown = self.page.shown_rows();
-        if shown.is_empty() {
+        if self.page.shown_rows().is_empty() {
             buf.set_line(
                 area.x,
                 list.y,
@@ -526,13 +635,10 @@ impl SideView for SettingsSide {
             self.render_detail(area, buf, cx);
             return;
         }
-        let list_entries = entries(self.page.rows(), &shown);
-        let cursor_line = self
-            .page
-            .cursor_index()
-            .and_then(|cursor| list_entries.iter().position(|e| *e == Entry::Row(cursor)))
-            .unwrap_or(0);
-        let start = window_start(cursor_line, list_entries.len(), usize::from(list.height));
+        let (list_entries, cursor_line) = self.lines();
+        self.height = usize::from(list.height);
+        self.start = self.window(cursor_line, list_entries.len(), self.height);
+        let start = self.start;
         for (line, entry) in list_entries.iter().enumerate().skip(start) {
             let Some(y) = line_at(list, line - start) else {
                 break;
@@ -582,12 +688,22 @@ impl SideView for SettingsSide {
                 self.keep_theme();
                 true
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
                 self.page_key(key);
                 true
             }
-            _ => false,
+            _ => self.move_key(key),
         }
+    }
+
+    fn on_mouse(&mut self, ev: MouseEvent, _area: Rect, wheel: Wheel) -> bool {
+        let rows = isize::from(wheel.rows);
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.scroll(-rows),
+            MouseEventKind::ScrollDown => self.scroll(rows),
+            _ => return false,
+        }
+        true
     }
 
     fn take_request(&mut self) -> Option<ViewRequest> {
@@ -1026,6 +1142,22 @@ mod tests {
 
     #[test]
     fn the_action_bar_draws_both_buttons_and_the_focus_is_reverse_video() {
+        let theme = Theme::default();
+        let cx = RenderCtx {
+            theme: &theme,
+            low_motion: true,
+            now: std::time::Instant::now(),
+            icons: IconMode::Unicode,
+        };
+        let button = Button {
+            label: "Restart".into(),
+            tone: Tone::Accent,
+            command: "/restart".into(),
+        };
+        let filled = |token| theme.fg(token).add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        assert_eq!(button_span(&button, false, &cx).style, filled(Token::Accent));
+        assert_eq!(button_span(&button, true, &cx).style, filled(Token::Text));
+
         let mut tab = SettingsSide::new();
         tab.set_rows(vec![actions()]);
         let lines = lines_of(&mut tab, 60, 4);
@@ -1064,5 +1196,160 @@ mod tests {
         );
         let nerd = lines_with(&mut tab, 60, 8, IconMode::Nerd);
         assert!(nerd.iter().any(|l| l.contains('\u{f1e6}')), "{nerd:?}");
+    }
+
+    /// A list of `n` harness rows (`r00`, `r01`, …) in groups of five: taller than the windows below.
+    fn long_tab(n: usize) -> SettingsSide {
+        let rows = (0..n)
+            .map(|i| harness(&format!("Group {}", i / 5), &format!("r{i:02}"), json!(false)))
+            .collect();
+        let mut tab = SettingsSide::new();
+        tab.set_rows(rows);
+        tab
+    }
+
+    fn wheel(tab: &mut SettingsSide, kind: MouseEventKind, rows: u8) -> bool {
+        let ev = MouseEvent {
+            kind,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        let step = Wheel {
+            rows,
+            ..Wheel::default()
+        };
+        tab.on_mouse(ev, Rect::new(0, 0, 40, 12), step)
+    }
+
+    /// The rows on screen, and that the cursor's row is one of them.
+    fn on_screen(tab: &mut SettingsSide, height: u16) -> Vec<String> {
+        let lines = lines_of(tab, 40, height);
+        let list = &lines[..usize::from(height - DETAIL_LINES)];
+        assert!(
+            list.iter().any(|line| line.contains('›')),
+            "the cursor is in view: {list:?}"
+        );
+        list.iter()
+            .filter_map(|line| line.split("label of ").nth(1))
+            .map(|rest| rest.chars().take(3).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_list_at_once_and_reaches_both_ends() {
+        let mut tab = long_tab(30);
+        assert_eq!(on_screen(&mut tab, 12).first().map(String::as_str), Some("r00"));
+        // The section heading leaves with the first event, the group's with the second: no dead events at the top.
+        let before = lines_of(&mut tab, 40, 12);
+        assert!(wheel(&mut tab, MouseEventKind::ScrollDown, 1));
+        let after = lines_of(&mut tab, 40, 12);
+        assert_eq!(
+            after[..8].iter().map(|l| l.replace('›', " ")).collect::<Vec<_>>(),
+            before[1..9].iter().map(|l| l.replace('›', " ")).collect::<Vec<_>>()
+        );
+        assert_eq!(tab.cursor_index(), Some(0), "the cursor stays while its row is in view");
+        assert!(wheel(&mut tab, MouseEventKind::ScrollDown, 3));
+        assert_eq!(on_screen(&mut tab, 12).first().map(String::as_str), Some("r02"));
+        assert_eq!(tab.cursor_index(), Some(2), "then it goes along");
+        for _ in 0..60 {
+            wheel(&mut tab, MouseEventKind::ScrollDown, 1);
+            on_screen(&mut tab, 12);
+        }
+        assert_eq!(on_screen(&mut tab, 12).last().map(String::as_str), Some("r29"));
+        for _ in 0..60 {
+            wheel(&mut tab, MouseEventKind::ScrollUp, 1);
+            on_screen(&mut tab, 12);
+        }
+        assert!(
+            lines_of(&mut tab, 40, 12)[0].contains("Harness"),
+            "the top again, with its heading"
+        );
+    }
+
+    #[test]
+    fn page_keys_move_a_window_and_home_and_end_go_to_the_ends() {
+        let mut tab = long_tab(30);
+        on_screen(&mut tab, 12);
+        assert!(tab.on_key(key(KeyCode::PageDown)));
+        // Ten lines of list: nine lines down from r00 (line 2) is line 11, r08 (the heading of Group 1 is line 7).
+        assert_eq!(tab.cursor_index(), Some(8));
+        on_screen(&mut tab, 12);
+        assert!(tab.on_key(key(KeyCode::PageUp)));
+        assert_eq!(tab.cursor_index(), Some(0));
+        assert!(tab.on_key(key(KeyCode::End)));
+        assert_eq!(tab.cursor_index(), Some(29));
+        assert_eq!(on_screen(&mut tab, 12).last().map(String::as_str), Some("r29"));
+        assert!(
+            tab.on_key(key(KeyCode::PageDown)),
+            "at the end the key is still the tab's"
+        );
+        assert_eq!(tab.cursor_index(), Some(29));
+        assert!(tab.on_key(key(KeyCode::Home)));
+        assert_eq!(tab.cursor_index(), Some(0));
+        assert!(lines_of(&mut tab, 40, 12)[0].contains("Harness"));
+        // A window of one line still moves, over the headings too.
+        lines_of(&mut tab, 40, 3);
+        for want in 1..30 {
+            tab.on_key(key(KeyCode::PageDown));
+            assert_eq!(tab.cursor_index(), Some(want));
+            on_screen(&mut tab, 3);
+        }
+    }
+
+    #[test]
+    fn a_key_after_the_wheel_moves_from_the_window_on_screen() {
+        let mut tab = long_tab(30);
+        on_screen(&mut tab, 12);
+        for _ in 0..12 {
+            wheel(&mut tab, MouseEventKind::ScrollDown, 1);
+        }
+        let first = on_screen(&mut tab, 12);
+        tab.on_key(key(KeyCode::Down));
+        assert_eq!(
+            on_screen(&mut tab, 12),
+            first,
+            "the window does not jump to put the cursor in its middle"
+        );
+        for _ in 0..30 {
+            tab.on_key(key(KeyCode::Up));
+            on_screen(&mut tab, 12);
+        }
+        assert!(
+            lines_of(&mut tab, 40, 12)[0].contains("Harness"),
+            "the headings come back with the first row"
+        );
+    }
+
+    #[test]
+    fn the_wheel_leaves_a_number_edit_and_a_list_that_fits_alone() {
+        let mut tab = long_tab(3);
+        on_screen(&mut tab, 12);
+        assert!(wheel(&mut tab, MouseEventKind::ScrollDown, 3));
+        assert_eq!(tab.cursor_index(), Some(0));
+        assert!(lines_of(&mut tab, 40, 12)[0].contains("Harness"));
+
+        let mut rows: Vec<SettingRow> = long_tab(30).rows().to_vec();
+        rows[0].kind = RowKind::Number {
+            step: 1.0,
+            min: None,
+            max: None,
+        };
+        rows[0].value = json!(4);
+        let mut tab = SettingsSide::new();
+        tab.set_rows(rows);
+        on_screen(&mut tab, 12);
+        tab.on_key(key(KeyCode::Enter));
+        tab.on_key(key(KeyCode::Char('7')));
+        for _ in 0..20 {
+            wheel(&mut tab, MouseEventKind::ScrollDown, 1);
+        }
+        assert_eq!(tab.cursor_index(), Some(0), "the row being typed stays");
+        assert!(tab.takes_esc(), "and its edit is still open");
+        // No room for a list: nothing to scroll, nothing panics.
+        for height in 0..4 {
+            lines_of(&mut tab, 40, height);
+            wheel(&mut tab, MouseEventKind::ScrollDown, 1);
+        }
     }
 }

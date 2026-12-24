@@ -20,6 +20,8 @@ pub(crate) enum Reply {
     Sse(Vec<String>),
     /// A status with headers and body.
     Status(u16, Vec<(&'static str, &'static str)>, String),
+    /// The connection is closed with no answer (a server or a network that is down).
+    Down,
     /// 200, the chunks, then the connection stays open.
     Hang(Vec<String>),
 }
@@ -30,6 +32,8 @@ pub(crate) struct Seen {
     pub(crate) path: String,
     pub(crate) headers: BTreeMap<String, String>,
     pub(crate) body: serde_json::Value,
+    /// The body as it came, byte for byte.
+    pub(crate) raw: Vec<u8>,
 }
 
 pub(crate) struct Mock {
@@ -83,8 +87,14 @@ async fn serve(mut sock: TcpStream, reply: Option<Reply>, log: Arc<Mutex<Vec<See
         let n = sock.read(&mut chunk).await.unwrap();
         buf.extend_from_slice(&chunk[..n]);
     }
-    let body = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or_default();
-    log.lock().unwrap().push(Seen { path, headers, body });
+    let raw = buf[head_end..head_end + len].to_vec();
+    let body = serde_json::from_slice(&raw).unwrap_or_default();
+    log.lock().unwrap().push(Seen {
+        path,
+        headers,
+        body,
+        raw,
+    });
     match reply.expect("no reply left") {
         Reply::Status(code, headers, body) => {
             let mut out = format!(
@@ -101,6 +111,7 @@ async fn serve(mut sock: TcpStream, reply: Option<Reply>, log: Arc<Mutex<Vec<See
         Reply::Sse(chunks) => {
             write_sse(&mut sock, &chunks).await;
         }
+        Reply::Down => return,
         Reply::Hang(chunks) => {
             write_sse(&mut sock, &chunks).await;
             tokio::time::sleep(Duration::from_mins(1)).await;

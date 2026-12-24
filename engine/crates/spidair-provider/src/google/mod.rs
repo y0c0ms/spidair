@@ -11,6 +11,8 @@ pub(crate) mod generative;
 pub(crate) mod vertex;
 pub(crate) mod wire;
 
+use std::time::Duration;
+
 use reqwest::Client;
 use serde_json::Value;
 use spidair_types::{AssistantEvent, CancelToken, Model};
@@ -43,6 +45,8 @@ pub(crate) struct Call<'a> {
     pub(crate) unwrap: Unwrap,
     /// Another URL for the same request, tried once when the server answers 429, 404 or 5xx.
     pub(crate) fallback_url: Option<String>,
+    /// The longest time the request may wait (`StreamRequest::longest_wait`).
+    pub(crate) longest_wait: Option<Duration>,
 }
 
 /// Starts `call` on the tokio runtime and returns the events of `model`'s response. A body or header that cannot
@@ -70,6 +74,8 @@ pub(crate) fn stream_gemini(
                         cache: None,
                         on_reject: None,
                         bearer: None,
+                        longest_wait: None,
+                        origins: Vec::new(),
                     })
                 })));
             }
@@ -81,7 +87,7 @@ pub(crate) fn stream_gemini(
                 },
             )
         });
-    crate::http::start(client, built, model, cancel)
+    crate::http::start(client, built, model, call.longest_wait, cancel)
 }
 
 /// Feeds SSE events to the chunk state machine.

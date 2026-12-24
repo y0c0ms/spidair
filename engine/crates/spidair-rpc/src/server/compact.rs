@@ -53,33 +53,36 @@ pub(crate) fn start(cx: &Context, id: Option<&str>, custom_instructions: Option<
         cx.fail(id, "compact", NOT_CONFIGURED);
         return;
     }
-    if !cx.agent.is_idle() {
+    // Set here, not in the task, so a `get_state` sent right after `compact` already sees `isCompacting`, and a second
+    // `compact` is refused before the first one's task has made the agent busy.
+    if !cx.agent.is_idle() || cx.compacting.running.swap(true, Ordering::SeqCst) {
         cx.fail(id, "compact", BUSY);
         return;
     }
-    // Set here, not in the task, so a `get_state` sent right after `compact` already sees `isCompacting`.
-    cx.compacting.running.store(true, Ordering::SeqCst);
     let agent = cx.agent.clone();
     let out = cx.out.clone();
     let compacting = cx.compacting.clone();
     let id = id.map(str::to_owned);
     let task = tokio::spawn(async move {
-        let result = agent.compact().await;
-        compacting.running.store(false, Ordering::SeqCst);
-        let line = match result {
-            Ok(outcome) => protocol::success(
-                id.as_deref(),
-                "compact",
-                // Pi's `CompactionResult`. The engine has no estimate after compaction and no usage: omitted.
-                Some(json!({
-                    "summary": outcome.summary,
-                    "firstKeptEntryId": outcome.first_kept_entry_id,
-                    "tokensBefore": outcome.tokens_before,
-                })),
-            ),
-            Err(e) => protocol::failure(id.as_deref(), "compact", &e.to_string()),
+        // The response goes out before the first event of a run that a prompt sent meanwhile starts.
+        let respond = |result: &spidair_types::Result<spidair_agent::CompactOutcome>| {
+            compacting.running.store(false, Ordering::SeqCst);
+            let line = match result {
+                Ok(outcome) => protocol::success(
+                    id.as_deref(),
+                    "compact",
+                    // Pi's `CompactionResult`. The engine has no estimate after compaction and no usage: omitted.
+                    Some(json!({
+                        "summary": outcome.summary,
+                        "firstKeptEntryId": outcome.first_kept_entry_id,
+                        "tokensBefore": outcome.tokens_before,
+                    })),
+                ),
+                Err(e) => protocol::failure(id.as_deref(), "compact", &e.to_string()),
+            };
+            let _ = out.send(line);
         };
-        let _ = out.send(line);
+        let _ = agent.compact_then(respond).await;
     });
     *cx.compacting.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
 }

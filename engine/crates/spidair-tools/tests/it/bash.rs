@@ -190,6 +190,98 @@ async fn timeout_after_shell_exit_names_background_writers() {
     assert!(t.ends_with("but background processes it started kept writing output until the timeout."));
 }
 
+/// A command whose background writer left the process group (`setsid`), so the kill does not reach it: it writes every
+/// 20 ms for `secs` seconds. The shell waits until it writes: on a busy machine it starts later than the shell ends.
+fn escaped_writer(secs: u32) -> String {
+    let writes = secs * 50;
+    format!("setsid sh -c 'for i in $(seq {writes}); do echo tick; sleep 0.02; done' & sleep 0.3; echo started")
+}
+
+#[tokio::test]
+async fn a_writer_that_left_the_group_does_not_hold_the_call_past_its_timeout() {
+    let start = Instant::now();
+    let out = settled(json!({"command": escaped_writer(8), "timeout": 0.5})).await;
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert!(
+        text(&out).contains("Command timed out after 0.5 seconds"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn a_writer_that_left_the_group_does_not_hold_a_cancelled_call() {
+    let ctx = ctx();
+    let cancel = ctx.cancel.clone();
+    let start = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    });
+    let out = run_in(json!({"command": escaped_writer(8)}), ctx).await;
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert!(text(&out).ends_with("Command aborted"), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn a_flood_of_output_does_not_hold_off_the_timeout() {
+    let start = Instant::now();
+    let out = settled(json!({"command": "yes", "timeout": 1})).await;
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(text(&out).contains("Command timed out after 1 seconds"));
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The engine exits right after it stopped its jobs: the runtime ends before the two seconds a terminated group gets.
+#[test]
+fn a_job_that_ignores_sigterm_does_not_outlive_the_runtime() {
+    let runtime = runtime();
+    let pid = runtime.block_on(async {
+        let command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30";
+        let args = json!({"command": command, "background": true});
+        let ToolOutcome::Pending(mut job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+            panic!("expected a job");
+        };
+        let mut progress = job.progress.take().unwrap();
+        let pid = loop {
+            match progress.recv().await.unwrap() {
+                JobProgress::LastLine(line) if !line.is_empty() => break line,
+                _ => {}
+            }
+        };
+        job.cancel.cancel();
+        // The command's task sees the cancel and sends the SIGTERM.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pid
+    });
+    drop(runtime);
+    assert_gone(&pid);
+}
+
+/// A job that ends at the SIGTERM does not hold the exit for the grace.
+#[test]
+fn a_job_that_ends_at_sigterm_does_not_delay_the_exit() {
+    let runtime = runtime();
+    runtime.block_on(async {
+        let args = json!({"command": "sleep 30", "background": true});
+        let ToolOutcome::Pending(job) = BashTool::default().execute("c".into(), args, ctx()).await.unwrap() else {
+            panic!("expected a job");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        job.cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    let start = Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+}
+
 #[tokio::test]
 async fn cancel_kills_the_group() {
     let c = ctx();

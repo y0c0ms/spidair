@@ -9,6 +9,15 @@ use std::time::Instant;
 
 static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
+static WATCHER: OnceLock<MarkWatcher> = OnceLock::new();
+
+/// Told the name of each startup step as it is marked.
+type MarkWatcher = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Tells `watcher` every step marked from now on: the loading screen names the step that runs. The first call wins.
+pub fn watch(watcher: MarkWatcher) {
+    WATCHER.set(watcher).ok();
+}
 
 fn sink() -> Option<&'static Mutex<File>> {
     SINK.get_or_init(|| {
@@ -22,6 +31,10 @@ fn sink() -> Option<&'static Mutex<File>> {
 /// Appends the line `step` with the time since the first mark, when the trace is on. The first mark is the process
 /// start: it is called first thing in the binary.
 pub fn mark(step: &str) {
+    crate::startup_steps::marked(step);
+    if let Some(watcher) = WATCHER.get() {
+        watcher(step);
+    }
     let Some(file) = sink() else { return };
     let start = START.get_or_init(Instant::now);
     if let Ok(mut file) = file.lock() {

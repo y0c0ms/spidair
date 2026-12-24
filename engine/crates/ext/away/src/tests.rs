@@ -658,6 +658,33 @@ fn the_usage_limit_holds_the_clock() {
     );
 }
 
+/// The host's word (`Extension::set_usage_waiting`, before each tick): an agent that waits five hours for its provider gets
+/// no reminder to restart or cancel healthy work, and the first one after it counts from the end of the wait.
+#[test]
+fn an_agent_that_waits_for_its_provider_is_not_reminded() {
+    let mut h = Harness::new();
+    h.ext.set_todo_list(TodoState {
+        items: vec![item(1, "build", TodoStatus::Pending)],
+    });
+    h.command("");
+    h.take();
+    let mut minute = 0.0;
+    while minute < 300.0 {
+        minute += 5.0;
+        set_now(T0 + minute * MINUTE);
+        Extension::set_usage_waiting(&mut h.ext, true);
+        h.with_cx(PortedExt::tick);
+        assert_eq!(sends(&h.take()), Vec::new(), "minute {minute}");
+    }
+    Extension::set_usage_waiting(&mut h.ext, false);
+    set_now(T0 + 340.0 * MINUTE);
+    h.with_cx(PortedExt::tick);
+    assert!(sends(&h.take()).is_empty(), "40 min after the wait");
+    set_now(T0 + 346.0 * MINUTE);
+    h.with_cx(PortedExt::tick);
+    assert_eq!(sends(&h.take()).len(), 1, "a real stall is told again");
+}
+
 #[test]
 fn a_flood_of_short_replies_brings_the_reminder_forward() {
     let mut h = Harness::new();
