@@ -286,10 +286,25 @@ fn limits_of(amount: AllocationArg) -> Limits {
     }
 }
 
+/// Launches `req` with its allocation (see [`allocation_of`]). What is left is read and taken in one step: the calls of one
+/// response run at the same time, and two of them would be given the same rest.
+pub(crate) fn launch_allocated(
+    runner: &Arc<Runner>,
+    remaining: Option<&Remaining>,
+    req: LaunchRequest,
+) -> crate::model::Result<RunId> {
+    let _granting = runner.granting();
+    let allocation = allocation_of(remaining, req.budget).map_err(crate::model::Error::Budget)?;
+    runner.launch_with(req, allocation)
+}
+
 /// The allocation a spawn gets: the limits its call names, else a quarter of what the parent has left on each axis the
 /// parent limits. More than the parent has left is refused. An axis the parent does not limit is unlimited, unless the
 /// call names it.
-fn allocation_of(remaining: Option<&Remaining>, requested: Option<Limits>) -> std::result::Result<Limits, String> {
+pub(crate) fn allocation_of(
+    remaining: Option<&Remaining>,
+    requested: Option<Limits>,
+) -> std::result::Result<Limits, String> {
     let asked = requested.unwrap_or_default();
     asked.validate().map_err(|e| e.to_string())?;
     let left = parent_remaining(remaining);
@@ -597,9 +612,7 @@ impl SubagentTool {
         // Each allocation is taken from what is left after the runs before it were launched (they are reserved as soon
         // as they are registered).
         let launch = reqs.into_iter().try_for_each(|r| {
-            let allocation =
-                allocation_of(self.remaining.as_ref(), r.req.budget).map_err(crate::model::Error::Budget)?;
-            self.runner.launch_with(r.req, allocation).map(|id| launched.push(id))
+            launch_allocated(&self.runner, self.remaining.as_ref(), r.req).map(|id| launched.push(id))
         });
         if let Err(e) = launch {
             for id in &launched {
@@ -711,11 +724,23 @@ impl SubagentTool {
         if set.is_none() && delta.is_none() {
             return Err("action budget needs budget (the new allocation) or delta (a change)".to_owned());
         }
-        let node = self
+        self.grant(id, set, delta)?;
+        self.runner.allocation_changed(id).await.map_err(|e| e.to_string())?;
+        let line = self
             .runner
             .registry()
             .get(id)
-            .ok_or_else(|| format!("unknown run {id}"))?;
+            .and_then(|n| n.budget_line())
+            .unwrap_or_else(|| "no limit".to_owned());
+        Ok(format!("Budget of {id}: {line}"))
+    }
+
+    /// The change of [`SubagentTool::change_budget`] in the registry: read, checked and taken in one step (see
+    /// [`launch_allocated`]).
+    fn grant(&self, id: &str, set: Option<AllocationArg>, delta: Option<DeltaArg>) -> std::result::Result<(), String> {
+        let registry = self.runner.registry();
+        let _granting = self.runner.granting();
+        let node = registry.get(id).ok_or_else(|| format!("unknown run {id}"))?;
         let mut next = node.allocation.unwrap_or_default();
         if let Some(set) = set {
             set_axes(&mut next, set, &node)?;
@@ -724,14 +749,7 @@ impl SubagentTool {
             add_delta(&mut next, delta)?;
         }
         self.headroom_for(id, next)?;
-        self.runner.set_allocation(id, next).await.map_err(|e| e.to_string())?;
-        let line = self
-            .runner
-            .registry()
-            .get(id)
-            .and_then(|n| n.budget_line())
-            .unwrap_or_else(|| "no limit".to_owned());
-        Ok(format!("Budget of {id}: {line}"))
+        registry.set_allocation(id, Some(next)).map_err(|e| e.to_string())
     }
 
     /// Whether the parent has what run `id` would take with `allocation`: the part of it the run does not already hold
@@ -1056,10 +1074,7 @@ async fn finish(runner: Arc<Runner>, mut plan: Plan, ids: Arc<Mutex<Vec<RunId>>>
             note = format!("Chain step {} of {steps} failed to launch: {e}", segments.len() + 1);
             break;
         }
-        let launched = allocation_of(remaining.as_ref(), step.req.budget)
-            .map_err(crate::model::Error::Budget)
-            .and_then(|allocation| runner.launch_with(step.req, allocation));
-        match launched {
+        match launch_allocated(&runner, remaining.as_ref(), step.req) {
             Ok(id) => {
                 unused -= 1;
                 lock(&ids).push(id.clone());
@@ -1104,12 +1119,7 @@ fn suspend_on(cancel: &CancelToken, runner: &Arc<Runner>, launched: Vec<RunId>, 
         }
         let mut runs = launched;
         runs.extend(lock(&ids).iter().cloned());
-        let mut ending = tokio::task::JoinSet::new();
-        for id in runs {
-            let runner = Arc::clone(&runner);
-            ending.spawn(async move { runner.suspend(&id).await });
-        }
-        while ending.join_next().await.is_some() {}
+        runner.suspend_all(runs).await;
     });
     Over(over)
 }

@@ -42,7 +42,7 @@ mod turn;
 mod usage_limit;
 mod usage_wait;
 
-pub use agent::{Agent, RequestBarrier};
+pub use agent::{Agent, Held, RequestBarrier};
 pub use compaction::{CompactOutcome, Compaction, context_tokens};
 pub use config::{AgentConfig, ContextHook, JobDelivered, Notifier};
 pub use effort::fixed_request_thinking;

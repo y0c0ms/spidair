@@ -46,8 +46,8 @@ fn enter_turn(agent: &Agent, pending: &mut Vec<Message>, added: &mut Vec<Message
     }
 }
 
-/// The turn loop of [`run`]. Returns the error text when the run ended on a usage limit (see `usage_wait`).
-async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<String> {
+/// The turn loop of [`run`]. Returns the usage limit the run ended on, if it did (see `usage_wait`).
+async fn run_turns(agent: Agent, initial: Vec<Message>, cancel: CancelToken) -> Option<usage_wait::Limit> {
     agent.with(|st| st.emit(&AgentEvent::AgentStart));
     let mut added: Vec<Message> = Vec::new();
     let mut pending = initial;
@@ -206,7 +206,7 @@ async fn end_failed_turn(
     message: AssistantMessage,
     added: &[Message],
     cancel: &CancelToken,
-) -> Option<String> {
+) -> Option<usage_wait::Limit> {
     let error = message.stop_reason == StopReason::Error;
     let limit = agent.with(|st| usage_wait::limit_of(st, &message));
     agent.with(|st| {
@@ -217,21 +217,28 @@ async fn end_failed_turn(
     });
     agent.settle_events(cancel).await;
     let resume_queued = error && !cancel.is_cancelled();
-    let resumed = agent.with(|st| {
+    agent.with(|st| {
         agent.end_run(st, added);
-        resume_queued && agent.start_queued_in(st)
-    });
-    if resumed { None } else { limit }
+        let resumed = resume_queued && agent.start_queued_in(st);
+        // Noted in the step that ends the run: a prompt right after it is an input the resume must not come after.
+        limit
+            .filter(|_| !resumed)
+            .map(|text| usage_wait::Limit::ended_run(st, text))
+    })
 }
 
 /// The steering messages that join the next turn after a tool batch. An aborted run takes none: its next turn would be
 /// aborted before it starts, and the queued message would be shown as that aborted turn's. They stay queued for the
 /// next run.
-fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
-    if cancel.is_cancelled() {
-        return Vec::new();
-    }
-    let taken = agent.with(crate::agent::State::take_steering);
+pub(crate) fn steering_for_next_turn(agent: &Agent, cancel: &CancelToken) -> Vec<Message> {
+    // Asked under the lock `Agent::abort` cancels under: an Esc in between would leave the steer in the aborted run.
+    let taken = agent.with(|st| {
+        if cancel.is_cancelled() {
+            Vec::new()
+        } else {
+            st.take_steering()
+        }
+    });
     let steers = taken.iter().filter(|m| matches!(m, Message::User(_))).count();
     if steers > 0 {
         log_line(&format!("queue: {steers} steer(s) taken at a tool boundary"));

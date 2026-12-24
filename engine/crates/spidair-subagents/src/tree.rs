@@ -286,6 +286,8 @@ impl Registry {
     }
 
     fn record_writes_lock(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.record_writes);
         self.record_writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -565,6 +567,8 @@ impl Registry {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<RunId, Entry>> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.runs);
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -619,6 +623,11 @@ fn status_name(status: RunStatus) -> &'static str {
 
 /// Writes `record` to the run's record file in `dir`.
 fn write_record(dir: &Path, record: &Record) -> Result<()> {
+    // The race tests explore what is in memory; thousands of schedules would spend their time on this file.
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        return Ok(());
+    }
     let text = serde_json::to_string(record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
     write_atomic(&dir.join(RECORD_FILE), text.as_bytes())
 }
@@ -679,6 +688,10 @@ fn read_record(dir: &Path) -> std::result::Result<Option<Record>, String> {
 /// Appends a section `## <status> <timestamp>` with `text` to an output file. A line of `text` that reads as such a header
 /// (a report that quotes another run's output) is written with a `\` before it, which [`last_section_text`] takes off.
 fn append_section(path: &Path, status: RunStatus, text: &str) -> Result<()> {
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        return Ok(());
+    }
     let text: Vec<String> = text
         .trim_end()
         .split('\n')

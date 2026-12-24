@@ -10,7 +10,7 @@ use spidair_types::{
     AssistantMessage, BoxFuture, CancelToken, CustomMessage, Extra, Message, UserContent, WAIT_TOO_LONG_KEY, ids,
 };
 
-use crate::agent::{Agent, Inner, State};
+use crate::agent::{Agent, Inner, State, spawn};
 use crate::usage_limit::{
     MAX_CYCLES, MAX_WAIT_MS, ResumePlan, ResumeSource, UsageWindow, clock_time, is_usage_limit, plan_resume,
     resume_status,
@@ -53,7 +53,7 @@ pub(crate) struct WaitState {
     note: Option<String>,
     /// Bumped by every user input, so a lookup that was started before the input does not schedule after it.
     inputs: u64,
-    /// The reset of a limit is being looked up: a resume may follow.
+    /// A run has ended on a limit whose reset is not known yet: a resume may follow.
     deciding: bool,
 }
 
@@ -73,6 +73,26 @@ fn resume_message(now: i64) -> Message {
     })
 }
 
+/// A usage limit that ended a run.
+pub(crate) struct Limit {
+    /// The error text of the run's last response.
+    text: String,
+    /// The user's inputs when the run ended.
+    inputs: u64,
+}
+
+impl Limit {
+    /// The limit `text` of the run that ends now, under the lock that ends it. Until [`after_run`] has looked at it a resume
+    /// is expected.
+    pub(crate) fn ended_run(st: &mut State, text: String) -> Self {
+        st.usage.deciding = true;
+        Self {
+            text,
+            inputs: st.usage.inputs,
+        }
+    }
+}
+
 /// The error text when `message` ended a run on a usage limit and the wait is on; `None` otherwise.
 pub(crate) fn limit_of(st: &State, message: &AssistantMessage) -> Option<String> {
     // A reset past the longest wait was reported as such: the user was told that nothing waits.
@@ -85,12 +105,12 @@ pub(crate) fn limit_of(st: &State, message: &AssistantMessage) -> Option<String>
     message.error_message.clone()
 }
 
-/// Called once a run has ended (after its `agent_end`). `limit` is the error text of a run that ended on a usage
-/// limit: the reset is found, then the resume is scheduled. Any other end ends the episode, unless a resume is
-/// pending.
-pub(crate) fn after_run(agent: &Agent, limit: Option<String>) {
+/// Called once a run has ended (after its `agent_end`). `limit` is the usage limit the run ended on: the reset is found,
+/// then the resume is scheduled, unless the user has sent something since the run ended. Any other end ends the episode,
+/// unless a resume is pending.
+pub(crate) fn after_run(agent: &Agent, limit: Option<Limit>) {
     agent.with(|st| st.usage.note = None);
-    let Some(text) = limit else {
+    let Some(Limit { text, inputs }) = limit else {
         agent.with(|st| {
             if st.usage.pending.is_none() {
                 reset_episode(st);
@@ -98,25 +118,21 @@ pub(crate) fn after_run(agent: &Agent, limit: Option<String>) {
         });
         return;
     };
-    let (source, provider, epoch) = agent.with(|st| {
-        (
-            st.cfg.usage_source.clone(),
-            st.cfg.model.provider.clone(),
-            st.usage.inputs,
-        )
-    });
+    let (source, provider) = agent.with(|st| (st.cfg.usage_source.clone(), st.cfg.model.provider.clone()));
     match source {
         // No usage source: the reset comes from the error text or a probe, decided at once.
-        None => agent.with(|st| decide(agent, st, &text, &[])),
+        None => agent.with(|st| {
+            st.usage.deciding = false;
+            decide_unless_input_since(agent, st, inputs, &text, &[]);
+        }),
         Some(source) => {
             let weak = agent.downgrade();
-            agent.with(|st| st.usage.deciding = true);
-            tokio::spawn(async move {
+            spawn(async move {
                 let windows = source.windows(&provider).await;
                 let Some(agent) = Agent::from_weak(&weak) else { return };
                 agent.with(|st| {
                     st.usage.deciding = false;
-                    decide_unless_input_since(&agent, st, epoch, &text, &windows);
+                    decide_unless_input_since(&agent, st, inputs, &text, &windows);
                 });
             });
         }
@@ -203,7 +219,7 @@ pub(crate) fn episode_verdict(
     Verdict::Resume(plan)
 }
 
-/// [`decide`] for a lookup that started at input count `epoch`: a user input since then has taken over.
+/// [`decide`] for a run that ended at input count `epoch`: a user input since then has taken over.
 fn decide_unless_input_since(agent: &Agent, st: &mut State, epoch: u64, text: &str, windows: &[UsageWindow]) {
     if st.usage.inputs == epoch {
         decide(agent, st, text, windows);
@@ -217,7 +233,7 @@ fn schedule(agent: &Agent, st: &mut State, plan: ResumePlan) {
         plan,
         cancel: cancel.clone(),
     });
-    tokio::spawn(wait(agent.downgrade(), cancel, u64::try_from(plan.at).unwrap_or(0)));
+    spawn(wait(agent.downgrade(), cancel, u64::try_from(plan.at).unwrap_or(0)));
 }
 
 /// Sleeps until the wall clock shows `at` (epoch ms; a machine that slept past it goes on seconds after it wakes up), unless

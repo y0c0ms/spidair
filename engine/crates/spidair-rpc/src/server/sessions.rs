@@ -11,8 +11,8 @@ use super::Context;
 /// `new_session`: starts a new session, empty, with the model and thinking level kept. Never refused while a run is
 /// active: the run is aborted, as in Pi.
 pub(crate) async fn new_session(cx: &Context, id: Option<&str>) {
-    cx.agent.abort();
-    cx.agent.wait_idle().await;
+    // Held until the conversation is the new session's: a job that ends meanwhile would start a run between the two.
+    let held = cx.agent.take_over().await;
     match cx.host.new_session().await {
         Ok(mut info) => {
             info.session_name = None;
@@ -25,6 +25,7 @@ pub(crate) async fn new_session(cx: &Context, id: Option<&str>) {
         }
         Err(message) => cx.fail(id, "new_session", &message),
     }
+    drop(held);
 }
 
 /// `set_session_name`: names the session (Pi's `setSessionName`). The name is trimmed; an empty one is refused.

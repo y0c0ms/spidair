@@ -60,6 +60,7 @@ must_use_candidate = "allow"
 proptest.workspace = true
 spidair-image.workspace = true
 serde_json.workspace = true
+shuttle.workspace = true  # the randomised schedules of the race tests (src/race.rs)
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]

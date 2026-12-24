@@ -149,6 +149,10 @@ impl Child {
         cmd: ChildCommand,
         events_log: Option<PathBuf>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
+        #[cfg(test)]
+        if spidair_testkit::race::exploring() {
+            return Ok(pretend::child(&cmd));
+        }
         // A missing working directory fails the spawn with the OS error on the binary, which blames the wrong file.
         if !cmd.cwd.is_dir() {
             return Err(Error::Child(format!(
@@ -267,7 +271,7 @@ impl Child {
     /// Resumes a paused child: the run limits its allocation leaves now, then the prompt. Never waits, so the caller may
     /// hold a lock over it.
     pub(crate) fn resume(&self, left: &Limits, text: &str) -> Result<()> {
-        self.send(&budget_command(left))?;
+        self.budget(left)?;
         self.send(&prompt_command(text))
     }
 
@@ -281,8 +285,9 @@ impl Child {
         self.send(&json!({"type": "notice", "message": text}))
     }
 
-    /// Gives the child the run limits its allocation leaves for its current prompt; the child keeps at most its own.
-    pub async fn budget(&self, left: &Limits) -> Result<()> {
+    /// Gives the child the run limits its allocation leaves for its current prompt; the child keeps at most its own. Never
+    /// waits, as [`Child::resume`].
+    pub(crate) fn budget(&self, left: &Limits) -> Result<()> {
         self.send(&budget_command(left))
     }
 }
@@ -299,6 +304,9 @@ fn budget_command(left: &Limits) -> Value {
         "maxCost": left.max_cost_usd,
     })
 }
+
+#[cfg(test)]
+pub(crate) mod pretend;
 
 /// `value` as one JSON line.
 fn line(value: &Value) -> String {

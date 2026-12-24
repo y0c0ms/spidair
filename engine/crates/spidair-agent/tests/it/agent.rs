@@ -595,7 +595,7 @@ impl Tool for EndsTheRun {
 }
 
 /// The follow-up queued while a restart's turn runs is not sent to the model: the run ends after its batch, and the
-/// follow-up stays queued for the hand-over to carry (`take_queued_messages`), so the new engine sends it.
+/// follow-up stays queued for the hand-over to carry (`take_for_hand_over`), so the new engine sends it.
 #[tokio::test]
 async fn a_follow_up_queued_during_the_restart_turn_stays_queued_for_the_hand_over() {
     let mock = Mock::new(vec![
@@ -610,7 +610,7 @@ async fn a_follow_up_queued_during_the_restart_turn_stays_queued_for_the_hand_ov
     agent.prompt(user("go")).await;
     assert_eq!(mock.count(), 1, "the run ends after its batch: no second request");
     assert!(agent.is_idle());
-    let (steering, follow_up) = agent.take_queued_messages();
+    let (steering, follow_up) = agent.take_for_hand_over();
     assert_eq!(steering, [] as [Message; 0]);
     assert_eq!(follow_up.len(), 1, "the follow-up waits for the hand-over");
 }
@@ -1266,7 +1266,7 @@ async fn a_result_of_another_session_waits_for_that_session() {
     assert!(agent.messages().is_empty() && agent.is_idle(), "no turn in session b");
     assert_eq!(mock.count(), 2);
     assert!(
-        told.lock().unwrap()[0].contains("of another session has ended"),
+        told.lock().unwrap()[0].contains("Another session's job ended"),
         "{told:?}"
     );
     agent.deliver_owed();
@@ -1283,6 +1283,46 @@ async fn a_result_of_another_session_waits_for_that_session() {
         .filter(|m| format!("{m:?}").contains("bg done"))
         .count();
     assert_eq!(results, 1);
+}
+
+/// A job that ends while the host opens another session (a question may be open for minutes): no turn starts, the result waits
+/// for its session, and the user is told.
+#[tokio::test]
+async fn a_job_that_ends_during_a_switch_waits_for_its_session() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "bg", json!({"ms": 100}))]),
+        text("ok"),
+        text("seen"),
+    ]);
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(common::Bg)];
+    cfg.session_id = Some("a".into());
+    let sink = Arc::clone(&told);
+    cfg.notify = Some(Arc::new(move |text: &str| sink.lock().unwrap().push(text.to_owned())));
+    let agent = Agent::new(cfg);
+    agent.prompt(user("go")).await;
+
+    let held = agent.take_over().await;
+    let of_a = agent.messages();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(agent.jobs()[0].status, JobStatus::Done);
+    assert_eq!(mock.count(), 2, "no turn while the agent is held");
+    agent.set_session_id(Some("b".into()));
+    agent.replace_messages(Vec::new());
+    drop(held);
+    assert!(agent.is_idle() && agent.messages().is_empty(), "no turn in session b");
+    let notices = told.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Another session's job ended"), "{notices:?}");
+
+    let held = agent.take_over().await;
+    agent.set_session_id(Some("a".into()));
+    agent.replace_messages(of_a);
+    drop(held);
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 3, "the result is read in its own session");
+    assert_eq!(told.lock().unwrap().len(), 1, "said once");
 }
 
 /// A clone goes on with the conversation that started the job, under another session id.

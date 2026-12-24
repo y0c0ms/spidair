@@ -55,7 +55,8 @@ pub(super) fn command(controls: &Controls, command: AppCommand) {
                     if controls.agent.is_idle() {
                         controls.agent.start(controls.prompt_message(&text, true));
                     } else {
-                        controls.agent.steer(controls.prompt_message(&text, false));
+                        // The run may end meanwhile: the answer then starts one.
+                        controls.agent.steer_or_start(controls.prompt_message(&text, false));
                     }
                 }
             }

@@ -31,7 +31,7 @@ env:
 jobs:
   race-20k:
     # The race tests at 20,000 shuttle schedules (docs/engine/design/race-testing.md): the rare interleavings of the restart
-    # slot are sampled over a week, not in one gate run. The gate's own run (300 schedules) stays in the fast gate.
+    # slot, the agent and the subagent runs are sampled over a week, not in one gate run. The gate's own run (300 schedules) stays in the fast gate.
     name: gate.sh race (linux, 20,000 schedules)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

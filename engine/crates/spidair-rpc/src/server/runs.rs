@@ -67,7 +67,7 @@ pub(crate) fn prompt(
             let disposition = if started { "started" } else { "queued" };
             cx.ok(id, "prompt", Some(json!({"disposition": disposition})));
         });
-        return cx.run_queued_prompt();
+        return;
     }
     if let Some(StreamingBehavior::FollowUp) = behavior {
         cx.agent.follow_up(message);
@@ -75,20 +75,9 @@ pub(crate) fn prompt(
         cx.agent.steer(message);
     }
     cx.ok(id, "prompt", Some(json!({"disposition": "queued"})));
-    cx.run_queued_prompt();
-}
-
-impl Context {
-    /// A prompt asks for a run, unlike a `steer` or a `follow_up` that may wait for one. What it was queued behind may have
-    /// been a compaction, which does not take the queue as a run does, or a run that ended meanwhile.
-    fn run_queued_prompt(&self) {
-        if self.compacting.is_running() {
-            self.compacting.prompted();
-        }
-        if self.agent.is_idle() {
-            self.agent.start_queued();
-        }
-    }
+    // A prompt asks for a run, unlike a `steer` or a `follow_up` that may wait for one. What it was queued behind may have
+    // ended meanwhile, or be a compaction.
+    cx.agent.want_run();
 }
 
 /// `steer`: queues a steering message (delivered after the current tool batch; held while the agent is idle).

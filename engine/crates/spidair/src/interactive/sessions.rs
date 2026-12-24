@@ -97,7 +97,8 @@ impl Controls {
 
     /// `/new`: a fresh session for this directory, the conversation cleared. Pi ends the answer in progress first.
     pub(super) async fn new_session(&self) {
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
             Ok(fresh) => fresh,
             Err(e) => return self.notify(format!("New session not started: {e}"), Level::Error),
@@ -149,7 +150,8 @@ impl Controls {
     /// `/clone` of a session that is no longer saved: the conversation the agent holds goes to a new session file, which
     /// then takes the saves. The lost file cannot be branched from, so the copy is written from memory.
     pub(super) async fn save_copy(&self) {
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let messages = self.agent.messages();
         if messages.is_empty() {
             return self.notify("Nothing to clone yet: no messages.".into(), Level::Info);
@@ -169,7 +171,8 @@ impl Controls {
     /// `/fork` and `/clone`: the branch's session is the one now in place, its conversation shown, the chosen
     /// message's text back in the editor for `/fork`. The model stays as it is.
     pub(super) async fn take_branch(&self, branch: Branch) {
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
             Err(e) => return self.notify(format!("Branch not opened: {e}"), Level::Error),
@@ -233,7 +236,8 @@ impl Controls {
             Ok(session) => session,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
         let context = match session.build_context() {
             Ok(context) => context,
@@ -406,7 +410,8 @@ impl Controls {
         };
         // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
         let queued = self.take_queued();
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         match self.navigate_to(shared, id) {
             Some(text) => {
                 self.prefill_editor(Some(prompt_text(&text)), queued);
@@ -423,12 +428,10 @@ impl Controls {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
         };
-        if !self.agent.is_idle() {
-            loop_host::pause(self);
-        }
         // Taken before the abort: a run's turn boundary would otherwise take a queued message into the conversation.
         let queued = self.take_queued();
-        self.settle().await;
+        loop_host::leave_session(self);
+        let _held = self.settle().await;
         let newest = match lock(shared).user_messages() {
             Ok(users) => users.into_iter().next(),
             Err(e) => {

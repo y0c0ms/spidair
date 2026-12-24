@@ -177,3 +177,7 @@ default-filter = '''
 | (package(spidair-types) & test(/(concurrent_appenders_write_whole_lines|each_temp_name_beside_a_file_is_its_own|a_reader_that_holds_the_target_open_does_not_refuse_the_rename)/))
 | (package(spidair-config) & test(=models_json::tests::concurrent_writes_of_one_config_file_all_land))
 '''
+
+# `gate.sh race` (the nightly job race-20k): 20,000 schedules of each exploration, which take minutes for the runner's.
+[profile.race]
+slow-timeout = { period = "60s", terminate-after = 20 }
