@@ -1127,7 +1127,7 @@ impl Runner {
                     return self.halt(run, id, Some(round), &format!("timed out after {minutes} min")).await;
                 }
             };
-            if run.live().is_over(round) || !is_current(run, &child) {
+            if !is_current(run, &child) {
                 return;
             }
             let Some(event) = event else {
@@ -1352,7 +1352,7 @@ fn task_prompt(task: &str, reply: &str) -> String {
     }
 }
 
-/// Whether `child` is the run's current child (see [`Runner::pump`]).
+/// Whether `child` is the run's current child (see [`Runner::pump`]): not once the run has ended or was taken up again.
 fn is_current(run: &Run, child: &Arc<Child>) -> bool {
     run.live()
         .child
@@ -1875,6 +1875,49 @@ mod tests {
             1,
             "released before the run's end is published"
         );
+    }
+
+    #[tokio::test]
+    async fn child_hook_guard_is_kept_while_the_run_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let hook = drop_counting_hook(&drops);
+        let runs = dir.path().join("runs");
+        let cwd = dir.path().to_path_buf();
+        let r = Runner::with_timeout(settings(4), vec![], runs, cwd, 0, None, None, Some(hook));
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the child still needs it");
+        r.stop(&id).await.unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two replies wait for a slot and are aborted, one after the other: the run is queued as long as one waits, and then
+    /// waits with its question again.
+    #[tokio::test]
+    async fn replies_aborted_in_the_queue_leave_the_run_waiting_with_its_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 1, None);
+        let a = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &a).await.status, RunStatus::Waiting);
+        let question = r.registry().get(&a).unwrap().question;
+        assert!(question.is_some());
+        let b = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &b, RunStatus::Running).await;
+        let mut first = Box::pin(r.reply(&a, "one"));
+        let mut second = Box::pin(r.reply(&a, "two"));
+        for reply in [&mut first, &mut second] {
+            let sent = tokio::time::timeout(Duration::from_millis(50), reply).await;
+            assert!(sent.is_err(), "no slot is free");
+        }
+        assert_eq!(status(&r, &a), RunStatus::Queued);
+        drop(first);
+        assert_eq!(status(&r, &a), RunStatus::Queued, "the other one still waits");
+        drop(second);
+        assert_eq!(status(&r, &a), RunStatus::Waiting);
+        assert_eq!(r.registry().get(&a).unwrap().question, question);
+        r.stop_all().await;
     }
 
     #[tokio::test]

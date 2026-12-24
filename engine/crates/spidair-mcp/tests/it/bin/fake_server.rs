@@ -149,6 +149,8 @@ impl ServerHandler for FakeServer {
                 Ok(text_result(sum.to_string()))
             }
             "fail" => Ok(CallToolResult::error(vec![ContentBlock::text("deliberate failure")]).into()),
+            // Not listed: the server dies under the call.
+            "die" => std::process::exit(3),
             "slow" => {
                 let ms = ms_arg(&args)?;
                 slow(ms, context.ct.cancelled()).await

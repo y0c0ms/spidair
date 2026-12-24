@@ -306,7 +306,7 @@ impl Registry {
             .ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
-    /// Sets the status; a final status records the end time, any status but `Waiting` clears the open question.
+    /// Sets the status; a final status records the end time, a run that works or has ended has no open question.
     pub fn set_status(&self, id: &str, status: RunStatus) -> Result<()> {
         self.update(id, |e| {
             let n = &mut e.node;
@@ -316,7 +316,8 @@ impl Registry {
             } else {
                 None
             };
-            if status != RunStatus::Waiting {
+            // `Queued`: a reply waits for a slot, and one that is aborted leaves the question open.
+            if !matches!(status, RunStatus::Waiting | RunStatus::Queued) {
                 n.question = None;
             }
         })?;

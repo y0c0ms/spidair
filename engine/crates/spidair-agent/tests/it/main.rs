@@ -19,6 +19,7 @@ mod queue;
 mod refused_prompt;
 mod request_wait;
 mod settle;
+mod standing;
 mod stop_after_turn;
 mod thinking_level;
 mod usage_wait;

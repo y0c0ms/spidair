@@ -304,3 +304,32 @@ async fn a_server_that_never_lists_its_tools_is_given_up() {
     assert!(!server.connected());
     assert!(server.fault().is_some(), "the panel says why");
 }
+
+/// A server that dies under a call: that call fails, and the next one gets a new server.
+#[tokio::test]
+async fn a_server_that_dies_is_started_again_by_the_next_call() {
+    let server = fake_server();
+    call(&server, "die", json!({})).await.expect_err("it died");
+    assert!(!server.connected(), "the dead connection is forgotten");
+    let echoed = call(&server, "echo", json!({"text": "back"}))
+        .await
+        .expect("a new server");
+    assert!(!echoed.is_error);
+}
+
+/// `/mcp` turns a server off and on again.
+#[tokio::test]
+async fn a_server_turned_off_is_disconnected_and_refuses_until_it_is_on_again() {
+    let server = fake_server();
+    server.list_tools().await.expect("listed");
+    server.set_enabled(true).await;
+    assert!(server.connected(), "on again changes nothing for one that is on");
+    server.set_enabled(false).await;
+    assert!(!server.connected() && !server.enabled());
+    let refused = call(&server, "echo", json!({"text": "x"}))
+        .await
+        .expect_err("it is off");
+    assert!(matches!(refused, McpError::Disabled { .. }), "{refused}");
+    server.set_enabled(true).await;
+    call(&server, "echo", json!({"text": "x"})).await.expect("it is on");
+}
