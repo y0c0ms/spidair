@@ -2,7 +2,7 @@
 //!
 //! Two backends, one contract. When `rg` is on `PATH` the search is that child process
 //! (`rg --hidden --line-number --no-heading --with-filename --null --color never -e <term>`, run in the folder), and its
-//! stdout is read on a thread of its own; the view keeps the [`std::process::Child`] so `esc` can kill it. When
+//! stdout is read on a thread of its own, which starts it too; the view can kill it ([`Stop`]). When
 //! ripgrep is not installed the search is the in-process pair `spidair-tools/src/grep.rs` uses — the `ignore` walk
 //! (hidden files, `.gitignore`, `.ignore`, `.rgignore`) and `grep-searcher` — on a thread that stops between files
 //! when its [`std::sync::atomic::AtomicBool`] is set. Nothing else is ever spawned.
@@ -16,9 +16,9 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
@@ -72,14 +72,48 @@ pub enum Msg {
     Failed(String),
 }
 
-/// What a running search leaves to the view to stop it: the flag the in-process walk reads between files, and the
-/// `rg` child to kill.
-#[derive(Debug)]
-pub struct Backend {
-    /// Set to stop the in-process walk.
-    pub cancel: Arc<AtomicBool>,
-    /// The `rg` child, when that is the backend that runs.
-    pub child: Option<Child>,
+/// What stops a running search, shared by the view and the thread that searches: the flag the in-process walk reads between
+/// files, and the `rg` child to kill.
+#[derive(Debug, Default)]
+pub struct Stop {
+    /// Set to stop the in-process walk, and a child that is still being started.
+    cancel: AtomicBool,
+    /// The `rg` child while it runs. The thread that searches puts it here and takes it back to wait for its end.
+    child: Mutex<Option<Child>>,
+}
+
+impl Stop {
+    fn child(&self) -> MutexGuard<'_, Option<Child>> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the search, without waiting for it: the child is killed, and the thread that reads it waits for its end.
+    fn stop(&self) {
+        // Under the lock, so a child that is being started is seen here or sees the flag there.
+        let mut child = self.child();
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(child) = child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Keeps the `child` that was just started; one that was stopped meanwhile is killed.
+    fn keep(&self, mut child: Child) {
+        let mut kept = self.child();
+        if self.cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        *kept = Some(child);
+    }
+
+    /// Kills the child and waits for its end, so nothing is left behind. For the thread that searches.
+    fn reap(&self) {
+        let child = self.child().take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// A search that is running: the channel its matches stream over, and what stopping it takes. The view holds one
@@ -88,10 +122,8 @@ pub struct Backend {
 pub struct Running {
     /// The messages the backend streams.
     rx: Receiver<Msg>,
-    /// Set to stop the in-process walk between files.
-    cancel: Arc<AtomicBool>,
-    /// The `rg` child: killed when the search is dropped, reaped when it ends.
-    child: Option<Child>,
+    /// Stops the search when this is dropped.
+    stop: Arc<Stop>,
     /// Files read so far, when the backend can say (the in-process one can; `rg` does only at the end).
     files: Option<usize>,
     /// The backend is still streaming (the name is not `running`: that is the method).
@@ -120,15 +152,13 @@ impl Streamed {
 
 impl Running {
     /// Starts the search of `term` inside `folder`: the `rg` child when ripgrep is on `PATH`, else the in-process
-    /// walk, and it starts at once.
+    /// walk. It starts on a thread of its own, so a folder that does not answer holds that thread only.
     #[must_use]
     pub fn start(folder: &Path, term: &str) -> Self {
         let (tx, rx) = channel();
-        let backend = start(folder, term, &tx);
         Self {
             rx,
-            cancel: backend.cancel,
-            child: backend.child,
+            stop: start(folder, term, tx),
             files: None,
             streaming: true,
             capped: false,
@@ -141,8 +171,7 @@ impl Running {
         let (tx, rx) = channel();
         let running = Self {
             rx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            child: None,
+            stop: Arc::default(),
             files,
             streaming: true,
             capped,
@@ -168,7 +197,7 @@ impl Running {
         self.capped
     }
 
-    /// Takes what the search streamed since the last drain, without waiting; the child is reaped once it ended.
+    /// Takes what the search streamed since the last drain, without waiting.
     pub fn drain(&mut self) -> Streamed {
         let mut streamed = Streamed::default();
         for _ in 0..DRAIN {
@@ -195,24 +224,15 @@ impl Running {
         streamed
     }
 
-    /// The backend stopped: the child is killed and waited for, so nothing is left behind. The kill matters at the match
-    /// cap: `rg` goes on through the rest of the tree, and this runs on the thread that draws the screen.
+    /// The backend has sent its last message.
     fn ended(&mut self) {
         self.streaming = false;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop.stop();
     }
 }
 
@@ -268,25 +288,41 @@ pub fn parse_line(line: &[u8]) -> Option<Hit> {
     })
 }
 
-/// Starts the search of `term` inside `folder`, sending what it finds to `tx`: `rg` as a child when it is on `PATH`,
-/// else (and also when it cannot be started) the in-process walk on a thread of its own.
+/// Starts the search of `term` inside `folder` on a thread of its own, sending what it finds to `tx`: with `rg` as a child
+/// when it is on `PATH`, else (and also when it cannot be started) with the in-process walk. The caller draws the screen, and
+/// a folder on a share that does not answer holds whoever looks at it, or starts a child in it, for good.
 #[must_use]
-pub fn start(folder: &Path, term: &str, tx: &Sender<Msg>) -> Backend {
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(rg) = rg_on_path()
-        && let Ok(child) = spawn_rg(&rg, folder, term, tx)
-    {
-        return Backend {
-            cancel,
-            child: Some(child),
-        };
-    }
-    spawn_walk(folder, term, tx, Arc::clone(&cancel));
-    Backend { cancel, child: None }
+pub fn start(folder: &Path, term: &str, tx: Sender<Msg>) -> Arc<Stop> {
+    start_with(rg_on_path, folder, term, tx)
 }
 
-/// Runs `rg` in `folder` and reads its stdout on a thread: one [`Msg::Hit`] per match, then [`Msg::Done`].
-fn spawn_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>) -> std::io::Result<Child> {
+/// [`start`] with the `rg` that `find_rg` names.
+fn start_with(
+    find_rg: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    folder: &Path,
+    term: &str,
+    tx: Sender<Msg>,
+) -> Arc<Stop> {
+    let stop = Arc::new(Stop::default());
+    let (folder, term, theirs) = (folder.to_path_buf(), term.to_owned(), Arc::clone(&stop));
+    std::thread::spawn(move || search(find_rg, &folder, &term, &tx, &theirs));
+    stop
+}
+
+/// The search itself, from the first look at `folder` to the message that ends it.
+fn search(find_rg: impl FnOnce() -> Option<PathBuf>, folder: &Path, term: &str, tx: &Sender<Msg>, stop: &Stop) {
+    // Before the child is started: a child that waits for its folder cannot be stopped, and outlives the app.
+    let _ = folder.metadata();
+    if stop.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let read = find_rg().and_then(|rg| read_rg(&rg, folder, term, tx, stop).ok());
+    let end = read.unwrap_or_else(|| walk(folder, term, tx, &stop.cancel));
+    let _ = tx.send(end);
+}
+
+/// Runs `rg` in `folder` and reads its stdout to the end: one [`Msg::Hit`] per match, and the [`Msg::Done`] to send last.
+fn read_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>, stop: &Stop) -> std::io::Result<Msg> {
     let mut child = Command::new(rg)
         .args(rg_args(term))
         .current_dir(folder)
@@ -294,39 +330,27 @@ fn spawn_rg(rg: &Path, folder: &Path, term: &str, tx: &Sender<Msg>) -> std::io::
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let stdout = child.stdout.take();
+    stop.keep(child);
+    let Some(stdout) = stdout else {
+        stop.reap();
         return Err(std::io::Error::other("rg gave no stdout to read"));
     };
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        let mut matches = 0;
-        let mut capped = false;
-        // Split on bytes: a matched line that is not UTF-8 (a Latin-1 file) must not end the search.
-        for line in BufReader::new(stdout).split(b'\n') {
-            let Ok(line) = line else { break };
-            let Some(hit) = parse_line(&line) else { continue };
-            matches += 1;
-            capped = matches >= MAX_HITS;
-            if tx.send(Msg::Hit(hit)).is_err() || capped {
-                break;
-            }
+    let mut matches = 0;
+    let mut capped = false;
+    // Split on bytes: a matched line that is not UTF-8 (a Latin-1 file) must not end the search.
+    for line in BufReader::new(stdout).split(b'\n') {
+        let Ok(line) = line else { break };
+        let Some(hit) = parse_line(&line) else { continue };
+        matches += 1;
+        capped = matches >= MAX_HITS;
+        if tx.send(Msg::Hit(hit)).is_err() || capped {
+            break;
         }
-        let _ = tx.send(Msg::Done { matches, capped });
-    });
-    Ok(child)
-}
-
-/// Runs the in-process backend on a thread of its own.
-fn spawn_walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: Arc<AtomicBool>) {
-    let folder = folder.to_path_buf();
-    let term = term.to_owned();
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        let end = walk(&folder, &term, &tx, &cancel);
-        let _ = tx.send(end);
-    });
+    }
+    // At the cap `rg` would go on through the rest of the tree.
+    stop.reap();
+    Ok(Msg::Done { matches, capped })
 }
 
 /// Searches `folder` in process and returns the message that ends the search.
@@ -480,12 +504,8 @@ mod tests {
     /// Every message of a search that started, waiting until it ends (`rg` finishes or the walk reports).
     fn run(folder: &Path, term: &str) -> Vec<Msg> {
         let (tx, rx) = channel();
-        let backend = start(folder, term, &tx);
-        drop(tx);
+        let _stop = start(folder, term, tx);
         let mut msgs: Vec<Msg> = rx.iter().collect();
-        if let Some(mut child) = backend.child {
-            let _ = child.wait();
-        }
         msgs.retain(|msg| !matches!(msg, Msg::Files(_)));
         msgs
     }
@@ -588,11 +608,9 @@ mod tests {
         fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
         let (tx, rx) = channel();
-        let child = spawn_rg(&script, dir, "needle", &tx).expect("the script starts");
         Running {
             rx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            child: Some(child),
+            stop: start_with(move || Some(script), dir, "needle", tx),
             files: None,
             streaming: true,
             capped: false,
@@ -638,6 +656,41 @@ mod tests {
         );
     }
 
+    /// `rg` sits silent in a big tree: only the kill ends it, and the thread that reads it waits for its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_that_is_left_kills_its_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut search = scripted(dir.path(), r"printf 'a.txt\0001:needle\n'; exec sleep 600");
+        let begun = std::time::Instant::now();
+        while search.drain().hits.is_empty() {
+            assert!(begun.elapsed().as_secs() < 20, "the child never started");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let stop = Arc::clone(&search.stop);
+        assert!(stop.child().is_some(), "it runs");
+        drop(search);
+        while stop.child().is_some() {
+            assert!(begun.elapsed().as_secs() < 20, "the child was not ended");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_search_left_while_its_folder_is_silent_starts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop = Stop::default();
+        stop.stop();
+        let (tx, _rx) = channel();
+        let asked = AtomicBool::new(false);
+        let find = || {
+            asked.store(true, Ordering::Relaxed);
+            None
+        };
+        search(find, dir.path(), "needle", &tx, &stop);
+        assert!(!asked.load(Ordering::Relaxed), "no program was looked for");
+    }
+
     /// At the cap `rg` still has the rest of the tree to read: the view stops it and does not wait for it.
     #[cfg(unix)]
     #[test]
@@ -645,7 +698,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut search = scripted(
             dir.path(),
-            r"i=0; while [ $i -lt 400 ]; do printf 'a.txt\0001:needle\n'; i=$((i+1)); done; exec sleep 15",
+            r"i=0; while [ $i -lt 400 ]; do printf 'a.txt\0001:needle\n'; i=$((i+1)); done; exec sleep 60",
         );
         let (hits, longest) = drain_all(&mut search);
         assert_eq!(hits.len(), MAX_HITS);
@@ -728,12 +781,8 @@ mod tests {
     #[test]
     fn a_missing_folder_does_not_panic() {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
-        let backend = start(Path::new("/nonexistent/spidair-files-search"), "x", &tx);
-        drop(tx);
+        let _stop = start(Path::new("/nonexistent/spidair-files-search"), "x", tx);
         let msgs: Vec<Msg> = rx.iter().collect();
-        if let Some(mut child) = backend.child {
-            let _ = child.wait();
-        }
         assert!(msgs.iter().all(|msg| !matches!(msg, Msg::Hit(_))));
     }
 }

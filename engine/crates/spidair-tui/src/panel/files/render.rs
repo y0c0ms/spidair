@@ -725,6 +725,9 @@ impl FilesView {
         };
         if live.is_some_and(search::Running::running) {
             let spin = spinner(cx.now, self.epoch, cx.low_motion);
+            if self.does_not_answer() {
+                return (format!("{spin} no answer yet from {}", self.scope_name()), Token::Dim);
+            }
             return (format!("{spin} searching {}… {counts}", self.scope_name()), Token::Dim);
         }
         let text = if live.is_some_and(search::Running::capped) {

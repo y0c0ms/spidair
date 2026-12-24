@@ -182,3 +182,28 @@ fn a_dead_pin_does_not_hold_the_app_and_says_so_in_the_files_tab() {
     term.wait_for("notes (no answer)");
     term.quit();
 }
+
+/// The Contents search in a folder that does not answer waits there by itself: the keys, the screen and the way out stay.
+#[test]
+fn a_contents_search_in_a_dead_pin_does_not_hold_the_app() {
+    let Some(dead) = dead_share() else { return };
+    let settings = json!({"defaultProvider": "anthropic", "defaultModel": MODEL,
+        "files": {"pins": [dead.path("notes")]}});
+    std::fs::write(dead.h.agent.join("settings.json"), settings.to_string()).unwrap();
+    let mut term = dead.spawn(&[], &[], &[]);
+    term.wait_within(MODEL, PICTURE);
+    term.resize(330, 40);
+    term.send(b"\x1b3");
+    term.wait_for("notes (no answer)");
+    // The pin is the fourth root. `/` is the search field, Tab its Contents, and the first letter starts the search.
+    term.send(b"4");
+    term.wait_for("no answer yet from this folder");
+    term.send(b"/");
+    term.send(b"\t");
+    term.send(b"q");
+    term.send(b"zx");
+    term.wait_for("qzx");
+    // The search says why it finds nothing.
+    term.wait_for("no answer yet from notes");
+    term.quit();
+}
