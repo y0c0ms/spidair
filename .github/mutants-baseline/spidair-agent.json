@@ -1,0 +1,10 @@
+{
+  "crate": "spidair-agent",
+  "score": 92.1,
+  "caught": 374,
+  "missed": 32,
+  "timeout": 37,
+  "unviable": 79,
+  "run": "50601869531",
+  "tree": "610334eef4be"
+}

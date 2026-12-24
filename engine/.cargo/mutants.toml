@@ -1,0 +1,126 @@
+# cargo-mutants settings for the engine (`cargo mutants` run from engine/).
+#
+# An entry is a mutant that no test can catch (it changes nothing a caller can see) or that must not run (it eats the machine).
+# Its comment says why. The number after it is how many mutants it hides: `tools/mutants.py plan` counts them, and the run is
+# red when the number is another. Name the function, not the line: twelve entries hid nothing any more by 2026-12-23,
+# and the endless mutants of anthropic.rs ran again and took a runner down. Code that only Windows builds needs no entry.
+
+exclude_re = [
+    # new_uuid_v4: `(b & 0x0f) ^ 0x40` and `(b & 0x3f) ^ 0x80` equal their `|` forms (the masked byte has no bit the constant sets).
+    'ids\.rs:.*replace \| with \^ in new_uuid_v4',  # 2
+    # uuid_v7_at: the same two masks as new_uuid_v4, with `0x70` for the version nibble; XOR equals OR there too.
+    'ids\.rs:.*replace \| with \^ in uuid_v7_at',  # 2
+    # thinking: the first budget clamp (`max <= budget`) is dominated by the clamp after clamp_to_context, whose result is never above max, so the budget is min(budget, clamped - 1024) on either branch.
+    'anthropic\.rs:.*replace <= with > in thinking',  # 2
+    # clamp_for_input: at room == 32768 the other branch gives 32768 too (the margin is at least 4096), so `<` and `<=` agree.
+    'convert\.rs:.*replace < with <= in clamp_for_input',  # 1
+    # repair_json: escaping U+0020 as \u0020 decodes to the same space, and the repaired text is only parsed.
+    'convert\.rs:.*replace < with <= in repair_json',  # 1
+    # ToolHook::after_call's default body is already empty, so replacing it with `()` is the same no-op.
+    'hook\.rs:.*replace ToolHook::after_call with \(\)',  # 1
+    # looks_iso (absolute_reset) only gates parse_iso_ms, which needs `T` at byte 10 and at least 16 bytes: the `&&`
+    # and `==` mutants admit only candidates that parse_iso_ms rejects anyway.
+    'usage_limit\.rs:\d+:47: replace && with \|\| in absolute_reset',  # 1
+    'usage_limit\.rs:\d+:112: replace == with != in absolute_reset',  # 1
+    # Session::add_reply: no You line is explicit (only the answer tool writes explicit lines, on Me lines), so starting
+    # the automatic-reply search one item later (`+ 1` as `* 1`) finds the same index.
+    'inbox\.rs:\d+:30: replace \+ with \* in Session::add_reply',  # 1
+    # save_message: inbox_message ignores custom messages (its `_` arm), so the guard that skips them changes nothing.
+    'saver\.rs:.*replace match guard .* with true in save_message',  # 1
+    # Session::catch_up: when no record was added and the leaf was at the end, the leaf is already the last record,
+    # so assigning it again changes nothing.
+    'session\.rs:\d+:41: replace > with >= in Session::catch_up',  # 1
+    # uuid_bytes: the `|` operands share no bit (0x70 with a 4-bit value, 0x80 with a 6-bit value, and an even byte
+    # with bit 0), so `^` gives the same byte.
+    'session_id\.rs:.*replace \| with \^ in uuid_bytes',  # 3
+    # messages_of_path: the chain starts with the compaction (`c`) and then runs from `c * 1`, repeating it; project()
+    # skips every compaction after the first entry, so the repeat changes nothing.
+    'context\.rs:\d+:30: replace \+ with \* in messages_of_path',  # 1
+    # context_edit_follows_usage: a record is an usable assistant or a context edit or compaction, never both, so the
+    # two positions never coincide and `>` and `>=` agree.
+    'session\.rs:\d+:72: replace > with >= in Session::context_edit_follows_usage',  # 1
+    # Session::load: pending lines exist only before the file is created, and disk_len is 0 until then (flush adds the
+    # pending length to it and clears the pending), so `off - disk_len` and `off + disk_len` are the same offset.
+    'session\.rs:\d+:55: replace - with \+ in Session::load',  # 1
+    # anthropic.rs messages(): the message counter `i += results.len()` (ToolResult arm) as `-=` or `*=`, and
+    # `i += 1` (the loop's end) as `*=`, do not advance `i`: the loop pushes a message per pass and does not end. Locally a
+    # test process of the `-=` or `*=` variant of the first grew past 2.5 GB within 7 s (killed by a watchdog), the `*=`
+    # variant of the second ran 214 s past its timeout with the same growth, and in the runs the shard lost its runner
+    # (provider shard 0/10: 48939562594, 48951607398 attempts 1 and 2, 48969275847 attempt 1). Run 48960178432 ran the
+    # same mutants to TIMEOUT and survived, so the loss is intermittent. Not run, not counted. The `-=` of the second is
+    # caught at once (underflow) and stays in the run.
+    'anthropic\.rs:\d+:19: replace \+= with -= in messages$',  # 1
+    'anthropic\.rs:.*replace \+= with \*= in messages$',  # 2
+    # pi_context_tokens: the search for a usage starts at the last compaction summary's own index (`i + 1` as `i * 1`);
+    # only assistant messages carry usage, so the summary itself is never the usage and the range gives the same result.
+    'headless\.rs:\d+:26: replace \+ with \* in pi_context_tokens',  # 1
+    # Child::pid -> 0 and -> 1: kill_group and term_group call killpg(pid), so pid 0 signals the caller's process group and pid 1
+    # group 1. Run under ~/scr/mutate, -> 1 ended the run's PID namespace (the reaper is group 1; 2026-12-13, shard 0/5 at 16:52),
+    # and the shard on GitHub (run 49140739764) still did not finish with -> 1 excluded. -> 0 was caught in that namespace run.
+    'child\.rs:\d+:\d+: replace Child::pid -> u32 with [01]',  # 2
+    # next_turn_messages -> Some(vec![]): the run asks for another turn forever, the model is called again and the conversation
+    # grows without end (2026-12-13, local shard 1/3 of spidair-agent: 6 GB in about 5 min, the run's memory cap; on the CI
+    # runner the same growth is a lost shard). Its child process keeps the test's output pipe open after nextest's 60 s
+    # limit, so no per-test timeout ends it. Not run, not counted.
+    'turn\.rs:\d+:\d+: replace next_turn_messages -> Option<Vec<Message>> with Some\(vec!\[\]\)',  # 1
+    # Env::process: Env::default() is the same value (fixed: None reads the process environment), so `-> Default::default()` is the same lookup.
+    'lib\.rs:.*replace Env::process -> Self with Default::default\(\)',  # 1
+    # Session::flush_pending: `on_disk || pending.is_empty()` as `&&`. flush clears pending when it sets on_disk, and a session
+    # that is not on disk always holds its header in pending, so the two forms agree on every reachable state.
+    'session\.rs:\d+:\d+: replace \|\| with && in Session::flush_pending',  # 1
+    # Stream::finish: `(needs && !has_finish) || stop_reason == Pending` as `&&`. A new message starts Pending, and the only
+    # other writes of stop_reason are cx.stop (which sets has_finish at once) and the no-finish-reason default (which needs
+    # !needs_finish_reason). So Pending holds exactly when needs && !has_finish, and both forms are that condition.
+    'openai\.rs:\d+:59: replace \|\| with && in <impl Handler for Stream>::finish',  # 1
+    # Fail::aborted: the `aborted` flag is read only by run's `fail.aborted || cancel.is_cancelled()`, and Fail::aborted is
+    # built only after the run's token completed its cancelled() future, which stays cancelled. So the reason is Aborted
+    # with or without the flag, and the flag never changes a result.
+    'http\.rs:\d+:\d+: delete field aborted from struct Self expression in Fail::aborted',  # 1
+    # wait_exit: `if !stopping { tree.release() }` as `if stopping { tree.release() }`. On unix ProcessTree is a unit struct and
+    # release is a no-op, so the two forms do the same thing here; the Windows job-object effect is not built by this run.
+    'conn\.rs:\d+:\d+: delete ! in wait_exit',  # 1
+    # check_opens_with_tail: the comparison only decides whether the cut first line of the tail is parsed, and what a line parses to
+    # is thrown away (the check is that the lines can be read).
+    'session\.rs:.*replace > with (==|<|>=) in check_opens_with_tail',  # 3
+    # auth.rs run: `elapsed > limit` and `>=` differ only when a command takes exactly its limit to the nanosecond.
+    'auth\.rs:.*replace > with >= in run',  # 1
+    # external_model: Model::default() has the same empty base_url.
+    'external\.rs:.*delete field base_url from struct Model expression in external_model',  # 1
+    # select_fuzzy: with `==` the list is always filtered by usable providers. That is another list only when all matches are of one
+    # provider: the filter then keeps all of them or none, and none falls back to all.
+    'resolve\.rs:.*replace != with == in select_fuzzy',  # 1
+    # split_reference: reached only for a model that the catalogue does not list, and model_rejection has refused that spawn before.
+    'tool\.rs:.*replace split_reference -> ',  # 4
+    # plan: the forms differ when a spawn names no model, or both. The first is refused by the shape check, the second just above.
+    'tool\.rs:.*replace && with \|\| in SubagentTool::plan',  # 1
+    # contact_supervisor: with an amount the same reasons reach a later arm with the same text.
+    'tool\.rs:\d+:68: replace match guard a\.amount\.is_none\(\) with (true|false) in <impl Tool for ContactSupervisorTool>::execute',  # 2
+    # Runner::with_timeout: a dead weak reference that stays in LIVE is skipped by every reader (upgrade fails).
+    'runner\.rs:.*replace > with >= in Runner::with_timeout',  # 1
+    # Runner::working: a run holds a slot only while its segment is open (both change under the `live` lock).
+    'runner\.rs:.*replace match guard run\.segment\.borrow\(\)\.is_none\(\) with true in Runner::working',  # 1
+    # release: ProcessTree::release does nothing on unix; the Windows job object is not built by these runs.
+    'child\.rs:.*replace release with \(\)',  # 1
+    # Settings::from_json: "flat" is the default mode, which the last arm gives.
+    'settings\.rs:.*delete match arm Some\("flat"\) in Settings::from_json',  # 1
+    # format_table: the width of the last column only pads its cell, and the row's end is trimmed.
+    'swarm_status\.rs:.*replace \+ with \* in format_table',  # 1
+    # worktree create: joining an empty relative path gives the same folder (with a slash at its end).
+    'worktree\.rs:.*replace match guard !rel\.as_os_str\(\)\.is_empty\(\) with true in create',  # 1
+    # fingerprint: the hashed header line loses only its newline, always the same byte, so the same sessions count as replaced.
+    'index\.rs:\d+:79: replace \+ with \* in fingerprint',  # 1
+    # varint: `v << 7` has its low seven bits clear and `b & 0x7f` has only those, so XOR equals OR.
+    'index\.rs:.*replace \| with \^ in Reader<.a>::varint',  # 1
+    # Doc::push: with no room left the other form appends newlines only, which add no word and which the excerpt collapses.
+    'index\.rs:\d+:17: replace > with >= in Doc::push',  # 1
+    # summary: at exactly the limit each budget is what its section uses already; capping again keeps everything.
+    'merge\.rs:.*replace > with >= in summary',  # 1
+    # request_settings: `value << 8` has its low eight bits clear and the other side is one byte, so XOR equals OR.
+    'provider/src/lib\.rs:.*replace \| with \^ in request_settings',  # 1
+    # wait_exit and live: the forms differ for a crash whose age is the limit to the nanosecond.
+    'conn\.rs:.*replace < with <= in wait_exit',  # 1
+    'external/provider\.rs:.*replace < with <= in ExternalProvider::live',  # 1
+    # status_from_name: no section is written as `queued`. The arm only decides whether a report's own line `## queued <time>` gets a
+    # backslash, which the reader takes off again.
+    'tree\.rs:.*delete match arm "queued" in status_from_name',  # 1
+]
