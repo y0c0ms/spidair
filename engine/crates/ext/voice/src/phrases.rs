@@ -10,6 +10,8 @@ use crate::registry::PhraseRegistry;
 pub enum Control {
     /// Stop the speech; with none playing, abort the run (VM-61).
     Stop,
+    /// Stop the speech and nothing else: the run goes on.
+    Quiet,
     /// Abort the run and deny a pending question (VM-62).
     CancelThat,
     /// Speak a status sentence from the run state, no model call (VM-63).
@@ -50,7 +52,7 @@ const CONTROL_PHRASES: &[(&str, Control, &str)] = &[
         Control::Stop,
         "stop the speech; with none playing, abort the run",
     ),
-    ("im reading", Control::Stop, "stop the speech while you read"),
+    ("im reading", Control::Quiet, "stop the speech while you read"),
     (
         "cancel that",
         Control::CancelThat,

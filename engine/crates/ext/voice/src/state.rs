@@ -109,9 +109,9 @@ pub fn status_sentence(state: &RunState) -> String {
 #[must_use]
 pub fn decide(control: Control, state: &RunState) -> Vec<Act> {
     match control {
-        Control::Stop if state.speech_playing => vec![Act::StopSpeech],
+        Control::Stop | Control::Quiet if state.speech_playing => vec![Act::StopSpeech],
         Control::Stop if state.run_active => vec![Act::AbortRun],
-        Control::Stop => vec![Act::Notice("Nothing to stop.".to_owned())],
+        Control::Stop | Control::Quiet => vec![Act::Notice("Nothing to stop.".to_owned())],
         Control::CancelThat => {
             let mut acts = Vec::new();
             if state.speech_playing {

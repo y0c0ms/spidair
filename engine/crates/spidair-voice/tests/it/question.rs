@@ -3,8 +3,8 @@
 
 use spidair_voice::answer::{Ask, Destructive, Pick, set_for};
 use spidair_voice::question::{
-    ANSWER_WINDOW_MS, Heard, LISTEN_DELAY_MS, Outcome, Question, Step, Turn, approval_text, bust_text,
-    destructive_text, echoes_question, names_line, reask_line, targets_of, thinking_text,
+    ANSWER_WINDOW_MS, Heard, LISTEN_DELAY_MS, Outcome, Question, RE_ASK_WINDOW_MS, Step, Turn, approval_text,
+    bust_text, destructive_text, echoes_question, names_line, reask_line, targets_of, thinking_text,
 };
 
 fn heard(text: &str, opened_ms: u64) -> Heard {
@@ -262,4 +262,81 @@ fn f18_bust_question_reads_its_set() {
     // the phrases read out are the phrases the set accepts
     let set = set_for(Ask::Bust);
     assert_eq!(set.say, ["go ahead", "compact first", "not yet"]);
+}
+
+/// "Delete build" was asked, and the answer deleted /data.
+#[test]
+fn a_question_names_only_targets_that_are_certain() {
+    let ask = |rule: &str, command: &str| destructive_text(Destructive::Delete, rule, command);
+    let rm = "rm.recursive-force-outside-cwd";
+    for command in [
+        "ls build && rm -rf /data",
+        "echo hi; rm -rf /data",
+        "sudo rm -rf build",
+        "rm -rf \"my folder\"",
+        "rm -rf $HOME/build",
+        "rm -rf build*",
+        "rm -rf build\nrm -rf /data",
+    ] {
+        let text = ask(rm, command);
+        assert!(
+            text.starts_with("Delete what the command on screen names."),
+            "{command}: {text}"
+        );
+    }
+    assert!(ask(rm, "rm -rf /data/photos").starts_with("Delete /data/photos."));
+    assert!(ask(rm, "rm -rf build\n").starts_with("Delete build."));
+    let force = "git.push-force";
+    assert!(ask(force, "git push --force origin main").starts_with("Push with force to origin and main."));
+    assert!(ask(force, "git -C /repo push --force origin main").starts_with("Push with force to what the command"));
+    assert!(ask("git.push-delete", "git push --delete origin old").starts_with("Delete on the remote origin and old."));
+}
+
+#[test]
+fn a_quick_no_denies_and_a_quick_yes_is_still_ignored() {
+    let question = delete_question(1_000);
+    assert_eq!(question.utterance(&heard("confirm delete", 2_000)), Step::Ignored);
+    match question.utterance(&heard("no", 2_000)) {
+        Step::Decided {
+            outcome: Outcome::Deny, ..
+        } => {}
+        other => panic!("a no is an answer at any time, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_re_ask_is_not_its_own_answer_and_leaves_time_for_one() {
+    let question = delete_question(0);
+    let Step::ReAsk { line } = question.utterance(&heard("confirm delay", 20_000)) else {
+        panic!("not understood: asked again");
+    };
+    question.audio_ended(29_000);
+    let listen = 29_000 + LISTEN_DELAY_MS;
+    assert_eq!(
+        question.utterance(&heard(&line, 29_500)),
+        Step::Ignored,
+        "its own line, heard back"
+    );
+    assert_eq!(question.deadline(), Some(listen + RE_ASK_WINDOW_MS));
+    assert_eq!(question.tick(31_000), Step::Ignored, "still time to answer");
+    // An early re-ask keeps the first window.
+    let question = delete_question(0);
+    let _ = question.utterance(&heard("confirm delay", 3_000));
+    question.audio_ended(5_000);
+    assert_eq!(question.deadline(), Some(LISTEN_DELAY_MS + ANSWER_WINDOW_MS));
+}
+
+/// The words of the question count as its echo for two seconds, and as an answer from then on.
+#[test]
+fn the_phrase_is_an_answer_from_the_end_of_the_echo_window() {
+    let question = delete_question(1_000);
+    let window = 1_000 + spidair_voice::question::ECHO_WINDOW_MS;
+    assert_eq!(question.utterance(&heard("confirm delete", window - 1)), Step::Ignored);
+    assert!(matches!(
+        question.utterance(&heard("confirm delete", window)),
+        Step::Decided {
+            outcome: Outcome::Allow(_),
+            ..
+        }
+    ));
 }

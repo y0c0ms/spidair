@@ -19,6 +19,8 @@ pub const ANSWER_WINDOW_MS: u64 = 30_000;
 pub const ECHO_WINDOW_MS: u64 = 2_000;
 /// Re-asks that deny a question (VM-78).
 pub const RE_ASK_LIMIT: u32 = 2;
+/// The time there is at least for an answer after a re-ask, in ms.
+pub const RE_ASK_WINDOW_MS: u64 = 10_000;
 
 /// The verb of a destructive rule, as the question says what it does.
 fn verb_for(rule: &str) -> &'static str {
@@ -26,6 +28,8 @@ fn verb_for(rule: &str) -> &'static str {
         "Delete"
     } else if rule == "git.reset-hard" || rule.starts_with("git.clean") {
         "Reset the repository, discarding changes in"
+    } else if rule == "git.push-delete" {
+        "Delete on the remote"
     } else if rule.starts_with("git.push") {
         "Push with force to"
     } else if rule.starts_with("git.") {
@@ -54,6 +58,16 @@ pub fn targets_of(command: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the command is one plain call of the program its rule is about, so that its words are the rule's targets. In a
+/// line of several commands, behind a wrapper (`sudo`), or with quotes and expansions they may name something else.
+fn is_plain(rule: &str, command: &str) -> bool {
+    let program = rule.split('.').next().unwrap_or_default();
+    let mut words = command.split_whitespace();
+    words.next() == Some(program)
+        && (program != "git" || words.next().is_some_and(|word| !word.starts_with('-')))
+        && !command.trim().contains(|c: char| "&|;<>()$`\"'\\*?[{\n".contains(c))
+}
+
 /// Names up to three targets, then "and N more": "a, b and c", "a, b, c and two more".
 #[must_use]
 pub fn names_line(targets: &[String]) -> String {
@@ -71,12 +85,17 @@ pub fn names_line(targets: &[String]) -> String {
 }
 
 /// The question text of a destructive guard question, built by code from the rule and the parsed command (VM-70): what
-/// it does, its targets, and the phrase to say.
+/// it does, its targets, and the phrase to say. A target that is not certain is not named: who hears "delete build" and
+/// allows it must not lose something else.
 #[must_use]
 pub fn destructive_text(class: Destructive, rule: &str, command: &str) -> String {
-    let targets = names_line(&targets_of(command));
+    let targets = if is_plain(rule, command) {
+        names_line(&targets_of(command))
+    } else {
+        String::new()
+    };
     let subject = if targets.is_empty() {
-        format!("{}.", verb_for(rule))
+        format!("{} what the command on screen names.", verb_for(rule))
     } else {
         format!("{} {targets}.", verb_for(rule))
     };
@@ -201,6 +220,8 @@ struct State {
     listen_from: u64,
     deadline: Option<u64>,
     re_asks: u32,
+    /// The last re-ask's line: it may be heard back as the question is.
+    re_ask: String,
 }
 
 /// One question's state. The first event that decides it wins; every later event is ignored.
@@ -239,7 +260,11 @@ impl Question {
         state.spoke_end = at_ms;
         let listen_from = at_ms + LISTEN_DELAY_MS;
         state.listen_from = listen_from;
-        state.deadline.get_or_insert(listen_from + ANSWER_WINDOW_MS);
+        // A re-ask near the end of the window would time out as it ends.
+        let deadline = state.deadline.map_or(listen_from + ANSWER_WINDOW_MS, |at| {
+            at.max(listen_from + RE_ASK_WINDOW_MS)
+        });
+        state.deadline = Some(deadline);
     }
 
     /// When listening opens; `None` while the question is read.
@@ -263,7 +288,7 @@ impl Question {
 
     /// One utterance, judged (VM-71, VM-72, VM-73 to VM-78, VM-82). Nothing is heard while the question is read or in the
     /// listening delay; an utterance that opened after the deadline is the timeout, not an answer; the question's own
-    /// echo within the echo window after the agent's speech is ignored.
+    /// echo within the echo window after the agent's speech is ignored, but not a plain "no": it allows nothing.
     #[must_use]
     pub fn utterance(&self, heard: &Heard) -> Step {
         let mut state = self.state();
@@ -274,7 +299,9 @@ impl Question {
             state.phase = Phase::Decided;
             return timeout_step(&self.subject);
         }
-        if heard.opened_ms < state.spoke_end + ECHO_WINDOW_MS && echoes_question(&self.text, &heard.text) {
+        let echo = heard.opened_ms < state.spoke_end + ECHO_WINDOW_MS
+            && (echoes_question(&self.text, &heard.text) || echoes_question(&state.re_ask, &heard.text));
+        if echo && judge(&self.set, &heard.text) != Verdict::Deny {
             return Step::Ignored;
         }
         let verdict = if heard.low_confidence {
@@ -313,6 +340,7 @@ impl Question {
                 } else {
                     reask_line(&self.set, near.as_deref())
                 };
+                state.re_ask.clone_from(&line);
                 Step::ReAsk { line }
             }
         }

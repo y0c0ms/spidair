@@ -36,6 +36,14 @@ fn vm61_stop_with_speech_and_a_run_stops_speech_only() {
     assert!(!acts("hold on", &state).contains(&Act::AbortRun));
 }
 
+/// Said a second after the speech had ended, it aborted the run the user wanted to go on quietly.
+#[test]
+fn im_reading_stops_the_speech_and_never_the_run() {
+    assert_eq!(acts("I'm reading", &run_state(true, true)), [Act::StopSpeech]);
+    let nothing = [Act::Notice("Nothing to stop.".to_owned())];
+    assert_eq!(acts("I'm reading", &run_state(true, false)), nothing);
+}
+
 #[test]
 fn vm61_stop_with_nothing_playing_and_no_run_says_nothing_to_stop() {
     assert_eq!(

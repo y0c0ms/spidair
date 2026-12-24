@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- voice: preparation for approvals by voice (not connected yet): a spoken delete question names only targets that are certain, a quick "no" counts, and "I'm reading" stops the speech and never the run (engine/voice-question-targets)
 - extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)
 - browser: a check of the browser view that is interrupted leaves no copy of the profile and no browser behind (engine/browser-agent-cleanup)
 - release: the next release run can start and its Linux archive passes its smoke test (a missing permission and a wrong path of the voice helper stopped both), a moved release tag runs every test, the nightly gate can mount its dead share, and all nine fuzz targets run (engine/release-workflow-checks)

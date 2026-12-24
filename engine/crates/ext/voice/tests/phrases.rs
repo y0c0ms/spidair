@@ -14,7 +14,7 @@ fn normalise_lowers_case_drops_punctuation_and_collapses_spaces() {
 #[test]
 fn vm60_control_phrase_must_match_the_whole_utterance() {
     assert_eq!(match_control("Stop."), Some(Control::Stop));
-    assert_eq!(match_control("I'm reading"), Some(Control::Stop));
+    assert_eq!(match_control("I'm reading"), Some(Control::Quiet));
     assert_eq!(match_control("just tell me when it's done"), Some(Control::WorkQuietly));
     assert_eq!(match_control("stop the server"), None);
     assert_eq!(match_control("please stop"), None);
