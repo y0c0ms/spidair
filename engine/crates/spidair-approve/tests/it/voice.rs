@@ -392,3 +392,109 @@ async fn idle_bridge_holds_no_timer_without_a_pending_question() {
         "a decided question leaves no timer or poll behind"
     );
 }
+
+/// A voice line whose first question gets no answer: it records what is said and until when a waiting question sleeps.
+struct Busy {
+    said: Mutex<Vec<String>>,
+    waits: Mutex<Vec<u64>>,
+    /// The utterances still to hear; with none left the line only listens.
+    heard: Mutex<VecDeque<Heard>>,
+}
+
+impl VoiceLine for Busy {
+    fn now_ms(&self) -> u64 {
+        5_000
+    }
+
+    fn say(&self, text: &str) -> BoxFuture<'_, ()> {
+        lock(&self.said).push(text.to_owned());
+        Box::pin(async {})
+    }
+
+    fn wait_until(&self, at_ms: u64) -> BoxFuture<'_, ()> {
+        lock(&self.waits).push(at_ms);
+        Box::pin(tokio::task::yield_now())
+    }
+
+    fn next_utterance(&self, _until_ms: u64) -> BoxFuture<'_, Option<Heard>> {
+        match lock(&self.heard).pop_front() {
+            Some(heard) => Box::pin(async { Some(heard) }),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+}
+
+/// Two calls ask at once: the second is not read into the first, where a "yes" would answer the wrong one. It looks for its
+/// turn ten times a second, not in a busy loop.
+#[tokio::test]
+async fn a_second_question_is_silent_until_the_first_is_over() {
+    let line = Arc::new(Busy {
+        said: Mutex::default(),
+        waits: Mutex::default(),
+        heard: Mutex::default(),
+    });
+    let (_lines, sink) = logs();
+    let bridge = VoiceBridge::new(
+        Arc::clone(&line) as Arc<dyn VoiceLine>,
+        Arc::new(AtomicBool::new(false)),
+        sink,
+    );
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut first = bridge.ask(request("edit", "src", "edit `src/a.rs`", false));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(*lock(&line.waits), [] as [u64; 0], "a free line is taken at once");
+    let mut second = bridge.ask(request("edit", "src", "edit `src/b.rs`", false));
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    let said = lock(&line.said).clone();
+    assert!(said.len() == 1 && said[0].contains("src/a.rs"), "{said:?}");
+    assert_eq!(*lock(&line.waits), [5_100]);
+
+    drop(first);
+    lock(&line.heard).push_back(Heard {
+        text: "yes".to_owned(),
+        opened_ms: 9_000,
+        low_confidence: false,
+    });
+    assert_eq!(second.await, Answer::AllowOnce);
+    assert!(lock(&line.said)[1].contains("src/b.rs"));
+}
+
+/// A question that ends with a rule in brackets is the guard's, whatever its key: a "yes" must not allow it.
+#[tokio::test]
+async fn a_rule_at_the_end_of_the_summary_makes_it_a_guard_question() {
+    let line = Line::with(&[("yes", 1_500), ("confirm delete", 4_600)]);
+    let (lines, sink) = logs();
+    let bridge = VoiceBridge::new(
+        Arc::clone(&line) as Arc<dyn VoiceLine>,
+        Arc::new(AtomicBool::new(false)),
+        sink,
+    );
+    let req = request("bash", "rm", "bash `rm -rf x` (rm.recursive-force-cwd-self)", false);
+    assert_eq!(bridge.ask(req).await, Answer::AllowOnce);
+    let logged: Vec<(String, VoiceOutcome)> = lock(&lines).iter().map(|l| (l.rule.clone(), l.outcome)).collect();
+    let rule = "rm.recursive-force-cwd-self".to_owned();
+    assert_eq!(
+        logged,
+        [(rule.clone(), VoiceOutcome::ReAsk), (rule, VoiceOutcome::Allow)]
+    );
+}
+
+/// Other words in brackets are not a rule: the question stays an approval, which a "yes" answers.
+#[tokio::test]
+async fn brackets_that_hold_no_rule_leave_an_approval_question() {
+    for summary in [
+        "a subagent on model a/tiny (unmarked)",
+        "a subagent on model a/tiny (version 1.2 preview)",
+    ] {
+        let line = Line::with(&[("yes", 3_500)]);
+        let (lines, sink) = logs();
+        let bridge = VoiceBridge::new(
+            Arc::clone(&line) as Arc<dyn VoiceLine>,
+            Arc::new(AtomicBool::new(false)),
+            sink,
+        );
+        let req = request("subagent", "model a/tiny", summary, false);
+        assert_eq!(bridge.ask(req).await, Answer::AllowOnce, "{summary}");
+        assert_eq!(lock(&lines)[0].rule, "approve", "{summary}");
+    }
+}

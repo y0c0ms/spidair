@@ -433,6 +433,46 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_session_keeps_its_cache_only_with_the_same_version_prompt_and_tools() {
+        let sent = "mid-convo-effort-1/00000000000000aa/00000000000000bb";
+        assert!(same_request_settings(sent, sent, true));
+        for (other, what) in [
+            ("mid-convo-effort-2/00000000000000aa/00000000000000bb", "version"),
+            ("mid-convo-effort-1/00000000000000ab/00000000000000bb", "prompt"),
+        ] {
+            assert!(!same_request_settings(sent, other, true), "another {what}");
+            assert!(
+                !same_request_settings(sent, other, false),
+                "another {what}, whatever the tools"
+            );
+        }
+        let other_tools = "mid-convo-effort-1/00000000000000aa/00000000000000bc";
+        assert!(!same_request_settings(sent, other_tools, true));
+        assert!(
+            same_request_settings(sent, other_tools, false),
+            "in one process a tool change is not an update"
+        );
+    }
+
+    #[test]
+    fn a_record_without_the_tools_is_no_change_and_one_without_the_prompt_is() {
+        let current = "mid-convo-effort-1/00000000000000aa/00000000000000bb";
+        for with_tools in [true, false] {
+            assert!(same_request_settings(
+                "mid-convo-effort-1/00000000000000aa",
+                current,
+                with_tools
+            ));
+            assert!(!same_request_settings(
+                "mid-convo-effort-1/00000000000000ab",
+                current,
+                with_tools
+            ));
+            assert!(!same_request_settings("mid-convo-effort-1", current, with_tools));
+        }
+    }
+
+    #[test]
     fn the_fuzz_decoder_counts_the_events_it_accepts() {
         let chunks: [&[u8]; 2] = [b"data: [DONE]\n\n", b"data: [DONE]\n\n"];
         assert_eq!(fuzz::decode_sse(fuzz::Api::OpenAi, &chunks), Ok(2));
