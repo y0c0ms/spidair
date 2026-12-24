@@ -1,13 +1,14 @@
 //! What each step of the self-heal changes in the conversation and says of it: the block the provider named, the blocks the
 //! API refuses, the turn before the prompt, the local summary (`docs/engine/changes/2026-12-21-session-self-heal.md`).
+#![expect(clippy::expect_used, reason = "tests fail on misuse")]
 
 use std::sync::Arc;
 
 use serde_json::json;
-use spidair_agent::{Agent, AgentConfig};
+use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
 use spidair_types::{
-    AssistantMessage, BashExecutionMessage, ContentBlock, CustomMessage, LOCAL_SUMMARY, Message, Refusal, StopReason,
-    ToolResultMessage, UserContent, UserMessage,
+    AssistantMessage, BashExecutionMessage, BoxFuture, CancelToken, ContentBlock, CustomMessage, LOCAL_SUMMARY,
+    Message, Model, Refusal, Result, StopReason, ToolResultMessage, UserContent, UserMessage,
 };
 
 use crate::common::{self, Mock, Reply, call, calls, drain, run_error, text};
@@ -294,4 +295,53 @@ async fn a_refusal_that_stays_climbs_the_four_steps_in_order_once_each() {
         last[1..],
         [vec!["and now?".to_owned()], located, sanitized, last_turn, summarised]
     );
+}
+
+/// A compaction that keeps what it was given.
+#[derive(Default)]
+struct Given(std::sync::Mutex<Vec<Message>>);
+
+impl Compaction for Given {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        None
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        *self.0.lock().expect("lock") = messages.to_vec();
+        Box::pin(async {
+            Ok(CompactOutcome {
+                messages: vec![UserMessage::new("the summary").into()],
+                summary: "the summary".into(),
+                tokens_before: 0,
+                first_kept_entry_id: None,
+            })
+        })
+    }
+}
+
+/// The repair was never accepted, so it is not known to be right: the summary is made of what the session holds.
+#[tokio::test]
+async fn an_overflow_after_a_repair_compacts_the_conversation_without_the_repair() {
+    let history = vec![
+        user(vec![ContentBlock::text("what is this?"), image()]),
+        answer(vec![ContentBlock::text("a cat")]),
+    ];
+    let mock = Mock::new(vec![
+        names(0, Some(1)),
+        Reply::Fail("prompt is too long: 213462 tokens > 200000 maximum".into()),
+        text("ok"),
+    ]);
+    let compaction = Arc::new(Given::default());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.compaction = Some(compaction.clone());
+    let agent = Agent::new(cfg);
+    agent.replace_messages(history.clone());
+    agent.prompt(UserMessage::new("and now?")).await;
+    assert_eq!(
+        sent(&mock, 1)[0],
+        ["what is this?".to_owned(), note("image")],
+        "the repaired request is the one that overflowed"
+    );
+    assert_eq!(compaction.0.lock().expect("lock")[..2], history);
+    assert_eq!(sent(&mock, 2)[0], ["the summary"]);
 }

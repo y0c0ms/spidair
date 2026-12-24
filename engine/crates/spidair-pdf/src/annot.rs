@@ -176,13 +176,8 @@ impl Annot {
     /// Whether the point `at` is on the mark, `reach` points around it: on its line, or anywhere in a filled shape or a text box.
     #[must_use]
     pub fn hit(&self, at: [f32; 2], reach: f32) -> bool {
-        let whole = match &self.shape {
-            Shape::Text { .. } => inside(self.bounds(), at, reach),
-            // Nothing is drawn in the corners of an ellipse's box.
-            Shape::Ellipse { rect } => self.filled && in_ellipse(*rect, at),
-            _ => self.filled && inside(self.bounds(), at, reach),
-        };
-        if whole {
+        let whole = self.filled || matches!(self.shape, Shape::Text { .. });
+        if whole && inside(self.bounds(), at, reach) {
             return true;
         }
         let near = reach + self.width / 2.0;
@@ -432,14 +427,6 @@ fn inside([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2], reach: f32) ->
     x >= left - reach && x <= right + reach && y >= top - reach && y <= bottom + reach
 }
 
-/// Whether `at` is inside the ellipse of the box `rect`. What is near its line is the line's to say.
-fn in_ellipse(rect: [f32; 4], [x, y]: [f32; 2]) -> bool {
-    let [left, top, right, bottom] = upright(rect);
-    let across = (x - f32::midpoint(left, right)) / ((right - left) / 2.0);
-    let down = (y - f32::midpoint(top, bottom)) / ((bottom - top) / 2.0);
-    across * across + down * down <= 1.0
-}
-
 /// How far `at` is from the segment between `a` and `b`.
 fn distance(a: [f32; 2], b: [f32; 2], at: [f32; 2]) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -482,35 +469,6 @@ mod tests {
         rect.filled = true;
         assert!(rect.hit([60.0, 35.0], 2.0));
         assert!(!rect.hit([200.0, 35.0], 2.0));
-    }
-
-    #[test]
-    fn a_filled_ellipse_is_not_hit_in_the_corners_of_its_box() {
-        let mut oval = annot(Shape::Ellipse {
-            rect: [100.0, 200.0, 300.0, 260.0],
-        });
-        oval.filled = true;
-        for inside in [[200.0, 230.0], [260.0, 242.0], [130.0, 225.0], [200.0, 250.0]] {
-            assert!(oval.hit(inside, 2.0), "{inside:?}");
-        }
-        assert!(oval.hit([299.0, 230.0], 2.0), "its right end");
-        assert!(oval.hit([200.0, 262.0], 2.0), "just under it");
-        for corner in [[295.0, 204.0], [105.0, 256.0], [105.0, 204.0], [295.0, 256.0]] {
-            assert!(!oval.hit(corner, 2.0), "a corner of the box: {corner:?}");
-        }
-        assert!(!oval.hit([310.0, 230.0], 2.0), "beside it");
-    }
-
-    #[test]
-    fn a_text_box_is_hit_in_the_middle_of_it() {
-        let text = annot(Shape::Text {
-            at: [100.0, 100.0],
-            size: 20.0,
-            text: "Hello there".into(),
-        });
-        let [left, top, right, bottom] = text.bounds();
-        assert!(text.hit([f32::midpoint(left, right), f32::midpoint(top, bottom)], 1.0));
-        assert!(!text.hit([right + 5.0, top], 1.0));
     }
 
     #[test]

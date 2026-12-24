@@ -7,15 +7,11 @@
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
-#[cfg(unix)]
-mod fake_helper;
-#[cfg(test)]
 mod frame_tests;
 pub mod highlight;
 pub mod ink;
 pub mod layout;
 pub mod marks;
-pub mod notes_sync;
 pub mod overlay;
 pub mod pages;
 pub mod shapes;

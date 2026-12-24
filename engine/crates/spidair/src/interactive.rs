@@ -5006,12 +5006,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn follow_up_and_model_change_do_not_add_a_second_brief() {
         let (dir, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (controls, mock) = briefing(dir.path(), workspace.path(), 4, None);
+        let (controls, _mock) = briefing(dir.path(), workspace.path(), 4, None);
         ask(&controls, AppCommand::Prompt, "one").await;
         ask(&controls, AppCommand::FollowUp, "two").await;
         let (provider, model_id) = ("anthropic".to_owned(), "claude-other".to_owned());
         assert!(apply(&controls, AppCommand::SetModel { provider, model_id }).await);
-        mock.expect_bust("model switch");
         ask(&controls, AppCommand::Prompt, "three").await;
         assert!(apply(&controls, AppCommand::Steer("four".into())).await);
         assert_eq!(briefs(&controls), 1);

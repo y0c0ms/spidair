@@ -9,14 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
-- extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)
-- browser: a check of the browser view that is interrupted leaves no copy of the profile and no browser behind (engine/browser-agent-cleanup)
-- release: the next release run can start and its Linux archive passes its smoke test (a missing permission and a wrong path of the voice helper stopped both), a moved release tag runs every test, the nightly gate can mount its dead share, and all nine fuzz targets run (engine/release-workflow-checks)
-- install: `install.sh` sends the update token only to the server it belongs to and shows it to no other user of the machine, and `--from` takes a prerelease and a file of the current folder (engine/install-token)
-- tests: a gate step no longer passes on the results of an earlier run: the coverage check, the post-quantum TLS check, and the idle checks, which measured the first binary built in a worktree; builds of the engine no longer compile `spidair` again when nothing changed (engine/gates-stale-results)
 - bash: a command that prints a lot of bytes that are no text shows its end instead of nothing (engine/mutation-guards-land)
-- pdf: ink and highlights stay on the text on terminals whose cells are not 1:2 (most showed them lines away from where they were saved); marks and typed text are no longer lost when a mark is drawn while the file is read again, when another PDF or tab is opened, when two sessions have one PDF, or when a page was copied or removed; a save into a damaged PDF is refused (other readers showed it with no pages); a double click on Save no longer writes into a signed PDF; sixel, very long pages and a few smaller faults of the view (engine/coverage-pdf)
-- tests: the mock API every end-to-end test talks to sees a change of the model, the thinking level or an effort marker in the cached prompt, counts the cache by its breakpoints, and fails a test whose request the API would refuse (engine/testkit-cache-check)
 - tests: the mutation check of a branch plans its runs by time, so large branches do not hold up the merges (engine/mutation-shard-time)
 - docs: every capability has a spec made from the full read of the code (docs/engine/specs/README.md), all findings are in one ledger (docs/engine/review/ledger.md), and the gate refuses a spec that names a file that does not exist (engine/coverage-finish-spidair)
 - tests: the changed lines of the spidair crate can be checked by mutation (engine/mutation-spidair-crate)

@@ -4,7 +4,6 @@
 //! The [`Worker`] runs the helper on a thread of its own, so a render never blocks the screen. Jobs go in, finished
 //! replies come out, each tagged with what the job was for.
 
-use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -122,8 +121,6 @@ pub struct Done<T> {
 pub struct Worker<T> {
     jobs: Sender<Job<T>>,
     done: Receiver<Done<T>>,
-    /// The jobs that are queued or being run, and whose replies were not taken yet.
-    out: Cell<usize>,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -140,32 +137,18 @@ impl<T: Send + 'static> Worker<T> {
                 let _ = tx.send(Done { tag: job.tag, reply });
             }
         });
-        Self {
-            jobs,
-            done,
-            out: Cell::new(0),
-        }
+        Self { jobs, done }
     }
 
     /// Queues a job. A worker that has stopped takes no more jobs and the job is dropped.
     pub fn submit(&self, tag: T, request: Request) {
-        if self.jobs.send(Job { tag, request }).is_ok() {
-            self.out.set(self.out.get() + 1);
-        }
+        let _ = self.jobs.send(Job { tag, request });
     }
 
     /// The next finished job, if one is done.
     #[must_use]
     pub fn try_next(&self) -> Option<Done<T>> {
-        let done = self.done.try_recv().ok()?;
-        self.out.set(self.out.get().saturating_sub(1));
-        Some(done)
-    }
-
-    /// Whether a reply is still to come or to be taken.
-    #[must_use]
-    pub fn busy(&self) -> bool {
-        self.out.get() > 0
+        self.done.try_recv().ok()
     }
 }
 
@@ -188,10 +171,7 @@ fn run(path: &Path, running: &mut Option<Helper>, request: Request) -> Result<Re
             }
             let mut again = Helper::start(path).map_err(|e| format!("cannot start the PDF helper: {e}"))?;
             let reply = again.call(request, REQUEST_TIMEOUT);
-            // One that failed too may still be busy with the request: the next job gets a helper of its own.
-            if reply.is_ok() {
-                *running = Some(again);
-            }
+            *running = Some(again);
             reply
         }
     }
@@ -231,37 +211,6 @@ mod tests {
         let done = next(&worker);
         assert_eq!(done.tag, 7);
         assert!(done.reply.is_err_and(|e| e.contains("cannot start the PDF helper")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_second_helper_that_fails_too_is_not_kept() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let helper = crate::fake_helper::link_in(dir.path());
-        let worker: Worker<u8> = Worker::spawn(helper.clone());
-        let ok = |path: &str| {
-            worker.submit(0, info(path));
-            next(&worker).reply.map(|r| r.ok)
-        };
-        assert_eq!(ok("/t/a.pdf"), Ok(true));
-        assert!(ok("/t/bad.pdf").is_err(), "the running one, then a fresh one");
-        assert_eq!(ok("/t/a.pdf"), Ok(true));
-        assert_eq!(crate::fake_helper::starts(&helper), 3, "the second one was dropped");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_worker_is_busy_until_its_reply_is_taken() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let worker: Worker<u8> = Worker::spawn(crate::fake_helper::link_in(dir.path()));
-        assert!(!worker.busy());
-        worker.submit(1, info("/t/a.pdf"));
-        worker.submit(2, info("/t/a.pdf"));
-        assert!(worker.busy());
-        next(&worker);
-        assert!(worker.busy(), "one is still to be taken");
-        next(&worker);
-        assert!(!worker.busy());
     }
 
     #[cfg(unix)]

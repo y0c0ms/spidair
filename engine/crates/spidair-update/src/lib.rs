@@ -77,7 +77,7 @@ mod tests {
         let script = include_str!("../../../tools/install.sh");
         let downloads: Vec<&str> = script
             .lines()
-            .filter(|line| !line.trim_start().starts_with('#') && line.contains("curl "))
+            .filter(|line| line.trim_start().starts_with("curl "))
             .collect();
         assert_eq!(downloads.len(), 2, "{downloads:?}");
         assert!(downloads.iter().all(|line| line.contains("-fsSL")), "{downloads:?}");

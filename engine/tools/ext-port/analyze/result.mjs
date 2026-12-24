@@ -49,7 +49,6 @@ export function buildResult(C, text) {
     unknownEvents: [...unknownEvents],
     sourceLines: text.split(/\r?\n/).length,
     needsTruthy: allLines.some((l) => l.includes("truthy(&")),
-    needsLength: [...allLines, ...(C.moduleMode ? C.moduleTodo : [])].some((l) => !l.trimStart().startsWith("//") && l.includes("js_length(&")),
     todoWritten,
     counts: {
       mapped: totals.mapped,
