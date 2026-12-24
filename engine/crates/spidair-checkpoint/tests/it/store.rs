@@ -465,3 +465,28 @@ fn tagging_with_no_open_turn_changes_nothing() {
     cp.tag_open_turn("late").expect("a no-op");
     assert_eq!(cp.list()[0].entry, None);
 }
+
+/// A store that holds many more turns than are kept (pruning failed for a while, or an older build kept more) is back at
+/// the limit after one turn.
+#[test]
+fn a_store_far_over_the_limit_is_pruned_to_it_by_the_next_turn() {
+    let fx = Fixture::new();
+    let mut cp = fx.open();
+    cp.begin_turn("turn").expect("begin");
+    cp.finish_turn().expect("finish");
+    let turns = fx.session.path().join("checkpoints/turns");
+    let first = fs::read_to_string(turns.join("1.json")).expect("manifest");
+    assert!(first.contains("\"id\": 1,"), "{first}");
+    for id in 2..=200 {
+        let copy = first.replace("\"id\": 1,", &format!("\"id\": {id},"));
+        fs::write(turns.join(format!("{id}.json")), copy).expect("write manifest");
+    }
+    let mut cp = fx.open();
+    assert_eq!(cp.list().len(), 200);
+
+    cp.begin_turn("the next one").expect("begin");
+    cp.finish_turn().expect("finish");
+    let ids: Vec<u64> = cp.list().iter().map(|t| t.id).collect();
+    assert_eq!((ids.len(), ids[0], ids[49]), (50, 201, 152), "the newest 50");
+    assert_eq!(fs::read_dir(&turns).expect("turns").count(), 50);
+}

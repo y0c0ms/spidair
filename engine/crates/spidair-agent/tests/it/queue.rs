@@ -372,3 +372,102 @@ async fn queued_messages_are_delivered_in_the_order_typed() {
     let at = |t: &str| texts.iter().position(|x| x == t).expect("delivered");
     assert!(at("A") < at("B"), "typed A then B, delivered {texts:?}");
 }
+
+/// Away's prompts are taken back once the operator is there again, from every queue; what else waits stays, in its order.
+#[tokio::test]
+async fn withdraw_takes_back_the_named_messages_only_and_counts_them() {
+    let mock = Mock::new(vec![text("answer")]);
+    let agent = agent(&mock);
+    for t in ["away", "steer 1", "steer 2"] {
+        agent.steer(UserMessage::new(t));
+    }
+    for t in ["away", "follow-up"] {
+        agent.follow_up(UserMessage::new(t));
+    }
+    for t in ["notice 1", "away", "notice 2", "notice 3"] {
+        agent.notice(UserMessage::new(t));
+    }
+    let mut events = agent.subscribe();
+
+    assert_eq!(agent.withdraw(&["away".to_owned(), "never sent".to_owned()]), 3);
+
+    let left = (
+        vec!["steer 1".to_owned(), "steer 2".to_owned()],
+        vec!["follow-up".to_owned()],
+    );
+    assert_eq!(
+        queue_updates(&drain(&mut events)),
+        std::slice::from_ref(&left),
+        "the UI shows what is left"
+    );
+    assert_eq!(agent.clear_queues(), left);
+    agent.prompt(UserMessage::new("back")).await;
+    assert_eq!(
+        user_texts(&mock.request(0)),
+        ["back", "notice 1", "notice 2", "notice 3"]
+    );
+    assert_eq!(
+        agent.withdraw(&["back".to_owned()]),
+        0,
+        "a delivered message is not touched"
+    );
+}
+
+/// A system notice to an idle agent is part of the conversation (and saved) at once, without a request.
+#[tokio::test]
+async fn a_told_message_joins_an_idle_conversation_at_once() {
+    let mock = Mock::new(Vec::new());
+    let agent = agent(&mock);
+    let mut events = agent.subscribe();
+    agent.tell(UserMessage::new("the settings changed"));
+    let told = |m: &Message| matches!(m, Message::User(u) if u.content.text() == "the settings changed");
+    assert!(matches!(agent.messages().as_slice(), [m] if told(m)));
+    let ends = drain(&mut events);
+    let ends = ends
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::MessageEnd { message } if told(message)));
+    assert_eq!(ends.count(), 1, "the saver writes it from this event");
+    assert!(agent.is_idle());
+    assert_eq!(mock.count(), 0);
+}
+
+/// During a run it waits for the run's next request, where the queue commands cannot take it.
+#[tokio::test]
+async fn a_message_told_during_a_run_joins_the_next_request_and_is_in_no_queue() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))]), text("answered")]);
+    let (gate, entered) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
+    agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.tell(UserMessage::new("the settings changed"));
+    assert_eq!(
+        agent.messages().len(),
+        2,
+        "not between a call and its result: the prompt and the call"
+    );
+    assert_eq!(agent.clear_queues(), (Vec::new(), Vec::new()));
+    gate.notify_one();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2);
+    assert_eq!(user_texts(&mock.request(1)), ["go", "the settings changed"]);
+}
+
+/// Esc after the agent has stopped for good (a restart is under way) sends nothing, says so, and keeps the message.
+#[tokio::test]
+async fn esc_after_a_shutdown_keeps_the_queued_message() {
+    let mock = Mock::new(Vec::new());
+    let agent = agent(&mock);
+    agent.shutdown().await;
+    agent.steer(UserMessage::new("typed too late"));
+    let sent = agent
+        .abort_and_send_queued(std::time::Duration::from_secs(5), UserMessage::new)
+        .await;
+    assert!(!sent, "no run starts any more");
+    assert_eq!(mock.count(), 0);
+    assert_eq!(agent.clear_queues().0, ["typed too late"]);
+}

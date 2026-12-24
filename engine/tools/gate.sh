@@ -321,12 +321,7 @@ ci_jobs=0; if { [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ]; } || [ "$LEVEL" 
 
 if [ "$LEVEL" = race ]; then  # the race tests alone, at the nightly count: shuttle schedules (SPIDAIR_RACE_SCHEDULES, default 20000 here) and the real-thread stress tests of the same protocols (docs/engine/design/race-testing.md)
   export SPIDAIR_RACE_SCHEDULES=${SPIDAIR_RACE_SCHEDULES:-20000}
-  # --profile race: 20,000 schedules of one test take longer than the minute the default profile gives it (.config/nextest.toml)
-  step race cargo nextest run --profile race --workspace --locked --no-tests=fail -E 'test(/(^|::)race(::|_)/) | test(/concurrent_/) | test(/a_hold_of_this_process/) | test(/first_writes_of_one/)'
-  # The loom models (the recorded exception in docs/engine/design/race-coverage.md) need a feature or a cfg, so no other step builds them
-  step loom-voice cargo test --locked -p spidair-voice --features loom --test loom_question
-  step loom-ext-voice cargo test --locked -p ext-voice --features loom --test loom
-  step loom-playback env RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="$TARGET/loom" cargo test --locked -p spidair-voice-io --lib loom_tests
+  step race cargo nextest run --workspace --locked --no-tests=fail -E 'test(/::race::/) | test(/concurrent_/) | test(/a_hold_of_this_process/) | test(/first_writes_of_one/)'
   exit 0
 fi
 if [ "$LEVEL" != fast ] && [ "$LEVEL" != quick ] && part tests; then step changelog changelog; fi  # first, so a missing line fails in seconds, not after the build

@@ -19,7 +19,7 @@ use spidair::config::{AgentDir, Config, Env};
 use spidair::ext_host::ExtHost;
 use spidair::mcp_tools;
 use spidair::rewind::Rewind;
-use spidair_agent::{Agent, Held, ToolHook};
+use spidair_agent::{Agent, ToolHook};
 use spidair_approve::{Approver, AskBridge};
 use spidair_ext::event::EventName;
 use spidair_ext::registry::Extension;
@@ -870,16 +870,16 @@ pub(crate) struct Controls {
 impl Controls {
     /// Ends the answer in progress, if any, and waits until the relay has passed on every event the agent emitted so
     /// far, before the conversation changes (Pi aborts first). Without this, the tail of the old answer could be saved
-    /// to, or shown in, the session that replaces it. No run starts while the returned value is held (a background job that
-    /// ends starts one otherwise): hold it until the other conversation is in place.
-    pub(crate) async fn settle(&self) -> Held {
-        let held = self.agent.take_over().await;
+    /// to, or shown in, the session that replaces it.
+    pub(crate) async fn settle(&self) {
+        // Both are no-ops when the agent is idle.
+        self.agent.abort();
+        self.agent.wait_idle().await;
         let (ack, relayed) = oneshot::channel();
         // A relay that has stopped drops the ack: nothing is left to wait for.
         if self.relay_sync.send(ack).is_ok() {
             relayed.await.ok();
         }
-        held
     }
 
     /// The text the agent gets for a user prompt (see [`Prompts::prepare`]).
@@ -1385,7 +1385,7 @@ impl Controls {
     /// when it was compacted. Every compaction the operator starts goes through here (`/compact`, the cache-idle and
     /// predicted-bust questions, the loop host).
     async fn compact(&self) -> bool {
-        drop(self.settle().await);
+        self.settle().await;
         match self.agent.compact().await {
             Ok(outcome) => {
                 self.refresh_context();

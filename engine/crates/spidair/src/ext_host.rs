@@ -385,8 +385,7 @@ impl ExtHost {
 
     /// One tick of the extension timer ([`ExtHost::spawn_tick`]): each extension gets `Extension::tick`, and what it
     /// queued is applied at once, because a reminder that starts a turn has nothing else to apply it while the session
-    /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen. What others have
-    /// queued (a tool call, an event) is left for the mode's own [`ExtHost::apply`], which can show and save it.
+    /// is idle. A tick's effects and session entries are dropped: the timer belongs to no mode's screen.
     pub fn tick(&self, agent: &Agent) {
         let jobs = running_jobs(agent);
         let waiting = agent.request_wait().is_some() || agent.pending_resume().is_some();
@@ -404,7 +403,8 @@ impl ExtHost {
                 self.timer_notice(&format!("[ext {}] {}", notice.extension, notice.message));
             }
         }
-        self.apply_batch(fresh, agent, &mut Ticking);
+        lock(&self.pending).extend(fresh);
+        self.apply(agent, &mut Ticking);
     }
 
     /// Starts the extension timer: every [`TICK`] each extension gets a tick, and its effects are applied. The task
@@ -555,10 +555,6 @@ impl ExtHost {
     /// this runs are left for the next call.
     pub fn apply(&self, agent: &Agent, out: &mut dyn Output) {
         let batch: Vec<Queued> = std::mem::take(&mut *lock(&self.pending));
-        self.apply_batch(batch, agent, out);
-    }
-
-    fn apply_batch(&self, batch: Vec<Queued>, agent: &Agent, out: &mut dyn Output) {
         for item in batch {
             match item {
                 Queued::Effect { extension, effect } => {
@@ -870,8 +866,8 @@ fn run_logged(
 /// for the whole turn to end (#24).
 fn send(agent: &Agent, text: String, trigger_turn: bool) {
     let message = UserMessage::new(text);
-    if trigger_turn {
-        agent.steer_or_start(message);
+    if trigger_turn && agent.is_idle() {
+        agent.start(message);
     } else {
         agent.steer(message);
     }
@@ -955,13 +951,8 @@ fn to_json<T: Serialize + ?Sized>(value: &T) -> Value {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    #[cfg(test)]
-    spidair_testkit::race::before_lock(mutex);
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-#[cfg(test)]
-mod race;
 
 #[cfg(test)]
 mod tests {
@@ -1072,7 +1063,7 @@ mod tests {
     }
 
     /// A provider that never answers: a tool call under test starts no run.
-    pub(super) struct Silent;
+    struct Silent;
 
     impl spidair_types::Provider for Silent {
         fn stream(

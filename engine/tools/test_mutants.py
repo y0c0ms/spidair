@@ -22,8 +22,6 @@ def shard(root, name, outcomes, status="complete"):
 
 
 class Plan(unittest.TestCase):
-    NO_TESTS = ["--exclude", "**/tests/**"]
-
     def test_a_crate_gets_enough_shards_and_an_empty_one_gets_none(self):
         include, rows = m.matrix_of({"a": 401, "b": 0}, 200)
         self.assertEqual(include, [{"crate": "a", "shard": k, "shards": 3} for k in range(3)])
@@ -31,8 +29,8 @@ class Plan(unittest.TestCase):
 
     def test_a_crate_with_a_file_scope_is_mutated_only_there(self):
         baselines = {"spidair-tui": {"files": ["crates/spidair-tui/src/text.rs"]}, "spidair-types": {}}
-        self.assertEqual(m.selection("spidair-tui", baselines), ["-p", "spidair-tui", "--file", "crates/spidair-tui/src/text.rs", *self.NO_TESTS])
-        self.assertEqual(m.selection("spidair-types", baselines, None, "a\n\nb"), ["-p", "spidair-types", *self.NO_TESTS, "--re", "a", "--re", "b"])
+        self.assertEqual(m.selection("spidair-tui", baselines), ["-p", "spidair-tui", "--file", "crates/spidair-tui/src/text.rs"])
+        self.assertEqual(m.selection("spidair-types", baselines, None, "a\n\nb"), ["-p", "spidair-types", "--re", "a", "--re", "b"])
 
     def test_a_changed_lines_run_covers_every_crate_not_only_those_with_a_baseline(self):
         args = m.selection(m.CHANGED_LABEL, {"spidair-types": {}}, "/tmp/changed.diff")
@@ -134,17 +132,6 @@ class Compare(unittest.TestCase):
         rows, failures = self.verdict(91.0, None)
         self.assertEqual(failures, [])
         self.assertIn("store 91.0 in .github/mutants-baseline/c.json", rows[0])
-
-
-class Workflow(unittest.TestCase):
-    def test_an_artifact_holds_its_shards_folder_so_that_a_single_one_keeps_its_name(self):
-        # The download action unpacks a single artifact without a folder of its name: a run of one shard was judged lost, and ran twice.
-        workflows = m.ENGINE.parent / ".github" / "workflows"
-        shard_file, run_file = (workflows / "mutants-shard.yml").read_text(), (workflows / "mutants.yml").read_text()
-        self.assertIn("OUT: ${{ runner.temp }}/mutants/mutants-${{ inputs.crate }}-${{ inputs.shard }}-a${{ inputs.attempt }}\n", shard_file)
-        self.assertRegex(shard_file, r"path: \$\{\{ runner.temp \}\}/mutants( |\n)")
-        self.assertEqual(run_file.count("pattern: mutants-*"), run_file.count("merge-multiple: true"))
-        self.assertIsNotNone(m.shard_key(pathlib.Path("shards/mutants-changed-0-a1")))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -17,11 +17,11 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 use spidair_types::{CancelToken, ContentBlock};
+use tokio::sync::Mutex;
 
 use crate::McpError;
 use crate::auth::{TokenStore, without_query};
 use crate::config::ServerSpec;
-use crate::connection::Connection;
 
 /// Time allowed for starting the server and finishing the MCP initialize handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,7 +48,10 @@ pub struct Fault {
 pub struct McpServer {
     name: String,
     spec: ServerSpec,
-    connection: Connection<Session>,
+    /// The connection, with its number: a failed call may end the one it used, and no newer one.
+    session: Mutex<Option<(u64, Session)>>,
+    /// The number of the next connection.
+    next: AtomicU64,
     /// How long the server may take to list its tools.
     list_limit: Duration,
     /// Directory of the token files (see [`TokenStore`]). `None` means no stored token is used.
@@ -85,7 +88,8 @@ impl McpServer {
         Self {
             name: name.into(),
             spec,
-            connection: Connection::none(),
+            session: Mutex::new(None),
+            next: AtomicU64::new(0),
             list_limit: LIST_TIMEOUT,
             auth_dir: None,
             enabled: AtomicBool::new(true),
@@ -124,22 +128,21 @@ impl McpServer {
     /// refused until it is turned on again. The flag is stored while the connection slot is held, so a call that gets
     /// the slot after this sees it (see [`McpServer::peer`]).
     pub async fn set_enabled(&self, on: bool) {
-        self.connection
-            .end_if(|| {
-                self.enabled.store(on, Ordering::SeqCst);
-                !on
-            })
-            .await;
+        let mut slot = self.session.lock().await;
+        self.enabled.store(on, Ordering::SeqCst);
+        if !on {
+            slot.take();
+        }
     }
 
     /// Whether a connection is up right now (not while one is being made).
     pub fn connected(&self) -> bool {
-        self.connection.is_up()
+        self.session.try_lock().is_ok_and(|slot| slot.is_some())
     }
 
     /// Ends the connection, if any. The next call or list connects again.
     pub async fn disconnect(&self) {
-        self.connection.end_if(|| true).await;
+        self.session.lock().await.take();
     }
 
     /// The last failure of this server, if its last connect, list or call failed.
@@ -185,7 +188,7 @@ impl McpServer {
         let (number, peer) = self.peer().await?;
         // A server may shake hands and then never answer. The start of the engine waits for this list.
         let Ok(listed) = tokio::time::timeout(self.list_limit, peer.list_all_tools()).await else {
-            self.connection.end(number).await;
+            self.end(number).await;
             let err = McpError::Protocol {
                 server: self.name.clone(),
                 message: format!("no answer to tools/list within {} s", self.list_limit.as_secs()),
@@ -252,28 +255,33 @@ impl McpServer {
 
     /// The live connection's number and peer, connecting first when there is none.
     async fn peer(&self) -> Result<(u64, Peer<RoleClient>), McpError> {
-        // Asked again once the connection's place is held: a turn-off may have stored the flag while this call waited for it.
-        let allowed = || {
-            if self.enabled() {
-                Ok(())
-            } else {
-                Err(McpError::Disabled {
-                    server: self.name.clone(),
-                })
+        if !self.enabled() {
+            return Err(McpError::Disabled {
+                server: self.name.clone(),
+            });
+        }
+        let mut slot = self.session.lock().await;
+        // A turn-off may have stored the flag while this call waited for the slot.
+        if !self.enabled() {
+            return Err(McpError::Disabled {
+                server: self.name.clone(),
+            });
+        }
+        if let Some((number, session)) = slot.as_ref() {
+            return Ok((*number, session.peer().clone()));
+        }
+        let session = match self.connect().await {
+            Ok(session) => session,
+            Err(err) => {
+                self.note_fault(&err);
+                return Err(err);
             }
         };
-        allowed()?;
-        let connect = async {
-            let made = self.connect().await;
-            match &made {
-                Ok(_) => self.clear_fault(),
-                Err(err) => self.note_fault(err),
-            }
-            made
-        };
-        self.connection
-            .reach(allowed, connect, |live| live.peer().clone())
-            .await
+        self.clear_fault();
+        let peer = session.peer().clone();
+        let number = self.next.fetch_add(1, Ordering::SeqCst);
+        *slot = Some((number, session));
+        Ok((number, peer))
     }
 
     async fn connect(&self) -> Result<Session, McpError> {
@@ -315,8 +323,13 @@ impl McpServer {
     /// Forgets connection `number` when its transport is gone, so the next call reconnects.
     async fn end_if_broken(&self, number: u64, err: &ServiceError) {
         if matches!(err, ServiceError::TransportClosed | ServiceError::TransportSend(_)) {
-            self.connection.end(number).await;
+            self.end(number).await;
         }
+    }
+
+    /// Ends connection `number`. One that took its place meanwhile (a reconnect, another call's) stays.
+    async fn end(&self, number: u64) {
+        self.session.lock().await.take_if(|(current, _)| *current == number);
     }
 }
 
@@ -426,7 +439,7 @@ mod tests {
         };
         let server = Arc::new(McpServer::new("gone", spec));
         // A connection under way holds the slot. A call that read `enabled` before the switch waits for the slot.
-        let slot = server.connection.place.lock().await;
+        let slot = server.session.lock().await;
         let connecting = Arc::clone(&server);
         let waiting = tokio::spawn(async move { connecting.peer().await.map(|_| ()) });
         tokio::time::sleep(Duration::from_millis(50)).await;

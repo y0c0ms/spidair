@@ -48,7 +48,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::condition::evaluate;
@@ -94,9 +94,6 @@ const RESUMED: &str = "Loop resumed.";
 
 /// esc paused the loop: how to get it back, and how to end it.
 const PAUSED: &str = "Loop paused: esc suspends the ongoing loop. /loop resume continues it, /loop turns it off.";
-
-/// Another conversation takes the place of the one the loop works on. Short enough for one line of a 60-column screen.
-const SESSION_LEFT: &str = "Loop paused: chat changed. /loop resume continues it.";
 
 /// away paused the loop: away's instructions outrank the loop's.
 const AWAY_PAUSED: &str =
@@ -303,13 +300,13 @@ impl Loop {
 
     /// esc (any abort) suspends a running loop; the notice comes back once, and nothing comes back when there was no
     /// loop to pause.
-    fn pause(&mut self, why: &str) -> Option<String> {
+    fn pause(&mut self) -> Option<String> {
         if !self.0.active || self.0.paused {
             return None;
         }
         self.0.paused = true;
         self.0.generation += 1;
-        Some(why.to_owned())
+        Some(PAUSED.to_owned())
     }
 
     /// A prompt the operator typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`), silently.
@@ -405,15 +402,7 @@ pub(super) async fn after_run(controls: &Controls, messages: &[Message], todo: O
 /// esc (any abort) while a loop runs pauses it.
 pub(super) fn pause(controls: &Controls) {
     let now = now_ms();
-    let notice = lock_loop(controls).pause(PAUSED);
-    show(controls, notice, now);
-}
-
-/// The conversation is about to be replaced by another one (`/new`, `/resume`, `/fork`, `/clone`, `/tree`, `/revert`): the
-/// loop is paused before that, or its next round would be sent there.
-pub(super) fn leave_session(controls: &Controls) {
-    let now = now_ms();
-    let notice = lock_loop(controls).pause(SESSION_LEFT);
+    let notice = lock_loop(controls).pause();
     show(controls, notice, now);
 }
 
@@ -447,44 +436,26 @@ fn round(controls: &Controls) -> Option<Round> {
 }
 
 /// Submits what a decision asked for. `generation` is the state the decision was made for: a compaction takes time, and
-/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`). A prompt typed during the
-/// compaction has its own run then (see `Agent::compact`).
+/// a loop turned off or paused meanwhile must not submit anything (omp's `loopPrompt !== o`).
 async fn act(controls: &Controls, action: Action, generation: u64) {
     match action {
         Action::Nothing => {}
-        Action::Submit(text) => submit(controls, &text, generation),
+        Action::Submit(text) => submit(controls, &text),
         Action::CompactThenSubmit(text) => {
             controls.compact().await;
-            submit(controls, &text, generation);
+            if lock_loop(controls).0.generation != generation {
+                return;
+            }
+            submit(controls, &text);
         }
     }
 }
 
 /// Starts a run with `text`, the way a typed prompt does: the prompt preparation first (skills, brief, checkpoint),
-/// then the agent's start, which queues the message behind a run that is still active instead of waiting for it. Nothing
-/// is prepared or started for a loop that is no longer at `generation`.
-fn submit(controls: &Controls, text: &str, generation: u64) {
-    if lock(&controls.looping).0.generation != generation {
-        return;
-    }
+/// then `Agent::start`, which queues the message behind a run that is still active instead of waiting for it.
+fn submit(controls: &Controls, text: &str) {
     let text = controls.prepare(text);
-    // The hooks may take a while, so they are asked before the loop's lock is held.
-    if controls.agent.check_prompt(&text).is_err() {
-        return;
-    }
-    start_if_current(&controls.looping, generation, || {
-        controls.agent.start_checked(UserMessage::new(text), |_| {});
-    });
-}
-
-/// Calls `start` when the loop is still at `generation`. The check and the start share the loop's lock: whoever pauses the
-/// loop before it ends the run in progress and opens another session ([`leave_session`]) finds the round either started,
-/// and ends it, or never sees it.
-fn start_if_current(looping: &Mutex<Loop>, generation: u64, start: impl FnOnce()) {
-    let looping = lock(looping);
-    if looping.0.generation == generation {
-        start();
-    }
+    controls.agent.start(UserMessage::new(text));
 }
 
 /// Shows what a change did: its notice (when it has one) and the footer segment as the loop now reads.
@@ -505,13 +476,7 @@ fn show(controls: &Controls, notice: Option<String>, now_ms: f64) {
 /// The loop's state under its lock; a task that panicked holding it leaves a consistent state behind, so poison is not
 /// fatal.
 fn lock_loop(controls: &Controls) -> MutexGuard<'_, Loop> {
-    lock(&controls.looping)
-}
-
-fn lock(looping: &Mutex<Loop>) -> MutexGuard<'_, Loop> {
-    #[cfg(test)]
-    spidair_testkit::race::before_lock(looping);
-    looping.lock().unwrap_or_else(PoisonError::into_inner)
+    controls.looping.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The stop reason of the run's last assistant message: `Aborted` and `Error` are what the loop reads, everything else
@@ -668,9 +633,6 @@ fn now_ms() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64() * 1000.0)
 }
-
-#[cfg(test)]
-mod race;
 
 #[cfg(test)]
 mod tests {
@@ -1013,32 +975,6 @@ mod tests {
         );
     }
 
-    /// `/new` while the condition command of a round runs: the round was decided for the conversation before, and its prompt
-    /// went into the new one.
-    #[tokio::test]
-    async fn a_round_is_not_sent_into_a_new_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut h = Harness::new(&Value::Null).in_dir(dir.path());
-        let again = in_the_condition_shell("sleep 1; exit 1", "ping -n 2 127.0.0.1 >nul & exit 1");
-        let start = AppCommand::Loop(format!("--until '{again}' keep going"));
-        assert!(apply(&h.controls, start).await);
-        assert_eq!(next_request(&mut h.requests).await, ["keep going"]);
-        h.gate.add_permits(1);
-        h.controls.agent.wait_idle().await;
-        let controls = h.controls.clone();
-        let round = tokio::spawn(async move {
-            after_run(&controls, &[ended("not yet", StopReason::Stop)], None).await;
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(apply(&h.controls, AppCommand::NewSession).await);
-        round.await.unwrap();
-        quiet(&mut h.requests).await;
-        assert!(h.controls.agent.messages().is_empty(), "the new session is empty");
-        let said = h.said();
-        said.notice(SESSION_LEFT);
-        assert_eq!(said.footer, Footer::Set(Some(HELD.to_owned())));
-    }
-
     #[tokio::test]
     async fn away_wins_while_it_is_on() {
         let mut h = Harness::new(&Value::Null);
@@ -1218,7 +1154,7 @@ mod tests {
             Some("↻ loop 1/10 · until cargo test")
         );
         let mut held = started("");
-        assert!(held.pause(PAUSED).is_some());
+        assert!(held.pause().is_some());
         assert_eq!(held.status(0.0).as_deref(), Some("↻ loop paused"));
     }
 
@@ -1251,8 +1187,8 @@ mod tests {
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_ON_RESUME));
         let _ = looping.command("", 0.0);
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(NOT_PAUSED));
-        assert!(looping.pause(PAUSED).is_some());
-        assert_eq!(looping.pause(PAUSED), None, "pausing a paused loop says nothing");
+        assert!(looping.pause().is_some());
+        assert_eq!(looping.pause(), None, "pausing a paused loop says nothing");
         assert_eq!(looping.command("resume", 0.0).0.as_deref(), Some(RESUMED));
         assert_eq!(looping.command("off", 0.0).0.as_deref(), Some(DISABLED));
         assert_eq!(looping.status(0.0), None);
@@ -1270,7 +1206,7 @@ mod tests {
         );
         looping.typed_prompt("carry on");
         assert_eq!(looping.prompt(), "carry on");
-        assert!(looping.pause(PAUSED).is_some());
+        assert!(looping.pause().is_some());
         looping.typed_prompt("typed while paused");
         assert_eq!(looping.prompt(), "carry on", "a paused loop keeps its prompt");
     }

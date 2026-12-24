@@ -673,14 +673,14 @@ fn write_carried(
     agent: &Agent,
 ) -> std::result::Result<(), String> {
     let carried = host.carried_state();
-    let (steering, follow_up) = agent.take_for_hand_over();
+    let (steering, follow_up) = agent.take_queued_messages();
     let queued = CarriedQueues { steering, follow_up };
     let mut data = json!({"from": from, "extensions": carried});
     if !queued.is_empty() {
         match serde_json::to_value(&queued) {
             Ok(value) => data["queued"] = value,
             Err(e) => {
-                agent.keep_running(queued.steering, queued.follow_up);
+                agent.requeue(queued.steering, queued.follow_up);
                 return Err(format!(
                     "restart cancelled: the queued messages could not be saved ({e}); the engine keeps running with \
                      this session"
@@ -689,7 +689,7 @@ fn write_carried(
         }
     }
     if let Err(e) = lock(session).append_custom(CARRIED_ENTRY, Some(data)) {
-        agent.keep_running(queued.steering, queued.follow_up);
+        agent.requeue(queued.steering, queued.follow_up);
         return Err(format!(
             "restart cancelled: the restart's state could not be saved ({e}); the engine keeps running with this \
              session"

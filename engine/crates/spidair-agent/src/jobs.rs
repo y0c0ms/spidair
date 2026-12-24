@@ -16,7 +16,7 @@ use spidair_types::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::agent::{Agent, Inner, Owed, State, spawn};
+use crate::agent::{Agent, Inner, State};
 
 /// `customType` of the message that delivers a job result.
 pub const JOB_RESULT_TYPE: &str = "job_result";
@@ -117,35 +117,24 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
             waiters: 0,
             claimed: false,
         });
-        // The agent stopped while the tool started its job: nobody would cancel it any more.
-        if st.shut_down() {
-            finish(
-                agent,
-                st,
-                &id,
-                ToolOutput::error("job cancelled: the engine has stopped"),
-                true,
-            );
-        }
     });
     if let Some(lines) = progress {
         relay_progress(agent.clone(), id.clone(), lines);
     }
     let watcher = agent.clone();
     let job_id = id.clone();
-    spawn(async move {
+    tokio::spawn(async move {
         let mut result = result;
-        // The tool's answer, `Err` when it dropped its completer; `None` while it is still at work on a cancelled job.
-        let answer = tokio::select! {
+        let (out, tool_ended) = tokio::select! {
             biased;
-            r = &mut result => Some(r),
-            () = cancel.cancelled() => None,
+            r = &mut result => (r.ok(), true),
+            () = cancel.cancelled() => (None, false),
         };
-        let stopped = answer.is_some();
-        let (out, cancelled) = match answer {
-            Some(Ok(out)) => (out, false),
-            _ if cancel.is_cancelled() => (ToolOutput::error("job cancelled"), true),
-            _ => (ToolOutput::error("job ended without a result"), false),
+        // A cancelled tool may drop its completer instead of answering.
+        let (out, cancelled) = match out {
+            Some(out) => (out, false),
+            None if cancel.is_cancelled() => (ToolOutput::error("job cancelled"), true),
+            None => (ToolOutput::error("job ended without a result"), false),
         };
         let out = if cancelled {
             out
@@ -153,9 +142,10 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
             after_hook(&watcher, &job_id, out).await
         };
         finish(&watcher, &mut watcher.lock(), &job_id, out, cancelled);
-        // A cancelled tool stops its process and then answers or drops its completer: the job has ended at that point.
-        if !stopped {
-            let _ = result.await;
+        // A cancelled tool stops its process and then answers or drops its completer: the job has ended at that point. It can
+        // have done so before this task ran: the receiver is spent then, and awaiting it again panics.
+        if cancelled && !tool_ended {
+            let _ = (&mut result).await;
         }
         ended_tx.send_replace(true);
     });
@@ -167,7 +157,7 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
 
 /// Reports what a job prints about itself as events, until its tool stops telling.
 fn relay_progress(relay: Agent, job_id: String, mut lines: mpsc::UnboundedReceiver<JobProgress>) {
-    spawn(async move {
+    tokio::spawn(async move {
         while let Some(report) = lines.recv().await {
             let event = match report {
                 JobProgress::Pid(pid) => AgentEvent::JobPid {
@@ -295,7 +285,11 @@ pub(crate) fn finish(agent: &Agent, st: &mut State, id: &str, out: ToolOutput, c
     };
     job.result.send_replace(Some(out.clone()));
     let message = (job.waiters == 0 && !job.claimed).then(|| delivery(&job.info, &out));
-    let (session, call) = (job.session.clone(), job.info.tool_call_id.clone());
+    let (session, call, tool) = (
+        job.session.clone(),
+        job.info.tool_call_id.clone(),
+        job.info.tool_name.clone(),
+    );
     st.emit(&AgentEvent::JobFinished {
         job_id: id.to_owned(),
         exit_code: exit_code(&out),
@@ -307,51 +301,12 @@ pub(crate) fn finish(agent: &Agent, st: &mut State, id: &str, out: ToolOutput, c
     if session == st.cfg.session_id || holds_call(&st.messages, &call) {
         return agent.start_or_deliver(st, message);
     }
-    st.owed.push(Owed {
-        session,
-        message,
-        told: false,
-    });
-    tell_owed(st);
-}
-
-/// Tells the user of each result that waits for another session, once.
-pub(crate) fn tell_owed(st: &mut State) {
-    let notify = st.cfg.notify.clone();
-    for owed in st.owed.iter_mut().filter(|owed| !owed.told) {
-        owed.told = true;
-        let Message::Custom(result) = &owed.message else {
-            continue;
-        };
-        let named = |key: &str| result.details.as_ref().and_then(|d| d.get(key)?.as_str());
-        let (Some(notify), Some(id), Some(tool)) = (&notify, named("jobId"), named("toolName")) else {
-            continue;
-        };
-        // What to do comes first: a notice is one line, and a narrow screen cuts it.
+    st.owed.push((session, message));
+    if let Some(notify) = st.cfg.notify.clone() {
         notify(&format!(
-            "Another session's job ended: /resume it for the result ({tool}, {id})"
+            "Background job {id} ({tool}) of another session has ended. Its result waits there: /resume that session to get it."
         ));
     }
-}
-
-/// Cancels every running job and records each as cancelled, with `why` as its result.
-pub(crate) fn cancel_all(agent: &Agent, st: &mut State, why: &str) {
-    let running: Vec<String> = st
-        .jobs
-        .iter()
-        .filter(|j| j.info.status == JobStatus::Running)
-        .map(|j| j.info.id.clone())
-        .collect();
-    for id in running {
-        finish(agent, st, &id, ToolOutput::error(why), true);
-    }
-}
-
-/// Whether the job result `message` belongs to the conversation `messages`: it holds the call that started the job.
-pub(crate) fn belongs_to(message: &Message, messages: &[Message]) -> bool {
-    let Message::Custom(result) = message else { return false };
-    let call = result.details.as_ref().and_then(|d| d.get("toolCallId")?.as_str());
-    call.is_some_and(|id| holds_call(messages, id))
 }
 
 /// Whether the conversation holds the tool call `id`.

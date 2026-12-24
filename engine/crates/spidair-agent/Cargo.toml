@@ -21,7 +21,6 @@ tokio = { workspace = true, features = ["rt", "macros", "time"] }
 [dev-dependencies]
 time = { workspace = true, features = ["formatting"] }
 spidair-testkit.workspace = true
-shuttle.workspace = true
 ext-voice = { path = "../ext/voice" }
 spidair-voice = { path = "../spidair-voice" }
 tokio = { workspace = true, features = ["test-util", "macros", "net", "rt-multi-thread", "sync"] }

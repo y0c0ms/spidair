@@ -205,29 +205,3 @@ async fn a_prompt_queued_behind_a_compaction_runs_when_it_ends() {
         .expect("the prompt runs");
     assert_eq!(mock.requests().len(), 1);
 }
-
-/// `compact` twice in one write, then an abort: the second is refused at once and the first goes on being reported. The
-/// prompt queued behind it stays queued, as behind an aborted run: the abort was answered only after that prompt's run.
-#[tokio::test]
-async fn a_second_compact_is_refused_and_an_abort_starts_nothing() {
-    let mock = spidair_testkit::mock_anthropic::MockAnthropic::start(Vec::new()).await;
-    let model = start_model(&mock.base_url());
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let mut cfg = AgentConfig::new(super::harness::real_provider(&model), model);
-    cfg.compaction = Some(Arc::new(Gated(Arc::clone(&gate))));
-    let mut rig = start(Agent::new(cfg), &mock.base_url(), None);
-    rig.client
-        .send("{\"id\":\"c1\",\"type\":\"compact\"}\n{\"id\":\"c2\",\"type\":\"compact\"}")
-        .await;
-    assert_eq!(response_to(&mut rig, "c2").await["success"], false);
-    rig.client.send(r#"{"id":"s1","type":"get_state"}"#).await;
-    assert_eq!(response_to(&mut rig, "s1").await["data"]["isCompacting"], true);
-    let prompt = r#"{"id":"p1","type":"prompt","message":"x","streamingBehavior":"followUp"}"#;
-    rig.client.send(prompt).await;
-    assert_eq!(response_to(&mut rig, "p1").await["data"]["disposition"], "queued");
-    rig.client.send(r#"{"id":"a1","type":"abort"}"#).await;
-    gate.notify_one();
-    assert_eq!(response_to(&mut rig, "a1").await["success"], true);
-    assert!(rig.agent.is_idle(), "no run after the abort");
-    assert_eq!(mock.requests().len(), 0);
-}

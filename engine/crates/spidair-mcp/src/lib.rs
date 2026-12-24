@@ -15,7 +15,6 @@ pub mod bundle;
 mod cache;
 pub mod client;
 pub mod config;
-mod connection;
 pub mod error;
 mod platform;
 pub mod tool;
