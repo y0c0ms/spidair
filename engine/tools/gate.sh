@@ -373,6 +373,7 @@ if part tests; then
   step mutants-unit python3 -m unittest discover -v -s tools -p test_mutants.py
   step gate-parts-unit python3 -m unittest discover -v -s tools -p test_gate_parts.py
   step decisions decisions
+  step install-sources-unit python3 -m unittest discover -v -s tools -p test_install_sources.py
   step spec-refs-unit python3 -m unittest discover -v -s tools -p test_spec_refs.py
   step specs specs
   step coverage-tools coverage_tools
