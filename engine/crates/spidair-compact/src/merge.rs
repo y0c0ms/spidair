@@ -844,6 +844,7 @@ mod tests {
         let text = crate::compact(&crate::CompactInput {
             dropped: &sources(&msgs, 30_122),
             previous_summary: None,
+            todo: None,
         });
         let kept = parse(&text).instructions;
         assert_eq!(kept.len(), 3, "{text}");

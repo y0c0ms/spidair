@@ -4,7 +4,9 @@
 //! [`Args::Other`], a non-string bash `command` becomes its JSON text. Nothing here panics on any JSON value.
 
 use serde_json::Value;
-use spidair_types::{BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, blocks_text};
+use spidair_types::{
+    BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, UserContent, blocks_text,
+};
 
 use crate::Source;
 
@@ -322,24 +324,32 @@ fn other_summary(v: &Value) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 80)
 }
 
-/// Rough token count of what a message puts into the context (text, thinking, call arguments, results).
+/// What an image counts as, in the bytes [`message_tokens`] divides by 4 (Pi's `estimateTokens` counts the same).
+const IMAGE_BYTES: usize = 4800;
+
+/// Rough token count of what a message puts into the context (text, thinking, call arguments, results, images).
 pub(crate) fn message_tokens(message: &Message) -> usize {
+    let images = |c: &UserContent| match c {
+        UserContent::Blocks(b) => b.iter().filter(|b| matches!(b, ContentBlock::Image(_))).count() * IMAGE_BYTES,
+        UserContent::Text(_) => 0,
+    };
     let blocks = |b: &[ContentBlock]| -> usize {
         b.iter()
             .map(|b| match b {
                 ContentBlock::Text(t) => t.text.len(),
                 ContentBlock::Thinking(t) => t.thinking.len(),
                 ContentBlock::ToolCall(c) => c.name.len() + c.arguments.to_string().len(),
-                ContentBlock::Image(_) | ContentBlock::Other(_) => 0,
+                ContentBlock::Image(_) => IMAGE_BYTES,
+                ContentBlock::Other(_) => 0,
             })
             .sum()
     };
     let bytes = match message {
-        Message::User(m) => m.content.text().len(),
+        Message::User(m) => m.content.text().len() + images(&m.content),
         Message::Assistant(m) => blocks(&m.content),
         Message::ToolResult(m) => blocks(&m.content),
         Message::BashExecution(m) => m.command.len() + m.output.len(),
-        Message::Custom(m) => m.content.text().len(),
+        Message::Custom(m) => m.content.text().len() + images(&m.content),
         Message::CompactionSummary(m) => m.summary.len(),
         Message::BranchSummary(m) => m.summary.len(),
         Message::System(_) | Message::Other(_) => 0,

@@ -20,7 +20,9 @@ use spidair_session::Session;
 use spidair_testkit::mock_anthropic::Reply;
 use spidair_testkit::request_shape;
 use spidair_types::ids::now_ms;
-use spidair_types::{AssistantMessage, ContentBlock, Message, StopReason, TextContent, UserMessage};
+use spidair_types::{
+    AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, ToolResultMessage, UserMessage,
+};
 
 use crate::interactive_pty::{Harness, MODEL, Term, user_texts};
 use crate::night_sessions_kill::{Lcg, complete_lines, kill9, request_with, session_files, the_session_file};
@@ -370,6 +372,68 @@ fn compacting_twice_then_restarting_sends_a_valid_request() {
     h.mock.expect_bust("a second compaction");
     // The long prompt is the last thing on screen after the restart, so the restarted screen is anchored on it.
     let _ = turn_after_start_shown(&h, &file, "between answer", "after restart", "after restart answer");
+}
+
+/// Appends one prompt whose tool loop makes `calls` calls, each with a result of about 2,000 tokens, and a last answer.
+fn grow_one_turn(path: &Path, calls: usize) {
+    let mut session = Session::open(path).expect("the seeded session opens");
+    let mut append = |message: Message| session.append_message(message).expect("an entry");
+    let answer = |content: ContentBlock| {
+        Message::Assistant(AssistantMessage {
+            content: vec![content],
+            provider: "anthropic".into(),
+            model: MODEL.into(),
+            timestamp: now_ms(),
+            ..AssistantMessage::default()
+        })
+    };
+    append(Message::User(UserMessage {
+        timestamp: now_ms(),
+        ..UserMessage::new("do the big job")
+    }));
+    for i in 0..calls {
+        let id = format!("toolu_big_{i}");
+        let args = serde_json::json!({"path": format!("src/f{i}.rs")});
+        append(answer(ContentBlock::ToolCall(ToolCall::new(&id, "read", args))));
+        append(Message::ToolResult(ToolResultMessage {
+            tool_call_id: id,
+            tool_name: "read".into(),
+            content: vec![ContentBlock::text(format!("file {i} {}", "x".repeat(8_000)))],
+            timestamp: now_ms(),
+            ..ToolResultMessage::default()
+        }));
+    }
+    append(answer(ContentBlock::text("the big job is done")));
+}
+
+/// A context filled by the tool loop of one prompt, after a short first turn. The next request does not fit, so the engine
+/// compacts and retries: the cut is inside the loop and the retry fits. It used to be at the prompt, which dropped the short
+/// turn alone: the retry still had 206,000 tokens.
+#[test]
+fn an_overflow_after_one_long_turn_retries_with_a_request_that_fits() {
+    let h = Harness::new(vec![
+        Reply::Text("seeded answer".into()),
+        Reply::Text("answer after the retry".into()),
+    ]);
+    let mut seed = h.spawn(&[]);
+    seed.wait_for(MODEL);
+    seed.type_line("seed the session");
+    seed.wait_for("seeded answer");
+    seed.quit();
+    let file = the_session_file(&h.agent);
+    grow_one_turn(&file, 100);
+
+    let mut term = h.spawn(&["--session", file.to_str().unwrap()]);
+    term.wait_for("the big job is done");
+    h.mock.expect_bust("a compaction");
+    term.type_line("and now the next step");
+    term.wait_for("answer after the retry");
+    assert!(has_entry(&file, COMPACTION), "the overflow compacted the session");
+    let body = request_with(&h, "and now the next step");
+    let tokens = body["messages"].to_string().len() / 4;
+    assert!((20_000..70_000).contains(&tokens), "the retry has {tokens} tokens");
+    request_shape::check(&body).unwrap_or_else(|e| panic!("the retry is invalid: {e}"));
+    term.quit();
 }
 
 /// Waits until the session file holds `count` compaction entries.

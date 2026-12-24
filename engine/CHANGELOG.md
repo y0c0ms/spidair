@@ -12,6 +12,8 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - pdf: a Shapes button (`a`) in the toolbar: rectangle, ellipse, line, arrow, text box, tick and cross from a menu, with colour, width and fill; every mark, pen strokes too, can be selected, moved, resized, changed and deleted, with undo and redo; `w` or Save writes them into the PDF as standard annotations that other readers show and edit, after the original bytes, and asks first when the PDF is signed (engine/pdf-shapes)
 
 ## 2026-12-23
+- compaction: the summary holds the whole todo list, where it had the tool's receipt ("Set 8 todos."), so the agent keeps its plan after `/compact` (engine/compact-keeps-todo)
+- compaction: a context filled by one prompt's long tool loop, or by screenshots, is really cut; before, the compaction kept almost all of it (or said "Nothing to compact") and an overflow failed again after its retry (engine/compact-cut-size)
 - herdr: the pane says idle, and so notifies you (herdr, Agent Hub, ntfy), only when the session waits for you: not while a background job, a subagent run, a usage-limit resume or a `/loop` round is still to come; an approval, question or plan dialog now shows the pane as blocked ("needs input") (engine/turn-notify)
 - prompt: on a narrow screen the usage-limit countdown stays (`resumes in 2h 13m`) when the reset is on another day; it disappeared (engine/narrow-countdown)
 - restart: when the new build would re-write the cached prompt, the engine asks first, with the tokens and the cost, also before the run it goes on with by itself; a changed tool description counts (engine/ask-before-rewrite)
