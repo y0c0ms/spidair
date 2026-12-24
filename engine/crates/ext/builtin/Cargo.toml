@@ -1,0 +1,19 @@
+[package]
+name = "ext-builtin"
+description = "Default-on native extensions: builds the compiled-in set (away, thinking-guard, loop-guard, feedback, herdr) for the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spidair-ext = { workspace = true }
+ext-away = { workspace = true }
+ext-thinking-guard = { workspace = true }
+ext-loop-guard = { workspace = true }
+ext-feedback = { workspace = true }
+ext-herdr = { workspace = true }
