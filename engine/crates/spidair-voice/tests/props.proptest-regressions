@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0c6e2ab6ab60e864bec2079a59cc7dd320adf1b017825d2c5d8a8b1a7910fe77 # shrinks to events = [VoiceOn, UtteranceEnd { id: 0, text: "a" }, UtteranceEnd { id: 0, text: "a" }, ToolEnd, VoiceOff]

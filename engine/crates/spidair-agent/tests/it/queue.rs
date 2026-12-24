@@ -1,0 +1,374 @@
+//! The queues and an abort: a message queued while a tool call runs stays queued when the run is aborted, so the
+//! aborted run never shows it as its own turn (the UI sends it as the next run). `QueueUpdate` reports the queues.
+
+use std::sync::Arc;
+
+use crate::common::{Mock, Reply, agent, call, calls, drain, text};
+use serde_json::json;
+use spidair_agent::{Agent, AgentConfig, ToolHook};
+use spidair_types::{
+    AgentEvent, BoxFuture, CancelToken, Message, Provider, Result, StopReason, Tool, ToolCall, ToolContext, ToolDef,
+    ToolOutcome, ToolOutput, UserMessage,
+};
+use tokio::sync::Notify;
+
+/// A tool whose call waits until the test lets it finish. It ignores the cancel token, as a bash call that is already
+/// running does until its process ends.
+struct Gated {
+    gate: Arc<Notify>,
+    entered: Arc<Notify>,
+}
+
+impl Tool for Gated {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "gated".into(),
+            description: "Waits until the test lets it finish.".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+            ..Default::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, _ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.gate.notified().await;
+            Ok(ToolOutcome::Done(ToolOutput::text("through")))
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_abort_during_a_tool_call_leaves_the_queued_steer_queued() {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "gated", json!({}))]),
+        Reply::Text("never asked".into()),
+    ]);
+    let (gate, entered) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
+    let mut events = agent.subscribe();
+
+    agent.start(UserMessage::new("hi"));
+    // The tool is running: the operator queues a message and then presses Esc.
+    entered.notified().await;
+    agent.steer(UserMessage::new("queued"));
+    agent.abort();
+    gate.notify_one();
+    agent.wait_idle().await;
+
+    assert_eq!(mock.count(), 1, "the aborted run asked the model once only");
+    let seen = drain(&mut events);
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            AgentEvent::QueueUpdate { steering, .. } if steering.iter().map(String::as_str).eq(["queued"])
+        )),
+        "the queue is reported while the message waits"
+    );
+    // The run ends with its agent_end, then the settle the agent decides with it.
+    assert!(
+        matches!(seen.last(), Some(AgentEvent::AgentSettled { .. })),
+        "the run settles last"
+    );
+    let Some(AgentEvent::AgentEnd { messages }) = seen.iter().rev().find(|e| matches!(e, AgentEvent::AgentEnd { .. }))
+    else {
+        panic!("the run has an agent_end")
+    };
+    assert!(
+        !messages
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if u.content.text() == "queued")),
+        "the queued message did not join the aborted run: {messages:?}"
+    );
+    assert_eq!(
+        agent.clear_queues(),
+        (vec!["queued".to_owned()], Vec::new()),
+        "still queued, for the next run"
+    );
+}
+
+/// The queue updates among `events`: the steering and follow-up texts of each.
+fn queue_updates(events: &[AgentEvent]) -> Vec<(Vec<String>, Vec<String>)> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::QueueUpdate { steering, follow_up } => Some((steering.clone(), follow_up.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn clear_queues_announces_a_cleared_queue_and_nothing_when_no_queue_held_a_message() {
+    let agent = agent(&Mock::new(Vec::new()));
+    let mut rx = agent.subscribe();
+
+    agent.steer(UserMessage::new("steer one"));
+    drain(&mut rx);
+    assert_eq!(agent.clear_queues(), (vec!["steer one".to_owned()], Vec::new()));
+    assert_eq!(
+        queue_updates(&drain(&mut rx)),
+        vec![(Vec::<String>::new(), Vec::<String>::new())],
+        "the steering queue emptied is announced"
+    );
+
+    agent.follow_up(UserMessage::new("follow one"));
+    drain(&mut rx);
+    assert_eq!(agent.clear_queues(), (Vec::new(), vec!["follow one".to_owned()]));
+    assert_eq!(
+        queue_updates(&drain(&mut rx)).len(),
+        1,
+        "the follow-up queue emptied is announced"
+    );
+
+    assert_eq!(agent.clear_queues(), (Vec::<String>::new(), Vec::<String>::new()));
+    assert!(
+        queue_updates(&drain(&mut rx)).is_empty(),
+        "nothing queued, nothing announced"
+    );
+}
+
+/// Whether a request carries the notice text `t`.
+fn carries(req: &spidair_types::StreamRequest, t: &str) -> bool {
+    req.messages
+        .iter()
+        .any(|m| serde_json::to_string(m).is_ok_and(|json| json.contains(t)))
+}
+
+/// A notice (the engine's cache-bust notice) rides on the next request the agent sends anyway: queued at the end of a
+/// run it causes no extra request, and the next prompt's request carries it. A steer here would have made the run
+/// ask the model once more (the regression the PTY cache-warning test caught: one request too many).
+#[tokio::test]
+async fn a_notice_never_causes_a_request_and_rides_on_the_next_one() {
+    let mock = Mock::new(vec![Reply::Text("first".into()), Reply::Text("second".into())]);
+    let agent = agent(&mock);
+    agent.start(UserMessage::new("hi"));
+    agent.wait_idle().await;
+    agent.notice(UserMessage::new("NOTICE-1"));
+    // The agent stays idle: nothing asks the model for the notice alone.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(agent.is_idle());
+    assert_eq!(mock.count(), 1, "the notice caused no request");
+    agent.start(UserMessage::new("again"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2);
+    assert!(!carries(&mock.request(0), "NOTICE-1"));
+    assert!(
+        carries(&mock.request(1), "NOTICE-1"),
+        "the next prompt's request carries the notice"
+    );
+}
+
+/// Queued while a run is active, a notice joins the run's next turn when the run takes one (a tool call), and does not
+/// make a run that would end take another turn.
+#[tokio::test]
+async fn a_notice_during_a_run_joins_its_next_turn_only_when_there_is_one() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "echo", json!({"text": "x"}))])]);
+    mock.push_fn(|_| Reply::Text("done".into()));
+    let agent = agent(&mock);
+    agent.notice(UserMessage::new("NOTICE-2"));
+    agent.start(UserMessage::new("go"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2, "the tool turn and its answer, nothing more");
+    assert!(
+        carries(&mock.request(0), "NOTICE-2"),
+        "a queued notice rides on the run's first request"
+    );
+    agent.notice(UserMessage::new("NOTICE-3"));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(mock.count(), 2, "a notice after the run ends starts nothing");
+}
+
+/// A batch hook that never returns: the run cannot stop. The hook's docs say the run's abort does not cut `after_batch`
+/// short, so the turn stays busy after the tool call has been abandoned.
+struct NeverReturns;
+
+impl ToolHook for NeverReturns {
+    fn before(&self, _tool: &str, _args: &serde_json::Value) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn after(&self, _tool: &str, out: ToolOutput) -> ToolOutput {
+        out
+    }
+
+    fn after_batch<'a>(
+        &'a self,
+        _calls: &'a [ToolCall],
+        _outs: &'a mut [ToolOutput],
+        _cancel: &'a CancelToken,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The agent over a `gated` tool that never finishes on its own and ignores its cancel token, with `hook` if any.
+fn blocked_agent(mock: &Arc<Mock>, hook: Option<Arc<dyn ToolHook>>) -> (Agent, Arc<Notify>) {
+    let entered = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(Arc::clone(mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::new(Notify::new()),
+        entered: Arc::clone(&entered),
+    })];
+    cfg.tool_hook = hook;
+    (Agent::new(cfg), entered)
+}
+
+/// Esc with a blocked tool: the turn ends within a second, the queued steer is sent as the next user message, and the
+/// queue is empty once it has gone out.
+#[tokio::test]
+async fn esc_sends_the_queued_steer_when_the_blocked_tool_is_abandoned() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))]), text("answered")]);
+    let (agent, entered) = blocked_agent(&mock, None);
+    agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.steer(UserMessage::new("try again"));
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        agent.abort_and_send_queued(std::time::Duration::from_secs(1), UserMessage::new),
+    )
+    .await
+    .expect("the turn ends within 1 s of Esc");
+    assert!(sent, "the run ended, so the queued steer goes out");
+    agent.wait_idle().await;
+    let again = |m: &Message| matches!(m, Message::User(u) if u.content.text() == "try again");
+    assert_eq!(mock.request(1).messages.iter().filter(|m| again(m)).count(), 1);
+    let (steering, follow_up) = agent.clear_queues();
+    assert!(
+        steering.is_empty() && follow_up.is_empty(),
+        "queue empty after the send"
+    );
+}
+
+/// Esc with a run that cannot stop: nothing is sent, and the queued steer stays queued for the operator to retry.
+#[tokio::test]
+async fn esc_keeps_the_queued_steer_when_the_run_cannot_stop() {
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))])]);
+    let (agent, entered) = blocked_agent(&mock, Some(Arc::new(NeverReturns)));
+    agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.steer(UserMessage::new("try again"));
+    let sent = agent
+        .abort_and_send_queued(std::time::Duration::from_millis(300), UserMessage::new)
+        .await;
+    assert!(!sent, "the run did not end, so nothing is sent");
+    let (steering, _) = agent.clear_queues();
+    assert_eq!(steering, ["try again"], "the queued steer is still queued");
+}
+
+/// The operator's texts of a request, in the order the model gets them.
+fn user_texts(req: &spidair_types::StreamRequest) -> Vec<String> {
+    req.messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User(u) => Some(u.content.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A steer queued while the model writes its final answer is sent as the next prompt when the run ends with that answer:
+/// nothing but the run's own end is needed for it.
+#[tokio::test]
+async fn a_steer_queued_during_the_final_answer_is_sent_when_the_run_ends() {
+    let release = Arc::new(Notify::new());
+    let mock = Mock::new(vec![
+        Reply::Gate(Arc::clone(&release), Box::new(text("answer"))),
+        text("second"),
+    ]);
+    let agent = agent(&mock);
+    agent.start(UserMessage::new("hi"));
+    while mock.count() < 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    agent.steer(UserMessage::new("late"));
+    release.notify_one();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2, "the queued steer is the run's next request");
+    assert_eq!(user_texts(&mock.request(1)).last().map(String::as_str), Some("late"));
+    assert!(agent.clear_queues().0.is_empty(), "nothing left queued");
+}
+
+/// A steer queued during a run that fails on an error is sent as the next prompt at once: the failed run ends with
+/// its error still in the conversation, and the queued steer starts the next run without another event.
+#[tokio::test]
+async fn a_steer_queued_during_a_failed_run_starts_the_next_run() {
+    let release = Arc::new(Notify::new());
+    let mock = Mock::new(vec![
+        Reply::Gate(Arc::clone(&release), Box::new(Reply::Fail("overloaded".into()))),
+        text("answered"),
+    ]);
+    let agent = agent(&mock);
+    let mut events = agent.subscribe();
+    agent.start(UserMessage::new("hi"));
+    while mock.count() < 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    agent.steer(UserMessage::new("queued after the error"));
+    release.notify_one();
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 2, "the queued steer starts the next run");
+    assert_eq!(
+        user_texts(&mock.request(1)).last().map(String::as_str),
+        Some("queued after the error")
+    );
+    assert!(agent.clear_queues().0.is_empty(), "nothing left queued");
+    let seen = drain(&mut events);
+    assert_eq!(
+        seen.iter().filter(|e| matches!(e, AgentEvent::AgentStart)).count(),
+        2,
+        "the error ends the first run; the queued steer starts a second"
+    );
+    assert!(
+        agent
+            .messages()
+            .iter()
+            .any(|m| matches!(m, Message::Assistant(a) if a.stop_reason == StopReason::Error)),
+        "the error stays in the conversation"
+    );
+}
+
+/// A steer sent to an idle agent (the run ended after the app last heard so) starts a run with it: it is not held in
+/// the queue for the next event. Checked before the fix by sending it with `steer` instead: no request, the steer held.
+#[tokio::test]
+async fn a_steer_sent_to_an_idle_agent_starts_a_run() {
+    let mock = Mock::new(vec![text("answer")]);
+    let agent = agent(&mock);
+    agent.steer_or_start(UserMessage::new("typed after the end"));
+    agent.wait_idle().await;
+    assert_eq!(mock.count(), 1, "the message is sent at once as a prompt");
+    assert_eq!(user_texts(&mock.request(0)), ["typed after the end"]);
+    assert!(agent.clear_queues().0.is_empty(), "nothing held back");
+}
+
+/// Messages queued during a tool call reach the model in the order they were typed, whatever their kind: a follow-up
+/// (which waits for the run's end) typed before a steer goes first, the steer does not overtake it.
+#[tokio::test]
+async fn queued_messages_are_delivered_in_the_order_typed() {
+    let gate = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))]), text("answered")]);
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
+    agent.start(UserMessage::new("hi"));
+    entered.notified().await;
+    agent.follow_up(UserMessage::new("A"));
+    agent.steer(UserMessage::new("B"));
+    gate.notify_one();
+    agent.wait_idle().await;
+    let texts = user_texts(&mock.request(1));
+    let at = |t: &str| texts.iter().position(|x| x == t).expect("delivered");
+    assert!(at("A") < at("B"), "typed A then B, delivered {texts:?}");
+}

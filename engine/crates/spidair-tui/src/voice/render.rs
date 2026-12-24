@@ -1,0 +1,500 @@
+//! Painting the voice panel (layout A of the design mock-up, VM-90): the status line over a rounded box, the box's turn
+//! line with its three controls, the three text rows of the call (the words being said, the agent's answer), the speed
+//! picker over the transcript, and the round button on the prompt line (VM-48).
+
+use std::time::Instant;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
+
+use super::Speed;
+use super::VoiceState;
+use super::controls::{Controls, Hit};
+use super::status::elapsed_text;
+use super::strip::{Shade, VoiceStrip};
+use crate::boot::glyph::GlyphTier;
+use crate::theme::{Theme, Token};
+
+/// The rows the panel takes above the prompt with voice on: the status line, then the box (its two edges, the turn line
+/// and the three text rows).
+pub const PANEL_ROWS: u16 = 7;
+/// The rows the panel takes with voice off and a failure notice shown: the status line alone.
+pub const NOTICE_ROWS: u16 = 1;
+/// The round button's width on the prompt line: `" <mic> "`.
+pub const BUTTON_WIDTH: u16 = 3;
+/// The narrowest prompt line that shows the mic with voice off (VM-48): narrower screens keep the prompt's columns.
+pub const OFF_BUTTON_MIN_WIDTH: u16 = 60;
+/// The text rows under the turn line.
+const TEXT_ROWS: u16 = 3;
+
+/// The round button's glyph: the microphone (Nerd Font `nf-fa-microphone`) when voice is off, the square end icon when on
+/// (VM-48).
+#[must_use]
+pub fn round_glyph(on: bool) -> &'static str {
+    if on { "■" } else { "\u{f130}" }
+}
+
+/// The panel's glyphs in one icon tier: the round button's two faces, the separator, the status dot and the bars of the
+/// speaking turn. The unicode tier draws only the console repertoire (`spidair-testkit`'s table) and the ascii tier only
+/// ASCII.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelGlyphs {
+    /// The round button with voice off (the mic).
+    pub round_off: &'static str,
+    /// The round button with voice on (the end icon).
+    pub round_on: &'static str,
+    /// The separator between the turn and the elapsed time.
+    pub dot: &'static str,
+    /// The dot before the status text.
+    pub status_dot: &'static str,
+    /// The bars of the turn that is the agent's speech.
+    pub bars: &'static str,
+}
+
+impl PanelGlyphs {
+    /// The glyphs of `tier`.
+    #[must_use]
+    pub fn of(tier: GlyphTier) -> Self {
+        match tier {
+            GlyphTier::Nerd => Self {
+                round_off: round_glyph(false),
+                round_on: round_glyph(true),
+                dot: "·",
+                status_dot: "●",
+                bars: "▁▃▅▇",
+            },
+            GlyphTier::Unicode => Self {
+                round_off: "•",
+                round_on: "█",
+                dot: "·",
+                status_dot: "•",
+                bars: "▄█▄█",
+            },
+            GlyphTier::Ascii => Self {
+                round_off: "o",
+                round_on: "#",
+                dot: "-",
+                status_dot: "*",
+                bars: "|||",
+            },
+        }
+    }
+}
+
+/// The controls of the turn line, left to right, without the round button (VM-92, VM-93).
+#[must_use]
+pub fn call_controls() -> Vec<Hit> {
+    vec![Hit::Mute, Hit::Stop, Hit::Speed]
+}
+
+/// The label of the mute control: it says what a press does (VM-97).
+fn mute_label(muted: bool) -> &'static str {
+    if muted { "unmute mic" } else { "mute mic" }
+}
+
+/// What the panel shows at one instant: the reducer, the controls, the glyphs of the icon tier and the clock.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    /// The call, the live words and the answer.
+    pub strip: &'a VoiceStrip,
+    /// The speed and the picker.
+    pub controls: &'a Controls,
+    /// The glyphs of the icon tier.
+    pub glyphs: PanelGlyphs,
+    /// The frame's instant (the elapsed time reads it).
+    pub now: Instant,
+}
+
+/// Paints the panel into `area` (`PANEL_ROWS` rows, or fewer when the area is shorter) and returns the hit areas it
+/// drew. With voice off only the status line is drawn, and only when a notice shows.
+pub fn paint(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    if area.height == 0 || (!view.strip.is_on() && !view.strip.has_notice()) {
+        return hits;
+    }
+    paint_status(Rect::new(area.x, area.y, area.width, 1), buf, theme, view);
+    if view.strip.is_on() && area.height >= 2 {
+        let boxed = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        paint_box(boxed, buf, theme, view, &mut hits);
+    }
+    hits
+}
+
+/// Paints the round button into `area` (one row, `BUTTON_WIDTH` columns) and returns its hit area.
+pub fn paint_round(area: Rect, buf: &mut Buffer, theme: &Theme, on: bool, glyphs: PanelGlyphs) -> (Rect, Hit) {
+    let style = if on {
+        theme.filled(Token::Accent)
+    } else {
+        theme.fg(Token::Muted)
+    };
+    let text = format!(" {} ", if on { glyphs.round_on } else { glyphs.round_off });
+    buf.set_stringn(area.x, area.y, &text, usize::from(area.width), style);
+    (area, Hit::Round)
+}
+
+/// The status line: a dot in the state's colour and the state's text, or the failure notice (F13, F16) in error colour.
+fn paint_status(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
+    let (strip, now) = (view.strip, view.now);
+    let (dot, text, text_token) = match strip.notice() {
+        Some(notice) => (Token::Error, notice.to_owned(), Token::Error),
+        None => (state_token(strip.state()), strip.status(now), Token::Text),
+    };
+    let x = area.x.saturating_add(1);
+    buf.set_stringn(
+        x,
+        area.y,
+        view.glyphs.status_dot,
+        usize::from(area.width),
+        theme.fg(dot),
+    );
+    let text_x = x.saturating_add(cols(view.glyphs.status_dot) + 1);
+    let room = area.right().saturating_sub(text_x);
+    buf.set_stringn(
+        text_x,
+        area.y,
+        fit(&text, room),
+        usize::from(room),
+        theme.fg(text_token),
+    );
+}
+
+/// The colour of a state's status dot.
+fn state_token(state: VoiceState) -> Token {
+    match state {
+        VoiceState::Listening => Token::Success,
+        VoiceState::Heard | VoiceState::Muted | VoiceState::Off => Token::Muted,
+        VoiceState::Thinking | VoiceState::Interrupted => Token::Warning,
+        VoiceState::Speaking => Token::Accent,
+    }
+}
+
+/// The rounded box: the turn line (the speaker, the elapsed time, the controls) over the text rows.
+fn paint_box(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: &mut Vec<(Rect, Hit)>) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.fg(Token::Border));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    // One column of padding each side, as the mock's box has.
+    let content = Rect::new(
+        inner.x.saturating_add(1),
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    );
+    if content.height >= 1 {
+        paint_turn_line(
+            Rect::new(content.x, content.y, content.width, 1),
+            buf,
+            theme,
+            view,
+            hits,
+        );
+    }
+    if content.height >= 2 {
+        let text = Rect::new(content.x, content.y + 1, content.width, content.height - 1);
+        paint_text(text, buf, theme, view);
+    }
+}
+
+/// The turn line: whose turn it is and the elapsed time on the left, the three controls on the right. The speed picker,
+/// when open, is drawn over the transcript above the box, at the speed control.
+fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: &mut Vec<(Rect, Hit)>) {
+    let (strip, controls, now) = (view.strip, view.controls, view.now);
+    let speaking = strip.state() == VoiceState::Speaking;
+    let labels: Vec<(Hit, String, Style)> = call_controls()
+        .into_iter()
+        .map(|hit| match hit {
+            Hit::Mute => {
+                let style = if strip.muted() {
+                    theme.fg(Token::Error)
+                } else {
+                    theme.fg(Token::Text)
+                };
+                (hit, format!("[{}]", mute_label(strip.muted())), style)
+            }
+            Hit::Stop => {
+                let style = if speaking {
+                    theme.fg(Token::Text)
+                } else {
+                    theme.fg(Token::Dim)
+                };
+                (hit, "[stop speaking]".to_owned(), style)
+            }
+            Hit::Speed => {
+                let style = if controls.picker_open() {
+                    theme.fg(Token::Accent)
+                } else {
+                    theme.fg(Token::Text)
+                };
+                (hit, format!("[{}]", controls.speed().label()), style)
+            }
+            Hit::Round | Hit::Pick(_) => (hit, String::new(), theme.fg(Token::Text)),
+        })
+        .collect();
+    let gaps = u16::try_from(labels.len().saturating_sub(1)).unwrap_or(0);
+    let total: u16 = labels.iter().map(|(_, l, _)| cols(l)).sum::<u16>() + gaps;
+    let x0 = area.x + area.width.saturating_sub(total);
+    let mut x = x0;
+    for (hit, label, style) in &labels {
+        // A label the line is too narrow for is cut at its edge, and its hit area with it.
+        let w = cols(label).min(area.right().saturating_sub(x));
+        if w == 0 {
+            break;
+        }
+        buf.set_stringn(x, area.y, label, usize::from(w), *style);
+        // Only a speech that is going on has a stop control to press (the mock's disabled button).
+        if *hit != Hit::Stop || speaking {
+            hits.push((Rect::new(x, area.y, w, 1), *hit));
+        }
+        if *hit == Hit::Speed && controls.picker_open() {
+            paint_picker(Rect::new(x, area.y, w, 1), buf, theme, controls, hits);
+        }
+        x = x.saturating_add(w + 1);
+    }
+    let left_room = x0.saturating_sub(area.x).saturating_sub(1);
+    let turn = turn_pieces(strip, view.glyphs, theme);
+    let mut lx = area.x;
+    let mut used = 0u16;
+    for (text, style) in turn {
+        let room = left_room.saturating_sub(used);
+        if room == 0 {
+            break;
+        }
+        let shown = fit(&text, room);
+        buf.set_stringn(lx, area.y, &shown, usize::from(room), style);
+        let w = cols(&shown);
+        lx = lx.saturating_add(w);
+        used = used.saturating_add(w);
+    }
+    let elapsed = if strip.is_on() {
+        format!("  {}", elapsed_text(strip.elapsed(now)))
+    } else {
+        String::new()
+    };
+    let room = left_room.saturating_sub(used);
+    buf.set_stringn(lx, area.y, fit(&elapsed, room), usize::from(room), theme.fg(Token::Dim));
+}
+
+/// The turn line's left part: "you · mic open" or "you · mic muted" (the mic is the user's turn), "agent · thinking",
+/// or the bars and "agent" while the agent speaks.
+fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme) -> Vec<(String, Style)> {
+    let text = theme.fg(Token::Text);
+    let dot = glyphs.dot;
+    match strip.state() {
+        VoiceState::Speaking => vec![
+            (glyphs.bars.to_owned(), theme.fg(Token::Accent)),
+            (String::from(" agent"), text),
+        ],
+        VoiceState::Thinking => vec![(format!("agent {dot} thinking"), text)],
+        _ if strip.muted() => vec![(format!("you {dot} mic muted"), text)],
+        _ => vec![(format!("you {dot} mic open"), text)],
+    }
+}
+
+/// The picker over the transcript, right-aligned to the speed control: one button per value, the speed in use filled
+/// and the highlighted one reversed. Three rows: its border, the values, its border.
+fn paint_picker(speed: Rect, buf: &mut Buffer, theme: &Theme, controls: &Controls, hits: &mut Vec<(Rect, Hit)>) {
+    let values: Vec<String> = Speed::PICKER.iter().map(|s| format!(" {} ", s.label())).collect();
+    let inner_w: u16 = values.iter().map(|v| cols(v)).sum();
+    let width = inner_w + 2;
+    let x = speed.right().saturating_sub(width).max(buf.area.x);
+    let y = speed.y.saturating_sub(3).max(buf.area.y);
+    let rect = Rect::new(x, y, width.min(buf.area.right().saturating_sub(x)), 3);
+    Clear.render(rect, buf);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.fg(Token::Accent));
+    let inner = block.inner(rect);
+    block.render(rect, buf);
+    let mut vx = inner.x;
+    for (value, text) in Speed::PICKER.iter().zip(&values) {
+        let w = cols(text);
+        let style = if *value == controls.highlight() {
+            theme.filled(Token::Text)
+        } else if *value == controls.speed() {
+            theme.filled(Token::Accent)
+        } else {
+            theme.fg(Token::Text)
+        };
+        if vx.saturating_add(w) > inner.right() {
+            break;
+        }
+        buf.set_stringn(vx, inner.y, text, usize::from(w), style);
+        hits.push((Rect::new(vx, inner.y, w, 1), Hit::Pick(*value)));
+        vx = vx.saturating_add(w);
+    }
+}
+
+/// One word of the text rows, with its style.
+struct Word {
+    text: String,
+    style: Style,
+}
+
+/// The text rows: the words being said (the partial or final transcript, or the remote note), else "Working..." while
+/// the prompt is with the agent, else the answer (its spoken words white, the rest dim, the word being said on a
+/// highlight), else the idle copy. A notice is in the status line, not here.
+fn paint_text(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>) {
+    let (words, anchor) = text_words(view, theme);
+    let width = usize::from(area.width);
+    let lines = wrap(&words, width);
+    let rows = usize::from(TEXT_ROWS.min(area.height));
+    // The window follows the word being said (its line is the window's second row when the text is longer than the
+    // rows), else starts at the top.
+    let anchor_line = anchor.and_then(|a| lines.iter().position(|line| line.contains(&a)));
+    let start = match anchor_line {
+        Some(c) if lines.len() > rows => c.saturating_sub(1).min(lines.len() - rows),
+        _ => 0,
+    };
+    for (row, line) in lines.iter().skip(start).take(rows).enumerate() {
+        let y = area.y + u16::try_from(row).unwrap_or(0);
+        let mut x = area.x;
+        for (n, &i) in line.iter().enumerate() {
+            // The space between two words is not part of the highlight of the word after it.
+            if n > 0 {
+                buf.set_stringn(x, y, " ", 1, Style::default());
+                x = x.saturating_add(1);
+            }
+            let room = area.right().saturating_sub(x);
+            if room == 0 {
+                break;
+            }
+            let text = &words[i].text;
+            buf.set_stringn(x, y, text, usize::from(room), words[i].style);
+            x = x.saturating_add(cols(text));
+        }
+    }
+}
+
+/// The words of the text rows and the index of the word the window follows, if any.
+fn text_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
+    let (strip, now) = (view.strip, view.now);
+    let dim = theme.fg(Token::Dim);
+    if !strip.has_notice()
+        && let Some(live) = strip.live_line(now)
+    {
+        let style = if strip.state() == VoiceState::Heard {
+            dim
+        } else {
+            theme.fg(Token::Text)
+        };
+        let words: Vec<Word> = live
+            .split_whitespace()
+            .map(|w| Word {
+                text: w.to_owned(),
+                style,
+            })
+            .collect();
+        let last = words.len().checked_sub(1);
+        return (words, last);
+    }
+    if strip.state() == VoiceState::Thinking {
+        // What the user said stays in view while the agent works.
+        let mut words: Vec<Word> = strip
+            .heard_text()
+            .split_whitespace()
+            .map(|w| Word {
+                text: w.to_owned(),
+                style: theme.fg(Token::Text),
+            })
+            .collect();
+        if !words.is_empty() {
+            words.push(Word {
+                text: "·".to_owned(),
+                style: dim,
+            });
+        }
+        words.push(Word {
+            text: "Working…".to_owned(),
+            style: dim,
+        });
+        return (words, None);
+    }
+    let segments = strip.answer_at(Some(now));
+    if !segments.is_empty() {
+        let speaking = strip.state() == VoiceState::Speaking;
+        let spoken = segments.iter().take_while(|s| s.shade == Shade::Spoken).count();
+        let current = (speaking && spoken < segments.len()).then_some(spoken);
+        let words: Vec<Word> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                let style = if Some(i) == current {
+                    theme.fg(Token::Text).bg(theme.color(Token::SelectedBg))
+                } else {
+                    match seg.shade {
+                        Shade::Spoken => theme.fg(Token::Text),
+                        Shade::Unspoken => dim,
+                        Shade::Mark => theme.fg(Token::Warning).add_modifier(Modifier::ITALIC),
+                    }
+                };
+                Word { text: seg.text, style }
+            })
+            .collect();
+        // The word being said, else the last one spoken, keeps its line in the window.
+        let anchor = current.or_else(|| spoken.checked_sub(1));
+        return (words, anchor);
+    }
+    let idle = match strip.state() {
+        VoiceState::Listening => "Listening. Ask anything.",
+        VoiceState::Muted => "Mic muted. Unmute it to talk.",
+        _ => "",
+    };
+    if idle.is_empty() {
+        return (Vec::new(), None);
+    }
+    (
+        vec![Word {
+            text: idle.to_owned(),
+            style: dim,
+        }],
+        None,
+    )
+}
+
+/// The words cut into lines of at most `width` columns: each line is the indices of its words.
+fn wrap(words: &[Word], width: usize) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    for (i, word) in words.iter().enumerate() {
+        let w = word.text.width();
+        if cur.is_empty() {
+            used = w;
+        } else if used + 1 + w <= width {
+            used += 1 + w;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            used = w;
+        }
+        cur.push(i);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// The display width of `text` in columns.
+fn cols(text: &str) -> u16 {
+    u16::try_from(text.width()).unwrap_or(u16::MAX)
+}
+
+/// `text` cut to at most `max` columns (on a character boundary).
+fn fit(text: &str, max: u16) -> String {
+    let mut out = String::new();
+    let mut w = 0u16;
+    for c in text.chars() {
+        let cw = u16::try_from(unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).unwrap_or(0);
+        if w + cw > max {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
+    out
+}
