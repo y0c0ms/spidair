@@ -19,6 +19,7 @@ Python 3 stdlib only.
 """
 
 import argparse
+import functools
 import importlib.util
 import json
 import os
@@ -220,14 +221,40 @@ def build_release():
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "spidair", "--features", "gemini"], cwd=ENGINE, check=True)
 
 
+@functools.cache
+def measured_binary():
+    """The binary a check starts: `TAB_PERF_BIN` as it is, else the release build of this source. Cargo is asked once in each run of this script
+    and does nothing when the binary is current: built only when it was missing, every later commit in a worktree was measured on the first
+    commit's binary."""
+    if not os.environ.get("TAB_PERF_BIN"):
+        build_release()
+    path = release_binary()
+    if not path.exists():
+        raise SystemExit(f"no binary to measure at {path}" + (" (TAB_PERF_BIN)" if os.environ.get("TAB_PERF_BIN") else ""))
+    return path
+
+
+def need_trace(trace):
+    """The frames and redraws come from the app's trace. An app that wrote none would count as one that draws nothing."""
+    if not trace.exists() or trace.stat().st_size == 0:
+        raise SystemExit("spidair wrote no trace (SPIDAIR_INPUT_TRACE): its frames and redraws were not measured")
+
+
+def stop(tty):
+    """Ctrl+C first, so that a running subagent is ended too, then the kill."""
+    try:
+        tty.write(b"\x03")
+        tty.run_for(0.2)
+        os.kill(tty.pid, 9)
+    except OSError:
+        pass  # it has ended
+
+
 def idle_run(tb, tab, seconds, repo):
     """One tab shown (or the rail: `tab` None), idle for `seconds`, in a fresh release binary. Returns the measurements."""
-    bin_path = release_binary()
-    if not bin_path.exists():
-        # A fresh merge worktree has no release binary (the render bench builds only spidair-tui's test binary): build
-        # it, or the shell's exec fails and the check reports "exited at start" (2026-12-09, twice in a merge gate).
-        build_release()
+    bin_path = measured_binary()
     agent_dir = Path(tempfile.mkdtemp(prefix="tab-idle-agent-"))
+    tty = None
     try:
         env = tb.app_env(str(agent_dir), "http://127.0.0.1:9")
         if tab is not None:
@@ -240,33 +267,30 @@ def idle_run(tb, tab, seconds, repo):
         tty.settle(limit=30.0)
         if not tty.alive():
             raise SystemExit(f"spidair exited at start (tab {tab})")
+        need_trace(trace)
         ticks0, threads0 = proc_ticks(tty.pid)
-        trace0 = trace.stat().st_size if trace.exists() else 0
+        trace0 = trace.stat().st_size
         t0 = time.monotonic()
         tty.run_for(seconds)
         elapsed = time.monotonic() - t0
         ticks1, threads1 = proc_ticks(tty.pid)
-        win = trace_window(trace, trace0) if trace.exists() else {}
+        win = trace_window(trace, trace0)
         threads = {}
         for tid, (comm, ticks) in threads1.items():
             base = threads0.get(tid, (comm, 0))[1]
             threads[comm] = threads.get(comm, 0) + (ticks - base)
-        tty.write(b"\x03")
-        tty.run_for(0.2)
-        try:
-            os.kill(tty.pid, 9)
-        except OSError:
-            pass
         return {
             "tab": tab or "rail",
             "seconds": elapsed,
             "cpu_percent": (ticks1 - ticks0) / CLK_TCK / elapsed * 100,
-            "frames_per_s": win.get("frames", 0) / elapsed,
-            "draw_us_per_s": win.get("draw_us", 0) / elapsed,
-            "wakeups_per_s": win.get("waits", 0) / elapsed,
+            "frames_per_s": win["frames"] / elapsed,
+            "draw_us_per_s": win["draw_us"] / elapsed,
+            "wakeups_per_s": win["waits"] / elapsed,
             "threads": {c: round(t / CLK_TCK / elapsed * 100, 3) for c, t in threads.items() if t > 0},
         }
     finally:
+        if tty is not None:
+            stop(tty)
         shutil.rmtree(agent_dir, ignore_errors=True)
 
 
@@ -313,8 +337,8 @@ WORKING_STATES = [None, "git", "agents", "jobs"]  # the rail (no tab), another t
 
 
 class HoldServer:
-    """A local Anthropic Messages endpoint for the working check. The lead's first request (the `subagent` tool offered,
-    no result yet) gets a `subagent` tool call for one child. The child's request (it carries WORK_MARK, no tool result)
+    """A local Anthropic Messages endpoint for the working check. The lead's first request (tools offered) gets a call that loads
+    the `subagent` tool, which is dormant in a new session, and its second a `use_tool` call of it for one child. The child's request (it carries WORK_MARK, no tool result)
     starts its stream, then sends nothing for `hold` seconds, then finishes. The lead's request after the child's result
     gets a text reply; any other request gets a short text reply. `child_started` is the monotonic time of the child's stream."""
 
@@ -324,7 +348,7 @@ class HoldServer:
         self.httpd.hold = hold
         self.httpd.bench = _tui_bench()
         self.httpd.lock = threading.Lock()
-        self.httpd.asked = False
+        self.httpd.lead_steps = 0
         self.httpd.child_started = None
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -365,14 +389,15 @@ class _HoldHandler(BaseHTTPRequestHandler):
             self.send(text_end(tb))
             self.finish()
             return
-        if "tool_result" not in body and '"subagent"' in body:
+        if '"enable_tools"' in body:
             with self.server.lock:
-                asked, self.server.asked = self.server.asked, True
-            if not asked:
-                tool_input = {"task": f"hold the work {WORK_MARK}", "thinking": "off",
-                              "model": f"anthropic/{MARKED_MODEL}"}
+                step, self.server.lead_steps = self.server.lead_steps, self.server.lead_steps + 1
+            calls = [("enable_tools", {"bundle": "subagent"}),
+                     ("use_tool", {"name": "subagent", "arguments": {"task": f"hold the work {WORK_MARK}", "thinking": "off",
+                                                                     "model": f"anthropic/{MARKED_MODEL}"}})]
+            if step < len(calls):
                 self.headers_only()
-                self.send(tool_use(tb, tool_input))
+                self.send(tool_use(tb, *calls[step]))
                 self.finish()
                 return
         self.begin(tb)
@@ -422,12 +447,12 @@ def text_end(tb):
     ]
 
 
-def tool_use(tb, tool_input):
+def tool_use(tb, name, tool_input):
     return [
         tb._sse("message_start", {"type": "message_start", "message": {
             "id": "msg_tool", "model": MARKED_MODEL, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
         tb._sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
-            "type": "tool_use", "id": "toolu_hold", "name": "subagent", "input": {}}}),
+            "type": "tool_use", "id": f"toolu_{name}", "name": name, "input": {}}}),
         tb._sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
             "type": "input_json_delta", "partial_json": json.dumps(tool_input)}}),
         tb._sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
@@ -452,11 +477,10 @@ def redraw_sources(path, start):
 def working_run(tb, tab, seconds, repo):
     """One tab shown (or the rail: `tab` None) while a subagent's child holds its stream for HOLD_SECONDS. Measures the
     window after the child's stream started: CPU, wakeups, and the redraws with their sources."""
-    bin_path = release_binary()
-    if not bin_path.exists():
-        build_release()
+    bin_path = measured_binary()
     server = HoldServer(HOLD_SECONDS)
     agent_dir = Path(tempfile.mkdtemp(prefix="tab-working-agent-"))
+    tty = None
     try:
         env = tb.app_env(str(agent_dir), server.url)
         models = {"providers": {"anthropic": {"baseUrl": server.url,
@@ -472,6 +496,7 @@ def working_run(tb, tab, seconds, repo):
         tty.settle(limit=30.0)
         if not tty.alive():
             raise SystemExit(f"spidair exited at start (tab {tab})")
+        need_trace(trace)
         tty.write(b"delegate the work\r")
         until = time.monotonic() + 60
         while server.child_started() is None:
@@ -487,12 +512,6 @@ def working_run(tb, tab, seconds, repo):
         ticks1, _ = proc_ticks(tty.pid)
         win = trace_window(trace, trace0)
         sources = redraw_sources(trace, trace0)
-        tty.write(b"\x03")
-        tty.run_for(0.2)
-        try:
-            os.kill(tty.pid, 9)
-        except OSError:
-            pass
         return {
             "tab": tab or "rail",
             "seconds": elapsed,
@@ -502,6 +521,8 @@ def working_run(tb, tab, seconds, repo):
             "sources_per_s": {name: n / elapsed for name, n in sources.items()},
         }
     finally:
+        if tty is not None:
+            stop(tty)
         server.close()
         shutil.rmtree(agent_dir, ignore_errors=True)
 
@@ -543,10 +564,9 @@ def rss_mib(pid):
 
 def idle_lazy(tb, seconds, repo):
     """The rail with no tab, idle for `seconds`: wakeups (context switches) and redraws per second, and the RSS at the end."""
-    bin_path = release_binary()
-    if not bin_path.exists():
-        build_release()
+    bin_path = measured_binary()
     agent_dir = Path(tempfile.mkdtemp(prefix="lazy-idle-agent-"))
+    tty = None
     try:
         env = tb.app_env(str(agent_dir), "http://127.0.0.1:9")
         trace = agent_dir / "input.trace"
@@ -556,22 +576,19 @@ def idle_lazy(tb, seconds, repo):
         tty.settle(limit=30.0)
         if not tty.alive():
             raise SystemExit("spidair exited at start (lazy idle)")
-        cs0, trace0 = ctx_switches(tty.pid), trace.stat().st_size if trace.exists() else 0
+        need_trace(trace)
+        cs0, trace0 = ctx_switches(tty.pid), trace.stat().st_size
         t0 = time.monotonic()
         tty.run_for(seconds)
         elapsed = time.monotonic() - t0
         cs1 = ctx_switches(tty.pid)
-        redraws = sum(redraw_sources(trace, trace0).values()) if trace.exists() else 0
+        redraws = sum(redraw_sources(trace, trace0).values())
         result = {"seconds": elapsed, "wakeups_per_s": (cs1 - cs0) / elapsed, "redraws_per_s": redraws / elapsed,
                   "rss_mib": rss_mib(tty.pid)}
-        tty.write(b"\x03")
-        tty.run_for(0.2)
-        try:
-            os.kill(tty.pid, 9)
-        except OSError:
-            pass
         return result
     finally:
+        if tty is not None:
+            stop(tty)
         shutil.rmtree(agent_dir, ignore_errors=True)
 
 
@@ -691,8 +708,8 @@ def gate_render():
 def gate_idle():
     idle = BUDGETS["idle"]
     fails = []
-    if os.environ.get("GITHUB_ACTIONS") == "true" and not release_binary().exists():  # built before the wait, or its build is the load
-        build_release()
+    if os.environ.get("GITHUB_ACTIONS") == "true":  # built before the wait, or its build is the load
+        measured_binary()
     load = settled_load(IDLE_MAX_LOAD)
     if load > IDLE_MAX_LOAD:
         print(f"SKIPPED: idle check, 1-min load {load:.1f} > {IDLE_MAX_LOAD} (the CPU numbers would be noise)")
