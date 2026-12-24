@@ -31,7 +31,7 @@ env:
 jobs:
   race-20k:
     # The race tests at 20,000 shuttle schedules (docs/engine/design/race-testing.md): the rare interleavings of the restart
-    # slot are sampled over a week, not in one gate run. The gate's own run (300 schedules) stays in the fast gate.
+    # slot, the agent and the subagent runs are sampled over a week, not in one gate run. The gate's own run (300 schedules) stays in the fast gate.
     name: gate.sh race (linux, 20,000 schedules)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -53,6 +53,8 @@ jobs:
           workspaces: engine
       - name: gate.sh race (SPIDAIR_RACE_SCHEDULES 20000)
         working-directory: engine
+        env:
+          SPIDAIR_RACE_SCHEDULES: "20000"
         run: tools/gate.sh race
 
   gate-full:
@@ -166,7 +168,7 @@ jobs:
         with:
           workspaces: engine/fuzz
       # The corpus grows from night to night: the newest saved corpus of this target is restored, the run's corpus is saved.
-      - uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}

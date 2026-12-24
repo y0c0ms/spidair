@@ -52,6 +52,7 @@ pub fn classify(tool: &str, args: &Value) -> Risk {
 /// The directory of an edited file, relative to `cwd` (`.` for the working directory itself). A file outside `cwd`
 /// keeps its absolute directory, so a grant never covers a place the user did not see.
 pub(crate) fn edit_dir(cwd: &Path, path: &str) -> String {
+    let path = spidair_types::path::expand(path, &std::env::home_dir().unwrap_or_default());
     let full = normalize(&cwd.join(path));
     let dir = full.parent().map(Path::to_path_buf).unwrap_or_default();
     match dir.strip_prefix(normalize(cwd)) {

@@ -181,8 +181,8 @@ impl Input {
 }
 
 impl Component for Input {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(1)
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome.height(1, width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -217,7 +217,7 @@ impl Component for Input {
             .x
             .saturating_add(LEFT)
             .saturating_add(u16::try_from(col).unwrap_or(u16::MAX));
-        let y = area.y + self.chrome.body_row();
+        let y = area.y + self.chrome.body_row(area.width);
         (x < area.right() && y < area.bottom()).then_some(Position::new(x, y))
     }
 }

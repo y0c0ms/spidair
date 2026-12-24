@@ -71,6 +71,11 @@ impl Harness {
 
     /// Starts `spidair --no-session` in the pty, in the working dir.
     fn spawn(&self) -> Term {
+        self.spawn_with(&["--no-session"])
+    }
+
+    /// Starts spidair with `args` in the pty.
+    fn spawn_with(&self, args: &[&str]) -> Term {
         let size = PtySize {
             rows: ROWS,
             cols: COLS,
@@ -81,7 +86,7 @@ impl Harness {
         let mut cmd = CommandBuilder::new(
             &*std::env::var("NEXTEST_BIN_EXE_spidair").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair").to_owned()),
         );
-        cmd.arg("--no-session");
+        cmd.args(args);
         cmd.cwd(&self.cwd);
         cmd.env("HOME", self.root.path().join("home"));
         cmd.isolate_state(&self.root.path().join("home"));
@@ -240,6 +245,55 @@ fn the_first_start_asks_for_approval_and_the_second_does_not() {
     let term = h.spawn();
     term.wait_for("────");
     assert!(!term.screen().contains("Allow it?"), "{}", term.screen());
+}
+
+/// A session file of about `bytes` bytes: a header and custom entries chained by their parent (it loads, and shows the
+/// loading frame from 1 MB up).
+fn big_session(dir: &std::path::Path, bytes: usize) -> PathBuf {
+    use std::fmt::Write as _;
+    let path = dir.join("big-session.jsonl");
+    let pad = "x".repeat(1000);
+    let mut text = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"big\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{}\"}}\n",
+        dir.display()
+    );
+    let mut parent = String::new();
+    let mut i = 0;
+    while text.len() < bytes {
+        let parent_field = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("\"parentId\":\"{parent}\",")
+        };
+        writeln!(
+            text,
+            "{{\"type\":\"custom\",\"id\":\"e{i}\",{parent_field}\"timestamp\":\"2026-01-01T00:00:00Z\",\"customType\":\"fixture\",\"data\":{{\"pad\":\"{pad}\"}}}}"
+        )
+        .unwrap();
+        parent = format!("e{i}");
+        i += 1;
+    }
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn the_question_of_a_big_session_start_is_asked_on_the_normal_screen_not_over_the_loading_frame() {
+    if !node_available() {
+        return;
+    }
+    let h = Harness::new();
+    let session = big_session(h.root.path(), (1 << 20) + 200_000);
+    let mut term = h.spawn_with(&["--session", session.to_str().unwrap()]);
+    term.wait_for("Allow it? [y/N]");
+    let screen = term.screen();
+    assert!(
+        screen.contains("wants to run:") && !screen.contains("elapsed") && !screen.contains("Loading session"),
+        "the question is not drawn over the loading frame:\n{screen}"
+    );
+    term.type_line("y");
+    term.wait_for("────");
+    term.assert_alive("after the approval");
 }
 
 #[test]

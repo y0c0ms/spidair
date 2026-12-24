@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # spidair-engine quality gate. Copied to the engine repo as tools/gate.sh.
+#   gate.sh quick    the checks that compile nothing (about 10 s): budgets, the test rules, the tools' own tests, the decisions; merge-lead runs
+#                    them on a merged tree before it goes to the gate
 #   gate.sh fast     every commit (pre-commit): fmt, clippy -D warnings, typos, size budgets (warn only unless
 #                    GATE_BUDGETS=strict), unit tests of the
 #                    changed crates and their reverse deps (tools/select_crates.py; the whole workspace when unsure)
@@ -25,13 +27,14 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then export SP
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 LEVEL=${1:-fast}
-case $LEVEL in fast|full|nightly|race) ;; *) echo "gate.sh: unknown level '$LEVEL' (fast | full | nightly | race)" >&2; exit 2;; esac
+case $LEVEL in quick|fast|full|nightly|race) ;; *) echo "gate.sh: unknown level '$LEVEL' (quick | fast | full | nightly | race)" >&2; exit 2;; esac
 step() { local name=$1; shift; printf '%-12s ' "$name"; local t=$SECONDS
   if out=$("$@" 2>&1); then  # a step that skipped part of its check says so on its own line (SKIPPED: ...)
     skipped=$(printf '%s\n' "$out" | grep -o 'SKIPPED:.*' | head -1 || true)  # no match is not a failure (pipefail)
     echo "ok ($((SECONDS - t))s)${skipped:+ $skipped}"
-    # full gate: the step's nextest PASS lines, one per test (merge-lead's proof check reads them from the CI log)
-    if [ "$LEVEL" = full ]; then printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *PASS \[' || true
+    # full gate: the step's nextest PASS lines, one per test (merge-lead's proof check reads them from the CI log), and how long its
+    # build and its tests took
+    if [ "$LEVEL" = full ]; then printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *(PASS|Summary) \[|^ +Finished `' || true
       # the unittest steps run with -v: each passing test is a PASS line too (merge-lead's proof check reads them as nextest's)
       printf '%s\n' "$out" | grep -oE '^test_[A-Za-z0-9_]* \(.*\) \.\.\. ok$' | sed -E 's/^(test_[A-Za-z0-9_]*) .*/PASS [python] tools \1/' || true; fi
   else echo "FAIL"; echo "$out" | tail -400; exit 1; fi; }
@@ -51,6 +54,14 @@ knowledge() {  # the OKF bundle (knowledge/): format and links, then one Crate c
 decisions() {  # DECISIONS.md (repo root): the Port gaps table is current (SKIPPED without the Pi bundle; a failure under CI=true or PORT_GAPS_REQUIRE=1), the Design index lints
   [ -f ../DECISIONS.md ] || return 0  # not in the public copy
   python3 tools/port-gaps.py --check && python3 tools/design-index.py lint
+}
+specs() {  # docs/engine/specs: every file a Source or Test line names exists (fails); lines and tests that moved are warnings
+  [ -d ../docs/engine/specs ] || return 0  # not in the public copy
+  python3 tools/spec-refs.py
+}
+coverage_tools() {  # tools/coverage: the review coverage, the ledger of findings and the specs made from them
+  [ -d ../tools/coverage ] || return 0  # not in the public copy
+  python3 -m unittest discover -v -s ../tools/coverage -p test_coverage.py
 }
 knowledge_stale() {  # crate concepts whose public surface changed after their verified: date (warnings only)
   [ -d ../knowledge ] || return 0
@@ -165,7 +176,32 @@ pq_tls() {  # crypto policy: TLS must offer hybrid X25519+ML-KEM-768 -> rustls w
     { echo "rustls is built without aws-lc-rs: no post-quantum key exchange (see crypto-policy)"; return 1; }
 }
 
+profiles() {  # $1: merges the profiles of every test process into this one file, the raw files are removed
+  # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge
+  # though every test passed (merge gates 2026-12-06 and 12-07). --failure-mode=all leaves such files out with a warning (a loaded
+  # machine kills a few); more than 20 fail the step. ~8500 files: merged in 8 lists at a time, which is the check too (a pass of its own
+  # over every file, then one merge of all, took 70 s of the merge gate).
+  local dir="$TARGET/llvm-cov-target" lists pd bad total
+  pd=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata | head -1)
+  lists=$(mktemp -d)
+  find "$dir" -maxdepth 1 -name '*.profraw' > "$lists/all"; total=$(wc -l < "$lists/all")
+  [ "$total" -gt 0 ] || { echo "coverage: the test run left no profiles" >&2; return 1; }
+  split -n r/8 -e "$lists/all" "$lists/part."
+  find "$lists" -name 'part.*' | xargs -P 8 -I{} sh -c '"$0" merge -sparse --failure-mode=all -f "$1" -o "$1.profdata" 2> "$1.err" || echo "$1" >> "$2/failed"' "$pd" {} "$lists"
+  bad=$(cat "$lists"/part.*.err | grep -c '^warning: ' || true)
+  if [ "$bad" -gt 0 ]; then cat "$lists"/part.*.err | grep '^warning: ' | sed 's|^warning: .*/|coverage: dropped corrupt |' >&2; fi
+  if [ "$bad" -gt 20 ] || [ -e "$lists/failed" ]; then echo "coverage: $bad of $total profraw files corrupt" >&2; return 1; fi
+  "$pd" merge -sparse -o "$1" "$lists"/part.*.profdata || return 1
+  xargs -d '\n' rm -f < "$lists/all"; rm -rf "$lists"
+}
+
 coverage() {
+  # COV_PART=n/m (ci.yml): this machine runs the n-th of m shares of the tests. Shares 2 to m leave their profile in $COV_DIR/share-n; share 1
+  # waits for those files (COV_FETCH, a command that puts share $1 there), and its report over all of them is the budget check: the same
+  # numbers as one run of all tests (the same build on every share).
+  local of=${COV_PART:-} share shares partition=()
+  share=${of%%/*}; shares=${of##*/}
+  [ -z "$of" ] || partition=(--partition "count:$of")
   # No sccache here: its worktree-independent keys (eb's SCCACHE_BASEDIRS) would restore instrumented rlibs whose
   # coverage maps name another worktree's files, and those count as uncovered (2026-11-29: 161 files mapped elsewhere).
   # The nextest output is kept: a failing test used to be invisible here (stdout went to /dev/null, and set -e does not
@@ -173,10 +209,14 @@ coverage() {
   # as 39 crates "below 80%" (merge gates under load, 2026-12-08). --no-fail-fast completes the run; a test failure is
   # reported by name and fails the step.
   local nlog="$TARGET/cov-nextest.log"
-  if ! SPIDAIR_COVERAGE_RUN=1 RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report >"$nlog" 2>&1; then
+  mkdir -p "$TARGET"   # on GitHub it comes with the build cache; without the cache the log has no folder and no test runs
+  if ! SPIDAIR_COVERAGE_RUN=1 RUSTC_WRAPPER= cargo llvm-cov nextest --workspace --locked --features spidair/gemini --no-tests=warn --no-fail-fast --failure-output final --status-level pass --hide-progress-bar --no-report ${partition[@]+"${partition[@]}"} >"$nlog" 2>&1; then
     echo "coverage: the test run failed:" >&2
     # CI sets CARGO_TERM_COLOR=always: nextest's lines then start with ANSI codes, so strip them before matching.
-    local failed='^\s+(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'
+    # A test that is retried fails as `TRY 3 FAIL`; a build that breaks says error[...] and the file (both were missing here, so
+    # the merge gate could not say which test or file it was, 2026-12-20 to 23).
+    local failed='^\s+(TRY [0-9]+ )?(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK)|Summary|error: test run failed'
+    sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -A12 -E '^error(\[E[0-9]+\])?: ' | grep -v 'test run failed' | head -60 >&2 || true
     sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E "$failed" | sort -u | head -20 >&2
     # --failure-output final puts each failed test's output after the run: its last 30 lines, under its own header.
     sed 's/\x1b\[[0-9;]*m//g' "$nlog" | awk '
@@ -186,28 +226,26 @@ coverage() {
         for (i = (n > 30 ? n - 29 : 1); i <= n; i++) print buf[i]
         head = ""; n = 0
       }
-      /^ +(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK) \[/ { flush(); name = $0; sub(/^ +/, "", name); next }
+      /^ +(TRY [0-9]+ )?(FAIL|SIGKILL|SIGABRT|TIMEOUT|LEAK) \[/ { flush(); name = $0; sub(/^ +/, "", name); next }
       /^  (stdout|stderr) ─/ { flush(); head = "--- " name " " $1; next }
       /^error: test run failed/ { flush(); next }
       head != "" { buf[++n] = $0 }
       END { flush() }' >&2
     return 1
   fi
-  # A test child killed mid-exit leaves a profraw with a corrupt header, and llvm-profdata then refuses the whole merge
-  # though every test passed (merge gates 2026-12-06 and 12-07). Drop such files (a loaded machine kills a few), but fail when more than 20 are bad.
   # the PASS lines of the run (step prints them in the full gate; the proof check of merge-lead reads them)
-  sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E '^ *PASS \[' || true
-  local pd bad total
-  pd=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata | head -1)
-  total=$(find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' | wc -l)
-  # ~6700 files: checked 8 at a time (one by one took ~2 min).
-  bad=$(find "$TARGET/llvm-cov-target" -maxdepth 1 -name '*.profraw' -print0 |
-    xargs -0 -r -n 64 -P 8 sh -c 'for f; do "$0" show "$f" >/dev/null 2>&1 || echo "$f"; done' "$pd")
-  if [ -n "$bad" ]; then
-    echo "$bad" | sed 's|.*/|coverage: dropped corrupt |' >&2
-    echo "$bad" | tr '\n' '\0' | xargs -0 rm -f
-    if [ "$(echo "$bad" | wc -l)" -gt 20 ]; then echo "coverage: $(echo "$bad" | wc -l) of $total profraw files corrupt" >&2; return 1; fi
+  sed 's/\x1b\[[0-9;]*m//g' "$nlog" | grep -E '^ *(PASS|Summary) \[|^ +Finished `' || true
+  profiles "$TARGET/share.profdata" || return 1
+  if [ -n "$share" ] && [ "$share" != 1 ]; then
+    mkdir -p "$COV_DIR/share-$share" && mv "$TARGET/share.profdata" "$COV_DIR/share-$share/share.profdata"
+    echo "coverage: share $of done; share 1 checks the budget"; return 0
   fi
+  local n
+  for n in $(seq 2 "${shares:-1}"); do
+    "$COV_FETCH" "$n" || { echo "coverage: no profile of share $n/$shares" >&2; return 1; }
+    cp "$COV_DIR/share-$n/share.profdata" "$TARGET/llvm-cov-target/share-$n.profraw"
+  done
+  mv "$TARGET/share.profdata" "$TARGET/llvm-cov-target/share-1.profraw"   # `cargo llvm-cov report` merges every *.profraw there, whatever its format
   RUSTC_WRAPPER= cargo llvm-cov report --locked --json --summary-only --output-path "$TARGET/cov.json" >/dev/null
   python3 - <<'EOF'
 import json, os, tomllib, collections, sys
@@ -248,6 +286,9 @@ sys.exit(0 if score >= b["min_score"] and not bad else 1)
 EOF
 }
 
+# GATE_LIST=1 prints the names of the steps this call would run, one per line, and runs none (tools/test_gate_parts.py).
+if [ "${GATE_LIST:-0}" = 1 ]; then step() { echo "$1"; }; knowledge_stale() { :; }; fi
+
 # Build outputs (cov.json, mutants) go under the cargo target dir: eb sets a per-slot CARGO_TARGET_DIR.
 TARGET=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 export TARGET
@@ -273,22 +314,37 @@ printf '%-12s %s\n' scope "$SCOPE"
 # GATE_CI=1 (ci.yml's test-linux job, full only): fmt, clippy (every variant), typos, deny and machete run as required
 # jobs of ci.yml in parallel with this job (lint, clippy-linux, clippy-windows-gnu, deny-docs-machete: the same commands),
 # so they are skipped here. Local runs and the nightly gate run every step.
-ci_jobs=0; [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ] && ci_jobs=1
-[ "$ci_jobs" = 0 ] || echo "ci-jobs     fmt, clippy, typos, deny, machete: run by ci.yml's own required jobs (GATE_CI=1)"
+# GATE_PART (full with GATE_CI=1 only): one part of the full gate, so ci.yml runs the parts at the same time on runners of their own:
+#   tests  the changelog, budget and tool checks, and the coverage run (every test)
+#   docs   the build and tests without gemini, the doc tests, the TLS and audit checks
+#   render the side tabs' render bench (a release build of the TUI)
+#   idle   the side tabs' idle check on the release binary: ci.yml runs it where that binary is built (e2e-smoke-linux)
+# Unset: all of them. Every step belongs to exactly one part (tools/test_gate_parts.py), so the parts together are the whole gate.
+PART=${GATE_PART:-all}
+case $PART in all|tests|docs|render|idle) ;; *) echo "gate.sh: unknown GATE_PART '$PART' (tests | docs | render | idle)" >&2; exit 2;; esac
+if [ "$PART" != all ] && { [ "$LEVEL" != full ] || [ "${GATE_CI:-0}" != 1 ]; }; then echo "gate.sh: GATE_PART is for 'full' with GATE_CI=1" >&2; exit 2; fi
+part() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+ci_jobs=0; if { [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ]; } || [ "$LEVEL" = quick ]; then ci_jobs=1; fi
+[ "$ci_jobs" = 0 ] || [ "$LEVEL" = quick ] || echo "ci-jobs     fmt, clippy, typos, deny, machete: run by ci.yml's own required jobs (GATE_CI=1)"
 
 if [ "$LEVEL" = race ]; then  # the race tests alone, at the nightly count: shuttle schedules (SPIDAIR_RACE_SCHEDULES, default 20000 here) and the real-thread stress tests of the same protocols (docs/engine/design/race-testing.md)
   export SPIDAIR_RACE_SCHEDULES=${SPIDAIR_RACE_SCHEDULES:-20000}
-  step race cargo nextest run --workspace --locked --no-tests=fail -E 'test(/::race::/) | test(/concurrent_/) | test(/a_hold_of_this_process/)'
+  # --profile race: 20,000 schedules of one test take longer than the minute the default profile gives it (.config/nextest.toml)
+  step race cargo nextest run --profile race --workspace --locked --no-tests=fail -E 'test(/(^|::)race(::|_)/) | test(/concurrent_/) | test(/a_hold_of_this_process/) | test(/first_writes_of_one/)'
+  # The loom models (the recorded exception in docs/engine/design/race-coverage.md) need a feature or a cfg, so no other step builds them
+  step loom-voice cargo test --locked -p spidair-voice --features loom --test loom_question
+  step loom-ext-voice cargo test --locked -p ext-voice --features loom --test loom
+  step loom-playback env RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="$TARGET/loom" cargo test --locked -p spidair-voice-io --lib loom_tests
   exit 0
 fi
-[ "$LEVEL" = fast ] || step changelog changelog  # first, so a missing line fails in seconds, not after the build
+if [ "$LEVEL" != fast ] && [ "$LEVEL" != quick ] && part tests; then step changelog changelog; fi  # first, so a missing line fails in seconds, not after the build
 if [ "$ci_jobs" = 0 ]; then
   step fmt      cargo fmt --all --check
   step clippy   cargo clippy $SCOPE --all-targets --locked $GEM -- -D warnings
 fi
 if [ "$LEVEL" = full ]; then  # spidair-search without gemini: full only (fast skips it)
   if [ "$ci_jobs" = 0 ]; then step clippy-nogemini cargo clippy -p spidair-search --all-targets --locked -- -D warnings; fi
-  step check-nogemini cargo check -p spidair-search -p spidair --lib --bins --locked  # no dev-deps: they hide missing features
+  if part docs; then step check-nogemini cargo check -p spidair-search -p spidair --lib --bins --locked; fi  # no dev-deps: they hide missing features
   if [ "$ci_jobs" = 0 ]; then
     step clippy-tab-bench cargo clippy -p spidair-tui --all-targets --locked --features tab-bench -- -D warnings  # the render bench is behind this feature
     # Windows: a unix-only import (nix, std::os::fd) once broke the Windows build and no step compiled for Windows.
@@ -299,21 +355,30 @@ if [ "$LEVEL" = full ]; then  # spidair-search without gemini: full only (fast s
   fi
 fi
 if [ "$ci_jobs" = 0 ]; then step typos    typos; fi
-export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
-step budgets  budgets
-if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
-step git-env  git_env
-step session-waits python3 tools/check_session_waits.py crates  # a session entry is matched by its JSON form (support::session)
-step session-waits-unit python3 -m unittest discover -s tools -p test_check_session_waits.py
-step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
-step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
-step install-test bash tools/test_install.sh
-step knowledge knowledge
-step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
-step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
-step dep-update-unit python3 -m unittest discover -v -s tools -p test_dep_update.py
-step decisions decisions
-knowledge_stale
+if part tests; then
+  export GATE_BUDGET_WARN; GATE_BUDGET_WARN=$(mktemp)
+  step budgets  budgets
+  if [ -s "$GATE_BUDGET_WARN" ]; then sed 's/^/  budget warn: /' "$GATE_BUDGET_WARN"; fi; rm -f "$GATE_BUDGET_WARN"
+  step git-env  git_env
+  step session-waits python3 tools/check_session_waits.py crates  # a session entry is matched by its JSON form (support::session)
+  step session-waits-unit python3 -m unittest discover -s tools -p test_check_session_waits.py
+  step select-tests python3 -m unittest discover -s tools -p test_select_crates.py
+  step tab-perf-unit python3 -m unittest discover -s tools -p test_tab_perf.py
+  step load-times-unit python3 -m unittest discover -v -s tools -p test_load_times.py
+  step install-test bash tools/test_install.sh
+  step knowledge knowledge
+  step port-gaps-unit python3 -m unittest discover -v -s tools -p test_port_gaps.py
+  step design-index-unit python3 -m unittest discover -v -s tools -p test_design_index.py
+  step dep-update-unit python3 -m unittest discover -v -s tools -p test_dep_update.py
+  step mutants-unit python3 -m unittest discover -v -s tools -p test_mutants.py
+  step gate-parts-unit python3 -m unittest discover -v -s tools -p test_gate_parts.py
+  step decisions decisions
+  step spec-refs-unit python3 -m unittest discover -v -s tools -p test_spec_refs.py
+  step specs specs
+  step coverage-tools coverage_tools
+  if [ "$LEVEL" != quick ]; then knowledge_stale; fi
+fi
+[ "$LEVEL" != quick ] || exit 0
 if [ "$LEVEL" = fast ]; then
   step test     cargo nextest run $SCOPE --lib --locked --no-tests=warn $GEM
   # Release stop-ship gates: the request prefix stays byte-identical across a session (bundle loads, away mode on and
@@ -321,18 +386,21 @@ if [ "$LEVEL" = fast ]; then
   step cache_prefix_stability cargo nextest run -p spidair --features gemini --test it cache_prefix_stability --locked
   step cache_gate cargo nextest run -p spidair-agent --test it cache_gate --locked
   step cache_replay cargo nextest run -p spidair-agent --test it cache_replay:: --locked
+  step lazy-idle python3 tools/tab-perf.py lazy --fast  # the idle rail: wakeups and redraws (docs/engine/design/lazy-quiet.md)
   exit 0
 fi
 # Full: the coverage step is the one all-tests run (gemini on). spidair-search still runs once without the feature: the
 # gemini-on run never compiles spidair-search's non-gemini code paths, so this pass adds coverage it lacks.
-step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn --status-level pass --hide-progress-bar
-step doctest  cargo test --workspace --doc --locked --features spidair/gemini
-step coverage coverage
+if part docs; then step tests-nogemini cargo nextest run -p spidair-search --locked --no-tests=warn --status-level pass --hide-progress-bar; fi
+if part docs; then step doctest  cargo test --workspace --doc --locked --features spidair/gemini; fi
+if part tests; then step coverage coverage; fi
 if [ "$ci_jobs" = 0 ]; then step deny     cargo deny check; fi
-step pq-tls   pq_tls
-step audit    cargo audit --deny warnings
+if part docs; then step pq-tls   pq_tls; fi
+if part docs; then step audit    cargo audit --deny warnings; fi
 if [ "$ci_jobs" = 0 ]; then step machete  cargo machete; fi
 # Side tabs: the render bench (best of 3, release) and the idle pty check; budgets in tools/budgets.toml [perf].
-step tab-perf python3 tools/tab-perf.py gate
+if part render; then step tab-render python3 tools/tab-perf.py gate --only render; fi
+if part idle; then step tab-idle python3 tools/tab-perf.py gate --only idle; fi
 [ "$LEVEL" = full ] && exit 0
+step lazy python3 tools/tab-perf.py lazy  # nightly: the idle RSS and the hidden-while-working windows
 step mutants  mutants

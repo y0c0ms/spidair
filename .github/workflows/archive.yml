@@ -3,7 +3,9 @@
 # smoke test, creating nothing. The archives are the ones a user installs: the Linux tarball (glibc 2.35 or newer) and the
 # Windows zip (x86_64-pc-windows-gnu, the target the updater names). Each archive is unpacked and run on its own OS: `--version`
 # must name the workspace version, the golden path (tests/it/golden_path.rs: the real binary, the mock model, a tool call, a
-# resumed session read back from disk) and cache_prefix_stability run against it.
+# resumed session read back from disk) and cache_prefix_stability run against it. The archive also holds the PDF helper
+# (`spidair-pdf`, the `pdf` extension's renderer) and the voice helper (`spidair-voice-io`, started by spidair when voice turns on)
+# beside `spidair`: the smoke step checks each is there and answers.
 # SHA384SUMS and its build provenance (actions/attest-build-provenance: Sigstore, classical ECDSA P-256, not post-quantum).
 # The ML-DSA-65 signature is made off-CI by the maintainer (release.yml, docs/engine/CI.md).
 name: archive
@@ -80,6 +82,9 @@ jobs:
       - name: release binary (gemini on, native to this OS)
         working-directory: engine
         run: cargo build --release --locked -p spidair --features gemini
+      - name: release helper binaries (spidair-pdf and spidair-voice-io, native to this OS)
+        working-directory: engine
+        run: cargo build --release --locked -p spidair-pdf -p spidair-voice-io
       - name: archive (the names of public-release.sh, linux)
         if: matrix.archive == 'linux'
         working-directory: engine
@@ -87,7 +92,9 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/archives" dist
           cp target/release/spidair dist/spidair
-          tar -C dist -czf "$RUNNER_TEMP/archives/spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz" spidair
+          cp target/release/spidair-pdf dist/spidair-pdf
+          cp target/release/spidair-voice-io dist/spidair-voice-io
+          tar -C dist -czf "$RUNNER_TEMP/archives/spidair-$VERSION-x86_64-unknown-linux-gnu.tar.gz" spidair spidair-pdf spidair-voice-io
       - name: archive (windows)
         if: matrix.archive == 'windows'
         working-directory: engine
@@ -95,7 +102,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist, "$env:RUNNER_TEMP\archives" | Out-Null
           Copy-Item target\release\spidair.exe dist\spidair.exe
-          Compress-Archive -Path dist\spidair.exe -DestinationPath "$env:RUNNER_TEMP\archives\spidair-$env:VERSION-x86_64-pc-windows-gnu.zip"
+          Copy-Item target\release\spidair-pdf.exe dist\spidair-pdf.exe
+          Copy-Item target\release\spidair-voice-io.exe dist\spidair-voice-io.exe
+          Compress-Archive -Path dist\spidair.exe, dist\spidair-pdf.exe, dist\spidair-voice-io.exe -DestinationPath "$env:RUNNER_TEMP\archives\spidair-$env:VERSION-x86_64-pc-windows-gnu.zip"
       - name: provenance for the archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -141,7 +150,11 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/unpacked"
           tar -xzf "$RUNNER_TEMP/archives"/spidair-*.tar.gz -C "$RUNNER_TEMP/unpacked"
-          echo "SPIDAIR_SMOKE_BINARY=$RUNNER_TEMP/unpacked/spidair" >> "$GITHUB_ENV"
+          {
+            echo "SPIDAIR_SMOKE_BINARY=$RUNNER_TEMP/unpacked/spidair"
+            echo "SPIDAIR_SMOKE_HELPER=$RUNNER_TEMP/unpacked/spidair-pdf"
+            echo "SPIDAIR_SMOKE_VOICE_HELPER=$RUNNER_TEMP/unpacked/spidair-voice-io"
+          } >> "$GITHUB_ENV"
       - name: unpack the archive (windows)
         if: matrix.archive == 'windows'
         shell: pwsh
@@ -149,6 +162,8 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP unpacked
           Expand-Archive -Path (Get-ChildItem "$env:RUNNER_TEMP\archives\spidair-*.zip").FullName -DestinationPath $dest
           Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_BINARY=$dest\spidair.exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_HELPER=$dest\spidair-pdf.exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "SPIDAIR_SMOKE_VOICE_HELPER=$dest\spidair-voice-io.exe"
       - name: the unpacked binary is this release (linux)
         if: matrix.archive == 'linux'
         run: |
@@ -161,6 +176,31 @@ jobs:
         run: |
           $got = (& $env:SPIDAIR_SMOKE_BINARY --version).Split(' ')[1]
           if ($got -ne $env:VERSION) { throw "--version says $got, the workspace is $env:VERSION" }
+      - name: the PDF helper is in the archive and answers its protocol (both OSes)
+        run: |
+          set -eu
+          helper="${SPIDAIR_SMOKE_HELPER//\\//}"
+          test -f "$helper" || { echo "no spidair-pdf in the archive" >&2; exit 1; }
+          # The helper takes no flags: it serves JSON lines on stdin. An info request for a file that does not exist is
+          # answered with a failed reply for id 1, and the helper exits 0 when its input closes.
+          reply=$(printf '%s\n' '{"id":1,"op":"info","path":"/nonexistent/smoke.pdf"}' | "$helper")
+          echo "$reply"
+          case "$reply" in
+            *'"id":1'*'"ok":false'*) ;;
+            *) echo "the helper did not answer the protocol" >&2; exit 1 ;;
+          esac
+      - name: the voice helper is in the archive and answers its protocol (both OSes)
+        run: |
+          set -eu
+          helper="${SPIDAIR_SMOKE_VOICE_HELPER//\//}"
+          test -f "$helper" || { echo "no spidair-voice-io in the archive" >&2; exit 1; }
+          # A probe before open opens no device: the helper answers with an error of kind not_open, then exits 0 on close.
+          reply=$(printf '%s\n' '{"cmd":"probe","tone_ms":100}' '{"cmd":"close"}' | "$helper")
+          echo "$reply"
+          case "$reply" in
+            *'"ev":"error"'*'"kind":"not_open"'*) ;;
+            *) echo "the voice helper did not answer the protocol" >&2; exit 1 ;;
+          esac
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ matrix.archive == 'windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
@@ -187,14 +227,11 @@ jobs:
         run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
       # The Windows console and ConPTY tests (windows_console.rs, windows_conpty.rs, Windows only) against the unpacked zip:
       # the paste fix of 0.2.8 is proven in the binary the release ships, not only in the build of the tag.
-      # 0.2.11 only (operator, 2026-12-20): `keys_typed_across_a_restart_are_one_prompt_in_the_new_engine` failed three runs in a
-      # row on the stable tag's runner after passing on rc.1 (same commit): keys typed during a Windows /restart. The Windows
-      # launcher (#33, engine/windows-launcher) rebuilds that hand-over; this exclusion is removed when it merges.
       - name: ConPTY and console tests against the unpacked archive binary (windows)
         if: matrix.archive == 'windows'
         working-directory: engine
         shell: bash
-        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/)) & !test(=windows_console::keys_typed_across_a_restart_are_one_prompt_in_the_new_engine)' --no-fail-fast
+        run: cargo nextest run -p spidair --features gemini --test it --locked -E 'binary_id(spidair::it) & (test(/^windows_conpty::/) | test(/^windows_console::/))' --no-fail-fast
 
   checksums:
     name: SHA384SUMS

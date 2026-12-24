@@ -189,7 +189,7 @@ fn panel_drag_copies_only_panel_text_not_the_divider() {
     assert!(!text.contains("finished"), "no separator here: {text:?}");
     assert!(!text.contains('├'), "no divider is copied: {text:?}");
     assert!(!text.contains("alpha"), "chat text is not copied: {text:?}");
-    assert!(!text.contains(['│', '║']), "the border is not copied: {text:?}");
+    assert!(!text.contains(['│', '┃']), "the border is not copied: {text:?}");
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn a_selection_dragged_over_the_divider_copies_no_border() {
     release(&mut app, PANEL_X, run_row, now);
     let text = copied(&mut app).unwrap_or_default();
     assert!(
-        !text.contains(['│', '┃', '║']),
+        !text.contains(['│', '┃', '┃']),
         "the divider's columns are not copied: {text:?}"
     );
 }

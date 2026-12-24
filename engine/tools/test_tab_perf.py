@@ -1,7 +1,9 @@
 """Unit tests of tools/tab-perf.py: the TABPERF parser, the budget checks and the trace reader (no cargo, no pty)."""
 
 import importlib.util
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -91,3 +93,70 @@ class TooBusy(unittest.TestCase):
         self.assertTrue(tab_perf.too_busy(18.0, tab_perf.RENDER_MAX_LOAD))
         self.assertFalse(tab_perf.too_busy(3.0, tab_perf.RENDER_MAX_LOAD))
         self.assertFalse(tab_perf.too_busy(tab_perf.RENDER_MAX_LOAD, tab_perf.RENDER_MAX_LOAD))
+
+    def test_a_runner_waits_for_its_own_build_to_leave_the_load(self):
+        loads = iter([7.0, 6.0, 5.0, 3.9, 3.9])
+        slept = []
+        self.assertEqual(tab_perf.settled_load(4.0, runner=True, load=lambda: next(loads), sleep=slept.append), 3.9)
+        self.assertEqual(slept, [5, 5, 5])
+
+    def test_a_runner_that_stays_busy_gives_its_load_after_the_wait(self):
+        slept = []
+        self.assertEqual(tab_perf.settled_load(4.0, runner=True, load=lambda: 9.0, sleep=slept.append, wait_s=20), 9.0)
+        self.assertEqual(len(slept), 4)
+
+    def test_another_machine_does_not_wait(self):
+        self.assertEqual(tab_perf.settled_load(4.0, runner=False, load=lambda: 9.0, sleep=self.fail), 9.0)
+
+
+LAZY_BUDGETS = {
+    "idle_wakeups_per_s_max": 8.0,
+    "idle_redraws_per_s_max": 0.1,
+    "rss_mib_max": 60.0,
+    "hidden_side_redraws_per_s_max": 0.2,
+}
+
+
+class LazyTests(unittest.TestCase):
+    def test_idle_wakeups_and_redraws_within_their_budgets_pass(self):
+        ok = {"wakeups_per_s": 2.1, "redraws_per_s": 0.05}
+        self.assertEqual(tab_perf.check_lazy_idle(ok, LAZY_BUDGETS), [])
+
+    def test_idle_wakeups_over_budget_fail_and_name_them(self):
+        fails = tab_perf.check_lazy_idle({"wakeups_per_s": 9.0, "redraws_per_s": 0.0}, LAZY_BUDGETS)
+        self.assertEqual(len(fails), 1)
+        self.assertIn("wakeups/s", fails[0])
+
+    def test_idle_redraws_over_budget_fail(self):
+        fails = tab_perf.check_lazy_idle({"wakeups_per_s": 1.0, "redraws_per_s": 0.5}, LAZY_BUDGETS)
+        self.assertIn("redraws/s", fails[0])
+
+    def test_rss_over_budget_fails(self):
+        self.assertIn("RSS 61.0 MiB", tab_perf.check_lazy_rss({"rss_mib": 61.0}, LAZY_BUDGETS)[0])
+        self.assertEqual(tab_perf.check_lazy_rss({"rss_mib": 50.0}, LAZY_BUDGETS), [])
+
+    def test_hidden_tabs_count_the_side_views_but_not_the_status_line(self):
+        hidden_quiet = {"tab": "rail", "sources_per_s": {"running": 10.0, "transcript": 0.1, "agents": 0.05}}
+        self.assertEqual(tab_perf.check_lazy_working([hidden_quiet], LAZY_BUDGETS), [])
+        hidden_busy = {"tab": "git", "sources_per_s": {"agents": 12.7, "jobs": 1.4, "running": 0.2}}
+        fails = tab_perf.check_lazy_working([hidden_busy], LAZY_BUDGETS)
+        self.assertEqual(len(fails), 1)
+        self.assertIn("hidden git", fails[0])
+
+    def test_a_shown_view_is_not_a_hidden_check(self):
+        shown = {"tab": "agents", "sources_per_s": {"agents": 12.7}}
+        self.assertEqual(tab_perf.check_lazy_working([shown], LAZY_BUDGETS), [])
+
+    def test_ctx_switches_and_rss_are_read_from_proc(self):
+        time.sleep(0.001)  # gives up the CPU: a young process may not have been switched out yet
+        self.assertGreater(tab_perf.ctx_switches(os.getpid()), 0)
+        self.assertGreater(tab_perf.rss_mib(os.getpid()), 0.0)
+
+    def test_redraw_sources_count_each_named_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "input.trace"
+            trace.write_text("100 redraw agents,running\n200 wait 5us returned 0 messages until agents\n"
+                             "300 redraw running\n")
+            counts = tab_perf.redraw_sources(trace, 0)
+            self.assertEqual(counts["agents"], 1)
+            self.assertEqual(counts["running"], 2)

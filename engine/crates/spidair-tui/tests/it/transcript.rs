@@ -496,6 +496,19 @@ fn tool_events() -> Vec<AgentEvent> {
     ]
 }
 
+#[test]
+fn an_error_is_shown_whole_at_every_width() {
+    let error = r#"Server requested 571s retry delay (max: 60s). 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."},"request_id":"req_01234567890123456789"}"#;
+    let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+    for width in [30u16, 80, 200] {
+        let mut t = Transcript::new();
+        let text = format!("{error}\nsecond line");
+        t.push(&assistant_end(vec![], StopReason::Error, Some(&text)), Instant::now());
+        let out = body(&mut t, width, 40);
+        assert!(squeezed(&out).contains(&squeezed(&text)), "width {width}:\n{out}");
+    }
+}
+
 /// Errors, aborts and the coding-agent message roles.
 fn message_events() -> Vec<AgentEvent> {
     vec![
@@ -557,7 +570,7 @@ fn every_event_kind() {
     for want in [
         "[image: image/png, 34 KB]",
         "edit  src/lib.rs",
-        "▌2     new();",
+        "┃2     new();",
         "$ make",
         "compiling",
         "read  a.txt:10-14",
@@ -760,6 +773,39 @@ fn brief_is_a_chip_live() {
     let mut t = Transcript::new();
     t.push(&user_with_brief(), Instant::now());
     assert_brief_hidden(&screen(&mut t, 80, 12));
+}
+
+/// Issue #107: the image's label came after the text, so the brief was not at the end and was shown whole.
+#[test]
+fn brief_is_a_chip_when_the_message_has_an_image() {
+    let image = || {
+        ContentBlock::Image(spidair_types::ImageContent {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        })
+    };
+    let text = || ContentBlock::text(format!("{BRIEF_PROMPT}\n\n{}", brief_block()));
+    for content in [
+        vec![text(), image()],
+        vec![image(), text()],
+        vec![text(), image(), image()],
+    ] {
+        let images = content.len() - 1;
+        let mut t = Transcript::new();
+        let message = UserMessage {
+            content: content.into(),
+            ..UserMessage::new("")
+        };
+        t.push(
+            &AgentEvent::MessageEnd {
+                message: Box::new(Message::User(message)),
+            },
+            Instant::now(),
+        );
+        let s = screen(&mut t, 80, 16);
+        assert_brief_hidden(&s);
+        assert_eq!(s.matches("[image: image/png").count(), images, "{s}");
+    }
 }
 
 #[test]

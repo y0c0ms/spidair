@@ -138,16 +138,20 @@ pub async fn command<P: Prompter>(rewind: Option<&Rewind>, prompter: &mut P, out
     let Some(turn) = turns.iter().find(|t| t.id == id) else {
         return writeln!(out, "rewind: no turn {id}");
     };
-    if turn.files.is_empty() {
+    let plan = match lock(&rewind.store).plan(id) {
+        Ok(plan) => plan,
+        Err(e) => return writeln!(out, "rewind failed: {e}"),
+    };
+    if plan.is_empty() {
         return writeln!(
             out,
-            "rewind: turn {id} touched no files, so there is nothing to restore"
+            "rewind: turn {id} and the later ones touched no files, so there is nothing to restore"
         );
     }
     loop {
-        let question = format!("Restore {} files? [y/N], d = show the diff: ", turn.files.len());
+        let question = format!("{}? [y/N], d = show the diff: ", restore_question(turn, &plan));
         match prompter.ask(&question).await.as_deref().map(str::trim) {
-            Some("d" | "D") => show_diffs(rewind, turn, out)?,
+            Some("d" | "D") => show_diffs(rewind, &plan, out)?,
             Some("y" | "Y" | "yes") => break,
             _ => return cancelled(out),
         }
@@ -197,9 +201,19 @@ fn list_turns(turns: &[TurnInfo], out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Prints the diff of every file of `turn` against its state now.
-fn show_diffs(rewind: &Rewind, turn: &TurnInfo, out: &mut impl Write) -> io::Result<()> {
-    for file in &turn.files {
-        let diff = lock(&rewind.store).diff(turn.id, file);
+/// What the restore to before `turn` does, for its question: a restore takes the later turns back too.
+pub(crate) fn restore_question(turn: &TurnInfo, plan: &[(String, u64)]) -> String {
+    let later = plan.iter().filter(|(file, _)| !turn.files.contains(file)).count();
+    if later == 0 {
+        format!("Restore {} files", plan.len())
+    } else {
+        format!("Restore {} files, {later} of them of later turns", plan.len())
+    }
+}
+
+fn show_diffs(rewind: &Rewind, plan: &[(String, u64)], out: &mut impl Write) -> io::Result<()> {
+    for (file, turn) in plan {
+        let diff = lock(&rewind.store).diff(*turn, file);
         match diff {
             Ok(text) if text.is_empty() => writeln!(out, "{file}: no change since the turn")?,
             Ok(text) => {

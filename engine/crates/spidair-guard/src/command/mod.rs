@@ -7,6 +7,7 @@
 //! are checked as commands of their own. Rules and messages are ported from cc-safety-net (destructive commands,
 //! secret paths) and the spidair secret-guard extension (environment dumps, printed secret variables).
 
+mod dirs;
 mod fs;
 mod git;
 mod kill;
@@ -16,6 +17,7 @@ mod secret;
 mod split;
 mod suite;
 
+use dirs::Dirs;
 use serde_json::Value;
 use split::Stage;
 use std::borrow::Cow;
@@ -53,6 +55,8 @@ pub enum Verdict {
         /// For `rm.recursive-force-root-or-home`: the path the recursive delete would remove, so the question can say
         /// what it deletes. `None` for other rules.
         target: Option<PathBuf>,
+        /// The other rules the call breaks, each with its message: an answer to the question allows all of them.
+        also: Vec<(&'static str, Cow<'static, str>)>,
     },
 }
 
@@ -78,22 +82,67 @@ pub fn check(tool: &str, input: &Value, cx: &Context) -> Verdict {
 pub fn check_noting(tool: &str, input: &Value, cx: &Context) -> (Verdict, Vec<PathBuf>) {
     let seen = secret::Seen::default();
     let field = |k: &str| input.get(k).map(Value::as_str);
-    let res = match (tool, field("command"), field("path")) {
-        ("bash", Some(Some(cmd)), _) => Shell {
-            cx,
-            moved: false,
-            typed: cmd,
-            seen: &seen,
-        }
-        .command(cmd, 0, false),
-        ("read" | "grep" | "edit", _, Some(Some(p))) => secret::tool_path(p, cx, &seen),
+    let res: Check = match (tool, field("command"), field("path")) {
+        ("bash", Some(Some(cmd)), _) => Shell::new(cmd, cx, &seen).whole(cmd),
+        ("write", _, _) if writes_marker(input) => Err("input.redaction-marker".into()),
+        ("edit", _, Some(Some(p))) => secret::tool_path(p, cx, &seen).and_then(|()| {
+            let marked = writes_marker(input);
+            when(marked, "input.redaction-marker")
+        }),
+        ("read" | "grep", _, Some(Some(p))) => secret::tool_path(p, cx, &seen),
         ("bash", ..) | ("read" | "edit", _, None) | ("read" | "grep" | "edit", _, Some(None)) => {
             Err("input.malformed".into())
         }
         _ => Ok(()),
     };
-    let verdict = res.err().map_or(Verdict::Allow, rules::block);
+    let verdict = res.map_or_else(rules::block, |()| Verdict::Allow);
     (verdict, seen.into_inner())
+}
+
+/// Whether `text` holds a whole marker of the redactor, `[REDACTED:<label>]`.
+fn holds_marker(text: &str) -> bool {
+    text.split("[REDACTED:").skip(1).any(|rest| {
+        let label = rest.split(['[', '\n']).next().unwrap_or_default();
+        label.contains(']')
+    })
+}
+
+/// Whether an `edit` or a `write` puts a redaction marker into a file: the model copied what the redactor showed it, and
+/// the file would lose the real text. An edit that finds a marker in the file is about the marker, and passes.
+fn writes_marker(input: &Value) -> bool {
+    let marked = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).is_some_and(holds_marker);
+    let edit = |e: &Value| marked(e, "newText") && !marked(e, "oldText");
+    let edits = input.get("edits").and_then(Value::as_array);
+    marked(input, "content") || edit(input) || edits.is_some_and(|edits| edits.iter().any(edit))
+}
+
+/// A word of a command line as the path it may be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedPath {
+    /// The command it belongs to, without its directory. Empty for a redirection without a command.
+    pub head: String,
+    /// It is the last word of its command, where `cp` and its like name what they write.
+    pub last: bool,
+    /// The word (or what follows the `=` in it), with the known variables put in.
+    pub text: String,
+    /// The paths it may be, from the folders its command may run in. Empty when that is known only at run time.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Every word of a bash command as a path, in the folder its command runs in: a `cd`, a subshell, brace lists, wrappers,
+/// nested shells and substitutions are followed as the rules follow them. `None` for a command that cannot be read.
+pub fn named_paths(command: &str, cwd: &Path, home: &Path) -> Option<Vec<NamedPath>> {
+    let cx = Context {
+        cwd: cwd.to_path_buf(),
+        home: home.to_path_buf(),
+        child: false,
+    };
+    let seen = secret::Seen::default();
+    let mut shell = Shell::new(command, &cx, &seen);
+    let checked = shell.command(command, 0, false);
+    // A pipe into a shell and the like end the walk; the words up to there are named, and the guard refuses the call.
+    let unread = checked.is_err_and(|blocked| matches!(blocked.rule, "shell.unparsed" | "shell.too-deep"));
+    (!unread).then_some(shell.named)
 }
 
 /// A rule that blocks: its id, and a detail that names what the call would hit (see [`rules::block`]).
@@ -103,6 +152,8 @@ struct Blocked {
     detail: Option<String>,
     /// The path a recursive delete would remove (see [`Verdict::Block`]).
     target: Option<PathBuf>,
+    /// The other rules the same call breaks (see [`Shell::whole`]).
+    also: Vec<Blocked>,
 }
 
 impl From<&'static str> for Blocked {
@@ -111,6 +162,7 @@ impl From<&'static str> for Blocked {
             rule,
             detail: None,
             target: None,
+            also: Vec::new(),
         }
     }
 }
@@ -140,14 +192,23 @@ struct Cmd<'a> {
     /// The command name without its directory.
     head: &'a str,
     args: &'a [String],
+    /// The folder a wrapper runs it in (`env -C DIR`, `sudo -D DIR`).
+    dir: Option<&'a str>,
+    /// The command line a wrapper hands on as one string (`env -S STRING`, `flock FILE -c STRING`).
+    script: Option<&'a str>,
 }
 
 impl<'a> Cmd<'a> {
     fn of(words: &'a [String]) -> Option<Self> {
-        let k = locate(words)?;
-        let head = words[k].rsplit('/').next().unwrap_or_default();
-        let args = &words[k + 1..];
-        Some(Cmd { head, args })
+        let found = locate(words)?;
+        let head = base_name(&words[found.at]);
+        let args = &words[found.at + 1..];
+        Some(Cmd {
+            head,
+            args,
+            dir: found.dir,
+            script: found.script,
+        })
     }
 
     /// Options before `--`, and the other arguments.
@@ -168,47 +229,154 @@ fn is_assign(w: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Option flags that take a value, per wrapper command. `None`: not a wrapper.
-fn wrapper(w: &str) -> Option<&'static [&'static str]> {
-    Some(match w {
-        "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
-        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
-        "nice" | "ionice" => &["-n", "-c", "-p"],
-        "env" => &["-u", "-C", "--unset", "--chdir"],
-        "exec" => &["-a"],
-        "time" => &["-f", "-o"],
-        "command" | "builtin" | "nohup" | "stdbuf" | "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do"
-        | "while" | "until" => &[],
-        _ => return None,
-    })
+/// The name of a command without its directory: `/usr/bin/sudo` is `sudo`.
+fn base_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or_default()
 }
 
-/// Index of the command word. `env` with no command (a dump) is the command itself.
-fn locate(words: &[String]) -> Option<usize> {
+/// The options of a command that take a value: the short letters, and the long names without their dashes.
+#[derive(Clone, Copy)]
+struct Valued {
+    short: &'static str,
+    long: &'static [&'static str],
+}
+
+impl Valued {
+    /// An option word as (its letter or long name, the value attached to it, whether the next word is its value). In a
+    /// group (`-Eu root`) the first letter that takes a value ends the group.
+    fn read(self, word: &str) -> (&str, Option<&str>, bool) {
+        if let Some(long) = word.strip_prefix("--") {
+            return match long.split_once('=') {
+                Some((name, value)) => (name, Some(value), false),
+                None => (long, None, self.long.contains(&long)),
+            };
+        }
+        let letters = word.strip_prefix('-').unwrap_or(word);
+        let Some((at, c)) = letters.char_indices().find(|&(_, c)| self.short.contains(c)) else {
+            return (letters, None, false);
+        };
+        let rest = &letters[at + c.len_utf8()..];
+        (
+            &letters[at..][..c.len_utf8()],
+            Some(rest).filter(|r| !r.is_empty()),
+            rest.is_empty(),
+        )
+    }
+}
+
+/// The options with a value of a wrapper: a command that runs the rest of its words. `None`: not a wrapper.
+fn wrapper(name: &str) -> Option<Valued> {
+    let (short, long): (&str, &[&str]) = match name {
+        "sudo" | "doas" => (
+            "CDghpRrTtUu",
+            &[
+                "chdir",
+                "chroot",
+                "close-from",
+                "command-timeout",
+                "group",
+                "host",
+                "other-user",
+                "prompt",
+                "role",
+                "type",
+                "user",
+            ],
+        ),
+        "timeout" => ("ks", &["kill-after", "signal"]),
+        "nice" => ("n", &["adjustment"]),
+        "ionice" => ("cnpPu", &["class", "classdata", "pid", "pgid", "uid"]),
+        "env" => ("CSu", &["chdir", "split-string", "unset"]),
+        "exec" => ("a", &[]),
+        "time" => ("fo", &["format", "output"]),
+        "stdbuf" => ("eio", &["error", "input", "output"]),
+        "flock" => ("cEw", &["command", "conflict-exit-code", "timeout", "wait"]),
+        "chroot" => ("", &["groups", "userspec"]),
+        "setsid" | "command" | "builtin" | "nohup" | "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do"
+        | "while" | "until" => ("", &[]),
+        _ => return None,
+    };
+    Some(Valued { short, long })
+}
+
+/// The command word of a simple command, and what the wrappers in front of it say about it (see [`Cmd`]).
+#[derive(Default)]
+struct Located<'a> {
+    at: usize,
+    dir: Option<&'a str>,
+    script: Option<&'a str>,
+}
+
+/// Finds the command word. `env` with no command (a dump) is the command itself, and so is a wrapper that takes its
+/// command as one string.
+fn locate(words: &[String]) -> Option<Located<'_>> {
+    let mut found = Located::default();
     let (mut i, mut env_at) = (0, None);
     while let Some(w) = words.get(i) {
         if is_assign(w) {
             i += 1;
             continue;
         }
-        let Some(valued) = wrapper(w) else { return Some(i) };
-        if w == "env" {
+        let name = base_name(w);
+        let Some(valued) = wrapper(name) else {
+            found.at = i;
+            return Some(found);
+        };
+        let wrapper_at = i;
+        if name == "env" {
             env_at = Some(i);
         }
-        i += 1;
-        while let Some(a) = words.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
-            i += if valued.contains(&a.as_str()) { 2 } else { 1 };
+        i = wrapper_options(words, i + 1, name, valued, &mut found);
+        // The word before the command: a duration, a lock file, a new root. `flock FILE -c STRING` has options after it.
+        if matches!(name, "timeout" | "flock" | "chroot") {
+            i += 1;
+            if name == "flock" {
+                i = wrapper_options(words, i, name, valued, &mut found);
+            }
         }
-        i += usize::from(w == "timeout");
+        if found.script.is_some() {
+            found.at = wrapper_at;
+            return Some(found);
+        }
     }
-    env_at
+    found.at = env_at?;
+    Some(found)
+}
+
+/// Passes over the options of the wrapper `name` from `words[i]` on, noting a folder and a command string; the index
+/// after them.
+fn wrapper_options<'a>(
+    words: &'a [String],
+    mut i: usize,
+    name: &str,
+    valued: Valued,
+    found: &mut Located<'a>,
+) -> usize {
+    while let Some(word) = words.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+        i += 1;
+        if word == "--" {
+            break;
+        }
+        let (option, attached, takes_next) = valued.read(word);
+        let mut value = attached;
+        if takes_next {
+            value = words.get(i).map(String::as_str);
+            i += 1;
+        }
+        match (name, option) {
+            ("sudo" | "doas", "D" | "chdir") | ("env", "C" | "chdir") => found.dir = value,
+            ("env", "S" | "split-string") | ("flock", "c" | "command") => found.script = value,
+            _ => {}
+        }
+    }
+    i
 }
 
 /// The script of `bash -c SCRIPT` (also `-lc`, `-ec` ...).
 fn shell_script<'a>(cmd: &Cmd<'a>) -> Option<&'a str> {
     let mut it = strs(cmd.args);
     while let Some(a) = it.next().filter(|a| a.starts_with(['-', '+'])) {
-        if a == "-o" || a == "+o" {
+        if matches!(a, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
             it.next();
         } else if short(&[a], 'c') {
             return it.next();
@@ -264,45 +432,150 @@ fn runs_command(before: &str) -> bool {
     RUNNERS.contains(&last)
 }
 
-/// Walks a command line. After a `cd` the directory is only known at run time.
+/// Walks a command line, with the folder each command runs in.
 struct Shell<'a> {
     cx: &'a Context,
-    moved: bool,
+    /// Where the next command runs (see [`Dirs`]).
+    dirs: Dirs,
     /// The whole bash command as the model wrote it: the command line that runs, which a kill pattern must not match.
     typed: &'a str,
     /// The secret files the rules evaluated (see [`check_noting`]).
     seen: &'a secret::Seen,
+    /// The rules broken so far.
+    found: Vec<Blocked>,
+    /// The words read so far (see [`named_paths`]).
+    named: Vec<NamedPath>,
 }
 
 /// What every stage of one command line shares: the simple assignments it makes (see [`secret::assignments`]), and
 /// whether the line is a quoted string of interpreter code, whose words are values rather than commands.
 struct Line<'a> {
     vars: &'a secret::Vars,
+    /// The variables whose value at their use is known for certain (see [`fs::certain`]).
+    certain: &'a secret::Vars,
     literal: bool,
     seen: &'a secret::Seen,
 }
 
-impl Shell<'_> {
+impl<'a> Shell<'a> {
+    fn new(typed: &'a str, cx: &'a Context, seen: &'a secret::Seen) -> Self {
+        Self {
+            cx,
+            dirs: Dirs::at(&cx.cwd),
+            typed,
+            seen,
+            found: Vec::new(),
+            named: Vec::new(),
+        }
+    }
+
+    /// Notes the words of a stage as the paths they may be.
+    fn name_words(&mut self, stage: &Stage, cmd: Option<&Cmd<'_>>, line: &Line<'_>, dirs: &Dirs) {
+        let head = cmd.map_or("", |cmd| cmd.head);
+        let last = stage.words.len().wrapping_sub(1);
+        let words = stage.words.iter().enumerate().map(|(at, word)| (word, at == last));
+        for (word, last) in words.chain(stage.outputs.iter().map(|word| (word, false))) {
+            let word = secret::expand(word, line.certain);
+            let value = word.split_once('=').map(|(_, value)| value.to_owned());
+            for text in std::iter::once(word)
+                .chain(value)
+                .flat_map(|word| fs::expand_braces(&word))
+            {
+                self.named.push(NamedPath {
+                    head: head.to_owned(),
+                    last,
+                    paths: dirs.resolve(&text, &self.cx.home),
+                    text,
+                });
+            }
+        }
+    }
+
+    /// Checks the whole command. One answer allows all of it, so every broken rule is collected: the worst one is the
+    /// block, and it carries the others.
+    fn whole(mut self, src: &str) -> Check {
+        if let Err(blocked) = self.command(src, 0, false) {
+            self.found.push(blocked);
+        }
+        let mut found = self.found;
+        found.sort_by_key(|blocked| rules::severity(blocked.rule));
+        let mut found = found.into_iter();
+        let Some(mut worst) = found.next() else { return Ok(()) };
+        for other in found {
+            if other.rule != worst.rule && worst.also.iter().all(|b| b.rule != other.rule) {
+                worst.also.push(other);
+            }
+        }
+        Err(worst)
+    }
+
+    /// Checks a command line that runs in a process of its own: a `cd` in it ends with it.
+    fn child(&mut self, src: &str, depth: usize, literal: bool) -> Check {
+        let before = self.dirs.clone();
+        let checked = self.command(src, depth, literal);
+        self.dirs = before;
+        checked
+    }
+
     /// Checks a command line. `literal`: this line is a quoted string of interpreter code (see [`Shell::interpreter`]).
+    /// A broken rule is collected and the rest is checked too; `Err` is a line that cannot be checked at all.
     fn command(&mut self, src: &str, depth: usize, literal: bool) -> Check {
         when(depth > MAX_DEPTH, "shell.too-deep")?;
         let parsed = split::parse(src).ok_or("shell.unparsed")?;
         let vars = secret::assignments(&parsed);
+        let certain = fs::certain(&parsed);
         let line = Line {
             vars: &vars,
+            certain: &certain,
             literal,
             seen: self.seen,
         };
-        for pipe in &parsed.pipelines {
+        // The folder at each open parenthesis: a `cd` inside it ends there.
+        let mut outside: Vec<(usize, Dirs)> = Vec::new();
+        for (pipe, place) in parsed.pipelines.iter().zip(&parsed.places) {
+            let shared = outside
+                .iter()
+                .zip(&place.groups)
+                .take_while(|((id, _), group)| id == *group);
+            let shared = shared.count();
+            if let Some((_, before)) = outside.drain(shared..).next() {
+                self.dirs = before;
+            }
+            outside.extend(place.groups[shared..].iter().map(|&group| (group, self.dirs.clone())));
+            if !place.after_success {
+                self.dirs.may_have_stayed();
+            }
+            let before = (pipe.len() > 1).then(|| self.dirs.clone());
             let cmds: Vec<Option<Cmd<'_>>> = pipe.iter().map(|s| Cmd::of(&s.words)).collect();
             for (i, stage) in pipe.iter().enumerate() {
                 self.stage(stage, cmds[i], cmds.get(i + 1).copied().flatten(), (i, depth), &line)?;
             }
+            // Each stage of a pipe is a process of its own.
+            if let Some(before) = before {
+                self.dirs = before;
+            }
+        }
+        if let Some((_, before)) = outside.into_iter().next() {
+            self.dirs = before;
         }
         let stages = parsed.pipelines.iter().flatten();
         let shell_in = stages.filter_map(|s| Cmd::of(&s.words)).any(|c| reads_stdin(&c));
         let bodies = if shell_in { &parsed.heredocs[..] } else { &[] };
-        bodies.iter().try_for_each(|b| self.command(b, depth + 1, false))
+        bodies
+            .iter()
+            .chain(&parsed.heredoc_subs)
+            .try_for_each(|b| self.child(b, depth + 1, false))
+    }
+
+    /// Keeps a broken rule and goes on; a text that cannot be checked ends the walk.
+    fn note(&mut self, checked: Check) -> Check {
+        match checked {
+            Err(blocked) if rule_class(blocked.rule) != RuleClass::Refuse => {
+                self.found.push(blocked);
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Checks one stage and its substitutions; `next` reads its output. `at`: (index in the pipeline, depth);
@@ -315,44 +588,95 @@ impl Shell<'_> {
         at: (usize, usize),
         line: &Line<'_>,
     ) -> Check {
-        when(stage.outputs.iter().any(|t| fs::is_device(t)), "redirect.block-device")?;
+        let device = when(stage.outputs.iter().any(|t| fs::is_device(t)), "redirect.block-device");
+        self.note(device)?;
+        // The folder the stage itself runs in: a `cd` moves the ones after it, `env -C DIR` this one only.
+        let dirs = match cmd.and_then(|cmd| cmd.dir) {
+            Some(dir) => self.dirs.moved(&secret::expand(dir, line.certain), &self.cx.home),
+            None => self.dirs.clone(),
+        };
+        self.name_words(stage, cmd.as_ref(), line, &dirs);
+        let bases = dirs.bases(&self.cx.cwd);
         if let Some(cmd) = &cmd {
             when(at.0 > 0 && reads_stdin(cmd), "shell.pipe-to-shell")?;
-            self.run(cmd, at.1)?;
+            let ran = self.run(cmd, at.1, line);
+            self.note(ran)?;
             kill::pipe(cmd, next.as_ref(), self.typed)?;
+            if reads_stdin(cmd) {
+                stage.strings.iter().try_for_each(|s| self.child(s, at.1 + 1, false))?;
+            }
         }
-        secret::stage(stage, cmd.as_ref(), next.as_ref(), (&self.cx.cwd, &self.cx.home), line)?;
+        for base in &bases {
+            let read = secret::stage(stage, cmd.as_ref(), next.as_ref(), (base, &self.cx.home), line);
+            self.note(read)?;
+        }
         stage
             .subs
             .iter()
-            .try_for_each(|sub| self.command(sub, at.1 + 1, line.literal))
+            .try_for_each(|sub| self.child(sub, at.1 + 1, line.literal))
     }
 
     /// Checks one simple command and the commands it runs.
-    fn run(&mut self, cmd: &Cmd<'_>, depth: usize) -> Check {
+    fn run(&mut self, cmd: &Cmd<'_>, depth: usize, line: &Line<'_>) -> Check {
         when(self.cx.child && suite::unfiltered(cmd), "test.unfiltered-suite")?;
+        if let Some(dir) = cmd.dir {
+            // `env -C DIR` moves this command only, and does not run it when it cannot.
+            let before = self.dirs.clone();
+            self.dirs = before.moved(&secret::expand(dir, line.certain), &self.cx.home);
+            let checked = self.run(&Cmd { dir: None, ..*cmd }, depth, line);
+            self.dirs = before;
+            return checked;
+        }
+        if let Some(script) = cmd.script {
+            return self.child(script, depth + 1, false);
+        }
         if let Some(script) = shell_script(cmd).filter(|_| SHELLS.contains(&cmd.head)) {
             // A script handed to a shell is a command line again, whatever it was quoted in.
-            return self.command(script, depth + 1, false);
+            return self.child(script, depth + 1, false);
         }
         if is_interpreter(cmd.head) {
             for code in cmd.args {
-                secret::built_path(code, &self.cx.cwd, &self.cx.home, self.seen)?;
+                self.built_paths(code)?;
                 self.interpreter(code, depth)?;
             }
             return Ok(());
         }
         match cmd.head {
-            "cd" => self.moved = true,
-            "eval" => return self.command(&cmd.args.join(" "), depth + 1, false),
+            "cd" | "pushd" | "popd" => self
+                .dirs
+                .change(cmd, &self.cx.home, |dir| secret::expand(dir, line.certain)),
+            // Read by this shell, with its variables.
+            "eval" => {
+                let script = secret::expand(&cmd.args.join(" "), line.certain);
+                return self.command(&script, depth + 1, false);
+            }
+            "trap" => {
+                // `trap SCRIPT SIGNAL...`; `trap - EXIT`, `trap '' INT` and `trap -p` hold no script.
+                let script = cmd.args.first().filter(|a| cmd.args.len() > 1 && !a.starts_with('-'));
+                return script.map_or(Ok(()), |script| {
+                    self.child(&secret::expand(script, line.certain), depth + 1, false)
+                });
+            }
             "git" => git::check(cmd.args)?,
             "pkill" | "killall" => kill::check(cmd, self.typed)?,
             "xargs" | "parallel" | "find" => {
                 for child in fs::children(cmd)? {
-                    self.run(&child, depth + 1)?;
+                    self.run(&child, depth + 1, line)?;
+                }
+                if let Some(script) = fs::parallel_script(cmd) {
+                    return self.child(&script, depth + 1, false);
                 }
             }
-            _ => fs::check(cmd, self)?,
+            _ => fs::check(cmd, self, line.certain)?,
+        }
+        Ok(())
+    }
+
+    /// Checks the paths interpreter code builds from parts, in each folder it may run in.
+    fn built_paths(&mut self, code: &str) -> Check {
+        for base in self.dirs.bases(&self.cx.cwd) {
+            let built = secret::built_path(code, &base, &self.cx.home, self.seen);
+            self.note(built)?;
         }
         Ok(())
     }
@@ -368,7 +692,7 @@ impl Shell<'_> {
             let Some(len) = end else { return Ok(()) };
             let before = &code[..code.len() - rest.len() + start];
             let literal = !runs_command(before);
-            match self.command(&rest[start + 1..start + 1 + len], depth + 1, literal) {
+            match self.child(&rest[start + 1..start + 1 + len], depth + 1, literal) {
                 Err(blocked) if blocked.rule != "shell.unparsed" => return Err(blocked),
                 _ => rest = &rest[start + 2 + len..],
             }

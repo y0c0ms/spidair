@@ -7,7 +7,7 @@ use std::process::Command as StdCommand;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
-use spidair_subagents::prune::{Report, prune};
+use spidair_subagents::prune::{Report, prune, prune_at_depth};
 use spidair_subagents::worktree::create;
 
 fn run(dir: &Path, args: &[&str]) -> String {
@@ -292,4 +292,90 @@ async fn dead_pid_lock_on_unmerged_worktree_is_unlocked_then_kept() {
     assert_eq!(report.kept[0].reason, "1 commit(s) not in main");
     let list = run(&repo, &["worktree", "list", "--porcelain"]);
     assert!(!list.contains("locked"), "the stale lock is cleared: {list}");
+}
+
+#[tokio::test]
+async fn only_a_top_level_process_prunes_at_startup() {
+    let (_tmp, repo) = repo();
+    let (info, wt) = create(&repo, "run-t").await.unwrap();
+    end_run(&repo, &info.path);
+    commit_in(&wt, "t.txt");
+    run(&repo, &["merge", "--ff-only", "-q", "subagent/run-t"]);
+    prune_at_depth(&repo, 1, 7);
+    assert!(info.path.is_dir(), "a child prunes nothing");
+    prune_at_depth(&repo, 0, 7);
+    assert!(!info.path.exists(), "the merged worktree is removed");
+}
+
+/// Somebody's own worktree on a `subagent/` branch is not one the engine made: those are in a folder of the run's id.
+#[tokio::test]
+async fn a_subagent_branch_in_a_folder_of_another_name_is_left_alone() {
+    let (tmp, repo) = repo();
+    let other = tmp.path().join("mine");
+    run(
+        &repo,
+        &["worktree", "add", "-q", "-b", "subagent/run-o", other.to_str().unwrap()],
+    );
+    assert_eq!(prune(&repo, 7, days(30)), Report::default());
+    assert!(other.is_dir());
+}
+
+/// The folder lost its `.git` file: git calls the worktree prunable, and what is still in the folder is kept.
+#[tokio::test]
+async fn a_worktree_git_calls_prunable_is_kept() {
+    let (_tmp, repo) = repo();
+    let (info, _wt) = create(&repo, "run-g").await.unwrap();
+    end_run(&repo, &info.path);
+    std::fs::remove_file(info.path.join(".git")).unwrap();
+    let report = prune(&repo, 7, days(30));
+    assert_eq!(report.removed, Vec::new(), "{report:?}");
+    assert_eq!(report.kept[0].reason, "folder missing (git worktree prune)");
+    assert!(info.path.join("f.txt").is_file());
+}
+
+/// The folder is gone and a dead run's lock is still there: git does not call a locked worktree prunable.
+#[tokio::test]
+async fn a_missing_worktree_with_a_stale_lock_is_reported_as_missing() {
+    let (_tmp, repo) = repo();
+    let (info, _wt) = create(&repo, "run-n").await.unwrap();
+    end_run(&repo, &info.path);
+    let reason = format!("spidair run run-n pid {}", dead_pid());
+    run(
+        &repo,
+        &["worktree", "lock", "--reason", &reason, info.path.to_str().unwrap()],
+    );
+    std::fs::remove_dir_all(&info.path).unwrap();
+    let report = prune(&repo, 7, days(30));
+    assert_eq!(report.removed, Vec::new(), "{report:?}");
+    assert_eq!(report.kept[0].reason, "folder missing (git worktree prune)");
+}
+
+#[tokio::test]
+async fn a_worktree_whose_base_branch_was_deleted_is_judged_against_the_main_checkout() {
+    let (_tmp, repo) = repo();
+    run(&repo, &["checkout", "-q", "-b", "topic"]);
+    let (info, _wt) = create(&repo, "run-b").await.unwrap();
+    end_run(&repo, &info.path);
+    run(&repo, &["checkout", "-q", "main"]);
+    run(&repo, &["branch", "-q", "-D", "topic"]);
+    let report = prune(&repo, 7, days(30));
+    assert_eq!(report.removed.len(), 1, "{report:?}");
+    assert!(
+        report.removed[0]
+            .reason
+            .starts_with("clean, nothing outside main, idle "),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_worktree_is_kept_for_all_of_its_retain_days() {
+    let (_tmp, repo) = repo();
+    let (info, _wt) = create(&repo, "run-w").await.unwrap();
+    end_run(&repo, &info.path);
+    let report = prune(&repo, 7, days(6));
+    assert_eq!(report.removed, Vec::new(), "{report:?}");
+    assert_eq!(report.kept[0].reason, "not merged into main; younger than 7 day(s)");
+    let report = prune(&repo, 7, days(8));
+    assert_eq!(report.removed.len(), 1, "{report:?}");
 }

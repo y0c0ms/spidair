@@ -9,6 +9,7 @@ use crate::panel::files::bars::{Act, Target, within};
 impl FilesView {
     /// A left press at column `x`, row `y` of the body: the button or the list row under it.
     pub(super) fn click(&mut self, x: u16, y: u16) -> bool {
+        self.already_pinned = false;
         let slots = self.slots;
         if y == slots.roots.y {
             return self.click_roots(x);
@@ -29,12 +30,12 @@ impl FilesView {
     }
 
     /// A press on the roots row: a root opens (the worktrees' button opens its menu), `…` opens the menu of the rest,
-    /// `+ pin` pins the folder shown.
+    /// `+ pin` pins the folder shown and `− unpin` unpins it.
     fn click_roots(&mut self, x: u16) -> bool {
         match self.bars.root_at(x) {
             Some(Target::Item(item)) => self.choose(item),
             Some(Target::Overflow) => self.open_menu(Menu::Overflow),
-            Some(Target::Pin) => self.pin_current(),
+            Some(Target::Pin) => self.press_pin(),
             None => false,
         }
     }
@@ -76,7 +77,7 @@ impl FilesView {
     /// A press on the act row: `↵ open` opens the selected row, `@ attach` attaches the selected file.
     fn click_act(&mut self, x: u16) -> bool {
         match self.bars.act_at(x) {
-            Some(Act::Open) => self.open(),
+            Some(Act::Open) => self.open() || self.open_pending,
             Some(Act::Attach) => self.attach(),
             None => false,
         }

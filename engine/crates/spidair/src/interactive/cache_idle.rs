@@ -70,8 +70,10 @@ pub(crate) fn step(i: &PromptFacts) -> Step {
     if i.away { Step::Log } else { Step::Ask }
 }
 
-/// The timestamp (Unix ms) and the context size of the last model response in `messages`: its usage total, or an
-/// estimate of the conversation when that response reported none. After a compaction only a response after it counts:
+/// When the cached prompt was last read (Unix ms) and its size, from the last answered request in `messages` (a failed one
+/// did not read the cache, so it did not keep it alive either): its usage total, or an estimate of the conversation when that
+/// response reported none. A later reply that was stopped or cut after its first content has no usage on some wires (chat
+/// completions report it at the end), but the provider had read the prompt: the time is that reply's. After a compaction only a response after it counts:
 /// the kept messages' usage is from before the compaction, and the compacted context has no warm cache, so there is
 /// nothing to lose (`None`, the size unknown until the next answer).
 pub(super) fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
@@ -79,9 +81,7 @@ pub(super) fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
         Message::CompactionSummary(s) => Some(s.timestamp),
         _ => None,
     });
-    let Some(Message::Assistant(a)) = messages.iter().rev().find(|m| matches!(m, Message::Assistant(_))) else {
-        return None;
-    };
+    let a = predicted_bust::last_answered(messages)?;
     if compacted_at.is_some_and(|t| a.timestamp <= t) {
         return None;
     }
@@ -91,7 +91,11 @@ pub(super) fn last_response(messages: &[Message]) -> Option<(u64, u64)> {
         let text = serde_json::to_string(messages).unwrap_or_default();
         u64::try_from(spidair_compact::estimate_tokens(&text)).unwrap_or(u64::MAX)
     };
-    Some((a.timestamp, tokens))
+    let read_at = messages.iter().rev().find_map(|m| match m {
+        Message::Assistant(reply) if !reply.content.is_empty() => Some(reply.timestamp),
+        _ => None,
+    });
+    Some((read_at.map_or(a.timestamp, |t| t.max(a.timestamp)), tokens))
 }
 
 fn now_ms() -> u64 {
@@ -105,7 +109,7 @@ fn now_ms() -> u64 {
 }
 
 /// Whether away mode is on: its status line is set (the away extension sets it while away, see `away`).
-fn away_on(controls: &Controls) -> bool {
+pub(super) fn away_on(controls: &Controls) -> bool {
     controls
         .ext
         .statuses
@@ -273,6 +277,33 @@ mod tests {
         assert_eq!(step(&asked), Step::Send);
         assert_eq!(step(&queued), Step::Send);
         assert_eq!(step(&disabled), Step::Send);
+    }
+
+    #[test]
+    fn a_reply_stopped_after_its_first_words_read_the_cache_and_one_that_never_began_did_not() {
+        use spidair_types::{AssistantMessage, ContentBlock, StopReason, Usage};
+        let reply = |timestamp, tokens, content: Vec<ContentBlock>, stop_reason| {
+            Message::Assistant(AssistantMessage {
+                timestamp,
+                content,
+                stop_reason,
+                usage: Usage {
+                    input: tokens,
+                    total_tokens: tokens,
+                    ..Usage::default()
+                },
+                ..AssistantMessage::default()
+            })
+        };
+        let words = || vec![ContentBlock::text("so far")];
+        let answered = reply(10, 50_000, words(), StopReason::Stop);
+        let stopped = reply(20, 0, words(), StopReason::Aborted);
+        let never_began = reply(30, 0, Vec::new(), StopReason::Aborted);
+        assert_eq!(
+            last_response(&[answered.clone(), stopped, never_began.clone()]),
+            Some((20, 50_000))
+        );
+        assert_eq!(last_response(&[answered, never_began]), Some((10, 50_000)));
     }
 
     #[test]

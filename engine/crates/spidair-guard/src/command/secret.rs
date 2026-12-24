@@ -76,7 +76,10 @@ fn secret_hit(word: &str, cwd: &Path, home: &Path, seen: &Seen) -> bool {
 
 /// The `read`, `grep` and `edit` tools on a secret path.
 pub(super) fn tool_path(path: &str, cx: &Context, seen: &Seen) -> Check {
-    when(secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
+    // The file as the tool will open it (`@~/x`, `file:///x%2Eenv`), and the text as a command would name it.
+    let opened = spidair_types::path::expand(path, &cx.home);
+    let hit = secret_hit(&opened.to_string_lossy(), &cx.cwd, &cx.home, seen);
+    when(hit || secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
 }
 
 /// Simple `NAME=value` assignments of one command line, so `F=~/x/cloudflare.env; cat $F` is caught.
@@ -100,7 +103,7 @@ pub(super) fn assignments(line: &split::Line) -> Vars {
 }
 
 /// `$NAME` and `${NAME}` replaced by the value of a simple assignment on the same command line.
-fn expand(word: &str, vars: &Vars) -> String {
+pub(super) fn expand(word: &str, vars: &Vars) -> String {
     if vars.is_empty() || !word.contains('$') {
         return word.to_owned();
     }
@@ -142,7 +145,7 @@ fn file_words(st: &Stage, cmd: Option<&Cmd<'_>>, pattern: Option<&str>, vars: &V
     let Some(cmd) = cmd else { return out };
     // The command word itself: `python -c` is checked as the command its quoted code names, and that word is a path
     // there (`.env`), not a program that runs.
-    if let Some(word) = super::locate(&st.words).and_then(|at| st.words.get(at)) {
+    if let Some(word) = super::locate(&st.words).and_then(|found| st.words.get(found.at)) {
         out.push(expand(word, vars));
     }
     let mut it = cmd.args.iter();

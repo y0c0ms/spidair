@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use spidair_guard::NamedPath;
+
 use crate::risk::{Risk, normalize};
 
 /// The rule id the question names.
@@ -40,45 +42,85 @@ impl AgentFiles {
     }
 }
 
+/// Commands that write what their last word names.
+const COPIERS: [&str; 4] = ["cp", "rsync", "install", "ln"];
+/// Commands that take away or replace a whole folder they name.
+const MOVERS: [&str; 5] = ["mv", "rm", "tar", "unzip", "shred"];
+
 /// Whether the call `risk` changes one of the agent's files, with `cwd` the session's working directory: an edit or write
 /// of one, or a shell command that is not read-only and names one.
 pub(crate) fn changes_file(files: &AgentFiles, cwd: &Path, risk: &Risk) -> bool {
     match risk {
-        Risk::Edit { path: Some(path) } => names_file(files, cwd, path, false),
+        Risk::Edit { path: Some(path) } => {
+            // The file as the tool opens it, and `$HOME`, which the tool does not know.
+            let home = files.home.clone().unwrap_or_default();
+            let opened = spidair_types::path::expand(path, &home);
+            files.holds(&cwd.join(opened)) || files.holds(&cwd.join(files.expand(path)))
+        }
         Risk::Bash {
             read_only: false,
             command,
         } => {
             let words =
                 shlex::split(command).unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
-            // After a `cd` a relative name is not known to be in cwd (see `names_file`).
-            let moved = words.iter().any(|w| w == "cd");
-            words.iter().any(|word| {
-                // A redirection's target is the word after its last `>`: `>>models.json` names `models.json`.
-                let target = word.rsplit('>').next().unwrap_or(word);
-                names_file(files, cwd, target, moved) || names_file(files, cwd, word, moved)
-            })
+            let home = files.home.clone().unwrap_or_default();
+            // A command the guard cannot read is refused by it.
+            let named = spidair_guard::named_paths(command, cwd, &home).unwrap_or_default();
+            words.iter().any(|word| files.is_in_text(word)) || named.iter().any(|path| files.hit_by(path))
         }
         Risk::Edit { path: None } | Risk::Read | Risk::Bash { read_only: true, .. } | Risk::Other => false,
     }
 }
 
-/// Whether `text` (a path, or a word of a command) names one of the agent's files: a direct child of the agent dir with a
-/// name in [`FILES`]; or a word that holds such a child's path (interpreter code, `python -c`); or a name in [`FILES`]
-/// whose directory is not known (a `$` or a backquote in the word, or a relative name after `cd`).
-fn names_file(files: &AgentFiles, cwd: &Path, text: &str, moved: bool) -> bool {
-    let text = files.expand(text);
-    let dir = files.dir.display().to_string();
-    if FILES.iter().any(|f| text.contains(&format!("{dir}/{f}"))) {
-        return true;
+impl AgentFiles {
+    /// Whether `text` holds the path of one of the files: interpreter code (`python -c`).
+    fn is_in_text(&self, text: &str) -> bool {
+        let text = self.expand(text);
+        let dir = self.dir.display().to_string();
+        FILES.iter().any(|f| text.contains(&format!("{dir}/{f}")))
     }
-    let base = text.rsplit('/').next().unwrap_or(&text);
-    let listed = FILES.contains(&base);
-    if text.contains(['$', '`']) || (moved && !Path::new(&text).is_absolute()) {
-        return listed;
+
+    /// Whether `path` is one of the files, also through a link.
+    fn holds(&self, path: &Path) -> bool {
+        let path = normalize(path);
+        let dir = normalize(&self.dir);
+        let named = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let listed = path.parent() == Some(dir.as_path()) && FILES.iter().any(|file| may_be(named, file));
+        listed || real(&path).is_some_and(|path| FILES.iter().any(|f| real(&dir.join(f)).as_ref() == Some(&path)))
     }
-    let full = normalize(&cwd.join(&text));
-    listed && full.parent() == Some(normalize(&files.dir).as_path())
+
+    /// Whether a command that is not read-only changes one of the files by the word `named`: it names the file, or the
+    /// folder in a place where the command writes or removes it. A name whose folder is known only at run time counts.
+    fn hit_by(&self, named: &NamedPath) -> bool {
+        if matches!(named.head.as_str(), "cd" | "pushd") {
+            return false;
+        }
+        if named.paths.is_empty() {
+            let base = named.text.rsplit('/').next().unwrap_or_default();
+            return FILES.contains(&base);
+        }
+        let head = named.head.as_str();
+        named.paths.iter().any(|path| {
+            let whole = path == &normalize(&self.dir);
+            let above = path.file_name().is_some() && self.dir.starts_with(path);
+            self.holds(path) || (whole && named.last && COPIERS.contains(&head)) || (above && MOVERS.contains(&head))
+        })
+    }
+}
+
+/// Whether the name `written`, which may hold a glob, can be `file`. A bracket is taken to match: when unsure, ask.
+fn may_be(written: &str, file: &str) -> bool {
+    let Some(at) = written.find(['*', '?', '[']) else {
+        return written == file;
+    };
+    let tail = written.rsplit(['*', '?', ']']).next().unwrap_or_default();
+    file.starts_with(&written[..at]) && file.ends_with(tail)
+}
+
+/// The file `path` leads to through links; for one that does not exist yet, through the links of its folder.
+fn real(path: &Path) -> Option<PathBuf> {
+    let through_folder = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    path.canonicalize().ok().or_else(through_folder)
 }
 
 /// The question's summary for a call that changes an agent file: the call (`base`), the rule, and that only the operator
@@ -136,6 +178,34 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_of_an_agent_file_is_a_change_in_every_spelling_the_tools_take() {
+        for path in [
+            "@~/.config/spidair/agent/models.json",
+            "file:///home/u/.config/spidair/agent/models%2Ejson",
+            "file://localhost/home/u/.config/spidair/agent/auth.json",
+        ] {
+            assert!(touches("write", &json!({"path": path}), "/w"), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_through_a_link_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::write(agent.join("models.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&agent, dir.path().join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(agent.join("models.json"), dir.path().join("file-link")).unwrap();
+        let files = AgentFiles::new(agent, None);
+        let touches = |path: &str| changes_file(&files, dir.path(), &classify("edit", &json!({"path": path})));
+        assert!(touches("dir-link/models.json"));
+        assert!(touches("dir-link/settings.json"), "a file that does not exist yet");
+        assert!(touches("file-link"));
+        assert!(!touches("dir-link/notes.txt"));
+    }
+
+    #[test]
     fn an_edit_elsewhere_or_of_another_file_is_not_a_change() {
         assert!(!touches("edit", &json!({"path": "src/main.rs"}), "/w"));
         assert!(!touches("write", &json!({"path": "notes.txt"}), "/w"));
@@ -166,6 +236,15 @@ mod tests {
             "cd /home/u/.config/spidair/agent && echo x >> settings.json",
             "cd /home/u/.config/spidair/agent && sed -i s/a/b/ models-store.json",
             "D=$HOME/.config/spidair/agent; echo x > $D/models.json",
+            "(cd ~/.config/spidair/agent && sed -i s/a/b/ models.json && true)",
+            "cd ~/.config/spidair/agent; echo x > models.json; ls",
+            "pushd ~/.config/spidair/agent && rm auth.json",
+            "cp /tmp/models.json ~/.config/spidair/agent/",
+            "sed -i s/a/b/ ~/.config/spidair/agent/mod*.json",
+            "dd if=/tmp/m of=~/.config/spidair/agent/models.json",
+            "sort -uo ~/.config/spidair/agent/models.json /tmp/m",
+            "mv ~/.config/spidair /tmp/old",
+            "env -C ~/.config/spidair/agent tee models.json",
         ] {
             assert!(touches("bash", &json!({"command": command}), "/w"), "{command}");
         }
@@ -179,6 +258,9 @@ mod tests {
             "sed -i s/a/b/ src/settings.json",
             "cp src/a.rs /tmp/a.rs",
             "cd /tmp && echo x > notes.txt",
+            "cd ~/.config/spidair/agent && touch notes.txt",
+            "cp -r ~/.config/spidair/agent /tmp/backup",
+            "cd ~/.config/spidair/agent && cd /w && echo x > models.json",
         ] {
             assert!(!touches("bash", &json!({"command": command}), "/w"), "{command}");
         }

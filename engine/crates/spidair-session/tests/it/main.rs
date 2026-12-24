@@ -4,6 +4,7 @@
 mod common;
 
 mod context_edit;
+mod image_resume;
 mod inbox;
 mod pi_compat;
 mod saver;

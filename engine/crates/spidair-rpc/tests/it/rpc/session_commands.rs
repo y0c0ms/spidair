@@ -141,6 +141,11 @@ async fn new_session_starts_empty_and_keeps_the_model_and_the_thinking_level() {
         "a new session has no name: {after}"
     );
     assert_eq!(rig.agent.messages().len(), 0);
+    assert_eq!(
+        rig.agent.config().session_id.as_deref(),
+        Some(NEW_SESSION),
+        "requests name the new session"
+    );
 }
 
 #[tokio::test]

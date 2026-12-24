@@ -53,6 +53,14 @@ Each item is a read or a call that spidair-ext cannot give today. The port takes
 5. **Bus** (`pi.events.on` for `spidair:ctx` and `spidair:cache-stats`). The host calls `on_bus(channel, data, cx)`.
 6. **Subscriptions**. `handles()` is true only inside herdr (`HERDR_ENV=1`, `HERDR_BIN_PATH`, `HERDR_PANE_ID`); the
    environment is read once in `PortedExt::new`.
+7. **Idle means the operator's turn** (`defer_idle`, `set_quiet`; not in the TypeScript). Herdr's `working` to `idle`
+   is what notifies the operator (herdr, the sesync bridge's Agent Hub and ntfy pushes), so a settled run alone is not
+   `idle`. The host (`ExtHost::watch_quiet`) says `quiet` after three calm looks 500 ms apart: no run, background job,
+   queued or running subagent run, usage-limit resume or `/loop` round. Until then the pane stays `working`; a dialog is
+   still `blocked`. While an approval, question or plan dialog of the agent's is open the host sends `ui_prompt_start`
+   (the pane says `blocked`: a background subagent's approval would otherwise leave it `working` and unnoticed). A restarted
+   engine reports no state until the first verdict, so a restart that continues the run
+   shows no `idle` in between. A background job that never ends (a dev server) keeps the pane `working` until it is cancelled.
 
 ## Behaviour notes
 

@@ -16,7 +16,7 @@ mod select;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 pub use approval::ApprovalDialog;
@@ -64,6 +64,11 @@ pub enum Dialog {
     Plan(PlanChoice),
 }
 
+/// What a question says while the typed keys still go to the prompt.
+const TYPING_HOLD: &str = "Still typing: the keys go to your prompt. Pause a second to answer.";
+/// [`TYPING_HOLD`] on a narrow screen.
+const TYPING_HOLD_SHORT: &str = "Typing to prompt; pause 1 s to answer";
+
 macro_rules! each {
     ($self:ident, $d:ident => $e:expr) => {
         match $self {
@@ -87,6 +92,35 @@ impl Dialog {
     /// Whether the prompt area is the editor while this dialog is in front (a plan's feedback box), not the dialog.
     pub fn uses_editor(&self) -> bool {
         matches!(self, Dialog::Plan(plan) if plan.uses_editor())
+    }
+
+    /// Writes [`TYPING_HOLD`] over the row of key hints of the dialog painted in `area`: those keys do not answer yet. A dialog
+    /// taller than its area has no such row on screen, and its last row is taken.
+    pub(crate) fn render_typing_hold(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        let below = match self {
+            Dialog::Ask(_) => 1,
+            _ => 2,
+        };
+        let below = if self.height(area.width) > area.height {
+            0
+        } else {
+            below
+        };
+        if area.height <= below {
+            return;
+        }
+        let row = Rect::new(area.x, area.bottom() - 1 - below, area.width, 1);
+        buf.set_style(row, Style::reset());
+        for x in row.left()..row.right() {
+            buf[(x, row.y)].set_symbol(" ");
+        }
+        let text = if usize::from(area.width) > TYPING_HOLD.len() {
+            TYPING_HOLD
+        } else {
+            TYPING_HOLD_SHORT
+        };
+        let line = Line::styled(text, theme.fg(Token::Warning));
+        buf.set_line(row.x + 1, row.y, &line, row.width.saturating_sub(1));
     }
 
     /// The answers of a finished [`Dialog::Ask`]; `None` for every other dialog and for an abandoned questionnaire.
@@ -156,8 +190,8 @@ impl Confirm {
 const CONFIRM_HINTS: &[(&str, &str)] = &[("y/n", "answer"), ("enter", "select"), ("esc", "cancel")];
 
 impl Component for Confirm {
-    fn height(&mut self, _width: u16) -> u16 {
-        self.chrome.height(2)
+    fn height(&mut self, width: u16) -> u16 {
+        self.chrome.height(2, width)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -216,6 +250,18 @@ struct Chrome {
     hints: &'static [(&'static str, &'static str)],
 }
 
+/// The lines of `text`, each wrapped to a dialog `width` columns wide.
+fn wrapped(text: &str, width: u16) -> impl Iterator<Item = String> {
+    let columns = usize::from(width.saturating_sub(2)).max(1);
+    let rows = text
+        .lines()
+        .flat_map(move |line| crate::markdown::wrap(&[Span::raw(line.to_owned())], columns));
+    rows.map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+}
+
+/// Most rows a wrapped title or description takes.
+const MAX_WRAPPED: usize = 14;
+
 impl Chrome {
     fn new(
         title: impl Into<String>,
@@ -229,29 +275,62 @@ impl Chrome {
         }
     }
 
-    fn description_rows(&self) -> u16 {
-        self.description
-            .as_deref()
-            .map_or(0, |d| u16::try_from(d.lines().count() + 1).unwrap_or(u16::MAX))
+    /// The rows of the description at `width`: its lines, wrapped, so that a reason is read to its end. A long one (a diff)
+    /// is not wrapped, which would push the choices off the screen: its lines are cut.
+    fn description_lines(&self, width: u16) -> Vec<String> {
+        let Some(text) = self.description.as_deref() else {
+            return Vec::new();
+        };
+        let wrapped: Vec<String> = wrapped(text, width).take(MAX_WRAPPED + 1).collect();
+        if wrapped.len() > MAX_WRAPPED {
+            return text.lines().map(str::to_owned).collect();
+        }
+        wrapped
+    }
+
+    fn description_rows(&self, width: u16) -> u16 {
+        match self.description_lines(width).len() {
+            0 => 0,
+            rows => u16::try_from(rows + 1).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// The rows of the title at `width`: a question is read to its end (the cost it names stands last).
+    fn title_lines(&self, width: u16) -> Vec<String> {
+        wrapped(&self.title, width).take(MAX_WRAPPED).collect()
     }
 
     /// Row of the first body line, relative to the dialog's top.
-    fn body_row(&self) -> u16 {
-        4 + self.description_rows()
+    fn body_row(&self, width: u16) -> u16 {
+        let title = u16::try_from(self.title_lines(width).len()).unwrap_or(u16::MAX);
+        title
+            .max(1)
+            .saturating_add(3)
+            .saturating_add(self.description_rows(width))
     }
 
     /// Height with `body` rows: rule, blank, title, (blank, description), gap, body, blank, hints, blank, rule.
-    fn height(&self, body: u16) -> u16 {
-        self.body_row().saturating_add(body).saturating_add(4)
+    fn height(&self, body: u16, width: u16) -> u16 {
+        self.body_row(width).saturating_add(body).saturating_add(4)
     }
 
     fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme, gap: Line<'static>, body: Vec<Line<'static>>) {
         let rule = Line::styled("─".repeat(usize::from(area.width)), theme.fg(Token::Border));
-        let title = Line::styled(self.title.clone(), theme.fg(Token::Accent).add_modifier(Modifier::BOLD));
-        let mut lines = vec![rule.clone(), Line::default(), title];
-        if let Some(d) = &self.description {
+        let style = theme.fg(Token::Accent).add_modifier(Modifier::BOLD);
+        let mut title: Vec<Line<'static>> = self
+            .title_lines(area.width)
+            .into_iter()
+            .map(|l| Line::styled(l, style))
+            .collect();
+        if title.is_empty() {
+            title.push(Line::default());
+        }
+        let mut lines = vec![rule.clone(), Line::default()];
+        lines.extend(title);
+        let description = self.description_lines(area.width);
+        if !description.is_empty() {
             lines.push(Line::default());
-            lines.extend(d.lines().map(|l| Line::styled(l.to_owned(), theme.fg(Token::Text))));
+            lines.extend(description.into_iter().map(|l| Line::styled(l, theme.fg(Token::Text))));
         }
         lines.push(gap);
         lines.extend(body);
@@ -275,6 +354,25 @@ impl Chrome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The question before a costly request was cut before the cost, at 130 columns too.
+    #[test]
+    fn a_long_question_is_read_to_its_end() {
+        let title = "The first request re-writes about 50000 tokens, about $0.31.";
+        let mut d = Confirm::new(title, "");
+        for width in [130, 30] {
+            let area = Rect::new(0, 0, width, d.height(width));
+            let mut buf = Buffer::empty(area);
+            d.render(area, &mut buf, &Theme::default());
+            let text: String = buf.content().iter().map(ratatui::buffer::Cell::symbol).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains(title) && text.contains("Yes") && text.contains("No"),
+                "{width}: {text}"
+            );
+        }
+    }
+
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {

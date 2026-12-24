@@ -546,10 +546,12 @@ impl JobsView {
     }
 
     /// Advances the view to `now`: true once a second has passed since the last refresh while a row runs, so the
-    /// elapsed times are drawn again. Never more often than once a second.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    /// elapsed times are drawn again. Never more often than once a second. Hidden (`shown` false), it asks for nothing:
+    /// the usage sampler stops (see [`UsageWatch::set_active`]) and the readings already taken are kept.
+    pub fn tick(&mut self, now: Instant, shown: bool) -> bool {
+        self.usage.set_active(shown);
         let read = self.usage.poll();
-        if self.running_count() == 0 {
+        if !shown || self.running_count() == 0 {
             return false;
         }
         let due = now.saturating_duration_since(self.refreshed) >= REFRESH;
@@ -559,10 +561,10 @@ impl JobsView {
         due || read
     }
 
-    /// When the view next changes by itself: the next refresh while a row runs; `None` while nothing runs.
+    /// When the view next changes by itself: the next refresh while a row runs and the tab is shown; `None` otherwise.
     #[must_use]
-    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        (self.running_count() > 0).then(|| (self.refreshed + REFRESH).max(now))
+    pub fn next_deadline(&self, now: Instant, shown: bool) -> Option<Instant> {
+        (shown && self.running_count() > 0).then(|| (self.refreshed + REFRESH).max(now))
     }
 
     /// The request for the app: the row's output in the edit pane, or a stop or reply that needs the operator's answer.
@@ -719,7 +721,11 @@ impl JobsView {
         } else {
             Style::new().fg(full)
         };
-        let mark_bar = if selected { "▌" } else { " " };
+        let mark_bar = if selected {
+            icons::glyphs(self.icons).edge_bar
+        } else {
+            " "
+        };
         let head = Line::from(vec![
             Span::styled(mark_bar, theme.fg(Token::Accent)),
             Span::styled(format!("{} ", icons::glyphs(self.icons).job_mark), mark_style),

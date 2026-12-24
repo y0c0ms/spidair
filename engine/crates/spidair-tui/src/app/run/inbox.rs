@@ -240,6 +240,8 @@ impl Inbox {
 fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
     // When the last read was a paste, so that the read after it can continue the paste (see `PASTE_CONTINUES_FOR`).
     let mut paste_ended: Option<Instant> = None;
+    // Whether that paste ended in the CR of a line end: its LF may be the first key of this read.
+    let mut cr_ended = false;
     loop {
         match gate.try_recv() {
             Ok(Gate::Park) => {
@@ -259,7 +261,7 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
                 return;
             }
         }
-        let (started, burst) = match read_burst(&mut Terminal) {
+        let (started, mut burst) = match read_burst(&mut Terminal) {
             Ok(read) => read,
             Err(e) => {
                 out.send(Msg::Input(e));
@@ -267,12 +269,18 @@ fn read_input(out: &Outbox, gate: &Receiver<Gate>, parked: &Sender<()>) {
             }
         };
         let after_paste = paste_ended.is_some_and(|ended| started.duration_since(ended) <= PASTE_CONTINUES_FOR);
+        if after_paste && cr_ended {
+            super::burst::drop_split_lf(&mut burst);
+        }
         let msgs = burst_msgs(&burst, after_paste);
         super::trace::line(|| format!("burst of {} events is {} messages", burst.len(), msgs.len()));
         paste_ended = msgs
             .iter()
             .any(|msg| matches!(msg, Msg::Term(event::Event::Paste(_))))
-            .then(Instant::now);
+            .then(Instant::now)
+            // A read with no key pressed in it (the other half of a line end, a release) leaves the paste as it was.
+            .or_else(|| paste_ended.filter(|_| after_paste && !super::burst::has_press(&burst)));
+        cr_ended = super::burst::ends_in_cr(&burst);
         for msg in msgs {
             if !out.send(msg) {
                 return;

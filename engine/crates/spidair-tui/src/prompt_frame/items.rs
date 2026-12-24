@@ -85,8 +85,11 @@ pub(super) fn model_item(input: &FrameInput, g: &Glyphs, name_max: Option<usize>
     )];
     if let Some(level) = &input.thinking {
         let i = LEVELS.iter().position(|l| l == level).unwrap_or(0);
-        segs.push(seg(" ", Token::Text, false));
-        segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
+        // A tier with no level glyph (unicode) prints the level's name alone.
+        if !g.thinking_level[i].is_empty() {
+            segs.push(seg(" ", Token::Text, false));
+            segs.push(seg(g.thinking_level[i], LEVEL_TOKENS[i], false));
+        }
         segs.push(seg(format!(" {level}"), Token::Dim, false));
     }
     item(0, segs)
@@ -159,6 +162,14 @@ fn wait_note_item(input: &FrameInput) -> Option<FrameItem> {
     Some(item(1, vec![seg(note, Token::Warning, false)]))
 }
 
+/// Whether `items` still hold the wait note of `input`.
+pub(super) fn shows_wait_note(items: &[FrameItem], input: &FrameInput) -> bool {
+    items
+        .iter()
+        .flat_map(|item| &item.segments)
+        .any(|segment| Some(segment.text.as_str()) == input.wait_note.as_deref())
+}
+
 pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>) -> Vec<FrameItem> {
     // The key owner leads the border and is never dropped (rank 0): the operator must see whose keys these are.
     let mut items: Vec<FrameItem> = input
@@ -167,6 +178,10 @@ pub(super) fn top_items(input: &FrameInput, g: &Glyphs, name_max: Option<usize>)
         .map(|owner| item(0, vec![seg(format!("keys: {owner}"), Token::Accent, true)]))
         .into_iter()
         .collect();
+    // Never dropped either: whoever looks away from the notice must still learn that the conversation is not kept.
+    if input.not_saved {
+        items.push(item(0, vec![seg("NOT SAVED", Token::Error, true)]));
+    }
     items.push(model_item(input, g, name_max));
     items.extend(state_items(input, g));
     items.extend(wait_note_item(input));

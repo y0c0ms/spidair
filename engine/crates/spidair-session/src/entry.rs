@@ -5,8 +5,8 @@
 //! [`Entry::Other`].
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use spidair_types::{Extra, Message, UserContent};
+use serde_json::{Value, json};
+use spidair_types::{ContentBlock, Extra, Message, UserContent, mend_surrogates};
 
 use crate::inbox::InboxItem;
 
@@ -317,6 +317,36 @@ pub struct ContextEditEntry {
     pub extra: Extra,
 }
 
+/// Replaces one block of the message of `target_id` with a note, because the provider refused it (`type: "repair"`). The
+/// context applies it on every build, after the context edits, so the request prefix is the same from then on. A repair
+/// is written only for a message entry or a custom message (one message each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairEntry {
+    /// Entry id.
+    pub id: String,
+    /// Parent entry id.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// ISO time.
+    #[serde(default)]
+    pub timestamp: String,
+    /// The entry whose message is repaired.
+    #[serde(default)]
+    pub target_id: String,
+    /// The block of the message's content; `None` for a tool result's whole output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<usize>,
+    /// The note that takes the block's place.
+    pub replacement: ContentBlock,
+    /// Why the provider refused the block.
+    #[serde(default)]
+    pub reason: String,
+    /// Unknown fields.
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
 /// An inbox item written as a snapshot (`type: "inbox"`): the latest snapshot of an item id is the item. Entries of
 /// older spidair versions read as [`Entry::Other`] and stay tree nodes (see [`InboxItem`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,6 +387,8 @@ pub enum Entry {
     CustomMessage(CustomMessageEntry),
     /// `context_edit`
     ContextEdit(ContextEditEntry),
+    /// `repair`
+    Repair(RepairEntry),
     /// `session_info`
     SessionInfo(SessionInfoEntry),
     /// `inbox`
@@ -366,7 +398,47 @@ pub enum Entry {
     Other(Value),
 }
 
+/// The fields that place an entry in the tree: what is left of one whose line does not read (see [`Entry::read`]).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Place {
+    #[serde(rename = "type", default)]
+    kind: String,
+    id: String,
+    parent_id: Option<String>,
+}
+
 impl Entry {
+    /// The entry with `parent` as its parent.
+    ///
+    /// # Errors
+    /// The entry does not go through JSON.
+    pub(crate) fn with_parent(&self, parent: Option<&str>) -> serde_json::Result<Self> {
+        let mut value = serde_json::to_value(self)?;
+        value["parentId"] = json!(parent);
+        serde_json::from_value(value)
+    }
+
+    /// Reads the line `bytes`, which the index took as an entry. The index skips over the fields it does not need, so it
+    /// takes lines that the full parser refuses. One of them must not keep the session from opening: half a surrogate
+    /// pair in its text is replaced (see [`mend_surrogates`]), and a line that still does not read (nesting past the
+    /// parser's limit, a number out of range) is an [`Entry::Other`] with its place in the tree and nothing else.
+    ///
+    /// # Errors
+    /// The line is not an entry: it has no id, or it is not JSON.
+    pub(crate) fn read(bytes: &[u8]) -> serde_json::Result<Self> {
+        if let Ok(entry) = serde_json::from_slice(bytes) {
+            return Ok(entry);
+        }
+        if let Ok(entry) = serde_json::from_slice(&mend_surrogates(bytes)) {
+            return Ok(entry);
+        }
+        let place: Place = serde_json::from_slice(bytes)?;
+        Ok(Self::Other(
+            json!({"type": place.kind, "id": place.id, "parentId": place.parent_id}),
+        ))
+    }
+
     /// The entry id (empty for an unknown entry without one).
     pub fn id(&self) -> &str {
         match self {
@@ -378,6 +450,7 @@ impl Entry {
             Self::Custom(e) => &e.id,
             Self::CustomMessage(e) => &e.id,
             Self::ContextEdit(e) => &e.id,
+            Self::Repair(e) => &e.id,
             Self::SessionInfo(e) => &e.id,
             Self::Inbox(e) => &e.id,
             Self::Other(v) => v.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -395,6 +468,7 @@ impl Entry {
             Self::Custom(e) => e.parent_id.as_deref(),
             Self::CustomMessage(e) => e.parent_id.as_deref(),
             Self::ContextEdit(e) => e.parent_id.as_deref(),
+            Self::Repair(e) => e.parent_id.as_deref(),
             Self::SessionInfo(e) => e.parent_id.as_deref(),
             Self::Inbox(e) => e.parent_id.as_deref(),
             Self::Other(v) => v.get("parentId").and_then(Value::as_str),
@@ -412,6 +486,7 @@ impl Entry {
             Self::Custom(_) => "custom",
             Self::CustomMessage(_) => "custom_message",
             Self::ContextEdit(_) => "context_edit",
+            Self::Repair(_) => "repair",
             Self::SessionInfo(_) => "session_info",
             Self::Inbox(_) => "inbox",
             Self::Other(v) => v.get("type").and_then(Value::as_str).unwrap_or(""),

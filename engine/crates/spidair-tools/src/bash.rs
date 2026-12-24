@@ -393,7 +393,9 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Spawns the command and collects its merged output until it ends (Pi's `waitForChildProcess`).
+    /// Spawns the command and collects its merged output until it ends (Pi's `waitForChildProcess`). After a time limit or a
+    /// cancel, what is left in the pipes is read for [`EXIT_STDIO_GRACE`] at most: a process that left the group (`setsid`)
+    /// survives the kill, and its output would hold the call for as long as it writes.
     async fn go(
         &mut self,
         shell: &Path,
@@ -422,7 +424,7 @@ impl<'a> Run<'a> {
                 chunk = rx.recv(), if pipes_open => match chunk {
                     Some(chunk) => {
                         self.append(&chunk);
-                        if exit.is_some() {
+                        if exit.is_some() && killed.is_none() {
                             idle = Some(Instant::now() + EXIT_STDIO_GRACE);
                         }
                     }
@@ -443,10 +445,12 @@ impl<'a> Run<'a> {
                     });
                     killed = Some(End::TimedOut(shell_exit));
                     guard.kill();
+                    idle = exit.map(|_| Instant::now() + EXIT_STDIO_GRACE);
                 }
                 () = cancel.cancelled(), if killed.is_none() => {
                     killed = Some(End::Aborted);
                     guard.kill();
+                    idle = exit.map(|_| Instant::now() + EXIT_STDIO_GRACE);
                 }
                 () = sleep_until(self.emit_at.unwrap_or(started)), if self.emit_at.is_some() => self.emit(),
             }

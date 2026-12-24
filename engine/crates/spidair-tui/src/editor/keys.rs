@@ -137,24 +137,26 @@ impl Editor {
             return;
         }
         self.push_undo();
-        let before = slice_or_empty(self.line(), ..cur.col);
-        if let Some(i) = self.pastes.iter().position(|p| before.ends_with(&p.marker)) {
-            let paste = self.pastes.remove(i);
-            self.edit(
-                Pos {
-                    col: cur.col - paste.marker.len(),
-                    ..cur
-                },
-                cur,
-                "",
-            );
-        } else {
-            self.edit(self.before(cur), cur, "");
-        }
+        let from = match self.marker_ending(slice_or_empty(self.line(), ..cur.col)) {
+            Some(marker) => Pos {
+                col: cur.col - marker.len(),
+                ..cur
+            },
+            None => self.before(cur),
+        };
+        self.edit(from, cur, "");
     }
 
+    /// Deletes the grapheme after the cursor, or a whole marker.
     fn delete(&mut self) {
-        let next = self.after(self.cursor);
+        let cur = self.cursor;
+        let next = match self.marker_starting(slice_or_empty(self.line(), cur.col..)) {
+            Some(marker) => Pos {
+                col: cur.col + marker.len(),
+                ..cur
+            },
+            None => self.after(cur),
+        };
         if next != self.cursor {
             self.push_undo();
             self.edit(self.cursor, next, "");
@@ -192,7 +194,7 @@ impl Editor {
     fn undo_step(&mut self) {
         if let Some(s) = self.undo.pop() {
             self.browsing = None;
-            self.restore(s);
+            self.restore(&s);
         }
     }
 
@@ -239,7 +241,7 @@ impl Editor {
             (Some((i, _)), true) if i + 1 < self.history.len() => i + 1,
             (Some((0, _)), false) => {
                 if let Some((_, draft)) = self.browsing.take() {
-                    self.restore(draft);
+                    self.restore(&draft);
                 }
                 return;
             }

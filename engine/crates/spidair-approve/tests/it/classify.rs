@@ -64,6 +64,30 @@ fn git_write_flags_without_a_branch_name() {
     }
 }
 
+/// Each of these wrote, or ran another program, in a shell.
+#[test]
+fn commands_that_write_by_a_less_known_spelling() {
+    for cmd in [
+        "sort -ro out in",
+        "sort -uo out in",
+        "sort --outp=out in",
+        "sort --o=out in",
+        "cat in | uniq - out",
+        "file -Cm magic",
+        "git branch --set-upstream-to=other",
+        "git branch --unset-upstream",
+        "rg --hyperlink-format=default --hostname-bin=./h.sh --color=always a a",
+        "sort {-o,out} in",
+        "sort $'-ofile' in",
+        "sort ${X:--ofile} in",
+        "find v -name victim -{print,delete}",
+        "find v $'-delete'",
+        "find v ${X:--delete}",
+    ] {
+        assert!(!is_read_only(cmd), "should be mutating: {cmd}");
+    }
+}
+
 #[test]
 fn mutating_commands() {
     for cmd in [

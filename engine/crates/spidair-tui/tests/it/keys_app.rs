@@ -13,7 +13,7 @@ use spidair_tui::commands::{CommandData, ModelInfo};
 use spidair_tui::footer::FooterData;
 use spidair_tui::keys::Keymap;
 use spidair_tui::source::demo_script;
-use spidair_types::AgentEvent;
+use spidair_types::{AgentEvent, ThinkingLevel};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -298,4 +298,88 @@ fn hotkeys_lists_every_binding_in_a_read_only_list() {
         "choosing a row sends nothing"
     );
     assert_eq!(app.dialogs(), 0);
+}
+
+/// The thinking level the prompt frame shows.
+#[expect(clippy::expect_used, reason = "test helpers: a failure should fail the test loudly")]
+fn shown_level(app: &mut App) -> String {
+    let text = screen(app, 100, 30);
+    let row = text
+        .lines()
+        .find(|l| l.contains("claude-demo"))
+        .expect("the frame's model");
+    let after = row.split("claude-demo ").nth(1).expect("the level follows the model");
+    after
+        .split_whitespace()
+        .find_map(|word| word.parse::<ThinkingLevel>().ok())
+        .expect("a level")
+        .as_str()
+        .to_owned()
+}
+
+/// Issue #87: the frame shows the next level on the key press, before the host has answered, and the host has the last
+/// word (it refuses the change, or asks first).
+#[test]
+fn shift_tab_shows_the_level_at_once_and_the_host_corrects_it() {
+    let (mut app, now) = demo_app();
+    let footer = |level: &str| {
+        UiRequest::SetFooterData(Box::new(FooterData {
+            cwd: "~/src/spidair".into(),
+            model: Some("claude-demo".into()),
+            thinking_level: Some(level.into()),
+            ..FooterData::default()
+        }))
+    };
+    let data = |level: &str| {
+        UiRequest::SetCommandData(Box::new(CommandData {
+            thinking: Some(level.into()),
+            thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+            ..CommandData::default()
+        }))
+    };
+    app.handle_ui(footer("low"), now);
+    app.handle_ui(data("low"), now);
+    assert_eq!(shown_level(&mut app), "low");
+    // Two presses with no answer in between: each moves on from what is shown.
+    for level in [ThinkingLevel::Medium, ThinkingLevel::High] {
+        assert_eq!(
+            press(&mut app, KeyCode::BackTab, SHIFT, now),
+            Some(AppCommand::SetThinking(level))
+        );
+        assert_eq!(shown_level(&mut app), level.as_str(), "no host answer needed");
+    }
+    app.handle_ui(footer("low"), now);
+    app.handle_ui(data("low"), now);
+    assert_eq!(shown_level(&mut app), "low", "refused: the level in force is back");
+    assert_eq!(
+        press(&mut app, KeyCode::BackTab, SHIFT, now),
+        Some(AppCommand::SetThinking(ThinkingLevel::Medium)),
+        "the next press goes on from the level in force"
+    );
+}
+
+/// Super+C or Super+V that the terminal passes on (kitty's keyboard protocol) is a chord, not the letter: it used to type
+/// `c` and `v` into the prompt.
+#[test]
+fn a_super_chord_types_nothing() {
+    for modifier in [KeyModifiers::SUPER, KeyModifiers::HYPER, KeyModifiers::META] {
+        let mut app = App::new(Theme::default());
+        let now = Instant::now();
+        type_text(&mut app, "ab", now);
+        assert_eq!(press(&mut app, KeyCode::Char('c'), modifier, now), None);
+        assert_eq!(press(&mut app, KeyCode::Char('V'), modifier | SHIFT, now), None);
+        assert_eq!(app.editor_mut().text(), "ab", "{modifier:?}");
+    }
+}
+
+/// A Super chord the user bound in `keybindings.json` still runs its action.
+#[test]
+fn a_bound_super_chord_runs_its_action() {
+    let mut app = App::new(Theme::default());
+    app.set_keybindings(
+        Keymap::from_json(r#"{"app.editor.external": "super+g"}"#),
+        Instant::now(),
+    );
+    let sent = press(&mut app, KeyCode::Char('g'), KeyModifiers::SUPER, Instant::now());
+    assert_eq!(sent, Some(AppCommand::ExternalEditor));
 }

@@ -13,7 +13,13 @@ pub(super) fn check(args: &[String]) -> Check {
     }
     let Some(sub) = args.get(i) else { return Ok(()) };
     let rest = &args[i + 1..];
-    let (flags, pos) = super::Cmd { head: sub, args: rest }.split_opts();
+    let (flags, pos) = super::Cmd {
+        head: sub,
+        args: rest,
+        dir: None,
+        script: None,
+    }
+    .split_opts();
     let dd = rest.iter().position(|a| a == "--");
     let before_dd = dd.map(|k| rest[..k].iter().filter(|a| !a.starts_with('-')).count());
     let o = Opts { flags, pos, before_dd };
