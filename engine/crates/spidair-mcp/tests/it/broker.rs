@@ -220,6 +220,13 @@ mod socket {
         panic!("{} remote calls still in flight", broker.active_calls());
     }
 
+    /// Waits until a remote call is in flight.
+    async fn wait_active(broker: &BrokerHandle) {
+        while broker.active_calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[expect(clippy::expect_used, reason = "test helper: a failed bind should fail the test")]
     async fn bind_at(socket: &Path, cfg: &McpConfig, cache: &Path, allow: Allow) -> BrokerHandle {
         bind(socket, bundles_at(cfg, cache), allow).await.expect("bound")
@@ -483,5 +490,97 @@ mod socket {
         c.send(r#"{"op": "cancel", "target": 999}"#).await;
         c.send(r#"{"id": 6, "op": "list"}"#).await;
         assert_eq!(c.recv().await["id"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_blank_line_is_not_a_request() {
+        let f = fixture();
+        let socket = endpoint_in(f.dir.path());
+        let _broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let mut c = raw(&socket).await;
+        c.send("").await;
+        c.send("  ").await;
+        c.send(r#"{"id": 1, "op": "list"}"#).await;
+        let first = c.recv().await;
+        assert_eq!((&first["id"], &first["ok"]), (&json!(1), &json!(true)), "{first}");
+    }
+
+    /// Two calls with one id could not be told apart, by their replies or by a cancel.
+    #[tokio::test]
+    async fn the_id_of_a_running_call_cannot_be_used_again() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        let socket = endpoint_in(f.dir.path());
+        let broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let mut c = raw(&socket).await;
+        c.send(r#"{"id": 7, "op": "call", "server": "fake", "tool": "slow", "args": {"ms": 60000}}"#)
+            .await;
+        c.send(r#"{"id": 7, "op": "call", "server": "fake", "tool": "echo", "args": {"text": "x"}}"#)
+            .await;
+        let refused = c.recv().await;
+        assert_eq!(refused["id"], 7);
+        assert_eq!(refused["error"], "call id is already in use", "{refused}");
+        assert_eq!(broker.active_calls(), 1, "the first call goes on");
+        c.send(r#"{"op": "cancel", "target": 7}"#).await;
+        wait_idle(&broker).await;
+    }
+
+    /// Something else listens on the path: it is neither a broker nor left behind by one, so it is not removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_of_another_kind_is_not_replaced() {
+        let f = fixture();
+        let socket = endpoint_in(&f.dir.path().join("private"));
+        std::fs::create_dir(socket.parent().expect("dir")).expect("mkdir");
+        let _other = std::os::unix::net::UnixDatagram::bind(&socket).expect("a datagram socket");
+        let taken = bind(&socket, bundles_at(&f.cfg, &f.cache), Allow::All).await;
+        assert!(taken.is_err());
+        assert!(socket.exists(), "the other socket is still there");
+    }
+
+    #[tokio::test]
+    async fn a_child_sees_the_description_and_the_arguments_of_a_tool() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        let socket = endpoint_in(f.dir.path());
+        let _broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let tools = broker_tools(&socket).await.expect("child");
+        let echo = find(&tools, "mcp__fake__echo").definition();
+        assert_eq!(echo.description, "Echo the text back");
+        assert_eq!(echo.parameters["required"], json!(["text"]));
+    }
+
+    #[tokio::test]
+    async fn calls_at_the_same_time_each_get_their_own_answer() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        let socket = endpoint_in(f.dir.path());
+        let _broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let tools = broker_tools(&socket).await.expect("child");
+        let slow = find(&tools, "mcp__fake__slow").execute("c1".into(), json!({"ms": 200}), ToolContext::default());
+        let echo = find(&tools, "mcp__fake__echo").execute("c2".into(), json!({"text": "hi"}), ToolContext::default());
+        let (slow, echo) = tokio::join!(slow, echo);
+        assert_eq!(text_of(slow.expect("slow")), "slept 200");
+        assert_eq!(text_of(echo.expect("echo")), "hi");
+    }
+
+    /// A child session that ends takes its connection with it, and the broker then aborts what it still ran for it.
+    #[tokio::test]
+    async fn a_client_that_goes_away_ends_its_calls() {
+        let f = fixture();
+        populate(&f.cfg, &f.cache, &[&f.marker]).await;
+        let socket = endpoint_in(f.dir.path());
+        let broker = bind_at(&socket, &f.cfg, &f.cache, Allow::All).await;
+        let tools = broker_tools(&socket).await.expect("child");
+        // The server is up after this, so the next call starts at once.
+        let echo = find(&tools, "mcp__fake__echo").execute("c1".into(), json!({"text": "up"}), ToolContext::default());
+        echo.await.expect("engine ok");
+        let call = find(&tools, "mcp__fake__slow").execute("c2".into(), json!({"ms": 60000}), ToolContext::default());
+        tokio::select! {
+            ended = call => panic!("the call ended: {ended:?}"),
+            () = wait_active(&broker) => {}
+        }
+        drop(tools);
+        wait_idle(&broker).await;
     }
 }

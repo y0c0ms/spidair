@@ -173,6 +173,28 @@ fn a_reply_that_does_not_look_again_is_found_by_exploration() {
     race::find(|| two_replies(reply_on_old_knowledge));
 }
 
+/// Both replies are given a slot at the same moment: the one that comes second finds the run working and steers it.
+#[test]
+fn two_replies_given_a_slot_at_once_prompt_the_child_once() {
+    race::explore(|| async {
+        let rig = Rig::new(2);
+        let id = rig.launch(ASK);
+        rig.segment(&id).await;
+        let held = [rig.runner.budget.slot().await, rig.runner.budget.slot().await];
+        let replies = [rig.reply(&id, HANG), rig.reply(&id, HANG)];
+        race::quiet().await;
+        drop(held);
+        for reply in replies {
+            reply.await.expect("a reply").expect("the reply is taken");
+        }
+        race::quiet().await;
+        let child = children_of(&id).pop().expect("a child");
+        assert_eq!(child.told("prompt").len(), 2, "the task, and one of the replies");
+        assert_eq!(child.told("steer").len(), 1, "the other reply");
+        rig.quit(2).await;
+    });
+}
+
 /// Two replies to a run that has finished, with one slot: the first revives it, and the second must not wait for the slot
 /// that the revived run holds.
 #[test]

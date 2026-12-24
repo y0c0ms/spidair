@@ -2,6 +2,7 @@
 //! `isCompacting` while a compaction runs. The host's `Compaction` is a fake here (the real one writes the session).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction};
@@ -230,4 +231,45 @@ async fn a_second_compact_is_refused_and_an_abort_starts_nothing() {
     assert_eq!(response_to(&mut rig, "a1").await["success"], true);
     assert!(rig.agent.is_idle(), "no run after the abort");
     assert_eq!(mock.requests().len(), 0);
+}
+
+/// A compaction that takes a while and cannot be stopped, as the write of its entry; `saved` once it is through.
+struct Saves(Arc<AtomicBool>);
+
+impl Compaction for Saves {
+    fn threshold(&self, _model: &Model) -> Option<u64> {
+        None
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], _cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        Box::pin(async move {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            self.0.store(true, Ordering::SeqCst);
+            Ok(CompactOutcome {
+                messages: messages.to_vec(),
+                summary: "s".into(),
+                tokens_before: 1,
+                first_kept_entry_id: None,
+            })
+        })
+    }
+}
+
+/// The process exits when `serve` returns: a client that goes away right after `compact` still finds the entry in the session.
+#[tokio::test]
+async fn a_compaction_asked_for_before_the_client_goes_away_is_saved_before_the_end() {
+    let saved = Arc::new(AtomicBool::new(false));
+    let mut rig = rig_with(Some(Arc::new(Saves(Arc::clone(&saved)))));
+    // The answer to `get_state` finds no reader, so the output ends before the compaction does.
+    rig.client
+        .send("{\"id\":\"s1\",\"type\":\"get_state\"}\n{\"id\":\"c1\",\"type\":\"compact\"}")
+        .await;
+    drop(rig.client);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), rig.serve)
+        .await
+        .expect("serve ends");
+    assert!(matches!(ended, Ok(Err(_))), "the output is broken: {ended:?}");
+    assert!(saved.load(Ordering::SeqCst), "the compaction was cut off");
 }

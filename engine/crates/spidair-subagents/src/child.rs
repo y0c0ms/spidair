@@ -1742,4 +1742,72 @@ pub(crate) mod tests {
         let error = child.prompt("more").await.unwrap_err();
         assert_eq!(error.to_string(), "child: stdin is closed");
     }
+
+    /// The error ends the reply, so no result of the job will go on with it.
+    #[test]
+    fn a_reply_that_failed_ends_the_run_although_a_job_runs() {
+        for (stop, is_error) in [("error", true), ("aborted", false)] {
+            let (got, _) = events(&[
+                json!({"type": "job_started", "jobId": "job-1"}),
+                json!({"type": "agent_end", "messages": [assistant("cut", stop, 0)]}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ]);
+            assert_eq!(got, [idle("cut", is_error)], "{stop}");
+        }
+    }
+
+    /// The job's result starts the next reply, which may think for longer than the wait for its start.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_job_is_over_when_the_next_reply_starts() {
+        let (mut r, _rx) = reader();
+        for line in [
+            json!({"type": "job_started", "jobId": "job-1"}),
+            json!({"type": "agent_end", "messages": [assistant("I wait.", "stop", 0)]}),
+            json!({"type": "agent_settled", "aborted": false}),
+            json!({"type": "job_finished", "jobId": "job-1"}),
+            json!({"type": "agent_start"}),
+        ] {
+            r.handle(&line);
+        }
+        let until = r.held.as_ref().map(|held| held.until);
+        let given_up = tokio::time::timeout(Duration::from_hours(1), give_up(until)).await;
+        assert!(given_up.is_err(), "the old report ended a working run");
+    }
+
+    /// Only the supervisor's words answer a question, not the result of the tool that asked it.
+    #[test]
+    fn a_tool_result_does_not_answer_the_question_of_a_child() {
+        let (got, _) = events(&[
+            json!({"type": "job_started", "jobId": "job-1"}),
+            json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                   "args": {"reason": "need_decision", "message": "which?"}}),
+            json!({"type": "message_end", "message": {"role": "toolResult", "content": []}}),
+            json!({"type": "agent_end", "messages": [assistant("asked", "stop", 0)]}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ]);
+        assert!(got.contains(&ChildEvent::Question("which?".into())), "{got:?}");
+        assert!(!got.contains(&ChildEvent::Answered), "{got:?}");
+        assert_eq!(
+            last(&got),
+            &idle("asked", false),
+            "the question ends the turn, job or not"
+        );
+    }
+
+    #[test]
+    fn the_wait_of_a_child_for_a_usage_window_and_its_end_are_shown() {
+        // The next try is in the past, so the line holds no time.
+        let wait = json!({"reason": "usageLimit", "attempt": 1, "since": 1, "nextTry": 2, "window": "5-hour",
+                          "message": "limit reached"});
+        let ended = |resumed: bool| json!({"type": "request_wait_end", "resumed": resumed});
+        let (got, _) = events(&[json!({"type": "request_wait", "wait": wait}), ended(true)]);
+        assert_eq!(
+            got,
+            [
+                ChildEvent::Activity("waiting: 5-hour usage limit · trying again now".into()),
+                ChildEvent::Activity("the wait is over, going on".into()),
+            ]
+        );
+        assert_eq!(events(&[ended(false)]).0, [], "a cancelled wait goes on with nothing");
+    }
 }

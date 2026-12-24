@@ -304,3 +304,26 @@ fn registered_models_are_available_and_resolve_without_auth() {
     cfg.register_external("fake", vec![external_model("fake", &json!({"id": "only"})).unwrap()]);
     assert_eq!(cfg.models().iter().filter(|m| m.provider == "fake").count(), 1);
 }
+
+/// A provider that is slow to start answers when the config is in use already: its models are in the next read, usable
+/// without credentials, and a later answer replaces the one before.
+#[test]
+fn a_provider_that_answers_after_the_start_is_listed_at_the_next_read() {
+    let h = Home::new();
+    let mut cfg = Config::load(AgentDir::new(h.0.join("agent")), h.env()).unwrap();
+    cfg.register_external("early", vec![external_model("early", &json!({"id": "old"})).unwrap()]);
+    let cfg = cfg;
+    let listed = || -> Vec<String> {
+        let models = cfg.reread_models().unwrap();
+        models.iter().map(spidair_types::Model::full_id).collect()
+    };
+    assert_eq!(listed(), ["early/old"]);
+    assert!(!cfg.is_external("late"));
+
+    cfg.external_answered("late", vec![external_model("late", &json!({"id": "one"})).unwrap()]);
+    cfg.external_answered("early", vec![external_model("early", &json!({"id": "new"})).unwrap()]);
+    assert_eq!(listed(), ["early/new", "late/one"]);
+    assert!(cfg.is_external("late") && cfg.has_auth("late"));
+    cfg.external_answered("late", vec![external_model("late", &json!({"id": "two"})).unwrap()]);
+    assert_eq!(listed(), ["early/new", "late/two"]);
+}
