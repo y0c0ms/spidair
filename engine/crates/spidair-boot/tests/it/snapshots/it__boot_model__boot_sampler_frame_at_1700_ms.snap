@@ -1,0 +1,62 @@
+---
+source: crates/spidair-tui/tests/boot_model.rs
+expression: "grid(&f, 40, 60)"
+---
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                    |                   
+                   +++                  
+             l    #####    l            
+             l   #######   l            
+              l +#RRRRR#+ l             
+              l +##R#R##+ l             
+                +##R#R##+               
+               l+##R#R##+l              
+           l    l#######l    l          
+            l   ll#####ll   l           
+             l   l ### l   l            
+              lll l+#+l lll             
+                 l+###+l                
+                  +###+                 
+                ll+i#i+ll               
+               ll l+++l ll              
+          lllll  ll   ll  lllll         
+                ll     ll               
+                l       l               
+               l         l              
+                                        
+              l           l             
+                                        
+                                        
+                                        
+PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP
