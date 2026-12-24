@@ -1,0 +1,55 @@
+# Security scans of the repository, as a reusable workflow: ci.yml calls it on every pull request, push to main and ci/ branch, and
+# on the release run; nightly.yml calls it on the nightly schedule. The `required checks` job of ci.yml needs it, so a finding
+# blocks a merge and a release. Nothing here runs on a path filter: a workflow or secret change needs the scans too.
+#   zizmor: the workflows under .github, the default persona at low severity and above; a finding fails the job.
+#   gitleaks: the checkout as published (the tree), with the allowlist of engine/.gitleaks.toml. The full history was
+#   scanned once, by hand, on 2026-12-12 (docs/engine/changes/2026-12-12-release-gates.md): it is not scanned on every run,
+#   because a finding in an old commit would then fail every later run.
+# No secret and no token beyond the read of the checkout: a pull request from a fork runs this with none.
+name: security
+
+on:
+  workflow_call:
+
+# No token permissions by default: each job asks for `contents: read` only.
+permissions: {}
+
+jobs:
+  zizmor:
+    name: zizmor (workflows, default persona)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: zizmor 1.33.1 on .github/workflows (findings fail the job)
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only: zizmor's online audits look up action pins
+        run: pipx run zizmor==1.33.1 --min-severity low .github/workflows
+
+  gitleaks:
+    name: gitleaks (the published tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: gitleaks (the pinned release, sha256 checked)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -eu
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: gitleaks dir (findings fail the job)
+        run: |
+          "$RUNNER_TEMP/gitleaks" dir --config engine/.gitleaks.toml --redact --no-banner --exit-code 1 .

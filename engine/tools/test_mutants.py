@@ -1,0 +1,138 @@
+"""Tests for tools/mutants.py: the shard matrix, the exclusions' counts, the code Linux does not build, the summary of the
+shards and the comparison with the baselines (no cargo needed).
+Run: python3 -m unittest discover -s tools -p test_mutants.py
+"""
+import json
+import pathlib
+import tempfile
+import unittest
+
+import mutants as m
+
+
+def outcome(name, result, package="spidair-types"):
+    return {"scenario": {"Mutant": {"name": name, "package": package, "file": name.split(":")[0]}}, "summary": result}
+
+
+def shard(root, name, outcomes, status="complete"):
+    directory = pathlib.Path(root) / name
+    (directory / "mutants.out").mkdir(parents=True)
+    (directory / "mutants.out" / "outcomes.json").write_text(json.dumps({"outcomes": [{"scenario": "Baseline", "summary": "Success"}, *outcomes]}))
+    (directory / "status.txt").write_text(status + "\n")
+
+
+class Plan(unittest.TestCase):
+    def test_a_crate_gets_enough_shards_and_an_empty_one_gets_none(self):
+        include, rows = m.matrix_of({"a": 401, "b": 0}, 200)
+        self.assertEqual(include, [{"crate": "a", "shard": k, "shards": 3} for k in range(3)])
+        self.assertEqual(rows, ["| a | 401 | 3 | about 134 |", "| b | 0 | 0 | - |"])
+
+    def test_a_crate_with_a_file_scope_is_mutated_only_there(self):
+        baselines = {"spidair-tui": {"files": ["crates/spidair-tui/src/text.rs"]}, "spidair-types": {}}
+        self.assertEqual(m.selection("spidair-tui", baselines), ["-p", "spidair-tui", "--file", "crates/spidair-tui/src/text.rs"])
+        self.assertEqual(m.selection("spidair-types", baselines, None, "a\n\nb"), ["-p", "spidair-types", "--re", "a", "--re", "b"])
+
+    def test_a_changed_lines_run_covers_every_crate_not_only_those_with_a_baseline(self):
+        args = m.selection(m.CHANGED_LABEL, {"spidair-types": {}}, "/tmp/changed.diff")
+        self.assertIn("--workspace", args)
+        self.assertNotIn("-p", args)
+        self.assertEqual(args[-2:], ["--in-diff", "/tmp/changed.diff"])
+
+
+class Exclusions(unittest.TestCase):
+    CONFIG = "exclude_re = [\n    # why\n    'a\\.rs:.*in f$',  # 2\n    'b\\.rs:12:3: .*',\n    'gone\\.rs',  # 1\n]\nother = [\n  'x',  # 1\n]\n"
+
+    def test_an_exclusion_that_hides_another_number_than_it_says_is_reported(self):
+        entries = m.exclusions(self.CONFIG)
+        self.assertEqual(entries, [(r"a\.rs:.*in f$", 2), (r"b\.rs:12:3: .*", None), (r"gone\.rs", 1)])
+        problems = m.stale_exclusions(entries, ["a.rs:1:1: x in f", "a.rs:2:1: y in f", "a.rs:3:1: y in g", "b.rs:12:3: z"])
+        self.assertEqual(problems, [r"`b\.rs:12:3: .*` does not say how many mutants it hides (it hides 1)", r"`gone\.rs` hides 0 mutants, not 1"])
+
+    def test_every_exclusion_of_the_engine_says_how_many_mutants_it_hides(self):
+        text = m.CONFIG.read_text()
+        entries = m.exclusions(text)
+        self.assertEqual(len(entries), sum(1 for line in text.splitlines() if line.strip().startswith("'")))
+        self.assertEqual([p for p, count in entries if not count], [])
+
+
+class UnbuiltCode(unittest.TestCase):
+    def lines(self, source):
+        return sorted(m.unbuilt_lines(source)[0])
+
+    def test_a_windows_function_is_left_out_and_its_unix_twin_is_not(self):
+        source = '#[cfg(unix)]\nfn f() {\n    1\n}\n\n#[cfg(windows)]\nfn f() {\n    let s = "}";\n    2\n}\nfn g() {}\n'
+        self.assertEqual(self.lines(source), [6, 7, 8, 9, 10])
+
+    def test_a_windows_statement_ends_at_its_semicolon(self):
+        self.assertEqual(self.lines("fn f() {\n    #[cfg(windows)]\n    call(a, {\n        b\n    });\n    other();\n}\n"), [2, 3, 4, 5])
+
+    def test_a_branch_on_cfg_windows_is_left_out_but_not_its_else(self):
+        self.assertEqual(self.lines("if cfg!(windows) {\n    a\n} else {\n    b\n}\n"), [1, 2, 3])
+
+    def test_a_predicate_that_can_hold_on_linux_keeps_its_code(self):
+        for predicate in ("unix", "not(windows)", 'feature = "gemini"', 'not(feature = "gemini")', 'any(windows, target_os = "linux")'):
+            self.assertTrue(m.holds_on_linux(predicate), predicate)
+        for predicate in ("windows", "not(unix)", 'target_os = "macos"', 'all(windows, feature = "x")', 'any(windows, target_os = "macos")'):
+            self.assertFalse(m.holds_on_linux(predicate), predicate)
+
+    def test_a_module_file_declared_for_windows_is_left_out_whole(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = pathlib.Path(root) / "crates/x/src"
+            (src / "win").mkdir(parents=True)
+            (src / "lib.rs").write_text("#[cfg(windows)]\nmod win;\nmod all;\n")
+            for name in ("win.rs", "win/deep.rs", "all.rs"):
+                (src / name).write_text("fn f() {}\n")
+            names = [f"crates/x/src/{n}:1:1: replace f with ()" for n in ("win.rs", "win/deep.rs", "all.rs")]
+            self.assertEqual(m.split_unbuilt(names, pathlib.Path(root)), ([names[2]], names[:2]))
+
+
+class Shards(unittest.TestCase):
+    PLANNED = [{"crate": "spidair-types", "shard": k, "shards": 2} for k in range(2)]
+
+    def test_a_shard_is_complete_only_when_every_mutant_has_an_outcome(self):
+        done = {"total_mutants": 3, "caught": 1, "missed": 1, "unviable": 1}
+        self.assertEqual(m.status_of(done, "success"), "complete")
+        self.assertTrue(m.status_of({**done, "caught": 0}, "success").startswith("partial: 2 of 3"))
+        self.assertTrue(m.status_of({"total_mutants": 0}, "success").startswith("partial: no mutants were tested"))
+        self.assertTrue(m.status_of(None, "failure").startswith("partial"))
+
+    def test_a_lost_shard_is_planned_again_and_its_second_attempt_counts(self):
+        with tempfile.TemporaryDirectory() as root:
+            shard(root, "mutants-spidair-types-0-a1", [outcome("a.rs:1:1: x", "CaughtMutant")])
+            shard(root, "mutants-spidair-types-1-a1", [outcome("b.rs:1:1: y", "MissedMutant")], "partial: 1 of 9")
+            self.assertEqual(m.lost_shards(self.PLANNED, root), [self.PLANNED[1]])
+            _, scores, _ = m.summarize(self.PLANNED, root)
+            self.assertEqual(scores[0]["shards_incomplete"], ["1/2"])
+            shard(root, "mutants-spidair-types-1-a2", [outcome("b.rs:1:1: y", "CaughtMutant"), outcome("b.rs:2:1: z", "MissedMutant")])
+            _, scores, missed = m.summarize(self.PLANNED, root)
+            self.assertEqual((scores[0]["caught"], scores[0]["missed"], scores[0]["score"], scores[0]["shards_incomplete"]), (2, 1, 66.7, []))
+            self.assertEqual(missed, ["# spidair-types: b.rs (1 missed)", "  b.rs:2:1: z"])
+
+    def test_a_changed_lines_run_counts_each_mutant_for_its_own_crate(self):
+        with tempfile.TemporaryDirectory() as root:
+            shard(root, "mutants-changed-0-a1", [outcome("a.rs:1:1: x", "CaughtMutant"), outcome("c.rs:1:1: y", "MissedMutant", "spidair-guard")])
+            _, scores, _ = m.summarize([{"crate": m.CHANGED_LABEL, "shard": 0, "shards": 1}], root)
+            self.assertEqual([(s["crate"], s["score"]) for s in scores], [("spidair-guard", 0.0), ("spidair-types", 100.0)])
+
+
+class Compare(unittest.TestCase):
+    def verdict(self, now, base, incomplete=()):
+        scores = [{"crate": "c", "score": now, "missed": 4, "shards_incomplete": list(incomplete)}]
+        return m.verdicts(scores, {"c": {"score": base}} if base is not None else {})
+
+    def test_a_drop_below_the_baseline_fails_and_noise_does_not(self):
+        self.assertEqual(self.verdict(97.2, 98.9)[1], ["c: FAIL: dropped more than 0.5 points (baseline 98.9, now 97.2, 4 survivors)"])
+        self.assertEqual(self.verdict(98.4, 98.9)[1], [])
+        self.assertIn("raise the baseline", self.verdict(99.4, 98.9)[0][0])
+
+    def test_a_score_without_all_its_shards_fails(self):
+        self.assertEqual(len(self.verdict(99.0, 98.9, ["0/10"])[1]), 1)
+
+    def test_a_crate_without_a_baseline_says_what_to_store(self):
+        rows, failures = self.verdict(91.0, None)
+        self.assertEqual(failures, [])
+        self.assertIn("store 91.0 in .github/mutants-baseline/c.json", rows[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

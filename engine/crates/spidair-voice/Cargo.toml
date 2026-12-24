@@ -1,0 +1,26 @@
+[package]
+name = "spidair-voice"
+description = "Voice mode agent path: speech text pass, SPOKEN parser, acknowledgement, TTS request and check, playback generations, turn state (VM-30 to VM-44, VM-100 to VM-106)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The race tests of the question state run under loom (`cargo test -p spidair-voice --features loom --test loom_question`).
+loom = ["dep:loom"]
+
+[dependencies]
+serde.workspace = true
+# float_roundtrip: an event's f64 (the ERLE) decodes to the exact value it was encoded from.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+loom = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+shuttle.workspace = true
