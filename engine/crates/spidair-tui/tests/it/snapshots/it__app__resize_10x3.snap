@@ -1,0 +1,8 @@
+---
+source: crates/spidair-tui/tests/it/app.rs
+assertion_line: 148
+expression: "screen(&mut app, 10, 3)"
+---
+╭─ clau… ╮
+│        │
+╰─ @ 7s ─╯
