@@ -1,0 +1,11 @@
+---
+source: crates/spidair-tui/tests/it/transcript_markdown.rs
+expression: "md(\"above\\n\\n---\\n\\n<div>html</div>\\n\\nbelow\", 30)"
+---
+above
+
+──────────────────────────────
+
+<div>html</div>
+
+below
