@@ -192,7 +192,7 @@ impl Tool {
             let inner = usize::from(ctx.width.saturating_sub(2).max(1));
             let mut lines = plain_lines(&head, theme, width, ctx.tools_expanded);
             lines.extend(pad(
-                diff_view::lines(diff, inner, ctx.tools_expanded, theme),
+                diff_view::lines(diff, inner, ctx.tools_expanded, icons, theme),
                 Style::new(),
             ));
             return lines;

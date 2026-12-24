@@ -10,11 +10,20 @@ use crate::content::{ContentBlock, TextContent, ThinkingContent, ToolCall};
 use crate::message::AssistantMessage;
 use crate::model::Model;
 use crate::usage::{StopReason, Usage};
+use crate::wait::RequestWait;
 
 /// One event of a streaming model response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum AssistantEvent {
+    /// The request was refused and waits before it is sent again (see [`StreamRequest::longest_wait`]). Any other event
+    /// ends the wait. Sent again when the next try is refused too.
+    ///
+    /// [`StreamRequest::longest_wait`]: crate::StreamRequest::longest_wait
+    Waiting {
+        /// Why, and until when.
+        wait: RequestWait,
+    },
     /// The response started.
     Start,
     /// A text block starts at `content_index`.
@@ -196,7 +205,7 @@ impl AssistantAccumulator {
     /// Applies one event.
     pub fn apply(&mut self, event: &AssistantEvent) {
         match event {
-            AssistantEvent::Start => {}
+            AssistantEvent::Start | AssistantEvent::Waiting { .. } => {}
             AssistantEvent::TextStart { content_index } => self.put(*content_index, ContentBlock::text("")),
             AssistantEvent::TextDelta { content_index, delta } => {
                 if let Some(t) = self.text_mut(*content_index) {

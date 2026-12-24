@@ -1,17 +1,32 @@
 //! The folder a session runs in. A session records the folder it was started in (`cwd` in its header). Starting on a
 //! session of another folder (`-c`, `--session <file or id>`) moves the run into that folder before anything reads the
 //! folder: the working directory is the one every tool, the footer, the project's context files, the extensions and the
-//! child agents use. A recorded folder that does not exist keeps the run where it is, and the run says so once.
+//! child agents use. A recorded folder that does not exist, or does not answer (a share whose host is gone), keeps the run
+//! where it is, and the run says so once.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use spidair_session::{Entry, Session};
 use spidair_types::Result;
+use spidair_types::startup_steps::{waiting, within};
 
 use crate::args::Args;
 use crate::config::{AgentDir, Config, Env};
 use crate::session_lookup;
+
+/// How long the folder a session records may take to answer. A disk that has to spin up answers in time; a share whose host is
+/// gone takes tens of seconds to fail, or never does.
+const FOLDER_LIMIT: Duration = Duration::from_secs(10);
+
+/// Waits until the folder `dir` answers. For a folder the start cannot do without, so there is no limit: the loading screen and
+/// the log name it (`what`), and ctrl+c ends the start. What the answer is does not matter here: whoever uses the folder
+/// handles a missing one.
+pub(crate) fn wait_for(what: &str, dir: &Path) {
+    let _step = waiting(format!("{what} {}", dir.display()));
+    let _ = fs::metadata(dir);
+}
 
 /// Where a session recorded in one folder belongs, for a start in another.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,16 +37,37 @@ pub(crate) enum Folder {
     Enter(PathBuf),
     /// The recorded folder does not exist here (gone, or a path of another system): the run stays here.
     Gone(PathBuf),
+    /// The recorded folder has not answered within [`FOLDER_LIMIT`]: the run stays here.
+    Silent(PathBuf),
 }
 
 /// The folder a session that records `recorded` belongs to, for a run in `current`. The two are compared as the
 /// filesystem resolves them, so one folder spelled two ways (a Windows `C:\proj` and `\\?\C:\proj`, a symlink) is the
-/// same folder.
+/// same folder. The filesystem is asked on another thread, for [`FOLDER_LIMIT`] at most.
 pub(crate) fn folder_for(recorded: &str, current: &Path) -> Folder {
+    folder_within(FOLDER_LIMIT, recorded, current, folder_now)
+}
+
+fn folder_within(
+    limit: Duration,
+    recorded: &str,
+    current: &Path,
+    ask: impl FnOnce(PathBuf, &Path) -> Folder + Send + 'static,
+) -> Folder {
     if recorded.is_empty() {
         return Folder::Here;
     }
-    let path = PathBuf::from(recorded);
+    let (path, here) = (PathBuf::from(recorded), current.to_path_buf());
+    let what = format!("the session's folder {recorded}");
+    within(limit, what, {
+        let path = path.clone();
+        move || ask(path, &here)
+    })
+    .unwrap_or(Folder::Silent(path))
+}
+
+/// [`folder_for`] of the folder `path`, for as long as the filesystem takes.
+fn folder_now(path: PathBuf, current: &Path) -> Folder {
     let target = path
         .is_absolute()
         .then(|| fs::canonicalize(&path).ok())
@@ -50,10 +86,8 @@ pub(crate) fn folder_for(recorded: &str, current: &Path) -> Folder {
 /// Whether `session` was brought over from another tool: sesync marks the assistant messages it converts (see
 /// `IMPORTED_FROM`). Only the path is read: the messages the session would show.
 pub(crate) fn brought_over(session: &Session) -> bool {
-    session.path_entries().is_ok_and(|entries| {
-        entries.iter().any(|entry| {
-            matches!(entry, Entry::Message(m) if matches!(&m.message, spidair_types::Message::Assistant(a) if a.is_imported()))
-        })
+    session.path_reader().any(|entry| {
+        matches!(&entry, Entry::Message(m) if matches!(&m.message, spidair_types::Message::Assistant(a) if a.is_imported()))
     })
 }
 
@@ -78,6 +112,14 @@ pub(crate) fn gone_notice(folder: &Path) -> String {
     )
 }
 
+/// The line a run says when its session's folder does not answer.
+pub(crate) fn silent_notice(folder: &Path) -> String {
+    format!(
+        "The session opens in this folder: its own, {}, does not answer.",
+        folder.display()
+    )
+}
+
 /// Moves the run into the folder of the session the arguments open, when that session records another folder which exists,
 /// and names the session's file in `args` (absolute, so it is still found after the move; `-c` names it too). A recorded
 /// folder that does not exist leaves the run here, with the notice in `args.folder_notice`. A start with no session to
@@ -90,6 +132,10 @@ pub(crate) fn enter(args: &mut Args) -> Result<()> {
     }
     let current = std::env::current_dir()?;
     let config = Config::load(AgentDir::locate()?, Env::process())?;
+    let step = waiting(match &args.session {
+        Some(named) => format!("the session {}", named.display()),
+        None => "the last session of this folder".to_owned(),
+    });
     let Some(path) = session_path(args, &config, &current) else {
         return Ok(());
     };
@@ -97,12 +143,14 @@ pub(crate) fn enter(args: &mut Args) -> Result<()> {
     let Ok(recorded) = Session::recorded_cwd(&path) else {
         return Ok(());
     };
+    drop(step);
     args.resume = false;
     args.session = Some(std::path::absolute(&path)?);
     match folder_for(&recorded, &current) {
         Folder::Here => {}
         Folder::Enter(folder) => std::env::set_current_dir(folder)?,
         Folder::Gone(folder) => args.folder_notice = Some(gone_notice(&folder)),
+        Folder::Silent(folder) => args.folder_notice = Some(silent_notice(&folder)),
     }
     Ok(())
 }
@@ -161,6 +209,28 @@ mod tests {
             folder_for(&there.display().to_string(), &here),
             Folder::Enter(there.clone())
         );
+    }
+
+    #[test]
+    fn a_recorded_folder_that_does_not_answer_keeps_the_run_here() {
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        let share = Path::new("/mnt/share/project");
+        let asked = std::time::Instant::now();
+        let folder = folder_within(
+            Duration::from_millis(50),
+            "/mnt/share/project",
+            Path::new("/work"),
+            move |_, _| {
+                held.recv().ok();
+                Folder::Here
+            },
+        );
+        assert_eq!(folder, Folder::Silent(share.to_path_buf()));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "it did not wait for the share"
+        );
+        assert!(silent_notice(share).contains("/mnt/share/project, does not answer"));
     }
 
     #[test]

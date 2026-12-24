@@ -381,3 +381,120 @@ fn set_text_is_undoable() {
     ctrl(&mut e, 'z');
     assert_eq!(e.text(), "old");
 }
+
+/// A paste big enough to collapse into a marker: one line of `c`.
+fn big(c: &str) -> String {
+    c.repeat(20_001)
+}
+
+/// What Enter submits.
+fn submitted(e: &mut Editor) -> String {
+    press(e, KeyCode::Enter);
+    e.take_submit().unwrap_or_default()
+}
+
+/// A marker cut and yanked twice stands for its paste both times, also after one copy is deleted: deleting it used to drop
+/// the paste, and the other copy was sent as the words `[paste #1 20001 chars]`.
+#[test]
+fn a_marker_yanked_twice_keeps_its_paste_when_one_copy_is_deleted() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    ctrl(&mut e, 'y');
+    ctrl(&mut e, 'y');
+    assert_eq!(e.text(), "[paste #1 20001 chars][paste #1 20001 chars]");
+    press(&mut e, KeyCode::Backspace);
+    assert_eq!(e.text(), "[paste #1 20001 chars]");
+    assert_eq!(submitted(&mut e), big("y"));
+}
+
+/// A key press that deletes.
+type Delete = fn(&mut Editor);
+
+/// The word and character deletes take a marker whole, as Backspace does: a part of one is not a marker, so its paste was
+/// lost and the stump was sent.
+#[test]
+fn a_delete_next_to_a_marker_takes_all_of_it() {
+    let after: [(&str, Delete); 3] = [
+        ("ctrl+w", |e| {
+            ctrl(e, 'w');
+        }),
+        ("alt+backspace", |e| {
+            alt(e, KeyCode::Backspace);
+        }),
+        ("backspace", |e| {
+            press(e, KeyCode::Backspace);
+        }),
+    ];
+    for (name, delete) in after {
+        let mut e = editor("see ");
+        e.handle_paste(&big("y"));
+        delete(&mut e);
+        assert_eq!(e.text(), "see ", "{name} after a marker");
+    }
+    let before: [(&str, Delete); 2] = [
+        ("delete", |e| {
+            press(e, KeyCode::Delete);
+        }),
+        ("alt+d", |e| {
+            alt(e, KeyCode::Char('d'));
+        }),
+    ];
+    for (name, delete) in before {
+        let mut e = Editor::new();
+        e.handle_paste(&big("y"));
+        typed(&mut e, " end");
+        ctrl(&mut e, 'a');
+        delete(&mut e);
+        assert_eq!(e.text(), " end", "{name} before a marker");
+    }
+    let mut e = editor("see ");
+    e.insert_image("/tmp/a.png", None);
+    typed(&mut e, " ");
+    ctrl(&mut e, 'w');
+    assert_eq!(e.text(), "see ", "ctrl+w skips the space and takes the image marker");
+    ctrl(&mut e, 'y');
+    assert_eq!(
+        submitted(&mut e),
+        "see /tmp/a.png",
+        "the yanked marker is the image again"
+    );
+}
+
+/// Pasted text that holds the words of another paste's marker is sent as it was pasted.
+#[test]
+fn a_marker_inside_a_pasted_text_is_not_expanded() {
+    let mut e = Editor::new();
+    let first = format!("see [paste #2 20001 chars] {}", big("y"));
+    e.handle_paste(&first);
+    e.handle_paste(&big("z"));
+    assert_eq!(submitted(&mut e), format!("{first}{}", big("z")));
+}
+
+/// A marker cut from one prompt and yanked into a later one still stands for its paste, not for the later prompt's.
+#[test]
+fn a_marker_yanked_after_a_submit_is_its_own_paste() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    typed(&mut e, "other");
+    assert_eq!(submitted(&mut e), "other");
+    e.handle_paste(&big("z"));
+    ctrl(&mut e, 'a');
+    ctrl(&mut e, 'y');
+    assert_eq!(submitted(&mut e), format!("{}{}", big("y"), big("z")));
+}
+
+/// A cut marker is its paste again when the paste itself was undone in between.
+#[test]
+fn a_marker_yanked_after_undo_keeps_its_paste() {
+    let mut e = Editor::new();
+    e.handle_paste(&big("y"));
+    ctrl(&mut e, 'u');
+    ctrl(&mut e, 'z');
+    ctrl(&mut e, 'z');
+    assert_eq!(e.text(), "", "the cut and the paste are undone");
+    e.handle_paste(&big("z"));
+    ctrl(&mut e, 'y');
+    assert_eq!(submitted(&mut e), format!("{}{}", big("z"), big("y")));
+}

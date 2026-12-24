@@ -72,6 +72,8 @@ pub(crate) struct RpcHost {
     cache: Mutex<CacheOptions>,
     /// The run's budget, which the `budget` command sets (see `wiring::BudgetLink::set_parent_left`); `None` refuses it.
     budget: Option<BudgetLink>,
+    /// Told that a new session took the place of the old one (see `rpc_mode`).
+    switched: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl RpcHost {
@@ -87,6 +89,7 @@ impl RpcHost {
                 cwd,
                 skills::current_root(env).as_deref(),
                 prompt::is_headless(config.profile().as_deref()),
+                &Arc::new(spidair_skills::Control::open(config.dir().path())),
             ),
             brief_root: Mutex::new(brief.then(|| cwd.to_path_buf())),
             brief_cwd: brief.then(|| cwd.to_path_buf()),
@@ -97,6 +100,7 @@ impl RpcHost {
             reads: AtomicU64::new(0),
             cache: Mutex::new(CacheOptions::default()),
             budget: None,
+            switched: None,
         }
     }
 
@@ -128,6 +132,12 @@ impl RpcHost {
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheOptions) -> Self {
         self.cache = Mutex::new(cache);
+        self
+    }
+
+    /// The same host, calling `switched` once a new session is in place.
+    pub(crate) fn with_session_switched(mut self, switched: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.switched = Some(switched);
         self
     }
 
@@ -203,6 +213,9 @@ impl spidair_rpc::Host for RpcHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone_from(&self.brief_cwd);
+            if let Some(switched) = &self.switched {
+                switched();
+            }
             Ok(ServeInfo {
                 session_id: identity.id,
                 session_file: identity.file,

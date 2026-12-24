@@ -364,7 +364,7 @@ fn first_user_text(head: &str) -> Option<String> {
             continue;
         };
         if let Some(text) = user_text(&value) {
-            return Some(text);
+            return Some(spidair_types::without_voice_note(&text).to_owned());
         }
     }
     None

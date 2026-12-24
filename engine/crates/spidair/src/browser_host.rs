@@ -93,14 +93,11 @@ impl HostConfig {
     pub(crate) fn from_env(home: &Path) -> Self {
         let env = |key: &str| std::env::var_os(key);
         let exists = |path: &Path| path.exists();
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
         let found = browser_lookup::lookup(&Lookup {
             windows: cfg!(windows),
             env: &env,
             home,
-            path_dirs: &path_dirs,
+            path_dirs: spidair_types::path_dirs(),
             exists: &exists,
         });
         let agent = home.join(".config/spidair/agent/browser-agent");

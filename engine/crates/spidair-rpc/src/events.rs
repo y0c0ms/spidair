@@ -19,7 +19,8 @@ use spidair_types::AgentEvent;
 /// `partial` is dropped (the engine never sends it), `toolcall_start` gets `toolName` in place of `name`, and
 /// the `error` event's `message` becomes `error` (its `retryable` flag is dropped: Pi has none). In
 /// `tool_execution_update` and `tool_execution_end`, `isError` leaves the result and becomes a top-level field
-/// (Pi's `AgentToolResult` has none). `job_started` and `job_finished` are spidair extensions and pass through.
+/// (Pi's `AgentToolResult` has none). `job_started`, `job_finished`, `request_wait` and `request_wait_end` (a model
+/// request that waits for a usage window or a refusal) are spidair extensions and pass through.
 /// The server adds `agent_settled` and command responses; compaction and retry events are not produced. `queue_update`
 /// is the engine's `QueueUpdate` as it is (Pi's names and fields).
 pub fn map_event(event: &AgentEvent) -> Vec<Value> {

@@ -1,6 +1,6 @@
 // handlers.mjs: handler and factory bodies. pi.on subscriptions become handler methods, pi.registerCommand becomes a
 // command handler, the factory body feeds load(), and module-level statements feed the header (TODO).
-import { containsHandler, declaredNames, dotted, hasDefault, isFnNode, outermostBlocks, unwrapNode, exitsFactory } from "./ast.mjs";
+import { containsHandler, declaredNames, dotted, hasDefault, isFnNode, outermostBlocks, unwrapAwaitNode, unwrapNode, walk, exitsFactory } from "./ast.mjs";
 import { Scope, UNAVAILABLE, unavailable } from "./scope.mjs";
 import { mergeInto, statsOf } from "./stats.mjs";
 import { withUnusedGuards } from "./rust-text.mjs";
@@ -10,8 +10,8 @@ import { rsStr } from "../port-state.mjs";
 /** Installs the handler and factory translators into the analysis context C. Returns the functions. */
 export function installHandlers(C) {
   const { ts, sf, events, lineOf, stmtLines, written, handlers, commands, loadLines, moduleTodo, totals, tsEvents, unknownEvents, translated, count } = C;
-  const { resolve, propOf, statementCode, returnValue, todoStmt, translateBlock, translateStatement, categoryOf } = late(C, [
-    "resolve", "propOf", "statementCode", "returnValue", "todoStmt", "translateBlock", "translateStatement", "categoryOf",
+  const { resolve, propOf, statementCode, returnValue, todoStmt, headTodo, translateBlock, translateStatement, categoryOf, failClosed } = late(C, [
+    "resolve", "propOf", "statementCode", "returnValue", "todoStmt", "headTodo", "translateBlock", "translateStatement", "categoryOf", "failClosed",
   ]);
   const { declareState, isInlinedConst } = late(C, ["declareState", "isInlinedConst"]);
   const { declareHelpers, ensureHelper, paramRoleOf } = late(C, ["declareHelpers", "ensureHelper", "paramRoleOf"]);
@@ -61,24 +61,47 @@ export function installHandlers(C) {
       const r = translateBlock(fn.body.statements, new Scope(root), opts);
       return { lines: r.lines, stats: r.stats };
     }
-    // Expression body: one statement-level call (an effect) or one value (the answer).
+    // Expression body: the answer when it is a value, else one statement-level call (an effect, which answers nothing).
     const sc = new Scope(root);
-    if (ts.isCallExpression(fn.body)) {
-      const r = statementCode(fn.body, sc, opts);
-      if (!r) {
-        const t = todoStmt(fn.body, sc, undefined);
-        return { lines: [...t.lines, "Value::Null"], stats: t.stats };
-      }
+    const code = returnValue(fn.body, sc, event);
+    if (code !== null) return { lines: [code], stats: statsOf({ mapped: 1, returns: 1 }) };
+    const r = ts.isCallExpression(fn.body) ? statementCode(fn.body, sc, opts) : null;
+    // The answer of a call the port does not have (a dialog) may be the decision of a guard.
+    if (r && !(event === "tool_call" && r.detail)) {
       const stats = statsOf({ mapped: 1, effects: r.api ? { [r.api]: 1 } : {}, unsupported: r.detail ? { [r.detail]: 1 } : {} });
       return { lines: [r.code, "Value::Null"], stats };
     }
-    const code = returnValue(fn.body, sc, event);
-    if (code === null) {
-      const r = todoStmt(fn.body, sc, "return value not translatable");
-      return { lines: [...r.lines, "Value::Null"], stats: r.stats };
-    }
-    return { lines: [code], stats: statsOf({ mapped: 1, returns: 1 }) };
+    const t = todoStmt(fn.body, sc, ts.isCallExpression(fn.body) ? undefined : "return value not translatable");
+    if (event !== "tool_call") return { lines: [...t.lines, "Value::Null"], stats: t.stats };
+    const guard = failClosed(fn.body, sc, true);
+    return { lines: [...t.lines, ...guard.lines], stats: mergeInto(guard.stats, t.stats) };
   }
+
+  /** Registers one handler method of `event`, for the pi.on at `node`. */
+  const register = (event, node, body) => {
+    tsEvents.add(event);
+    handlers.push({
+      event,
+      fnName: `${event}_${handlers.filter((h) => h.event === event).length}`,
+      header: `index.ts:${lineOf(node)}: ${stmtLines(node)[0]}`,
+      bodyLines: withUnusedGuards(body.lines),
+    });
+    mergeInto(totals, body.stats);
+  };
+
+  /** A subscription to tool_call that stays TODO (anywhere below `node`) becomes a handler that blocks every call. */
+  const blockUnregistered = (node, scope) =>
+    walk(ts, node, (n) => {
+      if (!ts.isCallExpression(n) || !ts.isPropertyAccessExpression(n.expression) || n.expression.name.text !== "on") return;
+      if (n.arguments.length > 0 && resolve(n.arguments[0]) === "tool_call") register("tool_call", n, failClosed(n, scope, true));
+    });
+
+  /** The function a handler argument names: a function declared in a scope that is visible here. */
+  const namedHandler = (node, scope) => {
+    const n = node && unwrap(node);
+    const e = n && ts.isIdentifier(n) ? scope.get(n.text) : undefined;
+    return e?.kind === "helper" ? e.rec : undefined;
+  };
 
   /** pi.on(...) statements: a handler method per subscription. Anything else is untranslated. */
   const addHandler = (stmt, scope, moduleLevel) => {
@@ -86,20 +109,17 @@ export function installHandlers(C) {
     const evNode = call.arguments[0];
     const fn = call.arguments[1];
     const ev = evNode === undefined ? undefined : resolve(evNode);
-    if (typeof ev !== "string" || !events.has(ev) || call.arguments.length !== 2 || !isFn(fn)) {
+    const rec = namedHandler(fn, scope);
+    if (typeof ev !== "string" || !events.has(ev) || call.arguments.length !== 2 || !(isFn(fn) || rec)) {
       if (typeof ev === "string" && !events.has(ev)) unknownEvents.add(ev);
-      place(todoStmt(stmt, scope, "subscription not translatable"), moduleLevel);
+      placeTodo(stmt, todoStmt(stmt, scope, "subscription not translatable"), scope, moduleLevel);
       return;
     }
-    const body = buildHandler(unwrap(fn), ev, scope);
-    tsEvents.add(ev);
-    handlers.push({
-      event: ev,
-      fnName: `${ev}_${handlers.filter((h) => h.event === ev).length}`,
-      header: `index.ts:${lineOf(stmt)}: ${stmtLines(stmt)[0]}`,
-      bodyLines: withUnusedGuards(body.lines),
-    });
-    mergeInto(totals, body.stats);
+    if (rec) rec.asHandler = true;
+    const node = rec ? rec.node : unwrap(fn);
+    const body = buildHandler(node, ev, rec ? rec.declScope : scope);
+    register(ev, stmt, body);
+    if (body.stats.todoStatements > 0) blockUnregistered(node.body, scope);
     totals.mapped += 1; // the subscription itself
     translated.on++;
     for (const [api, n] of Object.entries(body.stats.effects)) count(api, n);
@@ -136,6 +156,12 @@ export function installHandlers(C) {
     if (moduleLevel) moduleTodo.push(...r.lines);
     else loadLines.push(...r.lines);
     mergeInto(totals, r.stats);
+  };
+
+  /** As `place`, for a statement whose text stays TODO: a guard subscribed in it blocks. */
+  const placeTodo = (stmt, r, scope, moduleLevel) => {
+    place(r, moduleLevel);
+    blockUnregistered(stmt, scope);
   };
 
   const isHandlerCall = (stmt) =>
@@ -190,8 +216,17 @@ export function installHandlers(C) {
       note(`// const ${stmt.declarationList.declarations[0].name.text}: module-level literal, inlined where used`);
       return true;
     }
-    if (ts.isFunctionDeclaration(stmt) && hasDefault(ts, stmt) && !containsHandler(ts, stmt)) {
-      note("// export default: the entry point. PortedExt is registered instead, so this is not ported");
+    // The entry point without a subscription. One that only calls the functions of this file that subscribe needs no port. Any
+    // other does something this does not see (an API parameter with another name than pi), and in a followed module a default
+    // export is an ordinary function: both stay TODO.
+    if (ts.isFunctionDeclaration(stmt) && hasDefault(ts, stmt) && !containsHandler(ts, stmt) && !C.moduleMode) {
+      const delegates = containsHandler(ts, sf) && stmt.body?.statements.every((s) => {
+        const e = (ts.isExpressionStatement(s) || ts.isReturnStatement(s)) && s.expression && unwrapAwaitNode(ts, s.expression);
+        return e && ts.isCallExpression(e) && ts.isIdentifier(e.expression);
+      });
+      if ((stmt.body?.statements.length ?? 0) > 0 && !delegates) {
+        placeTodo(stmt, todoStmt(stmt, scope, "default export with no pi.on, pi.registerCommand or pi.registerTool"), scope, moduleLevel);
+      } else note("// export default: the entry point. PortedExt is registered instead, so this is not ported");
       return true;
     }
     return false;
@@ -210,7 +245,7 @@ export function installHandlers(C) {
       if (stateStmts.has(stmt) || helperStmts.has(stmt)) continue;
       if (plainStatement(stmt, scope, moduleLevel)) continue;
       if (dead) {
-        place(todoStmt(stmt, scope, "after an untranslated return or exit (factory)", { cause: deadCause }), moduleLevel);
+        placeTodo(stmt, todoStmt(stmt, scope, "after an untranslated return or exit (factory)", { cause: deadCause }), scope, moduleLevel);
         continue;
       }
       if (isHandlerCall(stmt)) {
@@ -223,18 +258,25 @@ export function installHandlers(C) {
       if (!isRegistration && containsHandler(ts, stmt)) {
         const blocks = outermostBlocks(ts, stmt);
         if (blocks.length > 0) {
-          moduleTodo.push(`// wrapper ${stmtLines(stmt)[0]}: its handlers are translated below`);
+          if (blocks.every((block) => ts.isFunctionLike(block.parent))) {
+            moduleTodo.push(`// wrapper ${stmtLines(stmt)[0]}: its handlers are translated below`);
+          } else {
+            const r = headTodo(stmt, "condition or loop around a subscription (its handlers are registered without it)", scope);
+            moduleTodo.push(...r.lines);
+            mergeInto(totals, r.stats);
+          }
           for (const block of blocks) processBlock(block.statements, bindWrapperParams(block.parent, new Scope(scope)), false);
           continue;
         }
       }
       if (moduleLevel) {
-        place(todoStmt(stmt, scope, "module-level statement (not translated)"), true);
+        placeTodo(stmt, todoStmt(stmt, scope, "module-level statement (not translated)"), scope, true);
         continue;
       }
       const r = translateStatement(stmt, scope, { event: "load", ctxNames: new Set(), tail: false, factory: true });
       loadLines.push(...r.lines);
       mergeInto(totals, r.stats);
+      if (!isRegistration && r.stats.todoStatements > 0) blockUnregistered(stmt, scope);
       // A helper cannot exit the factory, so only a return or throw written in the factory body makes the rest dead.
       if (r.stats.todoStatements > 0 && exitsFactory(ts, stmt)) {
         dead = true;
@@ -242,7 +284,8 @@ export function installHandlers(C) {
       }
       if (r.done) dead = true;
     }
-    for (const rec of helperStmts.values()) ensureHelper(rec);
+    // A function that is only given to pi.on is its handler, not a helper too.
+    for (const rec of helperStmts.values()) if (!rec.asHandler) ensureHelper(rec);
   };
 
   return { processBlock, registerCommandStmt, plainStatement };

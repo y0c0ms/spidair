@@ -164,7 +164,7 @@ export function installEffects(C) {
     const root = name.split(".")[0];
     const bound = scope.get(root);
     if (root === "pi" && (!bound || bound.kind === "pi")) return piEffect(name.slice(3), call, scope);
-    if (ctxNames.has(root) && (!bound || bound.kind === "ctx")) return ctxEffect(name.slice(4), call, scope);
+    if (ctxNames.has(root) && (!bound || bound.kind === "ctx")) return ctxEffect(name.slice(root.length + 1), call, scope);
     return null;
   };
 

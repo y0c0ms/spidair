@@ -4,6 +4,8 @@
 //! into [`ChildEvent`]s, answers extension dialogs with "cancelled" (a child has no user to ask) and reports the exit.
 //! A writer task owns stdin, so no caller ever blocks on a child that does not read.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,10 +15,11 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 use spidair_budget::Limits;
 use spidair_proctree::ProcessTree;
-use spidair_types::ThinkingLevel;
+use spidair_types::{RequestWait, ThinkingLevel, ids};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::model::{AgentDef, ChildEvent, Error, PromptMode, Report, Result, RunNode};
 use crate::platform;
@@ -146,6 +149,10 @@ impl Child {
         cmd: ChildCommand,
         events_log: Option<PathBuf>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
+        #[cfg(test)]
+        if spidair_testkit::race::exploring() {
+            return Ok(pretend::child(&cmd));
+        }
         // A missing working directory fails the spawn with the OS error on the binary, which blames the wrong file.
         if !cmd.cwd.is_dir() {
             return Err(Error::Child(format!(
@@ -193,6 +200,9 @@ impl Child {
             log,
             tx,
             last: None,
+            jobs: BTreeSet::new(),
+            asked: false,
+            held: None,
         };
         tokio::spawn(reader.run(stdout, tail, exit.clone()));
         let child = Self {
@@ -250,12 +260,19 @@ impl Child {
 impl Child {
     /// Sends a prompt.
     pub async fn prompt(&self, text: &str) -> Result<()> {
-        self.send(&json!({"type": "prompt", "message": text}))
+        self.send(&prompt_command(text))
     }
 
     /// Sends a steering message for the running turn.
     pub async fn steer(&self, text: &str) -> Result<()> {
         self.send(&json!({"type": "steer", "message": text}))
+    }
+
+    /// Resumes a paused child: the run limits its allocation leaves now, then the prompt. Never waits, so the caller may
+    /// hold a lock over it.
+    pub(crate) fn resume(&self, left: &Limits, text: &str) -> Result<()> {
+        self.budget(left)?;
+        self.send(&prompt_command(text))
     }
 
     /// Aborts the running turn; the child stays alive.
@@ -268,16 +285,28 @@ impl Child {
         self.send(&json!({"type": "notice", "message": text}))
     }
 
-    /// Gives the child the run limits its allocation leaves for its current prompt; the child keeps at most its own.
-    pub async fn budget(&self, left: &Limits) -> Result<()> {
-        self.send(&json!({
-            "type": "budget",
-            "maxTurns": left.max_turns,
-            "maxTokens": left.max_tokens,
-            "maxCost": left.max_cost_usd,
-        }))
+    /// Gives the child the run limits its allocation leaves for its current prompt; the child keeps at most its own. Never
+    /// waits, as [`Child::resume`].
+    pub(crate) fn budget(&self, left: &Limits) -> Result<()> {
+        self.send(&budget_command(left))
     }
 }
+
+fn prompt_command(text: &str) -> Value {
+    json!({"type": "prompt", "message": text})
+}
+
+fn budget_command(left: &Limits) -> Value {
+    json!({
+        "type": "budget",
+        "maxTurns": left.max_turns,
+        "maxTokens": left.max_tokens,
+        "maxCost": left.max_cost_usd,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod pretend;
 
 /// `value` as one JSON line.
 fn line(value: &Value) -> String {
@@ -354,6 +383,14 @@ async fn exited(exit: &mut watch::Receiver<ExitState>, grace: Duration) -> bool 
         .is_ok()
 }
 
+/// Waits until `until`, or for ever without one.
+async fn give_up(until: Option<Instant>) {
+    match until {
+        Some(until) => tokio::time::sleep_until(until).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The exit code once the process has exited.
 async fn exit_code(exit: &mut watch::Receiver<ExitState>) -> Option<i32> {
     exit.wait_for(Option::is_some).await.ok().and_then(|s| (*s).flatten())
@@ -367,7 +404,26 @@ struct Reader {
     tx: mpsc::UnboundedSender<ChildEvent>,
     /// Last assistant message of the run's final `agent_end`, reported on `agent_settled`.
     last: Option<Value>,
+    /// The child's background jobs that have not ended.
+    jobs: BTreeSet<String>,
+    /// The child asked its supervisor something that is not answered yet.
+    asked: bool,
+    /// The child ended its reply while jobs run: their results start its next run, so this is not its report yet.
+    held: Option<Held>,
 }
+
+/// A settled child that waits for its jobs.
+struct Held {
+    last: Option<Value>,
+    /// When the wait is given up, unless the child says something before.
+    until: Instant,
+}
+
+/// How long a settled child may be silent while its jobs run. A build that waits for a lock prints nothing for a long time;
+/// a server the child forgot never ends, and its report must not wait for ever.
+const JOBS_SILENT: Duration = Duration::from_mins(30);
+/// How long the run that an ended job starts may take to begin, once no other job is left.
+const NEXT_RUN: Duration = Duration::from_secs(10);
 
 impl Reader {
     /// Reads stdout until EOF, or until the process exited and [`DRAIN`] passed (a descendant may keep stdout open),
@@ -400,19 +456,84 @@ impl Reader {
 
     async fn read(&mut self, stdout: &mut BufReader<ChildStdout>) {
         let mut line = Vec::new();
-        while stdout.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-            self.line(&line);
-            line.clear();
+        loop {
+            let until = self.held.as_ref().map(|held| held.until);
+            tokio::select! {
+                read = stdout.read_until(b'\n', &mut line) => {
+                    if !read.is_ok_and(|n| n > 0) {
+                        return;
+                    }
+                    self.line(&line);
+                    line.clear();
+                }
+                // A line cut by this branch stays in `line`, and the next read goes on with it.
+                () = give_up(until) => self.release_held(),
+            }
+        }
+    }
+
+    /// The child settled. That ends its run, unless jobs of its own are still running: the engine told it to end its reply
+    /// and wait for their results. A question, an abort and an error end the run at once.
+    fn settled(&mut self, aborted: bool) {
+        let last = self.last.take();
+        let failed = last
+            .as_ref()
+            .is_some_and(|m| m["stopReason"] == "error" || m["stopReason"] == "aborted");
+        if self.jobs.is_empty() || self.asked || aborted || failed {
+            return self.emit(idle(last));
+        }
+        self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
+        let until = Instant::now() + JOBS_SILENT;
+        self.held = Some(Held { last, until });
+    }
+
+    /// Ends the wait for the child's jobs: what it said last is its report, with a word about the jobs that end with it.
+    fn release_held(&mut self) {
+        let Some(held) = self.held.take() else { return };
+        let mut event = idle(held.last);
+        if let ChildEvent::Idle { text, .. } = &mut event
+            && !self.jobs.is_empty()
+        {
+            let minutes = JOBS_SILENT.as_secs() / 60;
+            let _ = write!(
+                text,
+                "\n\n[{} still ran after {minutes} silent minutes and was stopped with the run]",
+                self.job_names()
+            );
+        }
+        self.emit(event);
+    }
+
+    fn job_names(&self) -> String {
+        let names: Vec<&str> = self.jobs.iter().map(String::as_str).collect();
+        format!("background job {}", names.join(", "))
+    }
+
+    /// Follows the child's jobs, and the wait for them.
+    fn follow_jobs(&mut self, v: &Value) {
+        let id = || v["jobId"].as_str().unwrap_or_default().to_owned();
+        match v["type"].as_str() {
+            Some("job_started") => drop(self.jobs.insert(id())),
+            Some("job_finished") => drop(self.jobs.remove(&id())),
+            // The result of a job (or a steer) goes on with the conversation: a new report comes.
+            Some("agent_start") => self.held = None,
+            _ => {}
+        }
+        let silence = if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT };
+        if let Some(held) = &mut self.held {
+            held.until = Instant::now() + silence;
         }
     }
 
     fn line(&mut self, raw: &[u8]) {
-        if let Some(log) = &mut self.log {
+        let value = serde_json::from_slice::<Value>(raw).ok();
+        // A progress snapshot holds everything the call has printed so far, several times a second: nine tenths of a log. The
+        // event that ends the call or the message has the same text once.
+        let snapshot = |v: &Value| matches!(v["type"].as_str(), Some("tool_execution_update" | "message_update"));
+        if let Some(log) = self.log.as_mut().filter(|_| !value.as_ref().is_some_and(snapshot)) {
             let _ = log.write_line(raw);
         }
-        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-            return;
-        };
+        let Some(value) = value else { return };
         if let (Some(reply), Some(replies)) = (self.handle(&value), self.replies.upgrade()) {
             let _ = replies.send(line(&reply));
         }
@@ -424,6 +545,7 @@ impl Reader {
 
     /// Emits the events for one stdout message; returns the reply to send, if any.
     fn handle(&mut self, v: &Value) -> Option<Value> {
+        self.follow_jobs(v);
         match v["type"].as_str()? {
             "tool_execution_start" => self.tool_start(v["toolName"].as_str().unwrap_or_default(), &v["args"]),
             "tool_execution_update" if v["toolName"] == "subagent" => self.subtree(&v["partialResult"]),
@@ -444,13 +566,25 @@ impl Reader {
                     self.emit(ChildEvent::Activity(clip(first, 120)));
                 }
             }
+            // A user message of a child is its supervisor's (its task, a reply, a steer): an open question is answered.
+            "message_end" if v["message"]["role"] == "user" => {
+                self.asked = false;
+                self.emit(ChildEvent::Answered);
+            }
+            // The child's request waits for a usage window or a refusal: its owner sees why it does not move.
+            "request_wait" => {
+                if let Ok(wait) = RequestWait::deserialize(&v["wait"]) {
+                    let line = format!("waiting: {}", wait.status_line(ids::now_ms()));
+                    self.emit(ChildEvent::Activity(line));
+                }
+            }
+            "request_wait_end" if v["resumed"] == true => {
+                self.emit(ChildEvent::Activity("the wait is over, going on".to_owned()));
+            }
             "turn_end" => self.emit(ChildEvent::TurnEnd),
             // One prompt can end several agent runs (auto-retry, compaction, queued messages); the last one counts.
             "agent_end" if v["willRetry"] != true => self.last = last_assistant(&v["messages"]),
-            "agent_settled" => {
-                let last = self.last.take();
-                self.emit(idle(last));
-            }
+            "agent_settled" => self.settled(v["aborted"] == true),
             "response" if v["success"] == false => {
                 let error = v["error"].as_str().unwrap_or_default();
                 match v["command"].as_str() {
@@ -479,7 +613,7 @@ impl Reader {
         }
     }
 
-    fn tool_start(&self, tool: &str, args: &Value) {
+    fn tool_start(&mut self, tool: &str, args: &Value) {
         self.emit(ChildEvent::ToolCall);
         self.emit(ChildEvent::Activity(format!("{tool} {}", clip(&args.to_string(), 80))));
         if let Some(report) = report_of(tool, args) {
@@ -496,6 +630,7 @@ impl Reader {
             } else {
                 message.to_owned()
             };
+            self.asked = true;
             self.emit(ChildEvent::Question(question));
         }
     }
@@ -752,6 +887,9 @@ pub(crate) mod tests {
             log: None,
             tx,
             last: None,
+            jobs: BTreeSet::new(),
+            asked: false,
+            held: None,
         };
         (reader, rx)
     }
@@ -797,7 +935,7 @@ pub(crate) mod tests {
             json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "handled"}}),
             json!({"no": "type"}),
         ]);
-        let ChildEvent::Subtree(nodes) = &got[6] else {
+        let ChildEvent::Subtree(nodes) = &got[7] else {
             panic!("{got:?}")
         };
         assert_eq!(nodes[0].id, "run-1");
@@ -808,6 +946,7 @@ pub(crate) mod tests {
                 cost_usd: 0.0,
             },
             ChildEvent::Activity("y".repeat(120)),
+            ChildEvent::Answered,
             ChildEvent::Usage {
                 tokens: 5,
                 cache_read: 0,
@@ -819,7 +958,7 @@ pub(crate) mod tests {
                 text: "fyi".into(),
                 track: None,
             }),
-            got[6].clone(),
+            got[7].clone(),
             ChildEvent::Subtree(vec![]),
             ChildEvent::TurnEnd,
             ChildEvent::Activity("steer rejected: x".into()),
@@ -867,6 +1006,85 @@ pub(crate) mod tests {
             [one("ok", false), one("", false)].concat(),
             "the last agent_end counts once"
         );
+    }
+
+    /// "Its result arrives as a message by itself when it ends: [...] end your reply", says the engine, and the worker did.
+    /// It was taken for done, and its job was killed with it.
+    #[test]
+    fn a_child_that_ended_its_reply_while_its_job_runs_is_not_done() {
+        let end = |text: &str| json!({"type": "agent_end", "messages": [assistant(text, "stop", 0)]});
+        let settled = |aborted: bool| json!({"type": "agent_settled", "aborted": aborted});
+        let started = json!({"type": "job_started", "jobId": "job-1"});
+        let finished = json!({"type": "job_finished", "jobId": "job-1"});
+        let ends = |lines: &[Value]| -> Vec<String> {
+            let ended = events(lines).0.into_iter().filter_map(|e| match e {
+                ChildEvent::Idle { text, .. } => Some(text),
+                _ => None,
+            });
+            ended.collect()
+        };
+        let waits = [started.clone(), end("I will report when they end."), settled(false)];
+        assert_eq!(ends(&waits), Vec::<String>::new());
+        let resumed = [
+            finished,
+            json!({"type": "agent_start"}),
+            end("All pass."),
+            settled(false),
+        ];
+        assert_eq!(ends(&[&waits[..], &resumed[..]].concat()), ["All pass."]);
+        // A question and an abort end the turn, job or not.
+        let asks = json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                          "args": {"reason": "need_decision", "message": "which?"}});
+        assert_eq!(ends(&[started.clone(), asks, end("asked"), settled(false)]), ["asked"]);
+        assert_eq!(ends(&[started, end("cut"), settled(true)]), ["cut"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_child_does_not_wait_for_ever() {
+        let (mut r, mut rx) = reader();
+        r.handle(&json!({"type": "job_started", "jobId": "job-1"}));
+        r.handle(&json!({"type": "agent_end", "messages": [assistant("the server is up", "stop", 0)]}));
+        r.handle(&json!({"type": "agent_settled", "aborted": false}));
+        assert!(matches!(rx.try_recv(), Ok(ChildEvent::Activity(a)) if a == "waiting for background job job-1"));
+        let held = r.held.as_ref().unwrap().until;
+        assert_eq!(held.duration_since(tokio::time::Instant::now()), JOBS_SILENT);
+        give_up(Some(held)).await;
+        r.release_held();
+        let Ok(ChildEvent::Idle { text, is_error: false }) = rx.try_recv() else {
+            panic!("the run ends")
+        };
+        assert!(
+            text.starts_with("the server is up\n\n[background job job-1 still ran after 30"),
+            "{text}"
+        );
+        // The job ended, and no run came of it.
+        r.handle(&json!({"type": "agent_settled", "aborted": false}));
+        r.handle(&json!({"type": "job_finished", "jobId": "job-1"}));
+        assert_eq!(
+            r.held
+                .as_ref()
+                .unwrap()
+                .until
+                .duration_since(tokio::time::Instant::now()),
+            NEXT_RUN
+        );
+    }
+
+    /// 4.8 GB of the operator's disk were these: each holds all the output so far.
+    #[test]
+    fn progress_snapshots_are_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let (mut r, _rx) = reader();
+        r.log = Some(platform::EventLog::open(&path).unwrap());
+        for n in 0..100 {
+            r.line(format!("{{\"type\":\"tool_execution_update\",\"n\":{n}}}\n").as_bytes());
+            r.line(b"{\"type\":\"message_update\"}\n");
+        }
+        r.line(b"{\"type\":\"tool_execution_end\"}\n");
+        r.line(b"not json\n");
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log, "{\"type\":\"tool_execution_end\"}\nnot json\n");
     }
 
     #[test]
@@ -1182,6 +1400,7 @@ pub(crate) mod tests {
                             "options": ["a"]}),
                 );
             }
+            "where" => agent_end(&std::env::current_dir().unwrap().display().to_string(), "stop"),
             "exit" => {
                 eprint!("{}TAIL", "x".repeat(3000));
                 std::process::exit(3);
@@ -1210,11 +1429,16 @@ pub(crate) mod tests {
                 out(&json!({"type": "turn_end"}));
                 agent_end("asking", "stop");
             }
+            // asks its supervisor and goes on working (no end of the turn): only a steer ends it
+            "ask and work on" => out(
+                &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                        "args": {"reason": "need_decision", "message": "which one?"}}),
+            ),
             "fail" => agent_end("", "error"),
-            // spends 100 tokens every 50 ms (40 messages at most) while the parent reads it; the commands it reads are
-            // echoed by the command loop (`budget_seen`, `notice_seen`)
+            // spends 100 tokens a message up to the total its test allows (see `allow_spending`); the commands it reads
+            // are echoed by the command loop (`budget_seen`, `notice_seen`)
             "watch" => {
-                std::thread::spawn(spend_every_50_ms);
+                std::thread::spawn(spend_to_the_mark);
             }
             "retry" => {
                 out(&json!({"type": "agent_end", "messages": [assistant("", "error", 0)], "willRetry": true}));
@@ -1236,6 +1460,14 @@ pub(crate) mod tests {
                     .collect();
                 keys.sort();
                 agent_end(&format!("env:{}", keys.join(",")), "stop");
+            }
+            // reports the spawn depth it was given and the prompt its parent appended
+            "level" => {
+                let args: Vec<String> = std::env::args().collect();
+                let prompt = args.windows(2).find(|w| w[0] == "--append-system-prompt");
+                let prompt = prompt.map(|w| w[1].as_str()).unwrap_or_default();
+                let depth = std::env::var("SPIDAIR_SUBAGENT_DEPTH").unwrap_or_default();
+                agent_end(&format!("depth {depth}: {prompt}"), "stop");
             }
             // works until steered or aborted
             "slow" => out(&json!({"type": "message_end", "message": assistant("thinking", "toolUse", 7)})),
@@ -1266,11 +1498,31 @@ pub(crate) mod tests {
         }
     }
 
-    /// The `watch` scenario's spending: 40 messages of 100 tokens, 50 ms apart.
-    fn spend_every_50_ms() {
-        for _ in 0..40 {
-            out(&json!({"type": "message_end", "message": assistant("again", "toolUse", 100)}));
-            std::thread::sleep(Duration::from_millis(50));
+    /// The file in the child's folder that says how many tokens the `watch` scenario may have spent in total.
+    const SPENDING_MARK: &str = "spend-to";
+
+    /// Lets the `watch` child that runs in `cwd` spend up to `tokens` in total. It waits there for the next call. (It spent
+    /// on its own before, 100 tokens every 50 ms: on a loaded runner the test raised the allocation after the child had
+    /// passed the old one and was stopped by it, and then waited 60 s for a notice of a stopped run.)
+    pub(crate) fn allow_spending(cwd: &Path, tokens: u64) {
+        let next = cwd.join("spend-to.next");
+        std::fs::write(&next, tokens.to_string()).unwrap();
+        std::fs::rename(&next, cwd.join(SPENDING_MARK)).unwrap();
+    }
+
+    /// The `watch` scenario's spending: messages of 100 tokens up to the mark, until the process ends with its stdin.
+    fn spend_to_the_mark() {
+        let mut spent = 0;
+        loop {
+            let mark = std::fs::read_to_string(SPENDING_MARK)
+                .ok()
+                .and_then(|t| t.parse::<u64>().ok());
+            if mark.is_some_and(|mark| spent < mark) {
+                spent += 100;
+                out(&json!({"type": "message_end", "message": assistant("again", "toolUse", 100)}));
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -1282,7 +1534,7 @@ pub(crate) mod tests {
 
     /// The scripted RPC child. Runs only when started by [`fake_program`] (argument `fake-child=<scenario>`):
     /// `stubborn` ignores stdin and EOF, `sleeper` exits at EOF of stdin, any other scenario answers commands, prompts
-    /// by their text.
+    /// by their text. `deaf` answers them too, but ignores an abort and EOF: a stop takes its whole grace.
     #[test]
     #[ignore = "fake RPC child for the process tests"]
     fn fake_child_main() {
@@ -1323,7 +1575,11 @@ pub(crate) mod tests {
                     touch(session.as_deref());
                     fake_prompt(message);
                 }
-                "steer" => agent_end(&format!("steered: {message}"), "stop"),
+                "steer" => {
+                    out(&json!({"type": "message_end", "message": {"role": "user", "content": message}}));
+                    agent_end(&format!("steered: {message}"), "stop");
+                }
+                "abort" if scenario == "deaf" => {}
                 "abort" => agent_end("", "aborted"),
                 "extension_ui_response" => agent_end(&line, "stop"),
                 "budget" => out(&json!({"type": "budget_seen", "line": cmd})),
@@ -1331,5 +1587,159 @@ pub(crate) mod tests {
                 _ => {}
             }
         }
+        if scenario == "deaf" {
+            std::thread::sleep(Duration::from_mins(1));
+        }
+    }
+
+    /// A child whose standard output is known to the byte: `sh` running `script`.
+    #[cfg(unix)]
+    fn sh(script: &str) -> ChildCommand {
+        ChildCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+            cwd: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn a_messages_usage_is_what_it_cost_with_cache_reads_apart() {
+        let usage = json!({"output": 100, "input": 20, "cacheWrite": 3, "cacheRead": 5000, "cost": {"total": 0.25}});
+        let (got, _) = events(&[json!({"type": "message_end", "message": {"role": "assistant", "usage": usage}})]);
+        assert_eq!(
+            got,
+            [ChildEvent::Usage {
+                tokens: 123,
+                cache_read: 5000,
+                cost_usd: 0.25
+            }]
+        );
+    }
+
+    #[test]
+    fn the_run_tree_is_read_from_the_end_of_a_subagent_call_only() {
+        let end = |tool: &str| {
+            let run = json!({"id": "run-1", "agent": "a", "task": "t", "status": "done", "depth": 1, "cwd": "/",
+                             "output": "/o", "startedMs": 1, "turns": 0, "toolCalls": 0, "tokens": 0, "activity": ""});
+            events(&[json!({"type": "tool_execution_end", "toolName": tool, "result": {"details": {"runs": [run]}}})]).0
+        };
+        let got = end("subagent");
+        assert!(
+            matches!(&got[..], [ChildEvent::Subtree(runs)] if runs[0].id == "run-1"),
+            "{got:?}"
+        );
+        assert_eq!(end("bash"), []);
+    }
+
+    #[test]
+    fn a_retry_that_never_ran_does_not_replace_the_last_result() {
+        let end = |text: &str, stop: &str, retry: bool| json!({"type": "agent_end", "messages": [assistant(text, stop, 0)], "willRetry": retry});
+        let settled = json!({"type": "agent_settled", "aborted": true});
+        let (got, _) = events(&[
+            end("the report", "stop", false),
+            end("", "error", true),
+            settled.clone(),
+        ]);
+        assert_eq!(got, [idle("the report", false)]);
+        let (got, _) = events(&[end("", "error", true), settled]);
+        assert_eq!(got, [idle("", false)], "the user cancelled the retry: no error");
+    }
+
+    #[test]
+    fn a_question_and_a_budget_request_reach_the_owners_inbox() {
+        let report = |tool: &str, args: Value| {
+            let (got, _) = events(&[json!({"type": "tool_execution_start", "toolName": tool, "args": args})]);
+            got.into_iter()
+                .filter_map(|e| match e {
+                    ChildEvent::Report(report) => Some(report),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let ask = json!({"question": " Which one? ", "options": ["left", "right"], "default": "left", "recommended": "right"});
+        assert_eq!(
+            report("ask", ask),
+            [Report::Question {
+                text: "Which one?".into(),
+                options: vec!["left".into(), "right".into()],
+                default: Some("left".into()),
+                recommended: Some("right".into()),
+            }]
+        );
+        let more = json!({"reason": "budget_request", "message": "for the sweep", "amount": {"tokens": 500}});
+        assert_eq!(
+            report("contact_supervisor", more),
+            [Report::Question {
+                text: "budget request {\"tokens\":500}: for the sweep".into(),
+                options: vec![],
+                default: None,
+                recommended: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_now_ends_a_child_that_is_still_held() {
+        let (child, mut rx) = Child::spawn(fake("stubborn"), None).await.unwrap();
+        until_idle(&mut rx).await;
+        child.kill_now();
+        let ChildEvent::Exited { code, .. } = last(&until_idle(&mut rx).await).clone() else {
+            panic!()
+        };
+        // SIGKILL on Unix (no exit code), TerminateProcess on Windows (an exit code).
+        assert_eq!(code.is_none(), cfg!(unix), "{code:?}");
+        drop(child);
+    }
+
+    /// A child that ignores the end of its stdin is asked with SIGTERM before it is killed, so it can clean up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_lets_a_child_clean_up_on_sigterm() {
+        let script = r#"trap 'exit 7' TERM; echo '{"type":"agent_settled"}'; while :; do sleep 60 & wait; done"#;
+        let (child, mut rx) = Child::spawn(sh(script), None).await.unwrap();
+        assert_eq!(until_idle(&mut rx).await, [idle("", false)]);
+        child.stop().await;
+        let got = until_idle(&mut rx).await;
+        assert!(
+            matches!(last(&got), ChildEvent::Exited { code: Some(7), .. }),
+            "the exit code of its own handler: {got:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_event_log_ends_with_the_last_line_of_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        // The process goes on for a moment after it closed its output.
+        let script = r#"echo '{"type":"turn_end"}'; exec >&-; sleep 0.1"#;
+        let (_child, mut rx) = Child::spawn(sh(script), Some(log.clone())).await.unwrap();
+        let got = until_idle(&mut rx).await;
+        assert!(
+            matches!(last(&got), ChildEvent::Exited { code: Some(0), .. }),
+            "{got:?}"
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "{\"type\":\"turn_end\"}\n");
+    }
+
+    /// Prompts `child` until it refuses one.
+    async fn until_refused(child: &Child) {
+        while child.prompt("more").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_has_exited_refuses_prompts() {
+        let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
+        child.prompt("exit").await.unwrap();
+        assert!(matches!(last(&until_idle(&mut rx).await), ChildEvent::Exited { .. }));
+        // The first write to the closed pipe is what tells the writer; from then on a prompt is an error.
+        tokio::time::timeout(Duration::from_secs(20), until_refused(&child))
+            .await
+            .unwrap();
+        let error = child.prompt("more").await.unwrap_err();
+        assert_eq!(error.to_string(), "child: stdin is closed");
     }
 }

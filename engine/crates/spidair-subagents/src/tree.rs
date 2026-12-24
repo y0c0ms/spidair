@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use spidair_types::ids::{now_iso, now_ms};
+use spidair_types::ids::{now_iso, now_ms, parse_iso_timestamp};
 use spidair_types::{ThinkingLevel, ToolOutput, log_line};
 use tokio::sync::watch;
 
@@ -23,6 +23,8 @@ use spidair_types::replace_file;
 /// A local run: its node without children, plus the subtree its child process reported.
 struct Entry {
     node: RunNode,
+    /// The runs the run's child processes started: the last snapshot of its child, and the runs of the children before it
+    /// (a reply revives a run with a new process, which lists only its own; see [`merge_runs`]).
     remote: Vec<RunNode>,
     /// The session the run was launched from (see [`Registry::set_session`]).
     parent_session: Option<String>,
@@ -81,6 +83,9 @@ struct Record {
     delivered: bool,
     #[serde(default)]
     worktree_requested: bool,
+    /// The runs the run's children started (see [`Entry::remote`]), so their spend and rows survive a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remote: Vec<RunNode>,
 }
 
 /// Which orphans a registry adopts (see [`Registry::adopt_orphans`]): the runs of `session`, which are the runs whose
@@ -230,6 +235,7 @@ impl Registry {
             parent_session,
             delivered: true,
             worktree_requested: worktree,
+            remote: Vec::new(),
         };
         write_record(&dir, &record)?;
         self.lock().insert(id, entry);
@@ -280,6 +286,8 @@ impl Registry {
     }
 
     fn record_writes_lock(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.record_writes);
         self.record_writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -293,11 +301,12 @@ impl Registry {
                 parent_session: e.parent_session.clone(),
                 delivered: e.delivered,
                 worktree_requested: e.worktree_requested,
+                remote: e.remote.clone(),
             })
             .ok_or_else(|| Error::UnknownRun(id.into()))
     }
 
-    /// Sets the status; a final status records the end time, any status but `Waiting` clears the open question.
+    /// Sets the status; a final status records the end time, a run that works or has ended has no open question.
     pub fn set_status(&self, id: &str, status: RunStatus) -> Result<()> {
         self.update(id, |e| {
             let n = &mut e.node;
@@ -307,7 +316,8 @@ impl Registry {
             } else {
                 None
             };
-            if status != RunStatus::Waiting {
+            // `Queued`: a reply waits for a slot, and one that is aborted leaves the question open.
+            if !matches!(status, RunStatus::Waiting | RunStatus::Queued) {
                 n.question = None;
             }
         })?;
@@ -340,12 +350,13 @@ impl Registry {
             ChildEvent::TurnEnd => e.node.turns += 1,
             ChildEvent::ToolCall => e.node.tool_calls += 1,
             ChildEvent::Subtree(nodes) => {
+                merge_runs(&mut e.remote, nodes);
                 // The child's roots carry their own subtrees, so their spent totals are the subtree's.
-                e.node.subtree_tokens = nodes.iter().map(RunNode::spent_tokens).sum();
-                e.node.subtree_cost_usd = nodes.iter().map(RunNode::spent_cost).sum();
-                e.remote.clone_from(nodes);
+                e.node.subtree_tokens = e.remote.iter().map(RunNode::spent_tokens).sum();
+                e.node.subtree_cost_usd = e.remote.iter().map(RunNode::spent_cost).sum();
             }
             ChildEvent::Question(q) => e.node.question = Some(q.clone()),
+            ChildEvent::Answered => e.node.question = None,
             ChildEvent::Idle { .. } | ChildEvent::Exited { .. } | ChildEvent::Report(_) => {}
         })?;
         // Spend is persisted as it changes, so a restart reads it back (the subtree is only known from the child's
@@ -354,6 +365,14 @@ impl Registry {
             self.persist(id)?;
         }
         Ok(())
+    }
+
+    /// The run's child process has stopped, and every run it started with it: the ones its last snapshot shows as going on
+    /// are shown stopped. Nobody reports them any more, so they would stay `running` in the tree for good. A reply that
+    /// revives the run brings their real state back with the new child's first snapshot.
+    pub fn child_stopped(&self, id: &str) {
+        let now = now_ms();
+        let _ = self.update(id, |e| stop_runs(&mut e.remote, now));
     }
 
     /// Appends a section `## <status> <timestamp>` with `text` to the run's output file.
@@ -426,11 +445,13 @@ impl Registry {
                 ToolOutput::text(text)
             };
             let node = record.node;
+            let mut remote = record.remote;
+            stop_runs(&mut remote, now_ms());
             self.lock().insert(
                 id.clone(),
                 Entry {
                     node: node.clone(),
-                    remote: Vec::new(),
+                    remote,
                     parent_session: record.parent_session,
                     delivered: false,
                     worktree_requested: record.worktree_requested,
@@ -503,11 +524,13 @@ impl Registry {
             node.activity = reason;
             node.question = None;
             let id = node.id.clone();
+            let mut remote = record.remote;
+            stop_runs(&mut remote, now);
             self.lock().insert(
                 id,
                 Entry {
                     node,
-                    remote: Vec::new(),
+                    remote,
                     parent_session: record.parent_session,
                     delivered: record.delivered,
                     worktree_requested: record.worktree_requested,
@@ -545,6 +568,8 @@ impl Registry {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<RunId, Entry>> {
+        #[cfg(test)]
+        spidair_testkit::race::before_lock(&self.runs);
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -566,6 +591,25 @@ fn build(entry: &Entry) -> RunNode {
     node
 }
 
+/// Brings `runs` up to date with a child's snapshot `latest`: its runs replace the ones of the same id, and the ones it does
+/// not list stay (the runs of a child process before it).
+fn merge_runs(runs: &mut Vec<RunNode>, latest: &[RunNode]) {
+    runs.retain(|run| latest.iter().all(|node| node.id != run.id));
+    runs.extend_from_slice(latest);
+}
+
+/// Shows the runs of `nodes` that have not ended, and those under them, as stopped at `now`.
+fn stop_runs(nodes: &mut [RunNode], now: u64) {
+    for node in nodes {
+        if !node.status.is_final() {
+            node.status = RunStatus::Stopped;
+            node.ended_ms = Some(now);
+            node.question = None;
+        }
+        stop_runs(&mut node.children, now);
+    }
+}
+
 fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Queued => "queued",
@@ -580,6 +624,11 @@ fn status_name(status: RunStatus) -> &'static str {
 
 /// Writes `record` to the run's record file in `dir`.
 fn write_record(dir: &Path, record: &Record) -> Result<()> {
+    // The race tests explore what is in memory; thousands of schedules would spend their time on this file.
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        return Ok(());
+    }
     let text = serde_json::to_string(record).map_err(|e| Error::Io(std::io::Error::other(e)))?;
     write_atomic(&dir.join(RECORD_FILE), text.as_bytes())
 }
@@ -637,15 +686,31 @@ fn read_record(dir: &Path) -> std::result::Result<Option<Record>, String> {
     })
 }
 
-/// Appends a section `## <status> <timestamp>` with `text` to an output file.
+/// Appends a section `## <status> <timestamp>` with `text` to an output file. A line of `text` that reads as such a header
+/// (a report that quotes another run's output) is written with a `\` before it, which [`last_section_text`] takes off.
 fn append_section(path: &Path, status: RunStatus, text: &str) -> Result<()> {
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        return Ok(());
+    }
+    let text: Vec<String> = text
+        .trim_end()
+        .split('\n')
+        .map(|line| {
+            if is_escapable(line) {
+                format!("\\{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     write!(
         file,
         "## {} {}\n\n{}\n\n",
         status_name(status),
         now_iso(),
-        text.trim_end()
+        text.join("\n")
     )?;
     Ok(())
 }
@@ -656,11 +721,18 @@ fn last_section_status(output: &str) -> Option<RunStatus> {
     output.lines().rev().find_map(section_status)
 }
 
-/// The status a section header line names, `None` for any other line.
+/// The status a section header line (`## <status> <timestamp>`) names, `None` for any other line: a report's own heading
+/// may start with a status word (`## failed tests`).
 fn section_status(line: &str) -> Option<RunStatus> {
     let mut words = line.strip_prefix("## ")?.split_whitespace();
     let status = status_from_name(words.next()?)?;
-    words.next().is_some().then_some(status)
+    parse_iso_timestamp(words.next()?)?;
+    words.next().is_none().then_some(status)
+}
+
+/// Whether `line` is a section header with any number of `\` before it (see [`append_section`]).
+fn is_escapable(line: &str) -> bool {
+    section_status(line.trim_start_matches('\\')).is_some()
 }
 
 /// The text under the last section header of an output file, trimmed: the run's last report.
@@ -669,7 +741,15 @@ fn last_section_text(output: &str) -> String {
     let Some(header) = lines.iter().rposition(|line| section_status(line).is_some()) else {
         return String::new();
     };
-    lines[header + 1..].join("\n").trim().to_owned()
+    let text: Vec<&str> = lines[header + 1..]
+        .iter()
+        .map(|line| {
+            line.strip_prefix('\\')
+                .filter(|rest| is_escapable(rest))
+                .unwrap_or(line)
+        })
+        .collect();
+    text.join("\n").trim().to_owned()
 }
 
 fn status_from_name(name: &str) -> Option<RunStatus> {
@@ -1292,12 +1372,12 @@ mod tests {
         r.apply(&lead, &ChildEvent::Subtree(tree.clone())).unwrap();
         assert_eq!(r.get(&lead).unwrap().children, tree);
         assert_eq!(r.get(&other).unwrap().children, Vec::<RunNode>::new());
-        // a new report replaces the old one
+        // a new report brings its runs up to date; one it does not list was a child's before it, and stays
         r.apply(&lead, &ChildEvent::Subtree(vec![remote("run-r3", vec![])]))
             .unwrap();
         let snap = r.snapshot();
         let ids: Vec<&str> = snap[0].children.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["run-r3"]);
+        assert_eq!(ids, ["run-r1", "run-r3"]);
         assert_eq!(snap[1].id, other);
     }
 
@@ -1392,5 +1472,304 @@ mod tests {
                 s.spawn(move || (0..50).for_each(|i| write(t, i)));
             }
         });
+    }
+
+    /// A child's run as its snapshots carry it.
+    fn remote_run(id: &str, status: RunStatus, tokens: u64) -> RunNode {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().to_path_buf());
+        let node = r.add(None, "w", "t", 2, "/w".into(), None, None, false).unwrap();
+        RunNode {
+            id: id.into(),
+            status,
+            tokens,
+            ..node
+        }
+    }
+
+    #[test]
+    fn a_report_heading_that_starts_with_a_status_word_is_not_a_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().to_path_buf());
+        r.set_session(Some("s".into()));
+        let id = r.add(None, "w", "t", 1, "/w".into(), None, None, false).unwrap().id;
+        r.expect_delivery(std::slice::from_ref(&id), "job-1");
+        let report = "Two of nine fail.\n\n## failed tests\n\n- a\n- b\n\n## done 2026-12-23T10:00:00.000Z\n\nquoted";
+        r.write_output(&id, RunStatus::Done, report).unwrap();
+        r.set_status(&id, RunStatus::Done).unwrap();
+        // The engine ended before the result reached the conversation: the next one delivers it from the file.
+        let found = Registry::new(dir.path().to_path_buf()).undelivered("s");
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].1.is_error, "the run is done, not failed");
+        assert_eq!(spidair_types::blocks_text(&found[0].1.content), report);
+    }
+
+    #[test]
+    fn a_revived_runs_subtree_spend_is_added_to_what_it_spent_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().to_path_buf());
+        let id = r.add(None, "lead", "t", 1, "/w".into(), None, None, false).unwrap().id;
+        r.apply(
+            &id,
+            &ChildEvent::Subtree(vec![remote_run("run-1", RunStatus::Done, 100)]),
+        )
+        .unwrap();
+        r.set_status(&id, RunStatus::Done).unwrap();
+        // The revived child is a new process: its snapshots list the runs it starts, not the ones before.
+        r.set_status(&id, RunStatus::Running).unwrap();
+        r.apply(
+            &id,
+            &ChildEvent::Subtree(vec![remote_run("run-2", RunStatus::Running, 10)]),
+        )
+        .unwrap();
+        let node = r.get(&id).unwrap();
+        assert_eq!(node.spent_tokens(), 110);
+        let ids: Vec<&str> = node.children.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["run-1", "run-2"]);
+    }
+
+    #[test]
+    fn the_runs_of_a_stopped_child_do_not_stay_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().to_path_buf());
+        let id = r.add(None, "lead", "t", 1, "/w".into(), None, None, false).unwrap().id;
+        let mut lead = remote_run("run-1", RunStatus::Running, 1);
+        lead.children = vec![
+            remote_run("run-2", RunStatus::Waiting, 1),
+            remote_run("run-3", RunStatus::Done, 1),
+        ];
+        r.apply(&id, &ChildEvent::Subtree(vec![lead])).unwrap();
+        r.child_stopped(&id);
+        let lead = &r.get(&id).unwrap().children[0];
+        assert_eq!(lead.status, RunStatus::Stopped);
+        assert!(lead.ended_ms.is_some(), "its age stops too");
+        assert_eq!(lead.children[0].status, RunStatus::Stopped);
+        assert_eq!(lead.children[1].status, RunStatus::Done, "an ended run keeps its end");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_keeps_the_runs_of_an_interrupted_run_and_their_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path().to_path_buf());
+        r.set_session(Some("s".into()));
+        let id = r.add(None, "lead", "t", 1, "/w".into(), None, None, false).unwrap().id;
+        r.apply(
+            &id,
+            &ChildEvent::Subtree(vec![remote_run("run-1", RunStatus::Running, 100)]),
+        )
+        .unwrap();
+        owned_by(&r, &id, dead_pid());
+        let later = Registry::new(dir.path().to_path_buf());
+        later.adopt_orphans(Scope {
+            session: Some("s"),
+            top_level: true,
+            cwd: Path::new("/w"),
+        });
+        assert_eq!(later.get(&id).unwrap().children[0].status, RunStatus::Stopped);
+        // The revived child adopts the run it had started and starts another: the first is counted once.
+        let snapshot = vec![
+            remote_run("run-1", RunStatus::Interrupted, 100),
+            remote_run("run-2", RunStatus::Running, 10),
+        ];
+        later.apply(&id, &ChildEvent::Subtree(snapshot)).unwrap();
+        assert_eq!(later.get(&id).unwrap().spent_tokens(), 110);
+    }
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    /// Runs this process owned, as a process that starts later over the same files finds them.
+    fn later(dir: &tempfile::TempDir) -> Arc<Registry> {
+        Registry::new(dir.path().join("runs"))
+    }
+
+    #[test]
+    fn cache_reads_add_up_over_the_messages() {
+        let (_dir, r) = reg();
+        let id = add(&r, None, "worker").id;
+        for cache_read in [5, 7] {
+            let usage = ChildEvent::Usage {
+                tokens: 0,
+                cache_read,
+                cost_usd: 0.0,
+            };
+            r.apply(&id, &usage).unwrap();
+        }
+        assert_eq!(r.get(&id).unwrap().cache_read, 12);
+    }
+
+    /// A pid is used again after its process ended: a run whose recorded owner started at another time has no owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_reused_the_owners_pid_is_not_taken_for_the_owner() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let path = dir.path().join("runs").join(&node.id).join(RECORD_FILE);
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let start = record["owner"]["start"]
+            .as_u64()
+            .expect("the owner's start time is recorded");
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        assert!(fresh.get(&node.id).is_none(), "the owner is alive");
+        record["owner"]["start"] = (start - 1).into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        fresh.adopt_orphans(top_scope());
+        assert_eq!(fresh.get(&node.id).unwrap().status, RunStatus::Interrupted);
+    }
+
+    #[test]
+    fn a_run_of_no_session_is_adopted_for_24_hours_after_its_start() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        let record = read_record(&dir.path().join("runs").join(&node.id)).unwrap().unwrap();
+        let start = record.node.started_ms;
+        assert!(top_scope().takes(&record, start + 23 * HOUR_MS));
+        assert!(top_scope().takes(&record, start + 86_399_999));
+        assert!(!top_scope().takes(&record, start + 86_400_000), "24 h old");
+    }
+
+    /// The log says why an old run of this folder is not listed. The runs of other sessions and folders, and all of them in
+    /// a child process, are not this process's to report.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_old_run_of_this_folder_is_logged_as_not_listed() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        spidair_types::set_log_hook(|line| LINES.lock().unwrap().push(line.to_owned()));
+        let logged = |id: &str| -> Vec<String> {
+            let lines = LINES.lock().unwrap();
+            lines.iter().filter(|l| l.contains(id)).cloned().collect()
+        };
+        let (dir, r) = reg();
+        let two_days_ago = now_ms() - 48 * HOUR_MS;
+        let here = add(&r, None, "worker").id;
+        rewrite_record(&r, &here, "/w", two_days_ago, true);
+        let elsewhere = add(&r, None, "worker").id;
+        rewrite_record(&r, &elsewhere, "/other", two_days_ago, true);
+        r.set_session(Some("sess-a".into()));
+        let of_a_session = add(&r, None, "worker").id;
+        rewrite_record(&r, &of_a_session, "/w", two_days_ago, false);
+
+        let child = Scope {
+            top_level: false,
+            ..top_scope()
+        };
+        later(&dir).adopt_orphans(child);
+        assert_eq!(logged(&here), Vec::<String>::new(), "a child process reports nothing");
+        later(&dir).adopt_orphans(top_scope());
+        assert_eq!(
+            logged(&here),
+            [format!(
+                "legacy run {here} (queued) is older than 24 h: not listed, its record is left on disk"
+            )]
+        );
+        assert_eq!(logged(&elsewhere), Vec::<String>::new());
+        assert_eq!(logged(&of_a_session), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_run_is_not_adopted_by_a_later_process() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        fresh.claim(&node.id).unwrap();
+        let next = later(&dir);
+        next.adopt_orphans(top_scope());
+        assert!(next.get(&node.id).is_none(), "this process owns it now");
+        assert!(matches!(fresh.claim("run-x"), Err(Error::UnknownRun(id)) if id == "run-x"));
+    }
+
+    /// A process adopts at its start and again when its session is known: a run it lists already is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_adopted_already_is_not_adopted_again() {
+        let (dir, r) = reg();
+        let node = add(&r, None, "worker");
+        owned_by(&r, &node.id, dead_pid());
+        let fresh = later(&dir);
+        fresh.adopt_orphans(top_scope());
+        fresh.apply(&node.id, &ChildEvent::Activity("reading".into())).unwrap();
+        fresh.adopt_orphans(top_scope());
+        assert_eq!(fresh.get(&node.id).unwrap().activity, "reading");
+    }
+
+    /// Makes `r`'s run a finished one of session `sess-a` whose result was not delivered.
+    fn finished_undelivered(r: &Registry, status: RunStatus, report: &str) -> RunNode {
+        r.set_session(Some("sess-a".into()));
+        let node = add(r, None, "worker");
+        r.expect_delivery(std::slice::from_ref(&node.id), "job-1");
+        r.write_output(&node.id, status, report).unwrap();
+        r.set_status(&node.id, status).unwrap();
+        node
+    }
+
+    #[test]
+    fn an_undelivered_failure_or_stop_is_delivered_with_its_text() {
+        for (status, is_error) in [(RunStatus::Failed, true), (RunStatus::Stopped, false)] {
+            let (dir, r) = reg();
+            let node = finished_undelivered(&r, status, "how it ended");
+            // The engine restarted over itself: the run is recorded under the pid of this process.
+            let found = later(&dir).undelivered("sess-a");
+            assert_eq!(found.len(), 1, "{status:?}");
+            assert_eq!(found[0].0.id, node.id);
+            assert_eq!(spidair_types::blocks_text(&found[0].1.content), "how it ended");
+            assert_eq!(found[0].1.is_error, is_error, "{status:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_undelivered_result_is_left_to_its_live_owner_and_a_copied_folder_delivers_nothing() {
+        let (dir, r) = reg();
+        let node = finished_undelivered(&r, RunStatus::Done, "report");
+        let mut owner = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        owned_by(&r, &node.id, owner.id());
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 0, "its owner is alive");
+        // `wait` closes the owner's stdin, which ends it.
+        owner.wait().unwrap();
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 1, "its owner is gone");
+        let runs = dir.path().join("runs");
+        std::fs::rename(runs.join(&node.id), runs.join("a-copy")).unwrap();
+        assert_eq!(later(&dir).undelivered("sess-a").len(), 0, "not the folder of the run");
+    }
+
+    /// A finished run that a reply revived has not ended when its process dies while it works (the revival's own section is
+    /// the last one then) or waits for an answer: it is listed again.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_section_of_the_output_says_whether_a_run_ended() {
+        let (dir, r) = reg();
+        for (last, ended) in [
+            (RunStatus::Running, false),
+            (RunStatus::Waiting, false),
+            (RunStatus::Failed, true),
+            (RunStatus::Stopped, true),
+        ] {
+            let node = add(&r, None, "worker");
+            let first = if ended { RunStatus::Waiting } else { RunStatus::Done };
+            r.write_output(&node.id, first, "before").unwrap();
+            r.write_output(&node.id, last, "after").unwrap();
+            owned_by(&r, &node.id, dead_pid());
+            let fresh = later(&dir);
+            fresh.adopt_orphans(top_scope());
+            assert_eq!(fresh.get(&node.id).is_none(), ended, "{last:?}");
+        }
+    }
+
+    /// Runs made before records existed have none, which is not worth a line in the log; a record that cannot be read is.
+    #[test]
+    fn a_missing_record_is_not_flagged_and_an_unreadable_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(read_record(dir.path()), Ok(None)));
+        std::fs::create_dir(dir.path().join(RECORD_FILE)).unwrap();
+        let flag = read_record(dir.path()).unwrap_err();
+        assert!(flag.contains("cannot be read, its run is not listed"), "{flag}");
     }
 }

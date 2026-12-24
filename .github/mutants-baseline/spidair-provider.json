@@ -1,10 +1,10 @@
 {
   "crate": "spidair-provider",
-  "score": 92.8,
-  "caught": 1283,
-  "missed": 99,
-  "timeout": 36,
-  "unviable": 137,
-  "run": "49092278623",
-  "tree": "d3bce46d"
+  "score": 95.1,
+  "caught": 1560,
+  "missed": 81,
+  "timeout": 26,
+  "unviable": 154,
+  "run": "50601869531",
+  "tree": "610334eef4be"
 }

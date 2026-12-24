@@ -54,12 +54,12 @@ pub(super) enum Action {
     Rename(String),
     /// Delete the branch (confirmed).
     Delete(String),
-    /// Apply a stash and keep it.
+    /// Apply a stash (named by its commit) and keep it.
     Apply(String),
     /// Apply a stash and drop it.
     Pop(String),
-    /// Drop a stash (confirmed).
-    Drop(String),
+    /// Drop a stash (confirmed): the reference the question names, and the stash's commit.
+    Drop(String, String),
     /// Check out a commit with no branch (the working tree must be clean).
     Detach(String),
     /// Create a branch at a commit: the name prompt opens.
@@ -150,11 +150,11 @@ impl GitView {
         let Some(stash) = self.stashes.get(index) else {
             return false;
         };
-        let reference = stash.reference.clone();
+        let hash = stash.hash.clone();
         let items = vec![
-            item('a', "apply", Action::Apply(reference.clone())),
-            item('p', "pop", Action::Pop(reference.clone())),
-            item('d', "drop", Action::Drop(reference)),
+            item('a', "apply", Action::Apply(hash.clone())),
+            item('p', "pop", Action::Pop(hash.clone())),
+            item('d', "drop", Action::Drop(stash.reference.clone(), hash)),
         ];
         self.menu = Some(Menu::new(items, at));
         true
@@ -214,11 +214,11 @@ impl GitView {
                 let question = format!("delete the branch {name}");
                 self.ask(question, act::Act::Delete(name))
             }
-            Action::Apply(reference) => self.start(Some(act::Act::StashApply(reference))),
-            Action::Pop(reference) => self.start(Some(act::Act::StashPop(reference))),
-            Action::Drop(reference) => {
+            Action::Apply(hash) => self.start(Some(act::Act::StashApply(hash))),
+            Action::Pop(hash) => self.start(Some(act::Act::StashPop(hash))),
+            Action::Drop(reference, hash) => {
                 let question = format!("drop {reference}");
-                self.ask(question, act::Act::StashDrop(reference))
+                self.ask(question, act::Act::StashDrop(hash))
             }
             Action::Detach(hash) => {
                 if self.dirty() {

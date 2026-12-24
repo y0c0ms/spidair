@@ -20,17 +20,17 @@ use spidair_browser_view::ViewInput;
 
 use crate::panel::browser::{BrowserBadge, BrowserView, Control, PauseReason, ViewEvent};
 use crate::panel::browser_feed::BrowserRequest;
-use crate::panel::changes::{self, Baseline};
+use crate::panel::changes::Baseline;
 use crate::panel::changes_local::EditBaselines;
 use crate::panel::git::repos;
 use crate::panel::image::{Caps, ImageMode, detect};
 use crate::panel::settings::PanelSettings;
 use crate::panel::side::agents::AgentsView;
+use crate::panel::side::board::BoardView;
 use crate::panel::side::browser::BrowserSide;
 use crate::panel::side::diagrams::DiagramsView;
 use crate::panel::side::files::FilesView;
 use crate::panel::side::git::GitView;
-use crate::panel::side::inbox::InboxView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::notes::NotesView;
 use crate::panel::side::settings::SettingsSide;
@@ -64,7 +64,7 @@ pub(super) enum SideMouse {
 }
 
 /// The side panel with its views in the strip's order: Agents (the default), Diagrams, Files, Git, Notes, Todo, Jobs,
-/// Inbox, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
+/// Board, Settings. The Files, Git and Notes views have no repository or folder until [`App::with_session_cwd`]. Jobs
 /// comes before Settings so the `alt+N` numbers of the others stay where they were, and Settings is always the last tab
 /// (see [`SideView::stays_last`]). The Browser tab is not here: `panel.browserTab` adds it before Settings (see
 /// [`App::with_panel_settings`]).
@@ -77,7 +77,7 @@ pub(super) fn side_panel() -> SidePanel {
         Box::new(NotesView::new()),
         Box::new(TodoView::default()),
         Box::new(JobsView::new()),
-        Box::new(InboxView::new()),
+        Box::new(BoardView::new()),
         Box::new(SettingsSide::new()),
     ];
     let mut panel = SidePanel::new(views, false);
@@ -111,6 +111,10 @@ impl SideNotices {
 /// The host's hook for the side panel's layout: called with `(collapsed, tab id)`.
 pub(super) type LayoutHook = Box<dyn Fn(bool, &str)>;
 
+/// Tab ids a saved layout may name that moved: the PDF view is hosted by the Diagrams tab (2026-12-21), and the Board
+/// replaced the Inbox tab, so a layout that named either opens its new tab.
+const MOVED_TABS: &[(&str, &str)] = &[("pdf", "diagrams"), ("inbox", "board")];
+
 /// The hook that keeps the side panel's layout (collapsed, tab) and the last state it was called with.
 #[derive(Default)]
 pub(super) struct LayoutSave {
@@ -124,7 +128,11 @@ impl App {
     #[must_use]
     pub fn with_side_layout(mut self, collapsed: bool, tab: Option<String>, save: LayoutHook) -> Self {
         self.side.set_collapsed(collapsed);
-        if let Some(tab) = tab {
+        if let Some(saved) = tab {
+            let tab = MOVED_TABS
+                .iter()
+                .find(|(old, _)| *old == saved)
+                .map_or(saved, |(_, new)| (*new).to_owned());
             // A tab that registers later (an extension's, see `with_side_views`) is selected when it does.
             self.side.select_when_registered(&tab);
         }
@@ -193,7 +201,17 @@ impl App {
     /// here), the Git tab reads the repository it sits in, and the Notes tab its `.spidair/notes/` folder. Outside a git
     /// repository the Files tab lists the files edit and write calls changed (see [`App::with_edit_baselines`]).
     #[must_use]
-    pub fn with_session_cwd(mut self, cwd: PathBuf) -> Self {
+    pub fn with_session_cwd(self, cwd: PathBuf) -> Self {
+        let mut app = self.starting_in(cwd);
+        if let Some(files) = app.side.view_mut::<FilesView>() {
+            files.settle();
+        }
+        app
+    }
+
+    /// [`App::with_session_cwd`] for a start: git answers for the baseline while the app is on screen already.
+    #[must_use]
+    pub fn starting_in(mut self, cwd: PathBuf) -> Self {
         self.set_session_cwd(cwd);
         self
     }
@@ -203,16 +221,6 @@ impl App {
     pub(crate) fn set_folder(&mut self, cwd: PathBuf, attachments: Option<PathBuf>) {
         self.set_session_cwd(cwd);
         self.attachments = attachments;
-    }
-
-    /// The program the Jobs tab's shell starts with, as the host resolved `jobs.shell` and `SPIDAIR_SHELL` (see
-    /// [`JobsView::set_shell_program`]).
-    #[must_use]
-    pub fn with_jobs_shell(mut self, program: String) -> Self {
-        if let Some(jobs) = self.side.view_mut::<JobsView>() {
-            jobs.set_shell_program(program);
-        }
-        self
     }
 
     /// Ends the Jobs tab's shell and its process group (see [`JobsView::stop_shell`]): on `/restart` and a session switch.
@@ -227,10 +235,7 @@ impl App {
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
             jobs.set_shell_cwd(cwd.clone());
         }
-        let mut view = match changes::capture(&cwd) {
-            Ok(baseline) => FilesView::new(cwd.clone(), baseline),
-            Err(_) => FilesView::local(cwd.clone(), self.edit_baselines.clone()),
-        };
+        let mut view = FilesView::starting(cwd.clone(), self.edit_baselines.clone());
         // The pinned folders are the settings', not the session's: a session switch keeps the list the Files tab has.
         if let Some(pins) = self.side.view::<FilesView>().map(|files| files.pins().to_vec()) {
             view.set_pins(pins);
@@ -244,6 +249,9 @@ impl App {
         if let Some(notes) = self.side.view_mut::<NotesView>() {
             notes.set_cwd(cwd.clone());
             notes.set_icon_mode(icons);
+        }
+        if let Some(board) = self.side.view_mut::<BoardView>() {
+            board.set_cwd(cwd.clone());
         }
         self.edit.set_repo(cwd.clone());
         self.session_cwd = Some(cwd);
@@ -299,17 +307,43 @@ impl App {
         self
     }
 
+    /// Alt+Shift+B: shows the Board at full width, with the keys. On the Board already, it toggles the full width.
+    pub(super) fn open_board(&mut self) {
+        let before = self.side.current_id();
+        let on_board = before == Some("board");
+        let Some(board) = self.side.view_mut::<BoardView>() else {
+            return;
+        };
+        if on_board {
+            board.set_full(!board.full());
+        } else {
+            board.set_full(true);
+        }
+        if !self.side.focus_view("board") {
+            return;
+        }
+        self.edit.blur();
+        self.after_view_change(before);
+        self.save_side_layout();
+    }
+
     /// Opens the Files tab's search field from anywhere (`ctrl+p`, the prompt and the edit pane included): the column
     /// shows the tab, takes the keys, and the field has them. The edit pane gives up the keys, as a click on the tab does.
     pub(super) fn open_files_search(&mut self) {
         let before = self.side.current_id();
+        // The keys were the prompt's (or the edit pane's) when the column did not have them: its `esc` gives them back.
+        let from_prompt = !self.side.focused();
         if !self.side.focus_view("files") {
             return;
         }
         self.edit.blur();
         self.after_view_change(before);
         if let Some(files) = self.side.view_mut::<FilesView>() {
-            files.focus_search();
+            if from_prompt {
+                files.focus_search_from_prompt();
+            } else {
+                files.focus_search();
+            }
         }
         self.save_side_layout();
     }
@@ -322,6 +356,11 @@ impl App {
     /// The Diagrams view (the opened diagrams and the shown one), `None` only if the side panel lost it.
     pub fn diagrams(&self) -> Option<&DiagramsView> {
         self.side.view::<DiagramsView>()
+    }
+
+    /// The Diagrams view, mutably.
+    pub fn diagrams_mut(&mut self) -> Option<&mut DiagramsView> {
+        self.side.view_mut::<DiagramsView>()
     }
 
     /// The browser view (the Browser tab's state), `None` only if the side panel lost its Browser view.
@@ -541,6 +580,21 @@ impl App {
         self.after_view_change(before);
     }
 
+    /// `open_view` and the "open \<view\>" voice phrases (VM-67): expands the column and shows the view `name` names, without
+    /// taking the keys. The answer is what the model reads; an unknown name changes nothing and lists the names.
+    pub(super) fn open_view_named(&mut self, name: &str) -> String {
+        let available = self.side.view_ids();
+        match super::view_names::resolve_view(name, &available) {
+            Ok(id) => {
+                self.side.set_collapsed(false);
+                self.select_view(id);
+                self.dirty = true;
+                format!("Opened {}.", super::view_names::display_name(id))
+            }
+            Err(message) => message,
+        }
+    }
+
     /// `/settings`: expands the column, shows the Settings tab and gives it the keys (as Ctrl+N does for Notes).
     pub(super) fn open_settings_tab(&mut self) {
         self.side.set_collapsed(false);
@@ -568,18 +622,32 @@ impl App {
         }
     }
 
-    /// Re-reads the changed files of the session (synchronous: a few git calls, once after each run and when the Files
-    /// tab is shown). The Files tab gets a dot when the list changed while it is not current. A failed read keeps the
-    /// list.
+    /// Re-reads the changed files of the session: after each run and when the Files tab is shown. Git runs on a thread (see
+    /// [`FilesView::refresh`]).
     pub(super) fn refresh_files(&mut self) {
         if self.session_cwd.is_none() {
             return;
         }
-        let changed = self
-            .side
-            .view_mut::<FilesView>()
-            .is_some_and(|files| files.refresh().unwrap_or(false));
-        if changed {
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.refresh();
+        }
+        self.mark_moved_files();
+    }
+
+    /// [`App::refresh_files`] that waits for git (see [`FilesView::refresh_now`]).
+    pub(super) fn refresh_files_now(&mut self) {
+        if self.session_cwd.is_none() {
+            return;
+        }
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.refresh_now();
+        }
+        self.mark_moved_files();
+    }
+
+    /// The Files tab gets a dot when its change list changed while it is not current.
+    fn mark_moved_files(&mut self) {
+        if self.side.view_mut::<FilesView>().is_some_and(FilesView::take_moved) {
             self.side.mark_unseen("files");
         }
     }
@@ -629,28 +697,25 @@ impl App {
         let Some(files) = self.side.view_mut::<FilesView>() else {
             return;
         };
-        let Some(path) = files.take_edited_path(call_id) else {
+        if files.take_edited_path(call_id).is_none() {
             return;
-        };
-        if files.file_edited(&path).unwrap_or(false) {
-            self.side.mark_unseen("files");
         }
+        files.files_written();
+        self.mark_moved_files();
     }
 
     /// A bash call ended: a command can write any file, so the Files view re-reads the changes and re-diffs the open
-    /// file whatever it is (see [`FilesView::command_ended`]); the tab gets a dot when the list changed while it is not
+    /// file whatever it is (see [`FilesView::files_written`]); the tab gets a dot when the list changed while it is not
     /// current. A command can also stage, commit or move the branch, so the Git tab re-reads its status too.
     pub(super) fn bash_ended(&mut self) {
         if self.session_cwd.is_none() {
             return;
         }
         self.refresh_git();
-        let Some(files) = self.side.view_mut::<FilesView>() else {
-            return;
-        };
-        if files.command_ended().unwrap_or(false) {
-            self.side.mark_unseen("files");
+        if let Some(files) = self.side.view_mut::<FilesView>() {
+            files.files_written();
         }
+        self.mark_moved_files();
     }
 
     /// The todo list the Todo view shows; the tab gets a dot when it is not current.
@@ -769,11 +834,25 @@ impl App {
         if !git_drawn && let Some(git) = self.side.view_mut::<GitView>() {
             git.hide_graph_image();
         }
-        let current = self.shown_tab();
+        let current = self.shown_tab().and_then(|_| self.side.active_id());
         for view in self.side.views_mut() {
             if Some(view.id()) != current {
                 view.hide_images();
             }
+        }
+    }
+
+    /// The terminal has lost its pictures (another program had the screen): the side views forget what they sent, so the next
+    /// frame sends it again.
+    pub(super) fn resend_pictures(&mut self) {
+        if let Some(diagrams) = self.side.view_mut::<DiagramsView>() {
+            diagrams.hide_images();
+        }
+        if let Some(git) = self.side.view_mut::<GitView>() {
+            git.hide_graph_image();
+        }
+        for view in self.side.views_mut() {
+            view.hide_images();
         }
     }
 
@@ -800,17 +879,34 @@ impl App {
             self.open_tab("diagrams");
             opened = true;
         }
-        let agents = self.side.view_mut::<AgentsView>().is_some_and(|a| a.tick(now));
-        let jobs = self.side.view_mut::<JobsView>().is_some_and(|j| j.tick(now));
+        let agents_shown = self.view_shown("agents");
+        let jobs_shown = self.view_shown("jobs");
+        let agents = self
+            .side
+            .view_mut::<AgentsView>()
+            .is_some_and(|a| a.tick(now, agents_shown));
+        let jobs = self
+            .side
+            .view_mut::<JobsView>()
+            .is_some_and(|j| j.tick(now, jobs_shown));
         let shown = self.shown_tab();
         let views = self.side.tick_views(now, shown);
         self.sync_git_sources();
         let git_shown = self.view_shown("git");
         let git = self.side.view_mut::<GitView>().is_some_and(|g| g.tick(now, git_shown));
-        let notes = self.side.view_mut::<NotesView>().is_some_and(|n| n.tick(now));
+        let notes_shown = self.view_shown("notes");
+        let files_shown = self.view_shown("files");
+        let notes = self
+            .side
+            .view_mut::<NotesView>()
+            .is_some_and(|n| n.tick(now, notes_shown));
         // Files takes its workers' results here too, so a listing that lands while the column is collapsed (or on
         // another tab) ends the loading shimmer under its rail icon without a click.
-        let files = self.side.view_mut::<FilesView>().is_some_and(|f| f.tick(now));
+        let files = self
+            .side
+            .view_mut::<FilesView>()
+            .is_some_and(|f| f.tick(now, files_shown));
+        self.mark_moved_files();
         let panel = self.side.tick(now);
         // A view's background result (a PDF page, its text) leaves its request for the app here, as after a key.
         self.drain_view_request(now);
@@ -855,15 +951,27 @@ impl App {
                 ("files", None),
             ];
         }
-        let agents = self.side.view::<AgentsView>().and_then(|a| a.next_deadline(now));
-        let jobs = self.side.view::<JobsView>().and_then(|j| j.next_deadline(now));
+        let agents = self
+            .side
+            .view::<AgentsView>()
+            .and_then(|a| a.next_deadline(now, self.view_shown("agents")));
+        let jobs = self
+            .side
+            .view::<JobsView>()
+            .and_then(|j| j.next_deadline(now, self.view_shown("jobs")));
         let views = self.side.views_deadline(now, self.shown_tab());
         let git = self
             .side
             .view::<GitView>()
             .and_then(|g| g.next_deadline(now, self.view_shown("git")));
-        let notes = self.side.view::<NotesView>().and_then(|n| n.next_deadline(now));
-        let files = self.side.view::<FilesView>().and_then(|f| f.next_deadline(now));
+        let notes = self
+            .side
+            .view::<NotesView>()
+            .and_then(|n| n.next_deadline(now, self.view_shown("notes")));
+        let files = self
+            .side
+            .view::<FilesView>()
+            .and_then(|f| f.next_deadline(now, self.view_shown("files")));
         [
             ("agents", agents),
             ("jobs", jobs),
@@ -1036,6 +1144,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if on_column && self.side.grabs_press(m) => {
                 self.side.handle_mouse(m);
                 self.side_drag = DividerDrag::Body;
+                self.give_body_keys(now);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
                 self.side.handle_mouse(m);
@@ -1059,6 +1168,12 @@ impl App {
             ..m
         };
         self.side.handle_mouse(click);
+        self.give_body_keys(now);
+    }
+
+    /// The column takes the keys after a press in its body (a click, or a press the view grabs, see
+    /// [`SideView::grabs_press`]), as a click on its header does. A view's open box keeps every key, so nothing is given.
+    fn give_body_keys(&mut self, now: Instant) {
         if !self.side.modal() {
             self.side.set_focused(true);
             self.edit.blur();

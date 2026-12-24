@@ -5,7 +5,8 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use image::DynamicImage;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder as _, RgbaImage};
 
 /// Largest base64 payload of one escape sequence (the protocol's limit).
 const CHUNK: usize = 4096;
@@ -13,33 +14,51 @@ const CHUNK: usize = 4096;
 const PLACEMENT: u32 = 1;
 
 /// Transmits `img` as image `id` (stored, not displayed: `a=t`), in chunks. The pixels are raw RGB (`f=24`), or RGBA
-/// (`f=32`) when the picture has alpha so that it stays transparent on the terminal, deflated with zlib (`o=z`): on a
+/// (`f=32`) when the picture has transparent pixels so that it stays transparent on the terminal, deflated with zlib (`o=z`): on a
 /// 1200x800 text page the base64 payload is 81 KB against 3.84 MB raw and 277 KB PNG, and it is the fastest of the three
 /// to prepare (see the commit message for the numbers). `None` when the deflate fails.
 pub(super) fn transmit(img: impl Into<DynamicImage>, id: u32) -> Option<String> {
     let img = img.into();
     let (w, h) = (img.width(), img.height());
-    let (format, raw) = if img.color().has_alpha() {
+    // A picture with alpha that uses none (a rendered page) goes as RGB: a quarter less for both sides to pack and unpack,
+    // and no wait in a multiplexer (see `transmit_png`).
+    let see_through = |img: &DynamicImage| match img {
+        DynamicImage::ImageRgba8(rgba) => rgba.pixels().any(|p| p.0[3] != u8::MAX),
+        other => other.color().has_alpha(),
+    };
+    let (format, raw) = if see_through(&img) {
         ("32", img.into_rgba8().into_raw())
     } else {
         ("24", img.into_rgb8().into_raw())
     };
-    let data = base64(&zlib(&raw)?);
+    Some(send(&format!("f={format},o=z,s={w},v={h}"), &zlib(&raw)?, id))
+}
+
+/// [`transmit`] of a small transparent picture as a PNG (`f=100`). A multiplexer that hands RGBA pixels to its terminal in a
+/// file (herdr) shows nothing in the picture's place until the terminal has read it; a PNG goes on with the frame it came in.
+pub(super) fn transmit_png(img: &RgbaImage, id: u32) -> Option<String> {
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(img, img.width(), img.height(), ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(send("f=100", &png, id))
+}
+
+/// The escapes that store `data` as image `id`; `format` is the keys that say what it is.
+fn send(format: &str, data: &[u8], id: u32) -> String {
+    let data = base64(data);
     let pieces: Vec<&[u8]> = data.as_bytes().chunks(CHUNK).collect();
     let mut out = String::with_capacity(data.len() + pieces.len() * 16 + 96);
     for (i, piece) in pieces.iter().enumerate() {
         let more = u8::from(i + 1 < pieces.len());
         let payload = String::from_utf8_lossy(piece);
         if i == 0 {
-            let _ = write!(
-                out,
-                "\x1b_Ga=t,f={format},o=z,s={w},v={h},i={id},q=2,m={more};{payload}\x1b\\"
-            );
+            let _ = write!(out, "\x1b_Ga=t,{format},i={id},q=2,m={more};{payload}\x1b\\");
         } else {
             let _ = write!(out, "\x1b_Gm={more};{payload}\x1b\\");
         }
     }
-    Some(out)
+    out
 }
 
 /// The raw pixels deflated as a zlib stream (RFC 1950), the form `o=z` asks for. Fast level: the cost is the worker's.
@@ -54,17 +73,48 @@ pub(super) fn place(id: u32, cols: u16, rows: u16) -> String {
     format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},C=1,q=2\x1b\\")
 }
 
-/// Displays rows `top..top + rows` of image `id`, a picture of `full_rows` rows of `cell` pixels, over `cols x rows`
-/// cells: the source rectangle is cut from the picture (`x`, `y`, `w`, `h` in pixels), so the terminal shows only those
-/// rows. The whole picture is [`place`], byte for byte.
-pub(super) fn place_window(id: u32, cols: u16, rows: u16, top: u16, cell: (u16, u16), full_rows: u16) -> String {
-    if top == 0 && rows == full_rows {
+/// Displays columns `left..left + cols` and rows `top..top + rows` of image `id`, a picture of `full_cols x full_rows`
+/// cells of `cell` pixels, over `cols x rows` cells: the source rectangle is cut from the picture (`x`, `y`, `w`, `h` in
+/// pixels), so the terminal shows only that window. The whole picture is [`place`], byte for byte.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the image size, the window and the cell are each a pair"
+)]
+pub(super) fn place_window(
+    id: u32,
+    cols: u16,
+    rows: u16,
+    left: u16,
+    top: u16,
+    cell: (u16, u16),
+    full_cols: u16,
+    full_rows: u16,
+) -> String {
+    if left == 0 && top == 0 && cols == full_cols && rows == full_rows {
         return place(id, cols, rows);
     }
     let (cell_w, cell_h) = (u32::from(cell.0), u32::from(cell.1));
+    let x = u32::from(left) * cell_w;
     let y = u32::from(top) * cell_h;
     let (w, h) = (u32::from(cols) * cell_w, u32::from(rows) * cell_h);
-    format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},x=0,y={y},w={w},h={h},C=1,q=2\x1b\\")
+    format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},x={x},y={y},w={w},h={h},C=1,q=2\x1b\\")
+}
+
+/// Displays the pixels `src` (x, y, width, height) of image `id` over `cells` (columns, rows) at the cursor, as its placement
+/// `placement` at `depth` (below 0: under the text). Another placement of the image with the same number moves.
+pub(super) fn place_part(id: u32, placement: u32, depth: i32, cells: (u16, u16), src: [u32; 4]) -> String {
+    let [left, top, width, height] = src;
+    let (cols, rows) = cells;
+    format!(
+        "\x1b_Ga=p,i={id},p={placement},z={depth},c={cols},r={rows},x={left},y={top},w={width},h={height},C=1,q=2\x1b\\"
+    )
+}
+
+/// Queues the delete of the placements `kept + 1..=had` of image `id`; the image's data stays on the terminal.
+pub(super) fn drop_placements(out: &mut Vec<u8>, id: u32, kept: usize, had: usize) {
+    for placement in kept + 1..=had {
+        out.extend_from_slice(format!("\x1b_Ga=d,d=i,i={id},p={placement},q=2\x1b\\").as_bytes());
+    }
 }
 
 /// Frees image `id` and its placements.
@@ -192,16 +242,36 @@ mod tests {
     }
 
     #[test]
+    fn a_page_with_alpha_it_does_not_use_goes_as_rgb_and_a_tile_as_a_png() {
+        use image::Rgba;
+        let page = RgbaImage::from_pixel(4, 4, Rgba([250, 250, 248, 255]));
+        assert!(transmit(page, 1).expect("zlib").starts_with("\x1b_Ga=t,f=24,"));
+        let mut tile = RgbaImage::new(160, 160);
+        tile.put_pixel(3, 3, Rgba([255, 0, 0, 255]));
+        assert!(transmit(tile.clone(), 1).expect("zlib").starts_with("\x1b_Ga=t,f=32,"));
+        let png = transmit_png(&tile, 7).expect("a PNG");
+        assert!(
+            png.starts_with("\x1b_Ga=t,f=100,i=7,q=2,m=0;"),
+            "one small escape: {png:.60}"
+        );
+        assert!(png.len() < 2000, "{} bytes for an empty tile", png.len());
+    }
+
+    #[test]
     fn placement_escape() {
         assert_eq!(place(3, 12, 6), "\x1b_Ga=p,i=3,p=1,c=12,r=6,C=1,q=2\x1b\\");
     }
 
     #[test]
-    fn window_placement_cuts_the_source_rows() {
-        assert_eq!(place_window(3, 12, 6, 0, (10, 20), 6), place(3, 12, 6));
+    fn window_placement_cuts_the_source_rows_and_columns() {
+        assert_eq!(place_window(3, 12, 6, 0, 0, (10, 20), 12, 6), place(3, 12, 6));
         assert_eq!(
-            place_window(3, 12, 3, 2, (10, 20), 9),
+            place_window(3, 12, 3, 0, 2, (10, 20), 12, 9),
             "\x1b_Ga=p,i=3,p=1,c=12,r=3,x=0,y=40,w=120,h=60,C=1,q=2\x1b\\"
+        );
+        assert_eq!(
+            place_window(3, 8, 3, 2, 1, (10, 20), 12, 9),
+            "\x1b_Ga=p,i=3,p=1,c=8,r=3,x=20,y=20,w=80,h=60,C=1,q=2\x1b\\"
         );
     }
 

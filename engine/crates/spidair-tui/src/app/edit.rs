@@ -18,6 +18,7 @@ use crate::dialog::{Confirm, Dialog};
 use crate::panel::changes_local;
 use crate::panel::edit::Mode;
 use crate::panel::edit::compare;
+use crate::panel::image::{ImageMode, detect};
 use crate::panel::side::files::FilesView;
 use crate::panel::side::jobs::JobsView;
 use crate::panel::side::{ViewRequest, tab_file_type};
@@ -231,11 +232,11 @@ impl App {
         } = open;
         // Read the session's changed files first: only the Files tab's show, a run's end and an edit call fill that list,
         // so a bare `/edit`, ctrl+alt+e or the Git tab's `enter` would otherwise hand the pane a list this session never
-        // scanned (`not a changed file` on a file that is changed). One git scan on the keypress is the cost the Files
-        // tab already pays; a failed one (no repository) keeps the list, and the pane opens the file as the file.
+        // scanned (`not a changed file` on a file that is changed). This keypress waits for one git scan; a failed one
+        // (no repository) keeps the list, and the pane opens the file as the file.
         let files = side == EditSide::Files;
         if files {
-            self.refresh_files();
+            self.refresh_files_now();
         }
         // What the pane reads: the session's changed files and the folder their paths are relative to.
         let cwd = self.session_cwd.clone();
@@ -343,17 +344,34 @@ impl App {
         self.open_edit_view(None, None, now);
     }
 
-    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. With no
-    /// such tab, a notice names the extension pack that provides the file type.
-    fn open_tab_file(&mut self, path: &Path, now: Instant) {
+    /// Opens `path` in the side tab that accepts its file type (see `SideView::accepts`) and selects that tab. A view
+    /// hosted by another tab (the PDF view, hosted by Diagrams) has no tab: its host lists the file and is selected. With
+    /// no such tab, a notice names the extension pack that provides the file type.
+    pub(super) fn open_tab_file(&mut self, path: &Path, now: Instant) {
         let opened = self.side.views_mut().find(|view| view.accepts(path)).map(|view| {
             view.open_file(path);
-            view.id()
+            (view.id(), view.host())
         });
         match (opened, tab_file_type(path)) {
-            (Some(id), _) => {
+            (Some((id, host)), _) => {
+                // The view draws the file's pages as images: it needs the terminal's capabilities and the `panel.images`
+                // mode, which the probe gives only to the views it knows (Diagrams, Git graph, browser). Without them the
+                // view keeps its blank default and every page draws as the `[image]` placeholder.
+                if self.panel.images != ImageMode::Off {
+                    let caps = self.browser_caps.unwrap_or_else(detect);
+                    self.set_image_caps(caps);
+                }
                 self.side.set_collapsed(false);
-                self.select_view(id);
+                match host {
+                    Some(host) => {
+                        let label = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        self.side.show_in_host(id, &label);
+                        self.select_view(host);
+                    }
+                    None => self.select_view(id),
+                }
             }
             (None, Some(kind)) => self.widgets.notify(
                 format!(
@@ -386,12 +404,10 @@ impl App {
             ViewRequest::ReplyRun { id, .. } => self.ask_reply_run(id),
             ViewRequest::AnswerQuestion { id, answer } => self.send_command(AppCommand::AnswerQuestion { id, answer }),
             ViewRequest::DoneInbox { id } => self.send_command(AppCommand::InboxDone(id)),
-            ViewRequest::SeenInbox { ids } => self.send_command(AppCommand::InboxSeen(ids)),
             ViewRequest::OpenFile { path } => self.open_tab_file(&path, now),
             ViewRequest::AttachImage { bytes, mime } => {
                 self.attach_clipboard_image(&ClipboardImage { bytes, mime }, now);
             }
-            ViewRequest::ReplyThread { id, label } => self.attach_reply(id, &label),
             ViewRequest::SaveSetting { save, value } => {
                 self.adopt_jobs_shell(&save, &value);
                 self.adopt_file_pins(&save, &value);
@@ -422,8 +438,13 @@ impl App {
         if path.as_slice() != ["jobs", "shell"] {
             return;
         }
+        self.set_jobs_shell(program.to_owned());
+    }
+
+    /// The next start of the Jobs tab's shell runs `program`.
+    pub(super) fn set_jobs_shell(&mut self, program: String) {
         if let Some(jobs) = self.side.view_mut::<JobsView>() {
-            jobs.set_shell_program(program.to_owned());
+            jobs.set_shell_program(program);
         }
     }
 

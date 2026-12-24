@@ -303,6 +303,9 @@ fn load_agents(dirs: &[PathBuf], available: &[&str]) -> (Vec<AgentDef>, Vec<Stri
     (defs, problems)
 }
 
+/// The agent of a call that names none.
+pub const DEFAULT_AGENT: &str = "delegate";
+
 /// The built-in agent used when no agent is named: the vendored pi-subagents `delegate` (its prompt appends to the
 /// default system prompt; its tools are the read/bash/edit/write set of the package).
 pub fn delegate() -> AgentDef {
@@ -1047,5 +1050,50 @@ mod tests {
             let tools = def.tools.as_ref().unwrap();
             assert!(tools.iter().any(|t| t == "job"), "{name}: {tools:?}");
         }
+    }
+
+    #[test]
+    fn an_agent_inherits_context_and_skills_unless_its_file_says_no() {
+        let def = parse("---\nname: x\ndescription: d\n---\nbody\n", None).unwrap();
+        assert!(def.inherit_project_context && def.inherit_skills);
+        let off = "---\nname: x\ndescription: d\ninheritProjectContext: false\ninheritSkills: false\n---\nbody\n";
+        let def = parse(off, None).unwrap();
+        assert!(!def.inherit_project_context && !def.inherit_skills);
+    }
+
+    #[test]
+    fn a_runner_sees_the_builtin_scanned_and_project_agents_and_each_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, agent_dir, scan) = (
+            dir.path().join("work"),
+            dir.path().join("agent"),
+            dir.path().join("scan"),
+        );
+        let project = cwd.join(".spidair/agents");
+        for d in [&project, &agent_dir, &scan] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let settings = serde_json::json!({"subagents": {"agentScanDirs": [scan]}});
+        fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
+        let file = |name: &str, tools: &str| format!("---\nname: {name}\ndescription: d\ntools: {tools}\n---\nbody\n");
+        fs::write(scan.join("scanned.md"), file("scanned", "read, bg_wait")).unwrap();
+        fs::write(project.join("mine.md"), file("mine", "read, teleport")).unwrap();
+        fs::write(project.join("broken.md"), "no front matter").unwrap();
+        let known = ["read", "bash", "edit", "write", "job", "subagent", "contact_supervisor"];
+        let (defs, problems) = discover_for(None, &cwd, &agent_dir, &known);
+        let tools = |name: &str| find(&defs, name).unwrap().tools.clone().unwrap();
+        assert_eq!(tools("scanned"), ["read", "job"]);
+        assert_eq!(tools("mine"), ["read"]);
+        assert!(find(&defs, "delegate").is_ok(), "the built-in agents are there");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("agent definition skipped: ") && p.contains("broken.md")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.contains(&"agent tools: mine: tool teleport is not in the Rust engine; dropped".to_owned()),
+            "{problems:?}"
+        );
     }
 }

@@ -3,7 +3,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-use spidair_pdf::wire::Reply;
+use spidair_pdf::annot::{Annot, Shape};
+use spidair_pdf::wire::{Envelope, Reply, Request};
 
 #[path = "../src/fixture.rs"]
 mod fixture;
@@ -49,5 +50,75 @@ fn the_helper_answers_info_render_and_text_then_exits_when_its_input_closes() {
         replies[2].text.as_deref().is_some_and(|t| t.contains("Hello")),
         "{:?}",
         replies[2].text
+    );
+}
+
+/// Sends `requests` to a helper of its own and gives its replies.
+#[expect(clippy::expect_used, reason = "a test's own helper: a failure here is the test's")]
+fn ask(requests: &[Request]) -> Vec<Reply> {
+    let helper =
+        std::env::var("NEXTEST_BIN_EXE_spidair-pdf").unwrap_or_else(|_| env!("CARGO_BIN_EXE_spidair-pdf").to_owned());
+    let mut child = Command::new(helper)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the helper starts");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    for (id, request) in (1..).zip(requests) {
+        let request = request.clone();
+        let line = serde_json::to_string(&Envelope { id, request }).expect("a request");
+        writeln!(stdin, "{line}").expect("write");
+    }
+    drop(stdin);
+    let replies = stdout
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("a line")).expect("a reply"))
+        .collect();
+    assert!(child.wait().expect("the helper exits").success());
+    replies
+}
+
+#[test]
+fn a_mark_saved_in_the_pdf_is_read_back_and_left_out_of_its_page() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("turned.pdf");
+    fixture::write_page(&path, &[("Rotate", 90.into())]).expect("the fixture is written");
+    let mark = Annot {
+        id: "spidair-1".into(),
+        page: 0,
+        color: [221, 51, 51],
+        width: 3.0,
+        filled: true,
+        shape: Shape::Rect {
+            rect: [20.0, 30.0, 120.0, 80.0],
+        },
+    };
+    let render = Request::Render {
+        path: path.clone(),
+        page: 0,
+        scale: 1.0,
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 300,
+        annots: Vec::new(),
+        marks: Vec::new(),
+    };
+    let info = Request::Info { path: path.clone() };
+    let save = Request::Save {
+        path: path.clone(),
+        out: path,
+        annots: vec![mark.clone()],
+        notes: Vec::new(),
+        seen: None,
+    };
+    let replies = ask(&[render.clone(), save, info, render]);
+    assert_eq!(replies[1].error, None);
+    assert_eq!(replies[2].annots.len(), 1);
+    assert!(replies[2].annots[0].looks_like(&mark), "{:?}", replies[2].annots);
+    assert_eq!(
+        replies[0].png, replies[3].png,
+        "the page's picture does not have the mark: the tab draws it"
     );
 }

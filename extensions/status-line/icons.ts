@@ -44,14 +44,14 @@ export interface Glyphs {
 }
 
 const UNICODE: Glyphs = {
-  spinner: ["▀", "▐", "▄", "▌"],
+  spinner: ["-", "\\", "|", "/"],
   folder: "/",
   branch: "±",
   dirtyPrefix: "?",
   up: "↑",
   down: "↓",
   cacheHit: "~",
-  context: "█",
+  context: "ctx",
   thinkTokens: "+",
   speed: "»",
   duration: "@",
@@ -65,7 +65,8 @@ const UNICODE: Glyphs = {
   fill: "─",
   ellipsis: "…",
   dot: "·",
-  thinkingLevel: { off: "·", minimal: ".", low: "░", medium: "▒", high: "▓", xhigh: "█", max: "█" },
+  // No level glyph: the level's name is printed beside it.
+  thinkingLevel: { off: "", minimal: "", low: "", medium: "", high: "", xhigh: "", max: "" },
   state: { loading: "~", ready: "•", swapping: "=", busy: "o", blocked: "!" },
 };
 

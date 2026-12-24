@@ -31,6 +31,7 @@ use spidair_tui::Theme;
 use spidair_tui::app::{App, UiRequest};
 use spidair_tui::panel::files::icons::{self, Kind};
 use spidair_tui::panel::settings::{GitGraph, PanelSettings};
+use spidair_tui::panel::side::files::FilesView;
 use spidair_tui::prompt_frame::icons::IconMode;
 use spidair_types::{AgentEvent, AssistantMessage, ContentBlock, Message};
 
@@ -236,10 +237,21 @@ fn toggle(app: &mut App) {
     key(app, KeyCode::Char('e'), KeyModifiers::CONTROL | KeyModifiers::ALT);
 }
 
+/// Ticks the app until git has answered the Files tab's scan, which runs on a thread.
+fn git_answers(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.side().view::<FilesView>().is_some_and(FilesView::is_scanning) {
+        assert!(Instant::now() < deadline, "git answered in time");
+        thread::sleep(Duration::from_millis(2));
+        app.tick(Instant::now());
+    }
+}
+
 /// Shows the Files tab, which scans the session's changed files (`App::after_view_change`): the list the pane reads as
 /// "the changed files" and lists in `[`/`]`.
 fn files_tab(app: &mut App) {
     alt(app, '3');
+    git_answers(app);
 }
 
 /// Puts the column on the Git tab, whose frame holds no path and no clock: the snapshots stay the same on every
@@ -405,12 +417,12 @@ fn assert_git_column(side: &[String], frame: usize) {
     );
     assert!(
         side.iter()
-            .any(|row| row.trim_start_matches(['║']).trim_start().starts_with("M a.txt")),
+            .any(|row| row.trim_start_matches(['┃']).trim_start().starts_with("M a.txt")),
         "its row: {side:?}"
     );
     assert!(
         side.get(..frame)
-            .is_some_and(|pane| pane.iter().all(|row| row.starts_with('║'))),
+            .is_some_and(|pane| pane.iter().all(|row| row.starts_with('┃'))),
         "the column keeps its divider beside the pane: {side:?}"
     );
 }
@@ -654,7 +666,7 @@ fn the_notes_tab_shows_its_folder_and_one_note() {
     let absolute = notes.display().to_string();
     // The column's header, its rule, then the modeline.
     let shown_path = side[2]
-        .trim_start_matches(['║'])
+        .trim_start_matches(['┃'])
         .trim()
         .trim_end_matches('…')
         .to_owned();
@@ -783,7 +795,7 @@ fn the_pane_stays_out_of_the_side_column_at_100_and_80_columns() {
         for y in 0..u16::try_from(frame).unwrap_or(u16::MAX) {
             assert_eq!(
                 buf[(side_x, y)].symbol(),
-                "║",
+                "┃",
                 "row {y} at {width}: the column's divider, not the pane"
             );
         }
@@ -1025,7 +1037,7 @@ fn the_pane_re_derives_its_rect_when_the_side_width_changes() {
             }
             assert_eq!(
                 buf[(side_after, y)].symbol(),
-                "║",
+                "┃",
                 "{route} wider {wider}: row {y} at the divider, not the pane"
             );
         }

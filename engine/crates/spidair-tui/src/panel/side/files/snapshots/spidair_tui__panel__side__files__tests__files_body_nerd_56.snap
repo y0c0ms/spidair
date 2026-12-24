@@ -3,8 +3,8 @@ source: crates/spidair-tui/src/panel/side/files/tests.rs
 expression: "screen(&render(&mut v, 56, 16))"
 ---
  1  session   2  /   3  docs                   + pin
-/  work  spidair-dev  engine
- search the project  ( / or ctrl+p )  Names   Contents
+/workspidair-devengine
+ search in engine  ( / or ctrl+p )    Names   Contents
 [ ] changed only                              sort: name
 ────────────────────────────────────────────────────────
   ..
@@ -16,5 +16,5 @@ expression: "screen(&render(&mut v, 56, 16))"
    config.yaml
   󰈟 photo.png
  ↵ open   @ attach
-enter open · / search · ctrl+p anywhere · 1-9 roots · c…
-+ pin · x unpin · alt+←/→ move · c changed · s sort · r…
+enter open · / search · ctrl+p anywhere · shift+enter r…
++ or alt+p pins · . session · c changed · s sort · r re…

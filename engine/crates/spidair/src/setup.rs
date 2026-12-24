@@ -17,11 +17,11 @@ use spidair_lazy::{Bundle, CallGate, Registry, STANDARD_BUNDLES, is_core};
 use spidair_provider::BearerToken;
 use spidair_provider::{Auth, BustCause, BustNotifier, CacheOptions, CacheStats};
 use spidair_rolebash::RoleBashGate;
-use spidair_session::{Context, Session};
+use spidair_session::{Context, SaveNotice, Session};
 use spidair_todo::TodoStore;
 use spidair_types::{
-    AgentEvent, BoxFuture, Error, Model, Provider, Result, Secret, ThinkingLevel, Tool, ToolContext, ToolDef,
-    ToolOutcome, ToolOutput, ids,
+    BoxFuture, Error, Model, Provider, Result, Secret, ThinkingLevel, Tool, ToolContext, ToolDef, ToolOutcome,
+    ToolOutput, ids,
 };
 
 use crate::approve;
@@ -30,6 +30,7 @@ use crate::cache_notice;
 use crate::compact_headless::HeadlessCompaction;
 use crate::compact_host::{HostCompaction, SharedSession, lock};
 use crate::prompt;
+use crate::resumed_effort::resumed_effort;
 use crate::session_lookup;
 use crate::skills;
 use crate::usage_host;
@@ -40,9 +41,20 @@ use spidair::rewind::{self, Rewind};
 pub(crate) const SUBAGENT_TOOL: &str = "subagent";
 pub(crate) const CONTACT_SUPERVISOR_TOOL: &str = "contact_supervisor";
 
-/// Records the finished message of `event` in `session` (Pi's `AgentSession` persistence); other events are not saved.
-pub(crate) fn save_event(session: &SharedSession, event: &AgentEvent) -> Result<()> {
-    spidair_session::save_event(&mut lock(session), event)
+/// The line a run says for a notice of the saving of its session (see `spidair_session::SaveWatch`). What matters comes first:
+/// the screen shows a notice on one line and cuts it at its width.
+pub(crate) fn save_notice(notice: &SaveNotice) -> String {
+    match notice {
+        SaveNotice::Lost => "Not saved any more: the session file is gone. /clone saves to a new file.".to_owned(),
+        SaveNotice::ReadOnly(why) => {
+            format!("Not saved: this session is read-only. /clone saves to a new file. ({why})")
+        }
+        SaveNotice::Waiting(why) => {
+            format!("The session file takes no writes now: messages are kept and saved later. ({why})")
+        }
+        SaveNotice::SavedAgain => "The session is saved again, with every message kept meanwhile.".to_owned(),
+        SaveNotice::Failed(why) => format!("Not saved in the session: {why}"),
+    }
 }
 
 /// Whether the session has stopped being saved, its file having failed to take a write (see
@@ -65,6 +77,8 @@ pub(crate) struct Built {
     pub(crate) base: BasePrompt,
     /// The task list the `todo` tool writes, for the extensions (`ExtHost::set_todo_store`).
     pub(crate) todo: TodoStore,
+    /// The run's skill switches (`/skills`), shared with the prompt and the injection.
+    pub(crate) control: Arc<spidair_skills::Control>,
 }
 
 /// The resumed context of `session` (see `Session::build_context`): none without a session, or with an empty one.
@@ -320,8 +334,8 @@ impl Tool for ModeGated {
 /// The bundles come in two waves: the standard bundles that own at least one tool here, in [`STANDARD_BUNDLES`] table
 /// order (each tool keeps its incoming order inside its bundle); then one single-tool bundle per leftover dormant tool,
 /// in incoming order, with the tool name as the bundle id (see [`bundle_of`]). A standard bundle that owns no tool
-/// here is not built.
-fn split_dormant(tools: Vec<Arc<dyn Tool>>) -> (Vec<Arc<dyn Tool>>, Vec<Bundle>) {
+/// here is not built; `mcp` keeps its place when its tools are still being asked for (`mcp_late`).
+fn split_dormant(tools: Vec<Arc<dyn Tool>>, mcp_late: bool) -> (Vec<Arc<dyn Tool>>, Vec<Bundle>) {
     let (eager, dormant): (Vec<_>, Vec<_>) = tools
         .into_iter()
         .partition(|tool| bundle_of(&tool.definition().name).is_none());
@@ -332,10 +346,10 @@ fn split_dormant(tools: Vec<Arc<dyn Tool>>) -> (Vec<Arc<dyn Tool>>, Vec<Bundle>)
             .filter(|tool| standard_bundle_of(&tool.definition().name) == Some(standard.id))
             .cloned()
             .collect();
-        if !owned.is_empty()
-            && let Some(bundle) = Bundle::standard(standard.id, owned)
-        {
-            bundles.push(bundle);
+        if !owned.is_empty() {
+            bundles.extend(Bundle::standard(standard.id, owned));
+        } else if mcp_late && standard.id == "mcp" {
+            bundles.extend(Bundle::reserved(standard.id));
         }
     }
     for tool in dormant {
@@ -390,51 +404,71 @@ fn register_job_and_restore(registry: &Registry, agent: &Agent, session: Option<
         &["job status", "cancel the job", "job list"],
         vec![tool],
     ));
-    if let Some(shared) = session {
-        let (id, path) = {
-            let session = lock(shared);
-            (session.id().to_owned(), session.path_from(0)?)
-        };
-        let native = spidair_agent::declares_mid_conversation(&agent.config().model);
-        let config = agent.config();
-        let mut core: Vec<String> = config.tools.iter().map(|tool| tool.definition().name).collect();
-        if config.job_tool {
-            core.push(JOB_TOOL_NAME.into());
-        }
-        agent.set_tool_loads(crate::resume_loads::tool_loads(&id, &path, registry, native, &core));
+    match session {
+        Some(shared) => restore_loads(registry, agent, shared, None),
+        None => Ok(()),
     }
+}
+
+/// Brings `registry` and the tool changes `agent` sends to the state the conversation of `session` left: what it loaded, by
+/// prompt, `enable_tools`, `tool_search` and compaction, each at the turn it was loaded on. Used at the start, and when the
+/// running process replaces its conversation (`/new`, `/resume`, `/fork`, `/clone`, `/tree`): the loads of the conversation
+/// before it are forgotten, or they would be declared in the fixed tool list of this one and move its whole cached prefix.
+/// `cut_from` is the session whose conversation this one is a part of (`/tree`, `/fork`, `/clone`): what was sent for it
+/// still holds (see [`spidair_types::ToolLoads::part_of`]).
+pub(crate) fn restore_loads(
+    registry: &Registry,
+    agent: &Agent,
+    session: &SharedSession,
+    cut_from: Option<String>,
+) -> Result<()> {
+    let (id, path) = {
+        let session = lock(session);
+        // The outline, not the whole path: parsing every answer and output of a long session was most of its start, and the
+        // largest thing a resume ever held.
+        let outline = session.path_outline(&crate::resume_loads::READ_RESULTS)?;
+        (session.id().to_owned(), outline)
+    };
+    registry.forget_loads();
+    let config = agent.config();
+    let native = spidair_agent::declares_mid_conversation(&config.model);
+    let mut core: Vec<String> = config.tools.iter().map(|tool| tool.definition().name).collect();
+    if config.job_tool {
+        core.push(JOB_TOOL_NAME.into());
+    }
+    // The conversation it was cut from may itself be a part of an earlier one no request followed since.
+    let part_of: Vec<String> = cut_from.map_or_else(Vec::new, |from| {
+        let before = config.tool_loads.iter().flat_map(|loads| &loads.part_of);
+        let mut ids: Vec<String> = before.filter(|id| **id != from).cloned().collect();
+        ids.insert(0, from);
+        ids
+    });
+    let mut loads = crate::resume_loads::tool_loads(&id, &path, registry, native, &core, part_of);
+    if let Some(record) = &mut loads {
+        crate::resume_loads::name_calls(record, &lock(session))?;
+    }
+    agent.set_tool_loads(loads);
     Ok(())
 }
 
-/// The refusal of the thinking level `chosen` at startup on a resumed session whose recorded level is `recorded`. A startup
-/// change has no question to ask, so a change that the session's fixed request effort cannot take is refused in every
-/// mode (see `spidair_rpc::fixed_effort_refusal`). Only the session's own model keeps that effort, so another model is not
-/// refused.
-fn print_thinking_refusal(
-    resumed: Option<&Context>,
+/// The refusal of the thinking level `chosen` at startup on a resumed session whose recorded level is `recorded` and whose
+/// requests are fixed at `effort` on `model` (see [`resumed_effort`]; `None`: nothing is cached, any level goes). A startup
+/// change has no question to ask, so a change the cached requests cannot take is refused in every mode: one to or from off on
+/// any model (`spidair_rpc::off_refusal`), and any other on a model without a cache-safe switch
+/// (`spidair_rpc::fixed_effort_refusal`).
+fn startup_thinking_refusal(
+    effort: Option<ThinkingLevel>,
     model: &Model,
     recorded: ThinkingLevel,
     chosen: ThinkingLevel,
 ) -> Option<String> {
-    let context = resumed.filter(|c| same_model(c, model))?;
-    spidair_rpc::fixed_effort_refusal(
-        model,
-        spidair_agent::fixed_request_thinking(&context.messages).is_some(),
-        recorded,
-        chosen,
-    )
+    let effort = effort.filter(|_| chosen != recorded)?;
+    spidair_rpc::off_refusal(model, effort, chosen)
+        .or_else(|| spidair_rpc::fixed_effort_refusal(model, true, recorded, chosen))
 }
 
-/// Whether the resumed conversation `context` was sent with `model`: the provider and the model id of its last model
-/// change or message (`Context::model`). Another model starts a new cache, so its request effort is not kept.
-fn same_model(context: &Context, model: &Model) -> bool {
-    context
-        .model
-        .as_ref()
-        .is_some_and(|m| m.provider == model.provider && m.model_id == model.id)
-}
-
-/// Records the model and thinking level in the session: always for a new one, on change for a resumed one.
+/// Records the model and the chosen thinking level (which the model may lack, see `spidair_rpc::sent_level`) in the session:
+/// always for a new one, on change for a resumed one.
 fn record_settings(
     session: &mut Session,
     resumed: Option<&Context>,
@@ -457,13 +491,10 @@ fn record_settings(
 /// Registers the saved llama-swap entry of the spidair config file (`SPIDAIR_CONFIG`, else the usual path) and
 /// refreshes its models from the server's own `GET /v1/models`, keeping the list the setup saved when it does not
 /// answer (see [`Config::refresh_llama_swap`]). A broken file is logged and llama-swap is skipped.
-#[expect(
-    clippy::print_stderr,
-    reason = "startup, before the TUI takes the screen: the line is printed once, on the terminal"
-)]
 pub(crate) async fn register_llama_swap(config: &mut Config, env: &Env) {
+    let _step = spidair_types::startup_steps::waiting("the model list of the llama-swap server");
     if let Err(e) = config.refresh_llama_swap(&skills::config_path(env)).await {
-        eprintln!("spidair: llama-swap skipped: {e}");
+        crate::external_host::say_early(&format!("llama-swap skipped: {e}"));
     }
 }
 
@@ -482,6 +513,31 @@ pub(crate) fn cache_options(
         long_retention: Some(long_cache_retention(agent_dir, session)),
         ..CacheOptions::default()
     }
+}
+
+/// A resumed session whose history starts with a local summary (step 4 of the self-heal ladder) sends its tools again on its
+/// first request, which the process that made the summary did not send. The bust is predicted, so it is announced before that
+/// request, like any predicted bust: the session was unusable before, so no question is asked.
+fn announce_local_summary(notify: &BustNotifier, context: &Context) {
+    // A compaction keeps the system state before its summary, so the summary is not always the first message.
+    let summarised = context.messages.iter().any(
+        |m| matches!(m, spidair_types::Message::CompactionSummary(c) if c.summary == spidair_types::LOCAL_SUMMARY),
+    );
+    if !summarised {
+        return;
+    }
+    let chars: usize = context
+        .messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map_or(0, |s| s.len()))
+        .sum();
+    notify(
+        &format!(
+            "Prompt cache will be busted: the session was summarised locally, so its first request sends its tools again (about {} tokens will be reprocessed).",
+            chars / 4
+        ),
+        BustCause::PrefixChange,
+    );
 }
 
 /// The bust notifier of a run: every bust is appended to `spidair.log` as `cache bust: <warning text>` (the warning
@@ -686,6 +742,7 @@ pub(crate) fn build(args: &Args, config: &Config, cwd: &Path, extra: Vec<Arc<dyn
             cache_stats: CacheStats::default(),
             edit_baselines: None,
             notify: None,
+            mcp_late: false,
         },
     )
 }
@@ -734,15 +791,24 @@ pub(crate) fn build_with(
     let pattern = model_pattern(args, resumed.as_ref())?;
     let resolved = config.resolve(pattern.as_deref())?;
     let resumed_thinking = resumed.as_ref().and_then(|c| c.thinking_level.as_deref()?.parse().ok());
-    let thinking = args.thinking.or(resumed_thinking).unwrap_or(resolved.thinking);
-    let recorded = resumed_thinking.unwrap_or(resolved.thinking);
-    if let Some(message) = print_thinking_refusal(resumed.as_ref(), &resolved.model, recorded, thinking) {
+    // The levels as the model sends them: `off` on a model that always thinks is its lowest level, and a session that said
+    // `off` would refuse every later change as one that turns thinking on.
+    let sent = |level| spidair_rpc::sent_level(&resolved.model, level);
+    let chosen = args.thinking.or(resumed_thinking).unwrap_or(resolved.thinking);
+    let thinking = sent(chosen);
+    let recorded = sent(resumed_thinking.unwrap_or(resolved.thinking));
+    // Read before `record_settings` below adds this start's own entries.
+    let effort = resumed
+        .as_ref()
+        .zip(session.as_ref())
+        .and_then(|(context, s)| resumed_effort(context, s.after_last_reply(), &resolved.model));
+    if let Some(message) = startup_thinking_refusal(effort, &resolved.model, recorded, thinking) {
         return Err(Error::Config(message));
     }
     let session_id = session.as_ref().map_or_else(ids::new_session_id, |s| s.id().to_owned());
     let mut extra = extra;
     if let Some(s) = session.as_mut() {
-        record_settings(s, resumed.as_ref(), &resolved, thinking)?;
+        record_settings(s, resumed.as_ref(), &resolved, chosen)?;
     }
     spidair_types::startup_mark("settings");
     let session = session.map(|s| Arc::new(Mutex::new(s)));
@@ -820,7 +886,11 @@ pub(crate) fn build_with(
     } else {
         tools
     };
-    let (tools, bundles) = if top { split_dormant(tools) } else { (tools, Vec::new()) };
+    let (tools, bundles) = if top {
+        split_dormant(tools, links.mcp_late)
+    } else {
+        (tools, Vec::new())
+    };
     let lazy = top.then(|| {
         let gate: Arc<dyn CallGate> = Arc::new(HookGate(Arc::clone(&wiring.tool_hook)));
         let registry = Registry::new(Vec::new(), bundles, Some(gate));
@@ -843,13 +913,20 @@ pub(crate) fn build_with(
     // The stats are shared with the compactions below: a compaction forgets the previous request (see `cache_notice`).
     let cache = links.cache_stats.clone();
     let session_long = session.as_ref().and_then(|s| lock(s).cache_retention());
+    if let Some(context) = resumed.as_ref() {
+        announce_local_summary(&logged_bust(links.bust.clone(), crate::ext_host::log_line), context);
+    }
     let provider = build_provider_with(
         &resolved.model,
         resolved.auth.as_ref(),
         cache_options(config.dir().path(), session_long, cache.clone(), links.bust.clone()),
     )?;
     let mut cfg = AgentConfig::new(provider, resolved.model.clone());
+    // Off: a limit ends the run at once, inside the request and after it.
+    cfg.longest_wait = config.settings().longest_wait();
+    cfg.usage_wait = cfg.longest_wait.is_some();
     cfg.usage_source = Some(Arc::new(usage_host::Windows(usage_service)));
+    let control = Arc::new(spidair_skills::Control::open(config.dir().path()));
     let base = BasePrompt {
         names: names.iter().map(|name| (*name).to_owned()).collect(),
         headless,
@@ -859,6 +936,8 @@ pub(crate) fn build_with(
         env: env.clone(),
         replaced: args.system_prompt.clone(),
         appended: args.append_system_prompt.clone(),
+        control: Arc::clone(&control),
+        built: Arc::new(Mutex::new(None)),
     };
     let base_prompt = base.text(cwd);
     cfg.system_prompt = wiring.system_prompt(&base_prompt);
@@ -896,17 +975,20 @@ pub(crate) fn build_with(
         } else {
             Arc::new(HostCompaction::new(shared.clone(), settings)) as Arc<dyn Compaction>
         };
-        cfg.compaction = Some(cache_notice::after_compaction(host, cache));
+        cfg.compaction = Some(skills::after_compaction(
+            cache_notice::after_compaction(host, cache),
+            Arc::clone(&control),
+        ));
     }
     cfg.notify = links.notify;
     let agent = Agent::new(cfg);
+    agent.set_thinking_as(chosen, thinking);
     if let Some(registry) = &lazy {
         register_job_and_restore(registry, &agent, session.as_ref())?;
     }
     spidair_types::startup_mark("job_restore");
     if let Some(ctx) = resumed {
         // The request effort the resumed conversation's last request sent: its cached prefix holds on the next request.
-        let effort = spidair_agent::fixed_request_thinking(&ctx.messages).filter(|_| same_model(&ctx, &resolved.model));
         agent.replace_messages(ctx.messages);
         agent.set_request_thinking(effort);
     }
@@ -920,6 +1002,7 @@ pub(crate) fn build_with(
         base_prompt,
         base,
         todo: todo_store,
+        control,
     })
 }
 
@@ -931,7 +1014,7 @@ fn prompt_sections(
     context: &[prompt::ContextFile],
     date: &str,
     headless: bool,
-    env: &Env,
+    listing: Option<String>,
 ) -> prompt::SystemPrompt {
     let mut sections = prompt::default_prompt(tools, cwd, context, date);
     if headless {
@@ -944,7 +1027,7 @@ fn prompt_sections(
     // With skill injection off, the prompt lists the skills the launcher gives Pi (`<skills>`, Pi's
     // `formatSkillsForPrompt`): a model that sees no list has to guess one exists. Node's skill-inject empties the
     // listing when it is on, and the matched skill's text then follows the prompt instead (`skills::Skills`).
-    if let Some(listing) = skills::prompt_listing(env, cwd, skills::current_root(env).as_deref()) {
+    if let Some(listing) = listing {
         sections.set_section("skills", listing);
     }
     // The operator's rules go into every run's prompt, the headless one included (see `prompt::OPERATOR_RULES`).
@@ -965,9 +1048,47 @@ pub(crate) struct BasePrompt {
     env: Env,
     replaced: Option<String>,
     appended: Option<String>,
+    /// The run's skill switches: the listing of the system prompt follows them.
+    control: Arc<spidair_skills::Control>,
+    /// The folder the last text was built for, with the date and context files it was built from.
+    built: Arc<Mutex<Option<PromptInputs>>>,
+}
+
+/// The inputs of a base prompt read from the disk or the clock, as the last build read them.
+#[derive(Clone)]
+struct PromptInputs {
+    folder: PathBuf,
+    today: String,
+    context: Vec<prompt::ContextFile>,
 }
 
 impl BasePrompt {
+    /// The date and the context files of a prompt in `cwd`: those of the last build for `cwd`, else read now and kept.
+    fn inputs(&self, cwd: &Path) -> (String, Vec<prompt::ContextFile>) {
+        let mut built = self.built.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = built.as_ref().filter(|last| last.folder == cwd) {
+            return (last.today.clone(), last.context.clone());
+        }
+        let context = if self.no_context_files {
+            Vec::new()
+        } else {
+            prompt::load_context_files(cwd, &self.agent_dir)
+        };
+        let fresh = PromptInputs {
+            folder: cwd.to_path_buf(),
+            today: ids::now_iso()[..10].to_owned(),
+            context,
+        };
+        let inputs = (fresh.today.clone(), fresh.context.clone());
+        *built = Some(fresh);
+        inputs
+    }
+
+    /// The run's skill switches (`/skills`).
+    pub(crate) fn control(&self) -> &Arc<spidair_skills::Control> {
+        &self.control
+    }
+
     /// The skills a run in `cwd` injects (see `Skills::for_profile`).
     pub(crate) fn skills(&self, cwd: &Path) -> Option<skills::Skills> {
         skills::Skills::for_profile(
@@ -975,19 +1096,25 @@ impl BasePrompt {
             cwd,
             skills::current_root(&self.env).as_deref(),
             self.headless,
+            &self.control,
         )
     }
 
     /// The system prompt for a run in `cwd`: Pi's default sections for the folder, or the prompt the arguments give.
+    ///
+    /// A rebuild for the folder of the last build keeps that build's date and context files, so a compaction's rebuild
+    /// changes the skills listing and nothing else. An edited `AGENTS.md` or a new day is read at the next session or
+    /// folder change.
     pub(crate) fn text(&self, cwd: &Path) -> String {
-        let context = if self.no_context_files {
-            Vec::new()
-        } else {
-            prompt::load_context_files(cwd, &self.agent_dir)
-        };
-        let today = &ids::now_iso()[..10];
+        let (today, context) = self.inputs(cwd);
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let mut sections = prompt_sections(&names, cwd, &context, today, self.headless, &self.env);
+        let listing = skills::prompt_listing(
+            &self.env,
+            cwd,
+            skills::current_root(&self.env).as_deref(),
+            &self.control,
+        );
+        let mut sections = prompt_sections(&names, cwd, &context, &today, self.headless, listing);
         if let Some(swarm) = &self.swarm {
             sections.set_section("swarm", swarm.clone());
         }
@@ -1013,7 +1140,7 @@ mod tests {
     use spidair_lazy::{ENABLE_TOOL, TOOL_SEARCH, argument_problems};
     use spidair_subagents::runner::Runner;
     use spidair_subagents::settings::Settings;
-    use spidair_types::{AssistantMessage, Message, ToolDef, UserMessage, without_nulls};
+    use spidair_types::{ToolDef, without_nulls};
 
     use super::*;
 
@@ -1025,26 +1152,9 @@ mod tests {
             reasoning: true,
             ..Model::default()
         };
-        let reply = |thinking: &str| {
-            Message::Assistant(AssistantMessage {
-                thinking_level: Some(thinking.to_owned()),
-                ..AssistantMessage::default()
-            })
-        };
-        let resumed = |messages: Vec<Message>, provider: &str, model_id: &str| Context {
-            messages,
-            thinking_level: None,
-            model: Some(spidair_session::ModelRef {
-                provider: provider.into(),
-                model_id: model_id.into(),
-            }),
-        };
-        let sent = resumed(
-            vec![Message::User(UserMessage::new("a")), reply("medium")],
-            "deepseek",
-            "deepseek-v4",
-        );
-        let refused = print_thinking_refusal(Some(&sent), &model, ThinkingLevel::Medium, ThinkingLevel::High);
+        let refusal = |effort, chosen| startup_thinking_refusal(effort, &model, ThinkingLevel::Medium, chosen);
+        let sent = Some(ThinkingLevel::Medium);
+        let refused = refusal(sent, ThinkingLevel::High);
         assert!(
             refused
                 .as_deref()
@@ -1052,22 +1162,18 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(
-            print_thinking_refusal(Some(&sent), &model, ThinkingLevel::Medium, ThinkingLevel::Medium),
+            refusal(sent, ThinkingLevel::Medium),
             None,
             "the same level is not a change"
         );
-        let other_model = resumed(vec![reply("medium")], "anthropic", "claude-haiku-5-5");
-        assert_eq!(
-            print_thinking_refusal(Some(&other_model), &model, ThinkingLevel::Medium, ThinkingLevel::High),
-            None,
-            "another model starts its own cache"
-        );
-        let unfixed = resumed(vec![Message::User(UserMessage::new("a"))], "deepseek", "deepseek-v4");
-        assert_eq!(
-            print_thinking_refusal(Some(&unfixed), &model, ThinkingLevel::Medium, ThinkingLevel::High),
-            None,
-            "no request fixed the effort yet"
-        );
+        assert_eq!(refusal(None, ThinkingLevel::High), None, "no request fixed the effort");
+        // Off removes the reasoning parameter: refused on a model that takes any other change too.
+        let mut markers = model.clone();
+        markers.api = "anthropic-messages".into();
+        markers.compat = Some(serde_json::json!({"supportsMidConvoEffort": true}));
+        let on_markers = |chosen| startup_thinking_refusal(sent, &markers, ThinkingLevel::Medium, chosen);
+        assert_eq!(on_markers(ThinkingLevel::High), None);
+        assert!(on_markers(ThinkingLevel::Off).is_some_and(|m| m.contains("turned off")));
     }
 
     #[test]
@@ -1548,7 +1654,7 @@ mod tests {
             "job",
             "bash",
         ]);
-        let (eager, bundles) = split_dormant(tools);
+        let (eager, bundles) = split_dormant(tools, false);
         // The core tools stay eager, in their incoming order; `todo` is one of them now (Node keeps it out of the
         // bundles so the agent always has the task list), and `job` is dormant.
         assert_eq!(names_of(&eager), ["read", "todo", "bash"]);
@@ -1559,7 +1665,7 @@ mod tests {
             ids,
             ["subagent", "web", "mcp", "plan", "vcc_recall", "set_swarm_mode", "job"]
         );
-        let (eager, bundles) = split_dormant(named(&["read", "bash"]));
+        let (eager, bundles) = split_dormant(named(&["read", "bash"]), false);
         assert_eq!(names_of(&eager), ["read", "bash"]);
         assert!(bundles.is_empty(), "no bundle owns no tool");
     }
@@ -1587,7 +1693,7 @@ mod tests {
             "mcp__github__issues",
             "set_swarm_mode",
         ]);
-        let (eager, bundles) = split_dormant(named(&names));
+        let (eager, bundles) = split_dormant(named(&names), false);
         let mut want: Vec<&str> = spidair_lazy::CORE_TOOLS.to_vec();
         want.extend(spidair_lazy::ALWAYS_TOOLS.iter().copied());
         assert_eq!(
@@ -1941,7 +2047,7 @@ mod tests {
         ];
         let mut all = interactive_tool_list(dir.path());
         all.push(Arc::clone(&job));
-        let (eager, bundles) = split_dormant(all.clone());
+        let (eager, bundles) = split_dormant(all.clone(), false);
         let ids: Vec<String> = bundles.iter().map(|b| b.id().to_owned()).collect();
         let declared = Registry::new(eager, bundles, None).declared_tools(false);
         // Before: the launch list of the old build, the folded three still declared and `job` eager.
@@ -2034,7 +2140,45 @@ mod base_prompt_tests {
             env: Env::fixed(std::iter::empty::<(&str, &str)>()),
             replaced: None,
             appended: None,
+            control: Arc::new(spidair_skills::Control::open(
+                &std::env::temp_dir().join("spidair-base-prompt-agent"),
+            )),
+            built: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn a_rebuild_for_the_same_folder_changes_the_listing_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, folder) = (dir.path().join("home"), dir.path().join("project"));
+        let user_skill = home.join(".config/spidair/skills/pdf");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(
+            user_skill.join("SKILL.md"),
+            "---\nname: pdf\ndescription: Read PDF files.\n---\nBody.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("AGENTS.md"), "first project rules").unwrap();
+        let base = BasePrompt {
+            env: Env::fixed(vec![("HOME", home.display().to_string())]),
+            ..base()
+        };
+        let before = base.text(&folder);
+        assert!(before.contains("<name>pdf</name>") && before.contains("first project rules"));
+
+        // A switch and an edited AGENTS.md, then the compaction's rebuild for the same folder.
+        std::fs::write(folder.join("AGENTS.md"), "edited project rules").unwrap();
+        base.control().set_session("pdf", false);
+        let rebuilt = base.text(&folder);
+        assert!(
+            !rebuilt.contains("<name>pdf</name>"),
+            "the switch is in the listing: {rebuilt}"
+        );
+        assert!(
+            rebuilt.contains("first project rules") && !rebuilt.contains("edited project rules"),
+            "the context files are the ones the prompt was built with: {rebuilt}"
+        );
     }
 
     #[test]

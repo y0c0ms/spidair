@@ -9,12 +9,6 @@ use spidair_pdf::wire::PageSize;
 
 /// Rows left between two pages.
 pub const GAP_ROWS: u32 = 1;
-/// The lowest zoom, in percent of the fitted width.
-pub const ZOOM_MIN: u16 = 50;
-/// The highest zoom, in percent of the fitted width.
-pub const ZOOM_MAX: u16 = 400;
-/// One zoom step (`+`, `-`, Ctrl+wheel), in percent.
-pub const ZOOM_STEP: u16 = 10;
 
 /// One page's place in the document: its first row and its height in rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +154,27 @@ impl Layout {
     }
 }
 
+/// A pixel position on a page as a float.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a pixel of a page, far below the 2^24 an f32 holds exactly"
+)]
+pub fn pixels(n: u32) -> f32 {
+    n as f32
+}
+
+/// The cell a position in cells falls in, `None` when it is left of or above the window, or far outside it.
+#[must_use]
+pub fn whole_cell(at: f32) -> Option<u16> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked to be in the range first"
+    )]
+    (-0.5..f32::from(u16::MAX)).contains(&at).then_some(at.max(0.0) as u16)
+}
+
 /// The horizontal window of a page `page_w` points wide at a zoom: the largest left offset `pan` (in pixels) that keeps
 /// the `cols x cell_w` window inside the scaled page. Zero when the page fits.
 #[must_use]
@@ -175,17 +190,6 @@ pub fn max_pan(page_w: f32, cols: u16, cell_w: u16, zoom: u16) -> u32 {
         let r = room as u32;
         r
     }
-}
-
-/// Zooms one step: `in_` raises the zoom by [`ZOOM_STEP`], else lowers it, within [`ZOOM_MIN`]..=[`ZOOM_MAX`].
-#[must_use]
-pub fn step_zoom(zoom: u16, in_: bool) -> u16 {
-    let next = if in_ {
-        zoom.saturating_add(ZOOM_STEP)
-    } else {
-        zoom.saturating_sub(ZOOM_STEP)
-    };
-    next.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
 #[cfg(test)]
@@ -273,13 +277,5 @@ mod tests {
             600,
             "the 1200 px page minus the 600 px window"
         );
-    }
-
-    #[test]
-    fn the_zoom_steps_by_ten_within_its_range() {
-        assert_eq!(step_zoom(100, true), 110);
-        assert_eq!(step_zoom(100, false), 90);
-        assert_eq!(step_zoom(ZOOM_MAX, true), ZOOM_MAX);
-        assert_eq!(step_zoom(ZOOM_MIN, false), ZOOM_MIN);
     }
 }

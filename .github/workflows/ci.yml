@@ -4,10 +4,17 @@
 # updater names that asset, engine/crates/spidair-update/src/release.rs). No secrets in these jobs, no `pull_request_target`,
 # no self-hosted runner: fork pull requests get none of this. Release reuses this file on the tag commit (release.yml).
 #
+# The release-only jobs (the Windows release binary and its e2e smoke test) run on main pushes, tags and release calls (the
+# `release` output of `changes`). A ci/ branch or a pull request does not build the release profile (its build took about 15
+# minutes, on the merge path); the same golden path runs there in the Windows test partitions, on the test-profile binary.
+#
 # A change that touches none of engine/, extensions/, config/, package*.json or .github/ skips every job below but `security` (the
 # `changes` job decides); `required checks` still reports, and passes only because nothing it needs was supposed to run.
 name: ci
-
+#
+# Rust is pinned in every workflow, to the version of the machines that build here. With `stable`, the release of Rust 1.101 on
+# 24 Dec 2026 turned the format check of every merge red within the hour. A new version is a change of its own: raise the pin in all
+# workflows, with what its rustfmt and clippy ask for.
 on:
   pull_request:
   merge_group:
@@ -39,6 +46,7 @@ jobs:
       contents: read
     outputs:
       engine: ${{ steps.paths.outputs.engine }}
+      release: ${{ steps.paths.outputs.release }}
     steps:
       # Full history: the base commit of the event must be in the checkout to diff against it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,12 +61,14 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          REF: ${{ github.ref }}
         run: |
           set -eu
           case "$EVENT_NAME" in
             pull_request) base=$PR_BASE_SHA ;;
             merge_group) base=$MERGE_GROUP_BASE_SHA ;;
-            push) base=$PUSH_BEFORE_SHA ;;
+            # A merge gate runs everything: its branch is reused, and the commit before the push is the last train, not main.
+            push) case "$REF" in refs/heads/ci/*) base= ;; *) base=$PUSH_BEFORE_SHA ;; esac ;;
             *) base= ;;   # release calls (workflow_call on the tag commit): every job runs
           esac
           engine=true   # anything unexpected runs everything
@@ -72,6 +82,13 @@ jobs:
           fi
           echo "engine=$engine" >> "$GITHUB_OUTPUT"
           echo "engine=$engine (event $EVENT_NAME, base ${base:-none})"
+          # The release-only jobs: a release call, a push to main, or a tag push (the release run calls this file on the tag).
+          case "$EVENT_NAME:$REF" in
+            workflow_call:*|push:refs/heads/main|push:refs/tags/*) release=true ;;
+            *) release=false ;;
+          esac
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "release=$release (event $EVENT_NAME, ref $REF)"
 
   lint:
     name: lint (fmt, typos, actionlint)
@@ -87,7 +104,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
           components: rustfmt
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
@@ -132,7 +149,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -162,15 +179,44 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
           components: clippy
           targets: x86_64-pc-windows-gnu
+      - name: mingw-w64 packages, kept from an earlier run
+        id: debs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/mingw-debs
+          key: mingw-debs-ubuntu-24.04-1
       - name: mingw-w64 (the C toolchain of the gnu target)
         run: |
+          # Only the C compiler of the target. The packages come from the cache; a mirror is asked only without it, and every try is
+          # bounded: a stalled mirror held this step 49 minutes, and the merge gate with it (run 51334568881, 2026-12-23).
           # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
           # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-*
-          sudo apt-get update && sudo apt-get install -y mingw-w64
+          mkdir -p ~/mingw-debs
+          if ! ls ~/mingw-debs/*.deb >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-*
+            opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o "Dir::Cache::archives=$HOME/mingw-debs")
+            for try in 1 2 3 4; do
+              # the runner's mirror is Azure's; from the second try on, the archive itself
+              if [ $try = 2 ]; then
+                sudo sed -i 's#azure.archive.ubuntu.com#archive.ubuntu.com#' /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+              fi
+              if sudo timeout 120 apt-get "${opts[@]}" update &&
+                 sudo timeout 240 apt-get "${opts[@]}" install -y --no-install-recommends --download-only gcc-mingw-w64-x86-64; then break; fi
+              echo "apt attempt $try failed or stalled"
+            done
+            sudo chown -R "$USER" ~/mingw-debs && rm -rf ~/mingw-debs/partial ~/mingw-debs/lock
+          fi
+          sudo dpkg -i ~/mingw-debs/*.deb
+          x86_64-w64-mingw32-gcc --version
+      - name: keep the mingw-w64 packages
+        if: steps.debs.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/mingw-debs
+          key: mingw-debs-ubuntu-24.04-1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
@@ -180,11 +226,75 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu --features spidair/gemini -- -D warnings
 
   test-linux:
-    name: test (linux, gate.sh full)
+    # GATE_CI=1 skips the steps that clippy-linux, clippy-windows-gnu, lint and deny-docs-machete run as their own required jobs
+    # (same commands). The coverage run is the one test run: its pass/fail and its budget come from it. GATE_PART splits the
+    # rest of the gate over the next two jobs, at the same time: one after the other they took 20 minutes (2026-12-23).
+    # Two shares of the tests, each on the whole build; share 1 joins the coverage of both and checks the budget over all of it.
+    name: "test (linux, gate.sh full, share ${{ matrix.share }} of 2)"
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read   # share 1 reads the profile share 2 uploads in this run (tools/cov-fetch.sh)
+    steps:
+      # Full history: gate.sh's changelog step compares with origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: node packages (Pi, for the parity tests)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.0"
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          shared-key: test-linux   # both shares build the same
+          save-if: ${{ matrix.share == 1 && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge') }}
+      # The tests of a start on a dead network share mount one (tools/dead-share.py) in a user namespace, which Ubuntu 24.04 refuses to
+      # programs without an AppArmor profile.
+      - name: allow user namespaces (the dead share of start_hang_pty)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: gate.sh full, part tests (GATE_CI=1, the lint and clippy checks are the jobs above)
+        working-directory: engine
+        env:
+          GATE_CI: "1"
+          GATE_PART: tests
+          # Coverage does not read debug info, and the tests start and link faster without it (as the Windows archive).
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          COV_PART: ${{ matrix.share }}/2
+          COV_DIR: ${{ runner.temp }}/coverage
+          COV_FETCH: tools/cov-fetch.sh
+          GH_TOKEN: ${{ github.token }}
+        run: tools/gate.sh full
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.share != 1
+        with:
+          name: cov-share-${{ matrix.share }}
+          path: ${{ runner.temp }}/coverage/share-${{ matrix.share }}/share.profdata
+          if-no-files-found: error
+          retention-days: 1
+
+  test-linux-docs:
+    name: doc tests, no-gemini build, audit (linux, gate.sh full)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -200,38 +310,61 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
-          components: clippy, rustfmt, llvm-tools-preview
-          targets: x86_64-pc-windows-gnu
+          toolchain: "1.100.0"
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-machete@0.10.1,typos-cli@1.52.2
-      - name: mingw-w64 and python tools (gate.sh full's windows step and budgets)
-        run: |
-          # The runner's Microsoft apt source answered 403 and failed the update (GitHub run 48903392323, 2026-12-12).
-          # mingw-w64 is in the Ubuntu archive, so that source is not needed for it.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-*
-          sudo apt-get update && sudo apt-get install -y mingw-w64
+          tool: cargo-nextest@0.9.152,cargo-audit@0.23.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # GATE_CI=1 skips the steps that clippy-linux, clippy-windows-gnu, lint and deny-docs-machete run as their own
-      # required jobs (same commands). The coverage run is the one test run: its pass/fail and its budget come from it.
-      - name: gate.sh full (GATE_CI=1, the lint and clippy checks are the jobs above)
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge') }}
+      - name: gate.sh full, part docs (GATE_CI=1, the lint and clippy checks are the jobs above)
         working-directory: engine
         env:
           GATE_CI: "1"
+          GATE_PART: docs
+        run: tools/gate.sh full
+
+  perf-linux:
+    name: side tab render bench (linux, gate.sh full)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # Full history: gate.sh's changelog step compares with origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.0"
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          shared-key: e2e-smoke-linux   # the same release build of the dependencies
+          save-if: false
+      - name: gate.sh full, part render (GATE_CI=1, the lint and clippy checks are the jobs above)
+        working-directory: engine
+        env:
+          GATE_CI: "1"
+          GATE_PART: render
         run: tools/gate.sh full
 
   test-windows-gnu:
-    name: "test (windows-gnu, native, partition ${{ matrix.partition }} of 3)"
+    name: "test (windows-gnu, native, partition ${{ matrix.partition }} of 6)"
     needs: [changes, windows-tests-build]
     if: needs.changes.outputs.engine == 'true'
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3]
+        partition: [1, 2, 3, 4, 5, 6]
     runs-on: windows-2025
     timeout-minutes: 90
     permissions:
@@ -257,12 +390,12 @@ jobs:
           path: ${{ runner.temp }}/windows-tests
       # The archive holds the test binaries of the whole workspace (built once by windows-tests-build); this partition runs
       # its share of the tests. Run from engine/, the workspace root the archive was made in.
-      - name: whole nextest suite, partition ${{ matrix.partition }} of 3 (gemini on, the release target)
+      - name: whole nextest suite, partition ${{ matrix.partition }} of 6 (gemini on, the release target)
         working-directory: engine
         env:
           TESTS_ARCHIVE: ${{ runner.temp }}/windows-tests/windows-tests.tar.zst
           PARTITION: ${{ matrix.partition }}
-        run: cargo nextest run --archive-file "$TESTS_ARCHIVE" --partition count:"$PARTITION"/3 --no-fail-fast
+        run: cargo nextest run --archive-file "$TESTS_ARCHIVE" --partition count:"$PARTITION"/6 --no-fail-fast
 
   windows-tests-build:
     name: build the windows test archive (gemini on)
@@ -281,7 +414,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: 1.100.0-x86_64-pc-windows-gnu
       - name: mingw gcc (the gnu host's linker)
         shell: pwsh
         run: |
@@ -296,10 +429,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          shared-key: windows-tests-build
+          save-if: false   # packing and sending the cache took 4 minutes here, and the test partitions wait for this job: windows-cache does it
+      # No debug info in the test binaries, and LLVM's linker behind the same mingw gcc: GNU ld took 4.5 of the 9 minutes of this
+      # build for 132 binaries, and packing them 1.5 more (run 51303937439). A failing test still names its file and line (the
+      # panic message does not need debug info). The release binary keeps its own profile and linker (windows-release-binary).
       - name: test archive (the whole workspace, gemini on, the release target)
         working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
         run: |
+          ld.lld --version
           mkdir -p "$RUNNER_TEMP/windows-tests"
           cargo nextest archive --workspace --locked --features spidair/gemini --archive-file "$RUNNER_TEMP/windows-tests/windows-tests.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -310,10 +451,13 @@ jobs:
           compression-level: 0   # already zstd
           retention-days: 1
 
-  windows-release-binary:
-    name: windows release binary (gemini on, as the archive)
+  windows-cache:
+    # Saves the dependencies of windows-tests-build when a manifest changed (the key is new), beside the gate and not in its way: no job needs
+    # this one, and with the key already there it ends after the restore.
+    name: windows build cache (beside the gate)
     needs: changes
-    if: needs.changes.outputs.engine == 'true'
+    continue-on-error: true
+    if: needs.changes.outputs.engine == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge')
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -327,7 +471,52 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: 1.100.0-x86_64-pc-windows-gnu
+      - name: mingw gcc (the gnu host's linker)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            choco install mingw --no-progress -y
+            $gcc = Get-ChildItem C:\ProgramData\chocolatey\lib\mingw -Recurse -Filter gcc.exe | Select-Object -First 1
+            Add-Content -Path $env:GITHUB_PATH -Value $gcc.DirectoryName
+          }
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engine
+          shared-key: windows-tests-build
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge') }}
+      - name: the dependencies, built as windows-tests-build builds them
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: engine
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: cargo nextest run --workspace --locked --features spidair/gemini --no-run
+
+  windows-release-binary:
+    name: windows release binary (gemini on, as the archive)
+    # Main pushes, tags and release calls only (see the `release` output of changes): the release profile is the slowest build
+    # of the run (about 15 minutes), so a ci/ branch run skips it.
+    needs: changes
+    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.release == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0-x86_64-pc-windows-gnu
       - name: mingw gcc (the gnu host's linker)
         shell: pwsh
         run: |
@@ -367,7 +556,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: 1.100.0-x86_64-pc-windows-gnu
       - name: mingw gcc (the gnu host's linker)
         shell: pwsh
         run: |
@@ -390,7 +579,7 @@ jobs:
         run: cargo nextest run --profile windows-file-io --locked -p spidair-session -p spidair-types -p spidair-checkpoint --no-fail-fast
 
   e2e-smoke-linux:
-    name: e2e smoke (ubuntu-24.04)
+    name: e2e smoke, side tabs at rest (ubuntu-24.04)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
@@ -406,14 +595,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge') }}
       - name: release binary (gemini on, as the archive)
         working-directory: engine
         run: cargo build --release --locked -p spidair --features gemini
@@ -422,11 +611,20 @@ jobs:
         env:
           SPIDAIR_SMOKE_BINARY: ${{ github.workspace }}/engine/target/release/spidair
         run: cargo nextest run -p spidair --features gemini --test it --locked -E 'test(golden_path)' --no-fail-fast
+      # The idle check of the side tabs measures the same binary: here it is built already (a job of its own built it a second time).
+      - name: gate.sh full, part idle (the side tabs at rest, on the built binary)
+        working-directory: engine
+        env:
+          GATE_CI: "1"
+          GATE_PART: idle
+        run: tools/gate.sh full
 
   e2e-smoke-windows:
     name: e2e smoke (windows-2025)
+    # The release binary's golden path: the same run as the Windows partitions' golden_path, on the release profile. Main pushes,
+    # tags and release calls only, with windows-release-binary.
     needs: [changes, windows-tests-build, windows-release-binary]
-    if: needs.changes.outputs.engine == 'true'
+    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.release == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -497,7 +695,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deny@0.22.2,cargo-machete@0.10.1
@@ -520,13 +718,15 @@ jobs:
         run: cargo machete
 
   fuzz-smoke:
-    name: fuzz smoke (5 targets, 60 s each)
-    # The five cargo-fuzz targets of engine/fuzz (docs/engine/FUZZING.md), in parallel with the test jobs: a crash input fails the
-    # run and is uploaded. The long run is nightly.yml (fuzz-long).
+    # Builds the five cargo-fuzz targets of engine/fuzz (docs/engine/FUZZING.md) once and uploads them; fuzz-run runs each one for
+    # 60 s in parallel. The toolchain is pinned to the nightly that wrote the cache key (`rustc -vV` in this job's log: 1.103.0-nightly
+    # f80689d74, 2026-12-18): a rolling nightly changes the key every day, so the sanitizer build (about 10 minutes cold) was never
+    # restored. Bump the pin with the key, not for its own sake. The long run is nightly.yml (fuzz-long).
+    name: fuzz smoke (build the five targets)
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -535,29 +735,65 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-19
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engine/fuzz
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: build the targets
-        working-directory: engine/fuzz
-        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
-      - name: each target for 60 s, from its seeds (the corpus is not kept between runs)
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/merge') }}
+      - name: build the targets (sanitizer build, copied to fuzz-bin)
         working-directory: engine/fuzz
         run: |
           set -eu
+          cargo fuzz build --target x86_64-unknown-linux-gnu
+          mkdir fuzz-bin
           for t in session_jsonl guard_command markdown_wrap sse_stream config_settings; do
-            mkdir -p "corpus/$t"
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60 -print_final_stats=1
+            cp "target/x86_64-unknown-linux-gnu/release/$t" fuzz-bin/
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-targets
+          path: engine/fuzz/fuzz-bin
+          if-no-files-found: error
+          retention-days: 1
+
+  fuzz-run:
+    # One target each, 60 s from its seeds (the corpus is not kept between runs). A crash input fails its run and is uploaded.
+    name: "fuzz smoke (${{ matrix.target }}, 60 s)"
+    needs: [changes, fuzz-smoke]
+    if: needs.changes.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [session_jsonl, guard_command, markdown_wrap, sse_stream, config_settings]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-targets
+          path: engine/fuzz/fuzz-bin
+      - name: the target for 60 s, run as cargo fuzz run does (its ASan option, its artifact prefix)
+        working-directory: engine/fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: |
+          set -eu
+          chmod +x "fuzz-bin/$TARGET"
+          mkdir -p "corpus/$TARGET" "artifacts/$TARGET"
+          "fuzz-bin/$TARGET" "corpus/$TARGET" "seeds/$TARGET" -max_total_time=60 -print_final_stats=1 -artifact_prefix="artifacts/$TARGET/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: fuzz-artifacts
+          name: fuzz-artifacts-${{ matrix.target }}
           path: engine/fuzz/artifacts
           if-no-files-found: ignore
           retention-days: 14
@@ -590,7 +826,7 @@ jobs:
   required-checks:
     name: required checks
     if: always()
-    needs: [changes, lint, security, clippy-linux, clippy-windows-gnu, test-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete, fuzz-smoke, knowledge]
+    needs: [changes, lint, security, clippy-linux, clippy-windows-gnu, test-linux, test-linux-docs, perf-linux, windows-tests-build, test-windows-gnu, windows-release-binary, windows-file-io, e2e-smoke-linux, e2e-smoke-windows, msrv, deny-docs-machete, fuzz-smoke, fuzz-run, knowledge]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -599,13 +835,19 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           ENGINE: ${{ needs.changes.outputs.engine }}
+          RELEASE: ${{ needs.changes.outputs.release }}
         run: |
           echo "$NEEDS" | python3 -c '
           import json, os, sys
           needs = json.load(sys.stdin)
-          # The changes job skips every other job when no tested path changed; a skip is then the expected result.
-          ok = {"success", "skipped"} if os.environ["ENGINE"] == "false" else {"success"}
-          bad = {job: n["result"] for job, n in needs.items() if n["result"] not in ok}
+          # The release-only jobs are skipped by design on a branch or pull request run (see windows-release-binary).
+          release_only = {"windows-release-binary", "e2e-smoke-windows"}
+          def accepted(job):
+              # The changes job skips every other job when no tested path changed; a skip is then the expected result.
+              if os.environ["ENGINE"] == "false": return {"success", "skipped"}
+              if job in release_only and os.environ["RELEASE"] == "false": return {"success", "skipped"}
+              return {"success"}
+          bad = {job: n["result"] for job, n in needs.items() if n["result"] not in accepted(job)}
           for job, result in sorted(bad.items()):
               print(f"{job}: {result}")
           if os.environ["ENGINE"] == "false": print("no engine, extensions, config, package or workflow path changed: the jobs were skipped")

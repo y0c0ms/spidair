@@ -6,9 +6,9 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Mock, Reply, model, text};
-use spidair_agent::{Agent, AgentConfig, CompactOutcome, Compaction, context_tokens};
-use spidair_types::{BoxFuture, CancelToken, Error, Message, Model, Result, StopReason, UserMessage};
+use common::{Mock, Reply, kind, model, text};
+use spidair_agent::{Agent, AgentConfig, AgentEvents, CompactOutcome, Compaction, context_tokens};
+use spidair_types::{AgentEvent, BoxFuture, CancelToken, Error, Message, Model, Result, StopReason, UserMessage};
 
 const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
 const NOTICE: &str = "context full: compacted 2 entries and retried";
@@ -95,6 +95,34 @@ async fn an_overflow_compacts_once_and_retries_with_the_replacement_and_a_notice
     assert!(
         last_error(&agent).is_none(),
         "the retry's answer ends the run, not the overflow"
+    );
+}
+
+/// Polls `events` until the run's `agent_end`; the `type` of each event before it.
+async fn kinds_until_agent_end(mut events: AgentEvents) -> Vec<String> {
+    let mut kinds = Vec::new();
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, AgentEvent::AgentEnd { .. }) {
+            break;
+        }
+        kinds.push(kind(&ev));
+    }
+    kinds
+}
+
+#[tokio::test]
+async fn an_overflow_compaction_tells_the_listeners_the_conversation_was_compacted() {
+    let mock = Mock::new(vec![Reply::Fail(OVERFLOW.into()), text("answered")]);
+    let agent = agent(&mock, Some(Arc::new(Summary::default())));
+    // The subscriber polls while the run goes on: the compaction waits for it.
+    let poller = tokio::spawn(kinds_until_agent_end(agent.subscribe()));
+    agent.prompt(user("go")).await;
+
+    let kinds = poller.await.unwrap();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "compacted").count(),
+        1,
+        "one compaction, one event: {kinds:?}"
     );
 }
 
@@ -186,4 +214,64 @@ async fn other_errors_are_not_compacted() {
 
     assert_eq!(compaction.calls.load(Ordering::SeqCst), 0);
     assert_eq!(mock.count(), 1);
+}
+
+/// [`Summary`] for a host whose compaction always finds a cut in the run's conversation (the headless guard).
+struct AlwaysCuts(Summary);
+
+impl Compaction for AlwaysCuts {
+    fn threshold(&self, model: &Model) -> Option<u64> {
+        self.0.threshold(model)
+    }
+
+    fn overflow_retry(&self, model: &Model) -> bool {
+        self.0.overflow_retry(model)
+    }
+
+    fn recovers_overflow(&self) -> bool {
+        true
+    }
+
+    fn compact<'a>(&'a self, messages: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
+        self.0.compact(messages, cancel)
+    }
+}
+
+/// What each request of a run told the provider about an input that leaves no room for the answer: `true` asks for a refusal,
+/// which only makes sense when that refusal is compacted and retried.
+async fn overflow_recovery_of(replies: Vec<Reply>, compaction: Option<Arc<dyn Compaction>>) -> Vec<bool> {
+    let mock = Mock::new(replies);
+    let mut cfg = AgentConfig::new(mock.clone(), model());
+    cfg.compaction = compaction;
+    Agent::new(cfg).prompt(user("go")).await;
+    (0..mock.count()).map(|i| mock.request(i).overflow_recovery).collect()
+}
+
+#[tokio::test]
+async fn a_request_asks_to_be_refused_as_an_overflow_only_when_a_retry_follows() {
+    let overflow_then_answer = || vec![Reply::Fail(OVERFLOW.into()), text("answered")];
+    assert_eq!(
+        overflow_recovery_of(overflow_then_answer(), Some(Arc::new(AlwaysCuts(Summary::default())))).await,
+        [true, false],
+        "the retry itself has no second one"
+    );
+    let opted_out = Summary {
+        opt_out: true,
+        ..Summary::default()
+    };
+    assert_eq!(
+        overflow_recovery_of(vec![text("hi")], Some(Arc::new(AlwaysCuts(opted_out)))).await,
+        [false],
+        "the model's settings turn the retry off"
+    );
+    assert_eq!(
+        overflow_recovery_of(vec![text("hi")], Some(Arc::new(Summary::default()))).await,
+        [false],
+        "a compaction that may find nothing to cut"
+    );
+    assert_eq!(
+        overflow_recovery_of(vec![text("hi")], None).await,
+        [false],
+        "no compaction"
+    );
 }

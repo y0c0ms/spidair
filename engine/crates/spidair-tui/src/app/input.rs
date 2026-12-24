@@ -21,6 +21,9 @@ use crate::theme::Token;
 use crate::widgets::Level;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+/// How long the typing must pause before a question of the agent's takes the typed keys (see [`App::typed_ahead`]).
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
+
 impl App {
     /// The key as the text it types: on Windows a character that `AltGr` made (reported as Ctrl+Alt) is the character,
     /// unless its chord is bound (see [`keys::altgr_text_key`]). Elsewhere the key is unchanged.
@@ -29,7 +32,23 @@ impl App {
         keys::altgr_text_key(key, cfg!(windows), bound)
     }
 
+    /// Whether `key` is a character with Super, Hyper or Meta held that nothing is bound to. A terminal with kitty's
+    /// keyboard protocol passes such chords on (Cmd+C, Super+V): they type no letter, wherever the keys are. The browser
+    /// view keeps them, since its page has shortcuts of its own.
+    pub(super) fn is_foreign_chord(&self, key: KeyEvent) -> bool {
+        let foreign = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+        matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(foreign)
+            && self.keymap.action(key).is_none()
+            && !self.browser_takes_keys()
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Option<AppCommand> {
+        self.widgets.key_pressed(now);
+        // With voice off the only voice text on screen is a failure notice, and it lasts for one key.
+        if !self.voice.strip.is_on() {
+            self.voice.strip.clear_notice();
+        }
         // Ctrl+C keeps its double press in front of a panel: the way out of the app must not depend on what is open. A
         // focused terminal keeps its Ctrl+C: its shell gets it (the foreground job's interrupt), and no press quits from it.
         if self.keymap.action(key) == Some(Action::Clear) && !self.side.takes_quit_keys() {
@@ -37,11 +56,6 @@ impl App {
         }
         // Whether the prompt has the keys before this press: an Esc another box or panel had is theirs, and the press
         // that moves the keys back to the prompt is consumed (see [`App::escape`]).
-        // Backspace in an empty prompt takes the reply chip away first: the chip is the prompt's, not a character.
-        if key.code == KeyCode::Backspace && self.reply.is_some() && self.editor.is_empty() && !self.side.focused() {
-            self.drop_reply_chip();
-            return None;
-        }
         let prompt_owns = !self.keys_elsewhere();
         if !self.side.focused() {
             self.settle_slash();
@@ -62,6 +76,10 @@ impl App {
         }
         if self.toggle_focus_key(key) {
             return None;
+        }
+        // The voice panel's keys (its chords and its picker) come before the app's bindings (VM-95).
+        if self.voice_key(key, now) {
+            return self.take_voice_command().map(AppCommand::Voice);
         }
         self.handle_app_key(key, now, prompt_owns)
     }
@@ -152,12 +170,57 @@ impl App {
             return None;
         }
         if self.editor.handle_key(key) == Handled::Consumed {
+            self.last_typed = (!self.editor.is_empty()).then_some(now);
             return self.submitted(now);
         }
         match action {
             Some(Action::Interrupt) if prompt_owns => self.escape(now),
             _ => None,
         }
+    }
+
+    /// A question the user did not open (an approval, a plan, a questionnaire, a host's or tool's yes/no) that comes while
+    /// they are typing does not take the words meant for the prompt as its answer: the `y` of a word would allow a command
+    /// nobody read. Until the typing pauses for [`TYPING_PAUSE`], a typed character and Backspace go on into the prompt and
+    /// Enter does nothing (it does not make the pause longer: whoever presses it is done typing). The other keys (Esc, the
+    /// arrows) are the question's at once. The dialog says so meanwhile ([`App::typing_held_until`]). True when the key was
+    /// typing.
+    fn typed_ahead(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if self.typing_held_until(now).is_none() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char(_) | KeyCode::Backspace if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                self.editor.handle_key(key);
+                self.last_typed = Some(now);
+            }
+            KeyCode::Enter => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// While the typed keys go to the prompt although a question is in front (see [`App::typed_ahead`]): when that ends if
+    /// nothing more is typed.
+    pub(super) fn typing_held_until(&self, now: Instant) -> Option<Instant> {
+        let asked = self.dialogs.front().is_some_and(|(dialog, reply)| match dialog {
+            Dialog::Approval(_) | Dialog::Ask(_) | Dialog::Plan(_) => !dialog.uses_editor(),
+            // The confirms the app itself asks (an unsaved buffer, a job to stop) follow a key of the user's.
+            Dialog::Confirm(_) => matches!(reply, Reply::Confirm(_)),
+            _ => false,
+        });
+        let until = self.last_typed? + TYPING_PAUSE;
+        (asked && now < until).then_some(until)
+    }
+
+    /// The typing has paused at `now`: the question in front takes the keys from here on. True when the dialog must be drawn
+    /// again without the line that said otherwise.
+    pub(super) fn end_typing_hold(&mut self, now: Instant) -> bool {
+        let over = self.last_typed.is_some_and(|at| now >= at + TYPING_PAUSE);
+        if over {
+            self.last_typed = None;
+        }
+        over && !self.dialogs.is_empty()
     }
 
     /// `?` on an empty prompt names the frame's glyphs in the notice line instead of being typed.
@@ -171,9 +234,13 @@ impl App {
         true
     }
 
-    /// The front dialog takes the key first: `Err` when it used it (with what it sent), else `Ok` with whether the editor
+    /// The front dialog takes the key first: `Err` when it used it (with what it sent) or the key was still typing for the
+    /// prompt (see [`App::typed_ahead`]), else `Ok` with whether the editor
     /// and its list may see the key (no dialog is open).
     fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> Result<bool, Option<AppCommand>> {
+        if self.typed_ahead(key, now) {
+            return Err(None);
+        }
         if let PlanKey::Used(sent) = self.plan_decision_key(key, now) {
             return Err(sent);
         }
@@ -275,6 +342,8 @@ impl App {
     /// a prompt. An inline `/plan` turns plan mode on and sends the rest of the line in it, as typing `/plan` and then
     /// the rest would.
     fn run_line(&mut self, text: &str, pastes: &[String], follow_up: bool, now: Instant) -> Option<AppCommand> {
+        // The typing is over, also for a name the command list completed: a question the line opens takes the next key.
+        self.last_typed = None;
         if let Some(prompt) = commands::plan_prompt(text) {
             if self.run_tab_read_only(now) {
                 // The text stays in the editor: it is the operator's, to send from the Agent's tab.
@@ -374,10 +443,27 @@ impl App {
 
     /// Notes a command leaving for the host; `/quit` ends the app.
     pub(super) fn sent(&mut self, command: AppCommand) -> AppCommand {
-        if command == AppCommand::Quit {
-            self.quit = true;
+        match command {
+            AppCommand::Quit => self.quit = true,
+            AppCommand::SetThinking(level) => self.show_thinking_level(level),
+            _ => {}
         }
         command
+    }
+
+    /// Shows the chosen thinking level on the key press, before the host has set it. The host answers with the level in
+    /// force: the same one, or the old one when it refuses the change or asks first. A level the model does not list is
+    /// left to the host, which clamps it.
+    fn show_thinking_level(&mut self, level: spidair_types::ThinkingLevel) {
+        if !self.commands.thinking_levels.contains(&level) {
+            return;
+        }
+        let name = Some(level.as_str().to_owned());
+        self.commands.thinking.clone_from(&name);
+        if self.footer.data.thinking_level.is_some() {
+            self.footer.data.thinking_level = name;
+        }
+        self.dirty = true;
     }
 
     /// Takes the answer of the front dialog once it is done; its reply may be a command for the host. A plan's answer
@@ -489,7 +575,6 @@ impl App {
         let current = self.commands.thinking.as_deref();
         let at = levels.iter().position(|l| Some(l.as_str()) == current);
         let next = levels[at.map_or(0, |i| (i + 1) % levels.len())];
-        self.commands.thinking = Some(next.as_str().to_owned());
         self.widgets
             .notify(format!("Thinking level: {}", next.as_str()), Level::Info, now);
         Some(self.sent(AppCommand::SetThinking(next)))
@@ -544,6 +629,11 @@ impl App {
         // main views cycle on alt+m.
         if self.keymap.action(key) == Some(Action::CycleMainView) {
             self.cycle_main_view();
+            return true;
+        }
+        // Alt+Shift+B is the Board's, wherever the keys are: Alt+B stays the editor's word back (operator, 2026-12-20).
+        if self.keymap.action(key) == Some(Action::OpenBoard) {
+            self.open_board();
             return true;
         }
         // Ctrl+P opens the Files tab's search field from anywhere, the prompt and the edit pane included, unless a dialog

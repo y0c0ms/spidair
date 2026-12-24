@@ -502,3 +502,105 @@ fn a_switch_right_after_an_in_process_compaction_warns_nothing() {
         "no idle question after a compaction: {text}"
     );
 }
+
+/// Appends `entries` to the session at `path`, each a child of the one before it (the first of the answer `a0`).
+fn append_entries(path: &Path, entries: &[Value]) {
+    let mut text = fs::read_to_string(path).unwrap();
+    let mut parent = "a0".to_owned();
+    for (i, entry) in entries.iter().enumerate() {
+        let mut entry = entry.clone();
+        let id = format!("later{i}");
+        entry["id"] = json!(id);
+        entry["parentId"] = json!(parent);
+        entry["timestamp"] = json!("2026-11-26T00:00:03.000Z");
+        text.push_str(&entry.to_string());
+        text.push('\n');
+        parent = id;
+    }
+    fs::write(path, text).unwrap();
+}
+
+/// Resumes `session` and sends one prompt; the `thinking` budget of its request.
+fn resumed_budget(h: &Harness, session: &Path) -> Value {
+    let mut term = spawn_on(h, session, &[]);
+    term.wait_for("an earlier answer");
+    term.type_line("hi");
+    let requests = wait_for_requests(&h.mock, 1);
+    thinking_of(&requests[0])["budget_tokens"].clone()
+}
+
+#[test]
+fn a_level_switched_just_before_quitting_is_sent_after_the_resume() {
+    // The operator answered "Switch now" and quit: the session records low after a reply that was sent at medium.
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, false);
+    let session = answered_session(&h, "switched-then-quit", 50_000, 0, None);
+    append_entries(
+        &session,
+        &[json!({"type": "thinking_level_change", "thinkingLevel": "low"})],
+    );
+    assert_eq!(
+        resumed_budget(&h, &session),
+        2048,
+        "low, not the medium of the last reply"
+    );
+}
+
+#[test]
+fn a_model_switched_just_before_quitting_is_sent_its_own_level_after_the_resume() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, false);
+    let session = answered_session(&h, "model-then-quit", 50_000, 0, None);
+    append_entries(
+        &session,
+        &[
+            json!({"type": "thinking_level_change", "thinkingLevel": "low"}),
+            json!({"type": "model_change", "provider": "anthropic", "modelId": ALT}),
+        ],
+    );
+    assert_eq!(
+        resumed_budget(&h, &session),
+        2048,
+        "the first model's medium does not bind the second"
+    );
+}
+
+#[test]
+fn a_resume_after_a_usage_limit_still_asks_before_it_re_writes_the_prompt() {
+    let h = Harness::new(vec![Reply::Text("ok".into())]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "limit-then-resume", 40_000, 10_000, None);
+    append_entries(
+        &session,
+        &[
+            json!({"type": "message", "message": {"role": "assistant", "content": [], "api": "anthropic-messages",
+            "provider": "anthropic", "model": MODEL, "stopReason": "error", "errorMessage": "429 usage limit reached",
+            "thinkingLevel": "medium", "timestamp": now_ms(),
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}}),
+        ],
+    );
+    let mut term = spawn_on(&h, &session, &[]);
+    term.wait_for("an earlier answer");
+    term.type_line("hi");
+    term.wait_for("Go ahead");
+    let text = flat(&term);
+    assert!(text.contains("re-writes about 50000 tokens, about $0.30."), "{text}");
+    assert!(h.mock.requests().is_empty(), "nothing is sent before the answer");
+}
+
+#[test]
+fn thinking_off_at_startup_is_refused_on_a_session_sent_with_thinking_on() {
+    // Off removes the thinking parameter from every request, which re-reads the cached prompt on any model.
+    let h = Harness::new(vec![]);
+    price_models_with_native(&h, true);
+    let session = answered_session(&h, "off-at-startup", 40_000, 10_000, None);
+    let term = h.spawn_sized(
+        &["--session", session.to_str().unwrap(), "--thinking", "off", "-p", "hi"],
+        &[],
+        COLS,
+        36,
+    );
+    term.wait_for("turned off in the middle of this session");
+    assert!(h.mock.requests().is_empty(), "no request was sent");
+}

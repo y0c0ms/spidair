@@ -1,6 +1,6 @@
 // control.mjs: control flow statements. if/else as a Rust if, for-of over an array field or a payload array, while,
 // break and continue, switch on a string or boolean as a match, and try/catch with a translated body.
-import { blockStmts, unwrapNode } from "./ast.mjs";
+import { blockStmts, dotted, unwrapNode, walk } from "./ast.mjs";
 import { Scope, isField, copyKind } from "./scope.mjs";
 import { ZERO, mergeInto, statsOf } from "./stats.mjs";
 import { indent } from "./rust-text.mjs";
@@ -144,23 +144,48 @@ export function installControl(C) {
     if (valueHelper && (!hasDefault || !allDone)) return todoStmt(stmt, scope, "switch in a value helper must return on every path");
     const scrut = disc.kind === "str" ? (disc.lit !== undefined ? rsStr(disc.lit) : `&*${recv(disc.code)}`) : disc.code;
     const lines = [`match ${scrut} {`];
-    for (const arm of arms) {
+    // Rust takes the first arm that matches, so the default goes last (no case falls through: checked above).
+    for (const arm of [...arms.filter((a) => !a.isDefault), ...arms.filter((a) => a.isDefault)]) {
       const pat = arm.isDefault ? "_" : arm.pats.join(" | ");
       lines.push(`    ${pat} => {`, ...indent(indent(arm.lines)), "    },");
     }
-    if (!hasDefault) lines.push(opts.tail ? "    _ => Value::Null," : "    _ => {}");
+    if (!hasDefault) lines.push(opts.tail && !opts.helper ? "    _ => Value::Null," : "    _ => {}");
     lines.push("}");
     return { lines, stats: mergeInto(statsOf({ mapped: 1 }), stats), done: opts.tail ? true : hasDefault && allDone };
   };
 
+  // Names whose members exist: a read below them does not throw.
+  const PRESENT = new Set(["pi", "Math", "JSON", "Number", "String", "Object", "Array", "Date"]);
+  /** Whether running `node` may throw in TypeScript: a member read on a value that may be missing, or a helper call. */
+  const mayThrow = (node, scope) => {
+    let found = false;
+    walk(ts, node, (n) => {
+      if (found) return;
+      if (ts.isCallExpression(n) && ts.isIdentifier(unwrap(n.expression))) found = true;
+      if (!(ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) || n.questionDotToken) return;
+      const base = unwrap(n.expression);
+      const root = dotted(ts, base)?.split(".")[0];
+      const e = root === undefined ? undefined : scope.get(root);
+      if (e?.kind === "ctx" || (PRESENT.has(root) && (!e || e.kind === "pi"))) return;
+      if (ts.isIdentifier(base) && ["root", "field"].includes(e?.kind)) return;
+      const v = valueOf(base, scope);
+      if (!v || v.kind === "value") found = true;
+    });
+    return found;
+  };
+
   /**
-   * try/catch whose try body translates with no TODO: the body becomes plain statements in a block. The catch is not
-   * reached (no throw path is translated), so its source stays as comments. finally is not translated.
+   * try/catch whose try body translates with no TODO: the body becomes plain statements in a block. The catch stays as
+   * comments when it is not reached: the Rust has no throw path. Where the TypeScript has one (a read below a missing
+   * value) a catch that does something is kept, so the whole statement is TODO. finally is not translated.
    */
   const translateTry = (stmt, scope, opts) => {
     if (stmt.finallyBlock) return todoStmt(stmt, scope, "try with finally (not translated)");
     const body = translateBlock(stmt.tryBlock.statements, new Scope(scope), opts);
     if (body.stats.todoStatements > 0) return todoStmt(stmt, scope, "try body not translated");
+    if (stmt.catchClause?.block.statements.length > 0 && mayThrow(stmt.tryBlock, scope)) {
+      return todoStmt(stmt, scope, "catch of a try body that may throw (not translated)");
+    }
     const lines = ["{", ...indent(body.lines), "}"];
     if (stmt.catchClause) {
       lines.push("// catch: not reached, the translated try body has no throw path:");

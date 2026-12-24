@@ -135,6 +135,17 @@ export function installStatements(C) {
   };
 
   /**
+   * Fail-closed: `node` would have decided the tool call and was not translated, so the call is blocked. The lines end in
+   * the block as the handler's value (`tail`) or as a return; the stats list it as a safety item.
+   */
+  const failClosed = (node, scope, tail) => {
+    const block = `serde_json::json!({"block": true, "reason": ${rsStr(`ext-port: untranslated guard in ${ext}`)}})`;
+    const marker = failClosedMarker(node, scope);
+    const stats = statsOf({ failClosed: [{ event: "tool_call", line: lineOf(node), text: stmtLines(node)[0] }] });
+    return { lines: [marker.line, tail ? block : `return ${block};`], stats: mergeInto(stats, marker.stats) };
+  };
+
+  /**
    * Translates a statement list in order. `tail` means the list is the value of a handler (or of a branch of a tail
    * if): its last value is a Rust expression without `;`. A statement that returns early is re-translated in tail
    * mode when it is not the last one, so no `return` ends a block (clippy needless_return).
@@ -153,16 +164,9 @@ export function installStatements(C) {
       if (opts.tail && !last && r.done) r = translateStatement(stmt, scope, { ...opts, tail: true });
       const exits = r.stats.todoStatements > 0 && (EXIT_WORD.test(stmt.getText(sf)) || callsExiting(stmt, scope));
       if (opts.event === "tool_call" && exits) {
-        // Fail-closed: the guard that was not translated would have decided this call. Block it.
-        const block = `serde_json::json!({"block": true, "reason": ${rsStr(`ext-port: untranslated guard in ${ext}`)}})`;
-        const marker = failClosedMarker(stmt, scope);
-        const guard = [
-          marker.line,
-          // Later statements are dead (TODO comments), so in tail position the block value is the last code line.
-          opts.tail ? block : `return ${block};`,
-        ];
-        const failClosed = statsOf({ failClosed: [{ event: "tool_call", line: lineOf(stmt), text: stmtLines(stmt)[0] }] });
-        r = { lines: [...r.lines, ...guard], stats: mergeInto(mergeInto(failClosed, marker.stats), r.stats), done: true };
+        // Later statements are dead (TODO comments), so in tail position the block value is the last code line.
+        const guard = failClosed(stmt, scope, opts.tail);
+        r = { lines: [...r.lines, ...guard.lines], stats: mergeInto(guard.stats, r.stats), done: true };
       }
       out.lines.push(...r.lines);
       mergeInto(out.stats, r.stats);
@@ -176,5 +180,5 @@ export function installStatements(C) {
     return out;
   };
 
-  return { returnValue, translateStatement, translateBlock };
+  return { returnValue, translateStatement, translateBlock, failClosed };
 }

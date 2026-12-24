@@ -22,6 +22,12 @@ pub(crate) enum Reply {
     ToolUse { name: String, input: Value },
     /// A non-2xx JSON error. The provider retries 408, 409, 429 and 5xx, so the failing runs use 400.
     Error { status: u16, body: String },
+    /// A non-2xx JSON error with response headers (a used-up usage window names its reset there).
+    Refusal {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
     /// Never answered: the connection stays open until the client closes it (a run the test stops).
     Hold,
 }
@@ -134,14 +140,23 @@ fn render(reply: &Reply, n: usize) -> Vec<u8> {
         Reply::Sized { text, input_tokens } => sse(&text_events(text, *input_tokens)),
         Reply::ToolUse { name, input } => sse(&tool_events(&format!("toolu_{n}"), name, input)),
         Reply::Error { status, body } => http(*status, body),
+        Reply::Refusal { status, headers, body } => http_with(*status, headers, body),
         // `serve` never renders a hold: the connection is kept open instead.
         Reply::Hold => Vec::new(),
     }
 }
 
 fn http(status: u16, body: &str) -> Vec<u8> {
+    http_with(status, &[], body)
+}
+
+fn http_with(status: u16, headers: &[(String, String)], body: &str) -> Vec<u8> {
+    let mut extra = String::new();
+    for (name, value) in headers {
+        extra.extend([name, ": ", value, "\r\n"]);
+    }
     format!(
-        "HTTP/1.1 {status} Mock Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} Mock Error\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()

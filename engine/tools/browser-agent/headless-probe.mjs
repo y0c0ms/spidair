@@ -61,7 +61,7 @@ try {
   const hello = await waitFor(() => firstHello, 5000, 50);
   check("view connects and gets hello (protocol 1)", !!hello, hello ? `protocol ${hello.protocol}` : "no hello");
 
-  driver = await openBrowserSession(fork, "headless-probe");
+  driver = await openBrowserSession(fork, "headless-probe", daemonJson);
   const nav = await driver.run(`goto ${fixtures.url("animated.html")}`);
   check("goto animated fixture", !nav.isError, nav.text.split("\n")[0]);
 

@@ -38,6 +38,7 @@ fn row_at(view: &mut GitView, row: Row) -> u16 {
 fn with_stash(view: &mut GitView) {
     view.stashes = vec![stash::Stash {
         reference: "stash@{0}".to_owned(),
+        hash: "5ta5h".to_owned(),
         subject: "On main: wip".to_owned(),
         when: status::now_secs() - 120,
     }];
@@ -269,7 +270,7 @@ fn a_stash_menu_applies_pops_and_drops_with_drop_asking_first() {
     assert!(view.running.is_none(), "drop waits for the answer");
     assert!(view.confirm.as_ref().is_some_and(|c| c.question == "drop stash@{0}"));
     assert!(view.on_key(ch('y')));
-    assert!(matches!(view.running.as_ref(), Some(act::Act::StashDrop(r)) if r == "stash@{0}"));
+    assert!(matches!(view.running.as_ref(), Some(act::Act::StashDrop(hash)) if hash == "5ta5h"));
 }
 
 #[test]
