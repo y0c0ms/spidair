@@ -805,7 +805,9 @@ fn apply_one(agent: &Agent, out: &mut dyn Output, mode: Mode, notes: &Mutex<Note
         Effect::WithdrawQueued { texts } => {
             agent.withdraw(&texts);
         }
-        Effect::SendUserMessage { text, .. } if mode != Mode::Print => agent.start(UserMessage::new(text)),
+        Effect::SendUserMessage { text, .. } if mode != Mode::Print => {
+            agent.start(UserMessage::new(text));
+        }
         Effect::SetStatus { key, text } if mode == Mode::Tui => out.set_status(&key, text.as_deref()),
         Effect::AppendEntry { entry_type, data } => {
             if entry_type == ext_builtin::AWAY_ACTIVATION_ENTRY {

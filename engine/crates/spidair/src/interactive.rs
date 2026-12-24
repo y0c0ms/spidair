@@ -4,7 +4,7 @@
 //! `cmd_session`.
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -268,6 +268,8 @@ pub(crate) async fn run(
     if let Some(session) = &session {
         restart.attach(args, agent.clone(), Arc::clone(runner.registry()), Arc::clone(session));
     }
+    restart.follow_plan(wiring.plan_mode());
+    let restarting = Arc::clone(&restart);
     host.set_timer_notices(notice_notifier(ui_tx.clone(), Level::Warning));
     host.spawn_tick(&agent);
     let looping = Arc::new(Mutex::new(loop_host::Loop::new(&config.settings().loop_settings)));
@@ -427,6 +429,9 @@ pub(crate) async fn run(
     // once the relay is subscribed (below), so no event of the continuation is lost. The messages the old engine's
     // queues held are put back in the agent's queues and sent with that continuation or in a run of their own.
     let restart_start = crate::restart::after_restart(session.as_ref(), &ui_tx);
+    if let (None, Some(session)) = (&restart_start, &session) {
+        crate::restart::offer_unsent(session, &ui_tx);
+    }
     let restart_queued = restart_start.as_ref().is_some_and(|start| !start.queued.is_empty());
     // The start fills the models.dev catalogue itself when there was nothing to read (see `wants_models_dev_fetch`):
     // one fetch, off the UI thread, the same path Ctrl+R takes, its answer arriving as `UiRequest::ModelsRefreshed`.
@@ -595,10 +600,15 @@ pub(crate) async fn run(
     if let Err(e) = showing.await {
         crate::ext_host::log_line(&format!("run panel stopped: {e}"));
     }
-    ui?;
     // `App::run` returned, so the terminal is back on the normal screen. A `/restart` never gets here: its hand-over
     // execs the new engine (or, on Windows, exits with its status) inside `App::run`.
+    if let Some(why) = restarting.failure() {
+        // The screen it was shown on is gone, and it never got a frame there.
+        writeln!(io::stdout(), "{why}").ok();
+    }
+    // Before the error of a screen that is gone: this also writes the messages that are not saved yet.
     resume_hint::print_on_exit(exit_session.as_ref());
+    ui?;
     Ok(stop_code.load(Ordering::SeqCst))
 }
 
@@ -907,6 +917,17 @@ impl Controls {
 
     fn notify(&self, text: String, level: Level) {
         self.ui.send(UiRequest::Notify { text, level }).ok();
+    }
+
+    /// The agent did not take the operator's `text`: it is stopping for a restart. The text goes back to the editor, whose draft
+    /// the new engine starts with, and a notice says so.
+    fn say_if_not_sent(&self, taken: bool, text: String) {
+        if taken {
+            return;
+        }
+        let notice = format!("not sent, the engine is stopping for a restart: {text}");
+        self.ui.send(UiRequest::Dequeued(vec![text])).ok();
+        self.notify(notice, Level::Warning);
     }
 
     /// The cache warning of a switch that makes the next prompt re-read the context (`cache-control.warn`: false turns
@@ -1451,31 +1472,28 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Prompt(text) => {
             // A prompt typed while a loop runs becomes the loop prompt (omp's `setLoopPrompt`).
             loop_host::typed_prompt(controls, &text);
-            // Stopped for a restart: nothing it is given starts a run, so the text is shown to be typed again.
-            if controls.agent.is_stopped() {
-                controls.notify(
-                    format!("not sent, the engine is stopping for a restart: {text}"),
-                    Level::Warning,
-                );
+            // The app sends a prompt when its own running flag says the agent is idle, and that flag can lag the engine
+            // (after a restart the continuation run is the engine's). A prompt that meets a run is a steer: a follow-up
+            // would wait for the whole run to end, the next tool boundary is where it belongs.
+            let message = controls.prompt_message(&text, true);
+            let taken = if controls.agent.is_idle() {
+                controls.agent.start(message)
             } else {
-                // The app sends a prompt when its own running flag says the agent is idle, and that flag can lag the
-                // engine (after a restart the continuation run is the engine's). A prompt that meets a run is a steer: a
-                // follow-up would wait for the whole run to end, the next tool boundary is where it belongs.
-                let message = controls.prompt_message(&text, true);
-                if controls.agent.is_idle() {
-                    controls.agent.start(message);
-                } else {
-                    let app_run = lock_state(&controls.state).app_run;
-                    crate::ext_host::log_line(&format!(
-                        "queue: prompt met a busy agent (the app thought it idle; its last run event: {app_run})"
-                    ));
-                    controls.agent.steer_or_start(message);
-                }
-            }
+                let app_run = lock_state(&controls.state).app_run;
+                crate::ext_host::log_line(&format!(
+                    "queue: prompt met a busy agent (the app thought it idle; its last run event: {app_run})"
+                ));
+                controls.agent.steer_or_start(message)
+            };
+            controls.say_if_not_sent(taken, text);
+        }
+        AppCommand::FollowUp(text) => {
+            let taken = controls.agent.start(controls.prompt_message(&text, true));
+            controls.say_if_not_sent(taken, text);
         }
         // A continuation is the restart's message, not the operator's (away mode and a running command ignore it), but it
         // starts a run the same way.
-        AppCommand::FollowUp(text) | AppCommand::Continuation(text) => {
+        AppCommand::Continuation(text) => {
             controls.agent.start(controls.prompt_message(&text, true));
         }
         // The messages a restart carried are already in the agent's queues; a run with the next batch starts here,
@@ -1485,7 +1503,10 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         }
         // A message typed while the agent is idle (the run ended after the app last heard so) starts a run: a steer
         // queued to an idle agent would wait for the next event.
-        AppCommand::Steer(text) => controls.agent.steer_or_start(controls.prompt_message(&text, false)),
+        AppCommand::Steer(text) => {
+            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, false));
+            controls.say_if_not_sent(taken, text);
+        }
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
@@ -1617,9 +1638,10 @@ fn input_source(text: &str) -> &'static str {
     }
 }
 
-/// Delivers the results the session is owed from an earlier engine. They start a run, so the operator is asked first when that
-/// re-writes the cached prompt; not now leaves them for the next message's run.
-async fn deliver_owed(controls: &Controls, owed: Vec<(String, spidair_types::ToolOutput)>) {
+/// Delivers the results the session is owed: from an earlier engine, or from jobs that ended while another session was open.
+/// They start a run, so the operator is asked first when that re-writes the cached prompt; not now leaves them for the next
+/// message's run.
+async fn deliver_owed(controls: &Controls, owed: Vec<spidair_types::Message>) {
     if owed.is_empty() {
         return;
     }
@@ -1627,13 +1649,13 @@ async fn deliver_owed(controls: &Controls, owed: Vec<(String, spidair_types::Too
     if let Some(late) = &controls.late {
         late.before(&AppCommand::StartQueued).await;
     }
-    let deliver = if predicted_bust::before_own_run(controls).await {
-        spidair_agent::deliver_recovered
-    } else {
-        spidair_agent::deliver_recovered_later
-    };
-    for (id, result) in &owed {
-        deliver(&controls.agent, id, setup::SUBAGENT_TOOL, result);
+    let now = predicted_bust::before_own_run(controls).await;
+    for result in owed {
+        if now {
+            controls.agent.deliver(result);
+        } else {
+            controls.agent.notice(result);
+        }
     }
 }
 
@@ -1747,6 +1769,8 @@ mod tests {
 
     use super::*;
     use spidair_types::UserMessage;
+
+    mod switches;
 
     /// Each request reports its messages, then answers "ok" once the test adds a permit to `gate`.
     pub(crate) struct Gated {

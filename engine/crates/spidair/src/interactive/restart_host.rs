@@ -39,6 +39,8 @@ pub(super) async fn restart_command(controls: &Controls, path: String) {
 /// engine ends with its session kept (the UI quits). The failure goes into away's report.
 pub(super) fn restart_failed(controls: &Controls, error: &str) {
     let text = format!("restart failed: {error}; the engine had stopped for the restart, so it ends here");
+    crate::restart::log_hand_over(&text);
+    controls.restart.set_failed(text.clone());
     controls.notify(text.clone(), Level::Error);
     controls.ext.note(&controls.agent, NOTE_RESTART_FAILED, &text);
 }

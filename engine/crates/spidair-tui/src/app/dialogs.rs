@@ -320,9 +320,14 @@ impl App {
             UiRequest::AppendHistory(events) => self.load_history(events, now),
             UiRequest::OlderHistory(source) => self.transcript.set_older(source),
             UiRequest::PrefillEditor(text) => {
-                if self.editor.is_empty() {
-                    self.editor.set_text(&text);
-                }
+                // Ahead of what was typed meanwhile: neither is lost.
+                let typed = self.editor.text();
+                let draft = if typed.trim().is_empty() {
+                    text
+                } else {
+                    format!("{text}\n\n{typed}")
+                };
+                self.editor.set_text(&draft);
             }
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,

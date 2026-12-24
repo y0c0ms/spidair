@@ -38,6 +38,15 @@ enum Stop {
     Done,
 }
 
+/// The state of a request to end the run after its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAfterTurn {
+    No,
+    Asked,
+    /// It ended the last run: that task is not finished (see [`Agent::go_on_after_stop`]).
+    EndedTheRun,
+}
+
 /// A job's result that waits for its session to be opened again.
 pub(crate) struct Owed {
     /// The session the job was started in.
@@ -60,6 +69,9 @@ pub(crate) struct State {
     follow_up: VecDeque<Message>,
     /// Notices that join the next request the agent sends anyway, and never cause one (see [`Agent::notice`]).
     riders: Vec<Message>,
+    /// The notices of sessions left behind, each with its session: they join that session's next request once it is in place
+    /// again (see [`Agent::set_session_id`]).
+    left_riders: Vec<(Option<String>, Message)>,
     /// Finished job results waiting for the next batch boundary.
     pub(crate) deliveries: Vec<Message>,
     /// Results of jobs that another session started (see [`Agent::deliver_owed`]).
@@ -77,7 +89,7 @@ pub(crate) struct State {
     /// The model request that waits now for a usage window or a refusal (see [`Agent::request_wait`]).
     pub(crate) request_wait: Option<RequestWait>,
     /// End the run after this turn's tool results, without another model request (see [`Agent::stop_after_turn`]).
-    stop_after_turn: bool,
+    stop_after_turn: StopAfterTurn,
     /// An overflow was compacted and retried, and no response has come since: the next overflow ends the run (see
     /// `turn::overflow_retry`).
     pub(crate) overflow_retried: bool,
@@ -236,6 +248,7 @@ impl Agent {
             messages: Vec::new(),
             steering: VecDeque::new(),
             riders: Vec::new(),
+            left_riders: Vec::new(),
             steering_waiting: watch::Sender::new(false),
             input_waiting: watch::Sender::new(false),
             follow_up: VecDeque::new(),
@@ -248,7 +261,7 @@ impl Agent {
             run_wanted: false,
             usage: WaitState::default(),
             request_wait: None,
-            stop_after_turn: false,
+            stop_after_turn: StopAfterTurn::No,
             overflow_retried: false,
             usage_from: 0,
             request_barrier: None,
@@ -390,14 +403,17 @@ impl Agent {
     ///
     /// A user prompt that names a dormant tool bundle (see [`crate::lazy`]) also gets the hidden announcement of the
     /// tools it loaded: with the run, or at the next batch boundary when a run is active.
-    pub fn start(&self, message: impl Into<Message>) {
+    ///
+    /// Returns `false` when the agent is stopping (see [`Agent::is_stopped`]) and did not take the message: whoever holds the
+    /// user's words says so.
+    pub fn start(&self, message: impl Into<Message>) -> bool {
         let message = message.into();
         if let Message::User(user) = &message
             && self.check_prompt(&user.content.text()).is_err()
         {
-            return;
+            return true;
         }
-        self.start_checked(message, |_| {});
+        self.start_checked(message, |_| {})
     }
 
     /// Asks the lifecycle hooks about the prompt `text`; a refusal is reported and returned. Runs without the lock: a hook
@@ -416,11 +432,14 @@ impl Agent {
 
     /// [`Agent::start`] for a message [`Agent::check_prompt`] has passed. `accepted` is told, before the run's first event,
     /// whether a run starts with it (`true`) or it was queued behind one (`false`). It runs under the agent's lock, so it
-    /// must not call the agent.
-    pub fn start_checked(&self, message: impl Into<Message>, accepted: impl FnOnce(bool)) {
+    /// must not call the agent. Returns whether the message was taken, as [`Agent::start`] does.
+    pub fn start_checked(&self, message: impl Into<Message>, accepted: impl FnOnce(bool)) -> bool {
         let message = message.into();
         let mut st = self.lock();
         accepted(st.run.is_none());
+        if st.stopped() {
+            return false;
+        }
         usage_wait::on_input(&mut st);
         let notice = match &message {
             Message::User(user) => lazy::on_prompt(&st.cfg, &user.content.text()),
@@ -437,6 +456,7 @@ impl Agent {
             initial.extend(notice);
             self.start_run(&mut st, initial);
         }
+        true
     }
 
     /// Queues `message` for the next request after the current tool batch (Pi's `steer`). Only queues: it never
@@ -448,22 +468,28 @@ impl Agent {
 
     /// Sends `message` as a steer while a run is active, else starts a run with it (as [`Agent::start`] does). The check
     /// and the queueing share one lock: a run that ends meanwhile cannot leave the message queued with nothing to drain
-    /// it, which is what a steer sent to an idle agent would do (see [`Agent::steer`]).
-    pub fn steer_or_start(&self, message: impl Into<Message>) {
+    /// it, which is what a steer sent to an idle agent would do (see [`Agent::steer`]). Returns whether the message was taken,
+    /// as [`Agent::start`] does.
+    pub fn steer_or_start(&self, message: impl Into<Message>) -> bool {
         let message = message.into();
         let mut st = self.lock();
+        if st.stopped() {
+            return false;
+        }
         if st.run.is_some() {
             st.run_wanted = true;
             st.queue_steer(message);
+            true
         } else {
             drop(st);
-            self.start(message);
+            self.start(message)
         }
     }
 
     /// Adds `message` to the next request the agent sends anyway: the next turn of the active run, else the next run's
     /// first request. Unlike [`Agent::steer`] it never makes a run take another turn, so a notice costs no request of
-    /// its own (the engine's prompt-cache bust notice).
+    /// its own (the engine's prompt-cache bust notice). It is for the session in place: when another one is opened first, it
+    /// waits until this one is back.
     pub fn notice(&self, message: impl Into<Message>) {
         self.lock().riders.push(message.into());
     }
@@ -527,14 +553,24 @@ impl Agent {
     }
 
     fn deliver_owed_in(&self, st: &mut State) {
+        for message in Self::take_owed_in(st) {
+            self.start_or_deliver(st, message);
+        }
+    }
+
+    /// Takes the results [`Agent::deliver_owed`] would deliver, for a host that asks before a run starts with them. It hands
+    /// each back: with [`Agent::deliver`], or as a [`Agent::notice`] when no run may start for it.
+    pub fn take_owed(&self) -> Vec<Message> {
+        Self::take_owed_in(&mut self.lock())
+    }
+
+    fn take_owed_in(st: &mut State) -> Vec<Message> {
         let owed = std::mem::take(&mut st.owed);
         let (now, later) = owed.into_iter().partition::<Vec<_>, _>(|owed| {
             owed.session == st.cfg.session_id || crate::jobs::belongs_to(&owed.message, &st.messages)
         });
         st.owed = later;
-        for owed in now {
-            self.start_or_deliver(st, owed.message);
-        }
+        now.into_iter().map(|owed| owed.message).collect()
     }
 
     /// Ends what runs, as [`Agent::abort`] does, and keeps the agent idle until the returned [`Held`] is dropped, so a host can
@@ -564,6 +600,9 @@ impl Agent {
     pub(crate) fn start_run(&self, st: &mut State, mut initial: Vec<Message>) {
         if st.stopped() {
             return;
+        }
+        if st.stop_after_turn == StopAfterTurn::EndedTheRun {
+            st.stop_after_turn = StopAfterTurn::No;
         }
         initial.append(&mut st.take_steering());
         let cancel = CancelToken::new();
@@ -692,6 +731,10 @@ impl Agent {
     pub(crate) fn end_run(&self, st: &mut State, added: &[Message]) {
         st.run = None;
         st.run_wanted = false;
+        // Asked of this run only: a run that failed or was aborted would leave it to stop the next task half-way.
+        if st.stop_after_turn == StopAfterTurn::Asked {
+            st.stop_after_turn = StopAfterTurn::No;
+        }
         self.inner.busy.send_replace(false);
         st.emit(&AgentEvent::AgentEnd {
             messages: added.to_vec(),
@@ -705,12 +748,27 @@ impl Agent {
     /// with `agent_end`, without another model request. The `restart_engine` tool sets it, so the hand-over cannot
     /// kill a request in flight (a paid call whose answer would be thrown away).
     pub fn stop_after_turn(&self) {
-        self.lock().stop_after_turn = true;
+        self.lock().stop_after_turn = StopAfterTurn::Asked;
     }
 
     /// Takes the stop-after-turn request, clearing it: true once, at the end of the turn's tool batch.
     pub(crate) fn take_stop_after_turn(&self) -> bool {
-        std::mem::take(&mut self.lock().stop_after_turn)
+        let mut st = self.lock();
+        let asked = st.stop_after_turn == StopAfterTurn::Asked;
+        if asked {
+            st.stop_after_turn = StopAfterTurn::EndedTheRun;
+        }
+        asked
+    }
+
+    /// What [`Agent::stop_after_turn`] was asked for does not happen: the request is taken back, and a run it ended goes on
+    /// with `why` for the model. Queued messages start a run as well; with neither, the agent stays idle.
+    pub fn go_on_after_stop(&self, why: Message) {
+        let mut st = self.lock();
+        if std::mem::replace(&mut st.stop_after_turn, StopAfterTurn::No) == StopAfterTurn::EndedTheRun {
+            st.deliveries.push(why);
+        }
+        self.start_queued_in(&mut st);
     }
 
     /// Whether the agent has stopped for good (`shutdown` or `halt`), or is about to for a restart
@@ -870,6 +928,7 @@ impl Agent {
         st.steering.retain(|m| !withdrawn(m));
         st.follow_up.retain(|m| !withdrawn(m));
         st.riders.retain(|m| !withdrawn(m));
+        st.left_riders.retain(|(_, m)| !withdrawn(m));
         let left = st.steering.len() + st.follow_up.len() + st.riders.len();
         st.emit_queues();
         queued - left
@@ -1127,7 +1186,8 @@ impl Agent {
 
     /// Sends `id` as the session id from the next request on (`None` for no session): after `/new` or `/resume` the
     /// provider sees the session that is now in place, not the one the agent started with.
-    /// Results of the session before that still wait for a run stay that session's (see [`Agent::deliver_owed`]).
+    /// Results of the session before that still wait for a run stay that session's (see [`Agent::deliver_owed`]), and so do
+    /// its notices (see [`Agent::notice`]): a report the user put off is no news to another conversation.
     pub fn set_session_id(&self, id: Option<String>) {
         let mut st = self.lock();
         if st.cfg.session_id == id {
@@ -1140,6 +1200,14 @@ impl Agent {
             message,
             told: false,
         }));
+        let riders = std::mem::take(&mut st.riders);
+        let mut left = std::mem::take(&mut st.left_riders);
+        left.extend(riders.into_iter().map(|message| (before.clone(), message)));
+        let (back, left) = left
+            .into_iter()
+            .partition::<Vec<_>, _>(|(session, _)| *session == st.cfg.session_id);
+        st.riders = back.into_iter().map(|(_, message)| message).collect();
+        st.left_riders = left;
     }
 
     /// Sets the hook told each background job whose result reaches the conversation (see [`JobDelivered`]). It runs

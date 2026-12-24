@@ -15,7 +15,7 @@ use spidair_tui::widgets::Level;
 use spidair_types::{AgentEvent, Error, Message, Result, ThinkingLevel};
 use tokio::sync::oneshot;
 
-use super::{Controls, NO_FILE, lock_state, loop_host};
+use super::{Controls, NO_FILE, deliver_owed, lock_state, loop_host};
 use crate::cmd_session::Branch;
 use crate::compact_host::{SharedSession, lock};
 use crate::footer_data;
@@ -90,13 +90,22 @@ impl Controls {
             *lock(shared) = session;
         }
         self.session_switched();
+        // The cache lifetime is the session's choice, else the setting: the provider was built with the one before.
+        self.apply_retention();
         self.agent.replace_messages(messages.to_vec());
         self.conversation_replaced(cut_from);
         self.show_conversation(messages, events);
     }
 
-    /// `/new`: a fresh session for this directory, the conversation cleared. Pi ends the answer in progress first.
+    /// `/new`: a fresh session for this directory, the conversation cleared. Pi ends the answer in progress first. Messages
+    /// that were queued for the conversation left behind go to the editor: they are not the new one's.
     pub(super) async fn new_session(&self) {
+        let queued = self.take_queued();
+        self.start_new_session().await;
+        self.prefill_editor(None, queued);
+    }
+
+    async fn start_new_session(&self) {
         loop_host::leave_session(self);
         let _held = self.settle().await;
         let fresh = match self.session.is_some().then(|| self.fresh_session()).transpose() {
@@ -148,8 +157,15 @@ impl Controls {
     }
 
     /// `/clone` of a session that is no longer saved: the conversation the agent holds goes to a new session file, which
-    /// then takes the saves. The lost file cannot be branched from, so the copy is written from memory.
+    /// then takes the saves. The lost file cannot be branched from, so the copy is written from memory. Queued messages go to
+    /// the editor, as for `/clone`.
     pub(super) async fn save_copy(&self) {
+        let queued = self.take_queued();
+        self.write_copy().await;
+        self.prefill_editor(None, queued);
+    }
+
+    async fn write_copy(&self) {
         loop_host::leave_session(self);
         let _held = self.settle().await;
         let messages = self.agent.messages();
@@ -169,20 +185,28 @@ impl Controls {
     }
 
     /// `/fork` and `/clone`: the branch's session is the one now in place, its conversation shown, the chosen
-    /// message's text back in the editor for `/fork`. The model stays as it is.
+    /// message's text back in the editor for `/fork`, and the queued messages below it. The model stays as it is.
     pub(super) async fn take_branch(&self, branch: Branch) {
+        let queued = self.take_queued();
+        let editor = self.show_branch(branch).await;
+        self.prefill_editor(editor.as_deref(), queued);
+    }
+
+    /// Puts the branch in place and returns the text it wants in the editor.
+    async fn show_branch(&self, branch: Branch) -> Option<String> {
         loop_host::leave_session(self);
         let _held = self.settle().await;
         let context = match branch.session.build_context() {
             Ok(context) => context,
-            Err(e) => return self.notify(format!("Branch not opened: {e}"), Level::Error),
+            Err(e) => {
+                self.notify(format!("Branch not opened: {e}"), Level::Error);
+                return None;
+            }
         };
         let events = replay_messages(context.messages.clone());
         self.reset_conversation(Some(branch.session), &context.messages, events);
-        if let Some(text) = branch.editor {
-            self.ui.send(UiRequest::PrefillEditor(text)).ok();
-        }
         self.notify(branch.notice, Level::Info);
+        branch.editor
     }
 
     /// `/resume`: the session `id` of any folder under the store replaces the conversation, as Pi's `switchSession`. Its
@@ -227,7 +251,8 @@ impl Controls {
     /// Opens the session file at `path` and makes it the current session: its conversation is shown, its model and
     /// thinking level come back, and the agent follows it. A session that records another folder which exists moves the
     /// run into that folder first (see [`Controls::enter_folder`]), so its tools, prompt and footer are the folder's. One
-    /// whose recorded folder is gone opens here, and the one notice says so.
+    /// whose recorded folder is gone opens here, and the one notice says so. Messages queued for the session left behind go to
+    /// the editor. What the opened session is owed is delivered last, after the question a costly first request needs.
     pub(super) async fn switch_to(&self, path: &Path) {
         let Some(shared) = &self.session else {
             return self.notify(NO_FILE.into(), Level::Error);
@@ -236,20 +261,29 @@ impl Controls {
             Ok(session) => session,
             Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
         };
+        let queued = self.take_queued();
+        let opened = self.put_in_place(shared, session).await;
+        self.prefill_editor(None, queued);
+        match opened {
+            Ok(owed) => deliver_owed(self, owed).await,
+            Err(why) => self.notify(format!("Session not opened: {why}"), Level::Error),
+        }
+    }
+
+    /// Makes `session` the current one (see [`Controls::switch_to`]). Returns the results it is owed: by jobs of this process
+    /// that ended while another was open, and by an earlier process.
+    async fn put_in_place(&self, shared: &SharedSession, session: Session) -> Result<Vec<Message>> {
         loop_host::leave_session(self);
         let _held = self.settle().await;
         // The context needs nothing from the folder: it is built first, so a failure leaves the run in its folder.
-        let context = match session.build_context() {
-            Ok(context) => context,
-            Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
-        };
+        let context = session.build_context()?;
         let (gone, moved, stayed) = match folder_for(session.cwd(), &self.cwd()) {
             Folder::Here => (None, None, None),
             Folder::Enter(folder) => match self.folder_move(&session, &folder).await {
-                FolderMove::Enter => match self.enter_folder(&folder) {
-                    Ok(()) => (None, Some(folder), None),
-                    Err(e) => return self.notify(format!("Session not opened: {e}"), Level::Error),
-                },
+                FolderMove::Enter => {
+                    self.enter_folder(&folder)?;
+                    (None, Some(folder), None)
+                }
                 FolderMove::Stay(why) => (None, None, Some(why)),
             },
             Folder::Gone(folder) => (Some(folder), None, None),
@@ -268,9 +302,9 @@ impl Controls {
         // (see `cmd_session::replay`), so switching to the operator's session does not build it all first either.
         self.show_conversation(&context.messages, Vec::new());
         crate::cmd_session::replay_session(shared, &self.ui);
-        // What the session is owed: by jobs of this process that ended while another was open, and by an earlier process.
-        self.agent.deliver_owed();
-        crate::subagents::deliver_owed_runs(self.runner.as_ref(), self.session.as_ref(), &self.agent);
+        // Taken while the agent is held: letting go of it would start a run with them, before the question.
+        let mut owed = self.agent.take_owed();
+        owed.extend(crate::subagents::owed_runs(self.runner.as_ref(), self.session.as_ref()));
         let mut text = match (gone, moved, stayed) {
             (Some(folder), _, _) => gone_notice(&folder),
             (None, Some(folder), _) => format!("Resumed session in {}.", folder.display()),
@@ -287,6 +321,7 @@ impl Controls {
         }
         let level = if warn { Level::Warning } else { Level::Info };
         self.notify(text, level);
+        Ok(owed)
     }
 
     /// Whether the run moves into `folder`, the folder `session` records. A session brought over from another tool names a

@@ -80,6 +80,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 [target.'cfg(unix)'.dependencies]
 # Process groups: spidair kills the helpers of the browser and daemon it started (`browser_host.rs`).
 nix = { workspace = true, features = ["signal"] }
+signal-hook.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
