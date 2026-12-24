@@ -44,7 +44,6 @@ pub(super) enum Drag {
         page: usize,
         from: [f32; 2],
         to: [f32; 2],
-        regular: bool,
         now: Option<Annot>,
     },
     /// Moves or resizes a mark.
@@ -315,7 +314,7 @@ impl PdfView {
         let Some((page, at)) = self.doc_point(ev.column, ev.row) else {
             return false;
         };
-        let regular = ev.modifiers.contains(KeyModifiers::SHIFT) || self.shapes.regular;
+        let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         let number = u32::try_from(page).unwrap_or(0);
         let on_selected = (self.mode != Mode::Pen && self.mode != Mode::Erase)
             .then(|| self.grab_at(page, at))
@@ -345,7 +344,8 @@ impl PdfView {
                 self.drag = Some(Drag::Pen {
                     mark,
                     points: vec![at],
-                    straight: regular,
+                    // The menu's switch is for shapes: only Shift straightens the pen.
+                    straight: shift,
                 });
             }
             Mode::Shapes => {
@@ -354,7 +354,6 @@ impl PdfView {
                     page,
                     from: at,
                     to: at,
-                    regular,
                     now: None,
                 });
             }
@@ -395,23 +394,22 @@ impl PdfView {
         let Some((page, at)) = self.doc_point(ev.column, ev.row) else {
             return true;
         };
-        let shift = ev.modifiers.contains(KeyModifiers::SHIFT) || self.shapes.regular;
+        let held = ev.modifiers.contains(KeyModifiers::SHIFT);
+        let shift = held || self.shapes.regular;
         let look = (self.shapes.tool, self.pen.rgb(), self.shapes.filled);
         let width = self.pen_width_pt(page);
         match self.drag.as_mut() {
             Some(Drag::Pen { mark, points, straight }) if on(mark, page) => {
-                *straight = shift;
+                *straight = held;
                 points.push(at);
             }
             Some(Drag::Shape {
                 page: started,
                 from,
                 to,
-                regular,
                 now,
             }) if *started == page => {
                 *to = at;
-                *regular = shift;
                 let (tool, color, filled) = look;
                 let id = now.as_ref().map_or_else(new_id, |mark| mark.id.clone());
                 *now = tool.shape(*from, at, shift).map(|shape| Annot {
@@ -449,13 +447,7 @@ impl PdfView {
         self.live_rev += 1;
         match drag {
             Drag::Pen { mark, points, straight } => self.marks.add(pen_mark(&mark, &points, straight)),
-            Drag::Shape {
-                page,
-                from,
-                to,
-                regular,
-                now,
-            } => return self.place_shape(page, (from, to), regular, now),
+            Drag::Shape { page, from, to, now } => return self.place_shape(page, (from, to), now),
             Drag::Edit { now, .. } => self.marks.replace(now),
             Drag::Erase { gone } => self.marks.delete(&gone),
         }
@@ -465,13 +457,7 @@ impl PdfView {
 
     /// The end of a drag with a shape: it is kept and selected, so it can be adjusted. A click places a tick or a cross, starts
     /// a text, and with another shape takes the mark under it.
-    fn place_shape(
-        &mut self,
-        page: usize,
-        (from, to): ([f32; 2], [f32; 2]),
-        regular: bool,
-        now: Option<Annot>,
-    ) -> bool {
+    fn place_shape(&mut self, page: usize, (from, to): ([f32; 2], [f32; 2]), now: Option<Annot>) -> bool {
         if self.shapes.tool == Tool::Text {
             let size = self.text_size(page);
             let mark = Annot {
@@ -490,7 +476,8 @@ impl PdfView {
             self.typing = Some(Typing { mark, was_there: false });
             return true;
         }
-        let clicked = self.shapes.tool.shape(from, to, regular).map(|shape| Annot {
+        // A shape of a click has no sides to make even.
+        let clicked = self.shapes.tool.shape(from, to, false).map(|shape| Annot {
             id: new_id(),
             page: u32::try_from(page).unwrap_or(0),
             color: self.pen.rgb(),
@@ -535,7 +522,21 @@ impl PdfView {
             return f32::from(self.pen.width_px);
         };
         let fit = f32::from(layout.cols) * f32::from(layout.cell.0);
-        ink::width_points(self.pen.width_px, self.pages[page].w, fit)
+        // The page of a drag may be gone: the file was read again with fewer.
+        let page_w = self.pages.get(page).map_or(612.0, |p| p.w);
+        ink::width_points(self.pen.width_px, page_w, fit)
+    }
+
+    /// The pixels the line of `mark` has at the fitted width, and the width of one of them in page points.
+    fn line_pixels(&self, mark: &Annot) -> (f32, f32) {
+        let fit = self
+            .layout
+            .as_ref()
+            .map_or(0.0, |l| f32::from(l.cols) * f32::from(l.cell.0));
+        let page = usize::try_from(mark.page).unwrap_or(0);
+        let page_w = self.pages.get(page).map_or(612.0, |p| p.w);
+        let pixel = ink::width_points(1, page_w, fit);
+        ((mark.width / pixel).round(), pixel)
     }
 
     // ---- the menu ----
@@ -662,9 +663,13 @@ impl PdfView {
                 ..mark.clone()
             }
         } else {
-            self.pen.change_width(i32::from(by));
+            // The mark's own width, not the pen's. A line wider than the pen goes is not cut down by `+`.
+            let (was, pixel) = self.line_pixels(mark);
+            let px = (was + f32::from(by)).clamp(was.min(1.0), was.max(f32::from(ink::WIDTH_MAX)));
+            // The pen takes it, as it takes a mark's colour, so the next shape matches.
+            self.pen.width_px = ink::nearest_width(px);
             Annot {
-                width: self.pen_width_pt(usize::try_from(mark.page).unwrap_or(0)),
+                width: px * pixel,
                 ..mark.clone()
             }
         };
@@ -765,7 +770,7 @@ impl PdfView {
         self.typing.is_some()
             || self.shapes.is_open()
             || self.picker_open
-            || self.confirm_signed
+            || self.confirm_signed.is_some()
             || self.marks.selected().is_some()
     }
 
@@ -842,23 +847,23 @@ fn pen_mark(mark: &Annot, points: &[[f32; 2]], straight: bool) -> Annot {
 }
 
 /// `text` with its lines broken between words so that none is wider than `width` points. A word that is wider stays whole.
-fn wrapped(text: &str, size: f32, width: f32) -> String {
+pub(super) fn wrapped(text: &str, size: f32, width: f32) -> String {
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
-        let mut current = String::new();
+        // `None` before the first word: a space at the start of the line is an empty word, and it stays.
+        let mut current: Option<String> = None;
         for word in line.split(' ') {
-            let longer = if current.is_empty() {
-                word.to_owned()
+            let longer = current
+                .as_ref()
+                .map_or_else(|| word.to_owned(), |c| format!("{c} {word}"));
+            let has_words = current.as_ref().is_some_and(|c| !c.trim().is_empty());
+            if has_words && metrics::line_width(&longer, size) > width {
+                out.extend(current.replace(word.to_owned()));
             } else {
-                format!("{current} {word}")
-            };
-            if !current.is_empty() && metrics::line_width(&longer, size) > width {
-                out.push(std::mem::replace(&mut current, word.to_owned()));
-            } else {
-                current = longer;
+                current = Some(longer);
             }
         }
-        out.push(current);
+        out.extend(current);
     }
     out.join("\n")
 }

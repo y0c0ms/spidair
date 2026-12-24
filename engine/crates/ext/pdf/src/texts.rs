@@ -103,6 +103,12 @@ impl Texts {
         self.have.insert(id, Picture { look, words, stamp });
     }
 
+    /// Forgets what is on its way: the file is read again, and the answers for the old one are dropped. The pictures stay,
+    /// they depend on the text and not on the file.
+    pub fn forget_asked(&mut self) {
+        self.asked.clear();
+    }
+
     /// Forgets what was asked for: another document is open.
     pub fn clear(&mut self) {
         *self = Self {

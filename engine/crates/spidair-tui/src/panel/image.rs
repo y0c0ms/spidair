@@ -21,11 +21,13 @@ mod external;
 mod halfblock;
 mod kitty;
 mod layer;
+mod pending;
+mod scrolled;
 mod sixel;
 mod slot;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
@@ -41,6 +43,8 @@ pub use layer::{Layer, Tile, TileKey};
 
 use crate::panel::cell::cell_px;
 use crate::panel::zoom;
+use pending::spawn_worker;
+use scrolled::scrolled_rows;
 use slot::Slot;
 
 /// The depth of a picture drawn with [`ImageView::render_part`]: under the text, and under the sheets of a [`Layer`].
@@ -211,6 +215,8 @@ pub struct ImageView {
     seq: u64,
     /// The ticket of the last job submitted.
     last_ticket: u64,
+    /// The ticket of the last job the worker could make nothing of.
+    failed: Arc<AtomicU64>,
     submitted: Option<Key>,
     /// Boxed: a finished frame is large, and a view sits inline in its owner's enum.
     shown: Option<Box<Ready>>,
@@ -258,6 +264,7 @@ impl ImageView {
             source: None,
             seq: 0,
             last_ticket: 0,
+            failed: Arc::default(),
             submitted: None,
             shown: None,
             scrolling: false,
@@ -597,7 +604,7 @@ impl ImageView {
         }
         self.submitted = Some(key);
         self.last_ticket += 1;
-        let slot = self.slot.get_or_insert_with(|| Slot::spawn(process));
+        let slot = self.slot.get_or_insert_with(|| spawn_worker(&self.failed));
         slot.submit(Job {
             ticket: self.last_ticket,
             bytes,
@@ -702,7 +709,12 @@ fn process(job: &Job) -> Option<Ready> {
         Format::Png => ImageFormat::Png,
     };
     let img = image::load_from_memory_with_format(&job.bytes, format).ok()?;
-    let (cols, rows) = fit(img.width(), img.height(), job.cols, job.rows);
+    // A picture that scrolls takes the rows the real cell gives it; one fitted in a box keeps the box's 1:2 cell.
+    let (cols, rows) = if job.rows == u16::MAX {
+        (job.cols, scrolled_rows(img.width(), img.height(), job.cols, job.cell))
+    } else {
+        fit(img.width(), img.height(), job.cols, job.rows)
+    };
     if cols == 0 || rows == 0 {
         return None;
     }

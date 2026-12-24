@@ -2,6 +2,7 @@
 //! after a warning.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -15,9 +16,25 @@ use unicode_width::UnicodeWidthStr;
 use super::{PdfView, Tag};
 use crate::highlight;
 use crate::marks::{Marks, new_id};
+use crate::notes_sync;
+
+/// How long the warning before a signed PDF is changed must have stood before `w` saves: less is a held key or a second
+/// press that came before the warning was read.
+const WARNING_READ: Duration = Duration::from_millis(800);
 
 impl PdfView {
-    /// Writes the highlights and the marks to the notes file of the open PDF. One that did not read is not written over.
+    /// What the notes file would hold if only this view wrote it.
+    fn notes_now(&self) -> highlight::Notes {
+        highlight::Notes {
+            highlights: self.highlights.clone(),
+            marks: self.marks.to_vec(),
+            saved: self.marks.saved_to_vec(),
+            ..highlight::Notes::default()
+        }
+    }
+
+    /// Writes what was changed here to the notes file of the open PDF (see [`notes_sync`]). One that does not read is not
+    /// written over.
     pub(super) fn save_notes(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
@@ -26,26 +43,42 @@ impl PdfView {
             self.error = Some(format!("not saved: {e}"));
             return;
         }
-        let notes = highlight::Notes {
-            highlights: self.highlights.clone(),
-            marks: self.marks.to_vec(),
-            saved: self.marks.saved_to_vec(),
-            ..highlight::Notes::default()
+        let disk = match highlight::load_if_there(&path) {
+            Ok(disk) => disk.unwrap_or_else(|| self.synced.clone()),
+            Err(e) => {
+                self.error = Some(format!("not saved: {e}"));
+                return;
+            }
         };
-        if let Err(e) = highlight::save(&path, &notes) {
+        let ours = self.notes_now();
+        let out = notes_sync::apply(&self.synced, &ours, disk.clone());
+        // A click that only selects changes nothing, and the file is not written for it.
+        if out != disk
+            && let Err(e) = highlight::save(&path, &out)
+        {
             self.error = Some(e);
+            return;
         }
+        self.synced = ours;
     }
 
     /// The notes of the file that was opened and the marks its PDF has, put together.
     pub(super) fn merge_marks(&mut self, in_pdf: Vec<Annot>) {
-        let Some(mut notes) = self.noted.take() else {
+        let Some(noted) = self.noted.take() else {
             return;
         };
-        notes
+        // The file is read again here: what was drawn while the helper answered is in it, and what another session wrote.
+        let disk = self.path.as_deref().map_or(noted, |path| {
+            let there = highlight::load_if_there(path).ok().flatten();
+            there.unwrap_or_else(|| self.synced.clone())
+        });
+        let mut merged = notes_sync::apply(&self.synced, &self.notes_now(), disk.clone());
+        merged
             .marks
-            .extend(notes.ink.drain(..).map(|stroke| stroke.into_mark(new_id())));
-        self.marks = Marks::merge(notes.marks, &notes.saved, in_pdf);
+            .extend(merged.ink.drain(..).map(|stroke| stroke.into_mark(new_id())));
+        self.highlights = merged.highlights;
+        self.marks.reload(Marks::merge(merged.marks, &merged.saved, in_pdf));
+        self.synced = disk;
         self.live_rev += 1;
     }
 
@@ -62,6 +95,9 @@ impl PdfView {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if self.not_open_yet() {
+            return;
+        }
         let out = path.with_file_name(self.copy_name());
         let notes: Vec<AnnotNote> = self
             .highlights
@@ -75,7 +111,7 @@ impl PdfView {
             })
             .collect();
         self.notice = None;
-        self.confirm_signed = false;
+        self.confirm_signed = None;
         let request = Request::Save {
             path,
             out,
@@ -86,24 +122,45 @@ impl PdfView {
         self.ask(Tag::Export(self.generation), request);
     }
 
-    /// Saves the marks in the PDF as its annotations. A signed PDF is saved at the second press: the first one warns.
+    /// Says so when the document is not open yet: its marks are not loaded, and a write would be without them.
+    fn not_open_yet(&mut self) -> bool {
+        let early = self.pages.is_empty();
+        if early {
+            self.notice = Some("the PDF is not open yet: nothing was written".into());
+        }
+        early
+    }
+
+    /// Whether the warning before a signed PDF is changed has stood long enough to have been read. Puts it up when it is
+    /// not up, and counts its time from the last press.
+    fn warning_was_read(&mut self) -> bool {
+        let now = Instant::now();
+        let up = self.confirm_signed.replace(now);
+        if up.is_none() {
+            // The open pen picker would take the `x` that the warning offers.
+            self.picker_open = false;
+            self.hex_entry = None;
+        }
+        up.is_some_and(|since| now.duration_since(since) >= WARNING_READ)
+    }
+
+    /// Saves the marks in the PDF as its annotations. A signed PDF is saved at a second press: the first one warns.
     pub(super) fn save_in_pdf(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
         self.keep_typed();
-        if self.saving.is_some() {
+        if self.saving.is_some() || self.not_open_yet() {
             return;
         }
         if self.marks.unsaved() == 0 {
             self.notice = Some("nothing to save: the PDF has every mark".into());
             return;
         }
-        if self.signed.is_some() && !self.confirm_signed {
-            self.confirm_signed = true;
+        if self.signed.is_some() && !self.warning_was_read() {
             return;
         }
-        self.confirm_signed = false;
+        self.confirm_signed = None;
         let annots = self.marks.to_vec();
         self.saving = Some(annots.clone());
         self.notice = Some("saving…".into());
@@ -139,7 +196,7 @@ impl PdfView {
 
     /// The cells of the warning, at the foot of the page area, while it is up.
     pub(super) fn warning_area(&self, page_area: Rect) -> Option<Rect> {
-        if !self.confirm_signed || page_area.width < 12 {
+        if self.confirm_signed.is_none() || page_area.width < 12 {
             return None;
         }
         let lines = self.warning_lines(usize::from(page_area.width) - 4).len();
@@ -184,10 +241,19 @@ impl PdfView {
         match reply {
             Ok(Reply { ok: true, .. }) => {
                 self.stamp = self.path.as_deref().and_then(|p| spidair_pdf::store::stamp(p).ok());
+                // The helper writes the marks of the pages the PDF has: the others stay unsaved, and are kept.
+                let sent = written.len();
+                let written: Vec<Annot> = written
+                    .into_iter()
+                    .filter(|m| usize::try_from(m.page).is_ok_and(|page| page < self.pages.len()))
+                    .collect();
                 let count = written.len();
                 self.marks.set_saved(written);
                 self.save_notes();
-                self.notice = Some(format!("saved in {}: {count} marks", self.file_name()));
+                self.notice = Some(match sent - count {
+                    0 => format!("saved in {}: {count} marks", self.file_name()),
+                    left => format!("saved {count} marks · {left} on pages the PDF does not have"),
+                });
             }
             Ok(reply) => self.error = Some(reply.error.unwrap_or_else(|| "the save failed".into())),
             Err(e) => self.error = Some(e),

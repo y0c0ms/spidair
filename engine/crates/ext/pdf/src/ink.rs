@@ -64,6 +64,17 @@ impl Pen {
     }
 }
 
+/// The pen width nearest to `px` pixels.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to the pen's widths first"
+)]
+pub fn nearest_width(px: f32) -> u8 {
+    px.clamp(f32::from(WIDTH_MIN), f32::from(WIDTH_MAX)).round() as u8
+}
+
 /// A colour typed as hex: six digits, with or without a leading `#`. `None` for anything else.
 #[must_use]
 pub fn parse_hex(text: &str) -> Option<[u8; 3]> {

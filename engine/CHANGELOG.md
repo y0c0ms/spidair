@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- pdf: ink and highlights stay on the text on terminals whose cells are not 1:2 (most showed them lines away from where they were saved); marks and typed text are no longer lost when a mark is drawn while the file is read again, when another PDF or tab is opened, when two sessions have one PDF, or when a page was copied or removed; a save into a damaged PDF is refused (other readers showed it with no pages); a double click on Save no longer writes into a signed PDF; sixel, very long pages and a few smaller faults of the view (engine/coverage-pdf)
 - tests: the mutation check of a branch plans its runs by time, so large branches do not hold up the merges (engine/mutation-shard-time)
 - docs: every capability has a spec made from the full read of the code (docs/engine/specs/README.md), all findings are in one ledger (docs/engine/review/ledger.md), and the gate refuses a spec that names a file that does not exist (engine/coverage-finish-spidair)
 - tests: the changed lines of the spidair crate can be checked by mutation (engine/mutation-spidair-crate)

@@ -60,6 +60,8 @@ pub struct Pages {
     /// Escapes that take old pictures down, to write after the new ones are up.
     down: Vec<u8>,
     repaint: bool,
+    /// Whether a sixel picture of the last frame is still being encoded.
+    encoding: bool,
 }
 
 impl Pages {
@@ -80,10 +82,12 @@ impl Pages {
         })
     }
 
-    /// Whether a picture waits to be decoded: the screen must draw again when it is.
+    /// Whether a picture waits to be decoded or encoded: the screen must draw again when it is. One that does not decode
+    /// is not waited for.
     #[must_use]
     pub fn waiting(&self) -> bool {
-        self.slots.values().any(|slot| slot.next.is_some())
+        let next = self.slots.values().filter_map(|slot| slot.next.as_ref());
+        self.encoding || next.into_iter().any(|next| !next.view.failed())
     }
 
     /// Whether there is no picture at all.
@@ -110,6 +114,7 @@ impl Pages {
             if shown.key == *key {
                 shown.view.set_top(u16::try_from(spot.offset).unwrap_or(u16::MAX));
                 shown.view.render(spot.area, buf);
+                self.encoding |= shown.view.pending();
             }
             return true;
         }
@@ -157,13 +162,14 @@ impl Pages {
     /// Takes the pages that are not in `shown` off the screen. Those `near` it keep their pictures for the scroll that
     /// brings them back; the others are freed.
     pub fn keep(&mut self, shown: &[usize], near: &[usize]) {
+        self.encoding = false;
         let far: Vec<usize> = self.slots.keys().filter(|p| !near.contains(p)).copied().collect();
         for page in far {
             self.free(page);
         }
         for (_, slot) in self.slots.iter_mut().filter(|(page, _)| !shown.contains(page)) {
             if let Some(picture) = slot.shown.as_mut() {
-                picture.view.unplace();
+                take_off(&mut picture.view);
             }
         }
     }
@@ -220,6 +226,16 @@ impl Pages {
             repaint |= picture.view.take_full_repaint();
         }
         repaint
+    }
+}
+
+/// Takes a page's picture off the screen and leaves it ready for when the page comes back. A sixel picture has no
+/// placement to take back: it is forgotten, so that it is sent again.
+fn take_off(view: &mut ImageView) {
+    if view.plan() == Plan::Sixel {
+        view.hide();
+    } else {
+        view.unplace();
     }
 }
 

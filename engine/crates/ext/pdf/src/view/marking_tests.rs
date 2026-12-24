@@ -1,7 +1,7 @@
 //! Drawing on a page through the view, with the mouse and the keys: what is drawn, selected, changed, undone and saved.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -20,11 +20,11 @@ use crate::highlight::{self, Notes};
 use crate::marks::Marks;
 use crate::shapes::Tool;
 
-const W: u16 = 60;
-const H: u16 = 30;
+pub(super) const W: u16 = 60;
+pub(super) const H: u16 = 30;
 
 /// A view on a one-page document in `dir`, drawn once. No helper runs.
-fn view_in(dir: &TempDir) -> PdfView {
+pub(super) fn view_in(dir: &TempDir) -> PdfView {
     let mut view = PdfView::new();
     view.pages = vec![PageSize { w: 612.0, h: 792.0 }];
     view.path = Some(dir.path().join("paper.pdf"));
@@ -32,7 +32,7 @@ fn view_in(dir: &TempDir) -> PdfView {
     view
 }
 
-fn paint(view: &mut PdfView, icons: IconMode) -> Vec<String> {
+pub(super) fn paint(view: &mut PdfView, icons: IconMode) -> Vec<String> {
     let area = Rect::new(0, 0, W, H);
     let mut buf = Buffer::empty(area);
     let cx = RenderCtx {
@@ -47,17 +47,17 @@ fn paint(view: &mut PdfView, icons: IconMode) -> Vec<String> {
         .collect()
 }
 
-fn key(view: &mut PdfView, code: KeyCode) -> bool {
+pub(super) fn key(view: &mut PdfView, code: KeyCode) -> bool {
     view.on_key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-fn keys(view: &mut PdfView, typed: &str) {
+pub(super) fn keys(view: &mut PdfView, typed: &str) {
     for c in typed.chars() {
         key(view, KeyCode::Char(c));
     }
 }
 
-fn mouse(view: &mut PdfView, kind: MouseEventKind, (column, row): (u16, u16), modifiers: KeyModifiers) {
+pub(super) fn mouse(view: &mut PdfView, kind: MouseEventKind, (column, row): (u16, u16), modifiers: KeyModifiers) {
     let ev = MouseEvent {
         kind,
         column,
@@ -74,23 +74,23 @@ fn drag_with(view: &mut PdfView, from: (u16, u16), to: (u16, u16), modifiers: Ke
     mouse(view, MouseEventKind::Up(MouseButton::Left), to, modifiers);
 }
 
-fn drag(view: &mut PdfView, from: (u16, u16), to: (u16, u16)) {
+pub(super) fn drag(view: &mut PdfView, from: (u16, u16), to: (u16, u16)) {
     drag_with(view, from, to, KeyModifiers::NONE);
 }
 
-fn click(view: &mut PdfView, at: (u16, u16)) {
+pub(super) fn click(view: &mut PdfView, at: (u16, u16)) {
     mouse(view, MouseEventKind::Down(MouseButton::Left), at, KeyModifiers::NONE);
     mouse(view, MouseEventKind::Up(MouseButton::Left), at, KeyModifiers::NONE);
 }
 
 /// Chooses `tool` with the keys: the menu, then its letter.
-fn choose(view: &mut PdfView, tool: Tool) {
+pub(super) fn choose(view: &mut PdfView, tool: Tool) {
     key(view, KeyCode::Char('s'));
     key(view, KeyCode::Char('a'));
     key(view, KeyCode::Char(tool.key()));
 }
 
-fn only(view: &PdfView) -> &Annot {
+pub(super) fn only(view: &PdfView) -> &Annot {
     assert_eq!(view.marks.all().len(), 1, "one mark: {:?}", view.marks.all());
     &view.marks.all()[0]
 }
@@ -101,7 +101,7 @@ fn size(mark: &Annot) -> (f32, f32) {
 }
 
 /// The cell where `text` starts on the screen.
-fn find(rows: &[String], text: &str) -> (u16, u16) {
+pub(super) fn find(rows: &[String], text: &str) -> (u16, u16) {
     let (y, row) = rows
         .iter()
         .enumerate()
@@ -373,7 +373,7 @@ fn the_eraser_takes_shapes_too_and_one_drag_is_one_step() {
 }
 
 /// A view with a mark that is not in the PDF, as if a helper answered: the replies are given by hand.
-fn with_unsaved(dir: &TempDir, signed: Option<Signed>) -> PdfView {
+pub(super) fn with_unsaved(dir: &TempDir, signed: Option<Signed>) -> PdfView {
     let mut view = view_in(dir);
     std::fs::write(dir.path().join("paper.pdf"), b"%PDF").expect("written");
     view.signed = signed;
@@ -441,6 +441,8 @@ fn a_signed_pdf_is_changed_only_after_a_warning() {
     key(&mut view, KeyCode::Esc);
     key(&mut view, KeyCode::Char('w'));
     assert!(view.saving.is_none(), "esc took the first one back");
+    // The warning was read: a second press that comes at once saves nothing.
+    view.confirm_signed = view.confirm_signed.and_then(|t| t.checked_sub(Duration::from_secs(2)));
     key(&mut view, KeyCode::Char('w'));
     assert!(view.saving.is_some());
 }

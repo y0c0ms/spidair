@@ -66,6 +66,18 @@ impl Marks {
         }
     }
 
+    /// Puts `read`, the marks of the same file read again, in the place of these. The undo steps and the selection stay
+    /// when the marks did not change (a PDF that was only built again). The revision goes on, so what is drawn is cut again.
+    pub fn reload(&mut self, mut read: Self) {
+        if read.list == self.list {
+            read.undo = std::mem::take(&mut self.undo);
+            read.redo = std::mem::take(&mut self.redo);
+            read.selected = self.selected.take();
+        }
+        read.rev = self.rev + 1;
+        *self = read;
+    }
+
     /// Every mark, in drawing order.
     #[must_use]
     pub fn all(&self) -> &[Arc<Annot>] {
@@ -328,6 +340,26 @@ mod tests {
         assert_eq!(step(&mut marks, true).as_deref(), Some("a"));
         assert_eq!(step(&mut marks, false).as_deref(), Some("b"));
         assert_eq!(marks.select_next(&[3], true), None);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_steps_only_of_marks_that_did_not_change_and_counts_on() {
+        let mut marks = Marks::default();
+        marks.add(mark("a", 0.0));
+        marks.select(Some("a".into()));
+        let rev = marks.rev();
+        let same = marks.to_vec();
+        marks.reload(Marks::merge(same, &[], Vec::new()));
+        assert!(marks.rev() > rev, "what is drawn is cut again");
+        assert!(marks.selected().is_some());
+        assert!(marks.undo(), "the step is there");
+        assert!(marks.redo());
+
+        let rev = marks.rev();
+        marks.reload(Marks::merge(vec![mark("a", 5.0)], &[], Vec::new()));
+        assert!(marks.rev() > rev);
+        assert!(marks.selected().is_none());
+        assert!(!marks.undo(), "an old step would take the other program's change back");
     }
 
     #[test]

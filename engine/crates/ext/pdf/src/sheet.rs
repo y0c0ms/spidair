@@ -234,9 +234,14 @@ fn figure_hash(figure: &Figure) -> u64 {
     let line = figure
         .line
         .map_or(0, |(c, width)| mix(rgba(c), u64::from(width.to_bits()) + 1));
+    // A sharper picture of a text box stands in the same place: only its number changes.
+    let stamp = figure.stamp.as_ref().map_or(0, |stamp| stamp.rev);
     mix(
-        mix(mix(SEED, line), figure.fill.map_or(0, rgba)),
-        u64::from(figure.closed),
+        mix(
+            mix(mix(SEED, line), figure.fill.map_or(0, rgba)),
+            u64::from(figure.closed),
+        ),
+        stamp,
     )
 }
 
@@ -310,6 +315,23 @@ mod tests {
         assert_ne!(rev(&line), rev(&wide));
         let panned = Place { pan: 500.0, ..PLACE };
         assert!(Sheet::new(vec![line], &panned).tiles.is_empty());
+    }
+
+    #[test]
+    fn another_picture_of_a_text_box_changes_its_tiles() {
+        let box_with = |rev| Figure {
+            points: vec![[10.0, 10.0], [90.0, 10.0], [90.0, 40.0], [10.0, 40.0]],
+            closed: true,
+            line: None,
+            fill: None,
+            stamp: Some(spidair_pdf::paint::Stamp {
+                picture: std::sync::Arc::new(RgbaImage::new(2, 2)),
+                rev,
+            }),
+        };
+        let rev = |n| Sheet::new(vec![box_with(n)], &PLACE).tiles[&(0, 0)].rev;
+        assert_eq!(rev(1), rev(1));
+        assert_ne!(rev(1), rev(2));
     }
 
     #[test]
