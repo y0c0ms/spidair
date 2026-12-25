@@ -127,7 +127,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         AppCommand::Prompt(t) | AppCommand::Steer(t) | AppCommand::FollowUp(t) | AppCommand::Continuation(t) => {
             command(&t, runs, ui);
         }
-        AppCommand::Abort | AppCommand::EndWait => notify(ui, "abort requested (the demo agent cannot stop)"),
+        AppCommand::InterruptTools | AppCommand::Abort | AppCommand::EndWait => notify(ui, "no stop in the demo"),
         AppCommand::Dequeue => {
             // The demo keeps no queue: nothing to take back.
             ui.send(UiRequest::Dequeued(Vec::new())).ok();

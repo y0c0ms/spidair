@@ -77,7 +77,7 @@ fn the_queue_hint_says_esc_again_to_stop_after_one_esc_and_reverts_after_the_win
     queue(&mut app, &["draft"], &[], now);
     assert_eq!(
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now),
-        None,
+        Some(AppCommand::InterruptTools),
         "the first esc only arms the stop"
     );
     let armed = screen(&mut app, 100, 24);

@@ -64,36 +64,58 @@ fn waiting_id(result: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The manager: it starts the two leads, then waits for both reports.
+fn manager_route(body: &Value) -> Reply {
+    if turns(body) == 0 {
+        return call(
+            "subagent",
+            &json!({"tasks": [
+                {"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-1 split the work between two workers"},
+                {"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-2 run one worker that fails and one that hangs"}
+            ]}),
+        );
+    }
+    // Both leads' reports come back as job results; the manager answers only then.
+    let seen = user_text(body);
+    if seen.contains("L1-REPORT") && seen.contains("L2-REPORT") {
+        text("MANAGER-FINAL: both leads reported")
+    } else {
+        text("MANAGER-WAITING: the leads are still working")
+    }
+}
+
+/// The first lead: two workers, one of which asks a question it answers.
+fn lead_one_route(body: &Value) -> Reply {
+    if turns(body) == 0 {
+        return call(
+            "subagent",
+            &json!({"tasks": [
+                {"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-a write your report", "worktree": true},
+                {"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-b ask your supervisor one question first"}
+            ]}),
+        );
+    }
+    // worker-b's question comes back in the job result of its first call (the answer is sent once, by the first result
+    // that names it); its own result comes back as a job result too.
+    let seen = user_text(body);
+    let receipts = tool_results(body).iter().filter(|r| r.starts_with("Started")).count();
+    if seen.contains("B-DONE") && seen.contains("A-REPORT") {
+        text("L1-REPORT: worker-a reported and worker-b got its answer")
+    } else if receipts == 1 && !waiting_id(&seen).is_empty() {
+        call(
+            "subagent",
+            &json!({"action": "reply", "id": waiting_id(&seen), "message": "ANSWER: use the main branch"}),
+        )
+    } else {
+        text("L1-WAITING: the workers are still working")
+    }
+}
+
 /// Routes the lead swarm: manager, two leads, and their workers.
 fn swarm_route(body: &Value) -> Reply {
     match role(body).as_str() {
-        "manager" => match turns(body) {
-            0 => call(
-                "subagent",
-                &json!({"tasks": [
-                    {"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-1 split the work between two workers"},
-                    {"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-2 run one worker that fails and one that hangs"}
-                ]}),
-            ),
-            _ => text("MANAGER-FINAL: both leads reported"),
-        },
-        "lead-1" => match turns(body) {
-            0 => call(
-                "subagent",
-                &json!({"tasks": [
-                    {"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-a write your report", "worktree": true},
-                    {"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-b ask your supervisor one question first"}
-                ]}),
-            ),
-            1 => {
-                let last = tool_results(body).pop().unwrap_or_default();
-                call(
-                    "subagent",
-                    &json!({"action": "reply", "id": waiting_id(&last), "message": "ANSWER: use the main branch"}),
-                )
-            }
-            _ => text("L1-REPORT: worker-a reported and worker-b got its answer"),
-        },
+        "manager" => manager_route(body),
+        "lead-1" => lead_one_route(body),
         "lead-2" => match turns(body) {
             0 => call(
                 "subagent",
@@ -108,7 +130,15 @@ fn swarm_route(body: &Value) -> Reply {
                 let hang = run_ids(&receipt).into_iter().next().unwrap_or_default();
                 call("subagent", &json!({"action": "stop", "id": hang}))
             }
-            _ => text("L2-REPORT: worker-fail failed and worker-hang was stopped"),
+            // worker-fail's failure comes back as a job result; the stop is in the call results.
+            _ => {
+                let stopped = tool_results(body).iter().any(|r| r.starts_with("Stopped"));
+                if user_text(body).contains("FAIL-MARK") && stopped {
+                    text("L2-REPORT: worker-fail failed and worker-hang was stopped")
+                } else {
+                    text("L2-WAITING: the worker is still running")
+                }
+            }
         },
         "worker-a" => text("A-REPORT: worker a wrote its report"),
         "worker-b" => {
@@ -321,6 +351,8 @@ fn solo_route(body: &Value) -> Reply {
                 "subagent",
                 &json!({"agent": "spidair-lead", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "lead-solo start one worker"}),
             ),
+            // The lead's report comes back as a job result; the manager answers only then.
+            _ if !user_text(body).contains("SOLO-LEAD-REPORT") => text("SOLO-WAITING: the lead is still working"),
             _ => text("SOLO-FINAL: the lead reported"),
         },
         "lead-solo" => match turns(body) {
@@ -328,6 +360,10 @@ fn solo_route(body: &Value) -> Reply {
                 "subagent",
                 &json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-solo do your part"}),
             ),
+            // The worker's report comes back as a job result; the lead answers only then.
+            _ if !user_text(body).contains("SOLO-WORKER-DONE") => {
+                text("SOLO-LEAD-WAITING: the worker is still working")
+            }
             _ => text("SOLO-LEAD-REPORT: the worker reported"),
         },
         "worker-solo" => text("SOLO-WORKER-DONE: the worker finished"),

@@ -137,8 +137,8 @@ fn esc_hides_the_list_without_aborting_a_run() {
     press(&mut app, KeyCode::Backspace, NONE);
     assert_eq!(
         press(&mut app, KeyCode::Esc, NONE),
-        None,
-        "the first Esc at the prompt only shows the stop hint"
+        Some(AppCommand::InterruptTools),
+        "the first Esc at the prompt interrupts the tool and shows the stop hint"
     );
     assert_eq!(press(&mut app, KeyCode::Esc, NONE), Some(AppCommand::Abort));
 }

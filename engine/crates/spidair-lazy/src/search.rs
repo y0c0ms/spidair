@@ -278,7 +278,7 @@ mod tests {
             def(
                 "subagent",
                 "Delegate work to subagents: separate spidair processes with their own context. Give one task, \
-                 parallel tasks or a chain; async=true returns at once and the result arrives later as a message. \
+                 parallel tasks or a chain. A spawn or a reply returns at once, and its result arrives later as a message. \
                  action controls runs (list, status, reply, steer, interrupt, stop); reply revives a finished run \
                  from its session.",
                 &[

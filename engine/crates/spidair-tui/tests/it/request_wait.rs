@@ -129,7 +129,7 @@ fn after_the_wait_one_escape_only_arms_the_stop_again() {
         waited_ms: 5_000,
     };
     app.handle_agent(&end, now);
-    assert_eq!(esc(&mut app, now), None);
+    assert_eq!(esc(&mut app, now), Some(AppCommand::InterruptTools));
 }
 
 #[test]

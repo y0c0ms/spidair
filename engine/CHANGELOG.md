@@ -9,6 +9,9 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- subagents: every `subagent` call returns at once (single, tasks, chain, reply): results arrive as job messages and `async` is accepted and ignored (engine/esc-land)
+- spidair -p: the wait limit for background jobs (`SPIDAIR_PRINT_WAIT_MINUTES`, 10 by default) starts again at each sign of a subagent's work, so a long run that works is not cancelled (engine/esc-land)
+- Esc while a tool runs: one Esc interrupts it and the turn goes on (the running line says `esc to interrupt`, a subagent call `Started in background`); a foreground command or a `job wait` says "interrupted by the operator" and its job keeps running, as it does when you send a message; Esc twice still stops the run (engine/esc-land)
 - docs: the review ledger and specs place a finding on the followed branch that has its code; every open high and medium finding was compared with today's code (engine/coverage-two-branches)
 - docs: the review ledger, the specs and the coverage page after the fixes of 25 December (engine/coverage-ledger-2)
 - subagents: an answer or a reply that comes just as a subagent ends its turn is read by it; it was shown as given and lost (engine/answer-while-it-ends)

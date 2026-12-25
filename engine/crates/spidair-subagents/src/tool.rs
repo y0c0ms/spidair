@@ -1,8 +1,8 @@
 //! The `subagent` and `contact_supervisor` tools.
 //!
-//! `subagent` launches runs (single, parallel or a chain), waits for their segments in the foreground while streaming
-//! the run tree, or in the background as a job, and controls runs (`action`). `contact_supervisor` is registered in
-//! child processes; the parent sees the call in the child's events.
+//! `subagent` launches runs (single, parallel or a chain) and returns at once: their segments go on in a job whose
+//! result arrives as a message, while the run tree streams as the call's updates. It also controls runs (`action`).
+//! `contact_supervisor` is registered in child processes; the parent sees the call in the child's events.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use spidair_budget::Limits;
 use spidair_types::{
     BoxFuture, CancelToken, Job, Model, Result, SubagentModel as _, ThinkingLevel, Tool, ToolContext, ToolDef,
-    ToolOutcome, ToolOutput, supported_thinking_levels,
+    ToolOutcome, ToolOutput, ToolUpdates, supported_thinking_levels,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -116,8 +116,6 @@ struct Args {
     task: Option<String>,
     tasks: Option<Vec<Step>>,
     chain: Option<Vec<Step>>,
-    #[serde(rename = "async")]
-    background: Option<bool>,
     cwd: Option<PathBuf>,
     model: Option<String>,
     unlisted_model: Option<String>,
@@ -142,8 +140,8 @@ struct Spawn {
 struct Plan {
     /// When the runs are expected to be delivered under the call's job, once it has moved to the background.
     delivery: Arc<Mutex<Delivery>>,
-    /// A reply's send to its run. It waits for an active-run slot, so it is part of the call's work: the steer and the
-    /// abort reach it. `Err` is the reason the run did not take the reply.
+    /// A reply's send to its run. It may wait for an active-run slot, so it runs in the job, not in the call. `Err` is the
+    /// reason the run did not take the reply.
     send: Option<BoxFuture<'static, std::result::Result<(), String>>>,
     launched: Vec<RunId>,
     rest: Vec<Spawn>,
@@ -152,12 +150,13 @@ struct Plan {
     remaining: Option<Remaining>,
     /// Checks each chain step's model as the step launches (see [`SpawnCheck`]).
     check: SpawnCheck,
-    /// What an abort of the call does to its runs.
+    /// What a cancel of the job does to its runs.
     on_abort: OnAbort,
 }
 
-/// An abort suspends the runs a call launched (they end `interrupted`, resumable by a reply); a reply interrupts the turn
-/// it sent, so its child stays resumable.
+/// What a cancel of the job does to its runs. A spawn's runs are suspended (they end `interrupted`, resumable by a
+/// reply); a reply interrupts the turn it sent, so its child stays resumable. The turn's abort does not reach the job: a
+/// call returns at once, and its runs go on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnAbort {
     Suspend,
@@ -166,14 +165,14 @@ enum OnAbort {
 
 /// The parent's remainder at this moment; no remainder means no limits from the parent.
 /// The error for an agent name no definition has, listing the valid names.
-/// When a call's runs are expected under its job (see `Registry::expect_delivery`): once the call has moved to the
-/// background and its reply, if it has one, was taken. Until then a run's last report is the one from before the reply,
+/// When a call's runs are expected under its job (see `Registry::expect_delivery`): once the call has its job and its
+/// reply, if it has one, was taken. Until then a run's last report is the one from before the reply,
 /// and an exit would hand that over as the answer.
 #[derive(Default)]
 struct Delivery {
     /// The call's reply has not been taken by its run yet.
     unsent: bool,
-    /// The job the call moved to.
+    /// The call's job.
     job: Option<String>,
 }
 
@@ -516,34 +515,13 @@ impl SubagentTool {
         if modes.iter().filter(|m| **m).count() != 1 {
             return done_err(USAGE);
         }
-        // A reply returns at once unless `async` is false: its result arrives as a job message, as an async spawn's does.
-        let background = args.background.unwrap_or(matches!(args.action, Some(Action::Reply)));
-        let mut plan = match self.plan(args, &ctx).await {
+        let plan = match self.plan(args, &ctx).await {
             Ok(plan) => plan,
             Err(outcome) => return outcome,
         };
+        // Every call returns at once: its runs (and a reply's send to its run) go on in the job, and the result arrives
+        // as a message. An `async` argument is accepted and ignored.
         let runner = Arc::clone(&self.runner);
-        if !background {
-            return foreground(runner, plan, ctx).await;
-        }
-        // An async reply's receipt comes once its run has taken the reply, as before; a steer that arrives first detaches
-        // the call, and the reply is sent in the job.
-        if let Some(send) = plan.send.as_mut() {
-            let mut preempt = ctx.updates.preempt();
-            let sent = tokio::select! {
-                biased;
-                sent = send => Some(sent),
-                () = preempt.requested() => None,
-            };
-            match sent {
-                Some(Ok(())) => {
-                    plan.send = None;
-                    Delivery::sent(&plan.delivery, runner.registry(), &plan.launched);
-                }
-                Some(Err(e)) => return done_err(e),
-                None => {}
-            }
-        }
         let agents: Vec<String> = plan.launched.iter().map(|id| agent_of(&runner, id)).collect();
         let budget = runner.budget();
         let withheld = withheld_note(
@@ -559,6 +537,8 @@ impl SubagentTool {
             agents.join(", ")
         );
         let (mut job, completer) = Job::new(receipt);
+        // A result is always a job message, never answered in the call (see `Job::delegated`).
+        job.delegated = true;
         // Each run's session file grows as its child works: the watchdog reads it as the job's progress.
         job.logs = plan
             .launched
@@ -570,9 +550,11 @@ impl SubagentTool {
         let ids = Arc::new(Mutex::new(plan.launched.clone()));
         let (lines, progress) = mpsc::unbounded_channel();
         job.progress = Some(progress);
+        // The call's updates go on as its job runs: a parent shows and keeps the run tree.
+        let updates = ctx.updates.clone();
         tokio::spawn(async move {
             let registry = Arc::clone(runner.registry());
-            let work = finish(runner, plan, Arc::clone(&ids), completer.cancel.clone());
+            let work = run_work(runner, plan, Arc::clone(&ids), completer.cancel.clone(), updates);
             completer.complete(reporting(&registry, &ids, lines, work).await);
         });
         ToolOutcome::Pending(job)
@@ -995,9 +977,9 @@ impl Tool for SubagentTool {
             name: "subagent".into(),
             description: format!(
                 "Delegate work to subagents: separate spidair processes with their own context. Give one task, \
-                 parallel tasks or a chain; async=true returns at once and the result arrives later as a message. \
-                 Every spawn names its model and thinking level. action controls runs (list, status, reply, steer, \
-                 interrupt, stop); reply revives a finished run from its session and returns at once unless async=false.\n\nAgents:\n{}",
+                 parallel tasks or a chain. A spawn or a reply returns at once, and its result arrives later as a \
+                 message: do not poll for it. Every spawn names its model and thinking level. action controls runs (list, status, \
+                 reply, steer, interrupt, stop); reply revives a finished run from its session.\n\nAgents:\n{}",
                 self.agent_list(false)
             ),
             parameters: json!({
@@ -1007,7 +989,7 @@ impl Tool for SubagentTool {
                     "task": {"type": "string", "description": "Task for a single run"},
                     "tasks": {"type": "array", "items": step, "description": "Tasks run in parallel"},
                     "chain": {"type": "array", "items": link, "description": "Steps run in order"},
-                    "async": {"type": "boolean", "description": "Return at once; the result arrives later as a message. Default: true for reply, false otherwise"},
+                    "async": {"type": "boolean", "description": "Ignored: every call returns at once and the result arrives later as a message"},
                     "cwd": {"type": "string", "description": "Working directory (default: the session's)"},
                     "model": model,
                     "unlisted_model": unlisted,
@@ -1033,74 +1015,34 @@ impl Tool for SubagentTool {
     }
 }
 
-/// How a synchronous call's wait ended (see [`foreground`]).
-enum Ended {
-    /// The plan finished: its result.
-    Work(ToolOutput),
-    /// The operator's steer is queued: the runs go on in the background.
-    Preempted,
-}
-
-/// Waits for the plan while sending the call's runs as progress on every registry change, at most every [`THROTTLE`].
-/// A queued steer of the operator detaches the wait: the runs keep going as an async call's do, and the call returns a
-/// job whose result arrives as a message (the same run ids).
-async fn foreground(runner: Arc<Runner>, plan: Plan, ctx: ToolContext) -> ToolOutcome {
-    let ids: Arc<Mutex<Vec<RunId>>> = Arc::new(Mutex::new(plan.launched.clone()));
+/// Runs the plan to its result, and sends the runs as progress on every registry change, at most every [`THROTTLE`]:
+/// the parent keeps the last tree it saw as this child's subtree. The final state goes out last.
+async fn run_work(
+    runner: Arc<Runner>,
+    plan: Plan,
+    ids: Arc<Mutex<Vec<RunId>>>,
+    cancel: CancelToken,
+    updates: ToolUpdates,
+) -> ToolOutput {
     let mut changes = runner.registry().subscribe();
-    // The job's cancel stops the runs, and so does the call's abort (forwarded until the call returns).
-    let (mut job, completer) = Job::new(String::new());
-    let delivery = Arc::clone(&plan.delivery);
-    let work = finish(Arc::clone(&runner), plan, Arc::clone(&ids), completer.cancel.clone());
-    let mut work = Box::pin(work);
-    let mut preempt = ctx.updates.preempt();
+    let work = finish(Arc::clone(&runner), plan, Arc::clone(&ids), cancel);
+    let mut work = std::pin::pin!(work);
     let mut next = Instant::now();
-    let mut aborted = false;
-    let ended = loop {
+    let out = loop {
         tokio::select! {
-            out = &mut work => break Ended::Work(out),
+            out = &mut work => break out,
             Ok(()) = changes.changed() => {
                 tokio::select! {
-                    out = &mut work => break Ended::Work(out),
+                    out = &mut work => break out,
                     () = tokio::time::sleep_until(next) => {}
                 }
-                ctx.updates.send(progress(&runner, &ids));
+                updates.send(progress(&runner, &ids));
                 next = Instant::now() + THROTTLE;
             }
-            () = ctx.cancel.cancelled(), if !aborted => {
-                aborted = true;
-                completer.cancel.cancel();
-            }
-            () = preempt.requested() => break Ended::Preempted,
         }
     };
-    match ended {
-        Ended::Work(out) => {
-            // The last update shows the runs' final state.
-            ctx.updates.send(progress(&runner, &ids));
-            ToolOutcome::Done(out)
-        }
-        Ended::Preempted => {
-            let runs = lock(&ids).clone();
-            let named = if runs.len() == 1 { "run" } else { "runs" };
-            job.receipt = format!(
-                "Moved to background as {named} {} because the operator sent a message; it keeps running. Its result \
-                 arrives as a message when it ends. Control: subagent action=status|steer|reply|interrupt|stop id=<id>.",
-                runs.join(", ")
-            );
-            job.logs = runs
-                .iter()
-                .filter_map(|id| runner.registry().get(id))
-                .map(|node| node.session_file())
-                .collect();
-            Delivery::detached(&delivery, runner.registry(), &runs, &job.id);
-            let (lines, progress) = mpsc::unbounded_channel();
-            job.progress = Some(progress);
-            tokio::spawn(async move {
-                completer.complete(reporting(runner.registry(), &ids, lines, work).await);
-            });
-            ToolOutcome::Pending(job)
-        }
-    }
+    updates.send(progress(&runner, &ids));
+    out
 }
 
 /// The call's runs as a rendered tree, with all runs in the details.
@@ -2266,10 +2208,11 @@ mod tests {
             .unwrap()
     }
 
+    /// The call's output: every spawn returns a job, so the output is the job's result.
     async fn done(tool: &dyn Tool, args: Value, ctx: ToolContext) -> ToolOutput {
         match call(tool, args, ctx).await {
             ToolOutcome::Done(out) => out,
-            ToolOutcome::Pending(_) => panic!("expected Done"),
+            ToolOutcome::Pending(job) => tokio::time::timeout(LONG, job.result).await.unwrap().unwrap(),
         }
     }
 
@@ -2344,15 +2287,12 @@ mod tests {
             assert!(out.is_error, "{args}");
             assert!(text(&out).contains(want), "{args}: {}", text(&out));
         }
-        let ToolOutcome::Done(out) = call(
+        let out = done(
             &tool,
             json!({"model": "a/m", "thinking": "off", "task": "hello"}),
             ctx(dir.path()),
         )
-        .await
-        else {
-            panic!()
-        };
+        .await;
         let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
         for action in ["reply", "steer"] {
             let out = done(&tool, json!({"action": action, "id": id}), ctx(dir.path())).await;
@@ -2398,7 +2338,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_foreground_streams_progress() {
+    async fn a_single_call_returns_at_once_and_streams_its_progress() {
         let dir = tempfile::tempdir().unwrap();
         let tool = SubagentTool::new(runner(dir.path(), 0)).with_model_reader(fixed(catalogue()));
         let (updates, mut rx) = ToolUpdates::channel();
@@ -2747,6 +2687,10 @@ mod tests {
         else {
             panic!()
         };
+        // The reply is sent in the job: the run is working once the child took it, and only then can it be steered.
+        let mut rx = r.registry().subscribe();
+        let working = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
+        tokio::time::timeout(LONG, working).await.unwrap().unwrap();
         let out = done(&tool, json!({"action": "steer", "id": id, "message": "go"}), c()).await;
         assert_eq!(text(&out), format!("Steered {id}."));
         let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
@@ -2868,10 +2812,8 @@ mod tests {
         assert_eq!(r.budget().spawned(), 0);
     }
 
-    /// The agent drops an aborted call after 500 ms. The runs were suspended one after another inside it: those it had not
-    /// reached worked on for nobody.
     #[tokio::test]
-    async fn an_abort_suspends_every_parallel_run_although_the_call_is_dropped() {
+    async fn a_cancelled_job_suspends_every_parallel_run_although_nobody_reads_its_result() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
             child_command: fake_program("deaf"),
@@ -2879,17 +2821,16 @@ mod tests {
         };
         let r = Runner::new(settings, vec![], dir.path().join("runs"), dir.path().into(), 0, None);
         let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
-        let c = ctx(dir.path());
-        let cancel = c.cancel.clone();
         let step = json!({"model": "a/m", "thinking": "off", "task": "slow"});
-        let task = tokio::spawn(async move { done(&tool, json!({"tasks": [step, step, step]}), c).await });
+        let ToolOutcome::Pending(job) = call(&tool, json!({"tasks": [step, step, step]}), ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
         let count = |status: RunStatus| r.registry().snapshot().iter().filter(|n| n.status == status).count();
         let mut rx = r.registry().subscribe();
         let running = rx.wait_for(|_| count(RunStatus::Running) == 3);
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
-        cancel.cancel();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        task.abort();
+        job.cancel.cancel();
+        drop(job);
         let ended = rx.wait_for(|_| count(RunStatus::Interrupted) == 3);
         tokio::time::timeout(Duration::from_secs(10), ended)
             .await
@@ -2901,16 +2842,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_cancel_suspends_the_runs() {
+    async fn cancelling_a_chain_job_suspends_its_run() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 0);
         let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
-        let c = ctx(dir.path());
-        let cancel = c.cancel.clone();
+        let args = json!({"chain": [{"model": "a/m", "thinking": "off", "task": "slow"}, {"model": "a/m", "thinking": "off", "task": "x"}]});
+        let ToolOutcome::Pending(job) = call(&tool, args, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
         let mut rx = r.registry().subscribe();
-        let task = tokio::spawn(async move {
-            done(&tool, json!({"chain": [{"model": "a/m", "thinking": "off", "task": "slow"}, {"model": "a/m", "thinking": "off", "task": "x"}]}), c).await
-        });
         let running = rx.wait_for(|_| {
             r.registry()
                 .snapshot()
@@ -2918,8 +2858,8 @@ mod tests {
                 .is_some_and(|n| n.status == RunStatus::Running)
         });
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
-        cancel.cancel();
-        let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
+        job.cancel.cancel();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
         assert!(text(&out).contains("delegate interrupted"), "{}", text(&out));
         assert!(
             text(&out).ends_with("Chain stopped at step 1 of 2: it ended interrupted."),
@@ -2930,10 +2870,41 @@ mod tests {
         assert_eq!(r.budget().spawned(), 1, "the cancelled step is released");
     }
 
-    /// A reply that waits for an active-run slot is detached by the operator's steer like the wait for the child's answer:
-    /// the call returns its job at once, and the reply goes on in the background when a slot frees.
+    /// The turn's cancel does not reach a spawn's job: the run keeps working.
     #[tokio::test]
-    async fn a_queued_steer_detaches_a_reply_that_waits_for_a_slot() {
+    async fn an_abort_of_the_call_leaves_its_runs_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 0);
+        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
+        let c = ctx(dir.path());
+        let cancel = c.cancel.clone();
+        let args = json!({"model": "a/m", "thinking": "off", "task": "slow"});
+        let ToolOutcome::Pending(job) = call(&tool, args, c).await else {
+            panic!("expected Pending")
+        };
+        let mut rx = r.registry().subscribe();
+        let running = rx.wait_for(|_| {
+            r.registry()
+                .snapshot()
+                .first()
+                .is_some_and(|n| n.status == RunStatus::Running)
+        });
+        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!job.cancel.is_cancelled());
+        let id = r.registry().snapshot()[0].id.clone();
+        assert_eq!(r.registry().get(&id).map(|n| n.status), Some(RunStatus::Running));
+        r.interrupt(&id).await.unwrap();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("interrupted"), "{}", text(&out));
+        r.stop_all().await;
+    }
+
+    /// A reply that waits for an active-run slot returns at once: the run is queued, and the reply goes on when a slot
+    /// frees.
+    #[tokio::test]
+    async fn a_reply_that_waits_for_a_slot_returns_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let worker = AgentDef {
             name: "worker".into(),
@@ -2983,26 +2954,27 @@ mod tests {
         });
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
 
-        let (steering, flag) = tokio::sync::watch::channel(false);
-        let (updates, _partials) = ToolUpdates::channel();
-        steering.send_replace(true);
-        let c = ToolContext {
-            updates: updates.with_preempt(flag),
-            ..ctx(dir.path())
-        };
-        let short = Duration::from_secs(5);
         let reply = json!({"action": "reply", "id": waiting, "message": "go"});
-        let outcome = tokio::time::timeout(short, tool.execute("c1".into(), reply, c))
+        let outcome = tokio::time::timeout(Duration::from_secs(5), call(&tool, reply, ctx(dir.path())))
             .await
-            .expect("the reply returned at once, not when a slot frees")
-            .unwrap();
-        assert!(
-            matches!(outcome, ToolOutcome::Pending(_)),
-            "the steer detaches the reply"
-        );
+            .expect("the reply returned at once, not when a slot frees");
+        let ToolOutcome::Pending(job) = outcome else {
+            panic!("expected Pending")
+        };
+        let queued = rx.wait_for(|_| {
+            r.registry()
+                .get(&waiting)
+                .is_some_and(|n| n.status == RunStatus::Queued)
+        });
+        tokio::time::timeout(LONG, queued).await.unwrap().unwrap();
+        r.stop(&holder).await.unwrap();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
+        assert!(text(&out).contains("done: go"), "{}", text(&out));
         r.stop_all().await;
     }
 
+    /// The turn's cancel does not stop a reply: its call returns at once and the child goes on. The job's cancel
+    /// interrupts the child's turn, and the child stays resumable.
     #[tokio::test]
     async fn interrupting_a_reply_keeps_its_child_resumable() {
         let dir = tempfile::tempdir().unwrap();
@@ -3015,35 +2987,35 @@ mod tests {
         )
         .await;
         let id = waiting_id(&out);
-        // The reply's child answers slowly; the parent's Esc aborts the call while the reply waits for it.
+        // The reply's child answers slowly; the parent's Esc arrives while the reply runs.
         let c = ctx(dir.path());
         let cancel = c.cancel.clone();
         let mut rx = r.registry().subscribe();
-        let reply_id = id.clone();
-        let task = tokio::spawn(async move {
-            done(
-                &tool,
-                json!({"action": "reply", "id": reply_id, "message": "slow", "async": false}),
-                c,
-            )
-            .await
-        });
+        let ToolOutcome::Pending(job) = call(&tool, json!({"action": "reply", "id": id, "message": "slow"}), c).await
+        else {
+            panic!("expected Pending")
+        };
         let running = rx.wait_for(|_| r.registry().get(&id).is_some_and(|n| n.status == RunStatus::Running));
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
         cancel.cancel();
-        let out = tokio::time::timeout(LONG, task).await.unwrap().unwrap();
+        assert_eq!(
+            r.registry().get(&id).map(|n| n.status),
+            Some(RunStatus::Running),
+            "an abort leaves the child working"
+        );
+        job.cancel.cancel();
+        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
         assert!(text(&out).contains("interrupted"), "{}", text(&out));
         assert_eq!(
             r.registry().get(&id).map(|n| n.status),
             Some(RunStatus::Interrupted),
-            "an aborted reply interrupts the child's turn; it does not stop the child"
+            "a cancelled reply interrupts the child's turn; it does not stop the child"
         );
 
         // The child is still there: a further reply continues its session.
-        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let out = done(
             &tool,
-            json!({"action": "reply", "id": id, "message": "again", "async": false}),
+            json!({"action": "reply", "id": id, "message": "again"}),
             ctx(dir.path()),
         )
         .await;
@@ -3086,48 +3058,6 @@ mod tests {
             text(&out)
         );
         assert_eq!(r.budget().spawned(), 1);
-    }
-
-    /// A synchronous call that the operator's steer detaches: the runs keep going as an async call's do, the call returns
-    /// its job at once, and the run's result arrives as the job's result.
-    #[tokio::test]
-    async fn a_queued_steer_detaches_a_synchronous_call() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = runner(dir.path(), 0);
-        let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
-        let (steering, flag) = tokio::sync::watch::channel(false);
-        let (updates, _partials) = ToolUpdates::channel();
-        let c = ToolContext {
-            updates: updates.with_preempt(flag),
-            ..ctx(dir.path())
-        };
-        let mut rx = r.registry().subscribe();
-        let call_task =
-            tokio::spawn(
-                async move { call(&tool, json!({"model": "a/m", "thinking": "off", "task": "slow"}), c).await },
-            );
-        let running = rx.wait_for(|_| {
-            r.registry()
-                .snapshot()
-                .first()
-                .is_some_and(|n| n.status == RunStatus::Running)
-        });
-        tokio::time::timeout(LONG, running).await.unwrap().unwrap();
-        steering.send_replace(true);
-        let ToolOutcome::Pending(job) = tokio::time::timeout(LONG, call_task).await.unwrap().unwrap() else {
-            panic!("expected Pending")
-        };
-        let id = r.registry().snapshot()[0].id.clone();
-        assert!(
-            job.receipt.starts_with(&format!(
-                "Moved to background as run {id} because the operator sent a message"
-            )),
-            "{}",
-            job.receipt
-        );
-        r.steer(&id, "go").await.unwrap();
-        let out = tokio::time::timeout(LONG, job.result).await.unwrap().unwrap();
-        assert!(text(&out).contains("steered: go"), "{}", text(&out));
     }
 
     /// A reply that revives a run takes its allocation's rest back: two of one response both found it there, and the parent
@@ -3232,8 +3162,13 @@ mod tests {
         };
         let tool = SubagentTool::new(Arc::clone(&r)).with_model_reader(fixed(catalogue()));
         let spawn = json!({"model": "a/m", "thinking": "off", "task": "the old task"});
-        let out = done(&tool, spawn.clone(), ctx(dir.path())).await;
+        let ToolOutcome::Pending(first) = call(&tool, spawn, ctx(dir.path())).await else {
+            panic!("expected Pending")
+        };
+        let out = tokio::time::timeout(LONG, first.result).await.unwrap().unwrap();
         let id = runs(&out)[0]["id"].as_str().unwrap().to_owned();
+        // The agent tells the registry when the result reaches the conversation.
+        r.registry().mark_delivered(&first.id);
         let holder = r
             .launch(LaunchRequest {
                 agent: None,
@@ -3253,15 +3188,8 @@ mod tests {
         });
         tokio::time::timeout(LONG, running).await.unwrap().unwrap();
 
-        let (steering, flag) = tokio::sync::watch::channel(false);
-        let (updates, _partials) = ToolUpdates::channel();
-        steering.send_replace(true);
-        let c = ToolContext {
-            updates: updates.with_preempt(flag),
-            ..ctx(dir.path())
-        };
         let reply = json!({"action": "reply", "id": id, "message": "the new question"});
-        let ToolOutcome::Pending(job) = call(&tool, reply, c).await else {
+        let ToolOutcome::Pending(job) = call(&tool, reply, ctx(dir.path())).await else {
             panic!("expected Pending")
         };
         assert_eq!(owed(&id), Vec::<String>::new(), "the old report is not the answer");
@@ -3271,7 +3199,7 @@ mod tests {
         let answer = owed(&id);
         assert!(answer[0].contains("done: the new question"), "{answer:?}");
 
-        // A reply that is taken before its receipt owes its result from the start.
+        // A reply that is taken at once owes its result as well.
         r.registry().mark_delivered(&job.id);
         let again = json!({"action": "reply", "id": id, "message": "once more"});
         let ToolOutcome::Pending(job) = call(&tool, again, ctx(dir.path())).await else {

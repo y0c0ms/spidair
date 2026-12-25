@@ -184,8 +184,9 @@ async fn subagent_reaches_servers_only_through_its_parents_broker_and_only_when_
     assert!(out.success, "{}\n{}", out.stdout, out.stderr);
     let requests = env.mock.requests();
     let parent_last = requests.iter().rfind(|r| is_parent(r)).unwrap();
+    // A `subagent` call returns at once: the report comes to the parent as the job's message.
     assert!(
-        has_result_with(parent_last, "echo done"),
+        parent_last.to_string().contains("echo done"),
         "the echoer's report reached the parent"
     );
     let echoer: Vec<&Value> = requests

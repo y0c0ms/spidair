@@ -63,8 +63,8 @@ pub use startup_trace::{mark as startup_mark, mark_first as startup_mark_first, 
 pub use stream::{AssistantAccumulator, AssistantEvent};
 pub use surrogates::mend_surrogates;
 pub use tool::{
-    BoxFuture, ConstrainedSampling, Job, JobCompleter, JobProgress, Preempt, StrictMode, Tool, ToolContext, ToolDef,
-    ToolOutcome, ToolOutput, ToolUpdates,
+    Arrival, BoxFuture, ConstrainedSampling, Job, JobCompleter, JobProgress, Preempt, StrictMode, Tool, ToolContext,
+    ToolDef, ToolOutcome, ToolOutput, ToolUpdates,
 };
 pub use usage::{Cost, StopReason, Usage};
 pub use voice::{VOICE_NOTE, VOICE_TAG, is_spoken, without_voice_note};

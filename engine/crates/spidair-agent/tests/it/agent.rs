@@ -407,7 +407,7 @@ async fn a_steer_ends_a_job_wait_and_the_result_arrives_later() {
     assert_eq!(
         result_text(&result_of(&agent, "w")),
         format!(
-            "Wait interrupted: a message from the operator arrived. Job {id} is still running; its result arrives as a \
+            "Wait interrupted by the operator. Job {id} is still running; its result arrives as a \
              message when it ends."
         )
     );
@@ -943,6 +943,164 @@ async fn an_operator_message_reaches_a_running_tool_call() {
     agent.steer(user("operator"));
     run.await.unwrap();
     assert_eq!(result_text(&result_of(&agent, "c1")), "operator");
+}
+
+/// `until_cancel`: waits for its cancel, then says whether the agent calls it an interrupt or an abort.
+struct UntilCancel(Arc<Notify>);
+
+impl Tool for UntilCancel {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: "until_cancel".into(),
+            ..ToolDef::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let started = self.0.clone();
+        Box::pin(async move {
+            started.notify_one();
+            ctx.cancel.cancelled().await;
+            Ok(ToolOutcome::Done(ToolOutput::text(cancel_kind(&ctx))))
+        })
+    }
+}
+
+/// What a cancelled call was cancelled by.
+fn cancel_kind(ctx: &ToolContext) -> &'static str {
+    if ctx.updates.interrupted() {
+        "interrupted"
+    } else {
+        "aborted"
+    }
+}
+
+/// Runs a call that waits for its cancel, then interrupts its batch or aborts the run: what the call said, and how many
+/// requests the run made.
+async fn cancel_a_running_call(abort: bool) -> (String, usize) {
+    let mock = Mock::new(vec![
+        calls(vec![call("c1", "until_cancel", json!({}))]),
+        text("went on"),
+    ]);
+    let started = Arc::new(Notify::new());
+    let mut cfg = AgentConfig::new(mock.clone(), common::model());
+    cfg.tools = vec![Arc::new(UntilCancel(started.clone()))];
+    let agent = Agent::new(cfg);
+    let prompted = agent.clone();
+    let run = tokio::spawn(async move { prompted.prompt(user("go")).await });
+    started.notified().await;
+    if abort {
+        agent.abort();
+    } else {
+        agent.interrupt_tools();
+    }
+    assert!(run.await.is_ok(), "the prompt panicked");
+    (result_text(&result_of(&agent, "c1")), mock.count())
+}
+
+/// The operator's Esc (`interrupt_tools`) ends the running calls and the turn goes on with their results; an abort ends
+/// the run. A tool tells the two apart.
+#[tokio::test]
+async fn an_interrupt_ends_the_tool_batch_and_the_run_goes_on() {
+    assert_eq!(cancel_a_running_call(false).await, ("interrupted".to_owned(), 2));
+    assert_eq!(cancel_a_running_call(true).await, ("aborted".to_owned(), 1));
+}
+
+/// A tool whose job ends with "done" once `release` holds `true`; `delegated` makes it work handed to subagents. It says
+/// "late" through the call's updates at the same moment, before it ends.
+struct Start {
+    name: &'static str,
+    delegated: bool,
+    release: watch::Receiver<bool>,
+}
+
+impl Tool for Start {
+    fn definition(&self) -> ToolDef {
+        ToolDef {
+            name: self.name.into(),
+            ..ToolDef::default()
+        }
+    }
+
+    fn execute(&self, _id: String, _args: serde_json::Value, ctx: ToolContext) -> BoxFuture<'_, Result<ToolOutcome>> {
+        let (mut release, delegated) = (self.release.clone(), self.delegated);
+        Box::pin(async move {
+            let (mut job, done) = Job::new("started");
+            job.delegated = delegated;
+            tokio::spawn(async move {
+                let _ = release.wait_for(|go| *go).await;
+                ctx.updates.send(ToolOutput::text("late"));
+                done.complete(ToolOutput::text("done"));
+            });
+            Ok(ToolOutcome::Pending(job))
+        })
+    }
+}
+
+/// An agent with a `delegate` and a `plain` [`Start`] tool, which calls `names` and then answers.
+fn starting(names: &[&str], release: &watch::Receiver<bool>, grace: std::time::Duration) -> Agent {
+    let asked = names.iter().map(|name| call(name, name, json!({}))).collect();
+    let mock = Mock::new(vec![calls(asked), text("waiting"), text("seen"), text("seen again")]);
+    let mut cfg = AgentConfig::new(mock, common::model());
+    cfg.job_grace = grace;
+    cfg.tools = [("delegate", true), ("plain", false)]
+        .map(|(name, delegated)| {
+            Arc::new(Start {
+                name,
+                delegated,
+                release: release.clone(),
+            }) as Arc<dyn Tool>
+        })
+        .to_vec();
+    Agent::new(cfg)
+}
+
+#[tokio::test]
+async fn only_a_subagents_job_counts_as_delegated() {
+    let (_go, release) = watch::channel(false);
+    let agent = starting(&["delegate", "plain"], &release, std::time::Duration::ZERO);
+    agent.prompt(user("go")).await;
+    let id = |tool: &str| {
+        let jobs = agent.jobs();
+        jobs.iter()
+            .find(|job| job.tool_name == tool)
+            .map(|job| job.id.clone())
+            .unwrap_or_default()
+    };
+    assert!(agent.is_delegated_job(&id("delegate")));
+    assert!(!agent.is_delegated_job(&id("plain")));
+    assert!(!agent.is_delegated_job("job-unknown"));
+}
+
+/// A job that ends within the grace is answered in the call, a subagent's never: its result is always a job message.
+#[tokio::test]
+async fn a_delegated_job_is_not_answered_within_the_grace() {
+    let (_go, release) = watch::channel(true);
+    let agent = starting(&["delegate", "plain"], &release, std::time::Duration::from_secs(10));
+    agent.prompt(user("go")).await;
+    assert!(result_text(&result_of(&agent, "delegate")).contains("[background job"));
+    assert_eq!(result_text(&result_of(&agent, "plain")), "done");
+}
+
+/// The updates a job sends after its call ended reach the subscribers: also when a compaction took the call out of the
+/// conversation, but not when another conversation is in place.
+#[tokio::test]
+async fn a_jobs_later_updates_follow_its_conversation() {
+    for (session, forwarded) in [(None, true), (Some("another"), false)] {
+        let (go, release) = watch::channel(false);
+        let agent = starting(&["delegate"], &release, std::time::Duration::ZERO);
+        agent.prompt(user("go")).await;
+        agent.replace_messages(Vec::new());
+        agent.set_session_id(session.map(str::to_owned));
+        let mut events = agent.subscribe();
+        go.send_replace(true);
+        let late = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            until(&mut events, |e| kind(e) == "tool_execution_update"),
+        )
+        .await;
+        assert_eq!(late.is_ok(), forwarded, "session {session:?}");
+    }
 }
 
 /// `held`: a background job that ends with "held done" once `release` holds `true`.

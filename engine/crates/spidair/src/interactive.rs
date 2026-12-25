@@ -1554,6 +1554,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
             controls.say_if_not_sent(taken, text);
         }
+        AppCommand::InterruptTools => controls.agent.interrupt_tools(),
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);

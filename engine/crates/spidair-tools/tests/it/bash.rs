@@ -344,6 +344,45 @@ async fn cancel_kills_the_group() {
     assert_gone(first_line(&t));
 }
 
+/// The operator's Esc (a cancel of the call while the run goes on) ends the call at once: the command goes on as a job,
+/// which says it was interrupted by the operator. Cancelling the job kills its group.
+#[tokio::test]
+async fn an_interrupt_moves_the_command_to_the_background() {
+    let mut c = ctx();
+    c.updates = c.updates.with_run(CancelToken::new());
+    let cancel: CancelToken = c.cancel.clone();
+    let tool = BashTool::default();
+    let call = tool.execute(
+        "c".into(),
+        json!({"command": "trap '' TERM; sleep 30 & echo $!; wait"}),
+        c,
+    );
+    let esc = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::join!(call, esc);
+    let ToolOutcome::Pending(job) = outcome.unwrap() else {
+        panic!("expected Pending")
+    };
+    assert!(
+        job.receipt
+            .starts_with("Interrupted by the operator. Moved to background as job"),
+        "{}",
+        job.receipt
+    );
+    assert!(!job.cancel.is_cancelled(), "the command keeps running");
+    job.cancel.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(10), job.result)
+        .await
+        .unwrap()
+        .unwrap();
+    let t = text(&out);
+    assert!(out.is_error);
+    assert!(t.ends_with("\n\nCommand aborted"), "{t}");
+    assert_gone(first_line(&t));
+}
+
 #[tokio::test]
 async fn long_output_keeps_the_tail_and_saves_the_rest() {
     let out = run("seq 1 5000").await;

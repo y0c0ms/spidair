@@ -101,8 +101,8 @@ fn escape_aborts_a_running_turn_and_does_nothing_while_idle() {
     app.handle_agent(&AgentEvent::AgentStart, now);
     assert_eq!(
         press(&mut app, KeyCode::Esc, NONE, now),
-        None,
-        "the first Esc only shows the stop hint"
+        Some(AppCommand::InterruptTools),
+        "the first Esc interrupts the tool and shows the stop hint"
     );
     assert_eq!(press(&mut app, KeyCode::Esc, NONE, now), Some(AppCommand::Abort));
 }

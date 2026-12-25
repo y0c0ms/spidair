@@ -105,7 +105,7 @@ impl Tool for BashTool {
 }
 
 /// Validates the arguments, then runs the command. It is waited for in the foreground until it ends, or until the
-/// grace is over, or until the operator sends a message, and then it is a background job: the call returns the job's
+/// grace is over, or until the operator sends a message or presses Esc, and then it is a background job: the call returns the job's
 /// notice (Node's bg-jobs), and the command's result is delivered as a message when it ends. Its output so far goes to
 /// a log file, which the notice names.
 async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
@@ -113,6 +113,10 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
         Ok(a) => a,
         Err(e) => return ToolOutcome::Done(ToolOutput::error(format!("Invalid arguments: {e}"))),
     };
+    // A call the operator interrupted, or an aborted run, does not start its command.
+    if ctx.cancel.is_cancelled() {
+        return ToolOutcome::Done(ToolOutput::error("Command aborted"));
+    }
     if let Err(msg) = check_timeout(args.timeout) {
         return ToolOutcome::Done(ToolOutput::error(msg));
     }
@@ -120,6 +124,7 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
     let timeout = args.timeout;
     let started = Instant::now();
     let mut preempt = ctx.updates.preempt();
+    let mut arrival = ctx.updates.input_arrives();
     let (mut job, completer) = Job::new(String::new());
     // The command outlives this call once it is a job; a call dropped before that (the turn is aborted) stops it, as
     // when the command ran in this call. Disarmed when the call returns the job.
@@ -136,6 +141,9 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
 
     // The partial output of the foreground part goes to the call; `last` is what the log starts from.
     let mut last = String::new();
+    // An operator message (a steer, a follow-up or a prompt) or Esc ends the foreground part at once: the command goes on
+    // as a job, which the notice says was interrupted by the operator.
+    let mut interrupted = false;
     if !grace.is_zero() {
         let deadline = sleep(grace);
         tokio::pin!(deadline);
@@ -155,10 +163,15 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
                     ctx.updates.send(partial);
                 }
                 () = &mut deadline => break,
-                () = preempt.requested() => break,
-                // Esc while the call is in the foreground stops the command, as before; once it is a job, only
-                // `job cancel` does.
+                () = preempt.requested() => { interrupted = true; break }
+                () = arrival.requested() => { interrupted = true; break }
                 () = ctx.cancel.cancelled(), if !cancel_sent => {
+                    // Esc (the operator's interrupt) leaves the command running as a job. An abort of the run stops
+                    // it; once it is a job, only `job cancel` does.
+                    if ctx.updates.interrupted() {
+                        interrupted = true;
+                        break;
+                    }
                     cancel_sent = true;
                     job.cancel.cancel();
                 }
@@ -166,12 +179,8 @@ async fn start(args: Value, grace: Duration, ctx: ToolContext) -> ToolOutcome {
         }
     }
     let log = open_log(&job.id, &last);
-    job.receipt = notice(
-        &job.id,
-        started.elapsed(),
-        timeout,
-        log.as_ref().map(|(path, _)| path.as_path()),
-    );
+    let path = log.as_ref().map(|(path, _)| path.as_path());
+    job.receipt = notice(&job.id, started.elapsed(), timeout, path, interrupted);
     // The job's last output line goes to the agent as it changes (`Job::progress`), whether or not a log was made.
     progress.send(JobProgress::LastLine(last_line(&last))).ok();
     job.progress = Some(lines);
@@ -198,11 +207,16 @@ fn foreground_grace(args: &Args, grace: Duration) -> Duration {
 
 /// The notice of a command that moved to the background (Node's `backgroundNotice`): its id, how long it ran in the
 /// foreground, its deadline and log, and that its result arrives by itself, so it is not polled.
-fn notice(id: &str, after: Duration, timeout: Option<f64>, log: Option<&Path>) -> String {
+fn notice(id: &str, after: Duration, timeout: Option<f64>, log: Option<&Path>, interrupted: bool) -> String {
+    let why = if interrupted {
+        "Interrupted by the operator. "
+    } else {
+        ""
+    };
     let deadline = timeout.map_or_else(String::new, |t| format!(" It is still killed after {t}s in total."));
     let log = log.map_or_else(String::new, |path| format!(" Output so far: {}.", path.display()));
     format!(
-        "Moved to background as job {id} after {}; it keeps running.{deadline}{log} Its result arrives as a message by \
+        "{why}Moved to background as job {id} after {}; it keeps running.{deadline}{log} Its result arrives as a message by \
          itself when it ends: do not poll (no sleep, tail or ps loops). Do other independent work, or end your reply.",
         fmt_elapsed(after)
     )

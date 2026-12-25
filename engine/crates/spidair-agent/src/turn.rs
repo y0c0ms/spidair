@@ -9,9 +9,10 @@ use spidair_types::{
     Message, RequestWait, StopReason, StreamRequest, ThinkingLevel, Tool, ToolCall, ToolContext, ToolOutcome,
     ToolOutput, ToolResultMessage, ToolUpdates, Usage, UserContent, convert_to_llm, ids, log_line, without_nulls,
 };
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, spawn};
 use crate::effort;
 use crate::heal;
 use crate::hook::ToolHook;
@@ -527,15 +528,12 @@ async fn execute_batch(
             st.cfg.tool_hook.clone(),
         )
     });
+    // The batch's own token, a child of the run's: Esc cancels it (`Agent::interrupt_tools`) and the run goes on.
+    let batch = cancel.child_token();
+    agent.with(|st| st.tool_batch = Some(batch.clone()));
     let mut slots = Vec::with_capacity(calls.len());
     for call in calls {
-        agent.with(|st| {
-            st.emit(&AgentEvent::ToolExecutionStart {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                args: call.arguments.clone(),
-            });
-        });
+        emit_start(agent, call);
         // A tool by its declared name, else by the name Node's extensions give it (a resumed session's summary says
         // `vcc_recall`, which the engine serves as `recall`): the model's call runs and its result keeps the name it
         // used.
@@ -559,10 +557,16 @@ async fn execute_batch(
             (None, Some(tool)) => {
                 let ctx = ToolContext {
                     cwd: cwd.clone(),
-                    cancel: cancel.child_token(),
+                    cancel: batch.child_token(),
                     updates: ToolUpdates::default(),
                 };
-                Slot::Running(tokio::spawn(run_call(agent.clone(), tool, call.clone(), ctx)))
+                Slot::Running(tokio::spawn(run_call(
+                    agent.clone(),
+                    tool,
+                    call.clone(),
+                    ctx,
+                    cancel.clone(),
+                )))
             }
             (text, _) => {
                 let out = ToolOutput::error(text.unwrap_or_default());
@@ -577,7 +581,7 @@ async fn execute_batch(
     for (call, slot) in calls.iter().zip(slots) {
         let (out, duration_ms) = match slot {
             Slot::Ready(out) => (out, None),
-            Slot::Running(task) => await_call(agent, call, task, cancel).await,
+            Slot::Running(task) => await_call(agent, call, task, &batch).await,
         };
         outs.push(out);
         durations.push(duration_ms);
@@ -585,6 +589,7 @@ async fn execute_batch(
     if let Some(hook) = &hook {
         hook.after_batch(calls, &mut outs, cancel).await;
     }
+    agent.with(|st| st.tool_batch = None);
     let mut results = Vec::with_capacity(calls.len());
     for ((call, out), duration_ms) in calls.iter().zip(outs).zip(durations) {
         if let Some(hook) = &hook {
@@ -630,6 +635,41 @@ async fn await_call(
     (out, None)
 }
 
+/// Emits one partial result of a call as its `tool_execution_update` (through the tool hook, if any).
+fn forward_update(agent: &Agent, hook: Option<&Arc<dyn ToolHook>>, call: &ToolCall, partial: ToolOutput) {
+    let partial = match hook {
+        Some(hook) => hook.after(&call.name, partial),
+        None => partial,
+    };
+    agent.with(|st| {
+        st.emit(&AgentEvent::ToolExecutionUpdate {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            partial_result: partial,
+        });
+    });
+}
+
+/// The tool keeps its update channel for its job (a subagent's run tree reaches the parent this way): the updates go on
+/// as the job runs, and the channel closes when the job's task ends. Not into another conversation: after `/new` or
+/// `/resume` the call is not there.
+fn forward_late(
+    agent: &Agent,
+    hook: Option<Arc<dyn ToolHook>>,
+    call: &ToolCall,
+    mut rx: mpsc::UnboundedReceiver<ToolOutput>,
+) {
+    let (agent, call) = (agent.clone(), call.clone());
+    let session = agent.with(|st| st.cfg.session_id.clone());
+    spawn(async move {
+        while let Some(partial) = rx.recv().await {
+            if agent.with(|st| st.cfg.session_id == session || jobs::holds_call(&st.messages, &call.id)) {
+                forward_update(&agent, hook.as_ref(), &call, partial);
+            }
+        }
+    });
+}
+
 /// Why `call` must not run, before any hook: the response was cut off, the run is aborted, the arguments are invalid,
 /// or the tool does not exist. `None`: the call may run.
 fn refusal(call: &ToolCall, known: bool, truncated: bool, cancel: &CancelToken) -> Option<String> {
@@ -664,6 +704,16 @@ async fn gate_then_before(hook: &dyn ToolHook, call: &ToolCall, cancel: &CancelT
     gated.or_else(|| hook.before_call(&call.id, &call.name, &call.arguments).err())
 }
 
+fn emit_start(agent: &Agent, call: &ToolCall) {
+    agent.with(|st| {
+        st.emit(&AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        });
+    });
+}
+
 fn emit_end(agent: &Agent, call: &ToolCall, out: &ToolOutput, duration_ms: Option<u64>) {
     agent.with(|st| {
         st.emit(&AgentEvent::ToolExecutionEnd {
@@ -681,27 +731,17 @@ async fn run_call(
     tool: Arc<dyn Tool>,
     call: ToolCall,
     mut ctx: ToolContext,
+    run: CancelToken,
 ) -> (ToolOutput, Option<u64>) {
     let started = Instant::now();
     let cancel = ctx.cancel.clone();
     let (updates, mut rx) = ToolUpdates::channel();
     ctx.updates = updates
+        .with_run(run)
         .with_preempt(agent.preempt_flag())
         .with_input(agent.input_flag());
     let hook = agent.with(|st| st.cfg.tool_hook.clone());
-    let forward = |partial: ToolOutput| {
-        let partial = match &hook {
-            Some(hook) => hook.after(&call.name, partial),
-            None => partial,
-        };
-        agent.with(|st| {
-            st.emit(&AgentEvent::ToolExecutionUpdate {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                partial_result: partial,
-            });
-        });
-    };
+    let forward = |partial: ToolOutput| forward_update(&agent, hook.as_ref(), &call, partial);
     let mut fut = tool.execute(call.id.clone(), call.arguments.clone(), ctx);
     let result = loop {
         tokio::select! {
@@ -713,11 +753,17 @@ async fn run_call(
     while let Ok(partial) = rx.try_recv() {
         forward(partial);
     }
-    drop(rx);
     let out = match result {
         Ok(ToolOutcome::Done(out)) => out,
         Ok(ToolOutcome::Pending(job)) => {
-            let grace = agent.with(|st| st.cfg.job_grace);
+            forward_late(&agent, hook.clone(), &call, rx);
+            // A subagent's result is a job message, and a call the operator interrupted hands its job over at once: the
+            // turn goes on now, not after the grace.
+            let grace = if !job.delegated && !cancel.is_cancelled() {
+                agent.with(|st| st.cfg.job_grace)
+            } else {
+                Duration::ZERO
+            };
             match jobs::await_grace(job, grace, &cancel).await {
                 Ok(out) => out,
                 Err(job) => jobs::register(&agent, job, &call),

@@ -37,7 +37,8 @@ fn route(body: &Value) -> Reply {
 /// Clicks the character `offset` columns after the start of the last `text` on the screen line that `line` picks.
 fn click(term: &mut Term, text: &str, line: impl Fn(&str) -> bool) {
     let screen = term.screen();
-    let (row, found) = screen.lines().enumerate().find(|(_, l)| line(l)).unwrap();
+    let found = screen.lines().enumerate().find(|(_, l)| line(l));
+    let (row, found) = found.unwrap_or_else(|| panic!("nothing to click on for {text:?}:\n{screen}"));
     let column = found[..found.rfind(text).unwrap()].chars().count() + 1;
     let row = row + 1;
     term.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
@@ -51,6 +52,8 @@ fn the_report_of_a_run_the_operator_answered_reaches_the_agent() {
     term.wait_for(MODEL);
     term.type_line("delegate this to a subagent");
     term.wait_for("PARENT-WAITS for the operator");
+    // Every `subagent` call is a job: it ends with the question, and until then the badge counts it beside the run.
+    term.wait_for("[job_result]");
     click(&mut term, "J1", |l| l.trim_end().ends_with("J1"));
     term.wait_for("r reply");
     click(&mut term, "run-", |l| {

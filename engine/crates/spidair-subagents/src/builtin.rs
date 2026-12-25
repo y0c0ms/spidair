@@ -81,7 +81,7 @@ pub const IGNORED_KEYS: &[(&str, &str)] = &[
     ),
     ("defaultProgress", "a child keeps no progress file"),
     ("output", "a run's report goes to its own `<run>/output.md`"),
-    ("async", "a call says async; an agent's default is not read"),
+    ("async", "every call returns at once; an agent's default is not read"),
 ];
 
 /// The vendored definitions the engine offers: sorted by name, without the ones that declare a `runner:` (the

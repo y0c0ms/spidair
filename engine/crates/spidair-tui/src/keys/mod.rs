@@ -104,7 +104,7 @@ pub const TABLE: &[Row] = &[
         action: Action::Interrupt,
         name: "app.interrupt",
         keys: &["escape"],
-        description: "Abort the running turn; twice on an empty editor, open /tree",
+        description: "Interrupt the running tool; twice stops the run; idle, twice opens /tree",
     },
     Row {
         action: Action::Clear,

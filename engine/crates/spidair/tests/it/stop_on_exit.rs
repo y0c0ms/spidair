@@ -194,6 +194,63 @@ async fn sighup_stops_the_children_of_the_top_level() {
     stop_signal_stops_children("HUP", SIGHUP_CODE).await;
 }
 
+/// How long each of the two slow workers takes, and the print wait limit (in minutes: 6 s) that one of them fits in and
+/// both together do not.
+const SLOW_WORKER: Duration = Duration::from_secs(4);
+const ONE_WORKER_LIMIT: &str = "0.1";
+
+/// `manager-two` starts a slow worker, and when its report arrives a second one; each worker takes [`SLOW_WORKER`].
+fn route_two_workers(body: &Value) -> Reply {
+    let worker = |task: &str| Reply::ToolUse {
+        name: "subagent".into(),
+        input: json!({"agent": "spidair-worker", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": task}),
+    };
+    match role(body).as_str() {
+        "manager-two" => {
+            let seen = body.to_string();
+            let started = support::mock::tool_results(body).len();
+            if started == 0 {
+                worker("worker-a report")
+            } else if started == 1 && seen.contains("ALPHA-REPORT") {
+                worker("worker-b report")
+            } else {
+                Reply::Text("MANAGER-TWO: waiting or done".into())
+            }
+        }
+        name @ ("worker-a" | "worker-b") => {
+            thread::sleep(SLOW_WORKER);
+            let report = if name == "worker-a" {
+                "ALPHA-REPORT"
+            } else {
+                "BETA-REPORT"
+            };
+            Reply::Text(report.into())
+        }
+        _ => Reply::Error {
+            status: 400,
+            body: "unrouted request".into(),
+        },
+    }
+}
+
+/// A `subagent` call returns at once, so print mode's job wait is where it waits for the runs: the limit starts again at
+/// each sign of a subagent's job, and runs that work one after the other are not cut off by their total time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subagent_job_starts_the_print_wait_limit_again() {
+    let env = Env::new(route_two_workers, &json!({})).await;
+    let started = Instant::now();
+    let mut top = spawn(&env, "manager-two run both workers", Some(ONE_WORKER_LIMIT));
+    let status = wait_exit(&mut top, Duration::from_secs(60));
+    let stderr = stderr_of(&mut top);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(started.elapsed() > SLOW_WORKER * 2, "{:?}", started.elapsed());
+    let asked: Vec<String> = env.mock.requests().iter().map(Value::to_string).collect();
+    assert!(
+        asked.iter().any(|b| b.contains("BETA-REPORT")),
+        "the second worker's report never reached the manager: {stderr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn print_wait_limit_ends_the_wait_and_stops_the_children() {
     let env = hang_env().await;

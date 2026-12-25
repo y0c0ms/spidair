@@ -1,7 +1,7 @@
 //! Who holds the keys, and what Esc does with them. Esc goes back toward the prompt from any depth: a press that another box
 //! or panel has the keys for is theirs, and it is consumed there, so it never reaches the prompt's stop. Only an Esc the
-//! prompt itself gets can stop a run, and then only the second one, within [`STOP_WINDOW`], on an empty editor; the
-//! first one shows `esc again to stop the run` on the prompt frame.
+//! prompt itself gets reaches a run, on an empty editor: the first one interrupts the running tool calls and shows
+//! `esc again to stop the run` on the prompt frame; a second one within [`STOP_WINDOW`] stops the run.
 
 use std::time::Instant;
 
@@ -43,10 +43,10 @@ impl App {
     }
 
     /// Esc the prompt gets (it has already closed a command list if one was open). While the run's request waits for a
-    /// usage window or a refusal, one press ends the wait, as its notice says; the text in the editor stays. While idle with a planned resume, one
-    /// press on an empty editor cancels it. Otherwise,
-    /// with text in the editor it does nothing. Otherwise: while a run goes on, the second Esc within [`STOP_WINDOW`] stops it and the first shows the
-    /// hint; while idle, a second within [`DOUBLE_ESCAPE`] opens `/tree`.
+    /// usage window or a refusal, one press ends the wait, as its notice says; the text in the editor stays. While idle
+    /// with a planned resume, one press on an empty editor cancels it. Otherwise, with text in the editor it does
+    /// nothing. Otherwise: while a run goes on, the first Esc interrupts the running tool calls and shows the stop hint,
+    /// and a second within [`STOP_WINDOW`] stops the run; while idle, a second within [`DOUBLE_ESCAPE`] opens `/tree`.
     pub(super) fn escape(&mut self, now: Instant) -> Option<AppCommand> {
         if self.running && self.prompt.waiting() {
             self.last_escape = None;
@@ -70,6 +70,8 @@ impl App {
             self.last_escape = Some((now, running));
             if running {
                 self.prompt.arm_stop(now);
+                // One Esc interrupts the tool call the run waits for; a second one stops the run.
+                return Some(AppCommand::InterruptTools);
             }
             return None;
         }

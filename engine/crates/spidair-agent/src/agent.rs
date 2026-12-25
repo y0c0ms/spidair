@@ -78,6 +78,9 @@ pub(crate) struct State {
     pub(crate) owed: Vec<Owed>,
     /// Cancel token of the running run; `None` when idle.
     run: Option<CancelToken>,
+    /// Cancel token of the running tool batch, a child of the run's: Esc cancels it (see [`Agent::interrupt_tools`]) and
+    /// the run goes on; `None` when no batch runs.
+    pub(crate) tool_batch: Option<CancelToken>,
     subscribers: Vec<Subscriber>,
     pub(crate) jobs: Vec<JobEntry>,
     stop: Stop,
@@ -256,6 +259,7 @@ impl Agent {
             deliveries: Vec::new(),
             owed: Vec::new(),
             run: None,
+            tool_batch: None,
             subscribers: Vec::new(),
             jobs: Vec::new(),
             stop: Stop::No,
@@ -827,6 +831,16 @@ impl Agent {
         self.lock().request_wait.clone()
     }
 
+    /// Interrupts the running tool calls without aborting the run (the operator's Esc): each waiting call returns (a
+    /// `job wait` or a foreground command says it was interrupted by the operator, and its job keeps running), and the
+    /// turn goes on with those results. A call that ignores its cancel is cut loose as an abort is (see `turn`). Nothing
+    /// happens when no tool batch runs.
+    pub fn interrupt_tools(&self) {
+        if let Some(batch) = &self.lock().tool_batch {
+            batch.cancel();
+        }
+    }
+
     /// Returns when no run is active and its `agent_end` has been emitted. A run that starts immediately from the
     /// end of another (the queued messages of a failed run) is waited for too.
     pub async fn wait_idle(&self) {
@@ -1219,6 +1233,11 @@ impl Agent {
     /// Uses `prompt` from the next request on.
     pub fn set_system_prompt(&self, prompt: impl Into<String>) {
         self.lock().cfg.system_prompt = prompt.into();
+    }
+
+    /// Whether job `id` is work handed to subagent runs (see `spidair_types::Job::delegated`).
+    pub fn is_delegated_job(&self, id: &str) -> bool {
+        self.lock().jobs.iter().any(|j| j.info.id == id && j.delegated)
     }
 
     /// All background jobs started by this agent, oldest first.

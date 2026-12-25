@@ -362,14 +362,25 @@ impl App {
     }
 
     /// Waits while background jobs are open or a run is going, so their results are delivered (shutdown would cancel
-    /// them). Ctrl-C or a stop request ends the wait; so does the wait limit, which also cancels the jobs.
+    /// them). Ctrl-C or a stop request ends the wait; so does the wait limit, which also cancels the jobs. Every sign of
+    /// a subagent's job starts the limit again: a `subagent` call returns at once, so this is where print mode waits for
+    /// its runs, and one that works is not cut off.
     async fn wait_open_jobs(&mut self) {
-        let deadline = self.wait_limit.map(|limit| Instant::now() + limit);
+        let mut deadline = self.wait_limit.map(|limit| Instant::now() + limit);
         while self.stopped.is_none()
             && (self.agent.jobs().iter().any(|j| j.status == JobStatus::Running) || !self.agent.is_idle())
         {
             tokio::select! {
-                Some(event) = self.events.recv() => self.sink.handle(&event),
+                Some(event) = self.events.recv() => {
+                    self.sink.handle(&event);
+                    if let AgentEvent::JobStarted { job_id, .. }
+                    | AgentEvent::JobProgress { job_id, .. }
+                    | AgentEvent::JobFinished { job_id, .. } = &event
+                        && self.agent.is_delegated_job(job_id)
+                    {
+                        deadline = self.wait_limit.map(|limit| Instant::now() + limit);
+                    }
+                }
                 Some(()) = self.interrupts.recv() => break,
                 Some(code) = self.stops.recv() => {
                     self.stopped.get_or_insert(code);

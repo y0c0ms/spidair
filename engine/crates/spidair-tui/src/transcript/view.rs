@@ -29,8 +29,8 @@ const BODY_ARGS: &[(&str, &[&str])] = &[("edit", &["edits", "oldText", "newText"
 /// The running line and finished durations show from this age on, so quick calls stay quiet.
 pub(super) const LIVE_ELAPSED_FROM_MS: u64 = 1000;
 pub(super) const TIMEOUT_BAR_CELLS: u64 = 10;
-/// The esc hint of a running call: two presses stop it, so the hint says both.
-pub(super) const INTERRUPT_HINT: &str = "esc esc to interrupt";
+/// The esc hint of a running call: one press interrupts it.
+pub(super) const INTERRUPT_HINT: &str = "esc to interrupt";
 /// The esc hint once one press has armed the stop (see `App::escape`): the next press stops the run.
 pub(super) const STOP_AGAIN_HINT: &str = "esc again to stop";
 /// The last lines of streamed output while a call runs (no gutter).
@@ -842,7 +842,7 @@ mod tests {
                 IconMode::Nerd
             )
             .unwrap_or_default()]),
-            "  running 12s / 9m40s ▰▱▱▱▱▱▱▱▱▱  · esc esc to interrupt"
+            "  running 12s / 9m40s ▰▱▱▱▱▱▱▱▱▱  · esc to interrupt"
         );
         assert_eq!(
             plain_rows(&[running_row(
@@ -855,7 +855,7 @@ mod tests {
                 IconMode::Nerd
             )
             .unwrap_or_default()]),
-            "  running 1m15s  · esc esc to interrupt"
+            "  running 1m15s  · esc to interrupt"
         );
         let header = header_row(
             "bash",

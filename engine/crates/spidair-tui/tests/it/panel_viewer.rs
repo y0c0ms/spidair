@@ -330,8 +330,8 @@ fn esc_gives_the_panel_back_and_aborts_only_on_a_second_press_at_the_prompt() {
     );
     assert_eq!(
         press(&mut app, KeyCode::Esc),
-        None,
-        "at the prompt, the first Esc only shows the stop hint"
+        Some(AppCommand::InterruptTools),
+        "at the prompt, the first Esc interrupts the tool and shows the stop hint"
     );
     assert_eq!(
         press(&mut app, KeyCode::Esc),
@@ -344,7 +344,7 @@ fn esc_gives_the_panel_back_and_aborts_only_on_a_second_press_at_the_prompt() {
 fn esc_aborts_a_run_on_the_second_press_when_nothing_is_open() {
     let mut app = app_with(FLOW);
     app.handle_agent(&AgentEvent::AgentStart, Instant::now());
-    assert_eq!(press(&mut app, KeyCode::Esc), None);
+    assert_eq!(press(&mut app, KeyCode::Esc), Some(AppCommand::InterruptTools));
     assert_eq!(press(&mut app, KeyCode::Esc), Some(AppCommand::Abort));
 }
 

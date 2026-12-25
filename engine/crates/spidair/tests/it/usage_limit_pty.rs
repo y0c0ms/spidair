@@ -254,10 +254,9 @@ fn a_subagent_waits_for_the_reset_and_its_owner_sees_it() {
             input: json!({"name": "subagent", "arguments": {
                 "model": CHILD_MODEL, "thinking": "off", "task": "child say one word"}}),
         },
-        ("manager", _) => Reply::Text(format!(
-            "MANAGER-DONE {}",
-            tool_results(body).concat().contains("CHILD-WORD")
-        )),
+        // The call returns at once; the child's word comes back as a job result.
+        ("manager", _) if !user_text(body).contains("CHILD-WORD") => Reply::Text("MANAGER-WAITING".to_owned()),
+        ("manager", _) => Reply::Text("MANAGER-DONE true".to_owned()),
         _ if !provider.is_open() => used_up(now_secs() + 4),
         _ => Reply::Text("CHILD-WORD".to_owned()),
     });

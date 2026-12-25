@@ -49,7 +49,9 @@ pub enum AppCommand {
     /// The messages a restart carried from the old engine's queues are in the agent's queues: start a run with the
     /// next queued batch when no run is active (the host adds this after a restart; the app never sends it).
     StartQueued,
-    /// Esc while the agent runs.
+    /// Esc while the agent runs: interrupts the tool call it waits for (the run goes on).
+    InterruptTools,
+    /// Esc twice while the agent runs: stops the run.
     Abort,
     /// Esc while the run's request waits for a usage window or a refusal, or while a resume after a usage limit is planned:
     /// ends that wait only. When it has just ended by itself, nothing happens and the turn goes on.

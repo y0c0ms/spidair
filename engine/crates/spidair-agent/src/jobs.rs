@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use spidair_types::{
-    AgentEvent, BoxFuture, CancelToken, ContentBlock, CustomMessage, Extra, Job, JobProgress, Message, Preempt, Result,
-    Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserContent, ids,
+    AgentEvent, Arrival, BoxFuture, CancelToken, ContentBlock, CustomMessage, Extra, Job, JobProgress, Message,
+    Preempt, Result, Tool, ToolCall, ToolContext, ToolDef, ToolOutcome, ToolOutput, UserContent, ids,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -72,6 +72,8 @@ pub(crate) struct JobEntry {
     session: Option<String>,
     pub(crate) cancel: CancelToken,
     result: watch::Sender<Option<ToolOutput>>,
+    /// See [`Job::delegated`].
+    pub(crate) delegated: bool,
     /// `true` once the job's tool has stopped: its result came, or it was cancelled and its tool ended (see [`register`]).
     /// `Agent::halt` waits for it, so a cancelled job's process is gone before the engine hands over.
     pub(crate) ended: watch::Receiver<bool>,
@@ -90,6 +92,7 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
         cancel,
         logs,
         progress,
+        delegated,
     } = job;
     let log = logs.first().cloned();
     let info = JobInfo {
@@ -113,6 +116,7 @@ pub(crate) fn register(agent: &Agent, job: Job, call: &ToolCall) -> ToolOutput {
             session: st.cfg.session_id.clone(),
             cancel: cancel.clone(),
             result: watch::Sender::new(None),
+            delegated,
             ended: ended_rx,
             waiters: 0,
             claimed: false,
@@ -368,7 +372,7 @@ pub(crate) fn belongs_to(message: &Message, messages: &[Message]) -> bool {
 }
 
 /// Whether the conversation holds the tool call `id`.
-fn holds_call(messages: &[Message], id: &str) -> bool {
+pub(crate) fn holds_call(messages: &[Message], id: &str) -> bool {
     messages
         .iter()
         .any(|m| matches!(m, Message::Assistant(a) if a.tool_calls().any(|call| call.id == id)))
@@ -447,12 +451,14 @@ impl Tool for JobTool {
                 Some("wait") => {
                     let secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(DEFAULT_WAIT_SECS);
                     let mut preempt = ctx.updates.preempt();
+                    let mut arrival = ctx.updates.input_arrives();
                     wait(
                         &agent,
                         id,
                         Duration::from_secs_f64(secs.clamp(0.0, 3600.0)),
                         &ctx.cancel,
                         &mut preempt,
+                        &mut arrival,
                     )
                     .await
                 }
@@ -509,9 +515,17 @@ fn cancel(agent: &Agent, id: &str) -> ToolOutput {
     report(id, JobStatus::Cancelled, None)
 }
 
-/// Waits for job `id` up to `timeout`, until `cancel`, or until the operator's steer is queued (`preempt`): then the wait
-/// returns with the job still running, and its result arrives as a message when it ends, as for a job nobody waited on.
-async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, preempt: &mut Preempt) -> ToolOutput {
+/// Waits for job `id` up to `timeout`, until `cancel` (Esc), or until an operator message is queued (`preempt`, or a
+/// message that arrives during the wait): then the wait returns "interrupted by the operator" with the job still running,
+/// and its result arrives as a message when it ends, as for a job nobody waited on.
+async fn wait(
+    agent: &Agent,
+    id: &str,
+    timeout: Duration,
+    cancel: &CancelToken,
+    preempt: &mut Preempt,
+    arrival: &mut Arrival,
+) -> ToolOutput {
     let mut rx = {
         let mut st = agent.lock();
         let Some(job) = st.jobs.iter_mut().find(|j| j.info.id == id) else {
@@ -530,8 +544,9 @@ async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, 
         biased;
         _ = rx.wait_for(Option::is_some) => {}
         () = preempt.requested() => interrupted = true,
+        () = arrival.requested() => interrupted = true,
         () = tokio::time::sleep(timeout) => {}
-        () = cancel.cancelled() => {}
+        () = cancel.cancelled() => interrupted = true,
     }
     // Read the outcome under the lock: a result that arrived during a timeout is not lost.
     let mut st = agent.lock();
@@ -542,8 +557,7 @@ async fn wait(agent: &Agent, id: &str, timeout: Duration, cancel: &CancelToken, 
     let running = job.info.status == JobStatus::Running;
     let out = if interrupted && running {
         ToolOutput::text(format!(
-            "Wait interrupted: a message from the operator arrived. Job {id} is still running; its result arrives as a \
-             message when it ends."
+            "Wait interrupted by the operator. Job {id} is still running; its result arrives as a message when it ends."
         ))
         .with_details(json!({"jobId": id, "status": JobStatus::Running.as_str()}))
     } else {

@@ -1113,27 +1113,33 @@ fn a_refused_model_cannot_spawn_a_subagent_and_the_screen_says_which_models_can(
 #[cfg(unix)]
 #[test]
 fn a_capable_model_spawns_exactly_one_child_run() {
-    // The mock answers in arrival order, so the tool call's `then_text` goes to the request that comes next: the
-    // child's own first turn. The scripted text after it is the parent's answer to the tool result.
-    let h = Harness::new(vec![
-        Reply::ToolUse {
-            id: "toolu_sub_1".into(),
-            name: "use_tool".into(),
-            input: json!({"name": "subagent", "arguments": {
-                "task": "say hi", "thinking": "off", "model": format!("anthropic/{MODEL}")}}),
-            then_text: "child reports in".into(),
-        },
-        Reply::Text("the parent is done".into()),
-    ]);
-    h.refuse_one_model();
+    // The parent asks for the child; its receipt ends its turn; the child's report comes back as a job result, and the
+    // parent answers that. The child's own requests are the ones that do not declare `use_tool` (the parent's do).
+    let h = Harness::new(vec![]);
+    let route = |body: &Value| {
+        // The child's own request carries its task; the parent's carries its prompt (both may offer `use_tool`).
+        let child = user_texts(body).iter().any(|t| t.contains("say hi"));
+        let sent = body.to_string();
+        if child {
+            loop_mock::Reply::Text("child reports in".into())
+        } else if sent.contains("child reports in") {
+            loop_mock::Reply::Text("the parent is done".into())
+        } else if sent.contains("Started run") {
+            loop_mock::Reply::Text("the parent waits for the child".into())
+        } else {
+            loop_mock::Reply::ToolUse {
+                name: "use_tool".into(),
+                input: json!({"name": "subagent", "arguments": {
+                    "task": "say hi", "thinking": "off", "model": format!("anthropic/{MODEL}")}}),
+            }
+        }
+    };
+    let mock = h.route(route);
+    h.refuse_one_model_at(&mock.base_url());
     let mut term = h.spawn(&[]);
     term.wait_for(MODEL);
-    // Two boundaries, declared in order before the prompt: the child process's first request starts a new conversation,
-    // and the parent's answer after the child is the parent's again (not a continuation of the child's conversation).
-    h.mock.new_session();
-    h.mock.new_session();
     term.type_line(DELEGATE);
-    // The parent's answer comes after the tool result, so the run has ended by the time it is on the screen.
+    // The parent's answer comes once the child's report is its job result, so the child has finished.
     term.wait_for("the parent is done");
     // One run, started by the call: its output file holds the child's report.
     let runs = h.runs();
@@ -1141,13 +1147,15 @@ fn a_capable_model_spawns_exactly_one_child_run() {
     let dir = h.agent.join("subagents/runs").join(&runs[0]);
     let output = std::fs::read_to_string(dir.join("output.md")).unwrap_or_else(|e| panic!("{e}\n{}", flat(&term)));
     assert!(output.contains("child reports in"), "{output}");
-    // The child spoke to the mock itself: the call, the child's turn, then the parent's answer.
-    let requests = h.mock.requests();
-    let texts: Vec<Vec<String>> = requests.iter().map(user_texts).collect();
-    assert_eq!(requests.len(), 3, "the child's own request is the second: {texts:?}");
-    assert!(
-        texts[1].iter().any(|t| t.contains("say hi")),
-        "the second request is the child's, on the model the call named: {texts:?}"
+    // The child spoke to the mock itself, on the model the call named: its request carries the task.
+    let requests = mock.requests();
+    let children = requests
+        .iter()
+        .filter(|b| user_texts(b).iter().any(|t| t.contains("say hi")))
+        .count();
+    assert_eq!(
+        children, 1,
+        "the child's own request is the only one that carries its task"
     );
     term.quit();
 }
@@ -1179,9 +1187,12 @@ fn a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild() {
         };
         let sent = body.to_string();
         if declares("use_tool") {
-            // The parent: it asks for a lead, once; then it answers with the lead's report.
+            // The parent: it asks for a lead, once; the lead's report (a job result) is its answer. Its receipt ends its
+            // turn: the job is the only report it waits for.
             if sent.contains("the lead did not start a worker") {
                 loop_mock::Reply::Text("the parent is done".into())
+            } else if sent.contains("Started run") {
+                loop_mock::Reply::Text("the parent waits for the lead".into())
             } else {
                 loop_mock::Reply::ToolUse {
                     name: "use_tool".into(),
@@ -1227,12 +1238,23 @@ fn a_lead_in_a_child_run_is_refused_the_same_way_and_starts_no_grandchild() {
             .as_array()
             .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
     };
+    // The parent is in dispatcher mode (it declares `use_tool`, not `subagent`); the lead declares `subagent`.
+    let parent = requests
+        .iter()
+        .find(|r| declares(r, "use_tool"))
+        .expect("the parent's request");
+    let lead = requests
+        .iter()
+        .find(|r| !declares(r, "use_tool"))
+        .expect("the lead's request");
     assert!(
-        !declares(&requests[0], "subagent") && declares(&requests[1], "subagent"),
+        !declares(parent, "subagent") && declares(lead, "subagent"),
         "the parent is the dispatcher-mode one, the lead the eager one"
     );
     assert!(
-        requests[2].to_string().contains(NO_SUBAGENT),
+        requests
+            .iter()
+            .any(|r| !declares(r, "use_tool") && r.to_string().contains(NO_SUBAGENT)),
         "the lead is sent the refusal"
     );
     term.quit();

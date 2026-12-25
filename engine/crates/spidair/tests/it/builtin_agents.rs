@@ -7,7 +7,7 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use support::mock::{Reply, role, turns};
+use support::mock::{Reply, role, turns, user_text};
 use support::{Env, depths, run_outputs, run_tree};
 
 const PARENT: &str = "You are the parent. Delegate with the subagent tool.";
@@ -48,6 +48,10 @@ fn route(body: &Value) -> Reply {
                     {"agent": "developer", "model": "anthropic/claude-sonnet-4-5", "thinking": "off", "task": "worker-two do the second half"}
                 ]}),
             ),
+            // Both reports come back as job results; the parent answers only then.
+            _ if !(user_text(body).contains("ONE-REPORT") && user_text(body).contains("TWO-REPORT")) => {
+                Reply::Text("PARENT-WAITING: the workers are still working".into())
+            }
             _ => Reply::Text("PARENT-FINAL: both halves reported".into()),
         },
         "worker-one" => Reply::Text("ONE-REPORT: the first half is done".into()),

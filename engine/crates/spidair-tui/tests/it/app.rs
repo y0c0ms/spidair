@@ -217,8 +217,11 @@ fn enter_prompts_when_idle_and_steers_while_running() {
     type_text(&mut app, "later", now);
     let alt_enter = press(&mut app, KeyCode::Enter, KeyModifiers::ALT, now);
     assert_eq!(alt_enter, Some(AppCommand::FollowUp("later".into())));
-    // Esc at the prompt only shows the stop hint; the second one within the window stops the run.
-    assert_eq!(press(&mut app, KeyCode::Esc, NONE, now), None);
+    // Esc at the prompt interrupts the running tool and shows the stop hint; the second one within the window stops the run.
+    assert_eq!(
+        press(&mut app, KeyCode::Esc, NONE, now),
+        Some(AppCommand::InterruptTools)
+    );
     assert_eq!(press(&mut app, KeyCode::Esc, NONE, now), Some(AppCommand::Abort));
     app.handle_agent(&AgentEvent::AgentEnd { messages: vec![] }, now);
     assert!(!app.is_running());
