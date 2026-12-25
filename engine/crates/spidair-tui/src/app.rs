@@ -90,7 +90,7 @@ pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
 use self::prompt::Stats;
 use self::side::SideMouse;
-pub use self::term::{set_panic_log, terminal_taken};
+pub use self::term::{GiveBackOnPanic, set_panic_log, terminal_taken};
 use crate::boot::first_frame::FirstFrame;
 use crate::boot::glyph::GlyphTier;
 use crate::boot::welcome_data::{self, WelcomeInfo};

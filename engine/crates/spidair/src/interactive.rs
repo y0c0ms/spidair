@@ -548,8 +548,6 @@ pub(crate) async fn run(
     // The icon mode from `status-line.icons`, read here at startup (the same file as the subagent settings).
     let icons = icon_mode::load(&env, std::env::current_exe().ok().as_deref());
     let prefs_dir = config.dir().path().to_path_buf();
-    // A UI-thread panic writes its location and backtrace here, after the terminal is restored.
-    spidair_tui::app::set_panic_log(config.dir().path().join("spidair.log"));
     // A stop request (SIGTERM or SIGHUP) ends the UI as Ctrl+C does, so the terminal is restored; the exit code is the
     // request's (see `signals`).
     let stop_code = Arc::new(AtomicU8::new(0));

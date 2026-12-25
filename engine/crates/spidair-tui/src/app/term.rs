@@ -2,9 +2,8 @@
 
 use std::env;
 use std::io::{self, Stdout, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -22,22 +21,17 @@ use ratatui::layout::Rect;
 use super::{App, Handover};
 use scroll::ScrollBackend;
 
+mod panic;
 mod scroll;
 
-/// The terminal is in app mode; the panic hook restores it only then.
+pub use self::panic::{GiveBackOnPanic, set_panic_log};
+
+/// The terminal is in app mode; [`restore`] does something only then.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Keyboard enhancement flags were pushed and must be popped.
 static ENHANCED: AtomicBool = AtomicBool::new(false);
 /// The window title was pushed on the terminal's title stack and must be popped.
 static TITLED: AtomicBool = AtomicBool::new(false);
-static HOOK: Once = Once::new();
-/// Where a panic's report also goes (`spidair.log`), set by the host before the UI starts.
-static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
-
-/// Sets the file a UI-thread panic appends its report to (see [`report_panic`]). The first call wins.
-pub fn set_panic_log(path: PathBuf) {
-    PANIC_LOG.set(path).ok();
-}
 
 /// Whether the app or the start's loading screen has the terminal now: a line printed then would land in its picture.
 pub fn terminal_taken() -> bool {
@@ -98,9 +92,7 @@ impl Term {
     /// [`Term::enter`] without the question to the terminal: for a first picture that waits for nothing. [`Term::ask_keyboard`]
     /// comes after it.
     pub(super) fn enter_unasked() -> io::Result<Self> {
-        HOOK.call_once(|| {
-            std::panic::set_hook(Box::new(report_panic));
-        });
+        panic::hook();
         terminal::enable_raw_mode()?;
         ACTIVE.store(true, Ordering::SeqCst);
         let (cols, rows) = terminal::size()?;
@@ -189,6 +181,7 @@ pub(super) fn write_escapes(bytes: &[u8]) -> io::Result<()> {
 impl<W: Write> Drop for Term<W> {
     fn drop(&mut self) {
         restore();
+        panic::say();
     }
 }
 
@@ -275,39 +268,6 @@ fn restore() {
     terminal::disable_raw_mode().ok();
 }
 
-/// The UI's panic hook: the terminal goes back to the normal screen, then the report goes to stderr and the panic log.
-fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
-    restore();
-    let report = panic_report(info);
-    // Not `eprintln!`: it panics when the terminal is gone, and a panic in here is an abort.
-    writeln!(io::stderr(), "{report}").ok();
-    if let Some(path) = PANIC_LOG.get() {
-        append_report(path, &report);
-    }
-}
-
-/// The report of a panic: the thread, the location, the message and a backtrace (forced, so the log has it without
-/// `RUST_BACKTRACE`). Written after the terminal is restored, so it reaches the normal screen.
-fn panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
-    let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
-    let location = info
-        .location()
-        .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
-    let message = info
-        .payload()
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| info.payload().downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-string panic payload".to_owned());
-    let backtrace = std::backtrace::Backtrace::force_capture();
-    format!("spidair: panic in thread '{thread}' at {location}: {message}\n{backtrace}")
-}
-
-/// Appends a panic report to `path`; a log that cannot be written is skipped (the report is on stderr).
-fn append_report(path: &Path, report: &str) {
-    spidair_types::append_log_line(path, report).ok();
-}
-
 /// The sequences that give the terminal back, in the order they must run: the keyboard flags, paste reporting, mouse
 /// reporting, the alternate screen, the cursor, then the window title. Raw mode is left to the caller: disabling it
 /// needs the terminal, which a test's buffer is not. Every step is best effort: a failing one must not keep the
@@ -335,19 +295,6 @@ mod gone_tests;
     reason = "the test screen is a small VT parser; its loops and matches nest"
 )]
 mod tests {
-    #[test]
-    fn a_panic_report_is_appended_to_the_log_after_earlier_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("spidair.log");
-        std::fs::write(&log, "spidair: earlier line\n").unwrap();
-        append_report(&log, "spidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom");
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            text,
-            "spidair: earlier line\nspidair: panic in thread 'spidair-ui' at src/x.rs:1:2: boom\n"
-        );
-    }
-
     use std::fmt::Write as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};

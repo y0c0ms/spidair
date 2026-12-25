@@ -205,6 +205,10 @@ async fn run_mode(
     // by the config load below.
     if let Ok(dir) = config::AgentDir::locate() {
         ext_host::set_spidair_log(dir.path().join("spidair.log"));
+        if interactive::wanted(&args) {
+            // While a picture has the terminal, a panic is reported here only.
+            spidair_tui::app::set_panic_log(dir.path().join("spidair.log"));
+        }
         // The folders no start can do without. One on a network drive that is not connected holds the start here, by its name.
         session_folder::wait_for("the settings folder", dir.path());
     }
@@ -341,6 +345,16 @@ where
     run_with_views(args, extra, user_manifests, no_side_views)
 }
 
+/// [`run_with_args`] with `side_views` adding tabs, as [`run_cli_with_views`] does. Public for the engine's tests.
+#[doc(hidden)]
+pub fn run_with_args_and_views<I, T>(args: I, side_views: SideViewsFn) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_with_views(args, Vec::new(), Vec::new(), side_views)
+}
+
 /// One line of the start's watchdog: to the terminal while neither the loading screen nor the app has it, and to spidair.log. The
 /// terminal is first: the log can be on the drive that does not answer.
 #[expect(
@@ -384,6 +398,8 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    // Its drop runs last: when this thread panics, the terminal is given back although another thread draws on it.
+    let _screen = spidair_tui::app::GiveBackOnPanic;
     let compiled = Compiled {
         extra,
         manifests: user_manifests,

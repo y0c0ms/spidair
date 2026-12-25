@@ -70,6 +70,7 @@ mod operator_replay;
 mod operator_reply_pty;
 mod owed_results_pty;
 mod panel_host;
+mod panic_pty;
 mod paste_file_pty;
 mod plan_hooks_budgets;
 mod plan_mode_e2e;
