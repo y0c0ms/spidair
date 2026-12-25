@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- approvals: an approval setting written as plain text ran every command without asking; it now stops with an error that shows the right form (engine/approval-ask-asks)
 - docs: the review ledger and specs place a finding on the followed branch that has its code; every open high and medium finding was compared with today's code (engine/coverage-two-branches)
 - docs: the review ledger, the specs and the coverage page after the fixes of 25 December (engine/coverage-ledger-2)
 - subagents: an answer or a reply that comes just as a subagent ends its turn is read by it; it was shown as given and lost (engine/answer-while-it-ends)

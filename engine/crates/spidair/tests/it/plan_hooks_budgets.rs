@@ -64,6 +64,17 @@ fn edit_route(body: &Value) -> Reply {
     Reply::Text("The write was refused by plan mode.".into())
 }
 
+/// An approval setting written as plain text was read as "not set", which is yolo: the run ran every call without asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrongly_shaped_approval_setting_stops_the_run_before_any_request() {
+    let env = Env::new(edit_route, &json!({})).await;
+    settings(&env, &json!({"approval": "ask"}));
+    let out = env.spidair_with(&["-p", "edit the readme"], HEADLESS);
+    assert!(!out.success, "{}", out.stdout);
+    assert!(out.stderr.contains("must be an object"), "{}", out.stderr);
+    assert!(env.mock.requests().is_empty(), "nothing was sent to the model");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_mode_refuses_an_edit_and_the_file_stays_untouched() {
     let env = Env::new(edit_route, &json!({})).await;
