@@ -1,0 +1,11 @@
+flowchart LR
+    mic[Microphone] --> vad[Endpointer and early name check]
+    vad --> stt[Whisper, via the model server]
+    stt --> gate{Addressed by name?}
+    gate -- assistant name --> front[Front desk: LFM3-Omni]
+    gate -- specialist name --> spec[Specialist: opencode agent]
+    front --> search[Web search via SearXNG]
+    front --> panes[Terminal panes via herdr]
+    front --> speech[Speech out]
+    spec --> speech
+    spec --> folders[Approved folders only]
