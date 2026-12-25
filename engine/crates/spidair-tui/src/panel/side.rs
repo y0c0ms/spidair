@@ -1072,6 +1072,18 @@ impl SidePanel {
             && self.active().is_some_and(|view| view.grabs_press(ev, layout.body))
     }
 
+    /// The moves and the release of a drag the current view took (see [`SideView::grabs_press`]): they go to the view
+    /// wherever the pointer is, so a thumb or a card follows it out of the body and the release is not lost.
+    pub fn drag_view(&mut self, ev: MouseEvent) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let wheel = self.wheel;
+        if let Some(view) = self.active_mut() {
+            view.on_mouse(ev, layout.body, wheel);
+        }
+    }
+
     /// Whether the operator asked for the column (a tab key, `alt+0`, `alt+\` or a click in it) and has not collapsed it
     /// since. The app draws the column for an asked-for panel even while its view has nothing to show: see
     /// [`SidePanel::set_collapsed`]. Collapsing clears it; the rail's own showing is [`SidePanel::shows_rail`].

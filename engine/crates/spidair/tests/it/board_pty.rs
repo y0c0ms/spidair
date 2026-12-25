@@ -1,6 +1,8 @@
 //! The Board tab as the operator drives it in a real `spidair` in a pty: `alt+8` shows it with the repository's cards in
-//! their rows; a click on a card and then `enter` opens its details, and `esc` closes them; `alt+shift+b` shows the tab at the
-//! full width of the screen. The session's repository holds the change records the Board reads (`docs/engine/changes`).
+//! their rows; a click on a card and then `enter` opens its details, and `esc` closes them; `alt+shift+b` shows the tab at
+//! the full width of the screen. `shift+↓` and a drag of a card to another row move it, and the scrollbar's thumb is
+//! dragged, past the panel's edge too. The session's repository holds the change records the Board reads
+//! (`docs/engine/changes`).
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "test helpers: a failure should fail the test loudly")]
 
@@ -10,7 +12,7 @@ use std::time::Duration;
 
 use spidair_tui::panel::side::ViewIcon;
 
-use crate::interactive_pty::ENTER;
+use crate::interactive_pty::{ENTER, Term};
 use crate::side_focus_pty::{click, divider, ruler, session_at, tab_cell};
 
 /// Writes a change record with a status line, a summary and a title, as the dep-update tool and the records do.
@@ -19,6 +21,24 @@ fn write_card(cwd: &Path, id: &str, status: &str, title: &str, summary: &str) {
     fs::create_dir_all(&dir).unwrap();
     let text = format!("# {title}\n\nstatus: {status}\nsummary: {summary}\n\n## History\n- 2026-12-20 test: created\n");
     fs::write(dir.join(format!("{id}.md")), text).unwrap();
+}
+
+/// The SGR mouse report of the left button at a screen cell (0-based): `0` with `M` is a press, `32` a move with the
+/// button held, and `0` with `m` the release.
+fn mouse(button: u8, last: char, column: u16, row: u16) -> Vec<u8> {
+    format!("\x1b[<{button};{};{}{last}", column + 1, row + 1).into_bytes()
+}
+
+/// Drags the left button from one cell to another: a press, a move and a release.
+fn drag(term: &mut Term, from: (u16, u16), to: (u16, u16)) {
+    term.send(&mouse(0, 'M', from.0, from.1));
+    term.send(&mouse(32, 'M', to.0, to.1));
+    term.send(&mouse(0, 'm', to.0, to.1));
+}
+
+/// The text of a card file of the session's repository.
+fn card_text(cwd: &Path, id: &str) -> String {
+    fs::read_to_string(cwd.join("docs/engine/changes").join(format!("{id}.md"))).unwrap()
 }
 
 /// The column and row of the first cell of `text` on the screen.
@@ -140,5 +160,70 @@ fn the_board_icon_is_a_tab_and_one_click_shows_it() {
         "the Board is the tab's name:\n{}",
         ruler(&screen)
     );
+    term.quit();
+}
+
+#[test]
+fn shift_down_moves_the_selected_card_one_row_and_writes_its_status() {
+    let (h, mut term) = session_at(Some(200));
+    write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
+    term.send(&[0x1b, b'8']);
+    term.wait_for("Alpha card");
+    let (column, row) = at(&term.screen(), "Alpha card");
+    click(&mut term, column, row);
+    term.wait_settled(Duration::from_millis(300));
+    term.send(b"\x1b[1;2B");
+    term.wait_for("Moved to Proposed");
+    let text = card_text(&h.cwd, "2026-12-20-alpha");
+    assert!(text.contains("status: proposed\n"), "{text}");
+    assert!(text.contains("operator (board): Backlog -> Proposed"), "{text}");
+    term.quit();
+}
+
+#[test]
+fn a_card_dragged_to_another_row_moves_there() {
+    let (h, mut term) = session_at(Some(200));
+    write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
+    term.send(&[0x1b, b'8']);
+    term.wait_for("Alpha card");
+    let screen = term.screen();
+    let (column, row) = at(&screen, "Alpha card");
+    let (_, review_row) = at(&screen, "Review");
+    term.send(&mouse(0, 'M', column, row));
+    term.send(&mouse(32, 'M', column, review_row));
+    term.wait_for("Release to move to Review");
+    term.send(&mouse(0, 'm', column, review_row));
+    term.wait_for("Moved to Review");
+    let text = card_text(&h.cwd, "2026-12-20-alpha");
+    assert!(text.contains("status: review\n"), "{text}");
+    term.quit();
+}
+
+#[test]
+fn the_scrollbar_thumb_is_dragged_and_followed_past_the_panel() {
+    let (h, mut term) = session_at(Some(200));
+    for i in 0..12 {
+        let id = format!("2026-12-01-b{i:02}");
+        write_card(&h.cwd, &id, "backlog", &format!("Card {i:02}"), "item");
+    }
+    term.send(&[0x1b, b'8']);
+    term.wait_for("Card 11");
+    term.wait_settled(Duration::from_millis(300));
+    let screen = term.screen();
+    let (column, row) = at(&screen, "█");
+    assert!(
+        !screen.contains("Card 00"),
+        "the oldest card is off screen:\n{}",
+        ruler(&screen)
+    );
+    // To the right edge and a line below the bar: the drag leaves the track and still ends at the row's end.
+    drag(&mut term, (column, row), (199, row + 1));
+    term.wait_for("Card 00");
+    term.wait_settled(Duration::from_millis(300));
+    let end = term.screen();
+    let (thumb, bar) = at(&end, "█");
+    // Back past the panel's left edge, into the transcript: the row is at its start again.
+    drag(&mut term, (thumb, bar), (2, bar - 3));
+    term.wait_for("Card 11");
     term.quit();
 }

@@ -14,7 +14,7 @@ use super::{BoardView, CHANGES_DIR, Cursor, Row, SCAN_EVERY};
 use crate::panel::side::{RenderCtx, SideView};
 use crate::panel::wheel::Wheel;
 use crate::prompt_frame::icons::IconMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, Token};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -211,20 +211,6 @@ fn enter_opens_a_card_and_esc_closes_it_and_the_panel_keeps_the_esc_otherwise() 
 }
 
 #[test]
-fn shifted_arrows_do_nothing_in_p1_and_are_not_typed_into_the_prompt() {
-    let dir = repo(&[
-        ("2026-12-20-a.md", card("backlog", "a")),
-        ("2026-12-19-b.md", card("review", "b")),
-    ]);
-    let mut board = shown(dir.path(), Instant::now());
-    let before = board.cursor();
-    assert!(board.on_key(shift(KeyCode::Down)));
-    assert!(board.on_key(shift(KeyCode::Right)));
-    assert_eq!(board.cursor(), before, "the moves and the reorder are P2's");
-    assert_eq!(titles(&board, Row::Backlog), ["2026-12-20-a"]);
-}
-
-#[test]
 fn needs_you_is_the_needs_you_cards_only_and_the_full_width_asks_for_the_whole_panel() {
     let dir = repo(&[
         ("2026-12-20-n.md", card("needs-you", "n")),
@@ -261,10 +247,18 @@ fn a_click_selects_a_card_and_a_second_click_opens_it() {
         row: 4 + 1,
         modifiers: KeyModifiers::NONE,
     };
-    assert!(board.on_mouse(click, Rect::new(0, 0, 100, 12), Wheel::default()));
+    let up = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        ..click
+    };
+    for event in [click, up] {
+        assert!(board.on_mouse(event, Rect::new(0, 0, 100, 12), Wheel::default()));
+    }
     assert_eq!(board.cursor(), Cursor { row: 1, index: 1 });
     assert!(board.open_card().is_none());
-    assert!(board.on_mouse(click, Rect::new(0, 0, 100, 12), Wheel::default()));
+    for event in [click, up] {
+        assert!(board.on_mouse(event, Rect::new(0, 0, 100, 12), Wheel::default()));
+    }
     assert_eq!(board.open_card().map(|c| c.id.as_str()), Some("2026-12-19-b"));
 }
 
@@ -274,7 +268,7 @@ fn the_selected_card_is_a_fill_with_half_blocks_and_the_ascii_tier_uses_reverse_
     let mut board = shown(dir.path(), Instant::now());
     board.on_key(key(KeyCode::Down));
     let theme = Theme::default();
-    let area = Rect::new(0, 0, 60, 8);
+    let area = Rect::new(0, 0, 60, 9);
     let mut buf = Buffer::empty(area);
     let cx = RenderCtx {
         theme: &theme,
@@ -308,7 +302,7 @@ fn a_card_shows_its_title_and_the_board_marks_an_empty_board_quietly() {
     let dir = repo(&[("2026-12-20-dep-shlex.md", card("backlog", "shlex failed at budget"))]);
     let mut board = shown(dir.path(), Instant::now());
     board.on_key(key(KeyCode::Down));
-    let area = Rect::new(0, 0, 80, 8);
+    let area = Rect::new(0, 0, 80, 9);
     let mut buf = Buffer::empty(area);
     let theme = Theme::default();
     board.render(
@@ -337,25 +331,24 @@ fn a_board_outside_a_repository_has_no_cards_and_no_error() {
 }
 
 #[test]
-fn p1_writes_no_card_file_and_no_key_approves_a_card() {
+fn selecting_and_opening_cards_writes_no_card_file() {
     let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
     let file = dir.path().join(CHANGES_DIR).join("2026-12-20-a.md");
     let before = fs::read_to_string(&file).expect("the card");
     let mut board = shown(dir.path(), Instant::now());
-    board.on_key(key(KeyCode::Down));
-    board.on_key(key(KeyCode::Enter));
-    board.on_key(key(KeyCode::Enter));
-    board.on_key(key(KeyCode::Esc));
-    board.on_key(shift(KeyCode::Down));
-    board.on_key(shift(KeyCode::Right));
-    assert_eq!(
-        fs::read_to_string(&file).expect("the card"),
-        before,
-        "the Board's keys write no card"
-    );
+    for code in [
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Right,
+        KeyCode::Left,
+    ] {
+        board.on_key(key(code));
+    }
+    assert_eq!(fs::read_to_string(&file).expect("the card"), before);
 }
 
-/// Draws the Board at 100x13 (three cards a row, the last line for the scrollbar) and returns its lines.
+/// Draws the Board at 100x13 (three cards a row, the scrollbar above the status line) and returns its lines.
 fn lines(board: &mut BoardView) -> Vec<String> {
     let area = Rect::new(0, 0, 100, 13);
     let mut buf = Buffer::empty(area);
@@ -428,16 +421,551 @@ fn a_row_that_does_not_fit_has_a_scrollbar_at_the_bottom_and_a_click_on_it_jumps
     let mut board = shown(dir.path(), Instant::now());
     board.on_key(key(KeyCode::Down));
     let first = lines(&mut board);
-    assert!(first[12].starts_with("Backlog"), "{}", first[12]);
-    assert!(first[12].contains('━'), "{}", first[12]);
+    assert!(first[11].starts_with("Backlog"), "{}", first[11]);
+    assert!(first[11].contains('█'), "{}", first[11]);
     mouse(
         &mut board,
         MouseEventKind::Down(MouseButton::Left),
         99,
-        12,
+        11,
         KeyModifiers::NONE,
     );
     let end = lines(&mut board);
-    assert!(end[12].ends_with('━'), "{}", end[12]);
+    assert!(end[11].ends_with('█'), "{}", end[11]);
     assert_ne!(first[6], end[6]);
+}
+
+/// Draws the Board at `width` x `height` and returns its lines.
+fn draw_at(board: &mut BoardView, width: u16, height: u16) -> Vec<String> {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let theme = Theme::default();
+    let cx = RenderCtx {
+        theme: &theme,
+        low_motion: true,
+        now: Instant::now(),
+        icons: IconMode::Unicode,
+    };
+    board.render(area, &mut buf, &cx);
+    (0..height)
+        .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect()
+}
+
+/// A left button event at a cell; a press, a move or the release.
+fn button(board: &mut BoardView, kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) {
+    mouse(board, kind(MouseButton::Left), column, row, KeyModifiers::NONE);
+}
+
+fn text(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(CHANGES_DIR).join(name)).expect("the card")
+}
+
+#[test]
+fn shift_down_and_up_move_the_card_to_the_next_row_with_a_history_line() {
+    let dir = repo(&[(
+        "2026-12-20-a.md",
+        format!("{}rank: 4\n\n## History\n- created\n", card("backlog", "a")),
+    )]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    assert!(board.on_key(shift(KeyCode::Down)));
+    let moved = text(dir.path(), "2026-12-20-a.md");
+    assert!(moved.contains("status: proposed\n"), "{moved}");
+    assert!(
+        !moved.contains("rank:"),
+        "a rank is a place in the row it left: {moved}"
+    );
+    assert!(moved.contains("- created\n- 20"), "{moved}");
+    assert!(moved.contains("UTC operator (board): Backlog -> Proposed\n"), "{moved}");
+    assert_eq!(
+        board.cursor(),
+        Cursor { row: 2, index: 0 },
+        "the cursor follows the card"
+    );
+    assert_eq!(board.notice(), Some("Moved to Proposed: A card"));
+    assert!(board.on_key(shift(KeyCode::Up)));
+    assert_eq!(titles(&board, Row::Backlog), ["2026-12-20-a"]);
+    // Past the first and the last row there is nowhere to go.
+    board.on_key(shift(KeyCode::Up));
+    board.on_key(shift(KeyCode::Up));
+    assert_eq!(titles(&board, Row::NeedsYou), ["2026-12-20-a"]);
+    for _ in 0..9 {
+        board.on_key(shift(KeyCode::Down));
+    }
+    assert_eq!(titles(&board, Row::Done), ["2026-12-20-a"]);
+}
+
+#[test]
+fn shift_left_and_right_reorder_the_card_by_rewriting_rank_lines() {
+    let dir = repo(&[
+        ("2026-12-20-a.md", card("backlog", "a")),
+        ("2026-12-19-b.md", card("backlog", "b")),
+        ("2026-12-18-c.md", card("backlog", "c")),
+    ]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    board.on_key(shift(KeyCode::Right));
+    assert_eq!(
+        titles(&board, Row::Backlog),
+        ["2026-12-19-b", "2026-12-20-a", "2026-12-18-c"]
+    );
+    assert_eq!(board.cursor(), Cursor { row: 1, index: 1 });
+    assert!(text(dir.path(), "2026-12-19-b.md").contains("rank: 10\n"));
+    assert!(text(dir.path(), "2026-12-20-a.md").contains("rank: 20\n"));
+    assert_eq!(
+        text(dir.path(), "2026-12-18-c.md"),
+        card("backlog", "c"),
+        "a card after the swap is not written"
+    );
+    board.on_key(shift(KeyCode::Left));
+    assert_eq!(
+        titles(&board, Row::Backlog),
+        ["2026-12-20-a", "2026-12-19-b", "2026-12-18-c"]
+    );
+    board.on_key(shift(KeyCode::Left));
+    assert_eq!(board.cursor().index, 0, "the first card goes no further back");
+}
+
+#[test]
+fn a_move_over_a_card_changed_on_disk_is_refused_and_says_so() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    let changed = card("backlog", "edited elsewhere");
+    fs::write(dir.path().join(CHANGES_DIR).join("2026-12-20-a.md"), &changed).expect("write");
+    board.on_key(shift(KeyCode::Down));
+    assert_eq!(text(dir.path(), "2026-12-20-a.md"), changed, "not written");
+    assert_eq!(board.notice(), Some("Not written, the file changed on disk: A card"));
+    assert_eq!(board.cards()[0].summary, "edited elsewhere", "read again");
+    board.on_key(shift(KeyCode::Down));
+    assert!(text(dir.path(), "2026-12-20-a.md").contains("status: proposed"));
+}
+
+#[test]
+fn a_card_dragged_to_another_row_moves_on_the_release_and_the_row_is_lit_until_then() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    draw_at(&mut board, 100, 30);
+    // The card is on Backlog, the second band (lines 4 to 7); Approved is the fourth (12 to 15).
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 30, 13);
+    let lines = draw_at(&mut board, 100, 30);
+    assert!(lines[13].contains("Move here"), "{}", lines[13]);
+    assert_eq!(lines[29].trim_end(), "Release to move to Approved · esc cancels");
+    assert_eq!(text(dir.path(), "2026-12-20-a.md"), card("backlog", "a"), "not yet");
+    button(&mut board, MouseEventKind::Up, 30, 13);
+    assert!(text(dir.path(), "2026-12-20-a.md").contains("status: approved\n"));
+    assert!(board.open_card().is_none(), "a drag opens nothing");
+    let lines = draw_at(&mut board, 100, 30);
+    assert_eq!(lines[29].trim_end(), "Moved to Approved: A card");
+}
+
+#[test]
+fn a_release_outside_every_row_an_esc_or_a_lost_release_moves_nothing() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    draw_at(&mut board, 100, 30);
+    // Released on the status line, below the rows.
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 20, 29);
+    assert_eq!(draw_at(&mut board, 100, 30)[29].trim_end(), "Release here to cancel");
+    button(&mut board, MouseEventKind::Up, 20, 29);
+    // Esc during the drag is the Board's: it ends the drag, and the release after it does nothing.
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 20, 13);
+    assert!(board.takes_esc());
+    assert!(board.on_key(key(KeyCode::Esc)));
+    assert!(!board.takes_esc());
+    // A lost release (F30): a key ends the drag, and a later release drops nothing.
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 20, 13);
+    board.on_key(key(KeyCode::Right));
+    let up = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 20,
+        row: 13,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!board.on_mouse(up, Rect::new(0, 0, 100, 30), Wheel::default()));
+    // Losing the panel's focus ends it too.
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 20, 13);
+    board.lost_focus();
+    assert!(!board.on_mouse(up, Rect::new(0, 0, 100, 30), Wheel::default()));
+    assert_eq!(text(dir.path(), "2026-12-20-a.md"), card("backlog", "a"));
+}
+
+#[test]
+fn the_scrollbar_thumb_drags_the_row_and_follows_the_pointer() {
+    let dir = wide_rows();
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    let first = draw_at(&mut board, 100, 13);
+    let cells = |line: &str| {
+        (
+            line.chars().position(|c| c == '█').expect("a thumb"),
+            line.chars().filter(|c| *c == '█').count(),
+        )
+    };
+    // 87 cells of track after the names, three of ten cards on screen: a thumb of 26 cells.
+    assert_eq!(cells(&first[11]), (13, 26));
+    // Pressed on its sixth cell: it does not jump.
+    button(&mut board, MouseEventKind::Down, 18, 11);
+    assert_eq!(cells(&draw_at(&mut board, 100, 13)[11]), (13, 26));
+    // Moved by a little: the thumb follows the pointer cell by cell, the cards by whole cards.
+    button(&mut board, MouseEventKind::Drag, 21, 11);
+    let nudged = draw_at(&mut board, 100, 13);
+    assert_eq!(cells(&nudged[11]), (16, 26));
+    assert_eq!(nudged[6], first[6], "less than half a card: the row stays");
+    // Far past the track and off the bar's line: the end.
+    button(&mut board, MouseEventKind::Drag, 99, 2);
+    let end = draw_at(&mut board, 100, 13);
+    assert_eq!(cells(&end[11]), (74, 26));
+    assert!(end[6].starts_with("‹ 10 "), "the last cards: {}", end[6]);
+    button(&mut board, MouseEventKind::Drag, 0, 11);
+    assert_eq!(draw_at(&mut board, 100, 13)[6], first[6]);
+    button(&mut board, MouseEventKind::Up, 0, 11);
+    let after = MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 99,
+        row: 11,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!board.on_mouse(after, Rect::new(0, 0, 100, 13), Wheel::default()));
+    assert_eq!(
+        draw_at(&mut board, 100, 13)[6],
+        first[6],
+        "released: the thumb is let go"
+    );
+}
+
+#[test]
+fn the_wheel_over_the_scrollbar_scrolls_its_row_sideways() {
+    let dir = wide_rows();
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    let first = draw_at(&mut board, 100, 13);
+    // On the row's name beside the track, with a plain vertical wheel (a Konsole sends no other).
+    mouse(&mut board, MouseEventKind::ScrollDown, 2, 11, KeyModifiers::NONE);
+    let after = draw_at(&mut board, 100, 13);
+    assert_ne!(after[6], first[6]);
+    assert_eq!(after[2], first[2], "the rows did not scroll up or down");
+    mouse(&mut board, MouseEventKind::ScrollUp, 50, 11, KeyModifiers::NONE);
+    assert_eq!(draw_at(&mut board, 100, 13)[6], first[6]);
+}
+
+#[test]
+fn a_row_with_cards_off_screen_has_a_scrollbar_though_another_row_is_active() {
+    let dir = wide_rows();
+    let mut board = shown(dir.path(), Instant::now());
+    // The cursor is on Needs you, which fits: the bar is Backlog's, the row that does not.
+    let lines = draw_at(&mut board, 100, 13);
+    assert!(lines[11].starts_with("Backlog"), "{}", lines[11]);
+}
+
+/// Draws the Board and returns the buffer, for its styles.
+fn buffer(board: &mut BoardView, width: u16, height: u16) -> Buffer {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let theme = Theme::default();
+    let cx = RenderCtx {
+        theme: &theme,
+        low_motion: true,
+        now: Instant::now(),
+        icons: IconMode::Unicode,
+    };
+    board.render(area, &mut buf, &cx);
+    buf
+}
+
+/// The cells `from..to` of a line.
+fn span(line: &str, from: usize, to: usize) -> String {
+    line.chars().skip(from).take(to - from).collect()
+}
+
+/// The first cell and the length of the thumb on a line.
+fn thumb_on(line: &str) -> (usize, usize) {
+    (
+        line.chars().position(|c| c == '█').expect("a thumb"),
+        line.chars().filter(|c| *c == '█').count(),
+    )
+}
+
+fn event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+/// Ten backlog cards, the cursor on the first: the bar is Backlog's (lines: status 12, bar 11, track 13..100).
+fn on_backlog() -> (tempfile::TempDir, BoardView) {
+    let dir = wide_rows();
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    draw_at(&mut board, 100, 13);
+    (dir, board)
+}
+
+#[test]
+fn a_press_on_the_track_brings_the_thumbs_middle_there_and_one_on_the_thumb_does_not_move_it() {
+    let (_dir, mut board) = on_backlog();
+    // The thumb is cells 13..39: the cell after it is track, and the thumb's middle (13 cells in) comes to it.
+    button(&mut board, MouseEventKind::Down, 39, 11);
+    assert_eq!(thumb_on(&draw_at(&mut board, 100, 13)[11]), (26, 26));
+    button(&mut board, MouseEventKind::Up, 39, 11);
+    let (_dir, mut board) = on_backlog();
+    button(&mut board, MouseEventKind::Down, 63, 11);
+    assert_eq!(thumb_on(&draw_at(&mut board, 100, 13)[11]), (50, 26));
+    button(&mut board, MouseEventKind::Up, 63, 11);
+    // Released, the thumb is where its cards are: the fourth of seven places.
+    assert_eq!(thumb_on(&draw_at(&mut board, 100, 13)[11]), (47, 26));
+    // Pressed on its third cell, away from the track's start, it stays where it is.
+    button(&mut board, MouseEventKind::Down, 49, 11);
+    assert_eq!(thumb_on(&draw_at(&mut board, 100, 13)[11]), (47, 26));
+}
+
+#[test]
+fn a_thumb_snaps_to_the_nearest_card_and_reaches_the_end_of_the_track() {
+    let (_dir, mut board) = on_backlog();
+    let first = draw_at(&mut board, 100, 13)[6].clone();
+    // Seven places over 61 cells: five cells are past the middle of the first step, four are not.
+    button(&mut board, MouseEventKind::Down, 18, 11);
+    button(&mut board, MouseEventKind::Drag, 22, 11);
+    assert_eq!(draw_at(&mut board, 100, 13)[6], first);
+    button(&mut board, MouseEventKind::Drag, 23, 11);
+    let one = draw_at(&mut board, 100, 13)[6].clone();
+    assert!(one.starts_with("‹ 10 ›"), "{one}");
+    assert!(one.contains("item 8"), "the second card is first: {one}");
+    button(&mut board, MouseEventKind::Up, 23, 11);
+    assert_eq!(
+        thumb_on(&draw_at(&mut board, 100, 13)[11]),
+        (21, 26),
+        "one place of seven"
+    );
+    button(&mut board, MouseEventKind::Down, 22, 11);
+    button(&mut board, MouseEventKind::Drag, 99, 11);
+    button(&mut board, MouseEventKind::Up, 99, 11);
+    assert_eq!(thumb_on(&draw_at(&mut board, 100, 13)[11]), (74, 26), "against the end");
+}
+
+#[test]
+fn the_wheel_scrolls_the_rows_down_and_on() {
+    let (_dir, mut board) = on_backlog();
+    let top = |board: &mut BoardView| draw_at(board, 100, 13)[1].clone();
+    mouse(&mut board, MouseEventKind::ScrollDown, 20, 2, KeyModifiers::NONE);
+    assert!(top(&mut board).starts_with("Backlog"), "one row down");
+    mouse(&mut board, MouseEventKind::ScrollDown, 20, 2, KeyModifiers::NONE);
+    assert!(top(&mut board).starts_with("Proposed"), "and one more");
+}
+
+#[test]
+fn the_status_line_is_no_part_of_the_scrollbar() {
+    let (_dir, mut board) = on_backlog();
+    let press = event(MouseEventKind::Down(MouseButton::Left), 30, 12);
+    assert!(!board.grabs_press(press, Rect::new(0, 0, 100, 13)));
+    // A wheel there scrolls the rows, not the bar's row.
+    mouse(&mut board, MouseEventKind::ScrollDown, 30, 12, KeyModifiers::NONE);
+    assert!(draw_at(&mut board, 100, 13)[1].starts_with("Backlog"));
+}
+
+#[test]
+fn a_press_is_held_only_on_a_card_or_the_scrollbar() {
+    let (_dir, board) = on_backlog();
+    let body = Rect::new(0, 0, 100, 13);
+    let left = MouseEventKind::Down(MouseButton::Left);
+    assert!(board.grabs_press(event(left, 20, 5), body), "a card");
+    assert!(board.grabs_press(event(left, 30, 11), body), "the track");
+    assert!(!board.grabs_press(event(left, 3, 5), body), "a row's name");
+    assert!(!board.grabs_press(event(left, 95, 5), body), "no card there");
+    assert!(!board.grabs_press(event(MouseEventKind::Down(MouseButton::Right), 20, 5), body));
+    assert!(!board.grabs_press(event(MouseEventKind::ScrollDown, 20, 5), body));
+}
+
+#[test]
+fn a_card_only_pressed_is_not_a_drag_yet() {
+    let dir = repo(&[
+        ("2026-12-20-a.md", card("backlog", "a")),
+        ("2026-12-19-b.md", card("backlog", "b")),
+    ]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    draw_at(&mut board, 100, 30);
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    let lines = draw_at(&mut board, 100, 30);
+    assert!(lines[29].starts_with("Drag a card"), "{}", lines[29]);
+    // The pressed card keeps its fill, and the other one has its outline.
+    assert_eq!(span(&lines[4], 13, 14), "▗", "{}", lines[4]);
+    assert_eq!(span(&lines[4], 38, 39), "┌", "{}", lines[4]);
+    assert!(!board.takes_esc());
+    // Off the card but on its own row: a drag, with nowhere to go yet.
+    button(&mut board, MouseEventKind::Drag, 70, 5);
+    let lines = draw_at(&mut board, 100, 30);
+    assert_eq!(lines[29].trim_end(), "Drop on another row · esc cancels");
+    assert!(!lines.iter().any(|l| l.contains("Move here")));
+    assert_eq!(
+        span(&lines[4], 13, 14),
+        "┌",
+        "the card held away is drawn faint: {}",
+        lines[4]
+    );
+}
+
+#[test]
+fn a_selected_card_dragged_away_and_back_is_not_opened() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    draw_at(&mut board, 100, 30);
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Drag, 20, 13);
+    button(&mut board, MouseEventKind::Drag, 20, 5);
+    button(&mut board, MouseEventKind::Up, 20, 5);
+    assert!(board.open_card().is_none());
+}
+
+#[test]
+fn a_release_elsewhere_moves_the_card_even_with_no_move_reported() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    draw_at(&mut board, 100, 30);
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    button(&mut board, MouseEventKind::Up, 20, 13);
+    assert!(text(dir.path(), "2026-12-20-a.md").contains("status: approved\n"));
+}
+
+#[test]
+fn rows_that_scroll_under_a_held_card_carry_it() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    board.on_key(key(KeyCode::Down));
+    draw_at(&mut board, 100, 13);
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    mouse(&mut board, MouseEventKind::ScrollDown, 20, 5, KeyModifiers::NONE);
+    let lines = draw_at(&mut board, 100, 13);
+    assert!(lines[5].starts_with("Proposed"), "{}", lines[5]);
+    assert_eq!(lines[12].trim_end(), "Release to move to Proposed · esc cancels");
+    button(&mut board, MouseEventKind::Up, 20, 5);
+    assert!(text(dir.path(), "2026-12-20-a.md").contains("status: proposed\n"));
+}
+
+#[test]
+fn the_box_where_a_card_lands_follows_the_rows_cards_and_only_where_there_is_room() {
+    let dir = repo(&[
+        ("2026-12-20-a.md", card("backlog", "a")),
+        ("2026-12-19-p.md", card("proposed", "p")),
+        ("2026-12-18-r1.md", card("review", "r")),
+        ("2026-12-17-r2.md", card("review", "r")),
+        ("2026-12-16-r3.md", card("review", "r")),
+    ]);
+    let mut board = shown(dir.path(), Instant::now());
+    draw_at(&mut board, 100, 30);
+    button(&mut board, MouseEventKind::Down, 20, 5);
+    // Proposed has one card: the box is after it. Lines 8 to 11.
+    button(&mut board, MouseEventKind::Drag, 3, 9);
+    let lines = draw_at(&mut board, 100, 30);
+    let rule = "╌".repeat(22);
+    assert_eq!(span(&lines[8], 38, 62), format!("┌{rule}┐"), "{}", lines[8]);
+    assert_eq!(span(&lines[9], 38, 62), "╎      Move here       ╎", "{}", lines[9]);
+    assert_eq!(span(&lines[11], 38, 62), format!("└{rule}┘"), "{}", lines[11]);
+    assert_eq!(lines.iter().filter(|l| l.contains("Move here")).count(), 1);
+    // Approved has none: the box is at the first place.
+    button(&mut board, MouseEventKind::Drag, 3, 13);
+    let lines = draw_at(&mut board, 100, 30);
+    assert_eq!(span(&lines[13], 13, 37), "╎      Move here       ╎", "{}", lines[13]);
+    // Review is full: its name is lit, and no box.
+    button(&mut board, MouseEventKind::Drag, 3, 21);
+    let lines = draw_at(&mut board, 100, 30);
+    assert!(!lines.iter().any(|l| l.contains("Move here")), "{}", lines[21]);
+    let buf = buffer(&mut board, 100, 30);
+    let lit = |y: u16| buf[(0, y)].modifier.contains(ratatui::style::Modifier::REVERSED);
+    assert!(lit(21), "Review's name");
+    assert!(!lit(17) && !lit(25), "no other row's");
+}
+
+#[test]
+fn the_rows_names_and_counts_say_where_cards_are_off_screen_and_where_the_cursor_is() {
+    let (_dir, mut board) = on_backlog();
+    let lines = draw_at(&mut board, 100, 13);
+    assert!(lines[1].starts_with("Needs you"), "{}", lines[1]);
+    assert_eq!(span(&lines[2], 0, 12).trim_end(), "1");
+    assert!(lines[5].starts_with("Backlog"), "{}", lines[5]);
+    assert_eq!(span(&lines[6], 0, 12).trim_end(), "10 ›");
+    for _ in 0..9 {
+        board.on_key(key(KeyCode::Right));
+    }
+    assert_eq!(span(&draw_at(&mut board, 100, 13)[6], 0, 12).trim_end(), "‹ 10");
+    let buf = buffer(&mut board, 100, 13);
+    let colour = |token| Theme::default().fg(token).fg.expect("a colour");
+    assert_eq!(
+        buf[(0, 5)].fg,
+        colour(Token::Accent),
+        "the cursor's row has its own colour"
+    );
+    assert_eq!(buf[(0, 1)].fg, colour(Token::Text));
+}
+
+#[test]
+fn the_last_line_is_for_the_hint_only_when_there_are_cards_and_room() {
+    let dir = repo(&[("2026-12-20-a.md", card("needs-you", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    let hint = |lines: &[String]| lines.iter().any(|l| l.contains("Drag a card"));
+    assert!(!hint(&draw_at(&mut board, 100, 5)), "a card and no line to spare");
+    let six = draw_at(&mut board, 100, 6);
+    assert!(six[5].starts_with("Drag a card"), "{}", six[5]);
+    // Eight lines: one band and the hint, not two bands.
+    let eight = draw_at(&mut board, 100, 8);
+    assert!(eight[7].starts_with("Drag a card"), "{}", eight[7]);
+    assert!(!eight.iter().any(|l| l.starts_with("Backlog")), "{eight:?}");
+}
+
+#[test]
+fn an_empty_board_says_why_under_its_rows_when_there_is_a_line_for_it() {
+    let dir = repo(&[]);
+    let mut board = shown(dir.path(), Instant::now());
+    let ten = draw_at(&mut board, 100, 10);
+    assert!(ten[9].starts_with("No cards here."), "{ten:?}");
+    assert!(!ten.iter().any(|l| l.contains("Drag a card")));
+    let nine = draw_at(&mut board, 100, 9);
+    assert!(!nine.iter().any(|l| l.contains("No cards here.")), "{nine:?}");
+}
+
+#[test]
+fn a_row_that_just_fits_has_no_scrollbar_of_its_own() {
+    let mut files: Vec<(String, String)> = (0..4)
+        .map(|i| (format!("2026-12-01-b{i}.md"), card("backlog", "b")))
+        .collect();
+    files.extend((0..3).map(|i| (format!("2026-12-01-n{i}.md"), card("needs-you", "n"))));
+    let refs: Vec<(&str, String)> = files.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+    let dir = repo(&refs);
+    let mut board = shown(dir.path(), Instant::now());
+    // The cursor's row holds the three that fit: the bar is Backlog's.
+    let lines = draw_at(&mut board, 100, 13);
+    assert!(lines[11].starts_with("Backlog"), "{}", lines[11]);
+    // No room for a track beside the names: no bar at all.
+    let narrow = draw_at(&mut board, 13, 13);
+    assert_eq!(narrow[11].trim(), "", "{narrow:?}");
+}
+
+#[test]
+fn shifted_arrows_on_an_empty_row_are_still_the_boards() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let mut board = shown(dir.path(), Instant::now());
+    assert_eq!(board.cursor(), Cursor { row: 0, index: 0 }, "Needs you, empty");
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right] {
+        assert!(board.on_key(shift(code)), "{code:?} is not typed into the prompt");
+    }
+    assert!(
+        !board.on_key(shift(KeyCode::Char('A'))),
+        "a capital letter is the prompt's"
+    );
+}
+
+#[test]
+fn the_key_list_names_the_moves() {
+    let keys: Vec<&str> = BoardView::new().key_help().iter().map(|k| k.key).collect();
+    assert!(keys.contains(&"shift+↑↓") && keys.contains(&"shift+←→"), "{keys:?}");
 }

@@ -7,18 +7,26 @@
 //! shows. Keys:
 //!
 //! - `←` `→` select in the row (and scroll it); `↑` `↓` move to the nearest card of the previous or next row.
+//! - `shift+↑` `shift+↓` move the selected card to the row above or below (its `status:` line and a History line, in one
+//!   write); `shift+←` `shift+→` reorder it in its row (its `rank:` lines).
 //! - `enter` opens the card's details: its title, branch, summary, history and answers. `esc` closes them.
-//! - A click selects a card, and a click on the selected card opens it. The wheel scrolls the rows up and down; a
-//!   horizontal wheel, or Shift with the wheel, scrolls the row under the pointer sideways.
-//! - When a row has more cards than fit, a scrollbar under the rows shows where the active row is; a click on it jumps.
-//! - `shift` with an arrow is P2's move or reorder; in P1 it does nothing.
+//! - A click selects a card, and a click on the selected card opens it. A drag of a card to another row moves it there:
+//!   the card moves on the release, a release outside every row moves nothing, and a key, a new press or a loss of focus
+//!   ends a drag whose release was lost (F30).
+//! - The wheel scrolls the rows up and down. A horizontal wheel, Shift with the wheel, or the wheel over the scrollbar
+//!   scrolls a row sideways. Not every terminal sends the first two: Konsole drops a horizontal wheel and reports
+//!   Shift+wheel as the plain wheel, so the scrollbar is the way that works everywhere.
+//! - When a row has more cards than fit, a scrollbar under the rows shows where the active row is: its thumb is dragged
+//!   (press, move, release), and a press on the track puts the thumb there and drags from it.
+//! - The bottom line says what a drag will do, or what the last move did.
 //!
-//! The view writes nothing. Its cards are read from `docs/engine/changes/` (see [`card`]) only while the tab is shown: a
-//! scan on the first draw, then every [`SCAN_EVERY`]. Hidden, it has no timer and does no work
-//! (`~/works/perf-audit-20261220.md`, R2).
+//! The view writes only a move and a reorder (see [`mod@write`]). Its cards are read from `docs/engine/changes/` (see
+//! [`card`]) only while the tab is shown: a scan on the first draw, then every [`SCAN_EVERY`]. Hidden, it has no timer
+//! and does no work (`~/works/perf-audit-20261220.md`, R2).
 
 mod card;
 mod render;
+mod write;
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -30,6 +38,7 @@ use ratatui::layout::{Position, Rect};
 
 pub use card::{CHANGES_DIR, Card, CardStore, Row};
 use card::{repo_root, unsaved_paths};
+use write::{WriteError, move_card, rank_card, ranks_for};
 
 use super::{Badge, KeyHelp, RenderCtx, SideView, ViewIcon};
 use crate::panel::wheel::Wheel;
@@ -51,6 +60,64 @@ pub struct Cursor {
 struct Hit {
     area: Rect,
     cursor: Cursor,
+}
+
+/// The scrollbar drawn last frame.
+#[derive(Debug, Clone, Copy)]
+struct Bar {
+    /// The whole line the bar is on, its row's name included: the wheel here scrolls that row.
+    line: Rect,
+    /// The track, where the thumb is pressed and dragged.
+    track: Rect,
+    /// The row it scrolls.
+    row: usize,
+    /// The row's largest scroll.
+    max: usize,
+    /// The thumb's first cell in the track and its length.
+    thumb: (u16, u16),
+}
+
+/// What the last move or reorder did.
+#[derive(Debug, Clone)]
+struct Notice {
+    text: String,
+    /// The card was not written.
+    refused: bool,
+}
+
+/// What a held left button is dragging.
+#[derive(Debug, Clone)]
+enum Drag {
+    /// The scrollbar's thumb.
+    Thumb(ThumbDrag),
+    /// A card.
+    Card(CardDrag),
+}
+
+/// The scrollbar's thumb, held.
+#[derive(Debug, Clone, Copy)]
+struct ThumbDrag {
+    /// The pointer's cell within the thumb.
+    grip: u16,
+    /// The thumb's first cell: where the pointer put it, not the card the row snapped to.
+    at: u16,
+}
+
+/// A card, pressed: it is dragged once the pointer leaves it.
+#[derive(Debug, Clone)]
+struct CardDrag {
+    /// The card's id.
+    id: String,
+    /// Its row when pressed.
+    from: usize,
+    /// Where it was drawn when pressed.
+    card: Rect,
+    /// The pointer now.
+    pointer: Position,
+    /// The pointer has left the card: the release drops it.
+    moved: bool,
+    /// The card was selected before the press: a release without a move opens it.
+    open: bool,
 }
 
 /// The Board tab. See the [module docs](self).
@@ -85,8 +152,12 @@ pub struct BoardView {
     bands: Vec<(Rect, usize)>,
     /// The row the scrollbar shows: the last one selected or scrolled.
     active_row: usize,
-    /// The scrollbar of the last frame: its track, its row and the row's largest scroll.
-    bar: Option<(Rect, usize, usize)>,
+    /// The scrollbar of the last frame.
+    bar: Option<Bar>,
+    /// What the held button is dragging.
+    drag: Option<Drag>,
+    /// What the last move did, on the bottom line until the next key, press or wheel.
+    notice: Option<Notice>,
 }
 
 impl Default for BoardView {
@@ -114,6 +185,8 @@ impl BoardView {
             bands: Vec::new(),
             active_row: 0,
             bar: None,
+            drag: None,
+            notice: None,
             full: false,
             shown: false,
             scanned: None,
@@ -130,6 +203,8 @@ impl BoardView {
         self.root = None;
         self.store = CardStore::default();
         self.cards.clear();
+        self.drag = None;
+        self.notice = None;
         self.scanned = None;
         self.opened = None;
         self.clamp_cursor();
@@ -185,6 +260,171 @@ impl BoardView {
     #[must_use]
     pub fn details_open(&self) -> bool {
         self.opened.is_some()
+    }
+
+    /// What the last move said, when it said something.
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|n| n.text.as_str())
+    }
+
+    /// The row a held card would move to, as an index into [`Row::ALL`]: the row under the pointer, when that is not the
+    /// card's own (a card only pressed has the pointer on itself).
+    fn drop_row(&self) -> Option<usize> {
+        match &self.drag {
+            Some(Drag::Card(card)) => self.row_at(card.pointer).filter(|row| *row != card.from),
+            _ => None,
+        }
+    }
+
+    /// The row whose band holds `at`.
+    fn row_at(&self, at: Position) -> Option<usize> {
+        self.bands
+            .iter()
+            .find(|(band, _)| band.contains(at))
+            .map(|(_, row)| *row)
+    }
+
+    /// The card with `id`.
+    fn card(&self, id: &str) -> Option<&Card> {
+        self.cards.iter().find(|c| c.id == id)
+    }
+
+    /// Where card `id` is in the rows.
+    fn position_of(&self, id: &str) -> Option<Cursor> {
+        let row = self.card(id)?.row.index();
+        let index = self
+            .row_items(Row::ALL[row])
+            .into_iter()
+            .position(|i| self.cards[i].id == id)?;
+        Some(Cursor { row, index })
+    }
+
+    /// After a write to card `id`: the cards are read again, the card stays selected where it went, and the notice says
+    /// what happened.
+    fn finish_write(&mut self, id: &str, result: Result<(), WriteError>, done: String) {
+        let title = self.card(id).map_or_else(|| id.to_owned(), |c| c.title.clone());
+        let refused = result.is_err();
+        let text = match result {
+            Ok(()) => done,
+            Err(WriteError::Changed) => format!("Not written, the file changed on disk: {title}"),
+            Err(WriteError::Io(e)) => format!("Not written ({e}): {title}"),
+        };
+        self.notice = Some(Notice { text, refused });
+        // A write of the same length within the clock's tick would keep the file's stamp: read every card again.
+        self.store = CardStore::default();
+        self.scan(Instant::now());
+        if let Some(at) = self.position_of(id) {
+            self.select(at);
+        }
+    }
+
+    /// Moves card `id` to the row `to` (an index into [`Row::ALL`]), in one write with its History line.
+    fn move_to(&mut self, id: &str, to: usize) {
+        let (Some(card), Some(&target)) = (self.card(id), Row::ALL.get(to)) else {
+            return;
+        };
+        if target == card.row {
+            return;
+        }
+        let done = format!("Moved to {}: {}", target.label(), card.title);
+        let result = move_card(&card.path, card.digest, card.row, target);
+        self.finish_write(id, result, done);
+    }
+
+    /// Moves the selected card one place forward or back in its row, by rewriting the row's `rank:` lines.
+    fn reorder(&mut self, forward: bool) {
+        let row = Row::ALL[self.cursor.row];
+        let mut order = self.row_items(row);
+        let at = self.cursor.index;
+        let to = if forward { at + 1 } else { at.wrapping_sub(1) };
+        if at >= order.len() || to >= order.len() {
+            return;
+        }
+        order.swap(at, to);
+        let card = &self.cards[order[to]];
+        let (id, done) = (card.id.clone(), format!("Reordered in {}: {}", row.label(), card.title));
+        let ranks: Vec<Option<u32>> = order.iter().map(|i| self.cards[*i].rank).collect();
+        let result = ranks_for(&ranks, at.max(to)).into_iter().try_for_each(|(k, rank)| {
+            let card = &self.cards[order[k]];
+            rank_card(&card.path, card.digest, rank)
+        });
+        self.finish_write(&id, result, done);
+    }
+
+    /// The left button went down at `at`: on the scrollbar it takes the thumb, on a card it selects it and may drag it.
+    fn press(&mut self, at: Position) -> bool {
+        self.drag = None;
+        self.notice = None;
+        if let Some(bar) = self.bar.filter(|bar| bar.track.contains(at)) {
+            let (start, len) = bar.thumb;
+            let x = at.x - bar.track.x;
+            // On the thumb it keeps the cell pressed; on the track the thumb's middle comes to the pointer.
+            let grip = if x >= start && x < start + len {
+                x - start
+            } else {
+                len / 2
+            };
+            self.drag = Some(Drag::Thumb(ThumbDrag { grip, at: start }));
+            self.drag_to(at);
+            return true;
+        }
+        let Some(hit) = self.hits.iter().find(|h| h.area.contains(at)).copied() else {
+            return false;
+        };
+        let open = self.cursor == hit.cursor && self.opened.is_none();
+        self.select(hit.cursor);
+        if let Some(card) = self.item(hit.cursor).map(|i| &self.cards[i]) {
+            self.drag = Some(Drag::Card(CardDrag {
+                id: card.id.clone(),
+                from: hit.cursor.row,
+                card: hit.area,
+                pointer: at,
+                moved: false,
+                open,
+            }));
+        }
+        true
+    }
+
+    /// The held button moved to `at`: the thumb follows it and its row scrolls, or the card goes with it.
+    fn drag_to(&mut self, at: Position) -> bool {
+        match (&mut self.drag, self.bar) {
+            (Some(Drag::Thumb(thumb)), Some(bar)) => {
+                let span = usize::from(bar.track.width.saturating_sub(bar.thumb.1));
+                let start = usize::from(at.x.saturating_sub(bar.track.x).saturating_sub(thumb.grip)).min(span);
+                thumb.at = u16::try_from(start).unwrap_or(0);
+                self.follow = false;
+                self.scroll[bar.row] = (start * bar.max + span / 2).checked_div(span).unwrap_or(0);
+                true
+            }
+            (Some(Drag::Card(card)), _) => {
+                card.pointer = at;
+                card.moved |= !card.card.contains(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The button went up at `at`: a dragged card moves to the row there; a click on the selected card opens it.
+    fn release(&mut self, at: Position) -> bool {
+        match self.drag.take() {
+            Some(Drag::Card(card)) if card.moved || !card.card.contains(at) => {
+                if let Some(to) = self.row_at(at) {
+                    self.move_to(&card.id, to);
+                }
+                true
+            }
+            Some(Drag::Card(card)) => {
+                if card.open {
+                    self.open_selected();
+                }
+                true
+            }
+            Some(Drag::Thumb(_)) => true,
+            None => false,
+        }
     }
 
     /// The cards are read again, and the tab's state follows them (a card that left a row, a card whose details are
@@ -294,6 +534,35 @@ impl BoardView {
         }
     }
 
+    /// A wheel at `at`: the rows go up and down; a horizontal wheel, Shift with the wheel or the wheel over the scrollbar
+    /// scrolls a row sideways (the scrollbar's, or the one under the pointer, else the cursor's).
+    fn wheel(&mut self, ev: MouseEvent, at: Position, wheel: Wheel) {
+        let forward = matches!(ev.kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollRight);
+        let on_bar = self.bar.filter(|bar| bar.line.contains(at));
+        let sideways = on_bar.is_some()
+            || ev.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(ev.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight);
+        if sideways {
+            let row = on_bar
+                .map(|bar| bar.row)
+                .or_else(|| self.row_at(at))
+                .unwrap_or(self.cursor.row);
+            self.scroll_row(row, forward);
+            return;
+        }
+        self.follow = false;
+        // Rows that scroll under a held card carry it: the release then drops it where the pointer is.
+        if let Some(Drag::Card(card)) = &mut self.drag {
+            card.moved = true;
+        }
+        let rows = usize::from(wheel.rows);
+        self.band_top = if forward {
+            self.band_top + rows
+        } else {
+            self.band_top.saturating_sub(rows)
+        };
+    }
+
     /// Opens the details of the card at the cursor.
     fn open_selected(&mut self) {
         let opened = self
@@ -366,6 +635,12 @@ impl SideView for BoardView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
+        // A key ends a drag that has no release (F30), and the notice of the last move.
+        let dragging = matches!(self.drag.take(), Some(Drag::Card(card)) if card.moved);
+        self.notice = None;
+        if dragging && key.code == KeyCode::Esc {
+            return true;
+        }
         if self.opened.is_some() {
             return match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
@@ -385,8 +660,16 @@ impl SideView for BoardView {
             };
         }
         if key.modifiers.contains(KeyModifiers::SHIFT) {
-            // The moves and the reorder are P2's: a shifted arrow is the Board's, and does nothing yet.
-            return matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+            let id = self.selected().map(|i| self.cards[i].id.clone());
+            match (key.code, id) {
+                (KeyCode::Up, Some(id)) => self.move_to(&id, self.cursor.row.wrapping_sub(1)),
+                (KeyCode::Down, Some(id)) => self.move_to(&id, self.cursor.row + 1),
+                (KeyCode::Left, _) => self.reorder(false),
+                (KeyCode::Right, _) => self.reorder(true),
+                (KeyCode::Up | KeyCode::Down, None) => {}
+                _ => return false,
+            }
+            return true;
         }
         match key.code {
             KeyCode::Left => self.step(false),
@@ -404,60 +687,33 @@ impl SideView for BoardView {
             x: ev.column,
             y: ev.row,
         };
-        // The row under the pointer, else the cursor's: the wheel moves what it points at.
-        let row = self
-            .bands
-            .iter()
-            .find(|(band, _)| band.contains(at))
-            .map_or(self.cursor.row, |(_, row)| *row);
-        let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
-            MouseEventKind::ScrollUp if shift => {
-                self.scroll_row(row, false);
-                true
-            }
-            MouseEventKind::ScrollDown if shift => {
-                self.scroll_row(row, true);
-                true
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((track, bar_row, max)) = self.bar.filter(|(track, ..)| track.contains(at)) {
-                    // A click on the scrollbar puts that part of the row on screen.
-                    let span = usize::from(track.width.saturating_sub(1)).max(1);
-                    self.follow = false;
-                    self.scroll[bar_row] = (usize::from(at.x - track.x) * max + span / 2) / span;
-                    return true;
-                }
-                let Some(hit) = self.hits.iter().find(|h| h.area.contains(at)).copied() else {
-                    return false;
-                };
-                if self.cursor == hit.cursor && self.opened.is_none() {
-                    self.open_selected();
-                } else {
-                    self.select(hit.cursor);
-                }
-                true
-            }
-            MouseEventKind::ScrollUp => {
-                self.follow = false;
-                self.band_top = self.band_top.saturating_sub(usize::from(wheel.rows));
-                true
-            }
-            MouseEventKind::ScrollDown => {
-                self.follow = false;
-                self.band_top += usize::from(wheel.rows);
-                true
-            }
-            MouseEventKind::ScrollLeft => {
-                self.scroll_row(row, false);
-                true
-            }
-            MouseEventKind::ScrollRight => {
-                self.scroll_row(row, true);
+            MouseEventKind::Down(MouseButton::Left) => self.press(at),
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(at),
+            MouseEventKind::Up(MouseButton::Left) => self.release(at),
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                self.notice = None;
+                self.wheel(ev, at, wheel);
                 true
             }
             _ => false,
         }
+    }
+
+    fn grabs_press(&self, ev: MouseEvent, _area: Rect) -> bool {
+        let at = Position {
+            x: ev.column,
+            y: ev.row,
+        };
+        matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && (self.bar.is_some_and(|bar| bar.track.contains(at)) || self.hits.iter().any(|h| h.area.contains(at)))
+    }
+
+    fn lost_focus(&mut self) {
+        self.drag = None;
     }
 
     fn key_help(&self) -> &'static [KeyHelp] {
@@ -474,12 +730,20 @@ impl SideView for BoardView {
                 key: "enter",
                 action: "open",
             },
+            KeyHelp {
+                key: "shift+↑↓",
+                action: "move",
+            },
+            KeyHelp {
+                key: "shift+←→",
+                action: "reorder",
+            },
         ];
         LIST
     }
 
     fn takes_esc(&self) -> bool {
-        self.opened.is_some()
+        self.opened.is_some() || matches!(&self.drag, Some(Drag::Card(card)) if card.moved)
     }
 
     fn tick_shown(&mut self, now: Instant, shown: bool) -> bool {

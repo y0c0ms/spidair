@@ -1,7 +1,7 @@
 //! The cards of the Board: one Markdown file each, a change record under `docs/engine/changes/`, read from the working
 //! tree. A card's row is its `status:` line, its place in the row is its `rank:` line, and its history and answers are
 //! its `## History` and `## Answers` sections. The file is the only copy of the card's state (spec-mode §7.4, O4). This
-//! module reads cards and never writes them: the moves of P2 are the only writes.
+//! module reads cards and never writes them: the writes, a move and a reorder, are [`super::write`]'s.
 //!
 //! A file without a `status:` line, or with a status that is no row's, is not a card, and the Board does not show it.
 
@@ -112,11 +112,14 @@ pub struct Card {
     pub answers: Vec<String>,
     /// True when the file differs from the committed one (an uncommitted move or edit; see [`unsaved_paths`]).
     pub unsaved: bool,
+    /// The digest of the file's text when it was read: a write names it, and a file changed since is not written.
+    pub digest: u64,
 }
 
 /// Parses the text of a card file named `id` at `path`. `None` when it has no `status:` line or its status is no row's.
 #[must_use]
 pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
+    let text_as_read = text;
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut title = None;
     let mut status = None;
@@ -179,6 +182,7 @@ pub(super) fn parse(id: &str, path: &Path, text: &str) -> Option<Card> {
         history,
         answers,
         unsaved: false,
+        digest: super::write::digest(text_as_read),
     })
 }
 
@@ -380,6 +384,7 @@ mod tests {
             history: Vec::new(),
             answers: Vec::new(),
             unsaved: false,
+            digest: 0,
         };
         let mut cards = vec![
             mk("2026-12-17-old", Row::Backlog, None),

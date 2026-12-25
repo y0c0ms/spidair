@@ -8,14 +8,16 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use spidair_browser_view::{Frame, PauseReason};
 
-use super::super::App;
+use super::super::{App, AppCommand};
 use crate::panel::browser::{BrowserView, ViewEvent};
 use crate::panel::browser_feed::BrowserFeed;
 use crate::panel::image::{Caps, ImageMode};
 use crate::panel::settings::PanelSettings;
+use crate::panel::side::board::{BoardView, CHANGES_DIR};
 use crate::panel::side::diagrams::{DiagramsView, Shown};
 use crate::panel::side::{RenderCtx, SideView, ViewIcon};
 use crate::panel::zoom;
@@ -189,12 +191,7 @@ impl SideView for PdfLike {
         }
         false
     }
-    fn on_mouse(
-        &mut self,
-        ev: crossterm::event::MouseEvent,
-        _area: ratatui::layout::Rect,
-        _wheel: crate::panel::wheel::Wheel,
-    ) -> bool {
+    fn on_mouse(&mut self, ev: MouseEvent, _area: ratatui::layout::Rect, _wheel: crate::panel::wheel::Wheel) -> bool {
         if let Some(change) = zoom::from_wheel(ev) {
             self.zoom = zoom::next(self.zoom, change);
             return true;
@@ -261,7 +258,7 @@ fn pdf_view() -> PdfLike {
 }
 
 fn press(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    crossterm::event::KeyEvent::new(code, KeyModifiers::NONE)
 }
 
 /// The body row of the side panel `app` draws, as text, joined.
@@ -400,19 +397,16 @@ fn zoom_app(focused: bool) -> App {
 }
 
 fn ctrl_key(c: char) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Char(c),
-        crossterm::event::KeyModifiers::CONTROL,
-    )
+    crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
 /// A ctrl+wheel step over the middle of the column's body.
-fn ctrl_wheel(app: &App, kind: crossterm::event::MouseEventKind) -> crossterm::event::MouseEvent {
-    crossterm::event::MouseEvent {
+fn ctrl_wheel(app: &App, kind: MouseEventKind) -> MouseEvent {
+    MouseEvent {
         kind,
         column: app.side_area.x + 5,
         row: app.side_area.y + 5,
-        modifiers: crossterm::event::KeyModifiers::CONTROL,
+        modifiers: KeyModifiers::CONTROL,
     }
 }
 
@@ -431,7 +425,7 @@ fn ctrl_plus_zooms_the_diagram_in_the_diagrams_tab() {
 #[test]
 fn ctrl_wheel_zooms_the_diagram_only_while_the_column_has_the_keys() {
     let mut app = zoom_app(true);
-    let up = ctrl_wheel(&app, crossterm::event::MouseEventKind::ScrollUp);
+    let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
     let _ = app.side_mouse(up, Instant::now());
     assert_eq!(diagrams_meta(&app), "1/1 · 125%", "ctrl+wheel up zooms in");
 
@@ -560,7 +554,7 @@ fn an_image_wider_than_the_body_pans_sideways_with_the_shared_keys() {
     assert!(!zoomed.contains('\u{25c2}'));
     assert!(app.side.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Right,
-        crossterm::event::KeyModifiers::SHIFT,
+        KeyModifiers::SHIFT,
     )));
     let panned = settle_screen(&mut app, |s| s.contains('\u{25c2}'));
     assert!(
@@ -608,13 +602,136 @@ fn the_hosted_pdf_zooms_through_the_shared_level_and_keeps_the_level_in_the_defa
 
     let _ = app.side.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('-'),
-        crossterm::event::KeyModifiers::NONE,
+        KeyModifiers::NONE,
     ));
     assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP));
 
-    let up = ctrl_wheel(&app, crossterm::event::MouseEventKind::ScrollUp);
+    let up = ctrl_wheel(&app, MouseEventKind::ScrollUp);
     let _ = app.side_mouse(up, Instant::now());
     assert_eq!(app.side.view::<PdfLike>().map(|p| p.zoom), Some(zoom::DEFAULT_STEP + 1));
     let at_125_again = draw_screen(&mut app);
     assert!(at_125_again.contains("125%"), "{at_125_again}");
+}
+
+/// An app with the Board shown on a repository of one backlog card, drawn once; and where the card and the Approved row
+/// are on its screen (column, row).
+fn board_app() -> (tempfile::TempDir, App, (u16, u16), u16) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = std::process::Command::new("git")
+        .current_dir(dir.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["init", "-q"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success());
+    let changes = dir.path().join(CHANGES_DIR);
+    std::fs::create_dir_all(&changes).expect("the changes folder");
+    std::fs::write(changes.join("a.md"), "# Alpha\n\nstatus: backlog\n").expect("a card");
+    let mut app = App::new(Theme::default());
+    let board = app.side.view_mut::<BoardView>().expect("the Board");
+    board.set_cwd(dir.path().to_path_buf());
+    board.tick_shown(Instant::now(), true);
+    app.select_view("board");
+    // With the keys, so the welcome screen of a new session does not hold the column back.
+    app.side.set_focused(true);
+    let screen = draw_screen(&mut app);
+    let at = |needle: &str| {
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let x = line.split_once(needle)?.0.chars().count();
+                Some((u16::try_from(x).expect("a column"), u16::try_from(y).expect("a row")))
+            })
+            .unwrap_or_else(|| panic!("{needle} is on the screen:\n{screen}"))
+    };
+    let card = at("Alpha");
+    let approved = at("Approved").1;
+    (dir, app, card, approved)
+}
+
+/// Sends the left button at a cell, as the terminal reports it, and draws.
+fn left(app: &mut App, kind: fn(MouseButton) -> MouseEventKind, column: u16, row: u16) {
+    let event = MouseEvent {
+        kind: kind(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_terminal(Event::Mouse(event), Instant::now());
+    let _ = draw_screen(app);
+}
+
+fn card_on_disk(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join(CHANGES_DIR).join("a.md")).expect("the card")
+}
+
+#[test]
+fn a_card_held_out_of_the_column_and_back_drops_where_it_is_released() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // Over the transcript: the Board still has the drag.
+    left(&mut app, MouseEventKind::Drag, 2, approved);
+    assert!(draw_screen(&mut app).contains("Release here to cancel"));
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(
+        card_on_disk(&dir).contains("status: approved"),
+        "{}",
+        card_on_disk(&dir)
+    );
+}
+
+#[test]
+fn a_release_over_the_transcript_reaches_the_board_and_moves_nothing() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, 2, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"));
+    // The Board let go: a later move over its rows drags nothing.
+    assert!(draw_screen(&mut app).contains("Drag a card"));
+}
+
+#[test]
+fn a_new_press_elsewhere_ends_a_drag_whose_release_was_lost() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // The release never arrives. A selection in the transcript is dragged over to the Board and released there.
+    left(&mut app, MouseEventKind::Down, 2, 3);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"), "{}", card_on_disk(&dir));
+}
+
+#[test]
+fn a_press_on_an_empty_part_of_the_column_ends_a_drag_whose_release_was_lost() {
+    let (dir, mut app, (column, row), approved) = board_app();
+    left(&mut app, MouseEventKind::Down, column, row);
+    // The release never arrives; the next press is below the rows, and is dragged up to Approved.
+    let below = app.side_area.bottom() - 6;
+    left(&mut app, MouseEventKind::Down, column, below);
+    left(&mut app, MouseEventKind::Drag, column, approved);
+    left(&mut app, MouseEventKind::Up, column, approved);
+    assert!(card_on_disk(&dir).contains("status: backlog"), "{}", card_on_disk(&dir));
+}
+
+#[test]
+fn the_divider_is_still_dragged_beside_a_board() {
+    let (_dir, mut app, (_, row), _) = board_app();
+    let divider = app.side_area.x;
+    left(&mut app, MouseEventKind::Down, divider, row);
+    left(&mut app, MouseEventKind::Drag, divider - 20, row);
+    let release = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: divider - 20,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let command = app.handle_terminal(Event::Mouse(release), Instant::now());
+    assert!(matches!(command, Some(AppCommand::SetPanelWidth(_))), "{command:?}");
+    let _ = draw_screen(&mut app);
+    assert!(app.side_area.x < divider, "the column is wider");
 }

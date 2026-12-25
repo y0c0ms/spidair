@@ -1,7 +1,11 @@
 //! The Board's drawing: the rows as bands of cards, each band a label and its cards, and the details of an open card. A
 //! card is four lines: its top border, its title (with the status dot), its summary and its bottom border.
 //! The selected card is a solid fill: half and quarter blocks put its edge on the outline's centre line, and the ASCII
-//! tier uses reverse video.
+//! tier uses reverse video. While a card is dragged, its row's label is lit where it would drop, with a `Move here` box
+//! where the row has room, and the card itself is drawn faint. Under the rows are the scrollbar (when a row does not fit)
+//! and the line that says what a drag or the last move does.
+
+use std::ops::Range;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -10,7 +14,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::card::{Card, Row};
-use super::{BoardView, Cursor, Hit};
+use super::{Bar, BoardView, Cursor, Drag, Hit};
 use crate::panel::side::RenderCtx;
 use crate::prompt_frame::icons::IconMode;
 use crate::text;
@@ -53,9 +57,13 @@ pub(super) fn draw(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &Rend
 fn draw_rows(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
     let per_row = usize::from(area.width.saturating_sub(LABEL_W) / (CARD_W + GAP)).max(1);
     let lens: Vec<usize> = Row::ALL.iter().map(|row| view.row_items(*row).len()).collect();
-    // A row that does not fit takes the last line for the scrollbar.
+    // A row that does not fit takes a line for the scrollbar; a Board with cards takes the last line to say what the
+    // mouse does, when the panel has both a card's lines and one to spare.
     let overflows = lens.iter().any(|len| *len > per_row);
-    let bands = usize::from((area.height - u16::from(overflows)) / CARD_H).max(1);
+    let empty = view.cards().is_empty();
+    let status = !empty && area.height > CARD_H + 1;
+    let foot = u16::from(overflows) + u16::from(status);
+    let bands = usize::from((area.height - foot) / CARD_H).max(1);
     let cursor = view.cursor();
     if view.shape != (per_row, bands) {
         view.shape = (per_row, bands);
@@ -95,11 +103,18 @@ fn draw_rows(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<
         draw_band(view, row, band_area, per_row, buf, cx);
     }
     if overflows {
-        draw_bar(view, area, &lens, per_row, buf, cx);
+        let line = Rect {
+            y: area.y + area.height - 1 - u16::from(status),
+            height: 1,
+            ..area
+        };
+        draw_bar(view, line, &lens, per_row, buf, cx);
+    }
+    if status {
+        draw_status(view, area, buf, cx);
     }
     // An empty Board says why, under the rows: it reads the project's change records, and this folder may have none.
     let used = u16::try_from(bands).unwrap_or(0) * CARD_H;
-    let empty = Row::ALL.iter().all(|row| view.row_items(*row).is_empty());
     if empty && used + 1 < area.height {
         let note = "No cards here. The Board reads docs/engine/changes/*.md of the folder this session runs in.";
         buf.set_stringn(
@@ -112,45 +127,118 @@ fn draw_rows(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<
     }
 }
 
-/// The scrollbar on the last line: the active row's name and a track under its cards, the thumb as long as the share of
-/// the row on screen. Nothing for an active row that fits.
-fn draw_bar(view: &mut BoardView, area: Rect, lens: &[usize], per_row: usize, buf: &mut Buffer, cx: &RenderCtx<'_>) {
-    let row = view.active_row;
-    let len = lens.get(row).copied().unwrap_or(0);
-    let width = area.width.saturating_sub(LABEL_W);
-    if len <= per_row || width == 0 {
+/// The scrollbar on `line`: a row's name and a track under its cards, the thumb as long as the share of the row on
+/// screen. The row is the active one (the last selected or scrolled), or, when that one fits, the first row on screen that
+/// does not: a row with cards off screen always has a bar somewhere. A held thumb is lit and drawn where the pointer put
+/// it.
+fn draw_bar(view: &mut BoardView, line: Rect, lens: &[usize], per_row: usize, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+    let held = match view.drag {
+        Some(Drag::Thumb(thumb)) => Some(thumb.at),
+        _ => None,
+    };
+    let overflows = |row: &usize| lens.get(*row).is_some_and(|len| *len > per_row);
+    let on_screen = view.bands.iter().map(|(_, row)| *row);
+    let row = std::iter::once(view.active_row)
+        .chain(on_screen)
+        .chain(0..lens.len())
+        .find(overflows);
+    let width = line.width.saturating_sub(LABEL_W);
+    let Some(row) = row.filter(|_| width > 0) else {
         return;
-    }
-    let y = area.y + area.height - 1;
+    };
+    let len = lens[row];
     let max = len - per_row;
     let cells = usize::from(width);
-    let thumb = (cells * per_row / len).max(1);
-    let start = (cells - thumb) * view.scroll[row].min(max) / max;
+    // Three cells at least: a thumb the pointer can take.
+    let size = (cells * per_row / len).max(3).min(cells);
+    let span = cells - size;
+    let start = held.map_or_else(
+        || span * view.scroll[row].min(max) / max,
+        |at| usize::from(at).min(span),
+    );
     let (track, fill) = if cx.icons == IconMode::Ascii {
         ("-", "=")
     } else {
-        ("─", "━")
+        ("░", "█")
     };
     let label_w = LABEL_W.saturating_sub(1);
     buf.set_line(
-        area.x,
-        y,
+        line.x,
+        line.y,
         &Line::styled(
             fit(Row::ALL[row].label(), usize::from(label_w)),
             cx.theme.fg(Token::Dim),
         ),
         label_w,
     );
-    let x = area.x + LABEL_W;
-    buf.set_line(x, y, &Line::styled(track.repeat(cells), cx.theme.fg(Token::Dim)), width);
-    let from = x + u16::try_from(start).unwrap_or(0);
+    let x = line.x + LABEL_W;
+    let style = cx.theme.fg(Token::ScrollbarTrack);
+    buf.set_line(x, line.y, &Line::styled(track.repeat(cells), style), width);
+    let thumb_style = if held.is_some() {
+        cx.theme.fg(Token::Accent).add_modifier(Modifier::BOLD)
+    } else {
+        cx.theme.fg(Token::ScrollbarThumb)
+    };
+    let (start, size) = (u16::try_from(start).unwrap_or(0), u16::try_from(size).unwrap_or(width));
     buf.set_line(
-        from,
-        y,
-        &Line::styled(fill.repeat(thumb), cx.theme.fg(Token::Text)),
-        u16::try_from(thumb).unwrap_or(width),
+        x + start,
+        line.y,
+        &Line::styled(fill.repeat(usize::from(size)), thumb_style),
+        size,
     );
-    view.bar = Some((Rect { x, y, width, height: 1 }, row, max));
+    view.bar = Some(Bar {
+        line,
+        track: Rect { x, width, ..line },
+        row,
+        max,
+        thumb: (start, size),
+    });
+}
+
+/// The last line: what a release will do while a card is dragged, else what the last move did, else how a card moves.
+fn draw_status(view: &BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+    let width = usize::from(area.width);
+    let dragged = match &view.drag {
+        Some(Drag::Card(card)) if card.moved => Some(card),
+        _ => None,
+    };
+    // The longer text where it fits.
+    let pick = |long: String, short: String| {
+        if UnicodeWidthStr::width(long.as_str()) <= width {
+            long
+        } else {
+            short
+        }
+    };
+    let (text, token) = if let Some(card) = dragged {
+        let text = match view.drop_row() {
+            Some(row) => {
+                let to = format!("Release to move to {}", Row::ALL[row].label());
+                pick(format!("{to} · esc cancels"), to)
+            }
+            None if view.row_at(card.pointer) == Some(card.from) => pick(
+                "Drop on another row · esc cancels".to_owned(),
+                "Drop on a row".to_owned(),
+            ),
+            None => "Release here to cancel".to_owned(),
+        };
+        (text, Token::Accent)
+    } else if let Some(notice) = &view.notice {
+        let token = if notice.refused { Token::Warning } else { Token::Success };
+        (notice.text.clone(), token)
+    } else {
+        let hint = pick(
+            "Drag a card (or shift+↑↓) to move it · shift+←→ reorders".to_owned(),
+            "Drag a card to move it".to_owned(),
+        );
+        (hint, Token::Dim)
+    };
+    buf.set_line(
+        area.x,
+        area.y + area.height - 1,
+        &Line::styled(fit(&text, width), cx.theme.fg(token)),
+        area.width,
+    );
 }
 
 /// One row: its label on the left, then its cards from the row's scroll.
@@ -158,37 +246,11 @@ fn draw_band(view: &mut BoardView, row: usize, area: Rect, per_row: usize, buf: 
     let items = view.row_items(Row::ALL[row]);
     let start = view.scroll[row].min(items.len().saturating_sub(per_row));
     let end = (start + per_row).min(items.len());
-    let selected_row = view.cursor().row == row;
-    let label_style = if selected_row {
-        cx.theme.fg(Token::Accent)
-    } else {
-        cx.theme.fg(Token::Text)
+    let dragged = match &view.drag {
+        Some(Drag::Card(card)) if card.moved => Some(card.id.clone()),
+        _ => None,
     };
-    let label = Row::ALL[row].label();
-    let label_w = LABEL_W.min(area.width).saturating_sub(1);
-    buf.set_line(
-        area.x,
-        area.y + 1,
-        &Line::styled(
-            fit(label, usize::from(label_w)),
-            label_style.add_modifier(Modifier::BOLD),
-        ),
-        label_w,
-    );
-    let mut count = String::new();
-    if start > 0 {
-        count.push_str("‹ ");
-    }
-    count.push_str(&items.len().to_string());
-    if end < items.len() {
-        count.push_str(" ›");
-    }
-    buf.set_line(
-        area.x,
-        area.y + 2,
-        &Line::styled(fit(&count, usize::from(label_w)), cx.theme.fg(Token::Dim)),
-        label_w,
-    );
+    draw_label(view, row, area, start..end, buf, cx);
     for (k, card) in items[start..end].iter().enumerate() {
         let x = area.x + LABEL_W + u16::try_from(k).unwrap_or(0) * (CARD_W + GAP);
         if x >= area.x + area.width {
@@ -201,13 +263,82 @@ fn draw_band(view: &mut BoardView, row: usize, area: Rect, per_row: usize, buf: 
             height: CARD_H,
         };
         let index = start + k;
-        let selected = view.cursor() == Cursor { row, index };
+        let faint = dragged.as_deref() == Some(view.cards()[*card].id.as_str());
+        let selected = !faint && view.cursor() == Cursor { row, index };
         let face = face(view, *card);
         draw_card(&face, rect, selected, cx, buf);
+        if faint {
+            buf.set_style(rect, cx.theme.fg(Token::Dim));
+        }
         view.hits.push(Hit {
             area: rect,
             cursor: Cursor { row, index },
         });
+    }
+    let shown = u16::try_from(items.len().min(per_row)).unwrap_or(0);
+    let x = area.x + LABEL_W + shown * (CARD_W + GAP);
+    if view.drop_row() == Some(row) && x + CARD_W <= area.x + area.width {
+        draw_drop(
+            Rect {
+                x,
+                width: CARD_W,
+                ..area
+            },
+            cx,
+            buf,
+        );
+    }
+}
+
+/// A band's label column: the row's name (lit across the column when a dragged card would drop there) and, under it,
+/// how many cards it holds, with `‹` and `›` where some are off screen (`shown` are the cards on it).
+fn draw_label(view: &BoardView, row: usize, area: Rect, shown: Range<usize>, buf: &mut Buffer, cx: &RenderCtx<'_>) {
+    let label = Row::ALL[row].label();
+    let label_w = LABEL_W.min(area.width).saturating_sub(1);
+    let len = view.row_items(Row::ALL[row]).len();
+    let before = if shown.start > 0 { "‹ " } else { "" };
+    let after = if shown.end < len { " ›" } else { "" };
+    let (name, style) = if view.drop_row() == Some(row) {
+        (pad(label, usize::from(label_w)), cx.theme.filled(Token::Accent))
+    } else if view.cursor().row == row {
+        (fit(label, usize::from(label_w)), cx.theme.fg(Token::Accent))
+    } else {
+        (fit(label, usize::from(label_w)), cx.theme.fg(Token::Text))
+    };
+    buf.set_line(
+        area.x,
+        area.y + 1,
+        &Line::styled(name, style.add_modifier(Modifier::BOLD)),
+        label_w,
+    );
+    let count = fit(&format!("{before}{len}{after}"), usize::from(label_w));
+    buf.set_line(
+        area.x,
+        area.y + 2,
+        &Line::styled(count, cx.theme.fg(Token::Dim)),
+        label_w,
+    );
+}
+
+/// The box where a dragged card would land: a dashed outline that says so.
+fn draw_drop(rect: Rect, cx: &RenderCtx<'_>, buf: &mut Buffer) {
+    let inner = usize::from(rect.width) - 2;
+    let [top_l, top_r, bottom_l, bottom_r, across, down] = if cx.icons == IconMode::Ascii {
+        ["+", "+", "+", "+", "-", ":"]
+    } else {
+        ["┌", "┐", "└", "┘", "╌", "╎"]
+    };
+    let blank = " ".repeat(inner);
+    let text = pad("      Move here", inner);
+    let style = cx.theme.fg(Token::Accent);
+    let lines = [
+        format!("{top_l}{}{top_r}", across.repeat(inner)),
+        format!("{down}{text}{down}"),
+        format!("{down}{blank}{down}"),
+        format!("{bottom_l}{}{bottom_r}", across.repeat(inner)),
+    ];
+    for (i, line) in (0u16..).zip(lines) {
+        buf.set_line(rect.x, rect.y + i, &Line::styled(line, style), rect.width);
     }
 }
 

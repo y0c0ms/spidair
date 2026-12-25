@@ -1146,6 +1146,10 @@ impl App {
     /// A press a view takes as a drag (the Jobs tab's shell divider) starts it: its moves and its release go to the view
     /// wherever the pointer is, as the width drag's do. `None` for every other event.
     fn view_drag_mouse(&mut self, m: MouseEvent, on_column: bool, now: Instant) -> Option<SideMouse> {
+        // A new press ends a view's drag whose release was lost, so it takes no later drag or release.
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.side_drag == DividerDrag::Body {
+            self.side_drag = DividerDrag::Idle;
+        }
         match m.kind {
             // A right press in the body is the view's: the Files tab unpins the pinned root under it.
             MouseEventKind::Down(MouseButton::Right) if on_column => {
@@ -1160,10 +1164,10 @@ impl App {
                 self.give_body_keys(now);
             }
             MouseEventKind::Drag(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
-                self.side.handle_mouse(m);
+                self.side.drag_view(m);
             }
             MouseEventKind::Up(MouseButton::Left) if self.side_drag == DividerDrag::Body => {
-                self.side.handle_mouse(m);
+                self.side.drag_view(m);
                 self.side_drag = DividerDrag::Idle;
             }
             _ => return None,

@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- Board: the scrollbar's thumb is dragged, and a card moves to another row by dragging it or with shift+↑↓ (shift+←→ reorders it); the wheel over the scrollbar scrolls its row sideways, which works in Konsole, where a horizontal wheel and Shift+wheel never reach the app (engine/board-scroll)
 - side panel: on a terminal under 80 columns a file or run opened from a side tab is shown; it opened behind the panel with the keys, so `x` and `y` could discard a change nobody saw (engine/narrow-shows-the-file)
 - docs: the review numbers count only what a test or a run has shown, and `spec-refs.py --fix` no longer deletes the requirements of a file that was split (engine/coverage-honest)
 - voice: no `pactl`, `parec` or `paplay` stays behind when the voice helper is killed or crashes; before, `pactl subscribe` processes ran for hours, and the helper's tests loaded an echo canceller on the machine's real sound server (engine/fix-pactl-orphan-spidair)
