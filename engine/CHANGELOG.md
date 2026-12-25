@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- voice: an answer that repeats the words of the question is sent, not dropped as an echo, and an utterance that is still dropped as one is said on the panel; a cough after a sentence no longer drops the sentence; noise and a run that ends without words no longer leave old text or "Thinking..." on the panel (engine/voice-own-words)
 - tests: two tests that open thousands of session files have seven minutes on Windows, so a slow GitHub machine no longer turns other branches red (engine/windows-slow-file-tests)
 - tests: the terminal benchmark, its quiet round and the Windows test run report a number or a pass only for what they measured: the editor, a reply that streamed, the binary just built, a commit (engine/bench-measures)
 - extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)

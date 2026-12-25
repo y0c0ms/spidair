@@ -1054,3 +1054,25 @@ fn the_highlight_follows_the_word_end_times_when_the_service_gives_them() {
     );
     assert_eq!(at(9000), 3, "the last word is being said until the sentence ends");
 }
+
+#[test]
+fn live_words_that_were_none_go_and_a_kept_sentence_stays() {
+    let t = Instant::now();
+    let mut s = on(t);
+    s.apply(SpeechEvent::Held("and check the".into()), t);
+    s.apply(SpeechEvent::Partial("thank".into()), t);
+    s.apply(SpeechEvent::NotWords, t);
+    assert_eq!(s.live_line(t).as_deref(), Some("and check the …"));
+}
+
+#[test]
+fn the_end_of_a_run_ends_thinking_and_nothing_else() {
+    let t = Instant::now();
+    let mut s = on(t);
+    s.apply(SpeechEvent::Thinking, t);
+    s.apply(SpeechEvent::AgentIdle, t);
+    assert_eq!(s.state(), VoiceState::Listening);
+    s.apply(SpeechEvent::Speaking, t);
+    s.apply(SpeechEvent::AgentIdle, t);
+    assert_eq!(s.state(), VoiceState::Speaking);
+}

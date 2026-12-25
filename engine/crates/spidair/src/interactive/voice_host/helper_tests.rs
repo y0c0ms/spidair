@@ -120,3 +120,55 @@ async fn with_no_microphone_or_no_speech_detector_voice_turns_off_and_says_why()
         live.close();
     }
 }
+
+/// The length of the text's own utterance counts, not that of a cough that ended before the text came.
+#[tokio::test]
+async fn a_final_is_judged_by_the_length_that_comes_with_it() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::SpeechEnd {
+        t_ms: 5000,
+        voiced_ms: 150,
+        audio_ms: 160,
+    });
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords], "the cough");
+    let transcript = |kind: &str, text: &str, voiced_ms| Event::Transcript {
+        kind: kind.into(),
+        text: text.into(),
+        voiced_ms,
+    };
+    live.apply(transcript("final", "Run the tests again.", Some(3000)));
+    let heard = SpeechEvent::Heard("Run the tests again.".into());
+    assert_eq!(shown(&mut ui), [heard.clone(), SpeechEvent::Thinking]);
+    live.apply(transcript("final", "Run the tests again.", Some(150)));
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords], "too short for that text");
+    live.apply(transcript("final", "Run the tests again.", None));
+    assert_eq!(
+        shown(&mut ui),
+        [heard, SpeechEvent::Thinking],
+        "a length that is not known is not held against it"
+    );
+    live.apply(transcript("partial", "and then", None));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Partial("and then".into())]);
+    live.apply(Event::Notice {
+        kind: "not_words".into(),
+        detail: String::new(),
+    });
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords]);
+    live.close();
+}
+
+#[tokio::test]
+async fn the_panel_follows_the_start_and_the_end_of_a_run() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::Transcript {
+        kind: "final".into(),
+        text: "Check the pods.".into(),
+        voiced_ms: Some(2000),
+    });
+    shown(&mut ui);
+    live.agent_event(&AgentEvent::AgentStart);
+    assert_eq!(shown(&mut ui), [SpeechEvent::Thinking]);
+    live.agent_event(&AgentEvent::AgentEnd { messages: Vec::new() });
+    assert_eq!(shown(&mut ui), [SpeechEvent::AgentIdle]);
+    live.close();
+}

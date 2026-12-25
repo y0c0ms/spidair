@@ -93,7 +93,8 @@ pub(crate) struct Turn {
     partial_in_flight: bool,
     next_seq: u64,
     next_emit: u64,
-    ready: BTreeMap<u64, Option<String>>,
+    /// The finals that wait for the ones before them: the text, if it is shown, and the utterance's voiced milliseconds.
+    ready: BTreeMap<u64, Option<(String, u64)>>,
     /// The recordings not answered yet, by their order.
     sent: BTreeMap<u64, Sent>,
     /// The ones among them that were refused: while there are any, no new utterance is heard (F13).
@@ -246,10 +247,7 @@ impl Turn {
             }
             Done::Final { seq, voiced_ms, result } => {
                 let mut events = match result {
-                    Ok(text) => {
-                        let keep = !text.is_empty() && keep_transcript(&text, voiced_ms);
-                        self.settle(seq, keep.then_some(text))
-                    }
+                    Ok(text) => self.answered(seq, voiced_ms, text),
                     Err(error) => self.refuse(seq, &error),
                 };
                 events.extend(self.flush());
@@ -271,7 +269,11 @@ impl Turn {
         if self.is_down() || !current || text.is_empty() {
             Vec::new()
         } else {
-            vec![transcript("partial", text)]
+            vec![Event::Transcript {
+                kind: "partial".into(),
+                text,
+                voiced_ms: None,
+            }]
         }
     }
 
@@ -279,16 +281,33 @@ impl Turn {
     fn flush(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(entry) = self.ready.remove(&self.next_emit) {
-            if let Some(text) = entry {
-                events.push(transcript("final", text));
+            if let Some((text, voiced_ms)) = entry {
+                events.push(Event::Transcript {
+                    kind: "final".into(),
+                    text,
+                    voiced_ms: Some(voiced_ms),
+                });
             }
             self.next_emit += 1;
         }
         events
     }
 
+    /// The service took the recording `seq`: its text is shown, or that it held no words is said.
+    fn answered(&mut self, seq: u64, voiced_ms: u64, text: String) -> Vec<Event> {
+        if !text.is_empty() && keep_transcript(&text, voiced_ms) {
+            return self.settle(seq, Some((text, voiced_ms)));
+        }
+        let mut events = self.settle(seq, None);
+        events.push(Event::Notice {
+            kind: "not_words".into(),
+            detail: "the recogniser found no words".into(),
+        });
+        events
+    }
+
     /// The recording `seq` has its answer (`None`: nothing to show). The TUI is told when the service works again.
-    fn settle(&mut self, seq: u64, text: Option<String>) -> Vec<Event> {
+    fn settle(&mut self, seq: u64, text: Option<(String, u64)>) -> Vec<Event> {
         self.sent.remove(&seq);
         self.ready.insert(seq, text);
         if self.refused.remove(&seq) && !self.is_down() {
@@ -349,14 +368,6 @@ impl Turn {
     }
 }
 
-/// The `transcript` event of a recognised text.
-fn transcript(kind: &str, text: String) -> Event {
-    Event::Transcript {
-        kind: kind.into(),
-        text,
-    }
-}
-
 /// A front-end sample (-1..1) as 16-bit PCM for the WAV of a request.
 #[expect(
     clippy::cast_possible_truncation,
@@ -378,7 +389,7 @@ mod tests {
         events
             .iter()
             .map(|event| match event {
-                Event::Transcript { kind, text } => format!("{kind}: {text}"),
+                Event::Transcript { kind, text, .. } => format!("{kind}: {text}"),
                 Event::Error { kind, .. } => format!("error {kind}"),
                 other => format!("{other:?}"),
             })
@@ -514,6 +525,35 @@ mod tests {
             answer(&mut turn, 2, Err(ClientError::Status(error)));
         }
         assert!(turn.sent.contains_key(&2) && !turn.listens());
+    }
+
+    /// The host judged a text by the latest utterance's length: a cough after a sentence dropped the sentence.
+    #[test]
+    fn a_final_carries_its_own_length_and_one_without_words_is_said() {
+        let mut turn = with_service();
+        let mut done = |seq, voiced_ms, text: &str| {
+            turn.done(Done::Final {
+                seq,
+                voiced_ms,
+                result: Ok(text.into()),
+            })
+        };
+        assert_eq!(done(1, 600, "second"), [], "it waits for the first");
+        let finals = done(0, 3000, "first");
+        let lengths: Vec<_> = finals
+            .iter()
+            .map(|e| match e {
+                Event::Transcript { voiced_ms, .. } => *voiced_ms,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lengths, [Some(3000), Some(600)]);
+        for (seq, text) in [(2, ""), (3, "Thank you.")] {
+            assert!(
+                matches!(&done(seq, 600, text)[..], [Event::Notice { kind, .. }] if kind == "not_words"),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

@@ -211,9 +211,12 @@ pub enum Event {
         kind: String,
         /// The recognised text, trimmed.
         text: String,
+        /// Milliseconds of voiced audio in the utterance of a `final`. The latest `speech_end` may be of a later one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiced_ms: Option<u64>,
     },
-    /// A notice that is not a fault (P3, VM-21): `vocab_prompt_inert` when the vocabulary prompt changed no word. The
-    /// detail names the server setting. No transcript text.
+    /// A notice that is not a fault (P3, VM-21): `vocab_prompt_inert` when the vocabulary prompt changed no word (the
+    /// detail names the server setting), `not_words` when an utterance has no final. No transcript text.
     Notice {
         /// The notice class.
         kind: String,

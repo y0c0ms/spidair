@@ -400,7 +400,7 @@ impl Live {
             Event::SpeechStart { .. } => self.talk.speech_start(now),
             Event::SpeechEnd { voiced_ms, .. } => {
                 self.speech_end = Some(now);
-                self.talk.speech_end(voiced_ms, now);
+                self.talk.speech_end(voiced_ms, now, &mut acts);
             }
             Event::BargeConfirm { .. } => {
                 self.talk.barge(now, &mut acts);
@@ -419,7 +419,7 @@ impl Live {
                 "lost" => self.link.notice(DEVICE_LOST),
                 _ => {}
             },
-            Event::Transcript { kind, text } => {
+            Event::Transcript { kind, text, voiced_ms } => {
                 if kind == "partial" {
                     self.talk.partial(&text, &mut acts);
                 } else {
@@ -430,11 +430,13 @@ impl Live {
                             text.chars().count()
                         ));
                     }
-                    self.talk.heard(&text, now, &mut acts);
+                    // Without its length nothing is held against the text.
+                    self.talk.heard(&text, voiced_ms.unwrap_or(u64::MAX), now, &mut acts);
                 }
             }
             Event::Notice { kind, detail } => match kind.as_str() {
                 "push_to_talk" | "not_spoken" => self.link.notice(&detail),
+                "not_words" => self.talk.not_words(&mut acts),
                 "stt_up" | "mic_back" => self.link.show(SpeechEvent::Recovered),
                 "half_duplex" => {
                     self.talk.canceller(false);
@@ -509,7 +511,7 @@ impl Live {
         let now = Instant::now();
         let mut acts = Vec::new();
         match event {
-            AgentEvent::AgentStart => self.talk.agent_start(),
+            AgentEvent::AgentStart => self.talk.agent_start(&mut acts),
             AgentEvent::MessageStart { message } => match &**message {
                 Message::User(user) => {
                     let text = user.content.text();
