@@ -110,7 +110,7 @@ async fn a_run_that_follows_the_interrupted_one_at_once_is_aborted_and_ends_the_
 #[tokio::test]
 async fn an_interrupt_behind_a_steer_aborts_the_run_the_steer_starts() {
     let (mut reader, mut events, _commands, mut lines) = held();
-    lock(&reader.turn).held.as_mut().expect("held").steered = true;
+    lock(&reader.turn).steers = 1;
     asked_to_interrupt(&reader);
     reader.interrupted();
     assert_eq!(ends(&mut events), Vec::<String>::new());
@@ -149,7 +149,7 @@ async fn a_steer_that_starts_no_run_leaves_the_wait_to_an_interrupt() {
         // The interrupt comes before the answer to the steer, and after it.
         for early in [true, false] {
             let (mut reader, mut events, _commands, _lines) = held();
-            lock(&reader.turn).held.as_mut().expect("held").steered = true;
+            lock(&reader.turn).steers = 1;
             interrupt_around(&mut reader, &mut events, &response, early);
             assert_eq!(ends(&mut events), ["I will report"], "interrupt first: {early}");
             assert!(!waits(&reader));
@@ -228,4 +228,93 @@ async fn a_child_that_prints_is_heard_once_a_minute() {
     tokio::time::advance(Duration::from_mins(10)).await;
     print(&mut reader);
     assert_eq!(drain(&mut events), [ChildEvent::Heard]);
+}
+
+fn steer_is_read(reader: &mut Reader) {
+    reader.handle(&json!({"type": "message_end", "message": {"role": "user", "content": "the answer"}}));
+}
+
+fn silence_of(reader: &Reader) -> Duration {
+    let turn = lock(&reader.turn);
+    turn.held.as_ref().expect("held").until - Instant::now()
+}
+
+/// The child ended its reply as the steer was written to it. That end went for the end of the run, and the child was stopped
+/// with the operator's answer unread.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_reply_waits_for_a_steer_the_child_has_not_read() {
+    let question = json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                          "args": {"reason": "need_decision", "message": "which one?"}});
+    for (asks, stop) in [(false, "stop"), (true, "stop"), (false, "error")] {
+        let (mut reader, mut events) = reader();
+        if asks {
+            reader.handle(&question);
+        }
+        lock(&reader.turn).steers = 1;
+        let reply =
+            json!({"role": "assistant", "content": [{"type": "text", "text": "before it"}], "stopReason": stop});
+        reader.handle(&json!({"type": "agent_end", "messages": [reply]}));
+        reader.handle(&json!({"type": "agent_settled", "aborted": false}));
+        assert_eq!(ends(&mut events), Vec::<String>::new(), "asks: {asks}, {stop}");
+        assert_eq!(silence_of(&reader), NEXT_RUN);
+        reader.handle(&json!({"type": "agent_start"}));
+        steer_is_read(&mut reader);
+        run_of(&mut reader, "with it", false);
+        assert_eq!(ends(&mut events), ["with it"]);
+        assert!(lock(&reader.turn).ended);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_steer_read_during_the_reply_holds_nothing_back() {
+    let (mut reader, mut events) = reader();
+    lock(&reader.turn).steers = 2;
+    steer_is_read(&mut reader);
+    run_of(&mut reader, "with the first", false);
+    assert_eq!(ends(&mut events), Vec::<String>::new());
+    reader.handle(&json!({"type": "agent_start"}));
+    steer_is_read(&mut reader);
+    run_of(&mut reader, "with both", false);
+    assert_eq!(ends(&mut events), ["with both"]);
+    // With a job of its own the child is waited for as long as before.
+    reader.handle(&json!({"type": "job_started", "jobId": "job-1"}));
+    run_of(&mut reader, "and a job", false);
+    assert_eq!(silence_of(&reader), JOBS_SILENT);
+}
+
+/// What was waited for does not come: the reply before it is the report, without a word about jobs.
+#[tokio::test]
+async fn a_steer_that_starts_nothing_leaves_the_reply_before_it() {
+    let refused = json!({"type": "response", "command": "prompt", "id": STEER_ID, "success": false, "error": "no"});
+    for give_up in [false, true] {
+        let (mut reader, mut events) = reader();
+        lock(&reader.turn).steers = 1;
+        run_of(&mut reader, "before it", false);
+        assert!(waits(&reader));
+        if give_up {
+            reader.release_held();
+        } else {
+            reader.handle(&refused);
+        }
+        assert_eq!(ends(&mut events), ["before it"]);
+        let turn = lock(&reader.turn);
+        assert!(turn.held.is_none() && turn.ended && turn.steers == 0);
+    }
+    // One of two is refused: the other one is still on its way.
+    let (mut reader, mut events) = reader();
+    lock(&reader.turn).steers = 2;
+    run_of(&mut reader, "before it", false);
+    reader.handle(&refused);
+    assert_eq!(ends(&mut events), Vec::<String>::new());
+    assert!(waits(&reader));
+}
+
+/// An abort ends the turn at once, whatever is on its way.
+#[tokio::test]
+async fn an_abort_waits_for_no_steer() {
+    let (mut reader, mut events) = reader();
+    lock(&reader.turn).steers = 1;
+    run_of(&mut reader, "cut", true);
+    assert_eq!(ends(&mut events), ["cut"]);
+    assert!(lock(&reader.turn).ended);
 }

@@ -128,8 +128,8 @@ enum Found {
     Finished(Segment),
     /// Its child waits for the next prompt.
     Paused,
-    /// It is starting or working.
-    Working,
+    /// It is starting or working: the child that works, if there is one yet.
+    Working(Option<Arc<Child>>),
 }
 
 impl Run {
@@ -152,7 +152,7 @@ impl Run {
             return Found::Ending(live.round);
         }
         match &*self.segment.borrow() {
-            None => Found::Working,
+            None => Found::Working(live.child.clone().filter(|_| live.slot.is_some())),
             Some(end) if end.status == RunStatus::Stopped => Found::Stopped,
             Some(_) if live.child.is_some() => Found::Paused,
             Some(end) => Found::Finished(end.clone()),
@@ -412,6 +412,15 @@ pub struct Runner {
 /// Where the runs of this agent dir are written: `<agent dir>/subagents/runs`.
 pub fn runs_dir(agent_dir: &Path) -> PathBuf {
     agent_dir.join("subagents").join("runs")
+}
+
+/// Steers a working child. `false` when it has ended its turn: the driver is about to say so, and this returns once it has.
+async fn steer_or_wait(child: &Child, text: &str, segment: &mut watch::Receiver<Option<Segment>>) -> Result<bool> {
+    let steered = child.steer(text).await?;
+    if !steered {
+        let _ = segment.changed().await;
+    }
+    Ok(steered)
 }
 
 impl Runner {
@@ -764,25 +773,31 @@ impl Runner {
         let run = self.run(id)?;
         // From here on: a stop that comes while this reply waits for a slot ends the wait.
         let called_off = run.called_off.subscribe();
+        let mut segment = run.segment.subscribe();
         loop {
+            segment.mark_unchanged();
             let found = run.found(&run.live());
-            let taken = match found {
+            // Not taken: the run became something else during a wait, so the reply looks again.
+            let began = match found {
                 Found::Ending(round) => {
                     run.round_over(round).await;
-                    false
+                    None
                 }
                 Found::Stopped => {
                     return Err(Error::Child(format!(
                         "run {id} was stopped and cannot be resumed; start a new run instead"
                     )));
                 }
-                Found::Finished(_) => self.revive(&run, id, text, admit, called_off.clone()).await?,
-                Found::Paused => self.resume(&run, id, text).await?,
-                Found::Working => return self.steer(id, text).await.map(|()| false),
+                Found::Finished(_) => self
+                    .revive(&run, id, text, admit, called_off.clone())
+                    .await?
+                    .then_some(true),
+                Found::Paused => self.resume(&run, id, text).await?.then_some(true),
+                Found::Working(None) => return self.steer(id, text).await.map(|()| false),
+                Found::Working(Some(child)) => steer_or_wait(&child, text, &mut segment).await?.then_some(false),
             };
-            // Not taken: the run became something else during a wait, so the reply looks again.
-            if taken {
-                return Ok(true);
+            if let Some(began) = began {
+                return Ok(began);
             }
         }
     }
@@ -1004,7 +1019,10 @@ impl Runner {
     /// # Errors
     /// [`Error::UnknownRun`]; [`Error::Child`] when the run is not working.
     pub async fn steer(&self, id: &str, text: &str) -> Result<()> {
-        self.working(id)?.1.steer(text).await
+        if self.working(id)?.1.steer(text).await? {
+            return Ok(());
+        }
+        Err(Error::Child(format!("run {id} is not working")))
     }
 
     /// Aborts a working run's turn; the child stays alive and the segment ends `Interrupted`.

@@ -1,6 +1,7 @@
 //! A child of the race tests: a task of the exploration in place of a process (see `spidair_testkit::race`). It speaks the
 //! part of the protocol the runner's decisions depend on: it works on one prompt at a time and refuses a second, takes
-//! steers while it works, and exits when its stdin closes.
+//! steers while it works, and exits when its stdin closes. A steer it has not read when its work ends holds that end back, as
+//! the reader of a real child does; one that comes after the reported end is not worked on, as the run is stopped then.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +78,10 @@ pub(super) fn child(
     let (exit_tx, exit) = watch::channel(None);
     let (events, rx) = mpsc::unbounded_channel();
     let (kill, _) = oneshot::channel();
+    let turn: Arc<Mutex<Turn>> = Arc::default();
+    let shared = Arc::clone(&turn);
     race::spawn(async move {
-        serve(lines, &events, &seen).await;
+        serve(lines, &events, &seen, &shared).await;
         seen.alive.store(false, Ordering::SeqCst);
         drop(place);
         exit_tx.send_replace(Some(Some(0)));
@@ -93,14 +96,24 @@ pub(super) fn child(
         exit,
         tree: Arc::new(Mutex::new(ProcessTree::assign(None))),
         _kill: kill,
-        turn: Arc::default(),
+        turn,
         interrupt: mpsc::unbounded_channel().0,
     };
     (child, rx)
 }
 
+/// A steer as it was written before: nobody asks whether the child still works, and nobody waits for it to be read.
+pub(crate) fn steer_unseen(child: &Child, text: &str) -> Result<()> {
+    child.send(&json!({"type": "prompt", "id": STEER_ID, "message": text}))
+}
+
 /// Reads commands until stdin closes.
-async fn serve(mut lines: mpsc::UnboundedReceiver<String>, events: &mpsc::UnboundedSender<ChildEvent>, seen: &Seen) {
+async fn serve(
+    mut lines: mpsc::UnboundedReceiver<String>,
+    events: &mpsc::UnboundedSender<ChildEvent>,
+    seen: &Seen,
+    turn: &Mutex<Turn>,
+) {
     let read = |line: String| {
         let line: Value = serde_json::from_str(&line).unwrap_or_default();
         seen.lines
@@ -111,17 +124,20 @@ async fn serve(mut lines: mpsc::UnboundedReceiver<String>, events: &mpsc::Unboun
     };
     while let Some(line) = lines.recv().await {
         let line = read(line);
-        if line["type"] != "prompt" {
+        if line["type"] != "prompt" || (line["id"] == STEER_ID && lock(turn).ended) {
             continue;
         }
         let mut text = line["message"].as_str().unwrap_or_default().to_owned();
+        if line["id"] == STEER_ID {
+            read_steer(turn);
+        }
         let hangs = text == HANG;
         let _ = events.send(ChildEvent::Answered);
         if text == ASK {
             let _ = events.send(ChildEvent::Question("which one?".into()));
         }
         // The work on the prompt: a few steps, or a few commands when it hangs. An abort ends it.
-        let mut refused = false;
+        let (mut refused, mut aborted) = (false, false);
         for _ in 0..3 {
             race::pause().await;
             let next = if hangs {
@@ -131,15 +147,33 @@ async fn serve(mut lines: mpsc::UnboundedReceiver<String>, events: &mpsc::Unboun
             };
             let Some(next) = next.map(&read) else { continue };
             match next["type"].as_str() {
+                Some("prompt") if next["id"] == STEER_ID => {
+                    read_steer(turn);
+                    text = format!("steered: {}", next["message"].as_str().unwrap_or_default());
+                }
                 Some("prompt") => refused = true,
-                Some("abort") => break,
-                Some("steer") => text = format!("steered: {}", next["message"].as_str().unwrap_or_default()),
+                Some("abort") => {
+                    aborted = true;
+                    break;
+                }
                 _ => {}
             }
+        }
+        {
+            let mut turn = lock(turn);
+            if turn.steers > 0 && !aborted {
+                continue;
+            }
+            turn.end();
         }
         let _ = events.send(ChildEvent::Idle {
             text: if refused { "already processing".into() } else { text },
             is_error: refused,
         });
     }
+}
+
+fn read_steer(turn: &Mutex<Turn>) {
+    let mut turn = lock(turn);
+    turn.steers = turn.steers.saturating_sub(1);
 }

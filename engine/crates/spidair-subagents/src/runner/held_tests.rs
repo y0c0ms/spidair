@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{LaunchRequest, Runner};
-use crate::child::tests::{LEAVE_A_JOB, WAIT_FOR_JOB, fake_program};
+use crate::child::tests::{LATE_STEER, LEAVE_A_JOB, WAIT_FOR_JOB, fake_program};
 use crate::model::{AgentDef, RunStatus, Segment};
 use crate::settings::Settings;
 
@@ -84,6 +84,19 @@ async fn a_child_that_dies_while_it_waits_for_its_job_keeps_its_report() {
         "{}",
         end.text
     );
+}
+
+/// The operator answers a run at the moment it ends: the answer was written to a child that was stopped before it read it.
+#[tokio::test]
+async fn a_reply_that_comes_as_the_run_ends_is_worked_on() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (runner, id) = run_at(dir.path(), LATE_STEER, "thinking").await;
+    assert!(
+        !runner.reply_or_steer(&id, "left").await.expect("a reply"),
+        "the run still worked"
+    );
+    let end = end_of(&runner, &id).await;
+    assert_eq!((end.status, end.text.as_str()), (RunStatus::Done, "steered: left"));
 }
 
 /// A steer and an interrupt of one response: the wait ended with the last reply, no abort was sent, and the child worked

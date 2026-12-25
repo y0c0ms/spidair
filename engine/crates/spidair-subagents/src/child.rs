@@ -145,10 +145,26 @@ pub struct Child {
 /// the child reads the lines in the order they were decided.
 #[derive(Debug, Default)]
 struct Turn {
-    /// Set while the child ended its reply and waits for its jobs: its agent is idle then.
+    /// Set while the child ended its reply and a run of it is still to come (a job of its own runs, or a steer is on its
+    /// way): its agent is idle then.
     held: Option<Held>,
+    /// Steers written to the child that it has not read yet.
+    steers: u32,
+    /// The end of the child's turn was reported, and nobody has prompted it since: it takes no steer.
+    ended: bool,
     /// What became of the last interrupt.
     interrupt: Interrupt,
+}
+
+impl Turn {
+    /// The end of the turn is reported now. With the check that led to it under one lock, no steer comes in between.
+    fn end(&mut self) {
+        self.ended = true;
+        self.steers = 0;
+        if self.interrupt == Interrupt::Asked {
+            self.interrupt = Interrupt::Reported;
+        }
+    }
 }
 
 /// What became of an interrupt of the child. An abort does not end the child's background jobs, and the result of one
@@ -164,15 +180,13 @@ enum Interrupt {
     Reported,
 }
 
-/// A settled child that waits for its jobs.
+/// A settled child whose next run is still to come.
 #[derive(Debug)]
 struct Held {
     /// The last message of its reply: its report, if no run follows.
     last: Option<Value>,
     /// When the wait is given up, unless the child says something before.
     until: Instant,
-    /// A steer went to the child as a prompt, and no run of it has started yet: `last` no longer answers an interrupt.
-    steered: bool,
 }
 
 fn lock(turn: &Mutex<Turn>) -> MutexGuard<'_, Turn> {
@@ -327,19 +341,22 @@ impl Child {
 impl Child {
     /// Sends a prompt.
     pub async fn prompt(&self, text: &str) -> Result<()> {
+        lock(&self.turn).ended = false;
         self.send(&prompt_command(text))
     }
 
-    /// Sends a steering message for the running turn. A child that waits for its jobs is idle and a `steer` would stay in
-    /// its queue until one ends: it gets a prompt, which starts a run (and is a steer when a job's end just has).
-    pub async fn steer(&self, text: &str) -> Result<()> {
+    /// Sends a steering message for the running turn: `false` when the end of that turn has been reported, and nothing is
+    /// sent. It goes as a prompt. The child may have ended its reply a moment ago (or wait for its jobs), and a `steer` would
+    /// stay in the queue of its idle agent: the operator's answer was lost that way. A prompt starts a run then, and is a
+    /// steer for a busy agent.
+    pub async fn steer(&self, text: &str) -> Result<bool> {
         let mut turn = lock(&self.turn);
-        if let Some(held) = &mut turn.held {
-            held.steered = true;
-            return self
-                .send(&json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"}));
+        if turn.ended {
+            return Ok(false);
         }
-        self.send(&json!({"type": "steer", "message": text}))
+        self.send(&json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"}))?;
+        turn.steers += 1;
+        Ok(true)
     }
 
     /// Resumes a paused child: the run limits its allocation leaves now, then the prompt. A paused child can be at work (a
@@ -349,6 +366,7 @@ impl Child {
         self.budget(left)?;
         let mut turn = lock(&self.turn);
         turn.interrupt = Interrupt::None;
+        turn.ended = false;
         self.send(&json!({"type": "prompt", "message": text, "streamingBehavior": "steer"}))
     }
 
@@ -517,7 +535,7 @@ struct Reader {
 /// How long a settled child may be silent while its jobs run. A build that waits for a lock prints nothing for a long time;
 /// a server the child forgot never ends, and its report must not wait for ever.
 const JOBS_SILENT: Duration = Duration::from_mins(30);
-/// How long the run that an ended job starts may take to begin, once no other job is left.
+/// How long the run that an ended job or a steer starts may take to begin, once no other job is left.
 const NEXT_RUN: Duration = Duration::from_secs(10);
 /// How often at most a child that prints is reported as heard.
 const HEARD_EVERY: Duration = Duration::from_mins(1);
@@ -573,24 +591,38 @@ impl Reader {
     }
 
     /// The child settled. That ends its run, unless jobs of its own are still running: the engine told it to end its reply
-    /// and wait for their results. A question, an abort and an error end the run at once.
+    /// and wait for their results. A question and an error end the run at once. None of them does while a steer is on its
+    /// way: the child goes on with that. An abort ends the run always.
     fn settled(&mut self, aborted: bool) {
         let last = self.last.take();
         if std::mem::take(&mut self.unasked) {
             return;
         }
-        let failed = last
-            .as_ref()
-            .is_some_and(|m| m["stopReason"] == "error" || m["stopReason"] == "aborted");
-        if self.jobs.is_empty() || self.asked || aborted || failed {
-            return self.end_segment(last);
+        let mut turn = lock(&self.turn);
+        if aborted || (turn.steers == 0 && self.is_report(last.as_ref())) {
+            turn.end();
+            drop(turn);
+            return self.emit(idle(last));
         }
-        lock(&self.turn).held = Some(Held {
+        turn.held = Some(Held {
             last,
-            until: Instant::now() + JOBS_SILENT,
-            steered: false,
+            until: Instant::now() + self.silence(),
         });
-        self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
+        drop(turn);
+        if !self.jobs.is_empty() {
+            self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
+        }
+    }
+
+    /// Whether `last` ends the run when no steer is on its way.
+    fn is_report(&self, last: Option<&Value>) -> bool {
+        let failed = last.is_some_and(|m| m["stopReason"] == "error" || m["stopReason"] == "aborted");
+        self.jobs.is_empty() || self.asked || failed
+    }
+
+    /// How long a settled child may say nothing before its last reply is the report.
+    fn silence(&self) -> Duration {
+        if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT }
     }
 
     /// Reports the end of the child's turn, with `last` as what it said.
@@ -599,12 +631,18 @@ impl Reader {
     }
 
     fn report_end(&self, end: ChildEvent) {
-        let mut turn = lock(&self.turn);
-        if turn.interrupt == Interrupt::Asked {
-            turn.interrupt = Interrupt::Reported;
-        }
-        drop(turn);
+        lock(&self.turn).end();
         self.emit(end);
+    }
+
+    /// Ends the turn of a child that waits, if `over` says so: the end to report, with what it said last.
+    fn end_wait(&self, over: impl FnOnce(&Turn, &Held) -> bool) -> Option<ChildEvent> {
+        let mut turn = lock(&self.turn);
+        if !turn.held.as_ref().is_some_and(|held| over(&turn, held)) {
+            return None;
+        }
+        turn.end();
+        turn.held.take().map(|held| idle(held.last))
     }
 
     fn send_abort(&self) {
@@ -613,36 +651,39 @@ impl Reader {
         }
     }
 
-    /// An interrupt of a held child: what it said last ends the segment, and its jobs go on. When a job's end or a steer
-    /// has started a run meanwhile, that run is aborted as any other.
+    /// An interrupt of a held child: what it said last ends the segment, and its jobs go on. When a job's end has started a
+    /// run meanwhile, or a steer is about to, that run is aborted as any other.
     fn interrupted(&mut self) {
-        let waiting = lock(&self.turn).held.take_if(|held| !held.steered);
-        match waiting {
-            Some(held) => self.end_segment(held.last),
+        match self.end_wait(|turn, _| turn.steers == 0) {
+            Some(end) => self.emit(end),
             None => self.send_abort(),
         }
     }
 
-    /// A steer of the held child that starts no run (refused, or handled at once): the wait goes on as before it, and an
-    /// interrupt that came behind the steer ends it.
-    fn steer_dropped(&mut self) {
+    /// The child has read a steer.
+    fn steer_read(&self) {
         let mut turn = lock(&self.turn);
-        if let Some(held) = &mut turn.held {
-            held.steered = false;
+        turn.steers = turn.steers.saturating_sub(1);
+    }
+
+    /// A steer that starts no run (refused, or handled at once). A held child waits for its jobs as before it, or has ended
+    /// when only the steer was waited for. An interrupt that came behind the steer ends the wait.
+    fn steer_dropped(&mut self) {
+        self.steer_read();
+        if lock(&self.turn).interrupt == Interrupt::Asked {
+            return self.interrupted();
         }
-        let interrupted = turn.interrupt == Interrupt::Asked;
-        drop(turn);
-        if interrupted {
-            self.interrupted();
+        let over = |turn: &Turn, held: &Held| turn.steers == 0 && self.is_report(held.last.as_ref());
+        if let Some(end) = self.end_wait(over) {
+            self.emit(end);
         }
     }
 
     /// Ends the wait for the child's jobs: what it said last is its report, with a word about the jobs that end with it.
     fn release_held(&mut self) {
-        let Some(held) = lock(&self.turn).held.take() else {
+        let Some(mut event) = self.end_wait(|_, _| true) else {
             return;
         };
-        let mut event = idle(held.last);
         if let ChildEvent::Idle { text, .. } = &mut event
             && !self.jobs.is_empty()
         {
@@ -653,7 +694,7 @@ impl Reader {
                 self.job_names()
             );
         }
-        self.report_end(event);
+        self.emit(event);
     }
 
     /// A run of the child begins: there is no wait any more. One that nobody asked for is aborted.
@@ -682,9 +723,8 @@ impl Reader {
             Some("agent_start") => self.run_began(),
             _ => {}
         }
-        let silence = if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT };
         if let Some(held) = &mut lock(&self.turn).held {
-            held.until = Instant::now() + silence;
+            held.until = Instant::now() + self.silence();
         }
     }
 
@@ -738,6 +778,7 @@ impl Reader {
             // A user message of a child is its supervisor's (its task, a reply, a steer): an open question is answered.
             "message_end" if v["message"]["role"] == "user" => {
                 self.asked = false;
+                self.steer_read();
                 self.emit(ChildEvent::Answered);
             }
             // The child's request waits for a usage window or a refusal: its owner sees why it does not move.
@@ -768,11 +809,11 @@ impl Reader {
         if v["success"] == false {
             let error = v["error"].as_str().unwrap_or_default();
             match v["command"].as_str() {
-                Some("prompt") if v["id"] != STEER_ID => self.emit(ChildEvent::Idle {
+                Some("prompt") if v["id"] != STEER_ID => self.report_end(ChildEvent::Idle {
                     text: error.to_owned(),
                     is_error: true,
                 }),
-                Some("prompt" | "steer") => {
+                Some("prompt") => {
                     self.emit(ChildEvent::Activity(format!("steer rejected: {error}")));
                     self.steer_dropped();
                 }
@@ -1114,9 +1155,9 @@ pub(crate) mod tests {
             json!({"type": "tool_execution_end", "toolName": "bash", "result": {"details": {"runs": []}}}),
             json!({"type": "turn_end"}),
             json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}),
-            json!({"type": "response", "command": "steer", "success": false, "error": "x"}),
+            json!({"type": "response", "command": "prompt", "id": STEER_ID, "success": false, "error": "x"}),
             json!({"type": "response", "command": "abort", "success": false, "error": "y"}),
-            json!({"type": "response", "command": "steer", "success": true, "data": {"disposition": "handled"}}),
+            json!({"type": "response", "command": "prompt", "id": STEER_ID, "success": true, "data": {"disposition": "handled"}}),
             json!({"type": "response", "command": "prompt", "success": true, "data": {"disposition": "handled"}}),
             json!({"no": "type"}),
         ]);
@@ -1396,8 +1437,15 @@ pub(crate) mod tests {
         let (child, mut rx) = Child::spawn(fake("rpc"), None).await.unwrap();
         child.abort().await.unwrap();
         assert_eq!(last(&until_idle(&mut rx).await), &idle("", false));
-        child.steer("left").await.unwrap();
+        assert!(!child.steer("late").await.unwrap(), "that turn has ended");
+        child.prompt("slow").await.unwrap();
+        assert!(child.steer("left").await.unwrap());
         assert_eq!(last(&until_idle(&mut rx).await), &idle("steered: left", false));
+        assert!(!child.steer("late").await.unwrap());
+        // A prompt to the paused child: it works, and takes steers.
+        child.resume(&Limits::default(), "slow").unwrap();
+        assert!(child.steer("right").await.unwrap());
+        assert_eq!(last(&until_idle(&mut rx).await), &idle("steered: right", false));
         child.prompt("reject").await.unwrap();
         assert_eq!(last(&until_idle(&mut rx).await), &idle("no model", true));
         child.prompt("fail").await.unwrap();
@@ -1552,6 +1600,16 @@ pub(crate) mod tests {
         out(&json!({"type": "agent_settled", "aborted": stop == "aborted"}));
     }
 
+    /// A steer of a busy agent. `late`: its reply had just ended, and nobody has read that yet: the prompt starts a run.
+    fn take_steer(message: &str, late: bool) {
+        if late {
+            agent_end("the reply before the steer", "stop");
+            out(&json!({"type": "agent_start"}));
+        }
+        out(&json!({"type": "message_end", "message": {"role": "user", "content": message}}));
+        agent_end(&format!("steered: {message}"), "stop");
+    }
+
     /// Starts a `sleeper` fake child that inherits stdin, stdout and stderr and outlives its parent. It ends when its
     /// stdin closes, which happens when the test drops its [`Child`]. A sleep would instead hold the test's inherited
     /// stdio for the whole sleep.
@@ -1574,6 +1632,8 @@ pub(crate) mod tests {
     pub(crate) const WAIT_FOR_JOB: &str = "wait for a job";
     /// The prompt on which it starts a job and works until aborted; the job's end then starts a run of its own.
     pub(crate) const LEAVE_A_JOB: &str = "leave a job";
+    /// A prompt whose reply ends just before the steer of it arrives.
+    pub(crate) const LATE_STEER: &str = "end as the steer comes";
 
     fn job_ended() {
         out(&json!({"type": "job_finished", "jobId": "job-1"}));
@@ -1699,8 +1759,8 @@ pub(crate) mod tests {
                 let depth = std::env::var("SPIDAIR_SUBAGENT_DEPTH").unwrap_or_default();
                 agent_end(&format!("depth {depth}: {prompt}"), "stop");
             }
-            // works until steered or aborted
-            "slow" => out(&json!({"type": "message_end", "message": assistant("thinking", "toolUse", 7)})),
+            // works until steered or aborted; the second one is about to end when the steer comes
+            LATE_STEER | "slow" => out(&json!({"type": "message_end", "message": assistant("thinking", "toolUse", 7)})),
             // asks its supervisor for 500 more tokens, and ends its turn
             "budget" => {
                 out(
@@ -1809,12 +1869,13 @@ pub(crate) mod tests {
         // The run the job's end started after an abort; it has no end unless another abort comes.
         let mut went_on = false;
         let mut at_work = false;
+        let mut ends_late = false;
         for line in std::io::stdin().lock().lines() {
             let line = line.unwrap();
             let cmd: Value = serde_json::from_str(&line).unwrap();
             let message = cmd["message"].as_str().unwrap_or_default();
             match cmd["type"].as_str().unwrap() {
-                "steer" | "abort" if waits_for_job => {}
+                "abort" if waits_for_job || scenario == "deaf" => {}
                 "abort" if starting => {
                     starting = false;
                     out(&json!({"type": "agent_start"}));
@@ -1849,12 +1910,14 @@ pub(crate) mod tests {
                     agent_end(&format!("answered: {message}"), "stop");
                 }
                 // The run a steer starts stops the job (its end is told) and reports.
-                "prompt" if waits_for_job && cmd["id"] == "steer" && cmd["streamingBehavior"] == "steer" => {
+                "prompt" if waits_for_job && cmd["id"] == STEER_ID && cmd["streamingBehavior"] == "steer" => {
                     waits_for_job = false;
                     out(&json!({"type": "agent_start"}));
+                    out(&json!({"type": "message_end", "message": {"role": "user", "content": message}}));
                     job_ended();
                     agent_end(&format!("steered: {message}"), "stop");
                 }
+                "prompt" if cmd["id"] == STEER_ID => take_steer(message, std::mem::take(&mut ends_late)),
                 "prompt" => {
                     touch(session.as_deref());
                     // A later prompt finds the job ended.
@@ -1862,13 +1925,9 @@ pub(crate) mod tests {
                     waits_for_job = message == WAIT_FOR_JOB;
                     leaves_job = message == LEAVE_A_JOB;
                     at_work = message == "ask beside a job";
+                    ends_late = message == LATE_STEER;
                     fake_prompt(message);
                 }
-                "steer" => {
-                    out(&json!({"type": "message_end", "message": {"role": "user", "content": message}}));
-                    agent_end(&format!("steered: {message}"), "stop");
-                }
-                "abort" if scenario == "deaf" => {}
                 "abort" => agent_end("", "aborted"),
                 "extension_ui_response" => agent_end(&line, "stop"),
                 "budget" => out(&json!({"type": "budget_seen", "line": cmd})),

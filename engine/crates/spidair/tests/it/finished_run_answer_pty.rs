@@ -143,6 +143,8 @@ fn an_answer_while_a_sibling_works_brings_each_report_once() {
     term.wait_for("running");
     term.send(b"\x1b6");
     term.wait_for("Which branch?");
+    // The one that asked has ended. Answered before that, it goes on with the answer and reports once.
+    term.wait_for("swarm 1");
     term.send(b"\x1b[C");
     term.send(b"\r");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -169,5 +171,37 @@ fn an_answer_while_a_sibling_works_brings_each_report_once() {
     // A report is in the result's text; the run's own row is not sent.
     assert_eq!(times("CHILD-WENT right"), 1, "{sent}");
     assert_eq!(times("CHILD-DONE"), 1, "{sent}");
+    term.quit();
+}
+
+/// The answer comes while the run that asked still works on its last reply: the run reads it, and what it says then is its one
+/// report.
+#[test]
+fn an_answer_to_a_run_that_still_works_is_read_by_it() {
+    let h = Harness::new(vec![]);
+    let gate = h.agent.join("the-child-may-end");
+    let released = gate.clone();
+    let mock = h.route(move |body| {
+        let reply = route(body);
+        if matches!(&reply, Reply::Text(text) if text == "CHILD-DONE") {
+            while !released.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        reply
+    });
+    let mut term = h.spawn_sized(&[], &[("SPIDAIR_GLYPHS", "unicode")], 160, 45);
+    term.wait_for(MODEL);
+    term.type_line("delegate this to a subagent");
+    term.wait_for("running");
+    term.send(b"\x1b6");
+    term.wait_for("Which branch?");
+    term.send(b"\x1b[C");
+    term.send(b"\r");
+    term.wait_until_gone("Which branch?");
+    std::fs::write(&gate, "").expect("the gate opens");
+    term.wait_for("PARENT-HEARD it");
+    let last = mock.requests().pop().expect("a request")["messages"].to_string();
+    assert_eq!(last.matches("CHILD-WENT right").count(), 1, "{last}");
     term.quit();
 }

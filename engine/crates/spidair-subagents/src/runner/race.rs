@@ -10,7 +10,7 @@ use spidair_testkit::race;
 
 use super::*;
 use crate::child::ChildCommand;
-use crate::child::pretend::{ASK, HANG, Seen, children_of, forget_children};
+use crate::child::pretend::{ASK, HANG, Seen, children_of, forget_children, steer_unseen};
 use crate::tool::{Remaining, allocation_of, launch_allocated};
 
 thread_local! {
@@ -196,10 +196,54 @@ fn two_replies_given_a_slot_at_once_prompt_the_child_once() {
         }
         race::quiet().await;
         let child = children_of(&id).pop().expect("a child");
-        assert_eq!(child.told("prompt").len(), 2, "the task, and one of the replies");
-        assert_eq!(child.told("steer").len(), 1, "the other reply");
+        let (steers, prompts): (Vec<_>, Vec<_>) =
+            child.told("prompt").into_iter().partition(|line| line["id"] == "steer");
+        assert_eq!(prompts.len(), 2, "the task, and one of the replies");
+        assert_eq!(steers.len(), 1, "the other reply");
         rig.quit(2).await;
     });
+}
+
+// The operator answers a run that is about to end.
+
+/// A reply that was taken is worked on: the next end of the run is the end of that work.
+async fn a_reply_as_the_run_ends(reply: Reply) {
+    let rig = Rig::new(1);
+    let id = rig.launch("work");
+    let target = id.clone();
+    let taken = rig
+        .beside(|runner| reply(runner, target, "the answer"))
+        .await
+        .expect("a reply");
+    // Before the run has a child a reply is refused, and its sender hears of it.
+    if taken.is_ok() {
+        let end = rig.segment(&id).await;
+        assert!(end.text.ends_with("the answer"), "the answer was lost: {}", end.text);
+    }
+    rig.quit(1).await;
+}
+
+#[test]
+fn a_reply_that_comes_as_the_run_ends_is_not_lost() {
+    race::explore(|| a_reply_as_the_run_ends(reply));
+}
+
+/// The reply as it was: what it finds working is steered, whatever the child has said by then.
+fn reply_that_steers_unseen(runner: Arc<Runner>, id: RunId, text: &'static str) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let run = runner.run(&id)?;
+        let found = run.found(&run.live());
+        match found {
+            Found::Working(Some(child)) => steer_unseen(&child, text),
+            _ => runner.reply(&id, text).await,
+        }
+    })
+}
+
+#[test]
+#[should_panic(expected = "the answer was lost")]
+fn a_steer_nobody_waits_for_is_found_by_exploration() {
+    race::find(|| a_reply_as_the_run_ends(reply_that_steers_unseen));
 }
 
 /// Two replies to a run that has finished, with one slot: the first revives it, and the second must not wait for the slot
