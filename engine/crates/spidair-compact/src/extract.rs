@@ -99,12 +99,19 @@ fn has_word(lower: &str, word: &str) -> bool {
 fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
+    // Where the text goes on after the newest blank run: a run is scanned once, not once for each of its characters.
+    let mut resumes = 0;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         let next = chars.peek().map_or(' ', |(_, n)| *n);
-        let rest = text[i + c.len_utf8()..].trim_start();
         let ends = matches!(c, '.' | '!' | '?') && next.is_whitespace()
-            || c == '\n' && (rest.starts_with(|n: char| n.is_uppercase()) || list_item(rest).is_some());
+            || c == '\n' && {
+                if resumes <= i {
+                    resumes = text.len() - text[i..].trim_start().len();
+                }
+                let line = text[resumes..].lines().next().unwrap_or("");
+                line.starts_with(char::is_uppercase) || list_item(line).is_some()
+            };
         if ends {
             out.push(text[start..=i].trim());
             start = i + c.len_utf8();
@@ -448,7 +455,7 @@ fn total_lines(details: Option<&Value>, text: &str) -> Option<u64> {
     }
     if let Some((more, rest)) = tail.strip_prefix('[').and_then(|t| t.split_once(" more lines in file")) {
         let offset = rest.split("offset=").nth(1).and_then(num)?;
-        return Some(offset.saturating_sub(1) + num(more)?);
+        return offset.saturating_sub(1).checked_add(num(more)?);
     }
     (!text.is_empty()).then_some(text.lines().count() as u64)
 }
@@ -552,7 +559,8 @@ fn commit(command: &str, output: &str) -> Option<String> {
     let from_output = output.lines().find_map(|l| {
         let (head, subject) = l.trim().strip_prefix('[')?.split_once("] ")?;
         let hash = head.split_whitespace().last()?;
-        (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{hash}: {subject}"))
+        (hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| format!("{hash}: {}", flat(subject, 120)))
     });
     from_output.or_else(|| {
         let rest = command
@@ -722,6 +730,44 @@ pub(crate) mod tests {
 
     fn fresh(msgs: &[Message]) -> Sections {
         sections(&items(&sources(msgs, 0)))
+    }
+
+    #[test]
+    fn a_long_blank_run_is_scanned_once() {
+        // A pasted table or log can hold a long run of spaces or blank lines. Each character looked ahead over the rest of
+        // the run, so 300 KB took minutes, with the session locked.
+        let start = std::time::Instant::now();
+        for blank in [" ", "\n", "\t\n", "\n- "] {
+            let text = format!("Never push to main.{}Always run the tests", blank.repeat(300_000));
+            assert!(is_instruction(&text));
+            assert_eq!(sentences(&text).first(), Some(&"Never push to main."));
+        }
+        let blocks = "<system-reminder>x</system-reminder>\n".repeat(30_000);
+        assert_eq!(fresh(&[user(&format!("{blocks}hello"))]).user, ["hello (#0)"]);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 20, "{took:?}");
+    }
+
+    #[test]
+    fn a_huge_number_or_subject_in_a_result_is_no_overflow() {
+        let max = u64::MAX;
+        let s = fresh(&[
+            call("1", "read", json!({"path": "a.rs"})),
+            result(
+                "1",
+                &format!("x\n[{max} more lines in file. Use offset={max} to continue.]"),
+                None,
+            ),
+            call("2", "bash", json!({"command": "git commit -m x"})),
+            result("2", &format!("[main 1234567] {}", "z".repeat(100_000)), None),
+        ]);
+        assert_eq!(s.working, ["a.rs R read#1"]);
+        assert_eq!(s.commits.len(), 1);
+        assert!(
+            s.commits[0].starts_with("1234567: zzz") && s.commits[0].len() < 150,
+            "{}",
+            s.commits[0].len()
+        );
     }
 
     #[test]

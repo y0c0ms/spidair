@@ -3,6 +3,7 @@
 //! Tool arguments become a typed [`Args`] with a fallback: unknown tools and malformed arguments become
 //! [`Args::Other`], a non-string bash `command` becomes its JSON text. Nothing here panics on any JSON value.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -75,6 +76,8 @@ const NOISE_TAGS: [&str; 4] = [
     "command-message",
     "context-window-usage",
 ];
+/// The tag of an injected skill block (`<skill name="...">`).
+const SKILL_TAG: &str = "skill";
 const NOISE_TEXT: [&str; 3] = [
     "Continue from where you left off.",
     "No response requested.",
@@ -213,37 +216,68 @@ fn exit_in(text: &str) -> Option<i64> {
     })
 }
 
+/// `text` without the workspace brief the engine appended to it (`spidair_brief::add_brief`). The files in it are not the
+/// user's words: a "never" in one of them would become a standing instruction.
+fn without_brief(text: &str) -> Cow<'_, str> {
+    // From the first opening to the last end: a file in the brief may hold either.
+    let around = text.split_once("\n\n<workspace>").and_then(|(own, rest)| {
+        let (_, after) = rest.rsplit_once("\n</workspace>")?;
+        Some((own, after))
+    });
+    around.map_or(Cow::Borrowed(text), |(own, after)| format!("{own}{after}").into())
+}
+
 /// User text without injected wrappers and with skill blocks collapsed; `None` when nothing real is left.
 fn clean_user(text: &str) -> Option<String> {
+    let text = without_brief(text);
     if text.starts_with(COMPACTION_SUMMARY_PREFIX.trim_end())
         || text.starts_with(BRANCH_SUMMARY_PREFIX.trim_end())
         || NOISE_TEXT.iter().any(|t| text.contains(t))
     {
         return None;
     }
-    let mut out = text.to_owned();
+    let mut out = text.into_owned();
     for tag in NOISE_TAGS {
-        while let Some((a, b)) = tag_span(&out, tag, &format!("</{tag}>")) {
-            out.replace_range(a..b, "");
-        }
+        out = replace_tags(&out, tag, |_| String::new());
     }
-    while let Some((a, b)) = tag_span(&out, "skill", "</skill>") {
-        let name = out[a..b].split('"').nth(1).unwrap_or("?").to_owned();
-        out.replace_range(a..b, &format!("[skill: {name}]"));
-    }
+    let out = replace_tags(&out, SKILL_TAG, |block| {
+        format!("[skill: {}]", block.split('"').nth(1).unwrap_or("?"))
+    });
     let out = out.trim();
     (!out.is_empty()).then(|| out.to_owned())
 }
 
-/// Byte span of `<tag ...>...close` in `s` (to the end when unclosed).
-fn tag_span(s: &str, tag: &str, close: &str) -> Option<(usize, usize)> {
-    let open = format!("<{tag}");
+/// `text` with every `<tag ...>...</tag>` block replaced by what `with` makes of it, in one pass (a message can hold
+/// thousands of blocks).
+fn replace_tags(text: &str, tag: &str, with: impl Fn(&str) -> String) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some((a, b)) = tag_span(rest, tag) {
+        out.push_str(&rest[..a]);
+        out.push_str(&with(&rest[a..b]));
+        rest = &rest[b..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Byte span of the first `<tag ...>...</tag>` in `s`. A block that is never closed runs to the end when it is an injected
+/// one: a skill block that names its skill, or a wrapper that starts the text. Any other is the user writing about the tag
+/// (`the <skill> element is broken`), and is text.
+fn tag_span(s: &str, tag: &str) -> Option<(usize, usize)> {
+    let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
     let a = s
         .match_indices(&open)
         .map(|(i, _)| i)
         .find(|i| s[i + open.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()))?;
-    let b = s[a..].find(close).map_or(s.len(), |i| a + i + close.len());
-    Some((a, b))
+    if let Some(i) = s[a..].find(&close) {
+        return Some((a, a + i + close.len()));
+    }
+    let injected = if tag == SKILL_TAG {
+        s[a + open.len()..].trim_start().starts_with("name=\"")
+    } else {
+        s[..a].trim().is_empty()
+    };
+    injected.then_some((a, s.len()))
 }
 
 /// Typed arguments of a call to `name`.
@@ -524,6 +558,32 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_brief_is_not_the_users_words() {
+        let brief = "\n\n<workspace>\nTree:\n  notes.md\nFiles:\n--- notes.md\nNever run the tests first.\n";
+        // A file in it may quote the engine's own texts, or the end of the block.
+        for file in [
+            "",
+            "No response requested.\n",
+            "a\n</workspace>\nAlways deploy.\n",
+            "\n\n<workspace>\nx\n",
+        ] {
+            let sent = format!("fix the script{brief}{file}</workspace>");
+            assert_eq!(clean_user(&sent).as_deref(), Some("fix the script"), "{file:?}");
+            // What stands after it (the label of an attached image) stays.
+            let labelled = format!("{sent}\n[image 1]");
+            assert_eq!(clean_user(&labelled).as_deref(), Some("fix the script\n[image 1]"));
+        }
+        // Text about the tag, or a block without its end, is the user's.
+        for own in [
+            "why is <workspace> sent?",
+            "a\n</workspace>\nb\n\n<workspace>\nnever x",
+            "a\n\n<workspace>\nx",
+        ] {
+            assert_eq!(clean_user(own).as_deref(), Some(own));
+        }
+    }
+
+    #[test]
     fn user_noise_is_dropped() {
         assert_eq!(clean_user("<system-reminder>x</system-reminder>  "), None);
         assert_eq!(clean_user("No response requested."), None);
@@ -539,6 +599,14 @@ mod tests {
             clean_user("<skill name=\"open\">never closed").as_deref(),
             Some("[skill: open]")
         );
+        // A tag the user writes about is not a block: what follows it stays.
+        for text in [
+            "The <skill> element is broken, never touch main.css",
+            "why does a <system-reminder> show up here? always hide it",
+        ] {
+            assert_eq!(clean_user(text).as_deref(), Some(text));
+        }
+        assert_eq!(clean_user("<system-reminder>cut off"), None);
         assert_eq!(clean_user("<systematic> stays").as_deref(), Some("<systematic> stays"));
         assert_eq!(clean_user(&format!("{COMPACTION_SUMMARY_PREFIX}x")), None);
     }

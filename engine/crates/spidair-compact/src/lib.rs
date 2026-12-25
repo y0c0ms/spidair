@@ -118,6 +118,8 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 #[cfg(test)]
+mod hostile;
+#[cfg(test)]
 mod tests {
     use serde_json::json;
     use spidair_types::Message;

@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- compaction: sentences of the files in the workspace brief no longer become your standing instructions, a pasted log or table no longer hangs it, a `<skill>` tag you write about no longer drops the rest of your message, and "Compacted from N tokens" is right after a failed answer (engine/rescue-compact)
 - approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
 - tools: the mutation check of a branch builds the browser search code and its tests (the `gemini` feature); before, every changed line there counted as untested (engine/mutants-gemini)
 - Subagents: an interrupted or stopped run stays stopped (also with a steer behind it, a job that ends, or a reply waiting for a slot), the report of a child that waits for its job is kept and shown, background workers' tokens count, and two replies cannot take the same budget (engine/subagent-reports).

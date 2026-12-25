@@ -176,7 +176,7 @@ fn fold_repeats(list: &[String]) -> Vec<String> {
     let mut kept: Vec<Rule> = Vec::new();
     for rule in list.iter().rev().map(|item| Rule::new(item)) {
         match kept.iter_mut().find(|k| k.same(&rule)) {
-            Some(newest) => newest.entry.count += rule.entry.count,
+            Some(newest) => newest.entry.count = newest.entry.count.saturating_add(rule.entry.count),
             None => kept.push(rule),
         }
     }
@@ -598,6 +598,25 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_cut_code_block_in_an_item_does_not_hide_the_next_sections() {
+        let text = "[Standing Instructions]\n- never write\n  ```\n  foo (#0)\n\n[Working Set]\n- a.rs W\n\n[User Messages]\n\
+                    - look\n  ```\n  let x = 1; … [cut; recall expand #3] (#3)\n\n[Earlier Summary]\n## Goal\nship the heron\n\n\
+                    ---\n\n[user] look (#3)\n\n---\n\nuse recall";
+        let s = parse(text);
+        assert_eq!(s.instructions, ["never write\n```\nfoo (#0)"]);
+        assert_eq!(s.working, ["a.rs W"]);
+        assert_eq!(s.user, ["look\n```\nlet x = 1; … [cut; recall expand #3] (#3)"]);
+        assert_eq!(s.earlier, [("## Goal".to_owned(), vec!["ship the heron".to_owned()])]);
+    }
+
+    #[test]
+    fn a_count_at_the_limit_does_not_overflow() {
+        let rule = "always run the linter first [x18446744073709551615] (#1)".to_owned();
+        let folded = fold_repeats(&[rule.clone(), "always run the linter first (#2)".to_owned(), rule]);
+        assert_eq!(folded, ["always run the linter first [x18446744073709551615] (#1)"]);
     }
 
     #[test]

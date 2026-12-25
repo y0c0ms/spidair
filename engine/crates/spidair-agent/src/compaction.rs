@@ -1,7 +1,7 @@
 //! Compaction hook: when the agent shrinks its conversation (automatically when idle over a threshold, or by
 //! [`crate::Agent::compact`]). The host implements [`Compaction`]: it writes the entry and returns the replacement.
 
-use spidair_types::{BoxFuture, CancelToken, Message, Model, Result};
+use spidair_types::{BoxFuture, CancelToken, Message, Model, Result, StopReason};
 
 /// The result of one compaction.
 #[derive(Debug, Clone)]
@@ -45,7 +45,8 @@ pub trait Compaction: Send + Sync {
 }
 
 /// Context tokens of a conversation: the usage of its last assistant message (input + output + cache read + cache
-/// write). 0 when there is no assistant message.
+/// write). A response that failed or was aborted before it reported any usage says nothing about the size and is passed
+/// over. 0 when there is no other assistant message.
 pub fn context_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
@@ -53,7 +54,9 @@ pub fn context_tokens(messages: &[Message]) -> u64 {
         .find_map(|m| match m {
             Message::Assistant(a) => {
                 let u = &a.usage;
-                Some(u.input + u.output + u.cache_read + u.cache_write)
+                let total = u.input + u.output + u.cache_read + u.cache_write;
+                let unreported = total == 0 && matches!(a.stop_reason, StopReason::Error | StopReason::Aborted);
+                (!unreported).then_some(total)
             }
             _ => None,
         })
