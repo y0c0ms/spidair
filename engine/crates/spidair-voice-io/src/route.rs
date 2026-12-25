@@ -9,7 +9,6 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::process::Command;
 
 /// The start of the names of the nodes this helper creates; the process id follows, so a crashed helper's module is
 /// found and unloaded by the next one.
@@ -180,7 +179,8 @@ pub(crate) fn resolve(
 }
 
 fn pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new("pactl").args(args).env("LC_ALL", "C").output().ok()?;
+    let mut command = crate::child::command("pactl").ok()?;
+    let out = command.args(args).env("LC_ALL", "C").output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

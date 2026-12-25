@@ -5493,6 +5493,7 @@ name = "spidair-voice-io"
 version = "0.2.11"
 dependencies = [
  "loom",
+ "nix 0.32.0",
  "nnnoiseless",
  "proptest",
  "serde",

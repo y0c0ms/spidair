@@ -5,13 +5,13 @@
 //! Capture is a thread that reads raw s16le mono at the capture rate and sends frames of 512 samples to the main loop, paced by
 //! the device. Playback is a thread that writes the samples the session takes, so the output is fed in the capture clock.
 //!
-//! Both tools are owned by the session through [`Tool`]: the session kills and reaps them when it closes, so a helper that
-//! is closed (voice off) leaves no `parec` or `paplay` behind. A helper that crashes closes its pipes, and both tools exit on
-//! their next write or read (a broken pipe), so they do not outlive it either. Which devices they open is [`crate::route`]'s.
+//! The tools are owned by the session through [`Tool`]: the session kills and reaps them when it closes, so a helper that
+//! is closed (voice off) leaves no `parec` or `paplay` behind. A helper that ends in any other way (a signal, a kill, a
+//! panic) takes them with it too ([`crate::child`]). Which devices they open is [`crate::route`]'s.
 
 use crate::rig::Msg;
 use std::io::{BufRead, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -200,13 +200,16 @@ fn raw_args(device: Option<&str>, latency_ms: u32) -> Vec<String> {
 }
 
 fn spawn(tool: &str, args: &[String], stdin: Stdio, stdout: Stdio) -> Result<Child, String> {
-    Command::new(tool)
-        .args(args)
-        .env("LC_MESSAGES", "C")
-        .stdin(stdin)
-        .stdout(stdout)
-        .stderr(Stdio::null())
-        .spawn()
+    crate::child::command(tool)
+        .and_then(|mut command| {
+            command
+                .args(args)
+                .env("LC_MESSAGES", "C")
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(Stdio::null())
+                .spawn()
+        })
         .map_err(|e| format!("{tool} cannot be started: {e}"))
 }
 

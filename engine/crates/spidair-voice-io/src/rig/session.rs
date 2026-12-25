@@ -616,7 +616,14 @@ impl Session {
             Command::DistrustCanceller => self.distrust_canceller(),
             Command::Ptt { down } => self.switches.ptt = down,
             Command::Mute { on } => self.switches.mute = on,
-            Command::RigSuspend => self.suspend(),
+            Command::RigSuspend => {
+                // The rig's way to a panic with the devices open (tests/rig/orphans.rs).
+                assert!(
+                    std::env::var_os("SPIDAIR_RIG_PANIC").is_none(),
+                    "the rig asked for a panic"
+                );
+                self.suspend();
+            }
             Command::Open(_) | Command::Close => {}
         }
     }

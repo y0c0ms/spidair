@@ -3,6 +3,7 @@
 //! echo path, the canceller behind a trait, and the speech service clients (HTTP, a fake endpoint in the tests).
 
 pub mod capture;
+pub mod child;
 pub mod clients;
 pub mod device;
 pub mod endpoint;
