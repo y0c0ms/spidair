@@ -393,8 +393,9 @@ fn settings_change_the_boot_animation_on_disk_and_the_env_shows_through() {
     term.send(b"/");
     term.send(b"boot");
     term.send(ENTER);
-    // The help line is cut at this width after `SPIDAIR_`.
-    term.wait_for("The start-up animation. SPIDAIR_");
+    // The help wraps in the panel: it names the variable whole.
+    term.wait_for("The start-up animation.");
+    term.wait_for("SPIDAIR_BOOT");
     esc(&mut term);
     esc(&mut term);
     term.wait_gone("esc to prompt");
