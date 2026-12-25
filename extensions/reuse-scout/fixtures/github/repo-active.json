@@ -1,0 +1,14 @@
+{
+  "full_name": "Lulzx/zpdf",
+  "html_url": "https://github.com/Lulzx/zpdf",
+  "description": "Zero-copy PDF text extraction library written in Zig. High-performance, memory-mapped parsing with SIMD acceleration.",
+  "stargazers_count": 926,
+  "pushed_at": "2026-08-13T15:28:24Z",
+  "archived": false,
+  "fork": false,
+  "license": {
+    "key": "cc0-1.0",
+    "name": "Creative Commons Zero v1.0 Universal",
+    "spdx_id": "CC0-1.0"
+  }
+}
