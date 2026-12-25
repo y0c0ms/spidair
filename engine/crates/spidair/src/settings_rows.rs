@@ -464,7 +464,7 @@ fn prompt(settings: &Value) -> Vec<SettingRow> {
         "Workspace brief",
         RowKind::Toggle,
         json!(brief_enabled(Some(crate::profile::INTERACTIVE), saved)),
-        "Sends the workspace brief with each prompt. Unset: on in interactive, off in headless (print/benchmark) runs.",
+        "Sends the workspace brief with the first prompt of a conversation. Unset: on in interactive, off in headless (print/benchmark) runs.",
     )]
 }
 

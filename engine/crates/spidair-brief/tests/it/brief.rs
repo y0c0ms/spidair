@@ -1,13 +1,22 @@
 //! Behaviour of the workspace brief through its public API. Every workspace is a temp dir.
 #![expect(clippy::expect_used, reason = "test helpers fail the test on misuse")]
 
-use spidair_brief::{add_brief, brief_enabled, build_block};
+use spidair_brief::brief_enabled;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
 const MARKER: &str = "<workspace>";
 const INTRO: &str = "Files below are already read. Do not read them again unless you change them.";
+
+/// The block and the briefed prompt of a conversation whose system prompt holds none of the files.
+fn build_block(prompt: &str, cwd: &Path) -> String {
+    spidair_brief::build_block(prompt, cwd, "")
+}
+
+fn add_brief(prompt: &str, cwd: &Path) -> String {
+    spidair_brief::add_brief(prompt, cwd, "")
+}
 
 /// A temp workspace with the given files (relative path, body).
 fn ws(files: &[(&str, &str)]) -> TempDir {

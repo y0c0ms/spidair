@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- workspace brief: a file with a password in JSON, a connection string or any other credential the redaction knows is named and no longer sent to the provider; a file is found by its bare name (`prompts.rs`, `claude.md`, `Makefile`); text in a file cannot end the block and pose as your words; `AGENTS.md` and `CLAUDE.md` are not sent a second time; the setting says that the brief goes once per conversation (engine/rescue-brief)
 - edit: a match with plain quotes or dashes changes only the text it matched (it rewrote the whole line, `r²` became `r2`), and `"foo "` no longer matches inside `foobar` (engine/tools-exact)
 - approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
 - tools: the mutation check of a branch builds the browser search code and its tests (the `gemini` feature); before, every changed line there counted as untested (engine/mutants-gemini)

@@ -58,6 +58,8 @@ pub(crate) struct RpcHost {
     brief_root: Mutex<Option<PathBuf>>,
     /// The workspace to brief again after a new session (`new_session`); None when the brief is off.
     brief_cwd: Option<PathBuf>,
+    /// The system prompt of the run: a rules file in it is not briefed again.
+    base_prompt: String,
     /// Where the session's changes (a new session, a model switch, a name) are written; None keeps nothing.
     saver: Option<SaverHandle>,
     /// The catalogue the newest read produced ([`Config::refresh_models`], Ctrl+D's re-read), with the generation of
@@ -93,6 +95,7 @@ impl RpcHost {
             ),
             brief_root: Mutex::new(brief.then(|| cwd.to_path_buf())),
             brief_cwd: brief.then(|| cwd.to_path_buf()),
+            base_prompt: String::new(),
             usage,
             config,
             saver: None,
@@ -102,6 +105,13 @@ impl RpcHost {
             budget: None,
             switched: None,
         }
+    }
+
+    /// The same host, for a run whose system prompt is `base_prompt`.
+    #[must_use]
+    pub(crate) fn with_base_prompt(mut self, base_prompt: String) -> Self {
+        self.base_prompt = base_prompt;
+        self
     }
 
     /// The same host, setting `budget` for the `budget` command.
@@ -287,15 +297,17 @@ impl spidair_rpc::Host for RpcHost {
     fn prepare_prompt(&self, text: &str, history: &[Message]) -> Prepared {
         // The skill is matched on the prompt as sent, then the brief is added (as in the print and line modes).
         let steer = self.skills.as_ref().and_then(|s| s.message_for(text, history));
+        let mut brief_root = self.brief_root.lock().unwrap_or_else(PoisonError::into_inner);
+        if history.is_empty() {
+            // The prompt before was refused and is gone from the history, its block with it: this one is the first again.
+            brief_root.clone_from(&self.brief_cwd);
+        }
         // Once per conversation: a history that already holds the block (a resumed session) gets no second one.
-        let root = self
-            .brief_root
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let root = brief_root
             .take()
             .filter(|_| !history.iter().any(crate::interactive::has_brief));
         Prepared {
-            text: root.map_or_else(|| text.to_owned(), |root| add_brief(text, &root)),
+            text: root.map_or_else(|| text.to_owned(), |root| add_brief(text, &root, &self.base_prompt)),
             steer,
         }
     }
@@ -469,6 +481,25 @@ mod tests {
         let first = host.prepare_prompt("one", &[]).text;
         assert!(first.starts_with("one\n\n<workspace>"), "{first}");
         assert_eq!(host.prepare_prompt("two", &[user(&first)]).text, "two");
+    }
+
+    #[test]
+    fn the_prompt_after_a_refused_first_one_is_briefed() {
+        let (host, _dir) = briefing_host();
+        assert!(host.prepare_prompt("refused", &[]).text.contains("<workspace>"));
+        // The refused prompt was taken out of the history.
+        assert!(host.prepare_prompt("again", &[]).text.contains("<workspace>"));
+        // After a compaction the history has no block, but it is not a new conversation.
+        assert_eq!(host.prepare_prompt("later", &[user("the summary")]).text, "later");
+    }
+
+    #[test]
+    fn the_rules_file_of_the_system_prompt_is_not_briefed() {
+        let (host, dir) = briefing_host();
+        std::fs::write(dir.path().join("AGENTS.md"), "Be brief.").unwrap();
+        let host = host.with_base_prompt("You help.\nBe brief.\n".to_owned());
+        let text = host.prepare_prompt("one", &[]).text;
+        assert!(text.contains("--- main.rs") && !text.contains("Be brief."), "{text}");
     }
 
     #[test]

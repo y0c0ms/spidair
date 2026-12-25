@@ -106,7 +106,7 @@ impl Prompts {
         if agent.messages().iter().any(has_brief) {
             return text.to_owned();
         }
-        add_brief(text, root)
+        add_brief(text, root, &self.base_prompt)
     }
 
     /// The conversation was replaced: the next prompt is briefed unless the new history already holds a brief.

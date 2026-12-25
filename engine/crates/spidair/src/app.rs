@@ -312,7 +312,7 @@ impl App {
         let root = self.brief_root.take();
         let briefed = root
             .filter(|_| !self.agent.messages().iter().any(crate::interactive::has_brief))
-            .map(|root| add_brief(text, &root));
+            .map(|root| add_brief(text, &root, &self.base_prompt));
         let text = briefed.as_deref().unwrap_or(text);
         let next = {
             let run = self.agent.prompt(UserMessage::new(text));

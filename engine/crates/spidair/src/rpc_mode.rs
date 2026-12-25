@@ -68,6 +68,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         session,
         wiring,
         todo,
+        base_prompt,
         ..
     } = build_with(
         args,
@@ -159,6 +160,7 @@ pub(crate) async fn run(args: &Args, extra: Vec<Box<dyn Extension>>) -> Result<u
         )
         .with_saver(saver.handle())
         .with_session_switched(Arc::new(switched))
+        .with_base_prompt(base_prompt)
         .with_budget(host_budget),
     );
     spidair_types::startup_steps::started();
