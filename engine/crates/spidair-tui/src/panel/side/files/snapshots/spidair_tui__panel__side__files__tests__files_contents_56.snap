@@ -1,0 +1,19 @@
+---
+source: crates/spidair-tui/src/panel/side/files/tests.rs
+expression: "screen(&render(&mut v, 56, 15))"
+---
+ 1  session   2  /                              + pin
+/workspidair-devengine
+ [needs_approval                   ]  Names   Contents
+[ ] changed only                              sort: name
+────────────────────────────────────────────────────────
+⠋ searching engine… 312 files · 2 matches
+
+src/app/approval.rs:118
+  pub fn needs_approval(call: &ToolCall) -> bool {
+src/app/approval.rs:204
+  if needs_approval(call) && !self.allow_all {
+
+ ↵ open
+typing searches engine and its subfolders · tab names o…
+enter opens · shift+enter sets the root · alt+p pins · …
