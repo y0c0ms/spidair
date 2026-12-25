@@ -12,6 +12,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 - todo: an answer in the Todo tab asks before its request re-writes a cached prompt, and one given while the engine stops for a restart leaves the question open instead of being lost (engine/todo-answer-asks-first)
 
 ## 2026-12-24
+- voice: the clock and the word being read out move on the panel without a run; muting the mic keeps the button that stops the speech; Enter sends the prompt again after voice ended with the speed picker open; who gets your words is also said when voice starts by itself (engine/voice-panel)
 - voice: an answer that repeats the words of the question is sent, not dropped as an echo, and an utterance that is still dropped as one is said on the panel; a cough after a sentence no longer drops the sentence; noise and a run that ends without words no longer leave old text or "Thinking..." on the panel (engine/voice-own-words)
 - subagents: a reply to a run that is just being stopped or suspended waits until its process has exited; before, a second process could start on the same session file and damage the conversation (engine/fix-second-child-spidair)
 - tests: the merge gate runs the same random schedules and property cases every time, so a branch is red only for its own fault; new ones run every night, and what they find is saved and reported (engine/fix-second-child-spidair)

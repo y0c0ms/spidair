@@ -222,7 +222,7 @@ fn paint_box(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: 
 /// when open, is drawn over the transcript above the box, at the speed control.
 fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, hits: &mut Vec<(Rect, Hit)>) {
     let (strip, controls, now) = (view.strip, view.controls, view.now);
-    let speaking = strip.state() == VoiceState::Speaking;
+    let speaking = strip.turn() == VoiceState::Speaking;
     let labels: Vec<(Hit, String, Style)> = call_controls()
         .into_iter()
         .map(|hit| match hit {
@@ -305,7 +305,7 @@ fn paint_turn_line(area: Rect, buf: &mut Buffer, theme: &Theme, view: View<'_>, 
 fn turn_pieces(strip: &VoiceStrip, glyphs: PanelGlyphs, theme: &Theme) -> Vec<(String, Style)> {
     let text = theme.fg(Token::Text);
     let dot = glyphs.dot;
-    match strip.state() {
+    match strip.turn() {
         _ if strip.output_lost().is_some() => vec![("speech paused".to_owned(), text)],
         VoiceState::Speaking => vec![
             (glyphs.bars.to_owned(), theme.fg(Token::Accent)),
@@ -485,7 +485,7 @@ fn reply_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
     let dim = theme.fg(Token::Dim);
     let old = strip.answer_is_old();
     let segments = strip.answer_at(Some(now));
-    let speaking = strip.state() == VoiceState::Speaking;
+    let speaking = strip.turn() == VoiceState::Speaking;
     let spoken = segments.iter().take_while(|s| s.shade == Shade::Spoken).count();
     let current = (speaking && !old && spoken < segments.len()).then_some(spoken);
     let words: Vec<Word> = segments
@@ -520,7 +520,7 @@ fn you_words(view: View<'_>, theme: &Theme) -> (Vec<Word>, Option<usize>) {
         theme.fg(Token::Text)
     };
     let mut words = strip.said().map_or_else(Vec::new, |said| plain_words(&said, style));
-    if strip.state() == VoiceState::Thinking {
+    if strip.turn() == VoiceState::Thinking {
         if !words.is_empty() {
             words.extend(plain_words("·", dim));
         }

@@ -110,13 +110,15 @@ pub struct VoiceStrip {
     filler: Option<String>,
     /// The named output device that is gone.
     output_lost: Option<String>,
-    /// The final transcript and when it arrived: shown for two seconds.
-    final_line: Option<(String, Instant)>,
+    /// The final transcript: shown until the next utterance or the power off (operator, 2026-12-21).
+    final_line: Option<String>,
     /// A failure notice (F13, F16) for the live line, until the next utterance (or the next power on).
     notice: Option<String>,
-    /// The remote-provider note, until the first utterance or the power off (VM-98).
+    /// A line of information, until the first utterance or the power off.
     note: Option<String>,
-    /// The note was said this session: it is said once, not once per power state (VM-98).
+    /// Who gets the user's words, for as long (VM-98). A note of its own, so no other note takes its place.
+    remote: Option<String>,
+    /// That note was said this session: it is said once, not once per power state (VM-98).
     note_said: bool,
     /// When voice turned on, for the elapsed time.
     started: Option<Instant>,
@@ -149,9 +151,6 @@ struct Pace {
     ends: Option<Vec<u64>>,
 }
 
-/// How long the final transcript stays on the live line: until the next utterance or the power off (operator, 2026-12-21:
-/// the You row showed nothing two seconds after the user spoke; design 12.1 said two).
-const FINAL_FOR: Duration = Duration::MAX;
 /// The words of the answer the status line shows at most ("Speaking: \<first words\>").
 const FIRST_WORDS: usize = 6;
 
@@ -205,10 +204,10 @@ impl VoiceStrip {
             // An utterance is the next thing the call says: a failure notice (F13) and the note give way to it.
             SpeechEvent::Partial(text) => {
                 self.notice = None;
-                self.note = None;
+                self.clear_notes();
                 self.partial = Some(text);
             }
-            SpeechEvent::Heard(text) => self.heard_final(text, now),
+            SpeechEvent::Heard(text) => self.heard_final(text),
             SpeechEvent::Held(text) => {
                 self.partial = None;
                 self.held = Some(text);
@@ -267,18 +266,33 @@ impl VoiceStrip {
         self.filler = None;
         self.output_lost = None;
         // The remote note was said this session (VM-98): it does not come back with the next power on.
+        self.clear_notes();
+    }
+
+    fn clear_notes(&mut self) {
         self.note = None;
+        self.remote = None;
+    }
+
+    /// The notes before the first utterance: who gets the words first.
+    fn notes(&self) -> Option<String> {
+        let notes: Vec<&str> = [&self.remote, &self.note]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
 
     /// An utterance's final text: the answer on the panel is of the turn before from here.
-    fn heard_final(&mut self, text: String, now: Instant) {
+    fn heard_final(&mut self, text: String) {
         self.notice = None;
-        self.note = None;
+        self.clear_notes();
         self.partial = None;
         self.held = None;
         self.answer.old = true;
         self.phase = Some(VoiceState::Heard);
-        self.final_line = Some((text.clone(), now));
+        self.final_line = Some(text.clone());
         self.heard = text;
     }
 
@@ -342,8 +356,14 @@ impl VoiceStrip {
         } else if self.muted {
             VoiceState::Muted
         } else {
-            self.phase.unwrap_or(VoiceState::Listening)
+            self.turn()
         }
+    }
+
+    /// The state of the call under a mute: a muted mic does not stop the reply being read out.
+    #[must_use]
+    pub fn turn(&self) -> VoiceState {
+        self.phase.filter(|_| self.on).unwrap_or(VoiceState::Listening)
     }
 
     /// The status line's text at `now` (VM-91). The clock is not read: the text follows the events.
@@ -382,10 +402,11 @@ impl VoiceStrip {
             .join(" ")
     }
 
-    /// The live line at `now`: a notice; else the partial transcript while speaking, or the final one for two seconds;
+    /// The live line at `now`: a notice; else the partial transcript while speaking, or the final one until the next;
     /// else the remote note until the first utterance.
     #[must_use]
     pub fn live_line(&self, now: Instant) -> Option<String> {
+        let _ = now;
         if let Some(notice) = &self.notice {
             return Some(notice.clone());
         }
@@ -397,13 +418,12 @@ impl VoiceStrip {
         }
         // The transcript stays until the next utterance, but not over the answer: once the agent is working or speaking
         // the text rows show "Working..." and the answer.
-        if let Some((text, at)) = &self.final_line
-            && now.saturating_duration_since(*at) < FINAL_FOR
-            && !matches!(self.state(), VoiceState::Thinking | VoiceState::Speaking)
+        if let Some(text) = &self.final_line
+            && !matches!(self.turn(), VoiceState::Thinking | VoiceState::Speaking)
         {
             return Some(text.clone());
         }
-        self.note.clone()
+        self.notes()
     }
 
     /// What the user is saying or said last, for the panel's "you" rows: the live words, the kept ones, the last
@@ -416,10 +436,7 @@ impl VoiceStrip {
         if let Some(held) = self.held.as_ref() {
             return Some(format!("{held} …"));
         }
-        self.final_line
-            .as_ref()
-            .map(|(text, _)| text.clone())
-            .or_else(|| self.note.clone())
+        self.final_line.clone().or_else(|| self.notes())
     }
 
     /// Whether the answer on the panel is from before the user's last words.
@@ -525,7 +542,7 @@ impl VoiceStrip {
         let provider = provider?;
         self.note_said = true;
         let text = remote_note_text(provider);
-        self.note = Some(text.clone());
+        self.remote = Some(text.clone());
         Some(text)
     }
 }

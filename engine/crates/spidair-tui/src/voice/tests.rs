@@ -741,6 +741,30 @@ fn a_lost_output_device_is_on_the_status_line_until_it_is_back() {
     assert!(!panel_text(&s, false, now).contains("lost"));
 }
 
+/// Muting the mic took the stop control away and hid the reply, while the speech went on.
+#[test]
+fn a_muted_mic_leaves_the_reply_and_its_stop_control() {
+    let now = Instant::now();
+    let mut s = state_strip("speaking", now);
+    let (_, before) = panel_screen(&s, false, now);
+    let said = panel_text(&s, false, now);
+    assert!(before.iter().any(|(_, hit)| *hit == Hit::Stop) && said.contains(" agent"));
+    s.apply(SpeechEvent::Muted(true), now);
+    let (_, hits) = panel_screen(&s, false, now);
+    let text = panel_text(&s, false, now);
+    assert!(
+        hits.iter().any(|(_, hit)| *hit == Hit::Stop),
+        "the speech can be stopped"
+    );
+    assert!(text.contains("● Muted") && text.contains("[unmute mic]"), "{text}");
+    assert!(!text.contains("mic muted"), "it is the agent's turn: {text}");
+    assert_eq!(s.live_line(now), None, "the user's old words do not cover the reply");
+    s.apply(SpeechEvent::SpeechDone, now);
+    let (_, hits) = panel_screen(&s, false, now);
+    assert!(!hits.iter().any(|(_, hit)| *hit == Hit::Stop));
+    assert!(panel_text(&s, false, now).contains("mic muted"));
+}
+
 #[test]
 fn an_utterance_clears_a_failure_notice() {
     // F13 shows on the live line until the next utterance: then the partial and the final transcript show.

@@ -30,6 +30,8 @@ pub(super) struct VoiceUi {
     pub(super) drawn: bool,
     /// Voice is configured (both endpoints set): the round button shows at the prompt's end with voice off.
     pub(super) configured: bool,
+    /// The second and the word of the reply the last frame showed.
+    shown: Option<(u64, usize)>,
     /// The command the last key or click asked of the host (taken by the caller at once, see `take_voice_command`).
     pub(super) outbox: Option<VoiceCommand>,
 }
@@ -42,6 +44,11 @@ impl SpeedSetter for SpeedSink<'_> {
     fn set_speed(&mut self, speed: Speed) {
         *self.0 = Some(VoiceCommand::Speed(speed));
     }
+}
+
+/// What of the panel moves with the clock alone: the second of the elapsed time and the word being said.
+fn clock_of(strip: &VoiceStrip, now: Instant) -> (u64, usize) {
+    (strip.elapsed(now).as_secs(), strip.spoken_at(now))
 }
 
 impl App {
@@ -66,6 +73,25 @@ impl App {
     pub fn voice_event(&mut self, event: SpeechEvent, now: Instant) {
         self.voice.strip.apply(event, now);
         self.dirty = true;
+        if !self.voice.strip.is_on() {
+            // The picker goes with the panel: hidden, it would still take the arrows, Enter and Esc.
+            self.voice.controls.close_picker();
+            return;
+        }
+        // Whichever way voice turned on (the key, `voice.startWithVoice`), a remote provider is named, once per session
+        // (VM-98). The provider may be known only after the start.
+        let provider = self
+            .footer
+            .data
+            .provider
+            .as_deref()
+            .filter(|p| !LOCAL_PROVIDERS.contains(p));
+        self.voice.strip.remote_note(provider);
+    }
+
+    /// Whether the panel shows an older second, or an older word of the reply, than `now` has.
+    pub(super) fn voice_moved(&self, now: Instant) -> bool {
+        self.voice.drawn && self.voice.strip.is_on() && self.voice.shown != Some(clock_of(&self.voice.strip, now))
     }
 
     /// The rows the panel takes above the prompt on a `width` by `height` screen: the status line and the box (as tall
@@ -117,6 +143,7 @@ impl App {
         let glyphs = render::PanelGlyphs::of(tier);
         let mut hits = Vec::new();
         ui.drawn = panel.height > 0;
+        ui.shown = Some(clock_of(&ui.strip, now));
         if ui.drawn && ui.strip.is_on() {
             let view = render::View {
                 strip: &ui.strip,
@@ -180,24 +207,11 @@ impl App {
         true
     }
 
-    /// Voice on or off: the round button's action (VM-48). Turning off closes the picker. Turning on names a remote
-    /// provider, once per session (VM-98): the note is the strip's, and a local model is not named.
+    /// Voice on or off: the round button's action (VM-48).
     fn voice_toggle(&mut self, now: Instant) {
-        if self.voice.strip.is_on() {
-            self.voice.controls.close_picker();
-            self.voice.strip.apply(SpeechEvent::Power(false), now);
-            self.voice.outbox = Some(VoiceCommand::Off);
-        } else {
-            self.voice.strip.apply(SpeechEvent::Power(true), now);
-            self.voice.outbox = Some(VoiceCommand::On);
-            let provider = self
-                .footer
-                .data
-                .provider
-                .as_deref()
-                .filter(|p| !LOCAL_PROVIDERS.contains(p));
-            self.voice.strip.remote_note(provider);
-        }
+        let on = !self.voice.strip.is_on();
+        self.voice_event(SpeechEvent::Power(on), now);
+        self.voice.outbox = Some(if on { VoiceCommand::On } else { VoiceCommand::Off });
     }
 
     /// Mute or unmute the mic: the strip's state, and the host stops the frames while muted.
@@ -357,6 +371,80 @@ mod tests {
             assert_eq!(app.voice().is_on(), step % 2 == 0, "the round toggle at step {step}");
         }
         assert_eq!(seen, 1, "the note is on the live line once: on, off, on");
+    }
+
+    /// The note was missing with `voice.startWithVoice`, and the helper's own note took its place a moment later.
+    #[test]
+    fn a_remote_provider_is_named_however_voice_starts_and_next_to_other_notes() {
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.handle_ui(UiRequest::Voice(SpeechEvent::Power(true)), t0);
+        assert_eq!(app.voice().live_line(t0), None, "the provider is not known yet");
+        app.footer.data.provider = Some("opencode".into());
+        app.handle_ui(UiRequest::Voice(SpeechEvent::Note("The mic closes.".into())), t0);
+        let both = format!("{} The mic closes.", remote_note_text("opencode"));
+        assert_eq!(app.voice().live_line(t0).as_deref(), Some(both.as_str()));
+        assert_eq!(app.voice().said().as_deref(), Some(both.as_str()));
+        let screen = screen_text(&mut app, 100, 30);
+        assert!(
+            screen.contains("Your words go to opencode") && screen.contains("The mic closes."),
+            "{screen}"
+        );
+        app.voice_event(SpeechEvent::Heard("Hello.".into()), t0);
+        assert_eq!(app.voice().live_line(t0).as_deref(), Some("Hello."));
+        app.voice_event(SpeechEvent::Thinking, t0);
+        assert_eq!(app.voice().live_line(t0), None, "said once");
+    }
+
+    /// Enter picked a speed in a picker nobody saw, and the prompt was not sent.
+    #[test]
+    fn a_picker_goes_with_the_panel_when_the_helper_turns_voice_off() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        alt(&mut app, 's', t0);
+        app.voice_event(SpeechEvent::Thinking, t0);
+        assert!(app.voice_controls().picker_open(), "other events leave it open");
+        app.voice_event(SpeechEvent::Power(false), t0);
+        assert!(!app.voice_controls().picker_open());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.voice_key(enter, t0), "Enter is the prompt's");
+    }
+
+    /// The loop woke once a second for the clock and drew nothing.
+    #[test]
+    fn the_clock_and_the_word_being_said_are_drawn_when_they_move() {
+        let t0 = Instant::now();
+        let mut app = drawn_app(t0, true, 100, 30);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Whether the tick at `now` asks for a frame; the frame is then drawn at `now`.
+        let moved = |app: &mut App, now: Instant| {
+            app.dirty = false;
+            app.tick(now);
+            let moved = app.needs_draw();
+            app.draw_clock = Some(now);
+            let _ = screen_text(app, 100, 30);
+            moved
+        };
+        moved(&mut app, at(10));
+        assert!(!moved(&mut app, at(900)), "the same second");
+        assert!(moved(&mut app, at(1000)));
+        assert!(!moved(&mut app, at(1100)));
+        app.voice_event(SpeechEvent::NewAnswer, at(1100));
+        app.voice_event(SpeechEvent::Produced("one two".into()), at(1100));
+        app.voice_event(
+            SpeechEvent::SentenceStart {
+                words: 2,
+                ms: 600,
+                ends: Some(vec![300, 600]),
+            },
+            at(1100),
+        );
+        moved(&mut app, at(1100));
+        assert!(!moved(&mut app, at(1300)));
+        assert!(moved(&mut app, at(1400)), "the second word is being said");
+        app.voice_event(SpeechEvent::Power(false), at(1500));
+        moved(&mut app, at(1500));
+        assert!(!moved(&mut app, at(9000)), "voice off");
     }
 
     #[test]

@@ -971,6 +971,7 @@ impl App {
             ("typing-hold", held),
             ("find-read", found),
             ("running", self.running),
+            ("voice", self.voice_moved(now)),
         ]
         .into_iter()
         .chain(side);
