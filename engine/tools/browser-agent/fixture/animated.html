@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Browser agent animated fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; }
+  #bar { width: 80vw; height: 60px; background: #ddd; position: relative; overflow: hidden; }
+  #ball { position: absolute; top: 10px; left: 0; width: 40px; height: 40px; border-radius: 20px;
+          background: #d33; animation: run 2s linear infinite alternate; }
+  @keyframes run { from { left: 0; } to { left: calc(100% - 40px); } }
+  #spin { margin-top: 24px; width: 80px; height: 80px; background: #36c; animation: turn 1.5s linear infinite; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <h1>Animated fixture</h1>
+  <div id="bar"><div id="ball"></div></div>
+  <div id="spin"></div>
+</body>
+</html>
