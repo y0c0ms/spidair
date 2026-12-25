@@ -1,0 +1,14 @@
+sequenceDiagram
+    participant U as You
+    participant A as Your agent
+    participant K as Kitbash
+    participant G as GitHub API
+    U->>A: "Build me X"
+    A->>K: kitbash(idea)
+    K-->>A: rubric (never an answer)
+    Note over A: decomposes the idea, assigns verdicts,<br/>recalls candidate repos
+    A->>K: kitbash_verify(slate)
+    K->>G: GET /repos/{owner}/{name}, in parallel
+    G-->>K: exists? archived? license? last commit?
+    K-->>A: verified report + next_action
+    A-->>U: the report, and only the report
