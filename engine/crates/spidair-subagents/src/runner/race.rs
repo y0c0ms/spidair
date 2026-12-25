@@ -9,6 +9,7 @@
 use spidair_testkit::race;
 
 use super::*;
+use crate::child::ChildCommand;
 use crate::child::pretend::{ASK, HANG, Seen, children_of, forget_children};
 use crate::tool::{Remaining, allocation_of, launch_allocated};
 
@@ -107,6 +108,12 @@ impl Rig {
             free.push(self.runner.budget.slot().await);
         }
     }
+}
+
+/// No child of run `id` was started while another one of it was alive.
+fn one_child_at_a_time(id: &str) {
+    let second = children_of(id).iter().any(|child| child.second);
+    assert!(!second, "a second child was started on the session file of a live one");
 }
 
 // Two replies to one waiting run: the operator's in the Jobs tab and the agent's.
@@ -279,8 +286,7 @@ async fn revived_from_the_queue(also: Option<Start>) {
     }
     reply.await.expect("the reply").expect("the run is revived");
     race::quiet().await;
-    let second = children_of(&queued).iter().any(|child| child.second);
-    assert!(!second, "a second child was started on the session file of a live one");
+    one_child_at_a_time(&queued);
     rig.quit(2).await;
 }
 
@@ -289,18 +295,26 @@ fn a_run_revived_from_the_queue_gets_one_child() {
     race::explore(|| revived_from_the_queue(None));
 }
 
+/// A child of run `id` as starts made it before: with no place asked for on the session file (see [`Run::place`]).
+async fn child_without_a_place(runner: &Runner, id: &str) -> Started {
+    let cmd = ChildCommand {
+        program: "pretended".into(),
+        args: Vec::new(),
+        env: vec![(RUN_ENV.to_owned(), id.to_owned())],
+        cwd: runner.cwd.clone(),
+    };
+    let (child, rx) = Child::spawn(cmd, None).await.expect("a child");
+    (Arc::new(child), rx)
+}
+
 /// The first start as it was: it only asks whether the run has ended, which a revival takes back.
 fn start_unless_ended(runner: Arc<Runner>, id: RunId, slot: SlotRequest) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let _slot = slot.wait().await;
         let run = runner.run(&id).expect("the run");
-        let (ended, round) = {
-            let live = run.live();
-            (live.ended, live.round)
-        };
+        let ended = run.live().ended;
         if !ended {
-            let cwd = runner.cwd.clone();
-            let _ = runner.spawn_child(&run, &id, round, &cwd, None).await;
+            let _child = child_without_a_place(&runner, &id).await;
         }
     })
 }
@@ -309,6 +323,148 @@ fn start_unless_ended(runner: Arc<Runner>, id: RunId, slot: SlotRequest) -> BoxF
 #[should_panic(expected = "a second child was started")]
 fn a_first_start_that_outlives_its_round_is_found_by_exploration() {
     race::find(|| revived_from_the_queue(Some(start_unless_ended)));
+}
+
+// A run that ends while a reply revives it: the child of the round before still has the session file.
+
+/// A run is interrupted, so it is shown `interrupted` with a child that lives on. The engine suspends it, and while that child
+/// is being stopped a reply comes. It has to wait: the end shown is the interrupt's, not the suspend's. Found by exploration in
+/// a merge gate on 2026-12-24.
+async fn revived_while_it_is_suspended(reply: Reply) {
+    let rig = Rig::new(1);
+    let id = rig.launch(HANG);
+    race::quiet().await;
+    rig.runner.interrupt(&id).await.expect("interrupted");
+    assert_eq!(rig.segment(&id).await.status, RunStatus::Interrupted);
+    let target = id.clone();
+    let suspend = rig.beside(|runner| async move { runner.suspend(&target).await });
+    let target = id.clone();
+    let reply = rig.beside(|runner| reply(runner, target, HANG));
+    let _ = reply.await.expect("a reply");
+    suspend.await.expect("a suspend").expect("suspended");
+    race::quiet().await;
+    one_child_at_a_time(&id);
+    // The end of the round before says nothing about the one the reply began.
+    let works = rig.runner.run(&id).expect("the run").segment.borrow().is_none();
+    let children = children_of(&id);
+    assert_eq!(
+        works,
+        children.iter().any(|child| child.alive()),
+        "a run without a child is shown as working, or the reverse"
+    );
+    rig.quit(1).await;
+}
+
+#[test]
+fn a_reply_to_a_run_that_is_being_suspended_waits_for_its_child() {
+    race::explore(|| revived_while_it_is_suspended(reply));
+}
+
+/// The revival as it was: "shown interrupted, and no child" was enough for a new child, and the child being stopped is no
+/// longer the run's.
+fn revive_what_is_shown_interrupted(
+    runner: Arc<Runner>,
+    id: RunId,
+    text: &'static str,
+) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let run = runner.run(&id)?;
+        let shown = run.segment.borrow().as_ref().map(|end| end.status);
+        if shown != Some(RunStatus::Interrupted) || run.live().child.is_some() {
+            return runner.reply(&id, text).await;
+        }
+        let _child = child_without_a_place(&runner, &id).await;
+        Ok(())
+    })
+}
+
+#[test]
+#[should_panic(expected = "a second child was started")]
+fn a_revival_that_believes_the_end_shown_is_found_by_exploration() {
+    race::find(|| revived_while_it_is_suspended(revive_what_is_shown_interrupted));
+}
+
+/// The run is suspended as its first child starts, when the run does not know of the process yet, and revived. The suspend
+/// returns when that process is gone, and only then may the revival start its own.
+#[test]
+fn a_run_revived_as_its_first_child_starts_gets_one_child() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch(HANG);
+        race::some_time(10).await;
+        rig.runner.suspend(&id).await.expect("suspended");
+        assert!(
+            children_of(&id).iter().all(|child| !child.alive()),
+            "a suspended run still has a child"
+        );
+        rig.runner.reply(&id, HANG).await.expect("revived");
+        race::quiet().await;
+        one_child_at_a_time(&id);
+        rig.quit(1).await;
+    });
+}
+
+/// Two replies to a finished run wait for the only slot. The first revives it, and its child asks something, which frees the
+/// slot: the second is the answer to that question, for the child there is, and not a revival.
+#[test]
+fn a_second_reply_to_a_revived_run_that_asks_goes_to_its_child() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch("work");
+        assert_eq!(rig.segment(&id).await.status, RunStatus::Done);
+        let busy = rig.launch("work");
+        for reply in [rig.reply(&id, ASK), rig.reply(&id, ASK)] {
+            let _ = reply.await.expect("a reply");
+        }
+        rig.segment(&busy).await;
+        race::quiet().await;
+        one_child_at_a_time(&id);
+        rig.quit(1).await;
+    });
+}
+
+/// The engine quits while a reply waits for the end of the run it revives: the run it takes up again is suspended too.
+#[test]
+fn a_run_revived_while_the_engine_quits_is_suspended_again() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch(ASK);
+        rig.segment(&id).await;
+        let target = id.clone();
+        let suspend = rig.beside(|runner| async move { runner.suspend(&target).await });
+        let reply = rig.reply(&id, HANG);
+        race::some_time(20).await;
+        rig.runner.stop_all().await;
+        // Looked at before any other task runs: a reply that comes after the exit is not the exit's business.
+        assert!(
+            children_of(&id).iter().all(|child| !child.alive()),
+            "the engine quits beside a child"
+        );
+        let _ = reply.await.expect("a reply");
+        suspend.await.expect("a suspend").expect("suspended");
+        one_child_at_a_time(&id);
+        rig.quit(1).await;
+    });
+}
+
+/// A reply that revives a finished run is overtaken: the run is suspended before its child starts, and another reply revives
+/// it with a child that works on. Both replies return; one that waited for that child would be found as a deadlock.
+#[test]
+fn an_overtaken_revival_returns_while_the_newer_child_works() {
+    race::explore(|| async {
+        let rig = Rig::new(1);
+        let id = rig.launch("work");
+        rig.segment(&id).await;
+        let first = rig.reply(&id, HANG);
+        let target = id.clone();
+        let suspend = rig.beside(|runner| async move { runner.suspend(&target).await });
+        let second = rig.reply(&id, HANG);
+        for reply in [first, second] {
+            let _ = reply.await.expect("a reply");
+        }
+        suspend.await.expect("a suspend").expect("suspended");
+        rig.quit(1).await;
+    });
 }
 
 // The budget of a reply that waits for a slot.
@@ -400,7 +556,7 @@ fn suspend_within_the_call(runner: Arc<Runner>, id: RunId) -> BoxFuture<'static,
         let mut live = run.live();
         let text = EXIT_TEXT.to_owned();
         write_segment(&runner.registry, &run, &mut live, &id, RunStatus::Interrupted, text);
-        run.stopped.send_replace(true);
+        run.over.send_replace(live.round + 1);
     })
 }
 
@@ -432,8 +588,7 @@ fn whatever_reaches_a_run_at_once_the_engine_can_quit() {
         for call in [first, second, suspend, interrupt, third] {
             let _ = call.await.expect("a call");
         }
-        let second = children_of(&id).iter().any(|child| child.second);
-        assert!(!second, "a second child was started on the session file of a live one");
+        one_child_at_a_time(&id);
         rig.quit(1).await;
     });
 }

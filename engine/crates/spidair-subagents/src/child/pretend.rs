@@ -55,8 +55,11 @@ pub(crate) fn children_of(run: &str) -> Vec<Arc<Seen>> {
     CHILDREN.with_borrow(|all| all.iter().filter(|child| child.run == run).cloned().collect())
 }
 
-/// Starts a pretended child for `cmd`.
-pub(super) fn child(cmd: &ChildCommand) -> (Child, mpsc::UnboundedReceiver<ChildEvent>) {
+/// Starts a pretended child for `cmd`, which keeps `place` until it has exited.
+pub(super) fn child(
+    cmd: &ChildCommand,
+    place: Option<OwnedSemaphorePermit>,
+) -> (Child, mpsc::UnboundedReceiver<ChildEvent>) {
     let run = cmd.env.iter().rev().find(|(name, _)| name == crate::settings::RUN_ENV);
     let seen = Arc::new(Seen {
         run: run.map(|(_, id)| id.clone()).unwrap_or_default(),
@@ -77,6 +80,7 @@ pub(super) fn child(cmd: &ChildCommand) -> (Child, mpsc::UnboundedReceiver<Child
     race::spawn(async move {
         serve(lines, &events, &seen).await;
         seen.alive.store(false, Ordering::SeqCst);
+        drop(place);
         exit_tx.send_replace(Some(Some(0)));
         let _ = events.send(ChildEvent::Exited {
             code: Some(0),
@@ -116,7 +120,7 @@ async fn serve(mut lines: mpsc::UnboundedReceiver<String>, events: &mpsc::Unboun
         if text == ASK {
             let _ = events.send(ChildEvent::Question("which one?".into()));
         }
-        // The work on the prompt: a few steps, or until something comes when it hangs.
+        // The work on the prompt: a few steps, or a few commands when it hangs. An abort ends it.
         let mut refused = false;
         for _ in 0..3 {
             race::pause().await;
@@ -128,6 +132,7 @@ async fn serve(mut lines: mpsc::UnboundedReceiver<String>, events: &mpsc::Unboun
             let Some(next) = next.map(&read) else { continue };
             match next["type"].as_str() {
                 Some("prompt") => refused = true,
+                Some("abort") => break,
                 Some("steer") => text = format!("steered: {}", next["message"].as_str().unwrap_or_default()),
                 _ => {}
             }

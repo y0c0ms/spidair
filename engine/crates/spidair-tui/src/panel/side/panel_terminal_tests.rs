@@ -173,12 +173,24 @@ fn stopping_the_terminal_ends_the_shells_process_group() {
 fn start_background_sleep(term: &mut PanelTerminal) -> u32 {
     type_line(term, "sleep 300 &");
     type_line(term, "echo job=$!.");
-    // The output may share its line with the prompt the shell prints after the background job.
-    let line = wait_for_line(term, |line| {
-        line.contains("job=") && line.ends_with('.') && !line.contains("echo")
-    });
-    let (_, id) = line.rsplit_once("job=").expect("the id line");
-    id.trim_end_matches('.').parse().expect("a process id")
+    let line = wait_for_line(term, |line| job_id(line).is_some());
+    job_id(&line).expect("the id line")
+}
+
+/// The process id of a line that ends in the shell's answer `job=<id>.`; `None` for every other line. The answer may share its
+/// line with a prompt. The typed command is on the screen too, and a prompt may be printed in the middle of its echo, so that
+/// no word of it can be relied on to tell the two apart.
+#[cfg(unix)]
+fn job_id(line: &str) -> Option<u32> {
+    line.rsplit_once("job=")?.1.strip_suffix('.')?.parse().ok()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_answer_of_the_shell_is_read_as_a_job_id() {
+    assert_eq!(job_id("$ job=4711."), Some(4711));
+    assert_eq!(job_id("$ echo job=$!."), None);
+    assert_eq!(job_id("ec$ ho job=$!."), None);
 }
 
 /// Waits until process `pid` has ended (a zombie has); kills it and fails when it has not.

@@ -9,16 +9,9 @@
 
 use shuttle::sync::{Arc, Mutex as ShuttleMutex};
 use shuttle::thread;
+use spidair_testkit::race;
 
 use super::{Slot, store_once};
-
-/// Schedules per exploration test: `SPIDAIR_RACE_SCHEDULES` when it is a number, else 300.
-fn schedules() -> usize {
-    std::env::var("SPIDAIR_RACE_SCHEDULES")
-        .ok()
-        .and_then(|count| count.parse().ok())
-        .unwrap_or(300)
-}
 
 impl<T> Slot<T> for ShuttleMutex<T> {
     fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
@@ -63,20 +56,17 @@ fn stored_ids(requests: Vec<thread::JoinHandle<(usize, bool)>>) -> Vec<usize> {
 /// Three requests race through their preflights: exactly one stores, and the slot holds that one's restart.
 #[test]
 fn racing_restart_requests_store_exactly_one() {
-    shuttle::check_random(
-        || {
-            let slot = Arc::new(ShuttleMutex::new(None));
-            let mut requests = Vec::new();
-            for id in 0..3 {
-                let slot = Arc::clone(&slot);
-                requests.push(thread::spawn(move || (id, request(&slot, id))));
-            }
-            let winners = stored_ids(requests);
-            assert_eq!(winners.len(), 1, "stored restarts: {winners:?}");
-            assert_eq!(slot.update(|current| *current), Some(winners[0]));
-        },
-        schedules(),
-    );
+    race::explore_threads(race::schedules(), || {
+        let slot = Arc::new(ShuttleMutex::new(None));
+        let mut requests = Vec::new();
+        for id in 0..3 {
+            let slot = Arc::clone(&slot);
+            requests.push(thread::spawn(move || (id, request(&slot, id))));
+        }
+        let winners = stored_ids(requests);
+        assert_eq!(winners.len(), 1, "stored restarts: {winners:?}");
+        assert_eq!(slot.update(|current| *current), Some(winners[0]));
+    });
 }
 
 /// The shape before the fix: the check before the preflight is the only check, and the store is unconditional. The
@@ -84,52 +74,46 @@ fn racing_restart_requests_store_exactly_one() {
 #[test]
 #[should_panic(expected = "stored restarts: [")]
 fn the_check_before_the_preflight_alone_is_found_by_exploration() {
-    shuttle::check_random(
-        || {
-            let slot = Arc::new(ShuttleMutex::new(None::<usize>));
-            let mut requests = Vec::new();
-            for id in 0..3 {
-                let slot = Arc::clone(&slot);
-                requests.push(thread::spawn(move || (id, naive_request(&slot, id))));
-            }
-            let winners = stored_ids(requests);
-            assert_eq!(winners.len(), 1, "stored restarts: {winners:?}");
-        },
-        schedules(),
-    );
+    race::find_threads(|| {
+        let slot = Arc::new(ShuttleMutex::new(None::<usize>));
+        let mut requests = Vec::new();
+        for id in 0..3 {
+            let slot = Arc::clone(&slot);
+            requests.push(thread::spawn(move || (id, naive_request(&slot, id))));
+        }
+        let winners = stored_ids(requests);
+        assert_eq!(winners.len(), 1, "stored restarts: {winners:?}");
+    });
 }
 
 /// A scheduled restart is taken once: two hand-overs race for it while a request stores, and the restart is either
 /// taken by exactly one of them or still pending, never lost and never taken twice.
 #[test]
 fn a_scheduled_restart_is_handed_over_exactly_once() {
-    shuttle::check_random(
-        || {
-            let slot = Arc::new(ShuttleMutex::new(None::<usize>));
-            let writer = {
-                let slot = Arc::clone(&slot);
-                thread::spawn(move || {
-                    thread::yield_now();
-                    store_once(&*slot, 7)
-                })
-            };
-            let mut takers = Vec::new();
-            for _ in 0..2 {
-                let slot = Arc::clone(&slot);
-                takers.push(thread::spawn(move || slot.update(Option::take)));
-            }
-            let stored = writer.join().expect("the request");
-            let mut handed: Vec<usize> = Vec::new();
-            for taker in takers {
-                handed.extend(taker.join().expect("a hand-over"));
-            }
-            handed.extend(slot.update(Option::take));
-            assert_eq!(
-                handed.len(),
-                usize::from(stored),
-                "handed over: {handed:?}, stored: {stored}"
-            );
-        },
-        schedules(),
-    );
+    race::explore_threads(race::schedules(), || {
+        let slot = Arc::new(ShuttleMutex::new(None::<usize>));
+        let writer = {
+            let slot = Arc::clone(&slot);
+            thread::spawn(move || {
+                thread::yield_now();
+                store_once(&*slot, 7)
+            })
+        };
+        let mut takers = Vec::new();
+        for _ in 0..2 {
+            let slot = Arc::clone(&slot);
+            takers.push(thread::spawn(move || slot.update(Option::take)));
+        }
+        let stored = writer.join().expect("the request");
+        let mut handed: Vec<usize> = Vec::new();
+        for taker in takers {
+            handed.extend(taker.join().expect("a hand-over"));
+        }
+        handed.extend(slot.update(Option::take));
+        assert_eq!(
+            handed.len(),
+            usize::from(stored),
+            "handed over: {handed:?}, stored: {stored}"
+        );
+    });
 }

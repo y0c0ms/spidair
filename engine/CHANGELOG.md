@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-24
+- subagents: a reply to a run that is just being stopped or suspended waits until its process has exited; before, a second process could start on the same session file and damage the conversation (engine/fix-second-child-spidair)
+- tests: the merge gate runs the same random schedules and property cases every time, so a branch is red only for its own fault; new ones run every night, and what they find is saved and reported (engine/fix-second-child-spidair)
 - tests: two tests that open thousands of session files have seven minutes on Windows, so a slow GitHub machine no longer turns other branches red (engine/windows-slow-file-tests)
 - tests: the terminal benchmark, its quiet round and the Windows test run report a number or a pass only for what they measured: the editor, a reply that streamed, the binary just built, a commit (engine/bench-measures)
 - voice: preparation for approvals by voice (not connected yet): a spoken delete question names only targets that are certain, a quick "no" counts, and "I'm reading" stops the speech and never the run (engine/voice-question-targets)

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use shuttle::sync::Mutex as ShuttleMutex;
 use shuttle::thread;
+use spidair_testkit::race;
 use spidair_voice::playback::{Accepted, Generation, Playback};
 
 /// One step of the log.
@@ -177,33 +178,20 @@ fn check_log(steps: &[Step]) {
     }
 }
 
-fn schedules() -> usize {
-    std::env::var("SPIDAIR_VOICE_SCHEDULES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2000)
-}
-
 #[test]
 fn race_playback_generation_check_then_act_holds_for_the_real_queue() {
-    shuttle::check_random(
-        || {
-            scenario(&Arc::new(Real(ShuttleMutex::new(Playback::new()))));
-        },
-        schedules(),
-    );
+    race::explore_threads(race::schedules().max(2_000), || {
+        scenario(&Arc::new(Real(ShuttleMutex::new(Playback::new()))));
+    });
 }
 
 #[test]
 #[should_panic(expected = "audio of a stopped generation")]
 fn race_the_naive_check_then_act_is_found_by_exploration() {
-    shuttle::check_random(
-        || {
-            scenario(&Arc::new(Naive {
-                generation: ShuttleMutex::new(0),
-                queue: ShuttleMutex::new(Vec::new()),
-            }));
-        },
-        schedules(),
-    );
+    race::find_threads(|| {
+        scenario(&Arc::new(Naive {
+            generation: ShuttleMutex::new(0),
+            queue: ShuttleMutex::new(Vec::new()),
+        }));
+    });
 }

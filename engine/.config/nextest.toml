@@ -120,6 +120,15 @@ command = ['sh', '-c', 'echo SPIDAIR_GLYPHS=sextant >> "$NEXTEST_ENV"; echo HIST
 filter = 'all()'
 setup = 'pin-glyphs'
 
+# The property tests draw the same cases in every run, as the race tests run the same schedules (spidair_testkit::race): a red gate
+# is the fault of the branch it checks, not of the draw. The nightly run gives a seed of its own (nightly.yml).
+[scripts.setup.pin-seed]
+command = ['sh', '-c', 'echo PROPTEST_RNG_SEED=${PROPTEST_RNG_SEED:-20261224} >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'pin-seed'
+
 # A port that was free a moment ago is not free for a test that finds it by binding and releasing it: another process on
 # the machine (a mutation run, a second gate) can take it in between. One such test failed a merge gate on 2026-12-08;
 # it passes on a retry. The rare race is retried instead of making the suite wait for a quiet machine.

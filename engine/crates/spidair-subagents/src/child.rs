@@ -19,7 +19,7 @@ use spidair_proctree::ProcessTree;
 use spidair_types::{RequestWait, ThinkingLevel, ids};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::model::{AgentDef, ChildEvent, Error, PromptMode, Report, Result, RunNode};
@@ -145,18 +145,36 @@ pub struct Child {
 impl Child {
     /// Starts the child in its own process group. Events arrive on the returned receiver, ending with
     /// [`ChildEvent::Exited`]. Every stdout line is appended to `events_log` when given.
+    pub async fn spawn(
+        cmd: ChildCommand,
+        events_log: Option<PathBuf>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
+        Self::start(cmd, events_log, None).await
+    }
+
+    /// [`Child::spawn`] in `place`, a run's only place for a process on its session file. The task that waits for the process
+    /// keeps it, so it is free when the process has exited and not before, whoever stops or drops the child.
+    pub(crate) async fn spawn_in(
+        place: OwnedSemaphorePermit,
+        cmd: ChildCommand,
+        events_log: Option<PathBuf>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
+        Self::start(cmd, events_log, Some(place)).await
+    }
+
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
         reason = "spawns tasks, so callers must be on a tokio runtime"
     )]
-    pub async fn spawn(
+    async fn start(
         cmd: ChildCommand,
         events_log: Option<PathBuf>,
+        place: Option<OwnedSemaphorePermit>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ChildEvent>)> {
         #[cfg(test)]
         if spidair_testkit::race::exploring() {
-            return Ok(pretend::child(&cmd));
+            return Ok(pretend::child(&cmd, place));
         }
         // A missing working directory fails the spawn with the OS error on the binary, which blames the wrong file.
         if !cmd.cwd.is_dir() {
@@ -196,7 +214,7 @@ impl Child {
         tokio::spawn(write(stdin, lines));
         let (exit_tx, exit) = watch::channel(None);
         let (kill, killed) = oneshot::channel();
-        tokio::spawn(wait(process, pid, killed, exit_tx, Arc::clone(&tree)));
+        tokio::spawn(wait(process, pid, killed, exit_tx, Arc::clone(&tree), place));
         let (tail_tx, tail) = watch::channel(Vec::new());
         tokio::spawn(stderr_tail(stderr, tail_tx));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -364,13 +382,14 @@ fn release(tree: &Mutex<ProcessTree>) {
     tree.lock().unwrap_or_else(PoisonError::into_inner).release();
 }
 
-/// Waits for the process to exit, or kills its group when the [`Child`] is dropped first.
+/// Waits for the process to exit, or kills its group when the [`Child`] is dropped first. Frees its `place` then.
 async fn wait(
     mut process: tokio::process::Child,
     pid: u32,
     killed: oneshot::Receiver<()>,
     exit: watch::Sender<ExitState>,
     tree: Arc<Mutex<ProcessTree>>,
+    place: Option<OwnedSemaphorePermit>,
 ) {
     let status = tokio::select! {
         status = process.wait() => {
@@ -382,6 +401,7 @@ async fn wait(
             process.wait().await
         }
     };
+    drop(place);
     exit.send_replace(Some(status.ok().and_then(|s| s.code())));
 }
 
@@ -1773,6 +1793,27 @@ pub(crate) mod tests {
         // SIGKILL on Unix (no exit code), TerminateProcess on Windows (an exit code).
         assert_eq!(code.is_none(), cfg!(unix), "{code:?}");
         drop(child);
+    }
+
+    /// The place of a run is kept while the process lives, and is free by the time `stop` returns, or once a dropped child has
+    /// been killed.
+    #[tokio::test]
+    async fn a_place_is_free_when_its_process_has_exited_and_not_before() {
+        let places = Arc::new(tokio::sync::Semaphore::new(1));
+        let place = Arc::clone(&places).acquire_owned().await.unwrap();
+        let (child, mut rx) = Child::spawn_in(place, fake("rpc"), None).await.unwrap();
+        child.prompt("go").await.unwrap();
+        until_idle(&mut rx).await;
+        assert_eq!(places.available_permits(), 0, "the process lives");
+        child.stop().await;
+        let place = Arc::clone(&places).try_acquire_owned().expect("the process has exited");
+
+        let (child, mut rx) = Child::spawn_in(place, fake("stubborn"), None).await.unwrap();
+        until_idle(&mut rx).await;
+        drop(child);
+        assert_eq!(places.available_permits(), 0, "a dropped child is still to be killed");
+        let freed = tokio::time::timeout(Duration::from_secs(20), places.acquire()).await;
+        assert!(freed.is_ok(), "the place of a dropped child is not freed");
     }
 
     /// A child that ignores the end of its stdin is asked with SIGTERM before it is killed, so it can clean up.

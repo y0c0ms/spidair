@@ -9,7 +9,8 @@
 #                    workspace + all tests (one nextest run, with coverage), doc tests, deny, audit, machete, and the
 #                    side tabs' performance (tools/tab-perf.py gate)
 #   gate.sh nightly  full + cargo mutants on the core crates
-#   gate.sh race     the race tests alone at SPIDAIR_RACE_SCHEDULES (default 20000; the nightly job) and the stress tests
+#   gate.sh race     the race tests alone at SPIDAIR_RACE_SCHEDULES (default 20000; the nightly job) and the stress tests, with a new
+#                    SPIDAIR_RACE_SEED each run (printed); every other level runs the same schedules each time
 # The gemini browser code is behind the spidair-search `gemini` feature (off by default). fast builds, lints and tests
 # the scope with `--features spidair/gemini`. The spidair-search build without gemini (clippy, check, test) runs in full
 # only (merge runs full), so a non-gemini break in a commit's scope is caught before merge, not at pre-commit.
@@ -340,9 +341,25 @@ ci_jobs=0; if { [ "$LEVEL" = full ] && [ "${GATE_CI:-0}" = 1 ]; } || [ "$LEVEL" 
 [ "$ci_jobs" = 0 ] || [ "$LEVEL" = quick ] || echo "ci-jobs     fmt, clippy, typos, deny, machete: run by ci.yml's own required jobs (GATE_CI=1)"
 
 if [ "$LEVEL" = race ]; then  # the race tests alone, at the nightly count: shuttle schedules (SPIDAIR_RACE_SCHEDULES, default 20000 here) and the real-thread stress tests of the same protocols (docs/engine/design/race-testing.md)
-  export SPIDAIR_RACE_SCHEDULES=${SPIDAIR_RACE_SCHEDULES:-20000}
+  export SPIDAIR_RACE_SCHEDULES=${SPIDAIR_RACE_SCHEDULES:-20000} SPIDAIR_RACE_SEED=${SPIDAIR_RACE_SEED:-$(date +%s)}
+  # A schedule that fails is saved here, by test, with the seed that finds it again. On GitHub each is an error of the job: the
+  # maintainer's watch sends those to the operator.
+  export SPIDAIR_RACE_FINDINGS=${SPIDAIR_RACE_FINDINGS:-$TARGET/race-findings}
+  rm -rf "$SPIDAIR_RACE_FINDINGS"
+  race_findings() {
+    local schedule test
+    for schedule in "$SPIDAIR_RACE_FINDINGS"/*/schedule*.txt; do
+      [ -e "$schedule" ] || continue
+      test=$(dirname "$schedule")
+      echo "::error title=race finding::$(basename "$test") fails ($(cat "$test/again.txt" 2>/dev/null)); schedule: $schedule"
+    done
+  }
+  trap race_findings EXIT
+  echo "race seed   $SPIDAIR_RACE_SEED, $SPIDAIR_RACE_SCHEDULES schedules"
   # --profile race: 20,000 schedules of one test take longer than the minute the default profile gives it (.config/nextest.toml)
   step race cargo nextest run --profile race --workspace --locked --no-tests=fail -E 'test(/(^|::)race(::|_)/) | test(/concurrent_/) | test(/a_hold_of_this_process/) | test(/first_writes_of_one/)'
+  # Each schedule twice: what a race test does may depend on its seed only, or the gate's fixed seed fixes nothing
+  step race-twice env SPIDAIR_RACE_TWICE=1 SPIDAIR_RACE_SCHEDULES=2000 cargo nextest run --profile race --workspace --locked --no-tests=fail -E 'test(/(^|::)race(::|_)/)'
   # The loom models (the recorded exception in docs/engine/design/race-coverage.md) need a feature or a cfg, so no other step builds them
   step loom-voice cargo test --locked -p spidair-voice --features loom --test loom_question
   step loom-ext-voice cargo test --locked -p ext-voice --features loom --test loom

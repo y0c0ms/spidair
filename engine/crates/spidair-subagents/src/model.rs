@@ -12,6 +12,10 @@ pub type RunId = String;
 
 /// A new run id: `run-` followed by 8 lowercase hex chars.
 pub fn new_run_id() -> RunId {
+    #[cfg(test)]
+    if spidair_testkit::race::exploring() {
+        return format!("run-{:08x}", spidair_testkit::race::number());
+    }
     format!("run-{}", spidair_types::ids::new_entry_id())
 }
 

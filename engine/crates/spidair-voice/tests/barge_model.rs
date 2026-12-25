@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use shuttle::sync::Mutex as ShuttleMutex;
 use shuttle::thread;
+use spidair_testkit::race;
 use spidair_voice::AecState;
 use spidair_voice::barge::{Action, Barge, FRAME_MS};
 
@@ -79,14 +80,7 @@ fn scenario() {
     }
 }
 
-fn schedules() -> usize {
-    std::env::var("SPIDAIR_VOICE_SCHEDULES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2000)
-}
-
 #[test]
 fn race_barge_state_holds_under_random_schedules() {
-    shuttle::check_random(scenario, schedules());
+    race::explore_threads(race::schedules().max(2_000), scenario);
 }

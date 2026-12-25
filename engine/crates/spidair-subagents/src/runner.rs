@@ -8,14 +8,14 @@
 //! same id (see [`Runner::revive`]).
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use spidair_types::{BoxFuture, ThinkingLevel};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use spidair_budget::{Commitment, Commitments, Limits, WARN_PERCENT};
@@ -108,11 +108,83 @@ struct Run {
     live: Mutex<Live>,
     /// The end of the current segment; `None` while the run is queued or working.
     segment: watch::Sender<Option<Segment>>,
-    /// Set once the run's child is stopped (or there was none): a second end waits for it.
-    stopped: watch::Sender<bool>,
+    /// How many rounds of the run (see [`Live::round`]) are over: their process has exited and their end is published.
+    over: watch::Sender<u64>,
+    /// The run's only place for a process on its session file. A start takes it, and it is free again when that process has
+    /// exited (see [`Child::spawn_in`]): two processes that write one session file would damage the conversation.
+    place: Arc<Semaphore>,
+}
+
+/// What a reply finds a run to be (see [`Run::found`]).
+enum Found {
+    /// The round is ending: its child is being stopped, and its end is not published yet.
+    Ending(u64),
+    /// It was stopped for good.
+    Stopped,
+    /// It has no child and shows this end: a reply revives it.
+    Finished(Segment),
+    /// Its child waits for the next prompt.
+    Paused,
+    /// It is starting or working.
+    Working,
 }
 
 impl Run {
+    fn new(def: AgentDef, model: Option<String>, thinking: Option<ThinkingLevel>, end: Option<Segment>) -> Self {
+        Self {
+            def,
+            model,
+            thinking,
+            live: Mutex::default(),
+            segment: watch::channel(end).0,
+            over: watch::channel(0).0,
+            place: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// What the run is now. `live` is its live part, locked by the caller: nothing of the answer changes until it lets go.
+    fn found(&self, live: &Live) -> Found {
+        if live.ended && *self.over.borrow() <= live.round {
+            return Found::Ending(live.round);
+        }
+        match &*self.segment.borrow() {
+            None => Found::Working,
+            Some(end) if end.status == RunStatus::Stopped => Found::Stopped,
+            Some(_) if live.child.is_some() => Found::Paused,
+            Some(end) => Found::Finished(end.clone()),
+        }
+    }
+
+    /// Whether the run has ended, its process too, and nobody has taken it up again.
+    fn is_over(&self) -> bool {
+        let live = self.live();
+        live.ended && !matches!(self.found(&live), Found::Ending(_))
+    }
+
+    /// Waits until round `round` is over. A later round may have begun by then.
+    async fn round_over(&self, round: u64) {
+        let _ = self.over.subscribe().wait_for(|rounds| *rounds > round).await;
+    }
+
+    /// The place for a process on the session file, once no other process has it.
+    async fn place(&self) -> OwnedSemaphorePermit {
+        let Ok(place) = Arc::clone(&self.place).acquire_owned().await else {
+            unreachable!("the place of a run is never closed")
+        };
+        place
+    }
+
+    /// The place for the process of round `round`, once no other process has it. `None` when the round is over: a start for
+    /// it waits for nothing then, as the child of a later round may keep the place for hours.
+    async fn place_for(&self, round: u64) -> Option<OwnedSemaphorePermit> {
+        let place = tokio::select! {
+            biased;
+            () = self.round_over(round) => return None,
+            place = self.place() => place,
+        };
+        (!self.live().is_over(round)).then_some(place)
+    }
+
     fn live(&self) -> MutexGuard<'_, Live> {
         #[cfg(test)]
         spidair_testkit::race::before_lock(&self.live);
@@ -322,7 +394,8 @@ pub struct Runner {
     restarted: bool,
     child_hook: Option<ChildHook>,
     inbox: Mutex<Option<InboxSink>>,
-    runs: Mutex<HashMap<RunId, Arc<Run>>>,
+    /// In a fixed order: a race test's schedule decides everything else.
+    runs: Mutex<BTreeMap<RunId, Arc<Run>>>,
     /// See [`Runner::granting`].
     grants: Mutex<()>,
 }
@@ -378,7 +451,7 @@ impl Runner {
             parent,
             child_hook,
             inbox: Mutex::new(None),
-            runs: Mutex::new(HashMap::new()),
+            runs: Mutex::new(BTreeMap::new()),
             grants: Mutex::new(()),
         });
         // Before any session is known: the orphans that belong to no session (see `set_session` for the rest).
@@ -488,14 +561,7 @@ impl Runner {
             )?
             .id;
         self.registry.set_allocation(&id, Some(limits))?;
-        let run = Arc::new(Run {
-            model: req.model.clone(),
-            thinking: req.thinking,
-            def: agent,
-            live: Mutex::default(),
-            segment: watch::channel(None).0,
-            stopped: watch::channel(false).0,
-        });
+        let run = Arc::new(Run::new(agent, req.model.clone(), req.thinking, None));
         self.lock().insert(id.clone(), Arc::clone(&run));
         // The place in the active-run queue is taken here, in launch order, before the driver task can run.
         let slot = self.budget.request_slot();
@@ -649,17 +715,14 @@ impl Runner {
         let Ok(run) = self.run(id) else {
             return false;
         };
-        let status = run.segment.borrow().as_ref().map(|s| s.status);
-        match status {
-            Some(RunStatus::Done | RunStatus::Failed) => true,
-            Some(RunStatus::Interrupted) => run.live().child.is_none(),
-            _ => false,
-        }
+        let live = run.live();
+        matches!(run.found(&live), Found::Finished(_) | Found::Ending(_))
     }
 
     /// Answers a waiting or interrupted run with a new prompt, or steers a working one. A paused run first waits
-    /// (status `Queued`) for an active-run slot; when another reply resumes it meanwhile, this one steers it. A finished run (done or failed), or an interrupted run with no child (its
-    /// owner process ended), is revived with the message (see [`Runner::revive`]).
+    /// (status `Queued`) for an active-run slot; when another reply resumes it meanwhile, this one steers it. A finished run
+    /// (done or failed), or an interrupted run with no child (its owner process ended), is revived with the message (see
+    /// [`Runner::revive`]). A run that is ending is first waited for: its child still has the session file.
     ///
     /// Cancelling the returned future leaves the run as it was: nothing of the run changes before the slot is held, and a
     /// revival cut after that is undone (see [`Claim`]).
@@ -668,69 +731,84 @@ impl Runner {
     /// [`Error::UnknownRun`]; [`Error::Child`] when the run has no live child, has ended meanwhile or the child cannot
     /// be reached; when a stopped run is asked to resume, or a finished run cannot be revived.
     pub async fn reply(self: &Arc<Self>, id: &str, text: &str) -> Result<()> {
+        self.reply_or_steer(id, text).await.map(drop)
+    }
+
+    /// [`Runner::reply`], which also says what became of the text: `true` when it began a segment of the run, whose result
+    /// nobody may wait for yet; `false` when it steered a working run, which has its caller. Only the reply knows: a run
+    /// whose child is still being stopped is shown as running.
+    ///
+    /// # Errors
+    /// As [`Runner::reply`].
+    pub async fn reply_or_steer(self: &Arc<Self>, id: &str, text: &str) -> Result<bool> {
         let run = self.run(id)?;
-        let status = run.segment.borrow().as_ref().map(|s| s.status);
-        match status {
-            Some(RunStatus::Done | RunStatus::Failed) => return self.revive(&run, id, text).await,
-            Some(RunStatus::Interrupted) if run.live().child.is_none() => return self.revive(&run, id, text).await,
-            Some(RunStatus::Stopped) => {
-                return Err(Error::Child(format!(
-                    "run {id} was stopped and cannot be resumed; start a new run instead"
-                )));
+        loop {
+            let found = run.found(&run.live());
+            let taken = match found {
+                Found::Ending(round) => {
+                    run.round_over(round).await;
+                    false
+                }
+                Found::Stopped => {
+                    return Err(Error::Child(format!(
+                        "run {id} was stopped and cannot be resumed; start a new run instead"
+                    )));
+                }
+                Found::Finished(_) => self.revive(&run, id, text).await?,
+                Found::Paused => self.resume(&run, id, text).await?,
+                Found::Working => return self.steer(id, text).await.map(|()| false),
+            };
+            // Not taken: the run became something else during a wait, so the reply looks again.
+            if taken {
+                return Ok(true);
             }
-            _ => {}
         }
-        let paused = matches!(status, Some(RunStatus::Waiting | RunStatus::Interrupted));
-        let child = {
-            let live = run.live();
-            live.child.clone().filter(|_| paused && !live.ended)
-        };
-        let Some(child) = child else {
-            return self.steer(id, text).await;
-        };
+    }
+
+    /// Prompts the child of a paused run with `text`, once the run has an active-run slot. `false` when the run is not paused
+    /// any more by then.
+    async fn resume(&self, run: &Run, id: &str, text: &str) -> Result<bool> {
         // A spent allocation is refused at once, not after the wait for a slot.
         self.prompt_limits(id)?;
         let mut segment = run.segment.subscribe();
         // Held to the end of this function: by then the run is `Running`, so the guard restores nothing.
-        let _queued = SlotWait::begin(&self.registry, &run, id)?;
+        let _queued = SlotWait::begin(&self.registry, run, id)?;
         // Another reply may take the run while this one waits: the run then holds the slot this one waits for.
         let slot = tokio::select! {
             biased;
             _ = segment.wait_for(|s| s.as_ref().is_none_or(|s| s.status.is_final())) => None,
             slot = self.budget.slot() => Some(slot),
         };
-        let resumed = {
-            let mut live = run.live();
-            if live.ended {
-                return Err(Error::Child(format!("run {id} has ended")));
-            }
-            match slot {
-                Some(slot) if run.segment.borrow().is_some() => {
-                    // Read now: the allocation may have changed during the wait.
-                    let (left, spent) = self.prompt_limits(id)?;
-                    live.interrupted = false;
-                    live.slot = Some(slot);
-                    live.spent_at_prompt = spent;
-                    let _ = self.registry.set_status(id, RunStatus::Running);
-                    run.segment.send_replace(None);
-                    // Under the lock, so the steer of a reply that comes second is behind this prompt.
-                    child.resume(&left, text)?;
-                    true
-                }
-                _ => false,
-            }
+        let mut live = run.live();
+        if live.ended {
+            return Err(Error::Child(format!("run {id} has ended")));
+        }
+        let paused = matches!(run.found(&live), Found::Paused);
+        // The child it has now: the one from before the wait may have been replaced.
+        let (Some(slot), Some(child), true) = (slot, live.child.clone(), paused) else {
+            return Ok(false);
         };
-        if resumed { Ok(()) } else { self.steer(id, text).await }
+        // Read now: the allocation may have changed during the wait.
+        let (left, spent) = self.prompt_limits(id)?;
+        live.interrupted = false;
+        live.slot = Some(slot);
+        live.spent_at_prompt = spent;
+        let _ = self.registry.set_status(id, RunStatus::Running);
+        run.segment.send_replace(None);
+        // Under the lock, so the steer of a reply that comes second is behind this prompt.
+        child.resume(&left, text)?;
+        Ok(true)
     }
 
     /// Revives a finished run from its session file: a new child resumes the conversation with `text`, and the run
     /// works again under the same id. Its next segment is what [`Runner::wait`] returns then. A run that never started
     /// (no child was ever made, so it has no session file) starts from its task file instead, with `text` after the task.
+    /// `false` when the run is not a finished one any more once it has a slot (another reply took it).
     ///
     /// # Errors
     /// [`Error::Child`] when the run's session file was never written and it has no task to start from, or its working
     /// directory is gone (the run cannot be resumed), or when the child cannot be started; the run stays as it was then.
-    async fn revive(self: &Arc<Self>, run: &Arc<Run>, id: &str, text: &str) -> Result<()> {
+    async fn revive(self: &Arc<Self>, run: &Arc<Run>, id: &str, text: &str) -> Result<bool> {
         let node = self.registry.get(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
         let (prompt, fresh) = self.revival_prompt(id, &node, text)?;
         let cwd = node
@@ -753,25 +831,20 @@ impl Runner {
             slot = self.budget.slot() => Some(slot),
         };
         let Some(slot) = slot else {
-            return self.steer(id, text).await;
+            return Ok(false);
         };
-        // Claim the run under its lock: the end segment goes, so a concurrent reply finds no finished run.
+        // Claim the run under its lock: the end segment goes, so a concurrent reply finds no finished run. Only a run that has
+        // no child, and none that is still being stopped, is claimed.
         let claim = {
             let mut live = run.live();
-            let Some(prev) = run.segment.borrow().clone().filter(|s| {
-                matches!(
-                    s.status,
-                    RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted | RunStatus::Waiting
-                )
-            }) else {
-                return Err(Error::Child(format!("run {id} is not working")));
+            let Found::Finished(prev) = run.found(&live) else {
+                return Ok(false);
             };
             live.ended = false;
             live.slot = Some(slot);
             live.round += 1;
-            // Of the child before: an interrupt it never answered, and that it has stopped.
+            // Of the child before: an interrupt it never answered.
             live.interrupted = false;
-            run.stopped.send_replace(false);
             run.segment.send_replace(None);
             Claim {
                 runner: self,
@@ -807,7 +880,7 @@ impl Runner {
         };
         let (this, run, id) = (Arc::clone(self), Arc::clone(run), id.to_owned());
         spawn(async move { this.pump(&run, &id, round, child, rx).await });
-        Ok(())
+        Ok(true)
     }
 
     /// What a revived run is sent for the reply `text`, and whether that is its first start: a run that never had a child has no
@@ -850,12 +923,12 @@ impl Runner {
             live.slot = None;
             (live.child.take(), live.guard.take())
         };
-        let restore = |registry: &Registry, run: &Run, id: &str| {
+        let restore = move |registry: &Registry, run: &Run, id: &str| {
             let _live = run.live();
             let _ = registry.write_output(id, prev.status, &prev.text);
             let _ = registry.set_status(id, prev.status);
             run.segment.send_replace(Some(prev));
-            run.stopped.send_replace(true);
+            run.over.send_replace(round + 1);
         };
         let worktree = self.registry.get(id).and_then(|n| n.worktree);
         if child.is_none() && worktree.is_none() {
@@ -914,10 +987,21 @@ impl Runner {
     }
 
     /// Stops all runs for an engine exit (quit, a stop signal, a restart), in parallel: each live run is suspended (see
-    /// [`Runner::suspend`]).
+    /// [`Runner::suspend`]). A run that a waiting reply takes up again meanwhile is suspended again: none is left when this
+    /// returns.
     pub async fn stop_all(self: &Arc<Self>) {
-        let ids = self.lock().keys().cloned().collect();
-        self.suspend_all(ids).await;
+        loop {
+            let mut left: Vec<(RunId, Arc<Run>)> = self
+                .lock()
+                .iter()
+                .map(|(id, run)| (id.clone(), Arc::clone(run)))
+                .collect();
+            left.retain(|(_, run)| !run.is_over());
+            if left.is_empty() {
+                return;
+            }
+            self.suspend_all(left.into_iter().map(|(id, _)| id).collect()).await;
+        }
     }
 
     /// Suspends the runs `ids` at the same time (see [`Runner::suspend`]). All of them are suspended, also when the caller
@@ -950,7 +1034,7 @@ impl Runner {
         Ok(())
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<RunId, Arc<Run>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<RunId, Arc<Run>>> {
         #[cfg(test)]
         spidair_testkit::race::before_lock(&self.runs);
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
@@ -969,19 +1053,12 @@ impl Runner {
             .filter(|n| n.status == RunStatus::Interrupted)
             .ok_or_else(|| Error::UnknownRun(id.into()))?;
         let def = agents::find(&self.agents, &node.agent)?.clone();
-        let run = Arc::new(Run {
-            model: node.model.clone(),
-            thinking: node.thinking,
-            def,
-            live: Mutex::default(),
-            segment: watch::channel(Some(Segment {
-                id: id.to_owned(),
-                status: RunStatus::Interrupted,
-                text: node.activity,
-            }))
-            .0,
-            stopped: watch::channel(false).0,
-        });
+        let end = Segment {
+            id: id.to_owned(),
+            status: RunStatus::Interrupted,
+            text: node.activity,
+        };
+        let run = Arc::new(Run::new(def, node.model, node.thinking, Some(end)));
         runs.insert(id.to_owned(), Arc::clone(&run));
         Ok(run)
     }
@@ -1034,7 +1111,8 @@ impl Runner {
     }
 
     /// Starts the child process of run `id` in `cwd` on the run's session file, and records it as the run's child.
-    /// Its events come back on the receiver. `None` when the run ended meanwhile (the child is stopped again).
+    /// Its events come back on the receiver. `None` when the run ended meanwhile (the child is stopped again). A process that
+    /// still has the session file is waited for: that of a start whose round is over, say.
     async fn spawn_child(
         &self,
         run: &Run,
@@ -1081,29 +1159,33 @@ impl Runner {
             env,
             &session,
         )?;
-        let (child, rx) = Child::spawn(cmd, Some(self.registry.events_path(id))).await?;
-        let child = Arc::new(child);
-        let over = {
-            let mut live = run.live();
-            let over = live.is_over(round);
-            if !over {
-                live.child = Some(Arc::clone(&child));
-                live.spent_at_prompt = spent;
-                // With the child, under the lock: a stop that comes now finds both, and its status is the last one.
-                self.registry.set_pid(id, child.pid())?;
-                self.registry.set_status(id, RunStatus::Running)?;
+        if let Some(place) = run.place_for(round).await {
+            let (child, rx) = Child::spawn_in(place, cmd, Some(self.registry.events_path(id))).await?;
+            let child = Arc::new(child);
+            if self.took(run, id, round, &child, spent)? {
+                return Ok(Some((child, rx)));
             }
-            over
-        };
-        if over {
             child.stop().await;
-            // A stop that came while the worktree was being created found no worktree to unlock: unlock it here.
-            if let Some(info) = wt {
-                let _ = worktree::unlock(info).await;
-            }
-            return Ok(None);
         }
-        Ok(Some((child, rx)))
+        // A stop that came while the worktree was being created found no worktree to unlock: unlock it here.
+        if let Some(info) = wt {
+            let _ = worktree::unlock(info).await;
+        }
+        Ok(None)
+    }
+
+    /// Records `child` as the child of run `id`, whose spend was `spent` when it was started. `false` when round `round` is over.
+    fn took(&self, run: &Run, id: &str, round: u64, child: &Arc<Child>, spent: Commitment) -> Result<bool> {
+        let mut live = run.live();
+        if live.is_over(round) {
+            return Ok(false);
+        }
+        live.child = Some(Arc::clone(child));
+        live.spent_at_prompt = spent;
+        // With the child, under the lock: a stop that comes now finds both, and its status is the last one.
+        self.registry.set_pid(id, child.pid())?;
+        self.registry.set_status(id, RunStatus::Running)?;
+        Ok(true)
     }
 
     /// Feeds the child's events to the registry and ends segments until the run has ended for good (even when the
@@ -1119,13 +1201,15 @@ impl Runner {
         let deadline = self.timeout.map(|t| Instant::now() + t);
         let mut segment = run.segment.subscribe();
         loop {
+            // In this order, so that what a race test finds depends on its schedule only, and no flood of events holds up an end.
             let event = tokio::select! {
-                event = rx.recv() => event,
+                biased;
                 () = ended(&mut segment) => return,
                 () = expiry(deadline) => {
                     let minutes = self.timeout.unwrap_or_default().as_secs() / 60;
                     return self.halt(run, id, Some(round), &format!("timed out after {minutes} min")).await;
                 }
+                event = rx.recv() => event,
             };
             if !is_current(run, &child) {
                 return;
@@ -1208,21 +1292,21 @@ impl Runner {
     /// [`Runner::end`] for what only knows round `of` of the run (see [`Live::round`]): nothing when the run has been taken up
     /// again since.
     async fn end_round(&self, run: &Arc<Run>, id: &str, of: Option<u64>, status: RunStatus, text: String) {
-        let taken = {
+        let (taken, round) = {
             let mut live = run.live();
             if of.is_some_and(|round| round != live.round) {
                 return;
             }
-            if live.ended {
+            let taken = if live.ended {
                 None
             } else {
                 live.ended = true;
                 Some((live.child.take(), live.slot.take(), live.guard.take()))
-            }
+            };
+            (taken, live.round)
         };
         let Some((child, slot, guard)) = taken else {
-            let _ = run.stopped.subscribe().wait_for(|s| *s).await;
-            return;
+            return run.round_over(round).await;
         };
         let (registry, run, id) = (Arc::clone(&self.registry), Arc::clone(run), id.to_owned());
         let ending = spawn(async move {
@@ -1230,6 +1314,8 @@ impl Runner {
                 child.stop().await;
                 registry.child_stopped(&id);
             }
+            // A start that was under way has a process the run does not know of yet: it stops it, and that is waited for too.
+            drop(run.place().await);
             drop(guard);
             drop(slot);
             // The run is over: its worktree's lock goes, so pruning judges it by the normal rules. A failed unlock leaves a
@@ -1237,10 +1323,10 @@ impl Runner {
             if let Some(info) = registry.get(&id).and_then(|n| n.worktree) {
                 let _ = worktree::unlock(&info).await;
             }
-            // Both under the lock: a reply that sees the segment and revives the run resets `stopped` after this.
+            // Both under the lock: a reply finds the run ending until its end is published.
             let mut live = run.live();
             write_segment(&registry, &run, &mut live, &id, status, text);
-            run.stopped.send_replace(true);
+            run.over.send_replace(round + 1);
         });
         let _ = ending.await;
     }
@@ -1269,7 +1355,7 @@ impl Runner {
                 killed += 1;
             }
             // Nothing is left to wait for: an exit after a restart that failed does not hang on the run.
-            run.stopped.send_replace(true);
+            run.over.send_replace(live.round + 1);
         }
         killed
     }
@@ -1388,6 +1474,8 @@ mod tests {
     use spidair_budget::Limits;
     use std::path::Path;
     use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
 
     const LONG: Duration = Duration::from_secs(20);
 
@@ -1752,6 +1840,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_says_whether_it_began_a_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("slow", dir.path())).unwrap();
+        until_status(&r, &id, RunStatus::Running).await;
+        assert!(!r.reply_or_steer(&id, "left").await.unwrap(), "a steer");
+        wait(&r, &id).await;
+        assert!(r.reply_or_steer(&id, "slow").await.unwrap(), "a revival");
+        // The child is being stopped: the run is still shown as running, and the reply revives it.
+        let (suspended, replied) = tokio::join!(biased; r.suspend(&id), r.reply_or_steer(&id, "ask"));
+        suspended.unwrap();
+        assert!(replied.unwrap(), "a revival of a run that was ending");
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(r.reply_or_steer(&id, "go").await.unwrap(), "an answer");
+    }
+
+    /// A revival starts a child, so its model is checked first (see `tool.rs`); a prompt to a child that waits is none.
+    #[tokio::test]
+    async fn only_a_run_that_has_ended_and_was_not_stopped_is_revived() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path(), 4, None);
+        let id = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        assert!(!r.revives(&id), "its child waits");
+        r.reply(&id, "go").await.unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Done);
+        assert!(r.revives(&id));
+        r.reply(&id, "ask").await.unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        r.stop(&id).await.unwrap();
+        assert!(!r.revives(&id), "it was stopped for good");
+        assert!(!r.revives("run-00000000"));
+    }
+
+    #[tokio::test]
     async fn reply_revives_a_failed_run() {
         let dir = tempfile::tempdir().unwrap();
         let r = runner(dir.path(), 4, None);
@@ -1833,16 +1956,16 @@ mod tests {
     }
 
     /// Counts its drops.
-    struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+    struct Guard(Arc<AtomicUsize>);
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     /// A hook whose guard counts its drops in `drops`, and which sets one environment variable.
-    fn drop_counting_hook(drops: &Arc<std::sync::atomic::AtomicUsize>) -> ChildHook {
+    fn drop_counting_hook(drops: &Arc<AtomicUsize>) -> ChildHook {
         let drops = Arc::clone(drops);
         Arc::new(move |_: &AgentDef| -> BoxFuture<'static, ChildSetup> {
             let guard = Guard(Arc::clone(&drops));
@@ -1981,16 +2104,12 @@ mod tests {
         let (child, rx) = Child::spawn(cmd, None).await.unwrap();
         let child = Arc::new(child);
         let run = Arc::new(Run {
-            def: agents::delegate(),
-            model: None,
-            thinking: None,
             live: Mutex::new(Live {
                 slot: Some(r.budget().slot().await),
                 child: Some(Arc::clone(&child)),
                 ..Live::default()
             }),
-            segment: watch::channel(None).0,
-            stopped: watch::channel(false).0,
+            ..Run::new(agents::delegate(), None, None, None)
         });
         let (r2, run2, id2) = (Arc::clone(&r), Arc::clone(&run), id.clone());
         let child2 = Arc::clone(&child);
@@ -2705,6 +2824,43 @@ mod tests {
         assert!(below.ends_with("You lead."), "{below}");
     }
 
+    /// A run is interrupted and then ended, and its child takes a moment to exit. A reply in that moment starts the next process
+    /// when the first is gone: two would write one session file. A reply to a run that is being stopped is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_to_an_ending_run_starts_no_process_beside_the_one_that_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("processes");
+        let slow = r#"echo start >> "$0"; "$@"; sleep 0.5; echo exit >> "$0""#;
+        let mut child_command: Vec<String> = ["sh", "-c", slow].map(String::from).to_vec();
+        child_command.push(log.display().to_string());
+        child_command.extend(fake_program("rpc"));
+        let settings = Settings {
+            child_command,
+            ..Settings::default()
+        };
+        let (runs, cwd) = (dir.path().join("runs"), dir.path().to_path_buf());
+        let r = Runner::with_timeout(settings, Vec::new(), runs, cwd, 0, None, None, None);
+        let id = r.launch(req("ask", dir.path())).unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Waiting);
+        r.reply(&id, "slow").await.unwrap();
+        r.interrupt(&id).await.unwrap();
+        assert_eq!(wait(&r, &id).await.status, RunStatus::Interrupted);
+
+        let (suspended, replied) = tokio::join!(biased; r.suspend(&id), r.reply(&id, "again"));
+        suspended.unwrap();
+        replied.unwrap();
+        assert_eq!(wait(&r, &id).await.text, "done: again");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "start\nexit\nstart\nexit\n");
+
+        let id = r.launch(req("ask", dir.path())).unwrap();
+        wait(&r, &id).await;
+        let (stopped, refused) = tokio::join!(biased; r.stop(&id), r.reply(&id, "again"));
+        stopped.unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("was stopped and cannot be resumed"), "{refused}");
+    }
+
     /// A reply can revive a run before the exit of its old child is read: that exit is not the new child's.
     #[tokio::test]
     async fn the_exit_of_a_replaced_child_does_not_end_the_run() {
@@ -2723,15 +2879,11 @@ mod tests {
         let (old, _) = Child::spawn(start(), None).await.unwrap();
         let (new, _new_events) = Child::spawn(start(), None).await.unwrap();
         let run = Arc::new(Run {
-            def: agents::delegate(),
-            model: None,
-            thinking: None,
             live: Mutex::new(Live {
                 child: Some(Arc::new(new)),
                 ..Live::default()
             }),
-            segment: watch::channel(None).0,
-            stopped: watch::channel(false).0,
+            ..Run::new(agents::delegate(), None, None, None)
         });
         r.registry().set_status(&id, RunStatus::Running).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2956,6 +3108,50 @@ mod tests {
     /// A child's setup that takes its time.
     async fn slow_setup() -> ChildSetup {
         tokio::time::sleep(Duration::from_millis(300)).await;
+        ChildSetup::default()
+    }
+
+    /// A revival is overtaken before its child starts: the run is suspended, and another reply revives it. The first one waits
+    /// for nothing, as the newer child may work for hours. Found by exploration on 2026-12-24.
+    #[tokio::test]
+    async fn an_overtaken_revival_does_not_wait_for_the_child_that_took_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        // The setup of the second child, which is the first revival's, takes as long as the test likes.
+        let (entered, held) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let hook = second_setup_waits(Arc::clone(&entered), Arc::clone(&held));
+        let (runs, cwd) = (dir.path().join("runs"), dir.path().to_path_buf());
+        let r = Runner::with_timeout(settings(4), vec![], runs, cwd, 0, None, None, Some(hook));
+        let id = r.launch(req("hello", dir.path())).unwrap();
+        wait(&r, &id).await;
+        let first = tokio::spawn(reply_to(Arc::clone(&r), id.clone(), "again"));
+        entered.notified().await;
+        r.suspend(&id).await.unwrap();
+        r.reply(&id, "slow").await.unwrap();
+        held.notify_one();
+        let overtaken = tokio::time::timeout(LONG, first)
+            .await
+            .expect("the overtaken reply waits for the newer child");
+        let refused = overtaken.unwrap().unwrap_err().to_string();
+        assert!(refused.contains("has ended"), "{refused}");
+        assert_eq!(status(&r, &id), RunStatus::Running, "the newer child works on");
+        r.stop(&id).await.unwrap();
+    }
+
+    /// A hook under which the setup of the second child says it has begun and then waits to be told to go on; the others do
+    /// not wait.
+    fn second_setup_waits(entered: Arc<Notify>, held: Arc<Notify>) -> ChildHook {
+        let children = Arc::new(AtomicUsize::new(0));
+        Arc::new(move |_: &AgentDef| -> BoxFuture<'static, ChildSetup> {
+            let (children, entered, held) = (Arc::clone(&children), Arc::clone(&entered), Arc::clone(&held));
+            Box::pin(setup_of(children, entered, held))
+        })
+    }
+
+    async fn setup_of(children: Arc<AtomicUsize>, entered: Arc<Notify>, held: Arc<Notify>) -> ChildSetup {
+        if children.fetch_add(1, Ordering::SeqCst) == 1 {
+            entered.notify_one();
+            held.notified().await;
+        }
         ChildSetup::default()
     }
 

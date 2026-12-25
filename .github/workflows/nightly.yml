@@ -8,7 +8,9 @@
 # passed only on a retry is listed in the run's summary and as a warning; the gate's and soak's nextest logs are the source.
 # perf (tracked, not gated): the release build's boot time and keystroke latency through tools/tui-bench.py, in the job summary.
 # Nothing here creates a release or writes to the repository: the archive job grants no contents write.
-# race-20k (`gate.sh race`): the race tests at 20,000 shuttle schedules and their stress tests.
+# race-20k (`gate.sh race`): the race tests at 20,000 shuttle schedules and their stress tests. The pull requests' gate runs the same
+# random schedules and property cases every time, so that a branch is red only for its own fault. New ones are drawn here: the run's
+# id is the seed. What they find is a red job with one error per test, and the failing schedule is kept as an artifact.
 # Mutation testing (`gate.sh nightly`) and the slow Windows tests run on the maintainer's machines, not here.
 name: nightly
 
@@ -55,7 +57,16 @@ jobs:
         working-directory: engine
         env:
           SPIDAIR_RACE_SCHEDULES: "20000"
+          SPIDAIR_RACE_SEED: ${{ github.run_id }}
+          SPIDAIR_RACE_FINDINGS: ${{ runner.temp }}/race-findings
         run: tools/gate.sh race
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: race-findings
+          path: ${{ runner.temp }}/race-findings
+          if-no-files-found: ignore
+          retention-days: 90
 
   gate-full:
     name: gate.sh full (linux, main)
@@ -92,6 +103,9 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: gate.sh full
         working-directory: engine
+        env:
+          SPIDAIR_RACE_SEED: ${{ github.run_id }}
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
         run: tools/gate.sh full
       - name: flaky tests of the gate (passed on a retry)
         if: always()

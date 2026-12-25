@@ -24,3 +24,4 @@ loom = { workspace = true, optional = true }
 [dev-dependencies]
 proptest.workspace = true
 shuttle.workspace = true
+spidair-testkit.workspace = true
