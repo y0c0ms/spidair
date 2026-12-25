@@ -99,7 +99,7 @@ struct Shared {
     /// The `fetch_content` client, guarded by `ssrf_allow`. Its build error, if any, is reported by the tool.
     fetch_client: Result<reqwest::Client, String>,
     ssrf_allow: Vec<Cidr>,
-    /// The `SearXNG` address in use; a local browser search server moves it when it restarts (see `searxng_endpoint`).
+    /// The `SearXNG` address in use; a local browser search server moves it when it restarts (see `advertised_endpoint`).
     searxng_url: Mutex<String>,
     /// The real `SearXNG` kept next to a local browser search server's address (`searxngFallbackUrl` in
     /// `web-search.json`): searched when nothing local answers. `None` when the file sets none, or when the address in
@@ -297,24 +297,42 @@ impl Shared {
     /// `SearXNG` hits for `query` at the address the server advertises now. A refusal is retried once, at the port the
     /// local browser search server advertises by then: it closes its browser after 30 idle minutes and may have come
     /// back on another port. When still nothing local answers, `searxngFallbackUrl` (the real `SearXNG`, headers
-    /// included) is searched, so a search answers while the browser server is down. A timeout is not retried: the
-    /// server is there but slow, and the next provider answers sooner.
+    /// included) is searched, so a search answers while the browser server is down. A timeout is retried only when
+    /// another port is advertised: Windows takes about two seconds to refuse a closed port, so under a shorter
+    /// `searxngTimeoutMs` a server that moved shows as a timeout. On the same port the server is there but slow, and
+    /// the next provider answers sooner.
     async fn searxng(&self, query: &str, recency: Option<Recency>) -> Result<Vec<Hit>, SearchError> {
         if lock(&self.searxng_url).is_empty() {
             return Err(SearchError::Unavailable(SEARXNG_NOT_CONFIGURED.to_owned()));
         }
-        let url = self.searxng_endpoint();
+        let url = lock(&self.searxng_url).clone();
         let mut result = self.searxng_at(&url, query, recency).await;
-        if matches!(result, Err(SearchError::Unreachable(_))) {
-            let fresh = self.searxng_endpoint();
-            result = self.searxng_at(&fresh, query, recency).await;
-            if matches!(result, Err(SearchError::Unreachable(_)))
-                && let Some(fallback) = self.searxng_fallback_url.as_deref()
-            {
-                result = self.searxng_at(fallback, query, recency).await;
-            }
+        if matches!(result, Err(SearchError::Unreachable(_) | SearchError::Timeout))
+            && let Some(retried) = self.retry_advertised(&url, query, recency).await
+        {
+            result = retried;
+        }
+        if matches!(result, Err(SearchError::Unreachable(_)))
+            && let Some(fallback) = self.searxng_fallback_url.as_deref()
+        {
+            result = self.searxng_at(fallback, query, recency).await;
         }
         result
+    }
+
+    /// Retries `query` at the address advertised now, keeping it only when it answered.
+    async fn retry_advertised(
+        &self,
+        url: &str,
+        query: &str,
+        recency: Option<Recency>,
+    ) -> Option<Result<Vec<Hit>, SearchError>> {
+        let fresh = self.advertised_endpoint(url)?;
+        let result = self.searxng_at(&fresh, query, recency).await;
+        if result.is_ok() {
+            lock(&self.searxng_url).clone_from(&fresh);
+        }
+        Some(result)
     }
 
     /// One `SearXNG` request at `url`, with the configured headers.
@@ -331,23 +349,14 @@ impl Shared {
         Ok(hits)
     }
 
-    /// The `SearXNG` address to use: while it names the local browser search server, the port that server advertises
-    /// (`<agent dir>/browser-search/server.json`) wins over the one read at startup.
-    fn searxng_endpoint(&self) -> String {
-        let url = lock(&self.searxng_url).clone();
-        let Some(dir) = self.browser_search.as_deref().filter(|_| is_local(&url)) else {
-            return url;
-        };
-        let Some(port) = advertised_port(dir).filter(|port| port_of(&url) != Some(*port)) else {
-            return url;
-        };
-        let Ok(mut fresh) = Url::parse(&url) else { return url };
-        if fresh.set_port(Some(port)).is_err() {
-            return url;
-        }
-        let fresh = fresh.to_string();
-        lock(&self.searxng_url).clone_from(&fresh);
-        fresh
+    /// The port the local browser search server advertises now (`<agent dir>/browser-search/server.json`), as an
+    /// address, when it names a port other than `url`'s and `url` is local.
+    fn advertised_endpoint(&self, url: &str) -> Option<String> {
+        let dir = self.browser_search.as_deref().filter(|_| is_local(url))?;
+        let port = advertised_port(dir).filter(|port| port_of(url) != Some(*port))?;
+        let mut fresh = Url::parse(url).ok()?;
+        fresh.set_port(Some(port)).ok()?;
+        Some(fresh.to_string())
     }
 
     /// Waits for `DuckDuckGo`'s pacing and cooldown. `Err` is why the search is not sent.
@@ -361,7 +370,14 @@ impl Shared {
             Gate::RateLimited => Err(format!("duckduckgo: {}", SearchError::Blocked("rate limited".into()))),
             Gate::Wait(wait) => {
                 tokio::time::sleep(wait).await;
-                Ok(())
+                if let Some((left, reason)) = self.ddg_update(|path| ddg_state::cooling(path, ddg_state::now_ms())) {
+                    Err(format!(
+                        "duckduckgo: skipped, cooling down {} more min after: {reason}",
+                        minutes(left)
+                    ))
+                } else {
+                    Ok(())
+                }
             }
         }
     }
@@ -401,7 +417,7 @@ impl Shared {
             "queries": args.terms().len(),
             "results": count("hits") + count("repos"),
             "backends": backends(details),
-            "failures": failure_reasons(details),
+            "failures": failure_kinds(details),
         });
         log::write(
             self.log_dir.as_deref(),
@@ -828,36 +844,77 @@ async fn run_job(shared: Arc<Shared>, args: SearchArgs, done: JobCompleter) {
     done.complete(out);
 }
 
-/// The failure lines of a search's details, without the request URLs: a reqwest error names the URL it failed for, and
-/// the URL carries the query.
-fn failure_reasons(details: &Value) -> Vec<String> {
-    details
-        .get("failures")
-        .and_then(Value::as_array)
+/// The error kind named in a failure segment.
+fn failure_outcome(segment: &str) -> &'static str {
+    if segment.contains("blocked") || segment.contains("cooling down") {
+        "blocked"
+    } else if segment.contains("timed out") || segment.contains("timeout") {
+        "timeout"
+    } else if segment.contains("cancelled") {
+        "cancelled"
+    } else {
+        "error"
+    }
+}
+
+/// One provider's failures in a raw failure line, from its `provider:` prefix.
+fn provider_failures(raw: &str, provider: &str) -> Vec<(String, &'static str)> {
+    let prefix = format!("{provider}:");
+    raw.match_indices(&prefix)
+        .filter(|(at, _)| {
+            raw[..*at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c == '"' || c == '(' || c == ';' || c == ' ')
+        })
+        .map(|(at, _)| {
+            let rest = &raw[at + prefix.len()..];
+            let segment = rest.split("; ").next().unwrap_or(rest);
+            (provider.to_owned(), failure_outcome(segment))
+        })
+        .collect()
+}
+
+/// Every failure of a search's details as `(provider, outcome)`, from the provider prefix and the error kind only,
+/// never the message or the query text.
+fn failure_pairs(details: &Value) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let failures = details.get("failures").and_then(Value::as_array);
+    for pair in failures
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|line| line.split(" for url").next().unwrap_or_default().to_owned())
+        .flat_map(|raw| {
+            BACKENDS
+                .iter()
+                .flat_map(move |provider| provider_failures(raw, provider))
+        })
+    {
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// The failures for the search log: provider and error kind only.
+fn failure_kinds(details: &Value) -> Vec<Value> {
+    failure_pairs(details)
+        .into_iter()
+        .map(|(provider, outcome)| json!({"provider": provider, "outcome": outcome}))
         .collect()
 }
 
 /// The engines named in a search's details: the one that answered, and those in its failures (`searxng: ...`).
 /// Duplicates are dropped; a repos search that answered from web hits does not name Gemini's failure.
 fn backends(details: &Value) -> Vec<&'static str> {
-    let mut named: Vec<&str> = Vec::new();
+    let mut named: Vec<String> = Vec::new();
     if details.get("geminiError").is_some() {
-        named.push("gemini");
+        named.push("gemini".to_owned());
     }
-    let failures = details.get("failures").and_then(Value::as_array);
-    named.extend(
-        failures
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|f| f.split(':').next()),
-    );
-    named.extend(details.get("engine").and_then(Value::as_str));
-    BACKENDS.into_iter().filter(|b| named.contains(b)).collect()
+    named.extend(failure_pairs(details).into_iter().map(|(provider, _)| provider));
+    named.extend(details.get("engine").and_then(Value::as_str).map(str::to_owned));
+    BACKENDS.into_iter().filter(|b| named.iter().any(|n| n == b)).collect()
 }
 
 impl WebSearch {
@@ -1131,18 +1188,56 @@ mod tests {
     async fn a_restarted_local_search_server_is_followed() {
         let dir = tempfile::tempdir().unwrap();
         let ddg = MockServer::start().await;
-        // The local search server the harness learned at startup.
-        let older = MockServer::start().await;
+        // The local search server the harness learned at startup (standalone so dropping it stops it).
+        let older = MockServer::builder().start().await;
+        let older_uri = older.uri();
+        let older_addr = *older.address();
         one_hit(&older, "older").await;
-        advertise(dir.path(), port_of(&older.uri()).unwrap());
-        let shared = shared_at(&older.uri(), &ddg.uri(), dir.path());
+        advertise(dir.path(), port_of(&older_uri).unwrap());
+        let shared = shared_at(&older_uri, &ddg.uri(), dir.path());
         assert_eq!(shared.web("rust").await.unwrap().hits[0].title, "older");
 
         // It stopped, and came back on another port: the next search follows the advertised address.
+        let newer = MockServer::builder().start().await;
+        assert_ne!(
+            port_of(&older_uri),
+            port_of(&newer.uri()),
+            "the new server is on another port"
+        );
+        one_hit(&newer, "newer").await;
         drop(older);
-        let newer = MockServer::start().await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect_timeout(&older_addr, Duration::from_millis(50)).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the stopped server still accepts connections"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        advertise(dir.path(), port_of(&newer.uri()).unwrap());
+        // A fresh client, as a later process or after an idle close: the old connection is gone.
+        let shared = shared_at(&older_uri, &ddg.uri(), dir.path());
+        let found = shared.web("markdown").await.unwrap();
+        assert_eq!(
+            (found.engine.as_str(), found.hits[0].title.as_str()),
+            ("searxng", "newer")
+        );
+    }
+
+    /// The old port does not refuse in time, as a closed port on Windows under a short timeout.
+    #[tokio::test]
+    async fn a_local_server_that_moved_is_followed_when_the_old_port_only_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, newer, ddg) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(3));
+        mock(&older, "GET", slow, 1).await;
         one_hit(&newer, "newer").await;
         advertise(dir.path(), port_of(&newer.uri()).unwrap());
+        let shared = shared_at(&older.uri(), &ddg.uri(), dir.path());
         let found = shared.web("markdown").await.unwrap();
         assert_eq!(
             (found.engine.as_str(), found.hits[0].title.as_str()),
@@ -1636,14 +1731,86 @@ mod tests {
     }
 
     #[test]
-    fn failure_reasons_in_the_log_carry_no_url() {
+    fn failure_kinds_in_the_log_carry_only_provider_and_outcome() {
         let details = json!({"failures": [
             "searxng: error sending request for url (http://gateway.example/search?q=secret+query&format=json): connection refused",
             "duckduckgo: blocked (captcha)"
         ]});
         assert_eq!(
-            failure_reasons(&details),
-            ["searxng: error sending request", "duckduckgo: blocked (captcha)"]
+            failure_kinds(&details),
+            [
+                json!({"provider": "searxng", "outcome": "error"}),
+                json!({"provider": "duckduckgo", "outcome": "blocked"})
+            ]
         );
+        let many = json!({"failures": [
+            "\"my private question\" (searxng: http: HTTP 500; duckduckgo: skipped, cooling down 30 more min after: captcha)"
+        ]});
+        assert_eq!(
+            failure_kinds(&many),
+            [
+                json!({"provider": "searxng", "outcome": "error"}),
+                json!({"provider": "duckduckgo", "outcome": "blocked"})
+            ]
+        );
+        assert_eq!(backends(&many), ["searxng", "duckduckgo"]);
+    }
+    #[tokio::test]
+    async fn a_stale_port_file_does_not_redirect_a_live_local_searxng() {
+        let dir = tempfile::tempdir().unwrap();
+        let ddg = MockServer::start().await;
+        let live = MockServer::start().await;
+        one_hit(&live, "live").await;
+        advertise(dir.path(), dead_port());
+        let shared = shared_at(&live.uri(), &ddg.uri(), dir.path());
+        let found = shared.web("rust").await.unwrap();
+        assert_eq!(
+            (found.engine.as_str(), found.hits[0].title.as_str()),
+            ("searxng", "live")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_waiting_for_its_slot_does_not_send_after_a_block_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (searxng, ddg) = (MockServer::start().await, MockServer::start().await);
+        mock(&searxng, "GET", ResponseTemplate::new(500), 0).await;
+        // A start 9 s ago makes the next slot about a second away.
+        let mut st = ddg_state::State::default();
+        st.admit(ddg_state::now_ms() - 9_100);
+        let path = state_file(dir.path());
+        ddg_state::save(&path, &st);
+        let shared = Arc::new(shared(&searxng, &ddg, dir.path()));
+        let waiter = Arc::clone(&shared);
+        let task = tokio::spawn(async move { waiter.ddg_pace().await });
+        // Wait until the wait has been booked, then record a block while it sleeps.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ddg_state::load(&path).starts_count() < 2 {
+            assert!(Instant::now() < deadline, "the slot was never booked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ddg_state::record_block(&path, ddg_state::now_ms(), "captcha");
+        let result = task.await.unwrap();
+        assert!(result.as_ref().is_err_and(|e| e.contains("cooling down")), "{result:?}");
+    }
+
+    #[test]
+    fn a_failure_is_logged_under_the_provider_that_names_it_with_its_kind() {
+        for (raw, want) in [
+            ("searxng: HTTP 500", &["error"][..]),
+            ("query \"searxng: blocked\"", &["blocked"]),
+            ("all failed (searxng: cooling down for 5 min)", &["blocked"]),
+            ("a;searxng: timed out", &["timeout"]),
+            ("duckduckgo: down; then searxng: request timeout", &["timeout"]),
+            // A host or a longer word that only ends in the name is not the provider.
+            ("duckduckgo: no route to http://searxng:8080/", &[]),
+            ("mysearxng: blocked", &[]),
+        ] {
+            let got: Vec<&str> = provider_failures(raw, "searxng")
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect();
+            assert_eq!(got, want, "{raw}");
+        }
     }
 }

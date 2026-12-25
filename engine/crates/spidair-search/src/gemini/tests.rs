@@ -33,6 +33,10 @@ fn opts(profile: &Path, base_url: &str) -> Opts {
 /// A fixture server and a pool on it; `None` (with a note) when no browser is installed.
 async fn fixture_pool(tweak: impl FnOnce(&mut Opts)) -> Option<(GeminiPool, MockServer, tempfile::TempDir)> {
     if platform::find_browser(None).is_none() {
+        assert!(
+            !std::env::var("SPIDAIR_REQUIRE_BROWSER").is_ok_and(|v| v == "1"),
+            "no Chrome/Chromium found and SPIDAIR_REQUIRE_BROWSER=1"
+        );
         eprintln!("note: no Chrome/Chromium found, skipping the browser test");
         return None;
     }
@@ -255,6 +259,69 @@ async fn limit_text_blocks_and_pauses_the_pool() {
         matches!(&err, SearchError::Blocked(m) if m.contains("Something went wrong")),
         "{err}"
     );
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_good_short_answer_naming_a_limit_phrase_with_sources_is_kept() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let answer = pool
+        .ask("TRYAGAIN please", &cancel)
+        .await
+        .expect("an answer with sources is not a limit");
+    assert!(answer.text.contains("try again later"), "{}", answer.text);
+    assert_eq!(answer.sources.len(), 2);
+    pool.shutdown().await;
+}
+
+/// A refusal is short: from 300 characters on, an answer that starts like one is an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_answer_that_starts_like_a_limit_message_is_kept() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let answer = pool
+        .ask("LONG300 please", &CancelToken::new())
+        .await
+        .expect("300 characters are an answer");
+    assert_eq!(answer.text.len(), 300);
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_holding_a_limit_phrase_is_answered() {
+    let Some((pool, _server, _dir)) = fixture_pool(|_| {}).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let answer = pool
+        .ask("what does \"try again later\" mean ", &cancel)
+        .await
+        .expect("the question is not a limit message");
+    assert!(answer.text.starts_with("Answer to: "), "{}", answer.text);
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_queued_behind_a_limit_is_not_sent() {
+    let Some((pool, server, _dir)) = fixture_pool(|o| o.tabs = 1).await else {
+        return;
+    };
+    let cancel = CancelToken::new();
+    let (limit, queued) = tokio::join!(pool.ask("LIMIT me", &cancel), pool.ask("Normal question", &cancel));
+    assert!(
+        matches!(limit, Err(SearchError::Blocked(ref m)) if m.contains("reached your limit")),
+        "{limit:?}"
+    );
+    assert!(
+        matches!(queued, Err(SearchError::Blocked(ref m)) if m.contains("paused")),
+        "{queued:?}"
+    );
+    assert_eq!(hits(&server, "Normal question").await, 0);
+    assert_eq!(pool.inner.lock().cooldown.strikes(), 1);
     pool.shutdown().await;
 }
 

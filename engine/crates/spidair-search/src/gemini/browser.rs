@@ -1,5 +1,6 @@
 //! The headless Chrome behind the pool: launch with its own profile, consent cookie, tab setup, close.
 
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -69,6 +70,7 @@ const CLIPBOARD_HOOK: &str = r"(() => {
 pub(crate) struct Session {
     browser: Browser,
     handler: JoinHandle<()>,
+    _profile: ProfileLease,
     user_agent: String,
     /// Browser process id (for RSS measurements). Taken when the browser is ended, so an ended session has none.
     pub(crate) pid: Option<u32>,
@@ -113,13 +115,44 @@ pub(crate) fn stop_root(pid: u32) {
     }
 }
 
+/// A profile directory for one browser: `profile`, or a temporary one when another process holds it.
+#[derive(Debug)]
+struct ProfileLease {
+    path: std::path::PathBuf,
+    _lock: Option<File>,
+    _temp: Option<tempfile::TempDir>,
+}
+
+/// Takes the profile lock (`.spidair-profile.lock` in the profile dir) or a temporary profile beside it.
+fn lease_profile(profile: &Path) -> std::io::Result<ProfileLease> {
+    std::fs::create_dir_all(profile)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(profile.join(".spidair-profile.lock"))?;
+    if lock.try_lock().is_ok() {
+        return Ok(ProfileLease {
+            path: profile.to_path_buf(),
+            _lock: Some(lock),
+            _temp: None,
+        });
+    }
+    let temp = tempfile::tempdir()?;
+    Ok(ProfileLease {
+        path: temp.path().to_path_buf(),
+        _lock: None,
+        _temp: Some(temp),
+    })
+}
+
 /// Launches `exe` headless on `profile` and sets Google's consent cookie.
 pub(crate) async fn launch(exe: &Path, profile: &Path, launch_timeout: Duration) -> Result<Session, SearchError> {
     let unavailable = |e: &dyn std::fmt::Display| SearchError::Unavailable(format!("browser {}: {e}", exe.display()));
-    std::fs::create_dir_all(profile).map_err(|e| unavailable(&e))?;
+    let lease = lease_profile(profile).map_err(|e| unavailable(&e))?;
     let builder = BrowserConfig::builder()
         .chrome_executable(exe)
-        .user_data_dir(profile)
+        .user_data_dir(&lease.path)
         .new_headless_mode()
         .disable_default_args()
         .args(FLAGS)
@@ -146,6 +179,7 @@ pub(crate) async fn launch(exe: &Path, profile: &Path, launch_timeout: Duration)
     let mut session = Session {
         browser,
         handler,
+        _profile: lease,
         user_agent: String::new(),
         pid,
     };
@@ -237,5 +271,18 @@ impl Drop for Session {
     fn drop(&mut self) {
         let tree = self.pid.map(spidair_proctree::tree_pids).unwrap_or_default();
         self.end_tree(&tree);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_held_profile_gives_the_next_browser_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::lease_profile(dir.path()).unwrap();
+        assert_eq!(first.path, dir.path());
+        assert_ne!(super::lease_profile(dir.path()).unwrap().path, dir.path());
+        drop(first);
+        assert_eq!(super::lease_profile(dir.path()).unwrap().path, dir.path());
     }
 }

@@ -157,6 +157,14 @@ impl FetchContent {
             Err(e) => return Fetched::failed(url, &e),
         };
         let full = format!("# {}\n{}\n\n{}", page.title, page.url, page.text);
+        let cut_note = if page.cut {
+            format!(
+                "\n\n[the page is larger than {} MiB and was cut]",
+                fetch::MAX_BODY >> 20
+            )
+        } else {
+            String::new()
+        };
         let total = full.chars().count();
         // The source's own inline cap (a GitHub file) applies on top of max_chars; a larger max_chars cannot lift it.
         let limit = page.inline_limit.map_or(max, |cap| cap.min(max));
@@ -179,9 +187,10 @@ impl FetchContent {
             text: full,
         });
         Fetched {
-            text: format!("{shown}\n\n{}", store::note(&id)),
+            text: format!("{shown}{cut_note}\n\n{}", store::note(&id)),
             details: json!({
-                "url": page.url, "title": page.title, "chars": total, "truncated": total > limit, "responseId": id,
+                "url": page.url, "title": page.title, "chars": total, "truncated": total > limit,
+                "cut": page.cut, "responseId": id,
             }),
             ok: true,
             target: log::target(url, "ok", page.bytes, &page.mime),
@@ -321,6 +330,30 @@ mod tests {
     async fn fetch_github(tool: &FetchContent, url: &str, max: usize) -> Fetched {
         let client = tool.client.clone().unwrap();
         tool.fetch_one(&client, url, fetch::Mode::Readable, max).await
+    }
+
+    #[tokio::test]
+    async fn a_cut_page_says_it_was_cut_in_the_output_and_details() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b'a'; fetch::MAX_BODY + 1], "text/plain"))
+            .mount(&server)
+            .await;
+        let allow = vec![Cidr::from_str("127.0.0.1/32").unwrap()];
+        let tool = FetchContent::new(
+            Ok(crate::ssrf::guarded_client(&allow, |builder| builder).unwrap()),
+            allow,
+            Arc::new(Store::default()),
+            None,
+        );
+        let client = tool.client.clone().unwrap();
+        let out = tool
+            .fetch_one(&client, &format!("{}/big", server.uri()), fetch::Mode::Raw, 1_000_000)
+            .await;
+        assert!(out.ok, "{}", out.text);
+        assert!(out.text.contains("larger than 5 MiB and was cut"), "{}", out.text);
+        assert_eq!(out.details["cut"], true);
     }
 
     #[tokio::test]

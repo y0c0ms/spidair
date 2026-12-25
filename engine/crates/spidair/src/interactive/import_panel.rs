@@ -265,6 +265,12 @@ fn run_apply(
     if let Some(g) = google_of(&h) {
         let (google, c, m) = apply_google(agent, paths, g, ids, replace)?;
         done.lines.extend(google);
+        done.lines.extend(g.notes.iter().map(|n| format!("note: {n}")));
+        for id in ids.iter().filter_map(|i| i.strip_prefix(PROJECT_ID)) {
+            if !g.projects.iter().any(|p| p.project == id) {
+                done.lines.push(format!("note: project {id} was not found"));
+            }
+        }
         changed |= c;
         models_changed |= m;
     }
@@ -688,6 +694,17 @@ mod tests {
                 .as_str()
                 .expect("a URL")
                 .contains("proj-a")
+        );
+        assert!(
+            !done.lines.iter().any(|l| l.contains("was not found")),
+            "{:?}",
+            done.lines
+        );
+        let (done, _) = run_apply(&h.agent, &h.paths, "google", &ids(&["project:proj-z"]), &[]).expect("applied");
+        assert!(
+            done.lines.iter().any(|l| l == "note: project proj-z was not found"),
+            "{:?}",
+            done.lines
         );
     }
 

@@ -487,6 +487,10 @@ fn google_only_limits_the_routes() {
     assert!(out.contains("google-vertex:proj-b  added"), "{out}");
     assert!(!out.contains("proj-a"), "{out}");
     assert!(!h.agent.join("auth.json").exists(), "the grant was not chosen");
+    assert!(!out.contains("was not found"), "{out}");
+    let (code, out) = h.run(&opts(Some("google"), true, &["proj-z"], KEEP));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("note: project proj-z was not found"), "{out}");
 
     let h = Machine::new();
     h.omp(true);
@@ -503,4 +507,17 @@ fn google_only_limits_the_routes() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(h.auth()["google-antigravity"]["type"], "oauth");
     assert!(!h.agent.join("models.json").exists(), "no project was chosen");
+}
+
+#[test]
+fn google_yes_with_failing_gcloud_prints_the_note() {
+    let h = Machine::new();
+    h.omp(true);
+    h.failing_gcloud();
+    let (code, out) = h.run(&opts(Some("google"), true, &[], KEEP));
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("note: gcloud configurations list: exited with code 3"),
+        "{out}"
+    );
 }

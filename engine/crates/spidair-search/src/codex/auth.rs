@@ -177,7 +177,10 @@ async fn refreshed(
         if stop.is_cancelled() {
             return Err(SearchError::Cancelled);
         }
-        let fresh = handle.block_on(refresh(&client, &url, &login.refresh))?;
+        let mut fresh = handle.block_on(refresh(&client, &url, &login.refresh))?;
+        if fresh.account_id.is_none() {
+            fresh.account_id.clone_from(&login.account_id);
+        }
         map.insert(PROVIDER.to_owned(), fresh.to_value());
         write_store(&path, &map)?;
         fresh.token()
@@ -305,6 +308,8 @@ impl Lock {
                 if !is_stale(dir) {
                     return Ok(false);
                 }
+                // The engine's own copy of this lock leaves an `owner` file inside the folder.
+                let _ = std::fs::remove_file(dir.join("owner"));
                 let _ = std::fs::remove_dir(dir);
                 Ok(std::fs::create_dir(dir).is_ok())
             }

@@ -51,6 +51,16 @@ fn pick(obj: &Map<String, Value>, fields: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
+/// True when a header value is a Pi template (`$NAME`) or a command (`!cmd`).
+fn header_reference(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| s.trim_start().starts_with(['$', '!']))
+}
+
+/// True when a URL holds an unresolved template (`$NAME` and `{env:...}`/`{file:...}`).
+fn url_template(url: &str) -> bool {
+    url.trim_start().starts_with('$') || url.contains("${") || url.contains("{env:") || url.contains("{file:")
+}
+
 /// One source provider entry as a Pi definition (no apiKey) and the harness-only fields that did not carry over
 /// (sorted). The apiKey and `auth` are handled by the caller, not reported.
 pub fn to_definition(entry: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
@@ -60,6 +70,29 @@ pub fn to_definition(entry: &Map<String, Value>) -> (Map<String, Value>, Vec<Str
         .cloned()
         .collect();
     let mut definition = pick(entry, &PROVIDER_FIELDS);
+    if let Some(headers) = definition.get("headers").and_then(Value::as_object) {
+        let mut kept = Map::new();
+        for (name, value) in headers {
+            if header_reference(value) {
+                dropped.insert(format!("headers.{name}"));
+            } else {
+                kept.insert(name.clone(), value.clone());
+            }
+        }
+        if kept.is_empty() {
+            definition.remove("headers");
+        } else {
+            definition.insert("headers".into(), Value::Object(kept));
+        }
+    }
+    if definition
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .is_some_and(url_template)
+    {
+        dropped.insert("baseUrl".into());
+        definition.remove("baseUrl");
+    }
     if let Some(models) = entry.get("models").and_then(Value::as_array) {
         let models = models
             .iter()
@@ -78,6 +111,35 @@ pub fn to_definition(entry: &Map<String, Value>) -> (Map<String, Value>, Vec<Str
         definition.insert("models".into(), Value::Array(models));
     }
     (definition, dropped.into_iter().collect())
+}
+
+/// The endpoint of one source provider: `None` when it has no base URL, or one that holds a template.
+fn endpoint_of(
+    entry: Option<&Map<String, Value>>,
+    base_url: Option<&str>,
+    reference: Option<&Value>,
+) -> (Option<Endpoint>, Vec<String>) {
+    let Some(entry) = entry else {
+        return (None, Vec::new());
+    };
+    let Some(url) = base_url else {
+        return (None, to_definition(entry).1);
+    };
+    let (mut definition, dropped) = to_definition(entry);
+    if url_template(url) {
+        // `to_definition` has already reported `baseUrl` as dropped.
+        return (None, dropped);
+    }
+    if let Some(r) = reference {
+        definition.insert("apiKey".into(), r.clone());
+    }
+    (
+        Some(Endpoint {
+            base_url: url.to_string(),
+            definition: Value::Object(definition),
+        }),
+        dropped,
+    )
 }
 
 /// One row per provider id (sorted): `key` is a live key to copy; `oauth` means a sign-in must be redone here;
@@ -102,22 +164,7 @@ pub fn assemble(
                 .and_then(Value::as_str)
                 .map(|k| Secret(k.to_string()));
             let reference = configured.filter(|k| k.is_string() && !is_literal_secret(k));
-            let (endpoint, dropped) = match (entry, base_url) {
-                (Some(entry), Some(url)) => {
-                    let (mut definition, dropped) = to_definition(entry);
-                    if let Some(r) = reference {
-                        definition.insert("apiKey".into(), r.clone());
-                    }
-                    (
-                        Some(Endpoint {
-                            base_url: url.to_string(),
-                            definition: Value::Object(definition),
-                        }),
-                        dropped,
-                    )
-                }
-                _ => (None, Vec::new()),
-            };
+            let (endpoint, dropped) = endpoint_of(entry, base_url, reference);
             ImportRow {
                 id: id.clone(),
                 key: keys.get(id).cloned().or(literal),
@@ -207,6 +254,77 @@ pub fn yaml_to_json(y: &Yaml) -> Value {
     }
 }
 
+/// Copies the string literal starting at `chars[i]` (a `"`) to `out`; returns the index after it.
+fn copy_string(chars: &[char], mut i: usize, out: &mut impl Extend<char>) -> usize {
+    out.extend([chars[i]]);
+    i += 1;
+    while i < chars.len() {
+        let c = chars[i];
+        out.extend([c]);
+        i += 1;
+        if c == '"' {
+            break;
+        }
+        if c == '\\' && i < chars.len() {
+            out.extend([chars[i]]);
+            i += 1;
+        }
+    }
+    i
+}
+
+/// JSONC to JSON: drops `//` and `/* */` comments and trailing commas, outside strings only.
+pub fn strip_jsonc(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('"', _) => i = copy_string(&chars, i, &mut out),
+            ('/', Some('/')) => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                out.push(' ');
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    drop_trailing_commas(&out)
+}
+
+fn drop_trailing_commas(chars: &[char]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => i = copy_string(chars, i, &mut out),
+            ',' => {
+                let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+                if !matches!(next, Some('}' | ']')) {
+                    out.push(',');
+                }
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_text;
@@ -247,5 +365,36 @@ mod tests {
             "the UTF-16 mark followed by UTF-8 is not UTF-16"
         );
         assert_eq!(decode_text(&[0xC3, 0x28]), None, "invalid UTF-8");
+    }
+
+    #[test]
+    fn jsonc_is_stripped_of_comments_wherever_a_file_ends() {
+        for (jsonc, json) in [
+            // A file cut off inside a string, after a backslash, or inside a comment is left to the JSON parser.
+            (r#"{"a":"b"#, r#"{"a":"b"#),
+            (r#""a\"#, r#""a\"#),
+            ("1 // no newline after this", "1 "),
+            ("1 /* never closed", "1  "),
+            // A comment ends at `*/` only: not at a lone `*` or `/`, and not at the `*/` that its opening overlaps.
+            ("/* a * b / c */1", " 1"),
+            (r#"{"a":1/*/ "b":2 */}"#, r#"{"a":1 }"#),
+        ] {
+            assert_eq!(super::strip_jsonc(jsonc), json, "{jsonc}");
+        }
+    }
+
+    #[test]
+    fn a_base_url_with_any_kind_of_template_is_dropped() {
+        for url in [
+            "$BASE_URL",
+            "https://${HOST}/v1",
+            "https://{env:HOST}/v1",
+            "https://{file:~/host}/v1",
+        ] {
+            let entry = serde_json::json!({"baseUrl": url});
+            let (definition, dropped) = super::to_definition(entry.as_object().expect("object"));
+            assert!(!definition.contains_key("baseUrl"), "{url}");
+            assert_eq!(dropped, ["baseUrl"], "{url}");
+        }
     }
 }

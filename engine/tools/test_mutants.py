@@ -49,6 +49,11 @@ class Plan(unittest.TestCase):
         self.assertEqual(m.selection("spidair-tui", baselines), ["-p", "spidair-tui", "--file", "crates/spidair-tui/src/text.rs", *self.NO_TESTS])
         self.assertEqual(m.selection("spidair-types", baselines, None, "a\n\nb"), ["-p", "spidair-types", *self.NO_TESTS, "--re", "a", "--re", "b"])
 
+    def test_the_crates_with_browser_code_are_mutated_with_it_compiled(self):
+        for crate in ("spidair", "spidair-search"):
+            self.assertEqual(m.selection(crate, {}, "/tmp/changed.diff")[-2:], ["--features", f"{crate}/gemini"])
+        self.assertNotIn("--features", m.selection("spidair-types", {}, "/tmp/changed.diff"))
+
     def test_a_changed_lines_run_covers_every_crate_not_only_those_with_a_baseline(self):
         baselines = {"spidair-tui": {"files": ["crates/spidair-tui/src/text.rs"]}}
         self.assertEqual(m.selection(None, baselines, "/tmp/changed.diff")[:3], ["--workspace", "--in-diff", "/tmp/changed.diff"])

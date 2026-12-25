@@ -259,8 +259,10 @@ fn all_tools(server: &MockServer) -> std::collections::HashMap<String, Arc<dyn T
 #[tokio::test]
 async fn web_search_follows_a_restarted_local_search_server() {
     let agent = tempfile::tempdir().unwrap();
-    // The local browser search server the harness learned at startup.
-    let older = MockServer::start().await;
+    // The local browser search server the harness learned at startup (standalone so dropping it stops it).
+    let older = MockServer::builder().start().await;
+    let older_uri = older.uri();
+    let older_addr = *older.address();
     let dir = agent.path().join("browser-search");
     std::fs::create_dir_all(&dir).unwrap();
     let advertise = |server: &MockServer| {
@@ -274,33 +276,47 @@ async fn web_search_follows_a_restarted_local_search_server() {
         json!([{"title": "older", "url": "https://old.example"}]),
     )
     .await;
-    let web = tools(SearchConfig {
-        searxng_url: older.uri(),
-        searxng_fallback_url: None,
-        searxng_headers: Vec::new(),
-        agent_dir: agent.path().to_path_buf(),
-        gemini_tabs: 1,
-        browser: Some(PathBuf::from("/nonexistent/chrome")),
-        ssrf_allow_ranges: Vec::new(),
-        searxng_timeout: Duration::from_secs(30),
-        providers: spidair_search::DEFAULT_PROVIDERS.to_vec(),
-    })
-    .into_iter()
-    .find(|t| t.definition().name == "web_search")
-    .unwrap();
+    let web_tool = |searxng_url: &str| -> Arc<dyn Tool> {
+        tools(SearchConfig {
+            searxng_url: searxng_url.to_owned(),
+            searxng_fallback_url: None,
+            searxng_headers: Vec::new(),
+            agent_dir: agent.path().to_path_buf(),
+            gemini_tabs: 1,
+            browser: Some(PathBuf::from("/nonexistent/chrome")),
+            ssrf_allow_ranges: Vec::new(),
+            searxng_timeout: Duration::from_secs(30),
+            providers: spidair_search::DEFAULT_PROVIDERS.to_vec(),
+        })
+        .into_iter()
+        .find(|t| t.definition().name == "web_search")
+        .unwrap()
+    };
+    let web = web_tool(&older_uri);
     let job = pending(call(&web, json!({"query": "rust md"})).await);
     assert!(text(&job.result.await.unwrap()).contains("1. older"));
 
     // It stopped, and came back on another port: the next search follows the advertised address.
-    drop(older);
-    let newer = MockServer::start().await;
+    // Start the new server before dropping the old one so the two have different ports.
+    let newer = MockServer::builder().start().await;
+    assert_ne!(older.address().port(), newer.address().port());
     searxng_hits(
         &newer,
         "markdown",
         json!([{"title": "newer", "url": "https://new.example"}]),
     )
     .await;
+    drop(older);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::net::TcpStream::connect_timeout(&older_addr, Duration::from_millis(50)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the stopped server still accepts connections"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     advertise(&newer);
+    let web = web_tool(&older_uri);
     let job = pending(call(&web, json!({"query": "markdown"})).await);
     let out = job.result.await.unwrap();
     assert!(
@@ -340,6 +356,11 @@ async fn cancelling_the_job_completes_it_as_cancelled() {
         .mount(&server)
         .await;
     let job = pending(call(&tool(&server, "web_search"), json!({"query": "slow"})).await);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.received_requests().await.unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "the search never reached the mock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let started = Instant::now();
     job.cancel.cancel();
     let out = job.result.await.unwrap();
@@ -574,10 +595,22 @@ async fn fetch_content_stops_on_abort() {
         .mount(&server)
         .await;
     let ctx = ToolContext::default();
-    ctx.cancel.cancel();
-    let res = tool(&server, "fetch_content")
-        .execute("c1".into(), json!({"url": server.uri()}), ctx)
-        .await;
+    let cancel = ctx.cancel.clone();
+    let fetch = tool(&server, "fetch_content");
+    let url = server.uri();
+    let handle = tokio::spawn(async move { fetch.execute("c1".into(), json!({"url": url}), ctx).await });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.received_requests().await.unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "the fetch never reached the mock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    cancel.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("abort ended the fetch")
+        .expect("the task finished");
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(res, Err(spidair_types::Error::Aborted)));
 }
 

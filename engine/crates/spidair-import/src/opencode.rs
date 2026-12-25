@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 use spidair_types::Secret;
 
-use crate::assemble::{parse_json, read_text};
+use crate::assemble::{parse_json, read_text, strip_jsonc};
 use crate::{Endpoint, Found, Harness, HarnessId, ImportError, ImportRow, Paths};
 
 pub(crate) fn read(paths: &Paths) -> Result<Found, ImportError> {
@@ -73,7 +73,7 @@ fn read_auth(auth: &Value, keys: &mut BTreeMap<String, Secret>, oauth: &mut BTre
         match cred.get("type").and_then(Value::as_str) {
             Some("api") => {
                 if let Some(key) = cred.get("key").and_then(Value::as_str).filter(|k| !k.trim().is_empty()) {
-                    keys.insert(id.clone(), Secret(key.to_string()));
+                    keys.insert(id.clone(), Secret(escape_secret(key)));
                 }
             }
             Some("oauth") => {
@@ -84,6 +84,24 @@ fn read_auth(auth: &Value, keys: &mut BTreeMap<String, Secret>, oauth: &mut BTre
     }
 }
 
+/// Escapes a literal key for spidair's template rules: `$` becomes `$$`, and a leading `!` becomes `$!`.
+fn escape_secret(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 1);
+    let mut chars = key.chars();
+    if let Some('!') = chars.clone().next() {
+        out.push_str("$!");
+        chars.next();
+    }
+    for c in chars {
+        if c == '$' {
+            out.push_str("$$");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// What `options.apiKey` is.
 enum ApiKey {
     None,
@@ -91,6 +109,15 @@ enum ApiKey {
     Env(String),
     /// `{file:...}` or another template: not carried over.
     Template,
+}
+
+impl ApiKey {
+    fn env_name(&self) -> Option<&str> {
+        match self {
+            ApiKey::Env(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 fn classify_key(value: Option<&Value>) -> ApiKey {
@@ -137,7 +164,7 @@ fn provider(entry: &Map<String, Value>) -> (Option<Endpoint>, Option<Secret>, Ve
     let options = entry.get("options").and_then(Value::as_object).unwrap_or(&empty);
     let mut dropped: BTreeSet<String> = BTreeSet::new();
     let literal = match classify_key(options.get("apiKey")) {
-        ApiKey::Literal(k) => Some(Secret(k)),
+        ApiKey::Literal(k) => Some(Secret(escape_secret(&k))),
         ApiKey::Template => {
             dropped.insert("options.apiKey".into());
             None
@@ -153,6 +180,10 @@ fn provider(entry: &Map<String, Value>) -> (Option<Endpoint>, Option<Secret>, Ve
         // No endpoint to recreate; only the key (if any) is of use.
         return (None, literal, dropped.into_iter().collect());
     };
+    if base_url.contains("{env:") || base_url.contains("{file:") {
+        dropped.insert("options.baseURL".into());
+        return (None, literal, dropped.into_iter().collect());
+    }
 
     dropped.extend(
         entry
@@ -175,14 +206,20 @@ fn provider(entry: &Map<String, Value>) -> (Option<Endpoint>, Option<Secret>, Ve
         }
         "openai-completions"
     };
+    let imported_base = if api == "anthropic-messages" {
+        let trimmed = base_url.trim_end_matches('/');
+        trimmed.strip_suffix("/v1").unwrap_or(base_url)
+    } else {
+        base_url
+    };
     let mut definition = Map::new();
-    definition.insert("baseUrl".into(), json!(base_url));
+    definition.insert("baseUrl".into(), json!(imported_base));
     definition.insert("api".into(), json!(api));
-    if let ApiKey::Env(name) = classify_key(options.get("apiKey")) {
+    if let Some(name) = classify_key(options.get("apiKey")).env_name() {
         definition.insert("apiKey".into(), json!(format!("${name}")));
     }
-    if let Some(headers) = options.get("headers").filter(|h| h.is_object()) {
-        definition.insert("headers".into(), headers.clone());
+    if let Some(headers) = literal_headers(options, &mut dropped) {
+        definition.insert("headers".into(), Value::Object(headers));
     }
     let models = models(entry.get("models"), &mut dropped);
     if !models.is_empty() {
@@ -190,7 +227,7 @@ fn provider(entry: &Map<String, Value>) -> (Option<Endpoint>, Option<Secret>, Ve
     }
     (
         Some(Endpoint {
-            base_url: base_url.to_string(),
+            base_url: imported_base.to_string(),
             definition: Value::Object(definition),
         }),
         literal,
@@ -198,75 +235,20 @@ fn provider(entry: &Map<String, Value>) -> (Option<Endpoint>, Option<Secret>, Ve
     )
 }
 
-/// Copies the string literal starting at `chars[i]` (a `"`) to `out`; returns the index after it.
-fn copy_string(chars: &[char], mut i: usize, out: &mut impl Extend<char>) -> usize {
-    out.extend([chars[i]]);
-    i += 1;
-    while i < chars.len() {
-        let c = chars[i];
-        out.extend([c]);
-        i += 1;
-        if c == '"' {
-            break;
-        }
-        if c == '\\' && i < chars.len() {
-            out.extend([chars[i]]);
-            i += 1;
+/// The headers without templates; a template header is reported in `dropped`.
+fn literal_headers(options: &Map<String, Value>, dropped: &mut BTreeSet<String>) -> Option<Map<String, Value>> {
+    let mut kept = Map::new();
+    for (name, value) in options.get("headers").and_then(Value::as_object)? {
+        let template = value
+            .as_str()
+            .is_some_and(|v| v.contains("{env:") || v.contains("{file:"));
+        if template {
+            dropped.insert(format!("options.headers.{name}"));
+        } else {
+            kept.insert(name.clone(), value.clone());
         }
     }
-    i
-}
-
-/// JSONC to JSON: drops `//` and `/* */` comments and trailing commas, outside strings only.
-fn strip_jsonc(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match (chars[i], chars.get(i + 1)) {
-            ('"', _) => i = copy_string(&chars, i, &mut out),
-            ('/', Some('/')) => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            ('/', Some('*')) => {
-                i += 2;
-                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                    i += 1;
-                }
-                i = (i + 2).min(chars.len());
-                out.push(' ');
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    drop_trailing_commas(&out)
-}
-
-fn drop_trailing_commas(chars: &[char]) -> String {
-    let mut out = String::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '"' => i = copy_string(chars, i, &mut out),
-            ',' => {
-                let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
-                if !matches!(next, Some('}' | ']')) {
-                    out.push(',');
-                }
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
+    (!kept.is_empty()).then_some(kept)
 }
 
 /// The `models` map as Pi's model list.

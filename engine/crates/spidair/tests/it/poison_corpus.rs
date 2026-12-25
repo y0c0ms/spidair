@@ -517,11 +517,7 @@ fn root_dir(name: &str) -> tempfile::TempDir {
         json!({"defaultProvider": "anthropic", "defaultModel": MODEL}).to_string(),
     )
     .unwrap();
-    std::fs::write(
-        root.path().join("agent/spidair-local.json"),
-        r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
-    )
-    .unwrap();
+    crate::support::declare_browser(&root.path().join("agent"));
     root
 }
 

@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- A tiny stand-in for gemini.google.com/app with the DOM the pool drives. The question picks the behaviour:
-     "LIMIT" shows a limit page text, "INLIMIT" answers with a limit message, "SLOW" never answers,
+     "LIMIT" shows a limit page text, "LONG300" answers 300 characters that start like one, "INLIMIT" answers with a limit message, "SLOW" never answers,
      "EMPTY" answers with no text in message-content (only the Copy button has it) and no source list,
      "GROUNDED" answers with a sanitized copy of a live answer that cites its pages with citation chips
      (`answer-grounded.html`, fetched from /grounded); anything else answers "Answer to: <question>" after 300 ms with
@@ -96,7 +96,9 @@ send.addEventListener("click", () => {
     return;
   }
   setTimeout(() => {
-    if (q.includes("INLIMIT")) answer("Something went wrong. Try again later.", "", SOURCES_OF_ANSWER);
+    if (q.includes("INLIMIT")) answer("Something went wrong. Try again later.", "");
+    else if (q.includes("LONG300")) answer("Try again later".padEnd(300, "."), "");
+    else if (q.includes("TRYAGAIN")) answer("HTTP 503: the server is overloaded, try again later.", "", SOURCES_OF_ANSWER);
     else if (q.includes("LIMIT")) {
       const p = document.createElement("p");
       p.textContent = "You have reached your limit for now.";

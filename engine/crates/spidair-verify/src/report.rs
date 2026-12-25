@@ -44,6 +44,19 @@ fn exit_text(code: Option<i32>) -> String {
     code.map_or_else(|| "null".to_owned(), |c| c.to_string())
 }
 
+/// True when the output shows no test ran: zero pass and zero fail, or only `[no test files]` lines.
+fn no_tests_ran(family: Family, output: &str) -> bool {
+    match result_counts(family, output) {
+        Some((0, 0)) => true,
+        Some(_) => false,
+        None => {
+            let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+            // A quiet runner prints nothing at all; that says nothing about how many tests ran.
+            lines.peek().is_some() && lines.all(|l| l.contains("[no test files]"))
+        }
+    }
+}
+
 /// The first line of the appended block. It says that the harness ran the tests, not the model: "Tests already ran" read
 /// as a claim about the model's own actions, and in the 2026-12-02 bench three of thirty runs said the note was unclear
 /// ("claiming tests had already run before I ran them myself"). It says there is no need to run them again unless the
@@ -70,6 +83,9 @@ pub fn verdict_line(family: Family, result: &RunResult, status: &str) -> String 
     };
     let counts = result_counts(family, &result.output);
     if code == Some(0) {
+        if no_tests_ran(family, &result.output) {
+            return "The harness ran the tests automatically after this edit (you did not): no tests ran. Check the test command's filter or the test files before trusting this result.".to_owned();
+        }
         let tally = counts.map_or_else(
             || "exit 0, all passed".to_owned(),
             |(p, f)| format!("{p} pass, {f} fail"),
@@ -97,7 +113,7 @@ pub fn report(runner: &Runner, result: &RunResult, redact: &dyn Fn(&str) -> Stri
         RunStatus::Error(message) => format!("failed to start: {message}"),
         RunStatus::Exit(code) => format!("exit {}", exit_text(*code)),
     };
-    let ok = result.status == RunStatus::Exit(Some(0));
+    let ok = result.status == RunStatus::Exit(Some(0)) && !no_tests_ran(runner.family, &result.output);
     let body = shape_test_output(runner.family, &redact(result.output.trim()), SHAPE_CAP);
     let mut lines = vec![
         verdict_line(runner.family, result, &status),
@@ -115,13 +131,64 @@ pub fn report(runner: &Runner, result: &RunResult, redact: &dyn Fn(&str) -> Stri
     }
 }
 
+fn is_bash_status(line: &str) -> bool {
+    line.starts_with("Command timed out after ")
+        || line == "Command aborted"
+        || line == "Command terminated without an exit code"
+        || (line.starts_with("exit ") && line.ends_with(" (last command)"))
+}
+
+fn is_bash_notice(line: &str) -> bool {
+    line.contains("Full output: ") || line.contains("Could not save the full output:")
+}
+
+/// Splits off bash's trailing status and `Full output:` notice; the flag says the run timed out or was aborted.
+fn split_bash_suffix(text: &str) -> (String, String, bool) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut start = end;
+    let mut stopped = false;
+    if end > 0 && is_bash_status(lines[end - 1]) {
+        let status = lines[end - 1];
+        stopped = status.starts_with("Command timed out after ") || status == "Command aborted";
+        start = end - 1;
+        let mut before = start;
+        while before > 0 && lines[before - 1].trim().is_empty() {
+            before -= 1;
+        }
+        if before > 0 && is_bash_notice(lines[before - 1]) {
+            start = before - 1;
+        }
+    } else if end > 0 && is_bash_notice(lines[end - 1]) {
+        start = end - 1;
+    }
+    if start == end {
+        return (text.to_owned(), String::new(), false);
+    }
+    (lines[..start].join("\n"), lines[start..].join("\n"), stopped)
+}
+
 /// The shortened text of a bash result when `command` is a known test runner; `None` when the command is not one, or
-/// when the text is left as it is.
+/// when the text is left as it is. A run that timed out or was aborted is left whole.
 #[must_use]
 pub fn shape_bash_output(command: &str, text: &str) -> Option<String> {
     let runner = crate::detect::parse_runner(command)?;
-    let shaped = shape_test_output(runner.family, text, SHAPE_CAP);
-    (shaped != text).then_some(shaped)
+    let (body, suffix, stopped) = split_bash_suffix(text);
+    if stopped {
+        return None;
+    }
+    let shaped = shape_test_output(runner.family, &body, SHAPE_CAP);
+    let mut out = shaped;
+    if !suffix.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&suffix);
+    }
+    (out != text).then_some(out)
 }
 
 #[cfg(test)]
@@ -282,9 +349,77 @@ mod tests {
         );
         let shaped = shape_bash_output("pytest -q", &long).expect("shaped");
         assert!(shaped.chars().count() <= SHAPE_CAP);
-        assert!(shaped.ends_with("=== 1 failed in 0.1s ==="));
+        assert!(shaped.contains("=== 1 failed in 0.1s ==="));
         assert_eq!(shape_bash_output("make test", &long), None);
         assert_eq!(shape_bash_output("pytest -q | tail", &long), None);
         assert_eq!(shape_bash_output("pytest -q", "short"), None);
+    }
+
+    #[test]
+    fn bash_status_and_full_output_lines_are_kept_after_shaping() {
+        let long = format!(
+            "{}=== 1 failed in 0.1s ===",
+            "=== FAILURES ===\n___ test_case ___\nE       assert 1 == 2\n".repeat(40)
+        );
+        let with_exit = format!("{long}\nexit 101 (last command)");
+        let shaped = shape_bash_output("pytest -q", &with_exit).expect("shaped");
+        assert!(
+            shaped.ends_with("\nexit 101 (last command)"),
+            "on its own line: {shaped}"
+        );
+        let with_full = format!("{long}\n[Showing lines 1-200 of 200. Full output: /tmp/full.log]");
+        let shaped = shape_bash_output("pytest -q", &with_full).expect("shaped");
+        assert!(shaped.contains("Full output: /tmp/full.log"), "{shaped}");
+        let timed_out = format!("{long}\n\nCommand timed out after 100 seconds");
+        assert_eq!(shape_bash_output("pytest -q", &timed_out), None, "left whole");
+        let aborted = format!("{long}\n\nCommand aborted");
+        assert_eq!(shape_bash_output("pytest -q", &aborted), None, "left whole");
+    }
+
+    #[test]
+    fn zero_tests_ran_says_so_and_never_says_all_tests_pass() {
+        let r = report(
+            &parse_runner("cargo test -p x wrong_filter").expect("runner"),
+            &exit(0, "test result: ok. 0 passed; 0 failed; 0 ignored"),
+            &keep,
+        );
+        assert!(!r.text.contains(PASS_LINE), "{}", r.text);
+        assert!(r.text.contains("no tests ran"), "{}", r.text);
+        assert!(!r.text.contains("All tests pass"), "{}", r.text);
+        let go = parse_runner("go test ./...").expect("runner");
+        let r = report(&go, &exit(0, "?   example.com/x [no test files]"), &keep);
+        assert!(!r.text.contains(PASS_LINE), "{}", r.text);
+        assert!(r.text.contains("no tests ran"), "{}", r.text);
+        assert!(!r.ok);
+        let quiet = parse_runner("yarn test").expect("runner");
+        let r = report(&quiet, &exit(0, ""), &keep);
+        assert!(r.ok, "no output is not 'no tests': {}", r.text);
+    }
+
+    #[test]
+    fn only_bashs_own_trailing_lines_are_split_off_the_output() {
+        const EXIT: &str = "exit 1 (last command)";
+        const NOTICE: &str = "[Full output: /tmp/full.log]";
+        // (text, body, suffix): the body is shaped, the suffix is kept as bash wrote it. An empty suffix: nothing split.
+        let cases = [
+            (format!("out\n{EXIT}"), "out", EXIT.to_owned()),
+            (format!("out\n{EXIT}\n\n"), "out", format!("{EXIT}\n\n")),
+            (format!("out\n{NOTICE}\n\n{EXIT}"), "out", format!("{NOTICE}\n\n{EXIT}")),
+            (format!("out\n{NOTICE}"), "out", NOTICE.to_owned()),
+            (format!("\n\n{EXIT}"), "\n", EXIT.to_owned()),
+            (EXIT.to_owned(), "", EXIT.to_owned()),
+            ("out\nexit the loop".to_owned(), "out\nexit the loop", String::new()),
+            (
+                "out\nran (last command)".to_owned(),
+                "out\nran (last command)",
+                String::new(),
+            ),
+            ("\n\n".to_owned(), "\n\n", String::new()),
+        ];
+        for (text, body, suffix) in cases {
+            let (got_body, got_suffix, stopped) = split_bash_suffix(&text);
+            assert_eq!((got_body.as_str(), got_suffix), (body, suffix), "{text:?}");
+            assert!(!stopped, "{text:?}");
+        }
     }
 }

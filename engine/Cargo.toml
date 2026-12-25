@@ -127,6 +127,7 @@ strsim = "0.11.1"
 # usage-limit wait: RFC 3339 reset times and the local clock time of the status line (no tz database)
 time = { version = "0.3", default-features = false, features = ["parsing", "local-offset"] }
 # HTTP: rustls with the aws-lc-rs provider (reqwest 0.13 `rustls` = aws-lc-rs), no OpenSSL, no ring
+encoding_rs = "0.8"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json", "gzip", "query", "form"] }
 # The Mozilla roots bundled for the HTTP clients when the platform store is empty (spidair-http). DER, so reqwest's own
 # TLS configuration is used as it is; already in Cargo.lock through rustls-platform-verifier.
