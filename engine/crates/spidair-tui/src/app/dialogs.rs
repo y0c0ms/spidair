@@ -213,6 +213,11 @@ impl App {
     /// call itself was already denied by the bridge. Another approval queued behind it keeps its own dialog: the
     /// operator may be reading it, and its own deadline decides its fate.
     fn approve_expired(&mut self, id: ApprovalId, now: Instant) {
+        let front = |dialogs: &std::collections::VecDeque<(Dialog, Reply)>| matches!(dialogs.front(), Some((_, Reply::Approve(asked, ..))) if *asked == id);
+        // A key pressed for the question that just closed must not answer the one behind it.
+        if front(&self.dialogs) {
+            self.last_answer = Some((None, now));
+        }
         let mut expired = false;
         self.dialogs.retain(|(dialog, reply)| {
             let mine =

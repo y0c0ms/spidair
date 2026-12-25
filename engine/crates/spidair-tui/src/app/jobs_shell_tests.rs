@@ -247,3 +247,29 @@ fn ctrl_c_without_the_shell_focus_still_quits_on_the_second_press() {
         "second Ctrl+C on the rows quits"
     );
 }
+
+/// The keys the app uses elsewhere (Ctrl+P, Ctrl+F) are the focused shell's, until a question comes: then the question
+/// has the keys.
+#[test]
+fn a_focused_shell_keeps_its_keys_until_a_question_comes() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut app = app_with_shell(dir.path());
+    focus_shell(&mut app);
+    wait_for_shell(&mut app, 17, 19);
+    assert_eq!(press(&mut app, KeyCode::Char('p'), CTRL), None);
+    assert_eq!(press(&mut app, KeyCode::Char('f'), CTRL), None);
+    assert_eq!(app.side.current_id(), Some("jobs"), "Ctrl+P opened no file search");
+    assert!(!app.find_takes_keys(), "Ctrl+F opened no find bar");
+
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    let (title, message) = ("Sure?".to_owned(), String::new());
+    app.handle_ui(super::UiRequest::Confirm { title, message, reply }, Instant::now());
+    assert_eq!(press(&mut app, KeyCode::Char('c'), CTRL), None);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('c'), CTRL),
+        Some(AppCommand::Quit),
+        "Ctrl+C is the app's again with a question in front"
+    );
+    assert_eq!(press(&mut app, KeyCode::Char('y'), NONE), None);
+    assert_eq!(answer.try_recv(), Ok(true), "the question took the key");
+}

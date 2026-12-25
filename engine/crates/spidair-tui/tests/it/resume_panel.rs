@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use insta::assert_snapshot;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -317,6 +317,24 @@ fn the_wheel_moves_the_selection() {
     assert_eq!(
         press(&mut app, KeyCode::Enter),
         Some(AppCommand::Resume("01a2b3c7-docs".into()))
+    );
+}
+
+/// The wheel goes both ways.
+#[test]
+fn the_wheel_moves_the_selection_back_up() {
+    let mut app = app(data(), "");
+    wheel(&mut app, 2);
+    let up = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 2,
+        row: 2,
+        modifiers: NONE,
+    };
+    app.handle_terminal(Event::Mouse(up), Instant::now());
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::Resume("01a2b3c5-proj".into()))
     );
 }
 
@@ -652,4 +670,57 @@ fn a_narrow_panel_has_no_preview() {
     answer_preview(&mut app, path_of("01a2b3c4-proj", "/work/proj"), preview_body());
     let text = screen_of(&mut app, 80, 30);
     assert!(!text.contains("you › fix the parser"), "{text}");
+}
+
+/// A click selects the row under the pointer, wherever the panel is on screen; a click beside the list selects nothing.
+#[test]
+fn a_click_selects_the_row_under_the_pointer() {
+    let mut app = app(data(), "");
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let at = |needle: &str| {
+        (0..40)
+            .find_map(|y| {
+                let row: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+                row.find(needle).map(|byte| {
+                    let column = u16::try_from(row[..byte].chars().count()).unwrap();
+                    (column, y)
+                })
+            })
+            .unwrap_or_else(|| panic!("no {needle}"))
+    };
+    let click = |app: &mut App, column, row, button| {
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column,
+            row,
+            modifiers: NONE,
+        };
+        app.handle_terminal(Event::Mouse(event), Instant::now());
+    };
+    let (column, row) = at("add the");
+    click(&mut app, column, row, MouseButton::Left);
+    // Another button, and a click right of the list, leave the choice.
+    let (first_column, first_row) = at("fix the");
+    click(&mut app, first_column, first_row, MouseButton::Right);
+    click(&mut app, 110, first_row, MouseButton::Left);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::Resume("01a2b3c5-proj".into()))
+    );
+}
+
+/// The delete question names its row: the mouse leaves the cursor on it.
+#[test]
+fn the_mouse_does_not_move_the_cursor_under_a_delete_question() {
+    let mut app = app(data(), "");
+    screen(&mut app);
+    press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    wheel(&mut app, 2);
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(AppCommand::Resume("01a2b3c4-proj".into()))
+    );
 }

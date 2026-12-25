@@ -509,6 +509,7 @@ fn an_enabled_extension_adds_its_declared_rows_to_the_group_it_names_and_its_plu
             min: Some(1.0),
             max: None,
             step: 2.0,
+            whole: true,
         }
     );
     assert_eq!(

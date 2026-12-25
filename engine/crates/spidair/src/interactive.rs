@@ -698,11 +698,13 @@ fn ui_app(
     let themes = config.dir().path().join(spidair_tui::theme::USER_THEMES_DIR);
     let voice = crate::settings_voice::configured(&config.settings().voice);
     let restart_draft = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_ENV);
+    let restart_draft_file = crate::restart::start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV);
     let app = App::new(theme)
         .with_themes_dir(themes)
         .with_plan_mode(plan, link)
         .with_voice_configured(voice)
-        .with_restart_draft(restart_draft);
+        .with_restart_draft(restart_draft)
+        .with_restart_draft_file(restart_draft_file);
     let mut app = crate::paste_file_host::apply(app, config, cwd);
     app.set_icon_mode(icons);
     app.set_keybindings(Keymap::load(keys_file), Instant::now());

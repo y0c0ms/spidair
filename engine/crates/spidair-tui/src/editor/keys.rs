@@ -137,26 +137,12 @@ impl Editor {
             return;
         }
         self.push_undo();
-        let from = match self.marker_ending(slice_or_empty(self.line(), ..cur.col)) {
-            Some(marker) => Pos {
-                col: cur.col - marker.len(),
-                ..cur
-            },
-            None => self.before(cur),
-        };
-        self.edit(from, cur, "");
+        self.edit(self.before(cur), cur, "");
     }
 
     /// Deletes the grapheme after the cursor, or a whole marker.
     fn delete(&mut self) {
-        let cur = self.cursor;
-        let next = match self.marker_starting(slice_or_empty(self.line(), cur.col..)) {
-            Some(marker) => Pos {
-                col: cur.col + marker.len(),
-                ..cur
-            },
-            None => self.after(cur),
-        };
+        let next = self.after(self.cursor);
         if next != self.cursor {
             self.push_undo();
             self.edit(self.cursor, next, "");
@@ -227,10 +213,12 @@ impl Editor {
         let from = self.cursor_row();
         let (cur, to) = (self.rows()[from], self.rows()[target]);
         let goal = goal.unwrap_or_else(|| text::width(slice_or_empty(self.line(), cur.start..self.cursor.col)));
-        self.cursor = Pos {
+        let at = Pos {
             line: to.line,
             col: text::col_at(&self.lines[to.line].text, to, goal),
         };
+        // `target` is never `from`: a row at or after it is a move down.
+        self.cursor = self.step_off_marker(at, target.checked_sub(from).is_some());
         self.preferred = Some(goal);
     }
 
@@ -265,13 +253,7 @@ impl Editor {
     /// `collapse_lines` lines (paste-file's `minLines`, 25) becomes a `[paste #N +L lines]` marker, one huge line of more
     /// than 20 000 characters a `[paste #N C chars]` marker; anything smaller is inserted as it is.
     pub(super) fn paste(&mut self, raw: &str) {
-        let clean: String = raw
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ")
-            .chars()
-            .filter(|&c| c == '\n' || !c.is_control())
-            .collect();
+        let clean = clean_paste(raw);
         if clean.is_empty() {
             return;
         }
@@ -297,4 +279,14 @@ impl Editor {
         };
         self.edit(self.cursor, self.cursor, &insert);
     }
+}
+
+/// A pasted text as the prompt holds it: line ends normalised, tabs as four spaces, control characters dropped.
+pub(super) fn clean_paste(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect()
 }

@@ -121,7 +121,8 @@ impl App {
             return;
         }
         let pos = Position::new(m.column, m.row);
-        let at = if self.transcript_area.contains(pos) {
+        // With a file on show the transcript is not on screen, though its area is the pane's: nothing there is selected.
+        let at = if self.transcript_area.contains(pos) && !self.edit.is_open() {
             let row = m.row - self.transcript_area.y;
             self.shown_transcript()
                 .row_key(row)

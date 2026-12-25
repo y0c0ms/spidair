@@ -27,6 +27,9 @@ pub enum RowKind {
         max: Option<f64>,
         /// The change of one left or right press.
         step: f64,
+        /// Whether the reader takes whole numbers only: a fraction is refused, not saved and then dropped at the next
+        /// start.
+        whole: bool,
     },
 }
 
@@ -170,9 +173,11 @@ pub fn next_value(row: &SettingRow, current: &Value, dir: Dir) -> Value {
             };
             Value::String(list[to].to_owned())
         }
-        RowKind::Number { min, max, step } => {
+        RowKind::Number { min, max, step, whole } => {
             let value = current.as_f64().or(*min).unwrap_or(0.0);
             let next = if dir == Dir::Back { value - step } else { value + step };
+            // A fraction a file holds from before is not carried into the next value.
+            let next = if *whole { next.round() } else { next };
             number_value(clamp(next, *min, *max))
         }
     }
@@ -190,7 +195,8 @@ pub fn clamp(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
     out
 }
 
-/// A number typed into the page. `None` when it is not a finite number in the row's range (only a number row has one).
+/// A number typed into the page. `None` when it is not a finite number in the row's range (only a number row has one), or
+/// has a fraction on a whole-number row.
 pub fn parse_number(row: &SettingRow, raw: &str) -> Option<f64> {
     let text = raw.trim();
     if text.is_empty() {
@@ -200,10 +206,13 @@ pub fn parse_number(row: &SettingRow, raw: &str) -> Option<f64> {
     if !value.is_finite() {
         return None;
     }
-    let (min, max) = match row.kind {
-        RowKind::Number { min, max, .. } => (min, max),
-        _ => (None, None),
+    let (min, max, whole) = match row.kind {
+        RowKind::Number { min, max, whole, .. } => (min, max, whole),
+        _ => (None, None, false),
     };
+    if whole && value.fract() != 0.0 {
+        return None;
+    }
     if min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max) {
         return None;
     }

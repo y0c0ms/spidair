@@ -1070,7 +1070,8 @@ pub(crate) fn after_restart_from(
         report.to,
         report.from_version.as_deref().unwrap_or("version unknown"),
         draft.as_deref().map_or_else(
-            || "none".to_owned(),
+            || start_value(spidair_tui::app::RESTART_DRAFT_FILE_ENV)
+                .map_or_else(|| "none".to_owned(), |file| format!("in {file}")),
             |text| format!("{} chars {:?}", text.chars().count(), clip(text))
         ),
         queued.steering.iter().map(message_line).collect::<Vec<_>>().join(" | "),

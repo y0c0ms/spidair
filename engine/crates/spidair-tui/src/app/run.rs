@@ -312,13 +312,6 @@ impl App {
         Ok((term, typed))
     }
 
-    /// The prompt starts with the draft a restart carries (see `Handover::with_draft`), when this build was started by one.
-    fn prefill_restart_draft(&mut self) {
-        if let Some(draft) = self.restart_draft.take() {
-            self.handle_ui(UiRequest::PrefillEditor(draft), Instant::now());
-        }
-    }
-
     /// Applies the pause a restart check asked for (see [`UiRequest::RestartCheck`]) before the next read of the terminal:
     /// the keys typed while the check runs are not read here, so they reach the engine that starts next.
     fn apply_input_pause(&mut self, input: &InputGate) {
@@ -361,15 +354,10 @@ impl App {
         // A git that never ends would hold this process, and so the start of the new build.
         crate::git_child::stop_reads();
         self.apply_queued(inbox.queued(), out, reply, edit);
-        let handover = handover.with_draft(&self.editor.text());
+        let handover = self.carry_draft(handover);
         spidair_types::log_line(&format!(
             "hand-over: console reader parked: no key is read from here on; the draft the new engine starts with is {} chars",
-            handover
-                .env
-                .iter()
-                .find(|(key, _)| key == super::RESTART_DRAFT_ENV)
-                .and_then(|(_, value)| value.as_ref())
-                .map_or(0, |value| value.to_string_lossy().chars().count())
+            self.editor.text().chars().count()
         ));
         match term.hand_over(&handover) {
             Ok(()) => true,
@@ -609,6 +597,30 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+
+    /// A hand-over that cannot start: the engine had stopped for it, so the app ends and the host is told.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_that_cannot_start_ends_the_app_and_tells_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut inbox) = inbox::quiet_pair().unwrap();
+        let input = inbox::start_input(&tx).unwrap();
+        let (out, mut commands) = unbounded_channel();
+        let mut app = App::new(Theme::default());
+        let mut term = Term::unentered().unwrap();
+        let mut hand_over = |app: &mut App| app.hand_over(&mut term, &input, &mut inbox, &out, &mut None, &mut false);
+        assert!(!hand_over(&mut app), "there is nothing to hand over to");
+        assert!(!app.quit);
+        app.handover = Some(crate::app::Handover {
+            program: dir.path().join("missing"),
+            args: Vec::new(),
+            env: Vec::new(),
+            launcher_file: None,
+        });
+        assert!(!hand_over(&mut app));
+        assert!(app.quit);
+        assert!(matches!(commands.try_recv(), Ok(AppCommand::RestartFailed(_))));
+    }
 
     /// Applies `msg` as the UI loop does, with no `/copy` reply yet and no editor request.
     fn apply(app: &mut App, msg: Msg, out: &UnboundedSender<AppCommand>) -> bool {

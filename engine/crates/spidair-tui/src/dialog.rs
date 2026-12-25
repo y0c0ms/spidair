@@ -3,7 +3,8 @@
 //! [`outcome`](Dialog::outcome) is `Some`, then removes it. No callbacks, no async.
 //!
 //! The look is Pi's: a rule above and below, the title in accent bold, an optional description, the body, and a
-//! line of key hints.
+//! line of key hints. A description wraps at the dialog's width; one too long for the screen shows a window of itself,
+//! which Page Up and Page Down move, so that the choices and the key hints stay on screen.
 
 mod approval;
 mod ask;
@@ -13,7 +14,7 @@ mod plan;
 mod report;
 mod select;
 
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -94,6 +95,17 @@ impl Dialog {
         matches!(self, Dialog::Plan(plan) if plan.uses_editor())
     }
 
+    /// Whether the last draw could not show all of the description: Page Up and Page Down are then the dialog's.
+    pub(crate) fn is_cut(&self) -> bool {
+        let chrome = match self {
+            Dialog::Approval(d) => &d.chrome,
+            Dialog::Confirm(d) => &d.chrome,
+            Dialog::Input(d) => &d.chrome,
+            _ => return false,
+        };
+        chrome.window.is_some()
+    }
+
     /// Writes [`TYPING_HOLD`] over the row of key hints of the dialog painted in `area`: those keys do not answer yet. A dialog
     /// taller than its area has no such row on screen, and its last row is taken.
     pub(crate) fn render_typing_hold(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -101,11 +113,9 @@ impl Dialog {
             Dialog::Ask(_) => 1,
             _ => 2,
         };
-        let below = if self.height(area.width) > area.height {
-            0
-        } else {
-            below
-        };
+        // The closing rule is on the last row only when the whole dialog, or its window, fitted.
+        let whole = buf[(area.x, area.bottom().saturating_sub(1))].symbol() == "─";
+        let below = if whole { below } else { 0 };
         if area.height <= below {
             return;
         }
@@ -200,6 +210,13 @@ impl Component for Confirm {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
+        // Ctrl+Y yanks in the prompt: typed with a chord, a letter is no answer.
+        if is_chord(key) {
+            return Handled::Ignored;
+        }
+        if self.chrome.page(key.code) {
+            return Handled::Consumed;
+        }
         match key.code {
             KeyCode::Char('y' | 'Y') => self.outcome = Some(DialogOutcome::Confirmed(true)),
             KeyCode::Char('n' | 'N') => self.outcome = Some(DialogOutcome::Confirmed(false)),
@@ -212,6 +229,12 @@ impl Component for Confirm {
         }
         Handled::Consumed
     }
+}
+
+/// A character typed with Ctrl or Alt held: an editing key or a shortcut, never a question's answer.
+fn is_chord(key: KeyEvent) -> bool {
+    let held = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
+    matches!(key.code, KeyCode::Char(_)) && key.modifiers.intersects(held)
 }
 
 /// A list row: `→ label` in accent when selected, else `  label`.
@@ -229,14 +252,14 @@ fn option_row(label: &str, selected: bool, theme: &Theme) -> Line<'static> {
     }
 }
 
-/// Paints `lines` from the top of `area`. The first and last rows are rules and span the full width; everything
-/// between gets Pi's one column of padding.
-fn paint(area: Rect, buf: &mut Buffer, lines: &[Line<'_>]) {
+/// Paints `lines` from the top of `area`. The first and last rows are rules and span the full width, as do the rows
+/// `flush` names; everything else gets Pi's one column of padding.
+fn paint(area: Rect, buf: &mut Buffer, lines: &[Line<'_>], flush: &[usize]) {
     for (i, line) in lines.iter().enumerate() {
         let Some(y) = u16::try_from(i).ok().filter(|&i| i < area.height) else {
             break;
         };
-        let pad = u16::from(i != 0 && i + 1 != lines.len());
+        let pad = u16::from(i != 0 && i + 1 != lines.len() && !flush.contains(&i));
         buf.set_line(area.x + pad, area.y + y, line, area.width.saturating_sub(pad));
     }
 }
@@ -248,6 +271,19 @@ struct Chrome {
     title: String,
     description: Option<String>,
     hints: &'static [(&'static str, &'static str)],
+    /// The first description row of the window, when not all of them fit.
+    top: usize,
+    /// The description rows the last draw showed, when it could not show all of them.
+    window: Option<usize>,
+    /// The row of the first body line at the last draw that used a window.
+    cut_body_row: u16,
+}
+
+/// A row of a description. An address row starts at the left edge and takes the whole width, so that the terminal's own
+/// selection copies an address with no blanks inside.
+struct Row {
+    text: String,
+    address: bool,
 }
 
 /// The lines of `text`, each wrapped to a dialog `width` columns wide.
@@ -259,7 +295,7 @@ fn wrapped(text: &str, width: u16) -> impl Iterator<Item = String> {
     rows.map(|row| row.iter().map(|span| span.content.as_ref()).collect())
 }
 
-/// Most rows a wrapped title or description takes.
+/// Most rows a wrapped title takes.
 const MAX_WRAPPED: usize = 14;
 
 impl Chrome {
@@ -272,27 +308,34 @@ impl Chrome {
             title: title.into(),
             description,
             hints,
+            top: 0,
+            window: None,
+            cut_body_row: 0,
         }
     }
 
-    /// The rows of the description at `width`: its lines, wrapped, so that a reason is read to its end. A long one (a diff)
-    /// is not wrapped, which would push the choices off the screen: its lines are cut.
-    fn description_lines(&self, width: u16) -> Vec<String> {
-        let Some(text) = self.description.as_deref() else {
+    /// The description in rows of a `width` dialog. Every line is wrapped, however long the description is: what is
+    /// approved must be readable to its end, and the window keeps the choices on screen.
+    fn rows(&self, width: u16) -> Vec<Row> {
+        let Some(description) = &self.description else {
             return Vec::new();
         };
-        let wrapped: Vec<String> = wrapped(text, width).take(MAX_WRAPPED + 1).collect();
-        if wrapped.len() > MAX_WRAPPED {
-            return text.lines().map(str::to_owned).collect();
+        let mut rows = Vec::new();
+        for line in description.lines() {
+            // A tab has no width in the terminal's cells.
+            let line = line.replace('\t', "    ");
+            let address = line.starts_with("http://") || line.starts_with("https://");
+            let wrapped: Vec<String> = if address {
+                crate::text::hard_wrap(&line, usize::from(width))
+            } else {
+                // Not the title's wrap: that one drops a line's indentation, which a diff needs.
+                let room = usize::from(width.saturating_sub(2));
+                let wrapped = crate::text::wrap(&Line::raw(line), room);
+                wrapped.iter().map(ToString::to_string).collect()
+            };
+            rows.extend(wrapped.into_iter().map(|text| Row { text, address }));
         }
-        wrapped
-    }
-
-    fn description_rows(&self, width: u16) -> u16 {
-        match self.description_lines(width).len() {
-            0 => 0,
-            rows => u16::try_from(rows + 1).unwrap_or(u16::MAX),
-        }
+        rows
     }
 
     /// The rows of the title at `width`: a question is read to its end (the cost it names stands last).
@@ -300,13 +343,17 @@ impl Chrome {
         wrapped(&self.title, width).take(MAX_WRAPPED).collect()
     }
 
-    /// Row of the first body line, relative to the dialog's top.
+    /// Row of the first body line, relative to the top of a `width` dialog.
     fn body_row(&self, width: u16) -> u16 {
-        let title = u16::try_from(self.title_lines(width).len()).unwrap_or(u16::MAX);
-        title
-            .max(1)
-            .saturating_add(3)
-            .saturating_add(self.description_rows(width))
+        if self.window.is_some() {
+            return self.cut_body_row;
+        }
+        let title = self.title_lines(width).len().max(1);
+        let description = match self.rows(width).len() {
+            0 => 0,
+            rows => rows + 1,
+        };
+        u16::try_from(title + description).unwrap_or(u16::MAX).saturating_add(3)
     }
 
     /// Height with `body` rows: rule, blank, title, (blank, description), gap, body, blank, hints, blank, rule.
@@ -314,7 +361,21 @@ impl Chrome {
         self.body_row(width).saturating_add(body).saturating_add(4)
     }
 
-    fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme, gap: Line<'static>, body: Vec<Line<'static>>) {
+    /// Page Up and Page Down move the window of a description that does not fit; false for any other key, and when
+    /// all of it shows.
+    fn page(&mut self, code: KeyCode) -> bool {
+        let Some(window) = self.window else {
+            return false;
+        };
+        match code {
+            KeyCode::PageUp => self.top = self.top.saturating_sub(window),
+            KeyCode::PageDown => self.top = self.top.saturating_add(window),
+            _ => return false,
+        }
+        true
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, gap: Line<'static>, body: Vec<Line<'static>>) {
         let rule = Line::styled("─".repeat(usize::from(area.width)), theme.fg(Token::Border));
         let style = theme.fg(Token::Accent).add_modifier(Modifier::BOLD);
         let mut title: Vec<Line<'static>> = self
@@ -327,15 +388,43 @@ impl Chrome {
         }
         let mut lines = vec![rule.clone(), Line::default()];
         lines.extend(title);
-        let description = self.description_lines(area.width);
-        if !description.is_empty() {
+        let mut flush = Vec::new();
+        self.window = None;
+        let mut rows = self.rows(area.width);
+        if !rows.is_empty() {
+            let total = rows.len();
+            // Under the description: gap, body, blank, hints, blank, rule; above it one blank.
+            let room = usize::from(area.height).saturating_sub(lines.len() + 1 + body.len() + 5);
+            let mut position = None;
+            if total > room {
+                // One row says where the window is.
+                let shown = room.saturating_sub(1).max(1);
+                self.top = self.top.min(total - shown);
+                self.window = Some(shown);
+                rows = rows.split_off(self.top);
+                rows.truncate(shown);
+                let at = format!("lines {}-{} of {total} · PgUp/PgDn", self.top + 1, self.top + shown);
+                position = Some(Line::styled(at, theme.fg(Token::Muted)));
+            }
             lines.push(Line::default());
-            lines.extend(description.into_iter().map(|l| Line::styled(l, theme.fg(Token::Text))));
+            let first = lines.len();
+            flush.extend(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.address)
+                    .map(|(i, _)| first + i),
+            );
+            lines.extend(
+                rows.into_iter()
+                    .map(|row| Line::styled(row.text, theme.fg(Token::Text))),
+            );
+            lines.extend(position);
         }
         lines.push(gap);
+        self.cut_body_row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         lines.extend(body);
         lines.extend([Line::default(), self.hint_line(theme), Line::default(), rule]);
-        paint(area, buf, &lines);
+        paint(area, buf, &lines, &flush);
     }
 
     fn hint_line(&self, theme: &Theme) -> Line<'static> {

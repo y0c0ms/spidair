@@ -127,7 +127,8 @@ impl App {
     /// A paste into the prompt (the editor, not a dialog). A big one is not inserted yet: it is offered as a file, and
     /// the answer inserts it (see [`Self::answer_paste`]). Any other paste is inserted at once.
     pub(super) fn paste_into_prompt(&mut self, text: &str, now: Instant) {
-        if !self.offers_paste(text) {
+        // A plan's feedback box takes a paste as it is: a question about a file would wait unseen behind the plan's dialog.
+        if self.plan_feedback() || !self.offers_paste(text) {
             self.editor.handle_paste(text);
         } else if !self.paste_file.ask {
             self.attach_paste(text, now);

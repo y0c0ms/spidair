@@ -527,6 +527,7 @@ fn speed_row(saved: &Map<String, Value>) -> SettingRow {
             min: Some(0.75),
             max: Some(2.0),
             step: 0.25,
+            whole: false,
         },
         number_value(value),
         "Speech speed, from 0.75 to 2.0. Saved here; voice starts at this speed at the next start.",
@@ -554,6 +555,7 @@ fn number_row(
             min: Some(min),
             max: Some(max),
             step,
+            whole: true,
         },
         number_value(value),
         help,
@@ -1511,7 +1513,8 @@ mod tests {
             RowKind::Number {
                 min: Some(600.0),
                 max: Some(5000.0),
-                step: 100.0
+                step: 100.0,
+                whole: true
             }
         );
         assert_eq!(find_row(&rows, "voice.bargeIn").kind, RowKind::Toggle);

@@ -596,8 +596,8 @@ pub struct Handover {
 
 impl Handover {
     /// The hand-over with the prompt's `draft` in its environment. An empty draft removes the variable, so the new build
-    /// does not start with an older draft. The variable is an environment entry, so a draft the system cannot start a
-    /// process with fails the hand-over (the engine keeps running with its draft).
+    /// does not start with an older draft. The variable is an environment entry, and the system starts no process with a
+    /// too long one: the app sends a long draft, and one with pastes, through a file (see `app/restart_draft.rs`).
     #[must_use]
     pub fn with_draft(mut self, draft: &str) -> Self {
         let value = (!draft.is_empty()).then(|| OsString::from(draft));

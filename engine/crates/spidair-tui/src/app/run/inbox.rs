@@ -81,6 +81,12 @@ pub(in crate::app) fn channel_pair() -> io::Result<(Outbox, Inbox)> {
     Ok((Outbox { tx }, Inbox { rx }))
 }
 
+/// The channel of a test: there is no terminal to poll.
+#[cfg(all(test, unix))]
+pub(in crate::app) fn quiet_pair() -> io::Result<(Outbox, Inbox)> {
+    build(false)
+}
+
 /// The channel with the terminal input polled (`tty`) or not: tests have no terminal.
 #[cfg(unix)]
 fn build(tty: bool) -> io::Result<(Outbox, Inbox)> {

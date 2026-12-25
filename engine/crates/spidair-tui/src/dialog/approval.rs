@@ -9,7 +9,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use spidair_approve::AskRequest;
 
-use super::{Chrome, DialogOutcome, option_row};
+use super::{Chrome, DialogOutcome, is_chord, option_row};
 use crate::component::{Component, Handled};
 use crate::theme::Theme;
 
@@ -28,7 +28,7 @@ const HINTS_ONCE: &[(&str, &str)] = &[("y", "once"), ("n", "deny"), ("enter", "s
 /// made, `Cancelled` for Esc.
 #[derive(Debug, Clone)]
 pub struct ApprovalDialog {
-    chrome: Chrome,
+    pub(super) chrome: Chrome,
     labels: Vec<&'static str>,
     /// Whether "allow for this session" is one of the labels.
     session: bool,
@@ -79,6 +79,13 @@ impl Component for ApprovalDialog {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
+        // Ctrl+A and Ctrl+Y are the prompt's editing keys: typed with a chord, a letter is no answer.
+        if is_chord(key) {
+            return Handled::Ignored;
+        }
+        if self.chrome.page(key.code) {
+            return Handled::Consumed;
+        }
         let count = self.labels.len();
         let choice = match key.code {
             KeyCode::Char('y' | 'Y') => 0,
@@ -206,6 +213,36 @@ mod tests {
         assert_eq!(d.chrome.description.as_deref(), Some("rm x"));
     }
 
+    /// The description rows of a dialog 20 rows high, read page by page. Every page must show the choices.
+    fn read_by_paging(d: &mut ApprovalDialog, width: u16) -> String {
+        let area = Rect::new(0, 0, width, 20);
+        let mut read: Vec<String> = Vec::new();
+        loop {
+            let mut buf = Buffer::empty(area);
+            d.render(area, &mut buf, &Theme::default());
+            let rows: Vec<String> = buf
+                .content()
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
+                .collect();
+            let shown = |text: &str| rows.iter().position(|row| row.contains(text));
+            assert!(shown("Allow once").and(shown("Deny")).is_some(), "{width}: {rows:#?}");
+            // "lines 1-9 of 40 · PgUp/PgDn", under the rows it counts.
+            let at = shown("PgUp/PgDn").expect("a page position");
+            let numbers: Vec<usize> = rows[at]
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            let (first, last, total) = (numbers[0], numbers[1], numbers[2]);
+            assert!(first <= read.len() + 1, "{width}: a page skips rows: {rows:#?}");
+            read.extend_from_slice(&rows[at + read.len() - last..at]);
+            if last == total {
+                return read.concat();
+            }
+            d.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+    }
+
     /// The reasons of a dangerous command were cut at the edge of a narrow terminal.
     #[test]
     fn a_reason_is_read_to_its_end_at_a_narrow_width() {
@@ -230,18 +267,14 @@ mod tests {
             "{narrow}"
         );
         assert!(d.height(44) > d.height(130));
-        // Up to 14 rows of reasons are wrapped; a longer text (a diff) keeps one row per line, so the choices stay on the screen.
-        let line = |n: usize| format!("{} end{n}", "word ".repeat(9));
-        let detail = |lines: usize| (1..=lines).map(line).collect::<Vec<_>>().join("\n");
-        req.detail = detail(7);
-        let read = shown(&mut ApprovalDialog::new(&req), 44);
-        assert!(read.contains("end1 word") && read.contains("word end7"), "{read}");
-        req.detail = detail(8);
-        let mut cut = ApprovalDialog::new(&req);
-        assert!(!shown(&mut cut, 44).contains("end1"));
-        assert_eq!(cut.height(44), cut.height(130));
-        req.detail = "x".repeat(60).lines().cycle().take(20).collect::<Vec<_>>().join("\n");
-        let mut d = ApprovalDialog::new(&req);
-        assert_eq!(d.height(44), d.height(130));
+        // A long command is wrapped too: the pages show all of it, and every page keeps the choices on screen.
+        let mut lines: Vec<String> = (1..=30).map(|n| format!("{} end{n}", "word ".repeat(9))).collect();
+        lines.push("x".repeat(100));
+        req.detail = lines.join("\n");
+        for width in [44, 130] {
+            let read = read_by_paging(&mut ApprovalDialog::new(&req), width);
+            let letters = |text: &str| text.split_whitespace().collect::<String>();
+            assert_eq!(letters(&read), letters(&req.detail), "{width}");
+        }
     }
 }

@@ -302,10 +302,11 @@ fn extension_row(extension: &str, declared: &DeclaredRow, settings: &Value) -> S
     let kind = match &declared.kind {
         DeclaredKind::Toggle => RowKind::Toggle,
         DeclaredKind::Choice(list) => RowKind::Choice(list.clone()),
-        DeclaredKind::Number { min, max, step } => RowKind::Number {
+        DeclaredKind::Number { min, max, step, whole } => RowKind::Number {
             min: *min,
             max: *max,
             step: *step,
+            whole: *whole,
         },
     };
     SettingRow {
@@ -488,6 +489,7 @@ fn usage_limits(settings: &Value) -> Vec<SettingRow> {
             min: Some(1.0),
             max: Some(most),
             step: 1.0,
+            whole: true,
         },
         hours,
         "A turn waits this long at most, from 1 to 167 hours (6 days 23 hours). A reset later than that fails the turn at \
@@ -509,6 +511,7 @@ fn side_panel(settings: &Value) -> Vec<SettingRow> {
             min: Some(1.0),
             max: Some(100.0),
             step: 5.0,
+            whole: true,
         },
         width,
         "Most of the terminal width the diagram viewer may take, from 1 to 100. Takes effect at the next start.",
@@ -550,6 +553,7 @@ fn paste_file(settings: &Value) -> Vec<SettingRow> {
             min: Some(1.0),
             max: None,
             step: 5.0,
+            whole: true,
         },
         lines,
         "The smallest paste, in lines, that is saved as a file. Takes effect at the next start.",

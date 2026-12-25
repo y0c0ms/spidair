@@ -81,6 +81,22 @@ impl<W: Write> Term<W> {
     }
 }
 
+#[cfg(all(test, unix))]
+impl Term {
+    /// A terminal that was never taken, for a test of what needs one to hand over. A fixed viewport: nothing is asked of
+    /// a terminal, so it is built where there is none (CI).
+    pub(super) fn unentered() -> io::Result<Self> {
+        let size = Rect::new(0, 0, 80, 24);
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(size),
+        };
+        let backend = ScrollBackend::new(CrosstermBackend::new(io::stdout()), size);
+        Ok(Self {
+            terminal: Terminal::with_options(backend, options)?,
+        })
+    }
+}
+
 impl Term {
     /// Takes the terminal. A terminal that never says what its keyboard can do holds this for 2 s (crossterm's limit).
     pub(super) fn enter() -> io::Result<Self> {

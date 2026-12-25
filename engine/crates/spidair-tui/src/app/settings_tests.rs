@@ -280,6 +280,115 @@ fn the_manage_skills_button_opens_the_skills_popup() {
     );
 }
 
+fn save_of(id: &str, value: Value) -> AppCommand {
+    AppCommand::SaveSetting {
+        save: SaveKey::Setting {
+            path: id.split('.').map(str::to_owned).collect(),
+        },
+        value,
+    }
+}
+
+fn set_rows(app: &mut App, settings: Vec<SettingRow>) {
+    let data = CommandData {
+        settings,
+        ..CommandData::default()
+    };
+    app.handle_ui(UiRequest::SetCommandData(Box::new(data)), Instant::now());
+}
+
+fn type_keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+/// The host sends the rows after each save: with a filter on, the cursor stays on the row just changed.
+#[test]
+fn saved_rows_keep_the_cursor_on_its_row_under_a_filter() {
+    let toggles: Vec<SettingRow> = (0..20)
+        .map(|n| {
+            let mut row = harness(&format!("tui.row{n:02}"), json!(false));
+            row.label = if (14..18).contains(&n) { "pick" } else { "other" }.into();
+            row.help = String::new();
+            row
+        })
+        .collect();
+    let mut app = open_tab(toggles.clone());
+    type_keys(&mut app, "/pick");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [save_of("tui.row16", json!(true))]);
+    set_rows(&mut app, toggles);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [save_of("tui.row16", json!(true))]);
+}
+
+fn width_row(whole: bool, value: Value) -> SettingRow {
+    let mut row = harness("panel.maxWidthPct", value);
+    // Short, so that the error line is whole in the column.
+    row.label = "Width".into();
+    row.kind = RowKind::Number {
+        min: Some(1.0),
+        max: Some(100.0),
+        step: 5.0,
+        whole,
+    };
+    row
+}
+
+/// New rows while a number is typed keep what was typed.
+#[test]
+fn new_rows_keep_an_open_number_edit() {
+    let mut app = open_tab(vec![width_row(true, json!(60))]);
+    press(&mut app, KeyCode::Enter);
+    type_keys(&mut app, "4");
+    set_rows(&mut app, vec![width_row(true, json!(60))]);
+    type_keys(&mut app, "5");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(45))]);
+}
+
+/// A whole-number row refuses a fraction: its reader would drop it, or refuse to start on it.
+#[test]
+fn a_whole_number_row_refuses_a_fraction() {
+    for (whole, typed, saved, said) in [
+        (true, "62.5", None, "Whole numbers only, 1 to 100"),
+        (true, "200", None, "must be a number from 1 to 100"),
+        (false, "62.5", Some(json!(62.5)), ""),
+    ] {
+        let mut app = open_tab(vec![width_row(whole, json!(60))]);
+        press(&mut app, KeyCode::Enter);
+        type_keys(&mut app, typed);
+        press(&mut app, KeyCode::Enter);
+        let want: Vec<AppCommand> = saved
+            .map(|value| save_of("panel.maxWidthPct", value))
+            .into_iter()
+            .collect();
+        assert_eq!(sent(&mut app), want, "{whole} {typed}");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
+        term.draw(|frame| app.draw(frame)).unwrap();
+        let shown: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(shown.contains(said), "{typed}: {shown}");
+    }
+}
+
+/// A step from a fraction an older file holds lands on a whole number.
+#[test]
+fn a_step_on_a_whole_number_row_rounds() {
+    let mut app = open_tab(vec![width_row(true, json!(62.5))]);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(sent(&mut app), [save_of("panel.maxWidthPct", json!(68))]);
+}
+
 #[test]
 fn a_release_the_host_found_turns_the_check_button_into_the_install() {
     let check = SettingRow {

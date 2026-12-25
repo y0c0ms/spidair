@@ -56,12 +56,19 @@ impl FilesView {
             KeyCode::Char('j') if plain => self.move_by(1),
             KeyCode::Char('g') if plain => self.select_row(0),
             KeyCode::Char('G') if plain => self.select_row(self.seen().saturating_sub(1)),
-            KeyCode::Enter => return self.open() || self.open_pending,
-            KeyCode::Right | KeyCode::Char('l') if plain => return self.open() || self.open_pending,
+            // A key the list documents is the list's, with nothing to do too: else it goes on into the prompt.
+            KeyCode::Enter => {
+                self.open();
+            }
+            KeyCode::Right | KeyCode::Char('l') if plain => {
+                self.open();
+            }
             KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') if plain => {
                 self.up_or_collapse();
             }
-            KeyCode::Char(' ') if plain => return self.fold(),
+            KeyCode::Char(' ') if plain => {
+                self.fold();
+            }
             _ => return false,
         }
         true
@@ -80,16 +87,23 @@ impl FilesView {
             KeyCode::Char('/') => self.focus_search(),
             KeyCode::Char('[') => {
                 self.back();
-                return true;
             }
             KeyCode::Char(']') => {
                 self.forward();
-                return true;
             }
-            KeyCode::Char('~') => return home_dir().is_some_and(|home| self.go(home)),
-            KeyCode::Char('\\') => return self.go_filesystem_root(),
-            KeyCode::Char('.') => return self.go_session(),
-            KeyCode::Char(c @ '1'..='9') => return self.choose_digit(c),
+            KeyCode::Char('\\') => {
+                self.go_filesystem_root();
+            }
+            KeyCode::Char(c @ ('~' | '.')) => {
+                if c == '.' {
+                    self.go_session();
+                } else if let Some(home) = home_dir() {
+                    self.go(home);
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                self.choose_digit(c);
+            }
             _ => return false,
         }
         true
@@ -131,18 +145,28 @@ impl FilesView {
             return false;
         }
         match key.code {
-            KeyCode::Char('c') => self.toggle_changed(),
-            KeyCode::Char('s') => {
-                self.cycle_sort();
-                true
+            KeyCode::Char('c') => {
+                self.toggle_changed();
             }
-            KeyCode::Char('r') => self.reload_all(),
-            KeyCode::Char('+') => self.pin_current(),
-            KeyCode::Char('x') => self.unpin_here(),
-            KeyCode::Char('@') => self.attach(),
-            KeyCode::Char('e') => self.edit_selected(),
-            _ => false,
+            KeyCode::Char('s') => self.cycle_sort(),
+            KeyCode::Char('r') => {
+                self.reload_all();
+            }
+            KeyCode::Char('+') => {
+                self.pin_current();
+            }
+            KeyCode::Char('x') => {
+                self.unpin_here();
+            }
+            KeyCode::Char('@') => {
+                self.attach();
+            }
+            KeyCode::Char('e') => {
+                self.edit_selected();
+            }
+            _ => return false,
         }
+        true
     }
 
     /// `x`: unpins the folder the button unpins (see [`FilesView::unpins`]), else the pinned root the view is in (nothing

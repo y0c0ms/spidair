@@ -1235,3 +1235,37 @@ fn ending_the_stream_or_closing_the_column_leaves_pick_mode() {
     assert!(!view.picking(), "a closed column is not picking");
     assert_eq!(view.take_pick_request(), Some(false));
 }
+
+/// A drag out of the picture released on the header row ends the press: the page gets the release and the app its mouse.
+#[test]
+fn a_release_on_the_header_ends_a_press_from_the_picture() {
+    let mut view = drawn_view();
+    focus_by_click(&mut view);
+    let up = view.mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), 3, 0),
+        Instant::now(),
+        Wheel::default(),
+    );
+    assert_eq!(mouse_of(up).0, MouseAction::Up);
+    assert!(!view.takes_mouse(200, 50));
+}
+
+/// A press whose release a dialog took is let go once, where it was last.
+#[test]
+fn a_press_that_lost_its_release_is_released_where_it_was_last() {
+    let mut view = drawn_view();
+    assert_eq!(view.release_lost_press(Instant::now()), None, "nothing is pressed");
+    focus_by_click(&mut view);
+    view.mouse(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 60, 30),
+        Instant::now(),
+        Wheel::default(),
+    );
+    let (action, x, y) = mouse_of(view.release_lost_press(Instant::now()));
+    assert_eq!(action, MouseAction::Up);
+    assert!(
+        close(x, 1280.0 * 19.5 / 20.0) && close(y, 800.0 * 9.5 / 10.0),
+        "({x}, {y})"
+    );
+    assert!(!view.takes_mouse(200, 50));
+}

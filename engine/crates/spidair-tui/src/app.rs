@@ -7,11 +7,16 @@
 //! owns the real terminal and loops over those on its own thread: input is read on a thread of its own, and the
 //! agent's events arrive over a channel, so the UI never waits on the agent's tasks.
 
+mod answer_guard;
+#[cfg(test)]
+mod answer_guard_tests;
 mod approval;
 mod bar;
 #[cfg(test)]
 mod browser_tab_tests;
 mod dialogs;
+#[cfg(test)]
+mod draft_tests;
 mod draw;
 mod edit;
 #[cfg(test)]
@@ -49,8 +54,11 @@ mod queue;
 #[cfg(test)]
 mod refused_prompt_tests;
 mod resize;
+mod restart_draft;
 mod run;
 mod run_keys;
+#[cfg(test)]
+mod run_line_tests;
 mod run_tab;
 mod selection;
 #[cfg(test)]
@@ -61,6 +69,8 @@ mod term;
 mod unsaved;
 #[cfg(test)]
 mod unsaved_tests;
+#[cfg(test)]
+mod view_keys_tests;
 pub mod view_names;
 #[cfg(test)]
 mod view_names_tests;
@@ -98,6 +108,8 @@ pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
 pub use self::presence::{Presence, is_program_notice};
 use self::prompt::Stats;
+pub use self::restart_draft::RESTART_DRAFT_FILE_ENV;
+use self::restart_draft::RestartDraft;
 use self::side::SideMouse;
 pub use self::term::{GiveBackOnPanic, set_panic_log, terminal_taken};
 use crate::boot::first_frame::FirstFrame;
@@ -108,7 +120,7 @@ use crate::commands::CommandData;
 use crate::commands::complete::Completion;
 use crate::component::{Component, Handled};
 use crate::dialog::Dialog;
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorDraft};
 use crate::footer::{Footer, FooterData};
 use crate::keys::Keymap;
 use crate::panel::browser::{self, BrowserView, ViewportSync};
@@ -156,7 +168,7 @@ pub struct App {
     /// The plan tab's content, while the tab is open (see the `plan_tab` module).
     plan_view: Option<PlanView>,
     /// The prompt's text kept aside while a plan's feedback box is typed into (see [`App::begin_feedback`]).
-    plan_draft: String,
+    plan_draft: EditorDraft,
     first_frame: FirstFrame,
     /// The host's decision on the boot animation (see [`App::with_boot_animation`]); `None` leaves it to the terminal.
     boot: Option<bool>,
@@ -193,6 +205,8 @@ pub struct App {
     last_escape: Option<(Instant, bool)>,
     /// When the last key went into the prompt's text; `None` once it was sent (see [`App::typed_ahead`]).
     last_typed: Option<Instant>,
+    /// The key that answered the last dialog and when (`None` for the key: an approval expired), see [`answer_guard`].
+    last_answer: Option<(Option<KeyCode>, Instant)>,
     /// When the operator was last seen at this terminal, shared with the host (see [`App::with_presence`]).
     presence: Presence,
     /// A `/` the side column holds while the word after it decides between its filter and the prompt (see [`slash`]).
@@ -281,7 +295,7 @@ pub struct App {
     /// terminal keys, `false` reads them again.
     input_pause: Option<bool>,
     /// The prompt's draft the restart that started this build carried (see [`RESTART_DRAFT_ENV`]), shown once at the start.
-    restart_draft: Option<String>,
+    restart_draft: Option<RestartDraft>,
 }
 
 impl App {
@@ -294,7 +308,7 @@ impl App {
             transcript: Transcript::new(),
             run_transcripts: HashMap::new(),
             plan_view: None,
-            plan_draft: String::new(),
+            plan_draft: EditorDraft::default(),
             first_frame: FirstFrame::new(welcome_data::placeholder()),
             boot: None,
             glyph_tier: GlyphTier::Nerd,
@@ -319,6 +333,7 @@ impl App {
             busy: Duration::ZERO,
             last_escape: None,
             last_typed: None,
+            last_answer: None,
             presence: Presence::default(),
             slash: None,
             frame_width: 0,
@@ -483,14 +498,6 @@ impl App {
     /// The prompt editor (to load or save its history).
     pub fn editor_mut(&mut self) -> &mut Editor {
         &mut self.editor
-    }
-
-    /// The prompt starts with `draft`: the text a restart carried into this build (see [`RESTART_DRAFT_ENV`]). Empty means
-    /// none.
-    #[must_use]
-    pub fn with_restart_draft(mut self, draft: Option<String>) -> Self {
-        self.restart_draft = draft.filter(|draft| !draft.is_empty());
-        self
     }
 
     /// The folder the user's themes are in: the Settings tab's Theme row lists and previews them from there.
@@ -819,6 +826,10 @@ impl App {
     /// its column (its divider, header and body); the edit pane takes the wheel and its title's chips; otherwise a left
     /// click opens a diagram or starts a text selection, and the wheel scrolls the transcript.
     fn mouse(&mut self, m: MouseEvent, now: Instant) -> Option<AppCommand> {
+        // Every left press ends the selection, whoever takes the press: its release must not copy the old one again.
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && self.selection.take().is_some() {
+            self.dirty = true;
+        }
         if self.overlay_open() {
             return self.overlay_mouse(m);
         }
@@ -867,7 +878,7 @@ impl App {
             }
         }
         // The edit pane under the transcript's rect: the wheel scrolls it and a click on its title's chips swaps the
-        // diff and the file. A press only takes the pane's keys and falls through, so a drag selects in the pane too.
+        // diff and the file. A press only takes the pane's keys and falls through.
         if self.edit_mouse(m) {
             return None;
         }
@@ -875,7 +886,7 @@ impl App {
             MouseEventKind::ScrollUp => -i32::from(self.panel.wheel.lines),
             MouseEventKind::ScrollDown => i32::from(self.panel.wheel.lines),
             // A press opens a diagram placeholder, else starts a selection in the pane under it. With the edit pane up
-            // the transcript is not on screen: a press there is only a selection.
+            // the transcript is not on screen: a press there opens nothing and selects nothing.
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.edit.is_open() || !self.click(m.column, m.row) {
                     self.select_press(m);

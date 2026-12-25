@@ -24,7 +24,7 @@ const MASK: &str = "•";
 /// start/end); Enter submits, Esc cancels.
 #[derive(Debug, Clone)]
 pub struct Input {
-    chrome: Chrome,
+    pub(super) chrome: Chrome,
     placeholder: String,
     masked: bool,
     text: String,
@@ -197,6 +197,9 @@ impl Component for Input {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Handled {
+        if self.chrome.page(key.code) {
+            return Handled::Consumed;
+        }
         match key.code {
             KeyCode::Enter => self.outcome = Some(DialogOutcome::Submitted(self.text.clone())),
             KeyCode::Esc => self.outcome = Some(DialogOutcome::Cancelled),

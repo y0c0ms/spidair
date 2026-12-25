@@ -301,7 +301,11 @@ fn enter_on_empty_text_resets_the_live_pastes() {
     ctrl(&mut e, 'c');
     press(&mut e, KeyCode::Enter);
     assert!(e.take_submit().is_none());
-    assert_eq!(e.take_submitted_pastes(), vec!["stale".to_owned()]);
+    assert_eq!(
+        e.take_submitted_pastes(),
+        Vec::<String>::new(),
+        "a deleted paste is none of the prompt's"
+    );
     typed(&mut e, "x");
     press(&mut e, KeyCode::Enter);
     assert_eq!(e.take_submit().as_deref(), Some("x"));
@@ -501,4 +505,50 @@ fn a_marker_yanked_after_undo_keeps_its_paste() {
     e.handle_paste(&big("z"));
     ctrl(&mut e, 'y');
     assert_eq!(submitted(&mut e), format!("{}{}", big("z"), big("y")));
+}
+
+/// A draw at 60 columns: the vertical moves follow the rows of the last one.
+fn lay_out(e: &mut Editor) {
+    let area = Rect::new(0, 0, 60, 8);
+    e.render(area, &mut Buffer::empty(area), &Theme::default());
+}
+
+/// Up and Down never leave the cursor inside a paste marker: down goes past it, up goes before it, and its edges are
+/// places of their own.
+#[test]
+fn a_vertical_move_stops_at_the_edge_of_a_paste_marker() {
+    let marker = "[paste #1 +30 lines]";
+    let ruler = "0123456789012345678901234567";
+    let paste = vec!["row"; 30].join("\n");
+    // The ruler above the marker: moving down lands at the marker's end, or on its start.
+    for (column, landed) in [(5, marker.len()), (0, 0), (marker.len(), marker.len()), (23, 23)] {
+        let mut e = Editor::new();
+        typed(&mut e, ruler);
+        ctrl(&mut e, 'j');
+        e.handle_paste(&paste);
+        typed(&mut e, " tail");
+        lay_out(&mut e);
+        press(&mut e, KeyCode::Up);
+        press(&mut e, KeyCode::Home);
+        for _ in 0..column {
+            press(&mut e, KeyCode::Right);
+        }
+        press(&mut e, KeyCode::Down);
+        assert_eq!(e.cursor_offset() - ruler.len() - 1, landed, "down from {column}");
+    }
+    // The marker above the ruler: moving up lands at the marker's start, or on its end.
+    for (column, landed) in [(5, 0), (0, 0), (marker.len(), marker.len()), (23, 23)] {
+        let mut e = Editor::new();
+        e.handle_paste(&paste);
+        typed(&mut e, " tail");
+        ctrl(&mut e, 'j');
+        typed(&mut e, ruler);
+        lay_out(&mut e);
+        press(&mut e, KeyCode::Home);
+        for _ in 0..column {
+            press(&mut e, KeyCode::Right);
+        }
+        press(&mut e, KeyCode::Up);
+        assert_eq!(e.cursor_offset(), landed, "up from {column}");
+    }
 }

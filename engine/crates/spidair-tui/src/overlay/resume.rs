@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -195,6 +195,8 @@ pub struct ResumePanel {
     notice: Option<Note>,
     /// The rows the body had at the last render (page up/down).
     page: usize,
+    /// Where the list was drawn at the last render, for a click on one of its rows.
+    list_area: Rect,
     outcomes: VecDeque<PanelOutcome>,
     /// The tab `/import` asked for: taken when the host's data arrives (see [`ResumePanel::sesync`]).
     wanted: Option<Tab>,
@@ -838,6 +840,7 @@ impl Default for ResumePanel {
             previews: BTreeMap::new(),
             notice: None,
             page: 0,
+            list_area: Rect::default(),
             outcomes: VecDeque::new(),
             wanted: None,
             wheel: Wheel::default(),
@@ -1035,6 +1038,7 @@ impl Component for ResumePanel {
         let items = self.items(usize::from(list), Some(theme));
         let rows = usize::from(area.height);
         self.page = rows;
+        self.list_area = Rect::new(area.x, area.y, list, area.height);
         let start = window_start(self.cursor_line(&items), items.len(), rows);
         for (i, item) in items.iter().skip(start).take(rows).enumerate() {
             let y = area.y + u16::try_from(i).unwrap_or(u16::MAX);
@@ -1062,10 +1066,15 @@ impl Component for ResumePanel {
     }
 
     fn handle_mouse(&mut self, event: MouseEvent) -> Handled {
+        // The delete question names its row: the cursor stays on it until the answer.
+        if self.confirm.is_some() {
+            return Handled::Consumed;
+        }
+        let on_list = self.list_area.contains(Position::new(event.column, event.row));
         match event.kind {
             MouseEventKind::ScrollDown => self.move_by(isize::from(self.wheel.rows)),
             MouseEventKind::ScrollUp => self.move_by(-isize::from(self.wheel.rows)),
-            MouseEventKind::Down(_) => self.click(event.row),
+            MouseEventKind::Down(MouseButton::Left) if on_list => self.click(event.row - self.list_area.y),
             _ => {}
         }
         self.request_preview();

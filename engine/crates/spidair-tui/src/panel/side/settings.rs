@@ -328,12 +328,17 @@ impl SettingsSide {
         }
     }
 
-    /// Shows `rows` (the host's: the Session rows first, then the Harness rows). The cursor stays on its place, and the
-    /// filter stays on.
+    /// Shows `rows` (the host's: the Session rows first, then the Harness rows). The cursor stays on its row, and the
+    /// filter, an open number edit and a theme preview stay.
     pub fn set_rows(&mut self, rows: Vec<SettingRow>) {
+        // The screen still shows the preview, so the row must too: Esc undoes it, Enter keeps it.
+        let preview = self.theme_pending().then(|| theme_value(self.page.rows())).flatten();
         self.theme_saved = theme_value(&rows);
         self.check_row = rows.iter().find(|row| row.id == UPDATE_ID).cloned();
         self.page.replace_rows(rows);
+        if let Some(preview) = preview {
+            self.page.set_value(THEME_ID, json!(preview));
+        }
         self.show_update();
         self.apply_filter();
     }
@@ -1223,6 +1228,7 @@ mod tests {
                 min: Some(1.0),
                 max: Some(100.0),
                 step: 5.0,
+                whole: false,
             },
             value: json!(60),
             ..harness("Side panel", "panel.maxWidthPct", json!(60))
@@ -1255,6 +1261,7 @@ mod tests {
                 min: Some(1.0),
                 max: Some(100.0),
                 step: 5.0,
+                whole: false,
             },
             value: json!(60),
             ..harness("Side panel", "panel.maxWidthPct", json!(60))
@@ -2028,6 +2035,7 @@ mod tests {
         let mut rows: Vec<SettingRow> = long_tab(30).rows().to_vec();
         rows[0].kind = RowKind::Number {
             step: 1.0,
+            whole: false,
             min: None,
             max: None,
         };
