@@ -1,0 +1,18 @@
+---
+source: crates/spidair-tui/tests/it/panel_diagram.rs
+expression: screen(&rows)
+---
+┃  D Diagrams  1/1 · 100%                     Diagrams    »
+┃ ──────────────────────────────────────────────────────────
+┃                     ╭─────────────╮
+┃                     (  Start run  )
+┃                     ╰─────────────╯
+┃                            └┐
+┃                             │
+┃                             │
+┃                             │
+┃                             │
+┃                             │
+┃ ←/→ other diagrams
+┃ ──────────────────────────────────────────────────────────
+┃ alt+0 settings · alt+1-9 tabs · alt+\ hide
