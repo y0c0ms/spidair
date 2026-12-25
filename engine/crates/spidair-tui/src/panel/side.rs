@@ -1317,6 +1317,12 @@ impl SidePanel {
         }
     }
 
+    /// Whether a text field of the current view has the keys: the panel is focused and [`SideView::takes_text`] says so.
+    #[must_use]
+    pub fn takes_text(&self) -> bool {
+        self.focused && self.active().is_some_and(SideView::takes_text)
+    }
+
     /// Whether the current view has a box open and must keep every key: the panel is focused and
     /// [`SideView::modal`] says so.
     #[must_use]

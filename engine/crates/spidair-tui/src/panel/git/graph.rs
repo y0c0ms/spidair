@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use super::branches;
 use super::status::{self, TIMEOUT};
 
 /// Commits per page: the first read and each further one on scroll.
@@ -130,17 +131,22 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
         let name = status::git(repo, &["config", "user.name"], TIMEOUT).unwrap_or_default();
         let name = name.trim();
         if !name.is_empty() {
-            args.push(format!("--author={name}"));
+            // The name is text, not a pattern: `[bot]` or a `.` in it.
+            args.extend(["--fixed-strings".to_owned(), format!("--author={name}")]);
         }
     }
     args.push(format!("--max-count={}", query.count));
     args.push(format!("--skip={}", query.skip));
     args.push("--format=%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ct%x1f%s".to_owned());
+    // No paths follow: without this a file called `HEAD` makes the name ambiguous and the read fails.
+    args.push("--".to_owned());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = status::git(repo, &refs, TIMEOUT)?;
     let mut commits = parse(&out, remotes);
-    if let Some(branch) = &query.lit {
-        let lit_hashes = history(repo, branch)?;
+    // A branch that is gone lights nothing; the commits are still listed.
+    if let Some(branch) = &query.lit
+        && let Ok(lit_hashes) = history(repo, branch)
+    {
         for commit in &mut commits {
             commit.lit = lit_hashes.contains(&commit.hash);
         }
@@ -151,7 +157,7 @@ pub(crate) fn read(repo: &Path, query: &Query, remotes: &[String]) -> Result<Vec
 /// The hashes of every commit in `branch`'s history. Read on each page that lights a branch, so a large history costs a
 /// listing per page.
 fn history(repo: &Path, branch: &str) -> Result<HashSet<String>, String> {
-    let out = status::git(repo, &["rev-list", branch, "--"], TIMEOUT)?;
+    let out = status::git(repo, &["rev-list", &branches::revision(repo, branch), "--"], TIMEOUT)?;
     Ok(out.lines().map(|line| line.trim().to_owned()).collect())
 }
 
@@ -203,6 +209,21 @@ pub(crate) fn parse_refs(decoration: &str, remotes: &[String]) -> Vec<Ref> {
         }
     }
     refs
+}
+
+/// [`layout`] for a list that leaves commits out (`mine`): a parent that is not listed is not waited for, or each such
+/// commit holds a lane for ever and the graph is a wall of lines.
+pub(crate) fn layout_listed(commits: &[Commit]) -> Vec<Node> {
+    let listed: HashSet<&str> = commits.iter().map(|commit| commit.hash.as_str()).collect();
+    let kept: Vec<Commit> = commits
+        .iter()
+        .map(|commit| {
+            let mut commit = commit.clone();
+            commit.parents.retain(|parent| listed.contains(parent.as_str()));
+            commit
+        })
+        .collect();
+    layout(&kept)
 }
 
 /// Lays the commits out in lanes, newest first, as [`Node`]s. `commits` must be in topological order (`--topo-order`).

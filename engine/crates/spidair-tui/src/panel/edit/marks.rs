@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::panel::changes_local::strip_verbatim;
-use crate::panel::git::status;
-use crate::text::slice_or_empty;
+use crate::panel::git::{act, status};
 
 /// The longest a read of the file's state may take.
 const READ: Duration = Duration::from_secs(10);
@@ -24,22 +23,23 @@ const READ: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hunk {
     /// The `@@` line as git wrote it.
-    pub(crate) header: String,
+    pub(crate) header: Vec<u8>,
     /// The old side's line count: zero for a hunk that only adds lines.
     old_count: usize,
     /// The first line of the new side (1-based; the line before the hunk when `new_count` is zero).
     new_start: usize,
     /// The new side's line count: zero for a hunk that only removes lines.
     new_count: usize,
-    /// The hunk's body lines as git wrote them, `-` and `+` lines and `\` notes.
-    lines: Vec<String>,
+    /// The hunk's body lines as git wrote them, `-` and `+` lines and `\` notes. Bytes, not text: the patch of a stage
+    /// or a discard must carry the file's own line ends and characters.
+    lines: Vec<Vec<u8>>,
 }
 
 /// A parsed diff of one file: the lines before its first hunk, and the hunks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Diff {
     /// `diff --git`, `index`, `---` and `+++`: what a patch of one hunk needs in front of it.
-    header: Vec<String>,
+    header: Vec<Vec<u8>>,
     /// The hunks, in file order.
     pub(crate) hunks: Vec<Hunk>,
 }
@@ -111,10 +111,19 @@ impl Marks {
         }
     }
 
+    /// The lines change `change` covers, which is all a discard of it may touch.
+    pub(crate) fn span(&self, change: usize) -> Option<act::Span> {
+        self.diff.hunks.get(change).map(|hunk| act::Span {
+            new_start: hunk.new_start,
+            new_count: hunk.new_count,
+            old_count: hunk.old_count,
+        })
+    }
+
     /// The patch that stages or discards change `change` alone: the file's header and that hunk.
-    pub(crate) fn patch(&self, change: usize) -> Option<String> {
+    pub(crate) fn patch(&self, change: usize) -> Option<Vec<u8>> {
         let hunk = self.diff.hunks.get(change)?;
-        let mut patch = String::new();
+        let mut patch = Vec::new();
         for line in self
             .diff
             .header
@@ -122,19 +131,20 @@ impl Marks {
             .chain(std::iter::once(&hunk.header))
             .chain(hunk.lines.iter())
         {
-            patch.push_str(line);
-            patch.push('\n');
+            patch.extend_from_slice(line);
+            patch.push(b'\n');
         }
         Some(patch)
     }
 }
 
 /// Parses the output of `git diff -U0` for one file.
-pub(crate) fn parse(text: &str) -> Diff {
+pub(crate) fn parse(out: &[u8]) -> Diff {
     let mut diff = Diff::default();
-    for line in text.lines() {
-        if line.starts_with("@@") {
-            if let Some((old_count, new_start, new_count)) = parse_header(line) {
+    // Split at `\n` alone: a `\r` before it belongs to the file's line.
+    for line in out.strip_suffix(b"\n").unwrap_or(out).split(|&byte| byte == b'\n') {
+        if line.starts_with(b"@@") {
+            if let Some((old_count, new_start, new_count)) = parse_header(&String::from_utf8_lossy(line)) {
                 diff.hunks.push(Hunk {
                     header: line.to_owned(),
                     old_count,
@@ -178,7 +188,7 @@ fn untracked(text: &str) -> Diff {
     Diff {
         header: Vec::new(),
         hunks: vec![Hunk {
-            header: format!("@@ -0,0 +1,{lines} @@"),
+            header: format!("@@ -0,0 +1,{lines} @@").into_bytes(),
             old_count: 0,
             new_start: 1,
             new_count: lines,
@@ -203,11 +213,11 @@ pub(crate) fn mark(text: &str, diff: &Diff) -> (Vec<Row>, Vec<usize>) {
         };
         push_same(&new, &mut rows, next, after);
         changes.push(rows.len());
-        for line in hunk.lines.iter().filter(|line| line.starts_with('-')) {
+        for line in hunk.lines.iter().filter_map(|line| line.strip_prefix(b"-")) {
             rows.push(Row {
                 kind: Kind::Removed,
                 number: None,
-                text: clean(slice_or_empty(line, 1..)),
+                text: clean(&String::from_utf8_lossy(line)),
                 hunk: Some(index),
             });
         }
@@ -249,6 +259,26 @@ fn clean(line: &str) -> String {
     line.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect()
 }
 
+/// The `-U0` diff of `rel` against `base` (the index when it is empty), as a patch `git apply` takes back: no textconv,
+/// and the `a/` and `b/` prefixes whatever `diff.noprefix` says (without them the patch names another file).
+fn diff_of(top: &Path, base: &[&str], rel: &str) -> Result<Diff, String> {
+    let fixed = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U0",
+    ];
+    let args: Vec<&str> = fixed
+        .into_iter()
+        .chain(base.iter().copied())
+        .chain(["--", rel])
+        .collect();
+    Ok(parse(&status::git_bytes(top, &args, READ)?))
+}
+
 /// Reads `path` for the marked view: its text, its changes against the index (or the whole file when git does not
 /// track it) and the repository it sits in.
 ///
@@ -272,15 +302,15 @@ pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
     let tracked = base.is_some() || status::git(&top, &["ls-files", "--error-unmatch", "--", &rel], READ).is_ok();
     let mut against_head = false;
     let diff = if let Some(base) = base {
-        parse(&patch_diff(&top, &[base], &rel)?)
+        diff_of(&top, &[base], &rel)?
     } else if tracked {
-        let unstaged = parse(&patch_diff(&top, &[], &rel)?);
+        let unstaged = diff_of(&top, &[], &rel)?;
         // A file whose changes are all staged has nothing unstaged to mark: its changes are marked against HEAD.
         let staged = status::git(&top, &["diff", "--cached", "--name-only", "--", &rel], READ)
             .is_ok_and(|names| !names.trim().is_empty());
         if unstaged.hunks.is_empty() && staged {
             against_head = true;
-            parse(&patch_diff(&top, &["HEAD"], &rel)?)
+            diff_of(&top, &["HEAD"], &rel)?
         } else {
             unstaged
         }
@@ -297,24 +327,6 @@ pub(crate) fn read(path: &Path, base: Option<&str>) -> Result<Marks, String> {
         rows,
         changes,
     })
-}
-
-/// The `-U0` diff of `rel` that the patches of a stage or a discard are cut from. The operator's git settings must not
-/// change its shape: with `diff.noprefix`, `git apply` drops the first folder of the path and can change another file,
-/// and text a `textconv` made cannot be applied.
-fn patch_diff(top: &Path, revs: &[&str], rel: &str) -> Result<String, String> {
-    let mut args = vec![
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "-U0",
-    ];
-    args.extend_from_slice(revs);
-    args.extend(["--", rel]);
-    status::git(top, &args, READ)
 }
 
 /// `path` as git names it: canonical, except that a symlink git does not track stays the link itself, so deleting it
@@ -342,12 +354,12 @@ mod tests {
         @@ -2 +2 @@\n-two\n+TWO\n@@ -4,2 +3,0 @@\n-four\n-four again\n@@ -6,0 +6 @@\n+seven\n";
 
     fn marked(text: &str, diff: &str) -> (Vec<Row>, Vec<usize>) {
-        mark(text, &parse(diff))
+        mark(text, &parse(diff.as_bytes()))
     }
 
     #[test]
     fn parse_keeps_the_header_and_each_hunk_with_its_counts() {
-        let diff = parse(DIFF);
+        let diff = parse(DIFF.as_bytes());
         assert_eq!(diff.header.len(), 4);
         assert_eq!(diff.hunks.len(), 3);
         assert_eq!(diff.hunks[1].old_count, 2);
@@ -407,7 +419,7 @@ mod tests {
             repo: PathBuf::new(),
             rel: "f.rs".to_owned(),
             untracked: false,
-            diff: parse(DIFF),
+            diff: parse(DIFF.as_bytes()),
             against_head: false,
             rows: Vec::new(),
             changes: Vec::new(),
@@ -415,7 +427,7 @@ mod tests {
         let patch = marks.patch(0).unwrap();
         assert_eq!(
             patch,
-            "diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n@@ -2 +2 @@\n-two\n+TWO\n"
+            b"diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n@@ -2 +2 @@\n-two\n+TWO\n"
         );
         assert!(marks.patch(9).is_none());
     }
@@ -428,7 +440,7 @@ mod tests {
             repo: PathBuf::new(),
             rel: String::new(),
             untracked: false,
-            diff: parse(DIFF),
+            diff: parse(DIFF.as_bytes()),
             against_head: false,
             rows,
             changes,

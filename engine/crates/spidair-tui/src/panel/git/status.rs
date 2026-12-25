@@ -120,10 +120,33 @@ fn no_repo(cwd: &Path, err: &str) -> String {
     }
 }
 
-/// The top directory of the repository `dir` sits in; `None` outside any repository (or when git cannot run).
-pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
-    let top = git(dir, &["rev-parse", "--show-toplevel"], TIMEOUT).ok()?;
-    Some(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
+/// The top directory of the repository `dir` sits in; `None` outside any repository.
+///
+/// # Errors
+///
+/// git's own message for everything else (another user's repository, a timeout, no git at all): none of those means
+/// "not a repository", and offering `git init` for them would be wrong.
+pub(crate) fn toplevel(dir: &Path) -> Result<Option<PathBuf>, String> {
+    // In English whatever the operator's language is: the words below are matched.
+    match run_git(
+        dir,
+        &["rev-parse", "--show-toplevel"],
+        None,
+        &[("LC_ALL", "C")],
+        TIMEOUT,
+    ) {
+        Ok(output) => {
+            let top = String::from_utf8_lossy(&output.stdout);
+            Ok(Some(PathBuf::from(top.trim_end_matches(['\n', '\r']))))
+        }
+        Err(error) if outside_work_tree(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether git says the folder has no working tree: outside every repository, or inside a `.git` folder or a bare one.
+fn outside_work_tree(error: &str) -> bool {
+    error.contains("not a git repository") || error.contains("must be run in a work tree")
 }
 
 /// Reads the status of the repository `cwd` sits in.
@@ -135,8 +158,14 @@ pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
 pub(crate) fn read(cwd: &Path) -> Result<Status, String> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"], TIMEOUT).map_err(|err| no_repo(cwd, &err))?;
     let repo = PathBuf::from(top.trim_end_matches(['\n', '\r']).to_owned());
-    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"], TIMEOUT)
-        .map_or_else(|_| "HEAD".to_owned(), |out| out.trim().to_owned());
+    // The full name, shortened here: `--abbrev-ref` answers `heads/x` when a tag is called `x` too.
+    let branch = git(&repo, &["rev-parse", "--symbolic-full-name", "HEAD"], TIMEOUT).map_or_else(
+        |_| "HEAD".to_owned(),
+        |out| {
+            let name = out.trim();
+            name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()
+        },
+    );
     let upstream = upstream(&repo);
     let porcelain = git(
         &repo,
@@ -385,7 +414,16 @@ fn totals(out: &str) -> (usize, u32, u32) {
 /// On a non-zero exit the error is git's own message (stderr, else stdout); on a timeout the child is killed and
 /// waited for, and no other process is touched.
 pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    run_git(dir, args, None, timeout).map(|output| output.stdout)
+    git_output(dir, args, timeout).map(|output| output.stdout)
+}
+
+/// [`git`] that returns stdout as git wrote it: a patch must reach `git apply` with the file's own bytes.
+///
+/// # Errors
+///
+/// The same as [`git`].
+pub(crate) fn git_bytes(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    run_git(dir, args, None, &[], timeout).map(|output| output.stdout)
 }
 
 /// What a git call that exited 0 printed: its stdout, and its stderr as warnings (a CRLF notice from `git add` is one).
@@ -403,15 +441,36 @@ pub(crate) struct Output {
 ///
 /// The same as [`git`].
 pub(crate) fn git_output(dir: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
-    run_git(dir, args, None, timeout)
+    run_git(dir, args, None, &[], timeout).map(Raw::text)
 }
 
 /// [`git`] with `input` on its stdin: what `git apply` reads a patch from.
-pub(crate) fn git_input(dir: &Path, args: &[&str], input: &str, timeout: Duration) -> Result<String, String> {
-    run_git(dir, args, Some(input), timeout).map(|output| output.stdout)
+pub(crate) fn git_input(dir: &Path, args: &[&str], input: &[u8], timeout: Duration) -> Result<String, String> {
+    run_git(dir, args, Some(input), &[], timeout).map(|output| output.text().stdout)
 }
 
-fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<Output, String> {
+/// What a git call that exited 0 printed, before its stdout is read as text.
+struct Raw {
+    stdout: Vec<u8>,
+    warnings: String,
+}
+
+impl Raw {
+    fn text(self) -> Output {
+        Output {
+            stdout: String::from_utf8_lossy(&self.stdout).into_owned(),
+            warnings: self.warnings,
+        }
+    }
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Raw, String> {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -420,6 +479,9 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) ->
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        // git asks for a password on the terminal the app is drawn on, and would take the operator's keys.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().copied())
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .args(args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -438,9 +500,9 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) ->
     };
     let child = started.map_err(|err| format!("cannot run git: {err}"))?;
     let stdin = git_child::lock(&child).stdin.take();
-    if let (Some(text), Some(mut stdin)) = (input, stdin) {
+    if let (Some(bytes), Some(mut stdin)) = (input, stdin) {
         // A write that fails here means git stopped reading: its exit status reports the failure.
-        let _ = stdin.write_all(text.as_bytes());
+        let _ = stdin.write_all(bytes);
     }
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
@@ -454,11 +516,11 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>, timeout: Duration) ->
                 let grace = deadline.saturating_duration_since(Instant::now()).max(DRAIN);
                 let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
                 let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
-                return finish(status.success(), &stdout, &stderr, args);
+                return finish(status.success(), stdout, &stderr, args);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             _ => {
-                git_child::end(&child);
+                git_child::end_tree(&child);
                 return Err(format!("`git {}` timed out after {} s", verb(args), timeout.as_secs()));
             }
         }
@@ -478,10 +540,10 @@ fn drain<R: Read + Send + 'static>(stream: Option<R>, tx: mpsc::Sender<Vec<u8>>)
 }
 
 /// The result of a finished child: its stdout and warnings when it exited 0, else git's message as the error.
-fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<Output, String> {
+fn finish(ok: bool, stdout: Vec<u8>, stderr: &[u8], args: &[&str]) -> Result<Raw, String> {
     if ok {
-        return Ok(Output {
-            stdout: String::from_utf8_lossy(stdout).into_owned(),
+        return Ok(Raw {
+            stdout,
             warnings: String::from_utf8_lossy(stderr).trim().to_owned(),
         });
     }
@@ -490,7 +552,7 @@ fn finish(ok: bool, stdout: &[u8], stderr: &[u8], args: &[&str]) -> Result<Outpu
     if !message.is_empty() {
         return Err(message.to_owned());
     }
-    let out = String::from_utf8_lossy(stdout);
+    let out = String::from_utf8_lossy(&stdout);
     let out = out.trim();
     Err(if out.is_empty() {
         format!("`git {}` failed", verb(args))

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::branches;
 use super::status::{self, TIMEOUT};
 
 /// One commit of a side of the compare.
@@ -55,8 +56,9 @@ pub(crate) struct Compare {
 pub(crate) fn read(repo: &Path, branch: &str, current: &str) -> Result<Compare, String> {
     let top =
         PathBuf::from(status::git(repo, &["rev-parse", "--show-toplevel"], TIMEOUT)?.trim_end_matches(['\n', '\r']));
-    let ahead = list(repo, &format!("{current}..{branch}"))?;
-    let behind = list(repo, &format!("{branch}..{current}"))?;
+    let (from, to) = (branches::revision(repo, current), branches::revision(repo, branch));
+    let ahead = list(repo, &format!("{from}..{to}"))?;
+    let behind = list(repo, &format!("{to}..{from}"))?;
     let stat = status::git(
         repo,
         &[
@@ -65,7 +67,7 @@ pub(crate) fn read(repo: &Path, branch: &str, current: &str) -> Result<Compare, 
             "--no-ext-diff",
             "--no-renames",
             "--numstat",
-            &format!("{current}...{branch}"),
+            &format!("{from}...{to}"),
         ],
         TIMEOUT,
     )?;

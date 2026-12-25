@@ -121,6 +121,40 @@ const GRAPH_KEYS: &[KeyHelp] = &[
         action: "search",
     },
 ];
+/// The keys of the empty state and of the repository list: the changes' keys have nothing to act on there.
+const OUTSIDE_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "I",
+        action: "git init here",
+    },
+    KeyHelp {
+        key: "enter",
+        action: "pick",
+    },
+    KeyHelp {
+        key: "R",
+        action: "list again",
+    },
+    KeyHelp {
+        key: "r",
+        action: "reload",
+    },
+];
+/// The keys of the repository list opened with `R` in a repository.
+const REPO_LIST_KEYS: &[KeyHelp] = &[
+    KeyHelp {
+        key: "enter",
+        action: "pick",
+    },
+    KeyHelp {
+        key: "R",
+        action: "list again",
+    },
+    KeyHelp {
+        key: "esc",
+        action: "back",
+    },
+];
 /// The keys the branch overlay answers while `b` has it open.
 const BRANCH_KEYS: &[KeyHelp] = &[
     KeyHelp {
@@ -273,7 +307,7 @@ impl SideView for GitView {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.menu.is_some() {
-                    return self.menu_click(at, self.list);
+                    return self.menu_click(at, self.menu_area);
                 }
                 if self.chip.contains(at) {
                     return self.open_picker();
@@ -340,7 +374,11 @@ impl SideView for GitView {
     }
 
     fn key_help(&self) -> &'static [KeyHelp] {
-        if self.message_focus {
+        if self.outside.is_some() {
+            OUTSIDE_KEYS
+        } else if self.repo_list_open {
+            REPO_LIST_KEYS
+        } else if self.message_focus {
             MESSAGE_KEYS
         } else if self.graph_focus {
             GRAPH_KEYS
@@ -351,15 +389,34 @@ impl SideView for GitView {
         }
     }
 
+    /// Pasted text goes to the field that has the keys, the same order as [`GitView::on_key`] asks them.
     fn on_paste(&mut self, text: &str) -> bool {
+        let line = || text.replace(['\n', '\r'], " ");
         if let Some(boxed) = &mut self.boxed {
-            return boxed.on_paste(text);
+            boxed.on_paste(text)
+        } else if self.confirm.is_some() {
+            false
+        } else if let Some(prompt) = &mut self.prompt {
+            prompt.text.push_str(line().trim_end());
+            true
+        } else if self.menu.is_some() {
+            false
+        } else if let Some(picker) = &mut self.picker {
+            picker.filter.push_str(line().trim_end());
+            self.first_pick();
+            true
+        } else if self.message_focus {
+            self.message.on_paste(text)
+        } else if self.graph_typing {
+            self.graph_search.push_str(line().trim_end());
+            self.graph_cursor = 0;
+            true
+        } else if self.typing {
+            self.filter.push_str(&line());
+            true
+        } else {
+            false
         }
-        if !self.typing {
-            return false;
-        }
-        self.filter.push_str(&text.replace(['\n', '\r'], " "));
-        true
     }
 
     fn modal(&self) -> bool {
@@ -367,11 +424,17 @@ impl SideView for GitView {
     }
 
     fn takes_esc(&self) -> bool {
-        self.typing || self.graph_typing || self.message_focus || self.graph_focus
+        self.typing
+            || self.graph_typing
+            || self.message_focus
+            || self.graph_focus
+            || self.branches_focus
+            || self.picker.is_some()
+            || self.repo_list_open
     }
 
     fn takes_text(&self) -> bool {
-        self.typing || self.graph_typing || self.message_focus || self.picker.is_some()
+        self.typing || self.graph_typing || self.message_focus || self.picker.is_some() || self.prompt.is_some()
     }
 
     fn slash_filters(&self) -> bool {

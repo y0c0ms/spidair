@@ -178,3 +178,68 @@ fn a_saved_layout_on_the_git_tab_reads_it_at_startup_without_a_key() {
         "the saved Git tab shows its branch at startup:\n{last}"
     );
 }
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), Instant::now());
+}
+
+/// Ticks on real time until `done` holds for the drawn screen.
+fn tick_until(app: &mut App, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick_side(Instant::now());
+        let shown = screen(app, 120, 40);
+        if done(&shown) || Instant::now() >= deadline {
+            return shown;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn esc_closes_the_repository_list_the_branch_overlay_and_the_picker() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    clean_repo(repo.path());
+    let mut app = App::new(Theme::default()).with_session_cwd(repo.path().to_path_buf());
+    show_git_until(&mut app, "STAGED (0)");
+    for (open, shows) in [
+        ('R', "no repository below here"),
+        ('b', "STASHES"),
+        ('B', "+ new branch"),
+    ] {
+        press(&mut app, KeyCode::Char(open));
+        let shown = tick_until(&mut app, |shown| shown.contains(shows));
+        assert!(shown.contains(shows), "{open} opens it:\n{shown}");
+        press(&mut app, KeyCode::Esc);
+        let shown = tick_until(&mut app, |shown| shown.contains("STAGED (0)"));
+        assert!(shown.contains("STAGED (0)"), "esc closes what {open} opened:\n{shown}");
+        assert!(app.side.focused(), "and the tab keeps the keys");
+    }
+}
+
+#[test]
+fn a_paste_goes_to_the_commit_box_the_filter_and_the_branch_name_and_not_to_the_prompt() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    clean_repo(repo.path());
+    let mut app = App::new(Theme::default()).with_session_cwd(repo.path().to_path_buf());
+    // The branch line, not the header: the header is drawn before the status is read, and `c` needs it.
+    show_git_until(&mut app, "· main");
+    let paste = |app: &mut App, open: &[KeyCode], text: &str| {
+        for &code in open {
+            press(app, code);
+        }
+        app.handle_terminal(Event::Paste(text.to_owned()), Instant::now());
+        let shown = screen(app, 120, 40);
+        assert!(shown.contains(text), "{text:?} is in its field:\n{shown}");
+        assert_eq!(app.editor.text(), "", "and not in the prompt");
+        press(app, KeyCode::Esc);
+    };
+    paste(&mut app, &[KeyCode::Char('c')], "pasted-message");
+    paste(&mut app, &[KeyCode::Char('/')], "pasted-filter");
+    paste(&mut app, &[KeyCode::Char('B'), KeyCode::Enter], "pasted-name");
+    // The panel gave the keys back with the commit box still chosen: the paste is the prompt's.
+    press(&mut app, KeyCode::Char('c'));
+    app.side.set_focused(false);
+    app.handle_terminal(Event::Paste("for-the-agent".to_owned()), Instant::now());
+    assert_eq!(app.editor.text(), "for-the-agent");
+}

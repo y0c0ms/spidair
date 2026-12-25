@@ -103,7 +103,7 @@ impl GitView {
             return false;
         };
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         // `git init` runs in the folder the empty state names; every other write in the repository the status read.
         let repo = match act {
@@ -114,6 +114,22 @@ impl GitView {
             self.error = Some("nothing is read yet: no repository to write to".to_owned());
             return true;
         };
+        self.start_in(repo, act)
+    }
+
+    /// Says which write is in the way, so a key or a confirmed question is not dropped without a word.
+    pub(super) fn say_busy(&mut self) -> bool {
+        if let Some(running) = &self.running {
+            self.warning = Some(format!(
+                "git {} is still running: try again when it is done",
+                running.name()
+            ));
+        }
+        true
+    }
+
+    /// Starts `act` in `repo`. Only for a caller that knows no write runs.
+    pub(super) fn start_in(&mut self, repo: std::path::PathBuf, act: act::Act) -> bool {
         self.error = None;
         self.warning = None;
         self.commit = None;
@@ -157,8 +173,7 @@ impl GitView {
         let remote = self
             .branches
             .as_ref()
-            .and_then(branches::Branches::first_remote)
-            .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+            .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&status.branch));
         let target = BoxTarget {
             from: status.branch.clone(),
             to: status
@@ -246,6 +261,7 @@ impl GitView {
 
     /// `R`: the list of repositories below the active folder, with the cursor on its first row.
     pub(super) fn open_repo_list(&mut self) -> bool {
+        self.leave_panes();
         self.repo_list_open = true;
         self.rescan = true;
         self.cursor = 0;
@@ -421,6 +437,10 @@ impl GitView {
             },
             _ => return true,
         };
+        // The question stays up: its answer cannot run yet.
+        if self.running.is_some() {
+            return self.say_busy();
+        }
         let Some(mut confirm) = self.confirm.take() else {
             return true;
         };
@@ -482,7 +502,7 @@ impl GitView {
     /// The commit message's write, started as the one write in flight; a commit needs a message (or an amend).
     pub(super) fn submit_commit(&mut self) -> bool {
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let message = self.message.message().trim().to_owned();
         let (amend, signoff) = self.message.options();
@@ -504,7 +524,7 @@ impl GitView {
     /// The push or pull box's verb, started as the one write in flight.
     pub(super) fn submit_transfer(&mut self) -> bool {
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let Some(boxed) = &self.boxed else {
             return false;

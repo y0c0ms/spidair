@@ -54,6 +54,8 @@ mod disk_tests;
 mod find;
 mod jobs;
 mod marks;
+#[cfg(test)]
+mod marks_write_tests;
 mod pane;
 #[cfg(test)]
 mod tests;

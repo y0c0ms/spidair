@@ -316,7 +316,8 @@ impl App {
             self.paste_clipboard(now);
             return None;
         }
-        if self.side_modal() && self.side.paste(text) {
+        self.replay_slash(now);
+        if (self.side_modal() || self.side.takes_text()) && self.side.paste(text) {
             return None;
         }
         if self.overlay_open() {

@@ -118,6 +118,8 @@ fn branch(name: &str, current: bool, ahead: u32) -> Branch {
         current,
         ahead,
         behind: 0,
+        push_remote: None,
+        tracks: false,
     }
 }
 
@@ -297,6 +299,8 @@ fn branches_parse_ahead_behind_and_the_collapsed_origin_group() {
                 current: true,
                 ahead: 2,
                 behind: 1,
+                push_remote: None,
+                tracks: false,
             },
             branch("feat/edit-view", false, 0),
             branch("fix/keys", false, 0),
@@ -453,6 +457,7 @@ fn a_failing_write_keeps_the_state_and_the_box_open() {
     assert!(!boxed.is_working());
     let shown = screen(&draw_box(&mut view, 100, 30));
     assert!(shown.contains("git push"), "the box keeps the message: {shown}");
+    assert!(shown.contains("enter push · esc cancel"), "and its keys: {shown}");
     assert_eq!(entries(&view, Group::Staged), staged, "the state is unchanged");
     // esc closes the box; the red row stays until the next action.
     assert!(view.on_key(key(KeyCode::Esc)));
@@ -987,10 +992,17 @@ fn x_on_a_changed_file_asks_in_a_box_and_n_keeps_the_file() {
 #[test]
 fn x_on_a_staged_file_asks_nothing() {
     let mut view = sample_view();
-    view.select(Row::File {
+    view.status
+        .as_mut()
+        .expect("a status")
+        .staged
+        .push(entry('M', "a.rs", Some(1), Some(0)));
+    let staged = Row::File {
         group: Group::Staged,
         index: 0,
-    });
+    };
+    view.select(staged);
+    assert_eq!(view.current(), Some(staged));
     assert!(!view.on_key(ch('x')));
     assert!(view.confirm.is_none());
 }
@@ -1014,7 +1026,9 @@ fn home_and_end_move_to_the_first_and_last_row_the_cursor_may_stand_on() {
 #[test]
 fn g_is_reserved_for_the_graph_and_no_longer_switches_branches() {
     let mut view = sample_view();
+    view.focus_tree();
     view.select(Row::Branch(1));
+    assert_eq!(view.current(), Some(Row::Branch(1)));
     assert!(view.on_key(ch('g')), "g is consumed until the graph lands");
     assert!(view.take_request().is_none());
     assert!(view.running.is_none(), "no switch started");

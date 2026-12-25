@@ -149,7 +149,7 @@ impl EditView {
             return;
         };
         let patch = if matches!(write, Write::StageHunk | Write::DiscardHunk) {
-            let Some(patch) = marks.patch(self.change) else {
+            let Some(patch) = marks.patch(self.change).zip(marks.span(self.change)) else {
                 self.notice = Some(("no unstaged change to act on".to_owned(), Level::Info));
                 return;
             };
@@ -171,7 +171,8 @@ impl EditView {
             .spawn(move || {
                 // The patch names lines by number: a file written since the marks were read would be changed elsewhere.
                 let result = if stamp_of(&file) == read_under {
-                    run_write(&repo, &rel, write, patch.as_deref())
+                    let patch = patch.as_ref().map(|(patch, span)| (patch.as_slice(), *span));
+                    run_write(&repo, &rel, write, patch)
                 } else {
                     Err("the file changed: check the change and try again".to_owned())
                 };
@@ -329,10 +330,15 @@ impl EditView {
 }
 
 /// One write of the marked view, on the job thread: a hunk into the index or out of the worktree, or the file itself.
-pub(super) fn run_write(repo: &Path, rel: &str, write: Write, patch: Option<&str>) -> Result<String, String> {
+pub(super) fn run_write(
+    repo: &Path,
+    rel: &str,
+    write: Write,
+    patch: Option<(&[u8], act::Span)>,
+) -> Result<String, String> {
     match (write, patch) {
-        (Write::StageHunk, Some(patch)) => act::apply_hunk(repo, patch, true),
-        (Write::DiscardHunk, Some(patch)) => act::apply_hunk(repo, patch, false),
+        (Write::StageHunk, Some((patch, _))) => act::stage_hunk(repo, patch),
+        (Write::DiscardHunk, Some((patch, span))) => act::discard_hunk(repo, rel, patch, span),
         (Write::StageFile, _) => act::run(repo, &act::Act::Stage(vec![rel.to_owned()])),
         (Write::DeleteFile, _) => {
             let abs = repo.join(rel);

@@ -98,7 +98,7 @@ fn diff_text(file: &Path, rev: &str) -> Result<String, String> {
     let file = fs::canonicalize(file).map_err(|err| err.to_string())?;
     let file = PathBuf::from(strip_verbatim(&file.to_string_lossy()));
     let dir = file.parent().unwrap_or(Path::new("."));
-    let top = status::toplevel(dir).ok_or_else(|| "not in a git repository".to_owned())?;
+    let top = status::toplevel(dir)?.ok_or_else(|| "not in a git repository".to_owned())?;
     let rel = file
         .strip_prefix(&top)
         .map_err(|_| "outside the repository".to_owned())?

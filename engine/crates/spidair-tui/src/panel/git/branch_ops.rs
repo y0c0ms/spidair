@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Position;
 
 use super::menu::{Item, Menu};
-use super::{Choice, Confirm, GitView, Row, act, branches};
+use super::{Choice, Confirm, GitView, Row, act};
 use crate::panel::side::ViewRequest;
 
 /// The picker on the header's branch name: the text the filter row holds (`/` is not needed; typing filters).
@@ -48,7 +48,7 @@ pub(super) enum Action {
     Merge(String),
     /// Rebase the current branch onto the branch (confirmed).
     Rebase(String),
-    /// Push the branch to the first remote, with its upstream (confirmed: it writes to the remote).
+    /// Push the branch to its remote (confirmed: it writes to the remote).
     Push(String),
     /// Rename the branch: the name prompt opens with the old name.
     Rename(String),
@@ -199,10 +199,20 @@ impl GitView {
                 let remote = self
                     .branches
                     .as_ref()
-                    .and_then(branches::Branches::first_remote)
-                    .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+                    .map_or_else(|| "origin".to_owned(), |all| all.push_remote(&name));
+                let set_upstream = !self
+                    .branches
+                    .as_ref()
+                    .is_some_and(|all| all.local.iter().any(|local| local.name == name && local.tracks));
                 let question = format!("push {name} to {remote}");
-                self.ask(question, act::Act::PushBranch { remote, branch: name })
+                self.ask(
+                    question,
+                    act::Act::PushBranch {
+                        remote,
+                        branch: name,
+                        set_upstream,
+                    },
+                )
             }
             Action::Rename(name) => {
                 self.prompt = Some(Prompt {
@@ -375,7 +385,7 @@ impl GitView {
     }
 
     /// Puts the cursor on the first branch of the picker, or on the new-branch row when no branch matches.
-    fn first_pick(&mut self) {
+    pub(super) fn first_pick(&mut self) {
         self.cursor = self
             .rows()
             .iter()
@@ -419,7 +429,7 @@ impl GitView {
             return true;
         }
         if self.running.is_some() {
-            return true;
+            return self.say_busy();
         }
         let write = match prompt.naming {
             Naming::New => act::Act::CreateBranch(name),
