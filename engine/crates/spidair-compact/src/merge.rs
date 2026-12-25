@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::estimate_tokens;
-use crate::extract::{BRIEF_TOKENS, Sections};
-use crate::{SUMMARY_MAX_TOKENS, normalize::clip};
+use crate::extract::{BRIEF_TOKENS, Sections, settle};
+use crate::{ASK_RECEIPT, SUMMARY_MAX_TOKENS, normalize::clip};
 
 const INSTRUCTION_TOKENS: usize = 3000;
 const PINNED_TOKENS: usize = 1000;
@@ -28,6 +28,8 @@ const MOVED: &str = "(moved to [Standing Instructions])";
 const RECALL_NOTE: &str = "Before re-reading files or re-running lookups, call the `recall` tool (a query, or `expand: [N]` \
                            for a `#N` ref) to get the details; do not redo completed work.";
 const SEPARATOR: &str = "---";
+/// The section that keeps what other summaries wrote, line by line.
+const EARLIER: &str = "Earlier Summary";
 
 /// A `[Title Case]` line.
 fn is_bracket(line: &str) -> bool {
@@ -283,7 +285,9 @@ pub(crate) fn parse(text: &str) -> Sections {
     let mut heading = String::new();
     let mut body: Vec<String> = Vec::new();
     for line in head {
-        fenced ^= line.trim_start().starts_with("```");
+        // Inside an item (its lines are indented) a fence is text: the item may have been cut before the other one.
+        let item = line.starts_with("  ") && is_bracket(&heading) && title(&heading) != EARLIER;
+        fenced ^= !item && line.trim_start().starts_with("```");
         if !fenced && (is_bracket(line) || is_markdown(line)) {
             absorb(&mut s, &heading, std::mem::take(&mut body));
             line.clone_into(&mut heading);
@@ -325,6 +329,8 @@ fn absorb(s: &mut Sections, heading: &str, lines: Vec<String>) {
             for item in items(&lines) {
                 match item.strip_prefix(PIN) {
                     Some(rule) => s.pinned.push(rule.to_owned()),
+                    // Older summaries kept the receipt of a question as its answer.
+                    None if item.starts_with(ASK_START) && item.contains(&format!(") A: {ASK_RECEIPT}")) => {}
                     None => s.instructions.push(Entry::of(&item).render()),
                 }
             }
@@ -341,7 +347,7 @@ fn absorb(s: &mut Sections, heading: &str, lines: Vec<String>) {
                 s.user.reverse(); // pi-vcc lists them oldest first
             }
         }
-        (true, "Earlier Summary") => {
+        (true, EARLIER) => {
             let kept: Vec<String> = lines.into_iter().filter(|l| !l.trim().is_empty()).collect();
             if !kept.is_empty() {
                 s.earlier.push((String::new(), kept));
@@ -464,7 +470,8 @@ pub(crate) fn summary(prev: Sections, fresh: Sections) -> String {
 }
 
 /// Previous and fresh sections combined (fresh first where a section is newest first).
-fn merge(prev: Sections, fresh: Sections) -> Sections {
+fn merge(mut prev: Sections, fresh: Sections) -> Sections {
+    settle(&mut prev.commands, &fresh.ended);
     let newest_first = |f: Vec<String>, p: Vec<String>| dedupe([f, p].concat(), key);
     let oldest_first = |p: Vec<String>, f: Vec<String>, k: fn(&str) -> String| {
         let mut all = dedupe([p, f].concat().into_iter().rev().collect(), k);
@@ -483,6 +490,7 @@ fn merge(prev: Sections, fresh: Sections) -> Sections {
         decisions: newest_first(fresh.decisions, prev.decisions),
         working: dedupe([fresh.working, prev.working].concat(), card_path),
         commands: oldest_first(prev.commands, fresh.commands, command_key),
+        ended: Vec::new(),
         commits: oldest_first(prev.commits, fresh.commits, key),
         user: newest_first(fresh.user, prev.user),
         earlier: [prev.earlier, fresh.earlier].concat(),
@@ -500,6 +508,7 @@ fn cap(s: Sections, b: Budgets) -> Sections {
         decisions: head_within(s.decisions, DECISION_TOKENS),
         working: s.working.into_iter().take(WORKING_CARDS).collect(),
         commands: skip(s.commands, COMMANDS),
+        ended: Vec::new(),
         commits: skip(s.commits, COMMITS),
         user: head_within(s.user, b.user),
         earlier: trim_earlier(s.earlier, b.earlier),
@@ -600,6 +609,7 @@ mod tests {
             decisions: vec!["chose b (#3)\n- why".into()],
             working: vec!["src/a b.rs RW 3L".into()],
             commands: vec!["ls -> exit 0: x (#1)".into()],
+            ended: Vec::new(),
             commits: vec!["abc1234: c".into()],
             user: vec!["hi (#0)".into()],
             earlier: vec![(String::new(), lines("loose")), ("## Goal".into(), lines("- g\n---"))],
@@ -612,6 +622,40 @@ mod tests {
         assert_eq!(summary(parse(&text), Sections::default()), text);
         assert_eq!(card_path("src/a b.rs RW 3L"), "src/a b.rs");
         assert_eq!(summary(Sections::default(), Sections::default()), "");
+    }
+
+    /// An item is cut at a number of characters, so the fence that closes its code can be gone.
+    #[test]
+    fn a_fence_that_an_item_lost_hides_no_section() {
+        let s = Sections {
+            instructions: vec!["always run\n```sh\ncargo test (#4)".into()],
+            decisions: vec!["chose b (#3)".into()],
+            user: vec!["look\n```\nfn a() (#9)".into(), "hi (#0)".into()],
+            earlier: vec![("## Goal".into(), lines("```\n# no heading\n  ```\nport it"))],
+            ..Default::default()
+        };
+        let text = summary(Sections::default(), s.clone());
+        assert_eq!(parse(&text), s);
+        // A fence at the start of a line is one, also under a heading of ours, and an indented one of another summary, too.
+        let foreign = parse("[Todo]\n- a\n```\n[Decisions]\n```\n[Commits]\n- c");
+        assert_eq!((foreign.decisions.len(), foreign.commits), (0, vec!["c".to_owned()]));
+        let list = parse("## Steps\n- one\n  ```\n# a comment\n  ```\n## Next\n- ship");
+        assert_eq!(list.earlier.len(), 2);
+    }
+
+    #[test]
+    fn an_older_summary_loses_the_receipts_it_kept_as_answers() {
+        let text = format!(
+            "[Standing Instructions]\n- (Q: Push now?) A: {ASK_RECEIPT} without waiting for an answer. (#7)\n- (Q: Tag?) A: Yes (#8)\n\
+             - {ASK_RECEIPT}: never say so (#9)"
+        );
+        assert_eq!(
+            parse(&text).instructions,
+            [
+                "(Q: Tag?) A: Yes (#8)".to_owned(),
+                format!("{ASK_RECEIPT}: never say so (#9)")
+            ]
+        );
     }
 
     #[test]

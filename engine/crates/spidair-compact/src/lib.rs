@@ -39,6 +39,9 @@ pub struct CompactInput<'a> {
     pub todo: Option<&'a str>,
 }
 
+/// How the `ask` tool's receipt begins: the question is recorded, nobody has answered it.
+pub const ASK_RECEIPT: &str = "Question recorded; the run continues";
+
 /// Target size of a summary in tokens (hard cap).
 pub const SUMMARY_MAX_TOKENS: usize = 8000;
 

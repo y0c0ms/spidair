@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use spidair_compact::ASK_RECEIPT;
 use spidair_session::{ANSWER_TOOL, ASK_TOOL, PROGRESS_TOOL};
 use spidair_types::{BoxFuture, Result, Tool, ToolContext, ToolDef, ToolOutcome, ToolOutput};
 
@@ -140,9 +141,9 @@ fn ask_output(args: &Value) -> ToolOutput {
     }
     match text("default") {
         Some(default) => ToolOutput::text(format!(
-            "Question recorded; the run continues. If the operator does not answer by the end of this run, \"{default}\" is taken."
+            "{ASK_RECEIPT}. If the operator does not answer by the end of this run, \"{default}\" is taken."
         )),
-        None => ToolOutput::text("Question recorded; the run continues without waiting for an answer."),
+        None => ToolOutput::text(format!("{ASK_RECEIPT} without waiting for an answer.")),
     }
 }
 

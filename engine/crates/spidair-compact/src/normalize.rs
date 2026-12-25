@@ -3,6 +3,8 @@
 //! Tool arguments become a typed [`Args`] with a fallback: unknown tools and malformed arguments become
 //! [`Args::Other`], a non-string bash `command` becomes its JSON text. Nothing here panics on any JSON value.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use spidair_types::{
     BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, ContentBlock, Message, StopReason, UserContent, blocks_text,
@@ -58,6 +60,12 @@ pub(crate) enum Item<'a> {
         exit: Option<i64>,
         details: Option<&'a Value>,
     },
+    /// A background job has ended. Its message has no `#N`; the call that started it has.
+    JobEnd {
+        job: String,
+        text: String,
+        code: i64,
+    },
 }
 
 const PATH_KEYS: [&str; 4] = ["path", "file_path", "filePath", "file"];
@@ -89,10 +97,18 @@ pub(crate) fn str_of<'v>(v: &'v Value, keys: &[&str]) -> Option<&'v str> {
 
 /// The session entries as items, in order. Thinking, images, summaries and injected noise are dropped, and so is
 /// every entry outside the `#N` ref space (a custom message, a branch summary): a summary cites refs, and those
-/// entries have none.
+/// entries have none. Only the end of a background job is taken from there: it belongs to a call that has one.
 pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
     let mut out = Vec::new();
+    let mut shells: HashSet<&str> = HashSet::new();
     for s in sources {
+        if let Message::Custom(m) = s.message
+            && m.custom_type == JOB_RESULT
+            && let (UserContent::Blocks(blocks), Some(details)) = (&m.content, &m.details)
+        {
+            let failed = details.get("isError") == Some(&Value::Bool(true));
+            out.extend(job_end(blocks, details, failed));
+        }
         let Some(n) = s.n else { continue };
         match s.message {
             Message::User(m) => out.extend(clean_user(&m.content.text()).map(|text| Item::User { n, text })),
@@ -103,6 +119,7 @@ pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
                 }
                 for c in m.content.iter().filter_map(ContentBlock::as_tool_call) {
                     let args = parse_args(&c.name, &c.arguments);
+                    shells.extend(matches!(args, Args::Bash { .. }).then_some(c.id.as_str()));
                     out.push(Item::Call {
                         n,
                         id: c.id.clone(),
@@ -116,7 +133,14 @@ pub(crate) fn items<'a>(sources: &[Source<'a>]) -> Vec<Item<'a>> {
                 let details = m.details.as_ref();
                 let exit = details
                     .and_then(|d| d.get("exitCode")?.as_i64())
-                    .or_else(|| exit_in(&text));
+                    .or_else(|| exit_in(&text).filter(|_| shells.contains(m.tool_call_id.as_str())));
+                // The `job` tool hands the result over in place of the message.
+                if let Some(details) = details
+                    && let Some(status) = str_of(details, &["status"])
+                    && status != "running"
+                {
+                    out.extend(job_end(&m.content, details, m.is_error || status == "cancelled"));
+                }
                 let id = m.tool_call_id.clone();
                 out.push(Item::Result {
                     n,
@@ -160,17 +184,33 @@ pub(crate) fn is_exit_status(line: &str) -> bool {
     line.starts_with("exit ") && line.ends_with("(last command)")
 }
 
-/// The exit code a bash result names: its last line `exit N (last command)`, or the older "Command exited with code N".
+/// The `custom` type of the message that hands over the result of a background job (`spidair-agent`, `jobs.rs`).
+const JOB_RESULT: &str = "job_result";
+/// How many lines at the end of a result can be the harness's own words about it.
+const STATUS_LINES: usize = 3;
+
+/// The end of the job that `details` name. The first block says how it ended, the others are its output.
+fn job_end<'a>(blocks: &[ContentBlock], details: &Value, failed: bool) -> Option<Item<'a>> {
+    let text = blocks_text(blocks.get(1..)?);
+    Some(Item::JobEnd {
+        job: str_of(details, &["jobId"])?.to_owned(),
+        code: exit_in(&text).unwrap_or(i64::from(failed)),
+        text,
+    })
+}
+
+/// The exit code a shell's result names in its last lines: `exit N (last command)`, or the older "Command exited with code
+/// N". Further up it is what the command printed.
 fn exit_in(text: &str) -> Option<i64> {
-    if let Some(line) = text.lines().rev().find(|l| is_exit_status(l)) {
-        return line.trim()["exit ".len()..].split(' ').next()?.parse().ok();
-    }
-    let at = text.rfind("exited with code ")? + "exited with code ".len();
-    let digits: String = text[at..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    digits.parse().ok()
+    let lines = text.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    lines.take(STATUS_LINES).find_map(|line| {
+        let code = if is_exit_status(line) {
+            line.strip_prefix("exit ")
+        } else {
+            line.strip_prefix("Command exited with code ")
+        };
+        code?.split(' ').next()?.parse().ok()
+    })
 }
 
 /// User text without injected wrappers and with skill blocks collapsed; `None` when nothing real is left.
@@ -467,6 +507,20 @@ mod tests {
         assert_eq!(exit_in("x\nexit 130 (last command)\n"), Some(130));
         assert_eq!(exit_in("x\nCommand exited with code -3"), Some(-3));
         assert_eq!(exit_in("fine"), None);
+        assert_eq!(
+            exit_in("exit 1 (last command)\n\n[Some lines truncated]\nWall time: 3 s\n"),
+            Some(1)
+        );
+        assert_eq!(
+            exit_in("exit 1 (last command)\na\nb\nc"),
+            None,
+            "further up it is output"
+        );
+        assert_eq!(
+            exit_in("make: the job exited with code 2"),
+            None,
+            "a sentence of the program"
+        );
     }
 
     #[test]
