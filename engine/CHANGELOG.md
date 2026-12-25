@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
 - side panel: on a terminal under 80 columns a file or run opened from a side tab is shown; it opened behind the panel with the keys, so `x` and `y` could discard a change nobody saw (engine/narrow-shows-the-file)
 - docs: the review numbers count only what a test or a run has shown, and `spec-refs.py --fix` no longer deletes the requirements of a file that was split (engine/coverage-honest)
 - voice: no `pactl`, `parec` or `paplay` stays behind when the voice helper is killed or crashes; before, `pactl subscribe` processes ran for hours, and the helper's tests loaded an echo canceller on the machine's real sound server (engine/fix-pactl-orphan-spidair)
