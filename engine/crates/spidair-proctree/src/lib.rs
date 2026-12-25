@@ -213,27 +213,31 @@ pub fn kill(pids: &[u32]) {
 #[cfg(unix)]
 pub fn kill_session(shell: u32, reaped: bool) {
     use nix::sys::signal::{Signal, kill as send, killpg};
-    use nix::unistd::{Pid, getpgid};
-    let Some(leader) = i32::try_from(shell).ok().filter(|pid| *pid > 1) else {
+    use nix::unistd::{Pid, getpgid, getpgrp};
+    // Never for pid 0 or 1: the tree of 1 is every process.
+    let Some(leader) = i32::try_from(shell).ok().filter(|_| !matches!(shell, 0 | 1)) else {
         return;
     };
-    let leader = Pid::from_raw(leader);
     // A reaped shell has given its process id back: a process that has it now is somebody else's.
-    if reaped && send(leader, None).is_ok() {
+    if reaped && send(Pid::from_raw(leader), None).is_ok() {
         return;
     }
     // Read before the first kill: a process whose parent is gone is no longer found under the shell.
     let mut found = tree_pids(shell);
-    found.extend(session_pids(shell));
-    let mut groups: Vec<Pid> = found
+    found.extend(session_pids(leader));
+    let mut groups: std::collections::BTreeSet<i32> = found
         .into_iter()
         .filter_map(|pid| getpgid(Some(Pid::from_raw(i32::try_from(pid).ok()?))).ok())
+        .map(Pid::as_raw)
         .collect();
-    groups.push(leader);
-    groups.sort_unstable_by_key(|group| group.as_raw());
-    groups.dedup();
-    for group in groups.into_iter().filter(|group| group.as_raw() > 1) {
-        let _ = killpg(group, Signal::SIGKILL);
+    groups.insert(leader);
+    // Never signalled: the caller's own group (by number and as group 0), and group 1, since `killpg(1)` is `kill(-1)`,
+    // every process of the user.
+    groups.remove(&getpgrp().as_raw());
+    groups.remove(&0);
+    groups.remove(&1);
+    for group in groups {
+        let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
     }
 }
 
@@ -243,23 +247,23 @@ pub fn kill_session(_shell: u32, _reaped: bool) {}
 
 /// The processes of session `leader`.
 #[cfg(target_os = "linux")]
-fn session_pids(leader: u32) -> Vec<u32> {
+fn session_pids(leader: i32) -> Vec<u32> {
     use nix::unistd::{Pid, getsid};
-    parent_links()
-        .into_iter()
-        .map(|(pid, _)| pid)
-        .filter(|pid| {
-            i32::try_from(*pid)
-                .ok()
-                .and_then(|pid| getsid(Some(Pid::from_raw(pid))).ok())
-                .is_some_and(|session| u32::try_from(session.as_raw()) == Ok(leader))
-        })
-        .collect()
+    // Sorted by session and then the leader's taken, with no test of "is it the leader's" that could be turned around: a
+    // list of every other session's processes here would kill everything the user runs.
+    let mut sessions = std::collections::HashMap::<i32, Vec<u32>>::new();
+    for (pid, _) in parent_links() {
+        let asked = i32::try_from(pid).ok().map(Pid::from_raw);
+        if let Some(session) = asked.and_then(|pid| getsid(Some(pid)).ok()) {
+            sessions.entry(session.as_raw()).or_default().push(pid);
+        }
+    }
+    sessions.remove(&leader).unwrap_or_default()
 }
 
 /// Other Unix: the session of a process is not listed; the process tree alone is used.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn session_pids(_leader: u32) -> Vec<u32> {
+fn session_pids(_leader: i32) -> Vec<u32> {
     Vec::new()
 }
 
@@ -384,6 +388,12 @@ mod tests {
                 .expect("a pid")
         };
         let jobs = [id(), id()];
+        // The second job says its id before its parent, the subshell, has exited: until then the tree still finds it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tree_pids(child.id()).contains(&jobs[1]) {
+            assert!(std::time::Instant::now() < deadline, "the subshell never exited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         kill_session(child.id(), false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while jobs.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
@@ -393,6 +403,19 @@ mod tests {
         kill(&left);
         let _ = child.wait();
         assert!(left.is_empty(), "jobs left after the kill: {left:?}");
+    }
+
+    /// A process in the caller's own group is no shell of its own: the group, and so the caller, is not signalled. (A fault
+    /// here ends this test's process.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_session_never_signals_the_callers_own_group() {
+        let mut child = std::process::Command::new("sleep").arg("300").spawn().expect("sleep");
+        kill_session(child.id(), false);
+        let runs = matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(runs, "the process of the caller's group was killed");
     }
 
     /// A process that has the id of a reaped shell is not the shell: it is left alone.

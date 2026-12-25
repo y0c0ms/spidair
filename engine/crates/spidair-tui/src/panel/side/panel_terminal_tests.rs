@@ -6,9 +6,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(unix)]
+use ratatui::buffer::Buffer;
+#[cfg(unix)]
+use ratatui::layout::Rect;
+#[cfg(unix)]
+use ratatui::style::Modifier;
 use tempfile::TempDir;
 
 use super::PanelTerminal;
+#[cfg(unix)]
+use crate::theme::Theme;
 
 /// How long a test waits for the shell to print what it was asked for.
 const WAIT: Duration = Duration::from_secs(10);
@@ -291,6 +299,39 @@ fn the_scrollback_holds_its_place_while_the_shell_prints() {
     feed(&term, 50);
     term.scroll_by(1);
     assert_eq!(term.scrolled_back(), 56, "one line further back than the view was");
+}
+
+/// The cursor is the reversed cell: only in a focused shell, at the live screen, and not one the program hid.
+#[cfg(unix)]
+#[test]
+fn the_cursor_is_drawn_in_a_focused_shell_at_its_live_screen() {
+    let dir = TempDir::new().expect("temp dir");
+    // `cat` prints nothing of its own: the test alone feeds the screen.
+    let mut term = PanelTerminal::new("cat".to_owned(), dir.path().to_path_buf());
+    let area = Rect::new(0, 0, 20, 6);
+    term.fit(4, 20);
+    term.start();
+    let feed = |term: &PanelTerminal, bytes: &str| {
+        let live = term.live.as_ref().expect("a shell");
+        super::lock(&live.parser).process(bytes.as_bytes());
+    };
+    let reversed = |term: &mut PanelTerminal, focused: bool| {
+        let mut buf = Buffer::empty(area);
+        term.draw(area, &mut buf, &Theme::default(), focused);
+        // Inside the two rules.
+        (1..5)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|at| buf[*at].modifier.contains(Modifier::REVERSED))
+            .collect::<Vec<_>>()
+    };
+    feed(&term, "1\r\n2\r\n3\r\n4\r\n5\r\nab");
+    assert_eq!(reversed(&mut term, true), [(2, 4)]);
+    assert_eq!(reversed(&mut term, false), []);
+    term.scroll_by(1);
+    assert_eq!(reversed(&mut term, true), []);
+    term.scroll_by(-1);
+    feed(&term, "\x1b[?25l");
+    assert_eq!(reversed(&mut term, true), []);
 }
 
 #[cfg(unix)]
