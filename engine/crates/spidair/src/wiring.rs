@@ -11,7 +11,6 @@ use spidair_agent::{Agent, AgentConfig, HookChain, LifecycleHook, ToolHook};
 use spidair_approve::AskBridge;
 use spidair_budget::{BudgetHook, Commitments, Limits, Meter, Notifier};
 use spidair_config::Env;
-use spidair_guard::Redactor;
 use spidair_hooks::{HooksConfig, ShellHooks};
 use spidair_plan::{Approval, PLAN_PROMPT_SECTION, PlanApproval, PlanGate, PlanMode, ProposePlan};
 use spidair_provider::BustNotifier;
@@ -377,6 +376,7 @@ impl Wiring {
             .unwrap_or_else(|| Arc::clone(&headless) as Arc<dyn PlanApproval>);
         // The verify hook reads its entries and env here, once per run (see `VerifyInputs`).
         let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
+        let command_for_redact = Arc::clone(&parts.command);
         let verify = Arc::new(Verify::new(VerifyInputs {
             headless: parts.verify.headless,
             has_ui: parts.verify.has_ui,
@@ -385,7 +385,7 @@ impl Wiring {
             env_ladder: std::env::var("SPIDAIR_EFFORT_LADDER").ok(),
             cwd: parts.cwd,
             home,
-            redactor: Redactor::from_env(),
+            redact: Arc::new(move |text: &str| command_for_redact.redact(text)),
             log: parts
                 .verify
                 .session
@@ -651,6 +651,40 @@ mod tests {
         ) -> tokio::sync::mpsc::Receiver<spidair_types::AssistantEvent> {
             tokio::sync::mpsc::channel(1).1
         }
+    }
+
+    #[test]
+    fn the_verify_redaction_reads_the_current_folders_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let parts = |cwd: &Path| Parts {
+            screen: None,
+            hooks: HooksConfig::default(),
+            cwd: cwd.to_path_buf(),
+            session_id: "s".into(),
+            plan_on: false,
+            guard: spidair::guard::guard_hook(cwd),
+            command: spidair::guard::guard_hook(cwd),
+            role_gate: None,
+            plan_approver: None,
+            link: no_budget(),
+            price: None,
+            verify: no_verify(),
+        };
+        let wiring = Wiring::new(parts(dir.path()));
+        std::fs::write(dir.path().join(".env"), "DB_PASSWORD=plainwordsecret\n").unwrap();
+        let redacted = wiring.verify.redact("settings: plainwordsecret");
+        assert!(!redacted.contains("plainwordsecret"), "{redacted}");
+        assert!(
+            redacted.starts_with("settings: "),
+            "the rest of the output stays: {redacted}"
+        );
+        let guard = spidair::guard::guard_hook(dir.path()).redact("settings: plainwordsecret");
+        assert!(guard.starts_with("settings: "), "{guard}");
+        wiring.set_cwd(other.path());
+        std::fs::write(other.path().join(".env"), "DB_PASSWORD=otherplainsecret\n").unwrap();
+        let redacted = wiring.verify.redact("settings: otherplainsecret");
+        assert!(!redacted.contains("otherplainsecret"), "{redacted}");
     }
 
     #[test]

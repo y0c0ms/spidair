@@ -42,6 +42,8 @@ pub(crate) struct Page {
     pub mime: String,
     /// Bytes read from the response body; for a GitHub API page, the length of the rendered text instead.
     pub bytes: usize,
+    /// The body was larger than the read limit and was cut.
+    pub cut: bool,
 }
 
 /// Fetches `url` (http or https only, redirects followed) and returns it in `mode`. `client` must be built by
@@ -76,14 +78,19 @@ pub(crate) async fn fetch_page(
     }
     let mut resp = resp.error_for_status().map_err(|e| http_error(&e))?;
     let final_url = resp.url().to_string();
-    let mime = resp
+    let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
+        .unwrap_or_default()
+        .to_owned();
+    let mime = content_type
+        .split(';')
+        .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    let charset = header_charset(&content_type);
     let limit = if pdf::may_be_pdf(&mime) { MAX_PDF_BODY } else { MAX_BODY };
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| http_error(&e))? {
@@ -93,18 +100,77 @@ pub(crate) async fn fetch_page(
         }
     }
     // Stopped at the limit: the body was cut (a PDF over the limit is then refused by `page_of_body`).
-    let capped = body.len() >= limit;
+    let mut capped = body.len() >= limit;
     body.truncate(limit);
     let bytes = body.len();
-    let mut page = page_of_body(&mime, body, capped, mode, final_url).await?;
+    if !pdf::is_pdf(&mime, &body) {
+        capped |= bytes > MAX_BODY;
+    }
+    let mut page = page_of_body(&mime, charset.as_deref(), body, capped, mode, final_url).await?;
     page.mime = mime;
     page.bytes = bytes;
+    page.cut = capped;
     Ok(page)
+}
+
+/// The `charset` parameter of a Content-Type header, when one is given.
+fn header_charset(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("charset").then(|| {
+            value
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_ascii_lowercase()
+        })
+    })
+}
+
+/// A charset named in a `<meta>` tag of the first 1024 bytes of an HTML document.
+fn meta_charset(bytes: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    let mut rest = head.as_str();
+    while let Some(at) = rest.find("charset") {
+        rest = &rest[at + "charset".len()..];
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest = rest.trim_start().trim_start_matches(['"', '\'']);
+        let label: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        if !label.is_empty() {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Decodes a body: a byte order mark first, then the header charset, then a `<meta>` charset of HTML, then UTF-8.
+fn decode_body(bytes: &[u8], charset: Option<&str>, mime: &str) -> String {
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _) = encoding.decode_without_bom_handling(&bytes[bom_len..]);
+        return text.into_owned();
+    }
+    let of = |label: String| encoding_rs::Encoding::for_label(label.as_bytes());
+    let encoding = match charset {
+        Some(label) => of(label.to_owned()),
+        None => (mime == "text/html" || mime == "application/xhtml+xml" || mime.is_empty())
+            .then(|| meta_charset(bytes))
+            .flatten()
+            .and_then(of)
+            // A `<meta>` that could be read as ASCII is not in a UTF-16 document (the HTML standard reads it as UTF-8).
+            .map(encoding_rs::Encoding::output_encoding),
+    }
+    .unwrap_or(encoding_rs::UTF_8);
+    let (text, _) = encoding.decode_without_bom_handling(bytes);
+    text.into_owned()
 }
 
 /// The page for a body of type `mime`: a PDF as its text, a body in raw mode as it is, anything else converted.
 async fn page_of_body(
     mime: &str,
+    charset: Option<&str>,
     mut body: Vec<u8>,
     capped: bool,
     mode: Mode,
@@ -124,9 +190,22 @@ async fn page_of_body(
         return Ok(plain_page(final_url, text));
     }
     body.truncate(MAX_BODY);
+    if capped
+        && charset.is_none()
+        && let Err(e) = std::str::from_utf8(&body)
+        && e.error_len().is_none()
+    {
+        body.truncate(e.valid_up_to());
+    }
+    if capped && (mime == "application/json" || mime.ends_with("+json")) && mode == Mode::Readable {
+        return Err(SearchError::Parse(format!(
+            "JSON body is larger than {} MiB; not read",
+            MAX_BODY >> 20
+        )));
+    }
     match mode {
-        Mode::Readable => convert(mime, String::from_utf8_lossy(&body).into_owned(), final_url),
-        Mode::Raw => Ok(plain_page(final_url, raw_text(mime, &body)?)),
+        Mode::Readable => convert(mime, decode_body(&body, charset, mime), final_url),
+        Mode::Raw => Ok(plain_page(final_url, raw_text(mime, charset, &body)?)),
     }
 }
 
@@ -140,12 +219,12 @@ fn binary(mime: &str, len: usize) -> SearchError {
 }
 
 /// The body as text, unchanged. Binary bodies (NUL bytes, or invalid UTF-8 outside text types) are refused.
-fn raw_text(mime: &str, body: &[u8]) -> Result<String, SearchError> {
+fn raw_text(mime: &str, charset: Option<&str>, body: &[u8]) -> Result<String, SearchError> {
     let texty = mime.starts_with("text/") || mime.ends_with("json") || mime.ends_with("xml");
     if body.contains(&0) || (!texty && std::str::from_utf8(body).is_err()) {
         return Err(binary(mime, body.len()));
     }
-    Ok(String::from_utf8_lossy(body).into_owned())
+    Ok(decode_body(body, charset, mime))
 }
 
 /// A page with no media type of its own (converted or extracted text).
@@ -157,6 +236,7 @@ fn page(title: String, url: String, text: String) -> Page {
         inline_limit: None,
         mime: String::new(),
         bytes: 0,
+        cut: false,
     }
 }
 
@@ -434,11 +514,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn big_bodies_are_cut() {
+    async fn big_bodies_are_cut_and_say_so() {
         let server = MockServer::start().await;
         let url = serve(&server, "/big", "text/plain", vec![b'a'; MAX_BODY + 4096]).await;
         let page = fetch_local(&url).await.unwrap();
+        assert!(page.cut);
         assert_eq!(page.text.len(), MAX_BODY);
+        // A cut inside a multi-byte character keeps the valid text, not a replacement at the end.
+        let mut body = vec![b'a'; MAX_BODY - 1];
+        body.extend_from_slice("é".as_bytes());
+        let url = serve(&server, "/big-utf8", "text/plain", body).await;
+        let page = fetch_local(&url).await.unwrap();
+        assert!(page.cut);
+        assert!(page.text.ends_with('a'), "the incomplete character was dropped");
+        // A JSON body that was cut is an error naming the limit, not a parser error about the site.
+        let url = serve(&server, "/big.json", "application/json", vec![b' '; MAX_BODY + 1]).await;
+        let err = fetch_local(&url).await.unwrap_err();
+        assert!(err.to_string().contains("JSON body is larger than 5 MiB"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_untyped_body_over_the_limit_that_is_no_pdf_says_it_was_cut() {
+        let server = MockServer::start().await;
+        let url = serve(&server, "/blob", "application/octet-stream", vec![b'a'; MAX_BODY + 10]).await;
+        let guard = [Cidr::from_str(LOOPBACK).unwrap()];
+        let page = fetch_page(&client(&[LOOPBACK]), &guard, &url, Mode::Raw).await.unwrap();
+        assert!(page.cut);
+        assert_eq!(page.text.len(), MAX_BODY);
+    }
+
+    #[tokio::test]
+    async fn an_untyped_body_of_exactly_the_limit_is_whole() {
+        let server = MockServer::start().await;
+        let url = serve(&server, "/blob", "application/octet-stream", vec![b'a'; MAX_BODY]).await;
+        let guard = [Cidr::from_str(LOOPBACK).unwrap()];
+        let page = fetch_page(&client(&[LOOPBACK]), &guard, &url, Mode::Raw).await.unwrap();
+        assert!(!page.cut);
+    }
+
+    #[test]
+    fn a_meta_charset_is_read_in_html_only() {
+        let body = b"<meta charset=\"iso-8859-1\"><p>caf\xe9</p>";
+        for (mime, read) in [
+            ("text/html", true),
+            ("application/xhtml+xml", true),
+            ("", true),
+            ("text/plain", false),
+        ] {
+            assert_eq!(decode_body(body, None, mime).contains("café"), read, "{mime:?}");
+        }
+    }
+
+    #[test]
+    fn a_meta_tag_naming_utf_16_is_read_as_utf_8() {
+        let html = "<meta charset=\"utf-16\"><p>caf\u{e9}</p>";
+        assert_eq!(decode_body(html.as_bytes(), None, "text/html"), html);
+    }
+
+    #[tokio::test]
+    async fn a_non_utf8_page_is_decoded_by_its_header_charset() {
+        let server = MockServer::start().await;
+        let url = serve(
+            &server,
+            "/latin",
+            "text/html; charset=iso-8859-1",
+            b"<p>caf\xe9</p>".to_vec(),
+        )
+        .await;
+        let page = fetch_local(&url).await.unwrap();
+        assert!(page.text.contains("café"), "{}", page.text);
+        let url = serve(
+            &server,
+            "/win",
+            "text/html; charset=windows-1251",
+            b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>".to_vec(),
+        )
+        .await;
+        let page = fetch_local(&url).await.unwrap();
+        assert!(page.text.contains("Привет"), "{}", page.text);
+    }
+
+    #[test]
+    fn a_meta_charset_and_a_byte_order_mark_are_read_in_order() {
+        let html = b"<html><head><meta charset=\"iso-8859-1\"></head><body>caf\xe9</body></html>";
+        assert!(decode_body(html, None, "text/html").contains("café"));
+        let bom = b"\xEF\xBB\xBF<p>caf\xc3\xa9</p>";
+        assert!(decode_body(bom, Some("iso-8859-1"), "text/html").contains("café"));
+        assert_eq!(header_charset("text/html; Charset=\"UTF-8\""), Some("utf-8".to_owned()));
+        assert_eq!(header_charset("text/html"), None);
     }
 
     const HELLO_PDF: &[u8] = include_bytes!("../tests/fixtures/hello.pdf");
@@ -478,12 +641,12 @@ mod tests {
 
     #[test]
     fn raw_text_accepts_text_types_and_refuses_the_rest() {
-        assert_eq!(raw_text("text/plain", "héllo".as_bytes()).unwrap(), "héllo");
-        assert_eq!(raw_text("text/plain", b"ok \xff").unwrap(), "ok \u{fffd}");
-        assert_eq!(raw_text("", b"plain").unwrap(), "plain");
-        assert!(raw_text("text/plain", b"nul\0byte").is_err());
-        assert!(raw_text("application/octet-stream", b"\xff\xfe").is_err());
-        assert!(raw_text("", b"").is_ok());
+        assert_eq!(raw_text("text/plain", None, "héllo".as_bytes()).unwrap(), "héllo");
+        assert_eq!(raw_text("text/plain", None, b"ok \xff").unwrap(), "ok \u{fffd}");
+        assert_eq!(raw_text("", None, b"plain").unwrap(), "plain");
+        assert!(raw_text("text/plain", None, b"nul\0byte").is_err());
+        assert!(raw_text("application/octet-stream", None, b"\xff\xfe").is_err());
+        assert!(raw_text("", None, b"").is_ok());
     }
 
     #[tokio::test]
@@ -540,9 +703,9 @@ mod tests {
 
     #[test]
     fn a_json_or_xml_body_with_bad_utf8_is_text_and_a_text_body_with_bad_utf8_is_not() {
-        assert!(raw_text("application/json", b"{\"a\": \"\xff\"}").is_ok());
-        assert!(raw_text("application/xml", b"<a>\xff</a>").is_ok());
-        assert!(raw_text("application/octet-stream", b"\xff").is_err());
+        assert!(raw_text("application/json", None, b"{\"a\": \"\xff\"}").is_ok());
+        assert!(raw_text("application/xml", None, b"<a>\xff</a>").is_ok());
+        assert!(raw_text("application/octet-stream", None, b"\xff").is_err());
     }
 
     #[test]

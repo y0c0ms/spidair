@@ -116,7 +116,8 @@ fn check_fixture(h: &Harness) {
 
     assert_eq!(
         row("claudish").endpoint.as_ref().unwrap().definition,
-        json!({"baseUrl": "http://y/v1", "api": "anthropic-messages", "models": [{"id": "c1"}]})
+        json!({"baseUrl": "http://y", "api": "anthropic-messages", "models": [{"id": "c1"}]}),
+        "spidair adds /v1/messages to the Anthropic base URL, so the /v1 is removed"
     );
     let ff = row("fromfile");
     assert!(ff.key.is_none());
@@ -184,6 +185,22 @@ fn jsonc_comments_strings_and_trailing_commas() {
     let def = &r.endpoint.as_ref().unwrap().definition;
     assert_eq!(def["baseUrl"], "http://h/v1//x");
     assert_eq!(def["models"][0]["name"], "has,}");
+}
+
+#[test]
+fn a_literal_key_is_escaped_without_an_endpoint_too_and_a_trailing_slash_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = linux(tmp.path());
+    let field = ["api", "Key"].concat();
+    let config = serde_json::json!({"provider": {
+        "bare": {"options": {field.as_str(): "!echo x$y"}},
+        "claudish": {"npm": "@ai-sdk/anthropic", "options": {"baseURL": "http://y/v1/"}},
+    }});
+    put(tmp.path().join(".config/opencode/opencode.json"), &config.to_string());
+    let h = opencode(&paths);
+    let row = |id: &str| h.rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row("bare").key.as_ref().unwrap().0, "$!echo x$$y");
+    assert_eq!(row("claudish").endpoint.as_ref().unwrap().base_url, "http://y");
 }
 
 #[test]
@@ -259,4 +276,67 @@ fn no_fixture_key_in_debug_or_summaries() {
     for secret in [KEY, INLINE, FILE_KEY] {
         assert!(!shown.contains(secret), "{secret} leaked");
     }
+}
+
+#[test]
+fn a_secret_that_looks_like_a_template_resolves_to_itself() {
+    let t = tempfile::tempdir().unwrap();
+    let agent = t.path().join("agent");
+    fs::create_dir_all(&agent).unwrap();
+    put(
+        t.path().join(".local/share/opencode/auth.json"),
+        r#"{"p":{"type":"api","key":"ab$cd"},"bang":{"type":"api","key":"!echo"}}"#,
+    );
+    let h = opencode(&linux(t.path()));
+    let mut auth = serde_json::Map::new();
+    for row in &h.rows {
+        let key = row.key.as_ref().expect("a key").0.clone();
+        auth.insert(row.id.clone(), json!({"type": "api_key", "key": key}));
+    }
+    fs::write(agent.join("auth.json"), serde_json::to_string(&auth).unwrap()).unwrap();
+    let cfg = spidair_config::Config::load(
+        spidair_config::AgentDir::new(&agent),
+        spidair_config::Env::fixed(Vec::<(String, String)>::new()),
+    )
+    .expect("config");
+    assert_eq!(
+        cfg.auth_for("p").unwrap().expect("key").token().0,
+        "ab$cd",
+        "a dollar in an OpenCode key is a plain character"
+    );
+    assert_eq!(
+        cfg.auth_for("bang").unwrap().expect("key").token().0,
+        "!echo",
+        "a leading bang is not a command"
+    );
+}
+
+#[test]
+fn template_headers_and_base_urls_are_reported_and_not_offered() {
+    let t = tempfile::tempdir().unwrap();
+    put(
+        t.path().join(".config/opencode/opencode.json"),
+        r#"{"provider": {
+          "hdr": {"options": {"baseURL": "http://h/v1", "headers": {"Authorization": "{env:TOKEN}", "x-ok": "yes"}}},
+          "templated": {"options": {"baseURL": "{env:BASE_URL}"}}
+        }}"#,
+    );
+    let h = opencode(&linux(t.path()));
+    let hdr = h.rows.iter().find(|r| r.id == "hdr").unwrap();
+    assert!(
+        hdr.dropped.contains(&"options.headers.Authorization".to_string()),
+        "{:?}",
+        hdr.dropped
+    );
+    assert_eq!(
+        hdr.endpoint.as_ref().unwrap().definition["headers"],
+        json!({"x-ok": "yes"})
+    );
+    let templated = h.rows.iter().find(|r| r.id == "templated").unwrap();
+    assert!(templated.endpoint.is_none());
+    assert!(
+        templated.dropped.contains(&"options.baseURL".to_string()),
+        "{:?}",
+        templated.dropped
+    );
 }

@@ -25,7 +25,11 @@ const REFRESH_NEW: &str = "refresh-new";
 
 /// The access token of the fixtures: an unsigned JWT whose payload carries the `ChatGPT` account id. Not a secret.
 fn access() -> String {
-    let claims = json!({ACCOUNT_CLAIM: {"chatgpt_account_id": ACCOUNT}});
+    access_with("base")
+}
+
+fn access_with(extra: &str) -> String {
+    let claims = json!({ACCOUNT_CLAIM: {"chatgpt_account_id": ACCOUNT}, "extra": extra});
     format!("header.{}.signature", URL_SAFE_NO_PAD.encode(claims.to_string()))
 }
 
@@ -40,7 +44,8 @@ fn agent_dir(expires_in_ms: i64, with_login: bool) -> TempDir {
                 "refresh": REFRESH,
                 "expires": auth::now_ms() + expires_in_ms,
                 "accountId": ACCOUNT,
-            }
+            },
+            "other-provider": {"type": "api_key", "key": "FAKE-KEY-OTHER-0001"}
         });
         std::fs::write(dir.path().join("auth.json"), auth.to_string()).expect("auth.json");
     }
@@ -240,13 +245,152 @@ async fn a_rate_limit_is_its_own_error() {
 async fn an_expired_login_is_refreshed_and_written_back() {
     let server = MockServer::start().await;
     let dir = agent_dir(-60 * 1000, true);
+    let new_access = access_with("refreshed");
+    let new_refresh = "refresh-new-other";
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .and(body_string_contains("grant_type=refresh_token"))
-        .and(body_string_contains("refresh_token=refresh-fake"))
+        .and(body_string_contains(format!("refresh_token={REFRESH}")))
+        .and(body_string_contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": access(),
-            "refresh_token": REFRESH_NEW,
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(header("authorization", format!("Bearer {new_access}")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
+        .mount(&server)
+        .await;
+    let before = auth::now_ms();
+    let answer = ask_on(&server, &dir).await.expect("an answer");
+    assert_eq!(answer.text, "The current LTS is 6.0.");
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).expect("auth.json")).expect("JSON");
+    let entry = &stored[PROVIDER];
+    assert_eq!(entry["type"], "oauth");
+    assert_eq!(entry["access"], new_access, "the new token is stored and sent");
+    assert_eq!(entry["refresh"], new_refresh, "the rotated refresh token is kept");
+    assert_eq!(entry["accountId"], ACCOUNT);
+    assert_eq!(
+        stored["other-provider"],
+        json!({"type": "api_key", "key": "FAKE-KEY-OTHER-0001"}),
+        "other logins in auth.json are untouched"
+    );
+    let expires = entry["expires"].as_i64().expect("a whole number of milliseconds");
+    assert!(
+        (expires - (before + 3_600_000)).abs() < 10_000,
+        "expires_in seconds become milliseconds, not seconds: {expires}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join("auth.json"))
+            .expect("auth.json")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "auth.json stays owner-only");
+    }
+    assert!(!dir.path().join("auth.json.lock").exists(), "the lock is released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_with_six_minutes_left_is_not_refreshed_and_four_minutes_is() {
+    let server = MockServer::start().await;
+    let token_mock = Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": access_with("refreshed"),
+            "refresh_token": "refresh-new",
+            "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
+        .mount(&server)
+        .await;
+    let six = agent_dir(6 * 60 * 1000, true);
+    ask_on(&server, &six).await.expect("an answer without refresh");
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth/token")
+            .count(),
+        0,
+        "six minutes left is more than the five-minute margin"
+    );
+    let four = agent_dir(4 * 60 * 1000, true);
+    ask_on(&server, &four).await.expect("an answer after refresh");
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth/token")
+            .count(),
+        1,
+        "four minutes left is inside the five-minute margin"
+    );
+    drop(token_mock);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_token_whose_new_access_token_has_no_account_id_keeps_the_stored_one() {
+    let server = MockServer::start().await;
+    let dir = agent_dir(-60 * 1000, true);
+    let bare_access = format!(
+        "header.{}.signature",
+        URL_SAFE_NO_PAD.encode(json!({"sub": "someone"}).to_string())
+    );
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": bare_access,
+            "refresh_token": "refresh-bare",
+            "expires_in": 3600,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .and(header("authorization", format!("Bearer {bare_access}")))
+        .and(header("chatgpt-account-id", ACCOUNT))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
+        .mount(&server)
+        .await;
+    let answer = ask_on(&server, &dir).await.expect("the stored account id is kept");
+    assert_eq!(answer.text, "The current LTS is 6.0.");
+    let stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).expect("auth.json")).expect("JSON");
+    assert_eq!(stored[PROVIDER]["accountId"], ACCOUNT);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_lock_left_by_the_engines_copy_with_an_owner_file_is_taken_over() {
+    let server = MockServer::start().await;
+    let dir = agent_dir(-60 * 1000, true);
+    let lock = dir.path().join("auth.json.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    std::fs::write(lock.join("owner"), "12345").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(180);
+    std::fs::File::open(&lock).unwrap().set_modified(old).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": access_with("refreshed"),
+            "refresh_token": "refresh-lock",
             "expires_in": 3600,
         })))
         .mount(&server)
@@ -256,18 +400,11 @@ async fn an_expired_login_is_refreshed_and_written_back() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
         .mount(&server)
         .await;
-    let answer = ask_on(&server, &dir).await.expect("an answer");
+    let answer = tokio::time::timeout(Duration::from_secs(3), ask_on(&server, &dir))
+        .await
+        .expect("the stale lock does not keep the tool waiting")
+        .expect("refreshed");
     assert_eq!(answer.text, "The current LTS is 6.0.");
-    let stored: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).expect("auth.json")).expect("JSON");
-    let entry = &stored[PROVIDER];
-    assert_eq!(entry["type"], "oauth");
-    assert_eq!(entry["access"], access());
-    assert_eq!(entry["refresh"], REFRESH_NEW, "the rotated refresh token is kept");
-    assert_eq!(entry["accountId"], ACCOUNT);
-    let expires = entry["expires"].as_i64().expect("a whole number of milliseconds");
-    assert!(expires > auth::now_ms(), "the new expiry is in the future");
-    assert!(!dir.path().join("auth.json.lock").exists(), "the lock is released");
 }
 
 /// Esc while the token server answers: it has rotated the token, so the new one must reach the file all the same.
@@ -367,19 +504,44 @@ async fn a_login_that_is_not_an_oauth_entry_is_no_login() {
     );
 }
 
-#[tokio::test]
-async fn a_cancelled_answer_says_it_was_cancelled() {
-    let server = MockServer::start().await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_the_answer_stream_is_honoured() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let dir = agent_dir(60 * 60 * 1000, true);
-    Mock::given(method("POST"))
-        .and(path("/codex/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(searched_events(), "text/event-stream"))
-        .mount(&server)
-        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let one = event(&json!({"type": "response.web_search_call.completed"}));
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{one}");
+        socket.write_all(head.as_bytes()).await.expect("write");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let opts = Opts {
+        endpoints: Endpoints {
+            responses: format!("http://{addr}/codex/responses"),
+            token: "http://127.0.0.1:1/oauth/token".to_owned(),
+        },
+        auth_file: dir.path().join("auth.json"),
+        timeout: Duration::from_secs(10),
+    };
     let cancel = CancelToken::new();
-    cancel.cancel();
-    let err = ask_on_cancelling(&server, &dir, &cancel).await.expect_err("cancelled");
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stop.cancel();
+    });
+    let started = Instant::now();
+    let err = ask(&reqwest::Client::new(), &opts, "q", &cancel)
+        .await
+        .expect_err("cancelled");
     assert!(matches!(err, SearchError::Cancelled), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the cancel landed in the read loop"
+    );
 }
 
 #[tokio::test]
@@ -448,6 +610,7 @@ fn the_answers_links_fill_in_when_the_stream_carried_no_page() {
 fn an_answer_with_neither_text_nor_pages_is_an_error() {
     let collected = Collected {
         searched: true,
+        terminal: true,
         ..Collected::default()
     };
     let err = collected.finish(Instant::now()).expect_err("empty");
@@ -476,7 +639,7 @@ fn the_account_id_is_read_from_the_access_token() {
 }
 
 #[tokio::test]
-async fn the_model_is_read_from_a_created_response_that_never_completes() {
+async fn a_stream_that_ends_without_a_final_event_is_refused_as_incomplete() {
     let server = MockServer::start().await;
     let dir = agent_dir(60 * 60 * 1000, true);
     let events = [
@@ -492,8 +655,33 @@ async fn the_model_is_read_from_a_created_response_that_never_completes() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(events, "text/event-stream"))
         .mount(&server)
         .await;
-    let answer = ask_on(&server, &dir).await.expect("an answer");
-    assert_eq!(answer.model, "gpt-created");
+    let err = ask_on(&server, &dir).await.expect_err("an incomplete answer");
+    assert!(err.to_string().contains("incomplete"), "{err}");
+}
+
+#[tokio::test]
+async fn an_incomplete_response_is_refused_with_its_reason() {
+    let server = MockServer::start().await;
+    let dir = agent_dir(60 * 60 * 1000, true);
+    let events = [
+        json!({"type": "response.web_search_call.completed"}),
+        json!({"type": "response.output_text.delta", "delta": "Partial"}),
+        json!({"type": "response.incomplete", "response": {"model": "gpt-5.2-codex", "incomplete_details": {"reason": "max_output_tokens"}}}),
+    ]
+    .into_iter()
+    .map(|value| event(&value))
+    .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(events, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let err = ask_on(&server, &dir).await.expect_err("an incomplete answer");
+    let text = err.to_string();
+    assert!(
+        text.contains("incomplete") && text.contains("max_output_tokens"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -519,6 +707,7 @@ fn the_answer_time_is_rounded_to_a_tenth_of_a_second() {
     let collected = Collected {
         searched: true,
         deltas: "An answer.".to_owned(),
+        terminal: true,
         ..Collected::default()
     };
     // 2.36 s before the finish: 23.6 tenths round to 24, which is 2.4 s.
@@ -541,4 +730,37 @@ fn a_real_title_is_not_replaced_by_a_later_different_one() {
             url: "https://a.test/x".to_owned()
         }]
     );
+}
+
+#[tokio::test]
+async fn the_answer_is_read_up_to_its_final_event_wherever_the_stream_puts_it() {
+    let searched = event(&json!({"type": "response.web_search_call.completed"}));
+    let created = event(&json!({"type": "response.created", "response": {"model": "gpt-created"}}));
+    let delta = event(&json!({"type": "response.output_text.delta", "delta": "Answer."}));
+    let completed = json!({"type": "response.completed"});
+    let error = event(&json!({"type": "error", "message": "after the end"}));
+    for (what, stream) in [
+        (
+            "no blank line after the last event",
+            format!("{searched}{created}{delta}data: {completed}"),
+        ),
+        (
+            "events after the final one are not read",
+            format!("{searched}{created}{delta}{}{error}", event(&completed)),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let dir = agent_dir(60 * 60 * 1000, true);
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let answer = ask_on(&server, &dir).await.expect(what);
+        assert_eq!(answer.text, "Answer.", "{what}");
+        assert_eq!(
+            answer.model, "gpt-created",
+            "{what}: the model `response.created` named"
+        );
+    }
 }

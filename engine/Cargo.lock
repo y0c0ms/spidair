@@ -5041,6 +5041,7 @@ version = "0.2.11"
 dependencies = [
  "rusqlite",
  "serde_json",
+ "spidair-config",
  "spidair-types",
  "tempfile",
  "yaml-rust2",
@@ -5197,6 +5198,7 @@ dependencies = [
  "chromiumoxide",
  "dom_query",
  "dom_smoothie",
+ "encoding_rs",
  "futures",
  "htmd",
  "lopdf",

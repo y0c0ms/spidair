@@ -24,7 +24,7 @@ unset SPIDAIR_SUBAGENT_DEPTH SPIDAIR_SUBAGENT_RUN SPIDAIR_SUBAGENT_BUDGET SPIDAI
 # GitHub's Linux runners (ci.yml and nightly.yml both run this script there) deny Chrome's sandbox to an unprivileged user
 # (Ubuntu 24.04's AppArmor), so the gemini browser tests need it off. Set here, once, so no workflow can forget it (the
 # nightly gate lacked it and failed 9 browser tests on 2026-12-12, 18:27 UTC). A user's machine keeps the sandbox.
-if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then export SPIDAIR_BROWSER_NO_SANDBOX=1; fi
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then export SPIDAIR_BROWSER_NO_SANDBOX=1 SPIDAIR_REQUIRE_BROWSER=1; fi
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 LEVEL=${1:-fast}

@@ -186,6 +186,17 @@ impl GuardHook {
         self.extra.iter().fold(out, |out, member| member.after(tool, out))
     }
 
+    /// Redacts `text` with the known values as they are now, re-reading the working directory's and home's
+    /// credential files first (so a `.env` written during the session is hidden).
+    pub fn redact(&self, text: &str) -> String {
+        self.learn_credentials();
+        self.secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redact(text)
+            .into_owned()
+    }
+
     /// Learns the values of the credential files in the working directory and home as they are now.
     fn learn_credentials(&self) {
         let files = {

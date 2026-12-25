@@ -348,6 +348,20 @@ fn read_all(r: &mut impl Read) -> String {
     s
 }
 
+/// Sets a browser for `gemini_answer` in `agent_dir`. A gemini build offers that tool only when the browser it drives is there, so a
+/// test declares one and does not depend on Chrome being on the machine (a box without it, node00win, failed the web bundle
+/// test on 2026-12-08).
+#[expect(clippy::unwrap_used, reason = "test setup: a failure should fail the test loudly")]
+pub(crate) fn declare_browser(agent_dir: &Path) {
+    let browser = agent_dir.join("chromium-for-tests");
+    std::fs::write(&browser, "").unwrap();
+    std::fs::write(
+        agent_dir.join("spidair-local.json"),
+        json!({"browser": browser}).to_string(),
+    )
+    .unwrap();
+}
+
 /// The canonical absolute form of `path`, as Node reads a script path. On Windows `canonicalize` returns a verbatim
 /// path (`\\?\D:\...`), which node resolves as a drive named `D:`: the fake provider and the adapter never started
 /// (CI run 48673459816). The verbatim prefix is removed; a UNC share keeps its `\\server\share` form.

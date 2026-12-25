@@ -339,7 +339,10 @@ fn browser_row() -> Result<String, String> {
     Ok(
         match spidair_search::gemini::GeminiPool::browser_path(cfg.browser.as_deref()) {
             Some(path) => format!("ok: browser (gemini_answer): {}", path.display()),
-            None => "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER".to_owned(),
+            None => cfg.browser.as_deref().map_or_else(
+                || "warning: browser (gemini_answer): not found: set SPIDAIR_BROWSER".to_owned(),
+                |browser| format!("warning: browser (gemini_answer): {} is not there", browser.display()),
+            ),
         },
     )
 }

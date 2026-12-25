@@ -165,6 +165,7 @@ impl Fetcher<'_> {
             inline_limit: Some(MAX_INLINE_CHARS),
             mime: file.mime,
             bytes: file.bytes,
+            cut: file.cut,
         })
     }
 
@@ -266,6 +267,7 @@ fn page(repo: &Repo, number: u64, url: &str, item: &Value, text: String) -> Page
         text,
         inline_limit: None,
         mime: "application/json".to_owned(),
+        cut: false,
     }
 }
 

@@ -49,11 +49,7 @@ impl Env {
         std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
         let settings = json!({"defaultProvider": "anthropic", "defaultModel": model});
         std::fs::write(root.path().join("agent/settings.json"), settings.to_string()).unwrap();
-        std::fs::write(
-            root.path().join("agent/spidair-local.json"),
-            r#"{"browser":"/nonexistent/chromium-for-tests"}"#,
-        )
-        .unwrap();
+        crate::support::declare_browser(&root.path().join("agent"));
         Self { root, mock }
     }
 

@@ -5,6 +5,7 @@
 //! that shares some words is `unclear`: the quote is what the reader judges. It cannot tell a contradiction, so
 //! `contradicted` is never returned: the agent reads the quote for that.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -20,6 +21,10 @@ const NAME: &str = "source_check";
 const MAX_URLS: usize = 5;
 /// The longest quote shown, in chars.
 const QUOTE_CHARS: usize = 500;
+/// The longest passage judged, in chars (the same as the quote, so the judged text is shown).
+const PASSAGE_CHARS: usize = QUOTE_CHARS;
+/// Chars a following chunk repeats from the one before it, so a phrase across a cut is still in one passage.
+const PASSAGE_OVERLAP: usize = 100;
 /// A passage has to be at least this long to be a quote (shorter fragments are headings and labels).
 const MIN_PASSAGE_CHARS: usize = 20;
 /// The percentage of the claim's words a passage must hold to be `supported` (with the claim's numbers).
@@ -58,14 +63,58 @@ pub(crate) struct Match {
     pub quote: String,
 }
 
+/// The words of `text`, with a decimal or thousands separator kept inside a number (`2.5`, `3.13`, `10,000`).
+fn tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let mut token = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_alphanumeric() {
+                token.extend(c.to_lowercase());
+                i += 1;
+            } else if matches!(c, '.' | ',')
+                && i + 1 < chars.len()
+                && chars[i - 1].is_ascii_digit()
+                && chars[i + 1].is_ascii_digit()
+            {
+                token.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if is_grouped(&token) {
+            token.retain(|c| c != ',');
+        }
+        out.push(token);
+    }
+    out
+}
+
+/// True for a number with thousands separators (`10,000`); a decimal comma (`2,5`) is kept, so it is not read as 25.
+fn is_grouped(token: &str) -> bool {
+    let mut groups = token.split(',');
+    let digits = |g: &str| g.chars().all(|c| c.is_ascii_digit());
+    let first = groups.next().unwrap_or_default();
+    let mut rest = groups.peekable();
+    first.len() <= 3 && digits(first) && rest.peek().is_some() && rest.all(|g| g.len() == 3 && digits(g))
+}
+
 /// The words of `text` that matter for a match: lowercase, at least three characters or a digit (so `3` and `13` of
 /// `3.13` count), no stop word, each once.
 fn terms(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for word in text.split(|c: char| !c.is_alphanumeric()) {
-        let word = word.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for word in tokens(text) {
         let meaningful = word.chars().count() >= 3 || word.chars().any(|c| c.is_ascii_digit());
-        if meaningful && !STOP_WORDS.contains(&word.as_str()) && !out.contains(&word) {
+        if meaningful && !STOP_WORDS.contains(&word.as_str()) && seen.insert(word.clone()) {
             out.push(word);
         }
     }
@@ -77,12 +126,61 @@ fn numbers(terms: &[String]) -> Vec<&String> {
     terms.iter().filter(|t| t.chars().any(|c| c.is_ascii_digit())).collect()
 }
 
-/// The passages of `text`: its lines, each split into sentences.
-fn passages(text: &str) -> Vec<&str> {
+/// The sentences of one line, split at `.`, `?`, `!` and `。`.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '?' | '!' | '。' => i + c.len_utf8(),
+            '.' if chars.peek().is_none_or(|(_, next)| next.is_whitespace()) => i + 1,
+            _ => continue,
+        };
+        out.push(&line[start..end]);
+        start = end;
+    }
+    if start < line.len() {
+        out.push(&line[start..]);
+    }
+    out
+}
+
+/// A passage longer than [`PASSAGE_CHARS`] is cut into chunks of that length, each repeating [`PASSAGE_OVERLAP`]
+/// chars of the one before it.
+fn chunks(sentence: &str) -> Vec<String> {
+    let chars: Vec<char> = sentence.chars().collect();
+    if chars.len() <= PASSAGE_CHARS {
+        return vec![sentence.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let mut end = (start + PASSAGE_CHARS).min(chars.len());
+        if end < chars.len() {
+            // Cut at a space: half of `13.5` would read as another number. Text without spaces is cut anywhere.
+            end = (start + PASSAGE_CHARS - PASSAGE_OVERLAP..end)
+                .rev()
+                .find(|&i| chars[i].is_whitespace())
+                .unwrap_or(end);
+        }
+        out.push(chars[start..end].iter().collect());
+        if end == chars.len() {
+            break;
+        }
+        let overlap = end - PASSAGE_OVERLAP;
+        start = (overlap..end).find(|&i| chars[i].is_whitespace()).unwrap_or(overlap);
+    }
+    out
+}
+
+/// The passages of `text`: its lines, each split into sentences, and long sentences into overlapping chunks.
+fn passages(text: &str) -> Vec<String> {
     text.lines()
-        .flat_map(|line| line.split(". "))
-        .map(str::trim)
-        .filter(|p| p.chars().count() >= MIN_PASSAGE_CHARS)
+        .flat_map(sentences)
+        .flat_map(chunks)
+        .map(|chunk| chunk.trim().to_owned())
+        .filter(|passage| passage.chars().count() >= MIN_PASSAGE_CHARS)
         .collect()
 }
 
@@ -96,13 +194,16 @@ pub(crate) fn check(claim: &str, text: &str) -> Match {
         };
     }
     let wanted_numbers = numbers(&words);
-    let mut best: Option<(usize, bool, &str)> = None;
+    let mut best: Option<(usize, bool, String)> = None;
     for passage in passages(text) {
-        let held = terms(passage);
-        let shared = words.iter().filter(|w| held.contains(w)).count();
-        let numbers_held = wanted_numbers.iter().all(|n| held.contains(n));
+        let held: HashSet<String> = terms(&passage).into_iter().collect();
+        let shared = words.iter().filter(|w| held.contains(*w)).count();
+        let numbers_held = wanted_numbers.iter().all(|n| held.contains(*n));
         // The best passage: the most words shared, then the one holding the claim's numbers.
-        if best.is_none_or(|(s, n, _)| shared > s || (shared == s && numbers_held && !n)) {
+        if best
+            .as_ref()
+            .is_none_or(|(s, n, _)| shared > *s || (shared == *s && numbers_held && !*n))
+        {
             best = Some((shared, numbers_held, passage));
         }
     }
@@ -111,11 +212,11 @@ pub(crate) fn check(claim: &str, text: &str) -> Match {
     match best {
         Some((shared, numbers_held, quote)) if percent(shared) >= SUPPORTED_PERCENT && numbers_held => Match {
             verdict: Verdict::Supported,
-            quote: quote.to_owned(),
+            quote,
         },
         Some((shared, _, quote)) if percent(shared) >= UNCLEAR_PERCENT => Match {
             verdict: Verdict::Unclear,
-            quote: quote.to_owned(),
+            quote,
         },
         _ => Match {
             verdict: Verdict::MissingEvidence,
@@ -194,7 +295,14 @@ impl SourceCheck {
         let claim = args.claim.as_str();
         let fetches = args.urls.iter().map(|url| async move {
             match fetch::fetch_page(client, &self.ssrf_allow, url, fetch::Mode::Readable).await {
-                Ok(page) => Checked::read(claim, &page),
+                Ok(page) => {
+                    let claim = claim.to_owned();
+                    let url = url.clone();
+                    match tokio::task::spawn_blocking(move || Checked::read(&claim, &page)).await {
+                        Ok(checked) => checked,
+                        Err(_) => Checked::failed(&url, &SearchError::Unavailable("check stopped".into())),
+                    }
+                }
                 Err(e) => Checked::failed(url, &e),
             }
         });
@@ -407,5 +515,143 @@ mod tests {
         );
         assert!(text.contains("2. missing-evidence - "), "{text}");
         assert!(text.contains("not read: "), "{text}");
+    }
+    #[test]
+    fn a_number_is_matched_as_a_whole_token_not_as_its_digits() {
+        let found = check(
+            "Inflation was 2.5 percent in October 2026",
+            "Inflation was 5.2 percent in October 2026, the office said.",
+        );
+        assert_eq!(found.verdict, Verdict::Unclear, "{found:?}");
+        let found = check(
+            "Python 3.13 removes the cgi module",
+            "Python 13.3 removes the cgi module.",
+        );
+        assert_eq!(found.verdict, Verdict::Unclear, "{found:?}");
+        let found = check(
+            "The budget was 10,000 dollars in 2026",
+            "The budget was 10000 dollars in 2026.",
+        );
+        assert_eq!(found.verdict, Verdict::Supported, "{found:?}");
+    }
+
+    #[test]
+    fn a_decimal_comma_is_not_a_thousands_separator() {
+        let found = check(
+            "Inflation was 25 percent in October 2026",
+            "Inflation was 2,5 percent in October 2026, the office said.",
+        );
+        assert_eq!(found.verdict, Verdict::Unclear, "{found:?}");
+    }
+
+    #[test]
+    fn a_chunk_never_holds_part_of_a_number() {
+        // The number sits across each place a chunk could start or end.
+        for pad in 300..520 {
+            let text = format!("{}13579 {}", "a ".repeat(pad), "b ".repeat(300));
+            for passage in passages(&text) {
+                let part = terms(&passage)
+                    .into_iter()
+                    .find(|t| t.chars().any(|c| c.is_ascii_digit()) && t != "13579");
+                assert_eq!(part, None, "pad {pad}: {passage}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_line_is_chunked_so_the_quote_holds_the_matched_words() {
+        let filler = "x ".repeat(1600);
+        let text = format!("Python 3.13 was mentioned at the start.{filler}removes the cgi module at the end.");
+        let found = check("Python 3.13 removes the cgi module", &text);
+        assert_ne!(
+            found.verdict,
+            Verdict::Supported,
+            "the matched words are in different chunks"
+        );
+        let found = check("cgi module at the end", &text);
+        assert_eq!(found.verdict, Verdict::Supported);
+        assert!(found.quote.contains("cgi module at the end"), "{}", found.quote);
+        for passage in passages(&"a".repeat(1200)) {
+            assert!(passage.chars().count() <= PASSAGE_CHARS);
+        }
+    }
+
+    #[test]
+    fn a_huge_line_of_different_words_ends_quickly() {
+        let line: String = (0..200_000).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check("nothing here matches", &line).verdict);
+        });
+        let verdict = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("checking a 200,000 word line did not end in time");
+        assert_eq!(verdict, Verdict::MissingEvidence);
+    }
+
+    #[test]
+    fn a_separator_stays_in_a_word_only_between_two_digits() {
+        for (text, want) in [
+            ("Python 3.13", &["python", "3.13"][..]),
+            ("v.5 or 5.x", &["v", "5", "or", "5", "x"]),
+            ("pay 10,000 now", &["pay", "10000", "now"]),
+            ("2,5 and 7.", &["2,5", "and", "7"]),
+        ] {
+            assert_eq!(tokens(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_split_after_its_sentence_marks() {
+        for (line, want) in [
+            (
+                "One here. Two? Three! Four。Five. In 3.13 too.",
+                &["One here.", " Two?", " Three!", " Four。", "Five.", " In 3.13 too."][..],
+            ),
+            ("No mark at all", &["No mark at all"]),
+            ("Ends. Then a tail", &["Ends.", " Then a tail"]),
+        ] {
+            assert_eq!(sentences(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_at_a_space_near_the_limit_with_an_overlap() {
+        let x = |n: usize| "x".repeat(n);
+        for (sentence, want) in [
+            // No space: cut at 500, each next chunk repeats 100.
+            (x(1000), vec![x(500), x(500), x(200)]),
+            // A space far before the limit is not a place to cut.
+            (
+                format!("{} {}", x(10), x(592)),
+                vec![format!("{} {}", x(10), x(489)), x(203)],
+            ),
+            // The last chunk is kept whole, also with a space in its last 100 characters.
+            (
+                format!("{} {}", x(850), x(39)),
+                vec![x(500), format!("{} {}", x(450), x(39))],
+            ),
+        ] {
+            assert_eq!(chunks(&sentence), want, "{} chars", sentence.len());
+        }
+    }
+
+    #[test]
+    fn of_two_passages_the_one_sharing_more_words_wins_then_the_one_with_the_numbers() {
+        const BARE: &str = "The cgi module was removed, they say.";
+        const BARE_TOO: &str = "Again: the cgi module was removed.";
+        const NUMBERED: &str = "The cgi module in 3.13, they say.";
+        const NUMBERED_TOO: &str = "Again: the cgi module in 3.13.";
+        const FEWER: &str = "The module in 3.13 is another one.";
+        for (first, second, want) in [
+            (BARE, NUMBERED, NUMBERED),
+            (NUMBERED, BARE, NUMBERED),
+            (NUMBERED, NUMBERED_TOO, NUMBERED),
+            (BARE, BARE_TOO, BARE),
+            (BARE, FEWER, BARE),
+        ] {
+            let found = check("cgi module removed 3.13", &format!("{first}\n{second}"));
+            assert_eq!(found.quote, want, "{first} / {second}");
+        }
     }
 }

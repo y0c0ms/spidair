@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use spidair_agent::{LifecycleHook, ToolHook};
-use spidair_guard::{Context, Redactor, Verdict, check};
+use spidair_guard::{Context, Verdict, check};
 use spidair_types::{BoxFuture, CancelToken, ContentBlock, ThinkingLevel, ToolCall, ToolOutput};
 
 use crate::detect::{Runner, parse_runner, pick_runner, runner_from_prompt};
@@ -58,8 +58,8 @@ pub struct VerifyInputs {
     pub cwd: PathBuf,
     /// The home directory for the safety check.
     pub home: PathBuf,
-    /// Secret redaction of the verify output.
-    pub redactor: Redactor,
+    /// Secret redaction of the verify output, called with the text to redact.
+    pub redact: Arc<dyn Fn(&str) -> String + Send + Sync>,
     /// The session's entries (`None` for a run without a session).
     pub log: Option<Arc<dyn SessionLog>>,
     /// The process runner ([`Process`](crate::Process) in a real run).
@@ -79,7 +79,7 @@ pub struct Verify {
     env_command: Option<String>,
     cwd: Mutex<PathBuf>,
     home: PathBuf,
-    redactor: Redactor,
+    redact: Arc<dyn Fn(&str) -> String + Send + Sync>,
     log: Option<Arc<dyn SessionLog>>,
     exec: Arc<dyn Exec>,
     ladder: Mutex<Ladder>,
@@ -156,7 +156,7 @@ impl Verify {
             env_command: inputs.env_command,
             cwd: Mutex::new(inputs.cwd),
             home: inputs.home,
-            redactor: inputs.redactor,
+            redact: inputs.redact,
             log: inputs.log,
             exec: inputs.exec,
             ladder: Mutex::new(Ladder::new(ladder_on)),
@@ -174,6 +174,12 @@ impl Verify {
     #[must_use]
     pub fn ladder_on(&self) -> bool {
         lock(&self.ladder).enabled()
+    }
+
+    /// The verify output redacted with this hook's secrets (the command guard's own set).
+    #[must_use]
+    pub fn redact(&self, text: &str) -> String {
+        (self.redact)(text)
     }
 
     /// The command that verifies now: the setting, the environment, then the first prompt (see `pick_runner`).
@@ -212,17 +218,18 @@ impl Verify {
         // Redacted before anything reads it, so the failing test names are masked too.
         let result = RunResult {
             status: raw.status,
-            output: self.redactor.redact(&raw.output).into_owned(),
+            output: (self.redact)(&raw.output),
         };
-        let ok = result.status == RunStatus::Exit(Some(0));
-        let switched = lock(&self.ladder).verify(ok);
+        let report = report(&runner, &result, &|text: &str| text.to_owned());
+        // Only a failed run moves the ladder: a run of zero tests is no pass, but no failure either.
+        let switched = lock(&self.ladder).verify(result.status == RunStatus::Exit(Some(0)));
         if switched && let Some(log) = &self.log {
             log.append_custom(
                 LADDER_ENTRY,
                 json!({"from": "low", "to": "medium", "reason": "verify-failed"}),
             );
         }
-        Some(report(&runner, &result, &|text: &str| text.to_owned()).text)
+        Some(report.text)
     }
 
     /// Shapes the output of each bash call whose command is a known test runner (only text results are shaped).
@@ -309,7 +316,10 @@ impl LifecycleHook for Verify {
     }
 
     fn request_thinking(&self, base: ThinkingLevel) -> ThinkingLevel {
-        lock(&self.ladder).thinking(base)
+        if !self.enabled || self.runner().is_none() {
+            return base;
+        }
+        lock(&self.ladder).thinking(base).min(base)
     }
 }
 
@@ -397,7 +407,7 @@ mod tests {
             env_ladder: None,
             cwd: PathBuf::from("/w"),
             home: PathBuf::from("/h"),
-            redactor: Redactor::new(Vec::new()),
+            redact: Arc::new(|text: &str| text.to_owned()),
             log: None,
             exec: Arc::clone(exec) as Arc<dyn Exec>,
         }
@@ -715,13 +725,21 @@ mod tests {
     async fn the_verify_output_is_redacted_before_it_reaches_the_model() {
         let exec = Fake::new(RunStatus::Exit(Some(0)), "token=hunter2-secret 2 passed");
         let mut inp = inputs(&exec, settings(None, Some("pytest -q"), None));
-        inp.redactor = Redactor::new(vec![("API_TOKEN".to_owned(), "hunter2-secret".to_owned())]);
+        inp.redact = Arc::new(|text: &str| text.replace("hunter2-secret", "[REDACTED:API_TOKEN]"));
         let hook = Verify::new(inp);
         let mut outs = [ok()];
         batch(&hook, &[edit("c", "robot.py")], &mut outs).await;
         let block = last_block(&outs[0]);
         assert!(!block.contains("hunter2-secret"), "{block}");
         assert!(block.contains("REDACTED"), "{block}");
+    }
+
+    #[test]
+    fn redact_masks_with_the_hooks_secrets_and_keeps_the_rest() {
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let mut inp = inputs(&exec, settings(None, None, None));
+        inp.redact = Arc::new(|text: &str| text.replace("hunter2-secret", "[REDACTED]"));
+        assert_eq!(Verify::new(inp).redact("key hunter2-secret end"), "key [REDACTED] end");
     }
 
     #[tokio::test]
@@ -736,7 +754,8 @@ mod tests {
         let mut outs = [ToolOutput::text(long.clone()), ToolOutput::text(long.clone())];
         batch(&hook, &calls, &mut outs).await;
         assert!(text_of(&outs[0]).chars().count() < long.chars().count());
-        assert!(text_of(&outs[0]).ends_with("=== 1 failed in 0.1s ==="));
+        assert!(text_of(&outs[0]).contains("=== 1 failed in 0.1s ==="));
+        assert!(text_of(&outs[0]).ends_with("[auto-verify: output shortened]"));
         assert_eq!(text_of(&outs[1]), long);
         assert_eq!(exec.count(), 0, "bash results never start a run");
     }
@@ -751,6 +770,48 @@ mod tests {
         let mut outs = [ToolOutput::text(long.clone())];
         batch(&hook, &[bash("b", "pytest -q")], &mut outs).await;
         assert_eq!(text_of(&outs[0]), long);
+    }
+
+    #[tokio::test]
+    async fn the_ladder_only_applies_when_verify_can_run_and_never_raises_the_level() {
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let hook = Verify::new(inputs(&exec, settings(None, None, None)));
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::High);
+        assert_eq!(hook.request_thinking(ThinkingLevel::Minimal), ThinkingLevel::Minimal);
+
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let hook = Verify::new(inputs(&exec, settings(None, Some("pytest -q"), None)));
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
+        assert_eq!(hook.request_thinking(ThinkingLevel::Minimal), ThinkingLevel::Minimal);
+    }
+
+    #[tokio::test]
+    async fn a_run_of_zero_tests_does_not_move_the_ladder() {
+        let exec = Fake::new(
+            RunStatus::Exit(Some(0)),
+            "test result: ok. 0 passed; 0 failed; 0 ignored",
+        );
+        let hook = Verify::new(inputs(&exec, settings(None, Some("cargo test"), None)));
+        let mut outs = [ok()];
+        batch(&hook, &[edit("c", "robot.rs")], &mut outs).await;
+        assert!(text_of(&outs[0]).contains("no tests ran"));
+        assert_eq!(hook.request_thinking(ThinkingLevel::High), ThinkingLevel::Low);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_or_aborted_bash_result_is_left_whole() {
+        let long = format!(
+            "{}=== 1 failed in 0.1s ===",
+            "=== FAILURES ===\n___ test_case ___\nE       assert 1 == 2\n".repeat(40)
+        );
+        let exec = Fake::new(RunStatus::Exit(Some(0)), "ok");
+        let hook = Verify::new(inputs(&exec, settings(None, None, None)));
+        for status in ["Command timed out after 100 seconds", "Command aborted"] {
+            let original = format!("{long}\n\n{status}");
+            let mut outs = [ToolOutput::text(original.clone())];
+            batch(&hook, &[bash("b1", "pytest -q")], &mut outs).await;
+            assert_eq!(text_of(&outs[0]), original);
+        }
     }
 
     #[test]
