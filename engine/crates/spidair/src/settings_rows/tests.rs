@@ -360,16 +360,17 @@ fn the_session_rows_come_first_and_are_saved_on_the_session() {
     );
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(
-        &ids[..4],
+        &ids[..5],
         [
             "session.model",
             "session.thinking",
             "session.cacheRetention",
-            "session.actions"
+            "session.actions",
+            "session.update"
         ]
     );
-    assert!(rows[..4].iter().all(|row| row.section == Section::Session));
-    assert!(rows[4..].iter().all(|row| row.section == Section::Harness));
+    assert!(rows[..5].iter().all(|row| row.section == Section::Session));
+    assert!(rows[5..].iter().all(|row| row.section == Section::Harness));
     assert!(
         rows[1..3]
             .iter()
@@ -385,6 +386,13 @@ fn the_session_rows_come_first_and_are_saved_on_the_session() {
         other => panic!("{other:?}"),
     };
     assert_eq!(levels, ["off", "medium", "high"], "the model's levels, lowest first");
+    // The update button only checks: an install is offered by the screen after a check found a newer release.
+    let RowKind::Buttons(buttons) = &find(&rows, "session.update").kind else {
+        panic!("a button")
+    };
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0].label, "Check for new version");
+    assert_eq!(buttons[0].command, "update check");
 }
 
 #[test]

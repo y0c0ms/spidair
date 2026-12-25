@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{App, AppCommand, UiRequest};
 use crate::commands::CommandData;
-use crate::settings::{RowKind, SaveKey, SessionKey, SettingRow};
+use crate::settings::{Button, RowKind, SaveKey, SessionKey, SettingRow, Tone};
 use crate::theme::Theme;
 
 fn harness(id: &str, value: Value) -> SettingRow {
@@ -227,7 +227,6 @@ fn esc_draws_the_saved_theme_again_and_saves_nothing() {
 
 /// The action bar: Restart and Update, each running its slash command.
 fn action_bar() -> SettingRow {
-    use crate::settings::{Button, Tone};
     SettingRow {
         section: crate::settings::Section::Session,
         owner: None,
@@ -279,4 +278,24 @@ fn the_manage_skills_button_opens_the_skills_popup() {
         [AppCommand::SkillsData],
         "the button runs /skills, which opens the popup and asks for its skills"
     );
+}
+
+#[test]
+fn a_release_the_host_found_turns_the_check_button_into_the_install() {
+    let check = SettingRow {
+        id: "session.update".into(),
+        kind: RowKind::Buttons(vec![Button {
+            label: "Check for new version".into(),
+            tone: Tone::Ok,
+            command: "update check".into(),
+        }]),
+        ..action_bar()
+    };
+    let mut app = open_tab(vec![check]);
+    app.handle_ui(UiRequest::SetUpdate(Some("9.9.9".into())), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Update(String::new())]);
+    app.handle_ui(UiRequest::SetUpdate(None), Instant::now());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&mut app), [AppCommand::Update("check".into())]);
 }

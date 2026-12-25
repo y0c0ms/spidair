@@ -544,6 +544,9 @@ pub enum UiRequest {
     /// The answer to an [`AppCommand::ImportProviders`] step, for the open `/import-providers` panel (dropped when
     /// that panel is closed).
     ImportProviders(crate::overlay::import::ImportUpdate),
+    /// What the last update check found: the newer release the Settings tab offers to install, `None` when there is
+    /// none to offer.
+    SetUpdate(Option<String>),
     /// The engine hands over to another build of itself: the terminal is restored and the program runs in this
     /// process's place. A hand-over that cannot start takes the terminal back and shows why; the app keeps running.
     Handover(Handover),

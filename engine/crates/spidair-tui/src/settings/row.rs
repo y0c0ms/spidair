@@ -46,7 +46,7 @@ pub struct Button {
 pub enum Tone {
     /// A filled block in the accent colour.
     Accent,
-    /// An outline in the ok colour (the Update button).
+    /// An outline in the ok colour (the update check and install button).
     Ok,
 }
 

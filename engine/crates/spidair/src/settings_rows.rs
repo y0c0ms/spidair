@@ -1,5 +1,5 @@
 //! The rows of the Settings tab: the Session rows (the model, the thinking level and the cache lifetime of this session,
-//! kept on the session file, and the Restart and Update actions) first, then the Harness rows: the appearance (theme and
+//! kept on the session file, and the Restart and update-check actions) first, then the Harness rows: the appearance (theme and
 //! glyph tier), one source per owner of settings.json keys, the web search providers of `web-search.json`, and the rows
 //! the enabled extensions declare (see `spidair_extmgr::declared_rows`). The rows are built on the page model of
 //! [`spidair_tui::settings`]. Each source reads its keys the way the engine reads them, shows the value the engine uses
@@ -97,7 +97,7 @@ fn insert_in_group(rows: &mut Vec<SettingRow>, row: SettingRow) {
 
 /// The Session rows: the model of this session (a button opens the model picker, as `/model` does), the thinking level
 /// (`/thinking` records it), the session's cache lifetime (the cache row shows the harness value until the session
-/// chooses its own), and the action bar: Restart (`/restart`) and Update (`/update`).
+/// chooses its own), and the actions: the action bar with Restart (`/restart`), then the update check (`/update check`).
 fn session_rows(settings: &Value, session: &SessionValues) -> Vec<SettingRow> {
     let model = SettingRow {
         id: "session.model".into(),
@@ -155,10 +155,10 @@ fn session_rows(settings: &Value, session: &SessionValues) -> Vec<SettingRow> {
             key: SessionKey::CacheRetention,
         }),
     };
-    vec![model, thinking, cache, action_bar()]
+    vec![model, thinking, cache, action_bar(), update_row()]
 }
 
-/// The action bar of the Session section: Restart and Update, each a slash command the host runs (`/restart`, `/update`).
+/// The action bar of the Session section: Manage skills and Restart, each a slash command the host runs.
 fn action_bar() -> SettingRow {
     SettingRow {
         id: "session.actions".into(),
@@ -177,18 +177,42 @@ fn action_bar() -> SettingRow {
                 tone: Tone::Accent,
                 command: "restart".into(),
             },
-            Button {
-                label: format!("Update · {}", env!("CARGO_PKG_VERSION")),
-                tone: Tone::Ok,
-                command: "update".into(),
-            },
         ]),
         value: Value::Null,
         help: "Manage skills: the skills this session sees, each on or off for this session or by default, and the \
                skill shop (/skills). Restart: restarts into the installed spidair and reopens this session (/restart); \
-               running jobs and subagents are listed first, with a confirm. Update: installs the newest signed release, \
-               then offers the restart (/update). The label is the version running now: /update check looks for a newer one."
+               running jobs and subagents are listed first, with a confirm."
             .into(),
+        warn: None,
+        save: None,
+    }
+}
+
+/// The update row, on a line of its own so it fits a narrow panel. Its button only checks: the screen swaps in the
+/// install button when a check finds a newer release for this platform (`UiRequest::SetUpdate`). The help is one line
+/// and names the running version.
+fn update_row() -> SettingRow {
+    SettingRow {
+        id: "session.update".into(),
+        section: Section::Session,
+        owner: None,
+        group: String::new(),
+        label: String::new(),
+        kind: RowKind::Buttons(vec![Button {
+            label: "Check for new version".into(),
+            tone: Tone::Ok,
+            command: "update check".into(),
+        }]),
+        value: Value::Null,
+        help: format!(
+            "Running {}{}",
+            env!("CARGO_PKG_VERSION"),
+            if crate::build_identity::is_dev_build() {
+                " (dev)"
+            } else {
+                ""
+            }
+        ),
         warn: None,
         save: None,
     }

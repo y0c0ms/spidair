@@ -350,7 +350,15 @@ async fn a_release_without_the_archive_for_this_target_is_refused() {
     .await;
     let client = client(&server, None);
     let (_home, layout) = home();
-    let error = install(&client, &layout, &fixture.trust(), None, &Version::new(0, 1, 0))
+    let current = Version::new(0, 1, 0);
+    // It is not offered as an update, and naming it says what is missing.
+    assert_eq!(
+        check(&client, &current).await.unwrap(),
+        Check::UpToDate {
+            current: current.clone()
+        }
+    );
+    let error = install(&client, &layout, &fixture.trust(), Some(&fixture.version), &current)
         .await
         .err()
         .unwrap()

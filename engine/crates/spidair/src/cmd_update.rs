@@ -191,9 +191,13 @@ fn confirm(question: &str) -> Result<bool, UpdateError> {
 pub(crate) fn spawn_tui(ui: UnboundedSender<UiRequest>, agent_dir: &Path, args: &str) {
     let settings = spidair_config::Settings::load(&agent_dir.join("settings.json")).unwrap_or_default();
     let action = args.trim().to_owned();
+    let dev = crate::build_identity::is_dev_build().then(crate::build_identity::version_string);
     tokio::spawn(async move {
         let outcome = match Layout::locate() {
-            Ok(layout) => run_tui(&ui, UpdateConfig::from_process(&settings.update), &layout, &action).await,
+            Ok(layout) => {
+                let config = UpdateConfig::from_process(&settings.update);
+                run_tui(&ui, config, &layout, &action, dev.as_deref()).await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
@@ -207,6 +211,7 @@ async fn run_tui(
     config: UpdateConfig,
     layout: &Layout,
     action: &str,
+    dev: Option<&str>,
 ) -> Result<(), UpdateError> {
     let current = spidair_update::running_version();
     let client = ReleaseClient::new(config)?;
@@ -227,12 +232,48 @@ async fn run_tui(
             if action.is_empty() && !managed_here(ui, layout)? {
                 return Ok(());
             }
-            let found = check(&client, &current).await?;
-            match &found {
-                Check::UpToDate { current } => notify(ui, &format!("spidair {current} is up to date"), Level::Info),
-                Check::Available { .. } => show_available(ui, layout, &client, &found).await?,
+            if action == "check" {
+                notify(ui, "Checking for a new version…", Level::Info);
             }
-            Ok(())
+            let found = check(&client, &current).await?;
+            let Check::Available { version, .. } = &found else {
+                offer(ui, None);
+                // Short lines: a notice is cut at the panel's edge.
+                let text = match dev {
+                    Some(_) => format!("no release is newer than this dev build ({current})"),
+                    None => format!("spidair {current} is up to date"),
+                };
+                notify(ui, &text, Level::Info);
+                return Ok(());
+            };
+            // A development build is not a release, so a check never calls one an update; a bare /update in a release
+            // install still asks to install it.
+            if dev.is_some() && action == "check" {
+                offer(ui, None);
+                notify(
+                    ui,
+                    &format!("{version} is released; not offered to a dev build"),
+                    Level::Info,
+                );
+                if layout.is_managed(&std::env::current_exe().map_err(UpdateError::Io)?) {
+                    notify(ui, "/update installs it over this dev build", Level::Info);
+                }
+                return Ok(());
+            }
+            // Installed by an earlier /update and not restarted into: there is nothing left to install.
+            if layout.current()?.as_ref() == Some(version) {
+                offer(ui, None);
+                notify(
+                    ui,
+                    &format!("spidair {version} is installed; /restart runs it in this session"),
+                    Level::Info,
+                );
+                return Ok(());
+            }
+            if dev.is_none() {
+                offer(ui, Some(version.to_string()));
+            }
+            show_available(ui, layout, &client, &found).await
         }
         other => {
             notify(
@@ -281,6 +322,7 @@ async fn show_available(
     }
     let trust = ReleaseTrust::embedded()?;
     let outcome = install(client, layout, &trust, None, current).await?;
+    offer(ui, None);
     notify(ui, &format!("spidair {} installed", outcome.version), Level::Info);
     notify(
         ui,
@@ -308,6 +350,11 @@ fn dev_build_message(layout: &Layout) -> String {
         layout.root().display(),
         install_script()
     )
+}
+
+/// Tells the Settings tab which newer release its button installs (`None`: the button checks again).
+fn offer(ui: &UnboundedSender<UiRequest>, version: Option<String>) {
+    ui.send(UiRequest::SetUpdate(version)).ok();
 }
 
 fn notify(ui: &UnboundedSender<UiRequest>, text: &str, level: Level) {
@@ -394,7 +441,14 @@ mod tests {
     }
 
     fn newer_release() -> serde_json::Value {
-        json!([{"tag_name": "v9.9.9", "body": "- faster", "draft": false, "prerelease": false, "assets": []}])
+        let asset = |name: &str| json!({"name": name, "browser_download_url": format!("/d/{name}"), "size": 1});
+        let archive = if cfg!(windows) {
+            "spidair-9.9.9-x86_64-pc-windows-gnu.zip"
+        } else {
+            "spidair-9.9.9-x86_64-unknown-linux-gnu.tar.gz"
+        };
+        json!([{"tag_name": "v9.9.9", "body": "- faster", "draft": false, "prerelease": false,
+            "assets": [asset(archive), asset("SHA384SUMS"), asset("SHA384SUMS.mldsa")]}])
     }
 
     fn source(server: &wiremock::MockServer) -> UpdateConfig {
@@ -418,10 +472,118 @@ mod tests {
         (text, level)
     }
 
+    fn seen_as(request: UiRequest) -> String {
+        match request {
+            UiRequest::SetUpdate(version) => format!("offer {version:?}"),
+            UiRequest::Notify { text, .. } => text,
+            UiRequest::Confirm { title, reply, .. } => {
+                reply.send(false).unwrap();
+                title
+            }
+            _ => panic!("an unexpected request"),
+        }
+    }
+
+    /// What a run sent to the screen: the offers on the Settings button, the notices, and the titles of the dialogs
+    /// (answered no).
+    async fn screen_of(server: &wiremock::MockServer, layout: &Layout, action: &str, dev: Option<&str>) -> Vec<String> {
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let seen = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(request) = rx.recv().await {
+                seen.push(seen_as(request));
+            }
+            seen
+        });
+        run_tui(&ui, source(server), layout, action, dev).await.unwrap();
+        drop(ui);
+        seen.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_command_reads_the_source_of_the_settings_file_and_answers_on_the_screen() {
+        let server = wiremock::MockServer::start().await;
+        releases_at(&server, newer_release()).await;
+        let agent = tempfile::tempdir().unwrap();
+        let settings = json!({"update": {"baseUrl": server.uri(), "repo": "y0c0ms/spidair"}});
+        std::fs::write(agent.path().join("settings.json"), settings.to_string()).unwrap();
+        let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_tui(ui, agent.path(), " check ");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await;
+        let Ok(Some(UiRequest::Notify { text, .. })) = first else {
+            panic!("a notice")
+        };
+        assert_eq!(text, "Checking for a new version…");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_offers_only_a_newer_release_on_the_settings_button() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        let server = wiremock::MockServer::start().await;
+        releases_at(&server, newer_release()).await;
+        let seen = screen_of(&server, &layout, "check", None).await;
+        assert_eq!(
+            seen,
+            [
+                "Checking for a new version…",
+                "offer Some(\"9.9.9\")",
+                "Install spidair 9.9.9?"
+            ]
+        );
+
+        let older = wiremock::MockServer::start().await;
+        releases_at(&older, json!([{"tag_name": "v0.0.1"}])).await;
+        let seen = screen_of(&older, &layout, "check", None).await;
+        assert_eq!(seen[1], "offer None");
+        assert!(seen[2].ends_with("is up to date"), "{seen:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_development_build_is_never_offered_an_update() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        let server = wiremock::MockServer::start().await;
+        releases_at(&server, newer_release()).await;
+        let build = "0.2.11 (dev, abc123, built 2026-12-24)";
+        let current = spidair_update::running_version();
+        let seen = screen_of(&server, &layout, "check", Some(build)).await;
+        assert_eq!(seen[1], "offer None", "{seen:?}");
+        assert_eq!(seen[2], "9.9.9 is released; not offered to a dev build");
+        assert_eq!(seen.len(), 3, "no dialog: {seen:?}");
+
+        let older = wiremock::MockServer::start().await;
+        releases_at(&older, json!([])).await;
+        let seen = screen_of(&older, &layout, "check", Some(build)).await;
+        assert_eq!(seen[2], format!("no release is newer than this dev build ({current})"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_already_installed_asks_for_a_restart_and_is_not_offered_again() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::for_home(home.path());
+        let installed = Version::new(9, 9, 9);
+        std::fs::create_dir_all(layout.version_dir(&installed)).unwrap();
+        std::fs::write(layout.binary(&installed), "x").unwrap();
+        layout.swap_to(&installed).unwrap();
+        let server = wiremock::MockServer::start().await;
+        releases_at(&server, newer_release()).await;
+        let seen = screen_of(&server, &layout, "check", None).await;
+        assert_eq!(
+            seen[1..],
+            [
+                "offer None",
+                "spidair 9.9.9 is installed; /restart runs it in this session"
+            ]
+        );
+    }
+
     /// The confirm dialog the check asks, answered no; its title and message.
     async fn confirm_asked(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiRequest>) -> (String, String) {
-        let Some(UiRequest::Confirm { title, message, reply }) = rx.recv().await else {
-            panic!("a confirm dialog")
+        let (title, message, reply) = loop {
+            if let UiRequest::Confirm { title, message, reply } = rx.recv().await.expect("a confirm dialog") {
+                break (title, message, reply);
+            }
         };
         reply.send(false).unwrap();
         (title, message)
@@ -552,10 +714,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let layout = Layout::for_home(home.path());
-        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
-        let Some(UiRequest::Notify { text, level, .. }) = rx.recv().await else {
-            panic!("a notice")
-        };
+        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
+        assert_eq!(notice_of(&mut rx).await.0, "Checking for a new version…");
+        assert!(matches!(rx.recv().await, Some(UiRequest::SetUpdate(None))));
+        let (text, level) = notice_of(&mut rx).await;
         assert_eq!(level, Level::Info);
         assert_eq!(
             text,
@@ -571,7 +733,7 @@ mod tests {
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let layout = Layout::for_home(home.path());
         let asked = tokio::spawn(async move { confirm_asked(&mut rx).await });
-        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
+        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
         let (title, message) = asked.await.unwrap();
         assert_eq!(title, "Install spidair 9.9.9?");
         assert!(
@@ -593,7 +755,7 @@ mod tests {
         let (ui, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let layout = Layout::for_home(home.path());
-        run_tui(&ui, source(&server), &layout, "check").await.unwrap();
+        run_tui(&ui, source(&server), &layout, "check", None).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -603,12 +765,12 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let (ui, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for action in ["rollback", ""] {
-            run_tui(&ui, source(&server), &layout, action).await.unwrap();
+            run_tui(&ui, source(&server), &layout, action, None).await.unwrap();
             let (text, level) = notice_of(&mut rx).await;
             assert_eq!(level, Level::Error);
             assert!(text.contains("development build"), "{action}: {text}");
         }
-        run_tui(&ui, source(&server), &layout, "bogus").await.unwrap();
+        run_tui(&ui, source(&server), &layout, "bogus", None).await.unwrap();
         let (text, level) = notice_of(&mut rx).await;
         assert_eq!(level, Level::Error);
         assert!(text.contains("unknown argument \"bogus\""), "{text}");

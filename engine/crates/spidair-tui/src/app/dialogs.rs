@@ -244,6 +244,13 @@ impl App {
         }
     }
 
+    /// The newer release the Settings tab offers (`None`: its button checks for one).
+    fn set_update(&mut self, version: Option<String>) {
+        if let Some(settings) = self.side.view_mut::<SettingsSide>() {
+            settings.set_update(version);
+        }
+    }
+
     /// Applies an extension UI request that arrived at `now`.
     #[expect(
         clippy::too_many_lines,
@@ -312,6 +319,7 @@ impl App {
             UiRequest::Voice(event) => self.voice_event(event, now),
             UiRequest::VoiceConfigured(configured) => self.voice.configured = configured,
             UiRequest::SetCommandData(data) => self.set_command_data(*data),
+            UiRequest::SetUpdate(version) => self.set_update(version),
             UiRequest::ModelsRefreshed(refresh) => self.models_refreshed(*refresh),
             UiRequest::SetTodo(state) => self.show_todo(*state), // one arm; the state is computed by the host
             UiRequest::ReplaceTranscript(events) => self.replace_transcript(&events, now),

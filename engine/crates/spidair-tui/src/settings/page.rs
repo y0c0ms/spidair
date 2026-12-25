@@ -151,6 +151,13 @@ impl SettingsPage {
         }
     }
 
+    /// Replaces the row with `row`'s id by `row`; the cursor stays where it is. Nothing happens without such a row.
+    pub fn set_row(&mut self, row: SettingRow) {
+        if let Some(old) = self.rows.iter_mut().find(|old| old.id == row.id) {
+            *old = row;
+        }
+    }
+
     /// The focused button of the cursor's buttons row (0 on any other row).
     pub fn button(&self) -> usize {
         self.button

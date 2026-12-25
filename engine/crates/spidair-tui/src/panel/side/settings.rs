@@ -34,6 +34,8 @@ const TITLE: &str = "Settings";
 const THEME_ID: &str = "theme";
 /// The row of the glyph tier, saved in the user's settings file under `status-line.icons`.
 const GLYPHS_ID: &str = "status-line.icons";
+/// The row of the update button: the host's button checks for a newer release, and one that was found replaces it.
+const UPDATE_ID: &str = "session.update";
 /// The lines under the list: the help of the row under the cursor, and its warning (or a rejected edit's error).
 const DETAIL_LINES: u16 = 2;
 /// Columns of the value at the end of a row, at most: a long value takes less of the label.
@@ -180,6 +182,10 @@ pub struct SettingsSide {
     filtering: bool,
     /// The theme `settings.json` names (the saved one). A Theme row that holds another value is a preview.
     theme_saved: Option<String>,
+    /// The newer release the last check found, which the update button offers to install.
+    update: Option<String>,
+    /// The update row as the host sent it: what the button goes back to when there is nothing to offer.
+    check_row: Option<SettingRow>,
     /// The first line of the list the last frame drew, and how many lines it had room for.
     start: usize,
     height: usize,
@@ -204,6 +210,8 @@ impl SettingsSide {
             filter: String::new(),
             filtering: false,
             theme_saved: None,
+            update: None,
+            check_row: None,
             start: 0,
             height: 0,
             scrolled: false,
@@ -214,8 +222,34 @@ impl SettingsSide {
     /// filter stays on.
     pub fn set_rows(&mut self, rows: Vec<SettingRow>) {
         self.theme_saved = theme_value(&rows);
+        self.check_row = rows.iter().find(|row| row.id == UPDATE_ID).cloned();
         self.page.replace_rows(rows);
+        self.show_update();
         self.apply_filter();
+    }
+
+    /// Offers `version` on the update button (`None`: the button checks for a new version again).
+    pub fn set_update(&mut self, version: Option<String>) {
+        self.update = version;
+        self.show_update();
+        self.apply_filter();
+    }
+
+    /// Writes the update row for what is known: the host's check button, or the install of the release found.
+    fn show_update(&mut self) {
+        let Some(mut row) = self.check_row.clone() else {
+            return;
+        };
+        if let Some(version) = &self.update {
+            row.kind = RowKind::Buttons(vec![Button {
+                label: format!("Update to {version}"),
+                tone: Tone::Ok,
+                command: "update".into(),
+            }]);
+            // Short: the help is one line of a panel that can be 22 columns wide.
+            row.help = format!("{version}: Enter installs");
+        }
+        self.page.set_row(row);
     }
 
     /// The rows, with the values the tab holds (after its changes).
@@ -495,7 +529,8 @@ impl SettingsSide {
         };
         if let RowKind::Buttons(buttons) = &row.kind {
             let text = row.value.as_str().unwrap_or_default();
-            let label_cols = if row.label.is_empty() { marker.len() } else { 12 };
+            // By columns: the cursor's marker is more bytes than columns.
+            let label_cols = if row.label.is_empty() { width(marker) } else { 12 };
             let mut spans = vec![Span::styled(
                 fit(&format!("{marker}{}", row.label), label_cols),
                 label_style,
@@ -503,7 +538,9 @@ impl SettingsSide {
             spans.push(Span::styled(text.to_owned(), cx.theme.fg(Token::Text)));
             for (at, button) in buttons.iter().enumerate() {
                 spans.push(Span::raw(" "));
-                spans.push(button_span(button, on_cursor && self.page.button() == at, cx));
+                let focused = on_cursor && self.page.button() == at;
+                spans.extend(self.waiting_dot(row, cx));
+                spans.push(button_span(&self.fitted(row, button, cols), focused, cx));
             }
             buf.set_line(area.x, y, &Line::from(spans), area.width);
             return;
@@ -526,6 +563,26 @@ impl SettingsSide {
             Span::styled(clip_to(&value, value_cols), value_style),
         ];
         buf.set_line(area.x, y, &Line::from(spans), area.width);
+    }
+
+    /// The dot before the install button: a release waiting is seen without the cursor on it.
+    fn waiting_dot(&self, row: &SettingRow, cx: &RenderCtx<'_>) -> Option<Span<'static>> {
+        let dot = if cx.icons == IconMode::Ascii { "* " } else { "● " };
+        (row.id == UPDATE_ID && self.update.is_some()).then(|| Span::styled(dot, cx.theme.fg(Token::Success)))
+    }
+
+    /// The update button with a shorter label when the panel is too narrow for the whole one.
+    fn fitted(&self, row: &SettingRow, button: &Button, cols: usize) -> Button {
+        let mut button = button.clone();
+        // The marker, the space before the button, its brackets and the dot.
+        let around = 5 + if self.update.is_some() { 2 } else { 0 };
+        if row.id == UPDATE_ID && width(&button.label) + around > cols {
+            button.label = match &self.update {
+                Some(version) => format!("Update {version}"),
+                None => "Check version".to_owned(),
+            };
+        }
+        button
     }
 
     /// The help of the row under the cursor, then its warning, or a rejected edit's error in the warning's place.
@@ -1167,6 +1224,102 @@ mod tests {
                 .any(|l| l.contains(" Restart ") && l.contains("[Update · 0.2.9]")),
             "{lines:?}"
         );
+    }
+
+    /// The host's update row: the check button.
+    fn update_row() -> SettingRow {
+        SettingRow {
+            id: UPDATE_ID.into(),
+            kind: RowKind::Buttons(vec![Button {
+                label: "Check for new version".into(),
+                tone: Tone::Ok,
+                command: "update check".into(),
+            }]),
+            help: "Running 0.2.11.".into(),
+            ..actions()
+        }
+    }
+
+    #[test]
+    fn the_update_button_checks_until_a_newer_release_is_found() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![update_row()]);
+        let lines = lines_of(&mut tab, 40, 4).join("\n");
+        assert!(lines.contains("[Check for new version]"), "{lines}");
+        assert!(!lines.contains('●') && !lines.contains("Update"), "{lines}");
+        tab.on_key(key(KeyCode::Enter));
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("update check".into())));
+
+        tab.set_update(Some("0.2.12".into()));
+        // The host sends the rows again (with its check button) after many things: the offer stays.
+        tab.set_rows(vec![update_row()]);
+        let lines = lines_of(&mut tab, 40, 4).join("\n");
+        assert!(lines.contains("● [Update to 0.2.12]"), "{lines}");
+        assert!(!lines.contains("Check for new version"), "{lines}");
+        assert!(lines.contains("0.2.12: Enter installs"), "{lines}");
+        assert!(
+            lines_with(&mut tab, 40, 4, IconMode::Ascii)
+                .join("\n")
+                .contains("* [Update to 0.2.12]")
+        );
+        tab.on_key(key(KeyCode::Enter));
+        assert_eq!(tab.take_request(), Some(ViewRequest::RunCommand("update".into())));
+
+        // A narrow panel gets shorter labels, whole.
+        let narrow = lines_of(&mut tab, 22, 4).join("\n");
+        assert!(narrow.contains("● [Update 0.2.12]"), "{narrow}");
+        tab.set_update(None);
+        let narrow = lines_of(&mut tab, 22, 4).join("\n");
+        assert!(narrow.contains("[Check version]"), "{narrow}");
+        let lines = lines_of(&mut tab, 40, 4).join("\n");
+        assert!(
+            lines.contains("[Check for new version]") && !lines.contains('●'),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_label_that_just_fits_stays_whole() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![update_row()]);
+        // Two columns of marker, a space, then the 23 of the button.
+        assert!(lines_of(&mut tab, 26, 4).concat().contains("[Check for new version]"));
+        assert!(lines_of(&mut tab, 25, 4).concat().contains("[Check version]"));
+    }
+
+    /// Whether the cell where `text` starts is drawn in reverse video (how a focused button is told apart).
+    fn reversed(tab: &mut SettingsSide, text: &str) -> bool {
+        let theme = Theme::default();
+        let cx = RenderCtx {
+            theme: &theme,
+            low_motion: true,
+            now: std::time::Instant::now(),
+            icons: IconMode::Unicode,
+        };
+        let area = Rect::new(0, 0, 60, 6);
+        let mut buf = Buffer::empty(area);
+        tab.render(area, &mut buf, &cx);
+        for y in 0..area.height {
+            let line: String = (0..area.width).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+            if let Some((before, _)) = line.split_once(text) {
+                let x = u16::try_from(before.chars().count()).unwrap();
+                let style = buf[(x, y)].style();
+                return style.fg == theme.fg(Token::Text).fg && style.add_modifier.contains(Modifier::REVERSED);
+            }
+        }
+        panic!("{text} is not on screen");
+    }
+
+    #[test]
+    fn only_the_button_under_the_cursor_is_drawn_as_focused() {
+        let mut tab = SettingsSide::new();
+        tab.set_rows(vec![actions(), update_row()]);
+        assert!(reversed(&mut tab, "Restart"));
+        assert!(!reversed(&mut tab, "[Update"), "the other button of the row");
+        assert!(!reversed(&mut tab, "[Check"), "a button of another row");
+        tab.on_key(key(KeyCode::Right));
+        assert!(reversed(&mut tab, "[Update"));
+        assert!(!reversed(&mut tab, "Restart"));
     }
 
     #[test]
