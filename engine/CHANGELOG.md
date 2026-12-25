@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- tests: the test of steering, interrupting and stopping a subagent waits for the interrupt before it stops the run; it failed by chance under load and held up merges (engine/interrupt-test-waits)
 - todo: an answer in the Todo tab asks before its request re-writes a cached prompt, and one given while the engine stops for a restart leaves the question open instead of being lost (engine/todo-answer-asks-first)
 
 ## 2026-12-24

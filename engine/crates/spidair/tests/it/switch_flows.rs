@@ -683,6 +683,12 @@ async fn a_running_async_child_is_statused_steered_interrupted_and_stopped() {
         role(b) == "parent" && tool_results(b).iter().any(|r| r.starts_with("Interrupted run-"))
     })
     .await;
+    // That answer comes when the abort is sent. The run is interrupted once its child says so, and its report then wakes the
+    // parent: a stop before that is the run's only end, and one during the parent's turn is refused.
+    env.until_request("the interrupted child's report", |b| {
+        role(b) == "parent" && user_text(b).contains("interrupted")
+    })
+    .await;
     rpc.prompt("parent stop now").await;
     let stopped = env
         .until_request("the stop's answer", |b| {
