@@ -1,5 +1,5 @@
 //! Edit tool behaviours found unpinned by mutation testing (`cargo mutants -p spidair-tools`): argument repair,
-//! adjacent edits, Pi's fuzzy match widened to whole lines, CRLF seams, the display diff, and the per-file lock.
+//! adjacent edits, the fuzzy match, CRLF seams, the display diff, and the per-file lock.
 #![expect(clippy::unwrap_used, reason = "test helpers fail loudly")]
 
 use std::path::Path;
@@ -59,8 +59,7 @@ async fn adjacent_edits_do_not_overlap() {
 }
 
 #[tokio::test]
-async fn fuzzy_edits_rewrite_only_the_lines_they_touch() {
-    // Line 3's trailing spaces would be trimmed if it were rewritten from the fuzzy text.
+async fn fuzzy_edits_rewrite_only_what_matched() {
     let content = "l1\nit\u{2019}s\nl3  \nthat\u{2019}s\nl5";
     let new = edited(content, &[["it's", "it is"], ["that's", "that is"]]).await;
     assert_eq!(new, "l1\nit is\nl3  \nthat is\nl5");
@@ -70,10 +69,10 @@ async fn fuzzy_edits_rewrite_only_the_lines_they_touch() {
 async fn fuzzy_edits_spanning_lines() {
     let new = edited("x\nfoo \u{2018}a\u{2019}\nbar\ny", &[["'a'\nbar", "A\nBAR"]]).await;
     assert_eq!(new, "x\nfoo A\nBAR\ny");
-    // A second edit starting on the line of the first and reaching the next line joins its group.
+    // A second edit starting on the line of the first and reaching the next line; the quotes nobody named stay.
     let content = "l1\nfoo \u{2018}a\u{2019} bar \u{2018}b\u{2019}\nnext \u{2018}c\u{2019}\nend";
     let new = edited(content, &[["'a'", "A"], ["'b'\nnext", "B\nNEXT"]]).await;
-    assert_eq!(new, "l1\nfoo A bar B\nNEXT 'c'\nend");
+    assert_eq!(new, "l1\nfoo A bar B\nNEXT \u{2018}c\u{2019}\nend");
 }
 
 #[tokio::test]
@@ -85,14 +84,11 @@ async fn fuzzy_edits_at_the_end_of_the_file() {
     );
     // A match ending with the file's last newline.
     assert_eq!(edited("a\nit\u{2019}s\n", &[["it's\n", "it is\n"]]).await, "a\nit is\n");
-    // A last line of only spaces has no line in the fuzzy text: Pi refuses rather than rewrite it.
-    let (out, new) = edit("say \u{201C}hi\u{201D}\n  ", &[["say \"hi\"", "bye"]]).await;
+    // A last line of only spaces stays.
     assert_eq!(
-        blocks_text(&out.content),
-        "Cannot preserve unchanged lines because the base content has a different line count."
+        edited("say \u{201C}hi\u{201D}\n  ", &[["say \"hi\"", "bye"]]).await,
+        "bye\n  "
     );
-    assert!(out.is_error);
-    assert_eq!(new, "say \u{201C}hi\u{201D}\n  ");
 }
 
 #[tokio::test]

@@ -1,13 +1,16 @@
 //! Matching and diffing for the edit tool (Pi's `edit-diff.js`): exact match first, then a fuzzy match over text
-//! with trailing whitespace, smart quotes, unicode dashes and spaces normalised; replacements spliced into the
-//! original so untouched lines keep their line endings; a display diff and a unified patch for the UI.
+//! with trailing whitespace, smart quotes, unicode dashes and spaces normalised ([`Fuzzy`]); replacements spliced into the
+//! original so everything beside them keeps its bytes; a display diff and a unified patch for the UI. Pi rewrites the whole
+//! line of a fuzzy match from the normalised text, which turned an `r²` beside it into `r2`.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use similar::{DiffTag, TextDiff};
-use unicode_normalization::UnicodeNormalization;
+
+use crate::fuzzy::Fuzzy;
 
 /// One requested replacement.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -31,30 +34,19 @@ pub(crate) fn normalize_to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// The text fuzzy matching compares (Pi's `normalizeForFuzzyMatch`).
+/// The text fuzzy matching compares.
 fn normalize_for_fuzzy(text: &str) -> String {
-    let nfkc: String = text.nfkc().collect();
-    let trimmed: Vec<&str> = nfkc.split('\n').map(str::trim_end).collect();
-    trimmed
-        .join("\n")
-        .chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            c => c,
-        })
-        .collect()
+    Fuzzy::of(text).text
 }
 
-/// Where `old` is in `content`: exact, else in the fuzzy normalised content (offsets then refer to that text).
-fn fuzzy_find(content: &str, old: &str) -> Option<(usize, usize, bool)> {
-    if let Some(i) = content.find(old) {
-        return Some((i, old.len(), false));
-    }
-    let old = normalize_for_fuzzy(old);
-    normalize_for_fuzzy(content).find(&old).map(|i| (i, old.len(), true))
+/// Where `old` is in `content`, and at how many places: the exact text, else what the fuzzy match takes for it. A place that
+/// only looks like an exact one counts too: the model may have meant that.
+fn find(content: &str, fuzzy: &Fuzzy, old: &str) -> Option<(Range<usize>, usize)> {
+    let alike = fuzzy.find_all(old);
+    let Some(at) = content.find(old) else {
+        return alike.first().map(|first| (first.clone(), alike.len()));
+    };
+    Some((at..at + old.len(), alike.len().max(content.matches(old).count())))
 }
 
 /// Rejects an edit whose oldText equals its newText (after LF normalisation) before the file is read: nothing would
@@ -84,8 +76,7 @@ fn edit_error(path: &str, i: usize, total: usize, one: &str, many: &str) -> Stri
 }
 
 /// Applies `edits` to LF-normalised `content`, all matched against the original; returns the new text and the
-/// replacements made. When any edit needs the fuzzy match, the edits apply in fuzzy space and only the lines
-/// they touch are rewritten from it.
+/// replacements made.
 pub(crate) fn apply_edits(content: &str, edits: &[Edit], path: &str) -> Result<(String, Vec<Replacement>), String> {
     let n = edits.len();
     let edits: Vec<Edit> = edits
@@ -102,26 +93,16 @@ pub(crate) fn apply_edits(content: &str, edits: &[Edit], path: &str) -> Result<(
         );
         return Err(edit_error(path, i, n, &one, &many));
     }
-    let fuzzy = edits
-        .iter()
-        .any(|e| fuzzy_find(content, &e.old_text).is_some_and(|m| m.2));
-    let base = if fuzzy {
-        normalize_for_fuzzy(content)
-    } else {
-        content.to_owned()
-    };
+    let fuzzy = Fuzzy::of(content);
     let mut matched = Vec::with_capacity(n);
     for (i, e) in edits.iter().enumerate() {
-        let Some((index, len, _)) = fuzzy_find(&base, &e.old_text) else {
+        let Some((at, count)) = find(content, &fuzzy, &e.old_text) else {
             let one = "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.";
             let many = "Could not find edits[{i}] in {path}. The oldText must match exactly including all whitespace and newlines.";
             let mut msg = edit_error(path, i, n, one, many);
             msg.push_str(&closest_match(content, &e.old_text));
             return Err(msg);
         };
-        let count = normalize_for_fuzzy(&base)
-            .matches(&normalize_for_fuzzy(&e.old_text))
-            .count();
         if count > 1 {
             let one = format!(
                 "Found {count} occurrences of the text in {{path}}. The text must be unique. Please provide more context to make it unique."
@@ -132,8 +113,8 @@ pub(crate) fn apply_edits(content: &str, edits: &[Edit], path: &str) -> Result<(
             return Err(edit_error(path, i, n, &one, &many));
         }
         matched.push(Replacement {
-            index,
-            len,
+            index: at.start,
+            len: at.len(),
             new_text: e.new_text.clone(),
             edit: i,
         });
@@ -147,12 +128,7 @@ pub(crate) fn apply_edits(content: &str, edits: &[Edit], path: &str) -> Result<(
             ));
         }
     }
-    let replacements = if fuzzy {
-        widen_to_lines(content, &base, &matched)?
-    } else {
-        matched
-    };
-    let new = apply_replacements(content, &replacements, 0);
+    let new = apply_replacements(content, &matched);
     if new == content {
         return Err(if n == 1 {
             format!(
@@ -162,7 +138,7 @@ pub(crate) fn apply_edits(content: &str, edits: &[Edit], path: &str) -> Result<(
             format!("No changes made to {path}. The replacements produced identical content.")
         });
     }
-    Ok((new, replacements))
+    Ok((new, matched))
 }
 
 /// A pointer to the lines of `content` most like `old`, for the not-found error: the window of as many lines as `old`
@@ -254,10 +230,14 @@ fn likely_windows(file: &[String], want: &[String], k: usize) -> Vec<usize> {
     );
     let starts = file.len() - k + 1;
     let step = (starts.saturating_mul(k) / MAX_PAIRS).max(1);
+    let size = |a: &Counts| -> usize { a.iter().map(|n| usize::from(*n)).sum() };
     let mut scored: Vec<(usize, usize)> = (0..starts)
         .map(|s| {
-            let lines = (0..k.min(want.len())).step_by(step);
-            (lines.map(|i| shared(&file[s + i], &want[i])).sum(), s)
+            let pairs = || (0..k.min(want.len())).step_by(step).map(|i| (&file[s + i], &want[i]));
+            let common: usize = pairs().map(|(a, b)| shared(a, b)).sum();
+            let all: usize = pairs().map(|(a, b)| size(a) + size(b)).sum();
+            // As the similarity is measured: a long line holds every character of a short one and is not like it.
+            (common * 1_000_000 / all.max(1), s)
         })
         .collect();
     scored.sort_by_key(|&(score, s)| (std::cmp::Reverse(score), s));
@@ -267,75 +247,17 @@ fn likely_windows(file: &[String], want: &[String], k: usize) -> Vec<usize> {
     windows
 }
 
-/// Applies sorted, disjoint `replacements` whose offsets are relative to `offset`.
-fn apply_replacements(content: &str, replacements: &[Replacement], offset: usize) -> String {
+/// Applies sorted, disjoint `replacements`.
+fn apply_replacements(content: &str, replacements: &[Replacement]) -> String {
     let mut out = String::with_capacity(content.len());
     let mut pos = 0;
     for r in replacements {
-        out.push_str(&content[pos..r.index - offset]);
+        out.push_str(&content[pos..r.index]);
         out.push_str(&r.new_text);
-        pos = r.index - offset + r.len;
+        pos = r.index + r.len;
     }
     out.push_str(&content[pos..]);
     out
-}
-
-/// Byte spans of the lines of `text`, each with its newline.
-fn line_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut start = 0;
-    for (i, _) in text.match_indices('\n') {
-        spans.push((start, i + 1));
-        start = i + 1;
-    }
-    if start < text.len() {
-        spans.push((start, text.len()));
-    }
-    spans
-}
-
-/// Turns replacements matched in fuzzy `base` into replacements of whole lines of `original`.
-fn widen_to_lines(original: &str, base: &str, matched: &[Replacement]) -> Result<Vec<Replacement>, String> {
-    let (orig_lines, base_lines) = (line_spans(original), line_spans(base));
-    if orig_lines.len() != base_lines.len() {
-        return Err("Cannot preserve unchanged lines because the base content has a different line count.".into());
-    }
-    let outside = || "Replacement range is outside the base content.".to_owned();
-    let mut groups: Vec<(usize, usize, Vec<Replacement>)> = Vec::new();
-    for r in matched {
-        let start = base_lines
-            .iter()
-            .position(|&(s, e)| r.index >= s && r.index < e)
-            .ok_or_else(outside)?;
-        let end = start
-            + base_lines[start..]
-                .iter()
-                .take_while(|&&(_, e)| e < r.index + r.len)
-                .count();
-        if end >= base_lines.len() {
-            return Err(outside());
-        }
-        match groups.last_mut() {
-            Some(g) if start < g.1 => {
-                g.1 = g.1.max(end + 1);
-                g.2.push(r.clone());
-            }
-            _ => groups.push((start, end + 1, vec![r.clone()])),
-        }
-    }
-    Ok(groups
-        .into_iter()
-        .map(|(start, end, reps)| {
-            let (from, to) = (base_lines[start].0, base_lines[end - 1].1);
-            let index = orig_lines[start].0;
-            Replacement {
-                index,
-                len: orig_lines[end - 1].1 - index,
-                new_text: apply_replacements(&base[from..to], &reps, from),
-                edit: reps[0].edit,
-            }
-        })
-        .collect())
 }
 
 /// Applies replacements matched in `normalize_to_lf(original)` to `original`: text outside them keeps its bytes and
@@ -454,9 +376,8 @@ fn format_display_diff(parts: &[(char, Vec<&str>)], width: usize, context: usize
             (false, true) => (0, n.saturating_sub(context)),
             (false, false) => (0, n),
         };
-        let shown = |range: std::ops::Range<usize>, no: usize| {
-            raw[range].iter().zip(no..).map(|(l, n)| format!(" {n:>width$} {l}"))
-        };
+        let shown =
+            |range: Range<usize>, no: usize| raw[range].iter().zip(no..).map(|(l, n)| format!(" {n:>width$} {l}"));
         out.extend(shown(0..head, old_no));
         let tail = tail.max(head);
         if tail > head && (last_was_change || next_change) {
@@ -538,14 +459,39 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_groups_edits_on_one_line() {
+    fn a_fuzzy_edit_changes_only_what_matched() {
+        let one = |content: &str, old: &str, new: &str| apply_edits(content, &[e(old, new)], "p").map(|(text, _)| text);
+        assert_eq!(
+            one("area = r\u{b2} \u{2014} total  \n", "- total", "- sum").unwrap(),
+            "area = r\u{b2} - sum  \n"
+        );
         let c = "x \u{2013} y \u{2013} z  \nkeep\u{00A0} \n";
         let (new, reps) = apply_edits(c, &[e("x -", "X -"), e("- z", "- Z")], "p").unwrap();
-        assert_eq!(new, "X - y - Z\nkeep\u{00A0} \n");
-        assert_eq!(reps.len(), 1);
-        // NFKC turning one line into two breaks the line mapping.
-        let err = apply_edits("a\u{2028}b \u{2013}\n", &[e("b -", "c")], "p");
-        assert!(err.is_ok() || err.unwrap_err().starts_with("Cannot preserve"));
+        assert_eq!((new.as_str(), reps.len()), ("X - y - Z  \nkeep\u{00A0} \n", 2));
+        // An exact edit beside a fuzzy one, on the same line.
+        let (new, _) = apply_edits("\u{bd} a \u{2019}b\u{2019} c", &[e("'b'", "B"), e("c", "C")], "p").unwrap();
+        assert_eq!(new, "\u{bd} a B C");
+        assert!(
+            one("foobar = 1\n", "foo ", "qux ")
+                .unwrap_err()
+                .starts_with("Could not find the exact text in p.")
+        );
+    }
+
+    #[test]
+    fn a_text_that_is_there_twice_is_refused_also_when_one_only_looks_like_it() {
+        let count = |content: &str, old: &str| apply_edits(content, &[e(old, "new")], "p").map(|(new, _)| new);
+        for content in ["it's it's", "it's it\u{2019}s", "it\u{2019}s it\u{2019}s"] {
+            let error = count(content, "it's").unwrap_err();
+            assert!(
+                error.starts_with("Found 2 occurrences of the text in p."),
+                "{content}: {error}"
+            );
+        }
+        // The exact text with its space is there once; the other place is part of a word.
+        assert_eq!(count("foo = foobar", "foo ").unwrap(), "new= foobar");
+        assert_eq!(count("a  b", "  ").unwrap(), "anewb");
+        assert!(count("a  b  c", "  ").unwrap_err().starts_with("Found 2"));
     }
 
     #[test]
@@ -634,6 +580,19 @@ mod tests {
         assert_eq!(shown, [format!(" 1 | {}", &a[..100]), format!(">2 | {}", &b[..100])]);
         let (_, shown) = hint(&format!("{a}{a}\n"), &format!("{a}{}c", &a[1..]));
         assert_eq!(shown, [format!(">1 | {}", "a".repeat(200))], "one line has all of them");
+    }
+
+    /// A long line has all the characters of a short one; six of them hid the line that was meant.
+    #[test]
+    fn the_closest_line_is_the_one_most_alike_and_not_the_longest() {
+        let long = |n: usize| {
+            format!("assert_eq!(registry.find(id{n}).map(|e| e.persist.self_node()), Some(\"a (long) line {n}\"));\n")
+        };
+        let content = format!("{}self.persist(id);\n", (0..8).map(long).collect::<String>());
+        assert_eq!(
+            hint(&content, "self.persist(iq);").0,
+            "Closest match at line 9 (94% similar); first difference at line 9."
+        );
     }
 
     /// Blocks that start alike are told apart by their other lines.

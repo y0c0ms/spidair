@@ -17,6 +17,15 @@ pub fn resolve_to_cwd(input: &str, cwd: &Path) -> PathBuf {
     path::resolve(input, cwd, &home())
 }
 
+/// How a result names the file at `abs` that the argument `input` gave: as it was given, but in full when an `@` at the start
+/// was dropped. The model that meant a folder called `@types` would believe its file is there.
+pub(crate) fn named(input: &str, abs: &Path) -> String {
+    match input.strip_prefix('@') {
+        Some(rest) => format!("{} (the @ at the start is dropped; ./@{rest} keeps it)", abs.display()),
+        None => input.to_owned(),
+    }
+}
+
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }

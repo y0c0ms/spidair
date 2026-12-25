@@ -7,6 +7,7 @@ mod edit;
 mod edit_diff;
 mod escape;
 mod find;
+mod fuzzy;
 mod grep;
 mod ls;
 mod mutation;

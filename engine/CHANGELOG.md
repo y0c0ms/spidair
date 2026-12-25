@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- edit: a match with plain quotes or dashes changes only the text it matched (it rewrote the whole line, `r²` became `r2`), and `"foo "` no longer matches inside `foobar` (engine/tools-exact)
 - side panel: on a terminal under 80 columns a file or run opened from a side tab is shown; it opened behind the panel with the keys, so `x` and `y` could discard a change nobody saw (engine/narrow-shows-the-file)
 - compaction: the summary says how a background command ended (it said `exit 0` for all of them), and the receipt of a question is no longer kept as its answer (engine/compact-tells-true)
 - docs: the review numbers count only what a test or a run has shown, and `spec-refs.py --fix` no longer deletes the requirements of a file that was split (engine/coverage-honest)

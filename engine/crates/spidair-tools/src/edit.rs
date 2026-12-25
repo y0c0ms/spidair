@@ -175,6 +175,7 @@ async fn edit(mut args: EditArgs, ctx: &ToolContext) -> Body {
         return Ok(Err(crate::io_text(&e, "open", &abs)));
     }
     check_cancel(ctx)?;
+    let path = path::named(path, &abs);
     let text = format!("Successfully replaced {count} block(s) in {path}.");
     Ok(Ok(ToolOutput::text(text).with_details(details)))
 }
@@ -409,7 +410,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fuzzy_match_rewrites_only_touched_lines() {
+    async fn fuzzy_match_rewrites_only_what_matched() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("f.txt");
         std::fs::write(
@@ -421,7 +422,7 @@ mod tests {
         assert!(!out.is_error, "{}", text(&out));
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
-            "keep \u{201c}q\u{201d}  \nsay 'bye'\nend\n"
+            "keep \u{201c}q\u{201d}  \nsay 'bye'   \nend\n"
         );
     }
 
