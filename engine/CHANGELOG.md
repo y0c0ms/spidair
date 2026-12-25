@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- rewind: two spidairs on one session keep each other's checkpoints (they numbered their turns alike and deleted each other's file contents), and a file edited through a symlink is restored itself, where the link was replaced by a copy and the file kept the edit; deleting a session also deletes its recall index, which holds the words of the conversation; every line of `spidair.log` has its time and process id, and lines a full disk refused are written once there is room (engine/rescue-checkpoints)
 - approvals: an approval setting written as plain text ran every command without asking; it now stops with an error that shows the right form (engine/approval-ask-asks)
 - subagents: every `subagent` call returns at once (single, tasks, chain, reply): results arrive as job messages and `async` is accepted and ignored (engine/esc-land)
 - spidair -p: the wait limit for background jobs (`SPIDAIR_PRINT_WAIT_MINUTES`, 10 by default) starts again at each sign of a subagent's work, so a long run that works is not cancelled (engine/esc-land)

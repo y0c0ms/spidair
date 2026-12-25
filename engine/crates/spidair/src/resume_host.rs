@@ -251,7 +251,7 @@ fn string_after(line: &[u8], key: &[u8]) -> Option<String> {
     String::from_utf8(rest[..end].to_vec()).ok()
 }
 
-/// Deletes the session `id`, whose transcript is `path`: that file, its checkpoints and its index. Every part is
+/// Deletes the session `id`, whose transcript is `path`: that file, its checkpoints, its index and its recall index. Every part is
 /// attempted; what could not be removed is named with why, so the panel says it instead of failing silently.
 ///
 /// The path is the one the panel's row names, never a search by id: session ids are only unique within the store by
@@ -269,6 +269,10 @@ pub(crate) fn delete(agent_dir: &Path, id: &str, path: &Path) -> Result<(), Stri
     {
         problems.push(format!("the checkpoints ({}): {e}", checkpoints.display()));
     }
+    // The words of the conversation, kept for `recall`.
+    remove(&spidair_compact::index_path(&path), "the recall index", &mut problems);
+    // The session's folder, when nothing else is in it (`remove_dir` refuses one that is not empty).
+    let _ = fs::remove_dir(path.with_extension(""));
     drop(claim);
     forget_lock(&path);
     if problems.is_empty() {
@@ -633,13 +637,34 @@ mod tests {
         let checkpoints = path.with_extension("").join("checkpoints").join("turns");
         fs::create_dir_all(&checkpoints).expect("checkpoints");
         fs::write(checkpoints.join("1.json"), b"{}").expect("turn");
+        fs::write(path.with_extension("jsonl.recall"), b"the words said").expect("recall index");
 
         assert_eq!(delete(agent.path(), "s-gone", &path), Ok(()));
         assert!(!path.exists(), "the transcript");
-        assert!(!sidecar(&path).exists(), "the index");
-        assert!(!path.with_extension("").join("checkpoints").exists(), "the checkpoints");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .expect("folder")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "nothing of the session is left: {left:?}");
         // A second delete of the same file finds nothing left to remove and is no problem.
         assert_eq!(delete(agent.path(), "s-gone", &path), Ok(()));
+    }
+
+    #[test]
+    fn delete_keeps_other_files_in_the_sessions_folder() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let path = session_file(
+            &agent.path().join("sessions").join("--work-proj--"),
+            "s-gone",
+            "/work/proj",
+            "bye",
+            10,
+        );
+        let other = path.with_extension("").join("notes");
+        fs::create_dir_all(&other).expect("other");
+        assert_eq!(delete(agent.path(), "s-gone", &path), Ok(()));
+        assert!(other.exists());
     }
 
     #[test]

@@ -449,7 +449,7 @@ fn a_turn_keeps_the_entry_of_its_prompt_across_a_reopen_and_a_steer_does_not_rep
     cp.finish_turn().expect("finish");
     drop(cp);
 
-    let reopened = fx.open();
+    let mut reopened = fx.open();
     let turns = reopened.list();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].entry.as_deref(), Some("entry-1"));

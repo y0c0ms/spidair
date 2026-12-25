@@ -605,7 +605,7 @@ async fn stderr_goes_to_the_log_file() {
     wait_until("the stderr line", || {
         std::fs::read_to_string(&log).is_ok_and(|t| {
             t.lines()
-                .any(|l| l.starts_with("external fake: fake provider started pid "))
+                .any(|l| l.contains("] external fake: fake provider started pid "))
         })
     })
     .await;
