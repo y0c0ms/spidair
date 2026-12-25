@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- guard: passwords in escaped JSON, in quotes and from `.netrc` or `.git-credentials` are hidden from the model, and text that prints `[REDACTED:` no longer switches that off; macros and format slots stay as written (engine/redact-code-and-secrets)
 - docs: the review numbers count only what a test or a run has shown, and `spec-refs.py --fix` no longer deletes the requirements of a file that was split (engine/coverage-honest)
 - voice: no `pactl`, `parec` or `paplay` stays behind when the voice helper is killed or crashes; before, `pactl subscribe` processes ran for hours, and the helper's tests loaded an echo canceller on the machine's real sound server (engine/fix-pactl-orphan-spidair)
 - tests: the test of steering, interrupting and stopping a subagent waits for the interrupt before it stops the run; it failed by chance under load and held up merges (engine/interrupt-test-waits)

@@ -44,6 +44,23 @@ pub(crate) fn value_forms(value: &str) -> Vec<String> {
 }
 
 /// The value as a URL component: unreserved characters as they are, every other byte as `%XX`.
+/// `value` with each `%40` as the character it stands for; a `%` that starts no byte, or bytes that are no text, stay as written.
+pub(crate) fn url_decoded(value: &str) -> String {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let byte = (first == b'%')
+            .then(|| after.get(..2))
+            .flatten()
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        bytes.push(byte.unwrap_or(first));
+        rest = byte.map_or(after, |_| &after[2..]);
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| value.to_owned())
+}
+
 fn url_encoded(value: &str) -> String {
     let mut url = String::new();
     for b in value.bytes() {
