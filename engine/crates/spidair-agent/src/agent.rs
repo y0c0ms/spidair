@@ -1160,6 +1160,33 @@ impl Agent {
         self.set_thinking_as(thinking, thinking);
     }
 
+    /// Sets the chosen thinking level unless `refuse` has a reason against it, given the model, the request effort (`None`
+    /// before the session's first request) and the level in force. The question and the change are one step: no request
+    /// fixes its effort in between. On a model whose level change keeps its cache the next request sends the level.
+    ///
+    /// # Errors
+    /// The reason `refuse` gave; nothing is changed.
+    pub fn change_thinking<E>(
+        &self,
+        level: ThinkingLevel,
+        refuse: impl FnOnce(&Model, Option<ThinkingLevel>, ThinkingLevel) -> Option<E>,
+    ) -> Result<(), E> {
+        let mut st = self.lock();
+        let before = st.cfg.thinking;
+        if let Some(reason) = refuse(&st.cfg.model, st.request_thinking, before) {
+            return Err(reason);
+        }
+        st.cfg.thinking = level;
+        st.chosen_thinking = None;
+        if level != before
+            && st.request_thinking.is_some()
+            && spidair_provider::keeps_cache_on_level_change(&st.cfg.model)
+        {
+            st.request_thinking = Some(level);
+        }
+        Ok(())
+    }
+
     /// Sets the level the user `chose` on a model that sends `sent` for it, because it lacks the level: the requests, the
     /// footer and the refusals go by `sent` (`cfg.thinking`), and the choice is kept for the next model that has it.
     pub fn set_thinking_as(&self, chose: ThinkingLevel, sent: ThinkingLevel) {

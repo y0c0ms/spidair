@@ -1275,7 +1275,14 @@ impl Controls {
                 }
             }
         }
-        let applied = match spidair_rpc::set_thinking(&self.agent, target) {
+        // Not asked, so nothing was fixed a moment ago: a run whose first request went out since then refuses the change, which
+        // is asked when the level is chosen again.
+        let set = if switch_now {
+            spidair_rpc::set_thinking
+        } else {
+            spidair_rpc::set_thinking_unless_fixed
+        };
+        let applied = match set(&self.agent, target) {
             Ok(applied) => applied,
             Err(refusal) => {
                 self.show_level_in_force();

@@ -312,7 +312,7 @@ async fn forward(
         let event = match step(raw) {
             Step::Skip => continue,
             Step::Bad(text) => {
-                shared.log(&format!("stream line not understood: {text}"));
+                shared.log.output(&format!("stream line not understood: {text}"));
                 continue;
             }
             Step::Event(ev) => {

@@ -5155,6 +5155,7 @@ dependencies = [
  "spidair-sesync",
  "spidair-testkit",
  "spidair-types",
+ "tempfile",
  "tokio",
  "tracing",
 ]

@@ -194,6 +194,13 @@ pub(crate) fn say_early(text: &str) {
     }
 }
 
+/// A line of a provider program for the log, redacted as every other output. The credential files are read at the first line.
+fn redacted(line: &str) -> String {
+    static REDACTOR: std::sync::LazyLock<spidair_guard::Redactor> =
+        std::sync::LazyLock::new(spidair_guard::Redactor::from_env);
+    REDACTOR.redact(line).into_owned()
+}
+
 fn spec_of(cfg: &ExternalProviderConfig, agent_dir: &Path) -> ExternalSpec {
     let mut spec = ExternalSpec::new(&cfg.name, &cfg.command);
     spec.args.clone_from(&cfg.args);
@@ -201,6 +208,7 @@ fn spec_of(cfg: &ExternalProviderConfig, agent_dir: &Path) -> ExternalSpec {
     spec.cwd = cfg.cwd.as_ref().map(PathBuf::from);
     spec.idle_timeout = Duration::from_secs(cfg.idle_timeout_secs.unwrap_or(DEFAULT_IDLE_SECS));
     spec.log_file = Some(agent_dir.join("spidair.log"));
+    spec.redact = redacted;
     spec
 }
 

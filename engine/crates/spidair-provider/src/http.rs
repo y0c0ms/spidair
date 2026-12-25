@@ -823,9 +823,43 @@ pub(crate) fn is_retryable_message(message: &str) -> bool {
         return false;
     }
     let m = message.to_lowercase();
-    PATTERNS.iter().any(|p| m.contains(p))
-        || m.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|t| matches!(t, "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529"))
+    PATTERNS.iter().any(|p| m.contains(p)) || names_a_retryable_status(&m)
+}
+
+/// Whether the lower-case text `m` holds the number of a status worth a retry. A number that counts something ("at least 500",
+/// "line 503", "500 tokens") is no status: such a refusal comes back the same on every try.
+fn names_a_retryable_status(m: &str) -> bool {
+    const COUNTS_BEFORE: [&str; 17] = [
+        "least", "most", "than", "line", "column", "row", "index", "maximum", "minimum", "max", "min", "limit",
+        "exceed", "exceeds", "be", "between", "to",
+    ];
+    const COUNTS_AFTER: [&str; 14] = [
+        "token",
+        "tokens",
+        "character",
+        "characters",
+        "chars",
+        "bytes",
+        "items",
+        "lines",
+        "elements",
+        "messages",
+        "images",
+        "tools",
+        "of",
+        "px",
+    ];
+    let words: Vec<&str> = m
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        matches!(
+            *word,
+            "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529"
+        ) && !(i > 0 && COUNTS_BEFORE.contains(&words[i - 1]))
+            && !words.get(i + 1).is_some_and(|next| COUNTS_AFTER.contains(next))
+    })
 }
 
 #[cfg(test)]
@@ -841,6 +875,27 @@ mod tests {
     use super::stall_tests::Quiet;
     use super::*;
     use crate::Renew;
+
+    #[test]
+    fn a_number_that_counts_something_is_no_status() {
+        for status in [
+            "500",
+            "HTTP/1.1 502 from upstream",
+            "{\"code\":504}",
+            "status code: 529",
+            "error 429",
+        ] {
+            assert!(is_retryable_message(status), "{status}");
+        }
+        for count in [
+            "max_tokens must be at least 500",
+            "invalid schema at line 503 of the schema",
+            "the prompt has 500 tokens, the model takes fewer",
+            "max_tokens: 500 characters at most",
+        ] {
+            assert!(!is_retryable_message(count), "{count}");
+        }
+    }
 
     #[test]
     fn retry_classification() {

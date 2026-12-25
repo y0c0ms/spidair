@@ -29,4 +29,5 @@ image.workspace = true
 proptest.workspace = true
 spidair-sesync.workspace = true
 spidair-testkit.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "test-util"] }

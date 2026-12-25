@@ -156,3 +156,20 @@ fn fitting_the_same_request_twice_gives_the_same_images() {
     let second = fit_request(request("anthropic-messages", images));
     assert_eq!(image_data(&first), image_data(&second));
 }
+
+/// Every way an image enters a session fits it to `spidair_image::ATTACH` (a paste, `@file`, the read tool, MCP, rpc). Those
+/// limits are within what a request with many images takes, so the 21st image leaves the ones sent before as they were, and
+/// with them the cached prompt (#102).
+#[test]
+fn the_21st_image_leaves_the_attached_ones_before_it_as_they_were_sent() {
+    let attached = |shade| {
+        let (data, _) = spidair_image::fit_base64(&png(2600, 90, shade), "image/png").unwrap();
+        data
+    };
+    let images: Vec<String> = (0..21).map(attached).collect();
+    let twenty = image_data(&fit_request(request("anthropic-messages", images[..20].to_vec())));
+    let more = image_data(&fit_request(request("anthropic-messages", images.clone())));
+    assert_eq!(size(&images[0]).0, 2000, "scaled as it was attached");
+    assert_eq!(more[..20], twenty[..]);
+    assert_eq!(more, images, "sent as attached");
+}

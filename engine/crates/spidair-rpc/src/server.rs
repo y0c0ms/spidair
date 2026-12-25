@@ -23,8 +23,8 @@ mod state;
 mod usage;
 
 pub use models::{
-    checked_thinking, fixed_effort_refusal, off_refusal, sent_level, set_thinking, supported_thinking_levels,
-    switch_model,
+    checked_thinking, fixed_effort_refusal, off_refusal, sent_level, set_thinking, set_thinking_unless_fixed,
+    supported_thinking_levels, switch_model,
 };
 
 use std::io;

@@ -11,5 +11,5 @@ pub mod server;
 pub use notice::system_notice;
 pub use server::{
     Host, Prepared, Refresh, ServeInfo, checked_thinking, fixed_effort_refusal, off_refusal, sent_level, serve,
-    set_thinking, supported_thinking_levels, switch_model,
+    set_thinking, set_thinking_unless_fixed, supported_thinking_levels, switch_model,
 };

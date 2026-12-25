@@ -282,30 +282,37 @@ fn response_ended(agent: &Agent, turn: u32, usage: &Usage, last: bool) {
 /// request (its directive markers carry the level, see `spidair_provider`), so a change reaches the next request. Any other
 /// model fixes it: the first request after the session starts or a compaction takes the chosen level, as the lifecycle
 /// hooks map it (the effort ladder), and later requests send the same level.
+///
+/// The level is chosen and fixed as one step: a level set while the hooks map the one before is taken instead of it, so a
+/// change that was accepted (see [`Agent::change_thinking`]) is in the request, or is told that it came too late.
 fn request_effort(agent: &Agent) -> ThinkingLevel {
-    let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
-        (
-            st.request_thinking,
-            st.cfg.thinking,
-            st.cfg.lifecycle_hooks.clone(),
-            spidair_provider::takes_mid_convo_effort(&st.cfg.model),
-        )
-    });
-    if mid_convo {
-        let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
-        // The first request also fixes thinking on or off: a change to or from off is refused from then on (`refusal`).
-        if fixed.is_none() {
-            agent.with(|st| st.request_thinking = Some(level));
+    loop {
+        let (fixed, chosen, hooks, mid_convo) = agent.with(|st| {
+            (
+                st.request_thinking,
+                st.cfg.thinking,
+                st.cfg.lifecycle_hooks.clone(),
+                spidair_provider::takes_mid_convo_effort(&st.cfg.model),
+            )
+        });
+        if let Some(level) = fixed.filter(|_| !mid_convo) {
+            return level;
         }
-        return level;
+        // Only the request effort takes the mapped level: the chosen level stays the user's (`cfg.thinking`).
+        let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
+        let settled = agent.with(|st| {
+            let settled = st.cfg.thinking == chosen;
+            if settled {
+                // On a model that takes mid-conversation effort too: the first request fixes thinking on or off, and a
+                // change to or from off is refused from then on (`refusal`).
+                st.request_thinking.get_or_insert(level);
+            }
+            settled
+        });
+        if settled {
+            return level;
+        }
     }
-    if let Some(level) = fixed {
-        return level;
-    }
-    let level = hooks.iter().fold(chosen, |level, hook| hook.request_thinking(level));
-    // Only the request effort takes the mapped level: the chosen level stays the user's (`cfg.thinking`).
-    agent.with(|st| st.request_thinking = Some(level));
-    level
 }
 
 /// Streams one response; emits `message_start` / `message_update` / `message_end` and appends the final message.
