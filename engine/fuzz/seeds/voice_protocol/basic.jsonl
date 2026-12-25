@@ -1,0 +1,11 @@
+{"cmd":"open","device_in":null,"device_out":null,"mode":"open_mic","silence_ms":1000,"mic_file":"clip.wav","sink":"voice_rig_sink"}
+{"cmd":"probe","tone_ms":1500}
+{"cmd":"play","gen":3,"pcm_ref":"s3"}
+{"cmd":"stop","gen":3}
+{"cmd":"rig_suspend"}
+{"cmd":"close"}
+{"ev":"ready","aec":"ok","reference_state":"running"}
+{"ev":"probe_result","erle_db":27.5,"reference_state":"running"}
+{"ev":"speech_end","t_ms":2700,"voiced_ms":1200,"audio_ms":1250}
+{"ev":"played","gen":3,"t_ms":5000,"reason":"device_lost"}
+{"ev":"error","kind":"source_stalled","detail":"no capture frames for 2 s"}
