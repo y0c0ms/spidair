@@ -34,7 +34,7 @@ use crate::signals;
 use spidair_subagents::runner::Runner;
 use spidair_subagents::tool::SubagentTool;
 use spidair_todo::TodoStore;
-use spidair_tui::app::{App, AppCommand, PlanLink, UiRequest, approval_bridge, plan_link};
+use spidair_tui::app::{App, AppCommand, PlanLink, Presence, UiRequest, approval_bridge, is_program_notice, plan_link};
 use spidair_tui::commands::{CommandData, ModelInfo, ModelRefresh, SwarmMode};
 use spidair_tui::footer::FooterData;
 use spidair_tui::keys::Keymap;
@@ -83,8 +83,10 @@ mod import_panel;
 pub(crate) mod inbox_host;
 mod jobs_host;
 mod loop_host;
+mod mail;
 mod mcp_late;
 pub(crate) mod model_info;
+mod money_question;
 pub(crate) mod opening;
 mod predicted_bust;
 mod prompts;
@@ -99,6 +101,7 @@ pub(crate) mod waiting;
 
 use self::folder::Location;
 use self::jobs_host::{reply_run, stop_run};
+use self::money_question::{Attendance, keep_unsent, may_send};
 use self::opening::while_loading;
 use self::restart_host::{restart_command, restart_failed};
 use self::sessions::{delete_sesync_session, resume_reads};
@@ -324,6 +327,7 @@ pub(crate) async fn run(
 
     let (app_tx, app_rx) = unbounded_channel();
     let (cmd_tx, cmd_rx) = unbounded_channel();
+    let presence = Presence::default();
     tokio::spawn(swarm_tool::forward_switches(swarm_rx, cmd_tx.downgrade()));
     let (sync_tx, sync_rx) = unbounded_channel();
     let ext = Ext {
@@ -427,7 +431,14 @@ pub(crate) async fn run(
         runner: Some(Arc::clone(&runner)),
         mcp: Some(Arc::clone(&mcp_host)),
         late,
+        attendance: Attendance {
+            presence: presence.clone(),
+            waits: waits.clone(),
+            patience: cache_notice::unattended_after(&env),
+        },
+        mail: Arc::default(),
     };
+    controls.mail.follow(&controls);
     controls.refresh_commands();
     for provider in late_providers {
         tokio::spawn(ask_provider(controls.clone(), provider));
@@ -575,6 +586,7 @@ pub(crate) async fn run(
                 .with_file_pins(pins.clone())
                 .with_edit_baselines(baselines.clone())
                 .with_boot_animation(boot)
+                .with_presence(presence)
                 .with_welcome_info(welcome);
             panel_host::mount(app, panel, feed, prefs_dir, side_views())
         },
@@ -889,6 +901,10 @@ pub(crate) struct Controls {
     mcp: Option<Arc<crate::mcp_host::McpHost>>,
     /// The MCP servers asked behind the screen, when the start had to ask any.
     late: Option<Arc<mcp_late::LateServers>>,
+    /// Whether the operator is there to be asked (see [`money_question`]).
+    attendance: Attendance,
+    /// The messages of `spidair send`.
+    mail: Arc<mail::Mail>,
 }
 
 impl Controls {
@@ -1530,6 +1546,12 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let taken = controls.agent.steer_or_start(controls.prompt_message(&text, false));
             controls.say_if_not_sent(taken, text);
         }
+        // As a prompt when idle and as a steer during a run, but it is no loop prompt: nobody typed it.
+        AppCommand::FromProgram(text) => {
+            let idle = controls.agent.is_idle();
+            let taken = controls.agent.steer_or_start(controls.prompt_message(&text, idle));
+            controls.say_if_not_sent(taken, text);
+        }
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
@@ -1646,18 +1668,22 @@ fn operator_text(command: &AppCommand) -> Option<&str> {
     }
 }
 
-/// The start of the notices the operator's bridges type into the pane (`gh-bridge`, `agent-bridge`). They arrive as typed
-/// text, but they are not the operator: an `input` event for them has the source `bridge`, so no `interactive` reader
-/// (away mode's "the user is back") takes them for the operator.
-const BRIDGE_NOTICE_PREFIXES: [&str; 2] = ["[gh-bridge]", "[agent-bridge]"];
+/// The next command: the app's, else a message a program sent (`spidair send`). `None` once the app is gone.
+async fn next_command(controls: &Controls, commands: &mut UnboundedReceiver<AppCommand>) -> Option<AppCommand> {
+    tokio::select! {
+        biased;
+        command = commands.recv() => command.map(told_apart),
+        text = controls.mail.next() => Some(AppCommand::FromProgram(text)),
+    }
+}
 
-/// The `source` of an `input` event for `text`: `bridge` for a bridge's notice, else `interactive` (typed by the operator).
-fn input_source(text: &str) -> &'static str {
-    let text = text.trim_start();
-    if BRIDGE_NOTICE_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
-        "bridge"
-    } else {
-        "interactive"
+/// `command`, as a program's message when its text is a line a program typed (see [`is_program_notice`]).
+fn told_apart(command: AppCommand) -> AppCommand {
+    match command {
+        AppCommand::Prompt(text) | AppCommand::Steer(text) | AppCommand::FollowUp(text) if is_program_notice(&text) => {
+            AppCommand::FromProgram(text)
+        }
+        command => command,
     }
 }
 
@@ -1682,43 +1708,43 @@ async fn deliver_owed(controls: &Controls, owed: Vec<spidair_types::Message>) {
     }
 }
 
+/// Tells the extensions (and voice) of the message `command` sends to the agent, before the agent gets it.
+fn announce(controls: &Controls, command: &AppCommand) {
+    let (text, source) = if let Some(text) = operator_text(command) {
+        // Voice mode reads aloud only what answers spoken words.
+        controls.voice.typed(text);
+        (text, "interactive")
+    } else if let AppCommand::FromProgram(text) = command {
+        (text.as_str(), "program")
+    } else {
+        return;
+    };
+    let payload = json!({"text": text, "source": source});
+    controls.ext.emit(&controls.agent, EventName::Input, payload);
+}
+
 /// Applies the UI's commands in order until it quits or closes the channel. An operator message goes to the extensions
 /// first, as Pi's `input` event with `source: "interactive"`: the user typed in the editor, which is what away's "the
-/// user is back" handler reads (a bridge notice has `source: "bridge"`, see [`input_source`]). That holds whether the
-/// agent is idle (a prompt) or running (a steer, a follow-up, queued and delivered later: the same message, so it is
-/// dispatched once, here). A queued steer also reaches the running tool calls
-/// (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or `/resume` may have replaced the one
-/// it started with.
+/// user is back" handler reads. A program's message has `source: "program"`: it is not the user, whether it came through
+/// `spidair send` or was typed into the pane. That holds whether the agent is idle (a prompt) or running (a steer, a
+/// follow-up, queued and delivered later: the same message, so it is dispatched once, here). A queued steer
+/// also reaches the running tool calls (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or
+/// `/resume` may have replaced the one it started with.
 async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
-    while let Some(command) = commands.recv().await {
+    while let Some(command) = next_command(&controls, &mut commands).await {
         if let Some(late) = &controls.late {
             late.before(&command).await;
         }
-        // A prompt after a long idle period is first put to the operator (see `cache_idle`); a cancelled one is not sent.
-        if let AppCommand::Prompt(text) = &command
-            && !cache_idle::before_prompt(&controls, text).await
-        {
+        if operator_text(&command).is_some() {
+            // Spoken words come here without a key.
+            controls.attendance.presence.touch(Instant::now());
+        }
+        // What costs a re-send of the whole context is first put to the operator (see `money_question`).
+        if !may_send(&controls, &command).await {
+            keep_unsent(&controls, command);
             continue;
         }
-        // What the engine goes on with by itself after a restart: the operator is asked before it re-writes the prompt.
-        if matches!(command, AppCommand::Continuation(_) | AppCommand::StartQueued)
-            && !predicted_bust::before_own_run(&controls).await
-        {
-            // Queued messages stay queued: the next prompt's run takes them, and this message with them.
-            if let AppCommand::Continuation(text) = &command {
-                controls.agent.notice(controls.prompt_message(text, true));
-            }
-            continue;
-        }
-        if let Some(text) = operator_text(&command) {
-            // Voice mode reads aloud only what answers spoken words.
-            controls.voice.typed(text);
-            controls.ext.emit(
-                &controls.agent,
-                EventName::Input,
-                json!({"text": text, "source": input_source(text)}),
-            );
-        }
+        announce(&controls, &command);
         if !apply(&controls, command).await {
             break;
         }
@@ -2293,6 +2319,15 @@ mod tests {
         Arc::new(Config::load(AgentDir::new(dir), Env::fixed(std::iter::empty::<(&str, &str)>())).unwrap())
     }
 
+    /// An operator who just pressed a key.
+    fn present() -> Attendance {
+        Attendance {
+            presence: Presence::default(),
+            waits: approval_forward::Waits::default(),
+            patience: std::time::Duration::from_mins(5),
+        }
+    }
+
     /// Controls over `agent` and a host of `models`, with the UI's requests on the returned receiver.
     pub(crate) fn controls(agent: Agent, models: Vec<Model>) -> (Controls, UnboundedReceiver<UiRequest>) {
         let (ui, requests) = unbounded_channel();
@@ -2330,6 +2365,8 @@ mod tests {
             runner: None,
             mcp: None,
             late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         (controls, requests)
     }
@@ -2900,6 +2937,8 @@ mod tests {
             runner: None,
             mcp: None,
             late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         apply(&controls, AppCommand::SetSwarm(SwarmMode::Leads)).await;
         assert!(lock(&session).leads_mode(), "the mode is on the session");
@@ -2980,6 +3019,8 @@ mod tests {
             runner: None,
             mcp: None,
             late: None,
+            attendance: present(),
+            mail: Arc::default(),
         };
         (controls, requests, cmd_tx, commands)
     }
@@ -4888,6 +4929,55 @@ mod tests {
         drop(tx);
         apply_commands(controls, rx).await;
         assert_eq!(away_off_notices(&mut ui), 0);
+    }
+
+    /// Notes who each `input` event is from.
+    struct Heard(Arc<Mutex<Vec<String>>>);
+
+    impl Extension for Heard {
+        fn name(&self) -> &'static str {
+            "heard"
+        }
+
+        fn handles(&self, name: EventName) -> bool {
+            name == EventName::Input
+        }
+
+        fn on_event(&mut self, event: &HostEvent, _cx: &mut Cx<'_>) -> Value {
+            let what = event.payload.get("source").and_then(Value::as_str).unwrap_or("nobody");
+            self.0.lock().unwrap().push(what.to_owned());
+            Value::Null
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extensions_hear_who_a_message_is_from() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let provider = Arc::new(Gated {
+            gate: gate.clone(),
+            started,
+        });
+        let agent = Agent::new(AgentConfig::new(provider, Model::default()));
+        let (mut controls, _ui) = controls(agent.clone(), Vec::new());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let all: Vec<String> = ext_builtin::DEFAULT_ON.iter().map(|s| (*s).to_owned()).collect();
+        controls.ext.host = Arc::new(ExtHost::for_tui(
+            Arc::new(PassAll),
+            &all,
+            vec![Box::new(Heard(Arc::clone(&heard)))],
+        ));
+        let (tx, rx) = unbounded_channel();
+        let command_loop = tokio::spawn(apply_commands(controls, rx));
+        tx.send(AppCommand::FromProgram("an alarm".into())).unwrap();
+        next_request(&mut requests).await;
+        tx.send(AppCommand::FromProgram("another in the run".into())).unwrap();
+        tx.send(AppCommand::Steer("typed in the run".into())).unwrap();
+        drop(tx);
+        command_loop.await.unwrap();
+        assert_eq!(*heard.lock().unwrap(), ["program", "program", "interactive"]);
+        gate.add_permits(10);
+        agent.wait_idle().await;
     }
 
     /// The next question the screen is asked: its title and where the answer goes.

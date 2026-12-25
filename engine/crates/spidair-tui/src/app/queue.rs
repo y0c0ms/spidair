@@ -95,6 +95,17 @@ impl App {
         }
     }
 
+    /// Puts `texts` into the editor, before what it holds.
+    pub(super) fn put_back(&mut self, texts: &[String]) {
+        let current = self.editor.text();
+        let text = std::iter::once(texts.join("\n\n"))
+            .chain(std::iter::once(current))
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.editor.set_text(&text);
+    }
+
     /// The texts the host took back from the queue (Alt+Up): they go into the editor ahead of what it holds, as Node
     /// restores them. Nothing queued says so.
     pub(super) fn restore_queued(&mut self, texts: &[String], now: Instant) {
@@ -103,13 +114,7 @@ impl App {
             return;
         }
         let count = texts.len();
-        let current = self.editor.text();
-        let text = std::iter::once(texts.join("\n\n"))
-            .chain(std::iter::once(current))
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        self.editor.set_text(&text);
+        self.put_back(texts);
         let plural = if count > 1 { "s" } else { "" };
         self.widgets.notify(
             format!("Restored {count} queued message{plural} to editor"),

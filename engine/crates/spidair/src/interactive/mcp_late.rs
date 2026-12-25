@@ -65,6 +65,7 @@ fn asks_the_model(command: &AppCommand) -> bool {
     matches!(
         command,
         AppCommand::Prompt(_)
+            | AppCommand::FromProgram(_)
             | AppCommand::Continuation(_)
             | AppCommand::StartQueued
             | AppCommand::Compact
@@ -253,5 +254,22 @@ mod tests {
             "\"open the tic\u{2026}\""
         );
         assert_eq!(super::said(&AppCommand::StartQueued), "The conversation");
+    }
+
+    #[test]
+    fn what_starts_a_run_waits_for_the_servers_and_nothing_else_does() {
+        let text = || "text".to_owned();
+        for command in [
+            AppCommand::Prompt(text()),
+            AppCommand::FromProgram(text()),
+            AppCommand::Continuation(text()),
+            AppCommand::StartQueued,
+            AppCommand::Compact,
+        ] {
+            assert!(asks_the_model(&command), "{command:?}");
+        }
+        for command in [AppCommand::Steer(text()), AppCommand::Abort, AppCommand::Quit] {
+            assert!(!asks_the_model(&command), "{command:?}");
+        }
     }
 }

@@ -150,6 +150,12 @@ mod rpc_host;
     reason = "rpc mode: stdout is the protocol and stderr carries its notices; no TUI runs in this mode"
 )]
 mod rpc_mode;
+#[expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the `spidair <command>` CLI: it prints its output and its errors, and no TUI runs in this command"
+)]
+mod send;
 mod session_folder;
 mod session_lookup;
 mod settings_rows;
@@ -436,6 +442,9 @@ where
     }
     if let Some(args::Command::Choices(choices)) = &args.command {
         return cmd_choices::run(choices);
+    }
+    if let Some(args::Command::Send(message)) = &args.command {
+        return send::run(message);
     }
     if let Err(e) = args.check() {
         e.exit();

@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 
 use super::plan::PlanRequest;
 use super::plan_tab::{self, PlanKey};
-use super::{App, AppCommand, QUIT_WINDOW, Reply};
+use super::{App, AppCommand, QUIT_WINDOW, Reply, is_program_notice};
 use crate::commands::complete::Accept;
 use crate::commands::{self, CommandOutcome};
 use crate::component::{Component, Handled};
@@ -206,6 +206,8 @@ impl App {
             Dialog::Approval(_) | Dialog::Ask(_) | Dialog::Plan(_) => !dialog.uses_editor(),
             // The confirms the app itself asks (an unsaved buffer, a job to stop) follow a key of the user's.
             Dialog::Confirm(_) => matches!(reply, Reply::Confirm(_)),
+            // The host's list: a program's message can raise the cache question while the user types.
+            Dialog::Select(_) => matches!(reply, Reply::Select(_)),
             _ => false,
         });
         let until = self.last_typed? + TYPING_PAUSE;
@@ -247,12 +249,39 @@ impl App {
             return Ok(true);
         };
         let handled = dialog.handle_key(key);
-        let sent = self.finish_dialog(now);
+        let sent = self.line_from_dialog().or_else(|| self.finish_dialog(now));
         if handled == Handled::Consumed {
             Err(sent)
         } else {
             Ok(false)
         }
+    }
+
+    /// A line typed or pasted into the front list that is none of its choices: it was meant for the prompt, so it goes there,
+    /// behind what the prompt holds. A program's line goes to the host as its message: nobody is there to send it.
+    pub(super) fn line_from_dialog(&mut self) -> Option<AppCommand> {
+        let Some((Dialog::Select(select), _)) = self.dialogs.front_mut() else {
+            return None;
+        };
+        let line = select.take_line()?;
+        if is_program_notice(&line) {
+            select.line_went_to_agent();
+            return Some(self.programs_line(&line));
+        }
+        let held = self.editor.text();
+        let text = if held.trim().is_empty() {
+            line
+        } else {
+            format!("{held}\n{line}")
+        };
+        self.editor.set_text(&text);
+        None
+    }
+
+    /// The command of a line a program typed: not the operator's message, and no sign of them (see [`Presence`](super::Presence)).
+    fn programs_line(&self, line: &str) -> AppCommand {
+        self.presence.line_was_a_programs();
+        AppCommand::FromProgram(line.trim().to_owned())
     }
 
     /// The prompt's keys that do not change the run: Alt+Up takes the queue back (the host answers), Ctrl+V pastes the
@@ -322,10 +351,10 @@ impl App {
         if self.overlay_open() {
             return self.overlay_paste(text);
         }
-        if !self.browser_paste(text, now) {
-            self.paste_text(text, now);
+        if self.browser_paste(text, now) {
+            return None;
         }
-        None
+        self.paste_text(text, now)
     }
 
     /// The prompt the editor just submitted: a slash command runs here, anything else goes to the agent.
@@ -343,6 +372,9 @@ impl App {
     fn run_line(&mut self, text: &str, pastes: &[String], follow_up: bool, now: Instant) -> Option<AppCommand> {
         // The typing is over, also for a name the command list completed: a question the line opens takes the next key.
         self.last_typed = None;
+        if is_program_notice(text) {
+            return Some(self.programs_line(text));
+        }
         if let Some(prompt) = commands::plan_prompt(text) {
             if self.run_tab_read_only(now) {
                 // The text stays in the editor: it is the operator's, to send from the Agent's tab.

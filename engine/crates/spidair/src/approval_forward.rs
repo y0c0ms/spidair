@@ -12,13 +12,14 @@ use spidair_types::BoxFuture;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-/// How many of the agent's dialogs (approval, question, plan) wait for the operator right now. While one does, the
+/// How many dialogs wait for the operator right now: the agent's (approval, question, plan) and the engine's own questions
+/// about the cost of a request (`interactive::money_question`). While one does, the
 /// herdr pane says `blocked`: the session waits for them.
 #[derive(Clone, Default)]
 pub(crate) struct Waits(Arc<AtomicUsize>);
 
 /// One dialog waiting; dropping it ends the wait.
-struct Waiting(Arc<AtomicUsize>);
+pub(crate) struct Waiting(Arc<AtomicUsize>);
 
 impl Waits {
     /// Whether a dialog waits for the operator.
@@ -26,7 +27,8 @@ impl Waits {
         self.0.load(Ordering::SeqCst) > 0
     }
 
-    fn begin(&self) -> Waiting {
+    /// Counts one more dialog until the returned value is dropped.
+    pub(crate) fn begin(&self) -> Waiting {
         self.0.fetch_add(1, Ordering::SeqCst);
         Waiting(Arc::clone(&self.0))
     }

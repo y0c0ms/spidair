@@ -13,6 +13,8 @@ use tokio::sync::mpsc::UnboundedSender;
 const SHOW_AFTER: Duration = Duration::from_millis(150);
 /// How often a line that counts the time is drawn again. The operator sees it move, so it does not look frozen.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
+/// What the operator waits for during a compaction.
+pub(super) const COMPACTING: &str = "Compacting the conversation";
 /// The footer key of the line.
 const STATUS: &str = "waiting";
 
@@ -25,7 +27,7 @@ pub(super) fn reason(command: &AppCommand) -> Option<&'static str> {
         AppCommand::Fork | AppCommand::Clone => Some("Reading the session"),
         AppCommand::SessionInfo => Some("Counting the session"),
         AppCommand::Export(_) | AppCommand::Share => Some("Writing the session"),
-        AppCommand::Compact => Some("Compacting the conversation"),
+        AppCommand::Compact => Some(COMPACTING),
         _ => None,
     }
 }
@@ -114,5 +116,20 @@ mod tests {
         let _waiting = Waiting::start(tx, "Writing the session");
         thread::sleep(SHOW_AFTER + TICK);
         assert!(rx.try_recv().is_ok(), "drawn before the command ended");
+    }
+
+    #[test]
+    fn a_command_that_reads_much_says_what_it_does() {
+        assert_eq!(reason(&AppCommand::Resume("id".into())), Some("Opening the session"));
+        assert_eq!(reason(&AppCommand::Tree), Some("Reading the session's tree"));
+        assert_eq!(
+            reason(&AppCommand::TreeTo("id".into())),
+            Some("Moving in the session's tree")
+        );
+        assert_eq!(reason(&AppCommand::Fork), Some("Reading the session"));
+        assert_eq!(reason(&AppCommand::SessionInfo), Some("Counting the session"));
+        assert_eq!(reason(&AppCommand::Share), Some("Writing the session"));
+        assert_eq!(reason(&AppCommand::Compact), Some("Compacting the conversation"));
+        assert_eq!(reason(&AppCommand::Prompt("hi".into())), None);
     }
 }

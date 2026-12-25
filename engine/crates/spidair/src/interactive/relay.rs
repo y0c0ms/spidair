@@ -67,6 +67,14 @@ impl Relay {
         }
     }
 
+    /// Tells the command loop when a program sent a message (`spidair send`). A stopped agent is a restart's: the message
+    /// waits in its file for the engine that starts next.
+    fn look_for_mail(&self) {
+        if !self.controls.agent.is_stopped() {
+            self.controls.mail.look();
+        }
+    }
+
     /// Saves, counts and shows one event, then the extensions see it.
     pub(super) fn relay(&mut self, event: AgentEvent) {
         // The footer follows the run's end first: its context and usage are the session's as the run left them.
@@ -185,6 +193,7 @@ pub(super) async fn relay_until_stopped(
             _ = tick.tick() => {
                 relay.feed();
                 relay.push_todo();
+                relay.look_for_mail();
             },
         }
     }

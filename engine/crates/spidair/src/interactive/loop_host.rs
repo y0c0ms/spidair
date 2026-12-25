@@ -354,8 +354,9 @@ pub(super) async fn command(controls: &Controls, args: &str) {
     // typed prompt. Its later rounds follow a request of its own.
     if let Action::Submit(text) = &action
         && controls.agent.is_idle()
-        && !cache_idle::before_prompt(controls, text).await
+        && !cache_idle::before_prompt(controls, None).await
     {
+        controls.ui.send(UiRequest::ReturnPrompt(text.clone())).ok();
         return pause(controls);
     }
     act(controls, action, generation).await;

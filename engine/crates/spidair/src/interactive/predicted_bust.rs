@@ -15,11 +15,11 @@
 use std::sync::OnceLock;
 
 use spidair_provider::{format_usd, rewrite_cost};
-use spidair_tui::app::UiRequest;
 use spidair_types::{AssistantMessage, Message, Model, StopReason, ToolDef};
 
 use super::Controls;
-use super::cache_idle::{ask, away_on};
+use super::cache_idle::away_on;
+use super::money_question::{Answer, ask, compact_alone, say};
 use crate::ext_host::log_line;
 
 /// The answers of the thinking-level question, in the order the dialog shows them.
@@ -30,6 +30,13 @@ const RESUME_CHOICES: [&str; 3] = [
     "Go ahead",
     "Compact first, then send",
     "Not now (keep the prompt in the editor)",
+];
+
+/// The answers when a program's message raised it.
+const PROGRAM_CHOICES: [&str; 3] = [
+    "Go ahead",
+    "Compact first, then send",
+    "Not now (it goes with my next message)",
 ];
 
 /// The answers of the question before a run the engine starts by itself.
@@ -143,12 +150,19 @@ pub(crate) fn resume_question(model: &Model, tokens: u64, long_retention: bool) 
 }
 
 /// The thinking-level question for `level`, when the cached prompt is re-read by it: asks, and returns the answer index
-/// (`None` when cancelled). The cost is the last request's cached prefix.
+/// (`None` when cancelled, or when nobody answered: the level is kept). The cost is the last request's cached prefix.
 pub(super) async fn ask_level(controls: &Controls, level: &str) -> Option<usize> {
     let model = controls.agent.config().model;
     let tokens = last_request(&controls.agent.messages()).map_or(0, cached_prefix);
     let question = level_question(&model, level, tokens, controls.long_retention());
-    ask(controls, question, &LEVEL_CHOICES).await
+    match ask(controls, &question, &LEVEL_CHOICES, "the level stays as it is").await {
+        Answer::Choice(chosen) => Some(chosen),
+        Answer::Cancelled => None,
+        Answer::Nobody => {
+            say(controls, &question, "the level stays as it is");
+            None
+        }
+    }
 }
 
 /// The model and the tokens that the next request re-writes, when its settings changed since the session's last one.
@@ -162,8 +176,22 @@ fn predicted(controls: &Controls) -> Option<(Model, u64)> {
 
 /// Asks before a run the engine starts by itself after a restart (nobody typed a prompt for it) when it re-writes the cached
 /// prompt. `false`: not now, or the compaction failed; the caller keeps what the run was for until the operator's next
-/// message. In away mode nobody can answer: the run goes on, and the log says what it cost.
+/// message (see `money_question::keep_unsent`).
 pub(super) async fn before_own_run(controls: &Controls) -> bool {
+    before_rewrite(controls, &OWN_RUN_CHOICES).await
+}
+
+/// Asks before a resumed session's first request when its settings changed (see [`settings_change`]): the operator's prompt,
+/// or a program's message (`program`). `false` when it is not to be sent now.
+pub(super) async fn before_resumed_prompt(controls: &Controls, program: bool) -> bool {
+    let choices = if program { &PROGRAM_CHOICES } else { &RESUME_CHOICES };
+    before_rewrite(controls, choices).await
+}
+
+/// The question of both. Only when the agent is idle: a queued prompt is sent by a run that has already made its request. In
+/// away mode nobody can answer: the request goes out, and the log says what it cost. With nobody at the terminal the
+/// conversation is compacted first.
+async fn before_rewrite(controls: &Controls, choices: &[&str]) -> bool {
     if !controls.agent.is_idle() {
         return true;
     }
@@ -173,43 +201,18 @@ pub(super) async fn before_own_run(controls: &Controls) -> bool {
     let long_retention = controls.long_retention();
     if away_on(controls) {
         log_line(&format!(
-            "the restarted engine's first request re-writes {}: sent without a question, away mode",
+            "this build's first request of the session re-writes {}: sent without a question, away mode",
             rewrite_clause(&model, tokens, long_retention)
         ));
         return true;
     }
-    match ask(
-        controls,
-        resume_question(&model, tokens, long_retention),
-        &OWN_RUN_CHOICES,
-    )
-    .await
-    {
-        Some(0) => true,
-        Some(1) => controls.compact().await,
-        _ => false,
-    }
-}
-
-/// Asks before a resumed session's first request when its settings changed (see [`settings_change`]). `false` when the
-/// operator chose not to send now: the prompt goes back to the editor and is not sent. Only when the agent is idle: a
-/// queued prompt is sent by a run that has already made its request.
-pub(super) async fn before_resumed_prompt(controls: &Controls, text: &str) -> bool {
-    if !controls.agent.is_idle() {
-        return true;
-    }
-    let Some((model, tokens)) = predicted(controls) else {
-        return true;
-    };
-    let question = resume_question(&model, tokens, controls.long_retention());
-    match ask(controls, question, &RESUME_CHOICES).await {
-        Some(0) => true,
-        Some(1) if controls.compact().await => true,
-        // Not now, Esc, or a compaction that failed: the prompt stays in the editor, nothing is sent.
-        _ => {
-            controls.ui.send(UiRequest::PrefillEditor(text.to_owned())).ok();
-            false
-        }
+    let question = resume_question(&model, tokens, long_retention);
+    match ask(controls, &question, choices, "it compacts first by itself").await {
+        Answer::Choice(0) => true,
+        Answer::Choice(1) => controls.compact().await,
+        // Not now, Esc, or a compaction that failed.
+        Answer::Choice(_) | Answer::Cancelled => false,
+        Answer::Nobody => compact_alone(controls, &question, tokens).await,
     }
 }
 

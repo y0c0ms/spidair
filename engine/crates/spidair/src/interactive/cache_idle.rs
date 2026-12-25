@@ -6,10 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spidair_loop::AWAY_STATUS;
 use spidair_provider::{bills_input, cache_ttl, expiry_question, rewrite_cost, should_ask_before_resend};
-use spidair_tui::app::UiRequest;
 use spidair_types::{Message, Model};
-use tokio::sync::oneshot;
 
+use super::money_question::{Answer, ask, compact_alone};
 use super::predicted_bust;
 use super::{Controls, lock_state};
 use crate::cache_notice::ask_after_idle_enabled;
@@ -23,6 +22,13 @@ const CHOICES: [&str; 3] = [
     "Cancel (keep the prompt in the editor)",
 ];
 
+/// The answers when a program's message raised the question.
+const PROGRAM_CHOICES: [&str; 3] = [
+    "Send as is",
+    "Compact first, then send",
+    "Not now (it goes with my next message)",
+];
+
 /// What the prompt does, as decided from the state before it is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -30,6 +36,8 @@ pub(crate) enum Step {
     Send,
     /// Send it, and record the idle period in `spidair.log` (away mode: nobody can answer).
     Log,
+    /// Compact first: nobody is there to be asked.
+    Compact,
     /// Ask the operator first.
     Ask,
 }
@@ -52,6 +60,8 @@ pub(crate) struct PromptFacts {
     /// A run is active: the prompt is queued, not sent now, so no question.
     pub(crate) queued: bool,
     pub(crate) away: bool,
+    /// No key was pressed for a while (see `money_question::Attendance`).
+    pub(crate) nobody: bool,
     /// `cache-control.askAfterIdle`.
     pub(crate) enabled: bool,
     /// A question (or a log line) was already made for this idle period.
@@ -59,15 +69,18 @@ pub(crate) struct PromptFacts {
 }
 
 /// The decision for a prompt: ask only when the cache has expired, the context is large enough for the re-send to
-/// matter, the model bills its input, and no question was made for this idle period yet.
+/// matter, the model bills its input, and no question was made for this idle period yet. With nobody there it is compacted
+/// first, also when a question was made: the operator who cancelled it did not agree to a later send as it is.
 pub(crate) fn step(i: &PromptFacts) -> Step {
-    if !i.enabled || !i.billed || i.queued || i.asked {
+    if !i.enabled || !i.billed || i.queued || !should_ask_before_resend(i.idle, i.ttl, i.context_tokens) {
         return Step::Send;
     }
-    if !should_ask_before_resend(i.idle, i.ttl, i.context_tokens) {
-        return Step::Send;
+    match (i.away, i.nobody, i.asked) {
+        (false, true, _) => Step::Compact,
+        (_, _, true) => Step::Send,
+        (true, _, false) => Step::Log,
+        (false, false, false) => Step::Ask,
     }
-    if i.away { Step::Log } else { Step::Ask }
 }
 
 /// When the cached prompt was last read (Unix ms) and its size, from the last answered request in `messages` (a failed one
@@ -119,10 +132,10 @@ pub(super) fn away_on(controls: &Controls) -> bool {
         .is_some_and(Option::is_some)
 }
 
-/// Runs the cache question before `text` is sent. `false` when the operator cancelled: the prompt goes back to the
-/// editor and is not sent. A compaction chosen here runs before the send.
-pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
-    if !predicted_bust::before_resumed_prompt(controls, text).await {
+/// Runs the cache question before a prompt is sent: the operator's, or a program's message (`program`). `false` when it is
+/// not to be sent now (see `money_question::keep_unsent`). A compaction chosen here runs before the send.
+pub(super) async fn before_prompt(controls: &Controls, program: Option<&str>) -> bool {
+    if !predicted_bust::before_resumed_prompt(controls, program.is_some()).await {
         return false;
     }
     let Some((timestamp, context_tokens)) = last_response(&controls.agent.messages()) else {
@@ -140,8 +153,13 @@ pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
         billed: bills_input(&model),
         queued: !controls.agent.is_idle(),
         away: away_on(controls),
+        nobody: controls.attendance.nobody(),
         enabled: ask_after_idle_enabled(&Env::process()),
         asked,
+    };
+    let expired = || {
+        let cost = rewrite_cost(&model, context_tokens, long_retention);
+        expiry_question(idle, ttl, context_tokens, cost)
     };
     match step(&facts) {
         Step::Send => true,
@@ -153,35 +171,39 @@ pub(super) async fn before_prompt(controls: &Controls, text: &str) -> bool {
             ));
             true
         }
+        Step::Compact => compact_alone(controls, &expired(), context_tokens).await,
         Step::Ask => {
-            lock_state(&controls.state).idle_asked = Some(timestamp);
-            let cost = rewrite_cost(&model, context_tokens, long_retention);
-            let question = expiry_question(idle, ttl, context_tokens, cost);
-            match ask(controls, question, &CHOICES).await {
-                Some(0) => true,
-                Some(1) if controls.compact().await => true,
-                // Cancel, Esc, or a compaction that failed: the prompt stays in the editor, nothing is sent.
-                _ => {
-                    controls.ui.send(UiRequest::PrefillEditor(text.to_owned())).ok();
-                    false
-                }
+            let (question, choices) = match program {
+                // The operator did not send anything: the question says what did.
+                Some(text) => (
+                    format!("A program's message waits: {}\n{}", first_words(text), expired()),
+                    &PROGRAM_CHOICES,
+                ),
+                None => (expired(), &CHOICES),
+            };
+            let answer = ask(controls, &question, choices, "it compacts first by itself").await;
+            if answer != Answer::Nobody {
+                lock_state(&controls.state).idle_asked = Some(timestamp);
+            }
+            match answer {
+                Answer::Choice(0) => true,
+                Answer::Choice(1) => controls.compact().await,
+                Answer::Choice(_) | Answer::Cancelled => false,
+                Answer::Nobody => compact_alone(controls, &expired(), context_tokens).await,
             }
         }
     }
 }
 
-/// The dialog's answer to `question` with `choices`: the index of the chosen line, `None` when it was cancelled (Esc).
-pub(super) async fn ask(controls: &Controls, question: String, choices: &[&str]) -> Option<usize> {
-    let (reply, answer) = oneshot::channel();
-    controls
-        .ui
-        .send(UiRequest::Select {
-            title: question,
-            items: choices.iter().map(|c| (*c).to_owned()).collect(),
-            reply,
-        })
-        .ok()?;
-    answer.await.ok().flatten()
+/// The start of a program's message, for the question about it.
+fn first_words(text: &str) -> String {
+    const MOST: usize = 100;
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() <= MOST {
+        return line.to_owned();
+    }
+    let start: String = line.chars().take(MOST).collect();
+    format!("{}\u{2026}", start.trim_end())
 }
 
 #[cfg(test)]
@@ -198,6 +220,7 @@ mod tests {
             billed: true,
             queued: false,
             away: false,
+            nobody: false,
             enabled: true,
             asked: false,
         }
@@ -258,6 +281,35 @@ mod tests {
             ..idle_of(30)
         };
         assert_eq!(step(&away), Step::Log);
+    }
+
+    #[test]
+    fn with_nobody_there_a_large_context_is_compacted_and_never_sent_as_it_is() {
+        let nobody = PromptFacts {
+            nobody: true,
+            ..idle_of(30)
+        };
+        assert_eq!(step(&nobody), Step::Compact);
+        let cancelled_before = PromptFacts { asked: true, ..nobody };
+        assert_eq!(step(&cancelled_before), Step::Compact, "a cancelled question is no yes");
+        let away = PromptFacts { away: true, ..nobody };
+        assert_eq!(step(&away), Step::Log, "away mode decides as before");
+        let small = PromptFacts {
+            context_tokens: 39_999,
+            ..nobody
+        };
+        let cached = PromptFacts {
+            idle: Duration::from_mins(2),
+            ..nobody
+        };
+        assert_eq!((step(&small), step(&cached)), (Step::Send, Step::Send));
+    }
+
+    #[test]
+    fn a_long_message_is_cut_in_the_question() {
+        assert_eq!(first_words("one\ntwo"), "one");
+        let cut = first_words(&"\u{e4}b ".repeat(40));
+        assert!(cut.ends_with('\u{2026}') && cut.chars().count() <= 101, "{cut}");
     }
 
     #[test]

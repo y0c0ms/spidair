@@ -64,7 +64,8 @@ async fn answer_agent(controls: &Controls, id: &str, answer: &str) {
         let text = "not sent, the engine is stopping for a restart: the question stays open";
         return controls.notify(text.to_owned(), Level::Warning);
     }
-    if controls.agent.is_idle() && !cache_idle::before_prompt(controls, answer).await {
+    if controls.agent.is_idle() && !cache_idle::before_prompt(controls, None).await {
+        controls.ui.send(UiRequest::ReturnPrompt(answer.to_owned())).ok();
         return controls.notify("Not answered: the question stays open.".to_owned(), Level::Info);
     }
     let Some(text) = answer_question(controls, id, answer) else {

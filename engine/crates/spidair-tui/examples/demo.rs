@@ -201,6 +201,7 @@ fn answer(cmd: AppCommand, runs: &UnboundedSender<Script>, ui: &UnboundedSender<
         | AppCommand::McpSetEnabled { .. }
         | AppCommand::McpReconnect(_)
         | AppCommand::McpSignIn(_)
+        | AppCommand::FromProgram(_)
         | AppCommand::OpenEditView { .. } => notify(ui, "the demo does not have this command yet"),
     }
     true

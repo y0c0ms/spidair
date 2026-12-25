@@ -380,6 +380,37 @@ mod tests {
     }
 
     #[test]
+    fn a_long_title_is_whole_on_a_narrow_screen_and_the_height_counts_its_rows() {
+        let title =
+            "The provider cache expired (idle 5.9 h). Sending now re-sends ~812k tokens (about $2.44).\nCompact first?";
+        let mut dialog = Dialog::Select(Select::new(title, ["Send as is", "Cancel"]));
+        let short = Dialog::Select(Select::new("Short", ["Send as is", "Cancel"])).height(40);
+        let height = dialog.height(40);
+        assert_eq!(height, short + 3, "three rows and the second line");
+        let area = Rect::new(0, 0, 40, height);
+        let mut buf = Buffer::empty(area);
+        dialog.render(area, &mut buf, &Theme::default());
+        let rows: Vec<String> = (0..height)
+            .map(|y| {
+                (0..40)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .collect();
+        assert!(rows.join(" ").contains(&title.replace('\n', " ")), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row == "Compact first?"),
+            "a line of its own: {rows:#?}"
+        );
+        assert!(
+            rows[usize::from(height) - 1].starts_with('─'),
+            "the last rule is drawn: {rows:#?}"
+        );
+    }
+
+    #[test]
     fn confirm_keys() {
         let cases = [
             (vec![KeyCode::Char('y')], DialogOutcome::Confirmed(true)),

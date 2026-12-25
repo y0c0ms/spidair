@@ -65,7 +65,8 @@
   "cache-control": {
     "cachingStyle": "auto",
     "maxBreakpoints": 4,
-    "warn": true
+    "warn": true,
+    "unattendedMinutes": 5
   },
   "loop-guard": {
     "enabled": true,

@@ -68,6 +68,7 @@ impl Controls {
         // The tab follows the tool's results, and a session without one would leave the list of the session before in it.
         self.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
         self.ext.session_switched(&self.agent, self.session.as_ref());
+        self.mail.follow(self);
         // The Jobs tab's shell ran in the session before this one: it ends.
         self.ui.send(UiRequest::SessionSwitched).ok();
     }

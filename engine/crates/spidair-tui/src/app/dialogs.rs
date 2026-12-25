@@ -4,7 +4,7 @@
 //! requester waits for (an `Option`, a `bool`, a plan's whole outcome, a pick's command), and
 //! [`App::handle_ui`] is where a host's or an extension's [`UiRequest`] becomes one — the select, input, confirm and
 //! ask dialogs, the tool call's approval, and the widget, status and footer requests. [`App::approve_expired`] takes an
-//! approval's dialog down when its deadline passed, and [`App::drop_abandoned_inputs`] drops the inputs whose requester
+//! approval's dialog down when its deadline passed, and [`App::drop_abandoned`] drops the inputs and lists whose requester
 //! stopped waiting. The dialogs the app itself asks (the edit pane's discard confirms, `/plan`'s approval, the pastes)
 //! queue through the parent's own paths and only take their `Reply` variant from here.
 
@@ -144,10 +144,14 @@ impl App {
             .push_back((Dialog::Confirm(confirm), Reply::Confirm(reply)));
     }
 
-    /// An input whose requester stopped waiting (a login the browser finished) is not asked any more.
-    fn drop_abandoned_inputs(&mut self) {
-        self.dialogs
-            .retain(|(_, reply)| !matches!(reply, Reply::Input(tx) if tx.is_closed()));
+    /// An input or a list whose requester stopped waiting (a login the browser finished, a question the host answered by
+    /// itself because nobody was there) is not asked any more.
+    fn drop_abandoned(&mut self) {
+        self.dialogs.retain(|(_, reply)| match reply {
+            Reply::Input(tx) => !tx.is_closed(),
+            Reply::Select(tx) => !tx.is_closed(),
+            _ => true,
+        });
     }
 
     /// Queues `input` with its placeholder, masked for a secret.
@@ -273,7 +277,7 @@ impl App {
     pub fn handle_ui(&mut self, req: UiRequest, now: Instant) {
         // Every request changes what is shown (a notice, a dialog): paint it now, not at the next key.
         self.dirty = true;
-        self.drop_abandoned_inputs();
+        self.drop_abandoned();
         match req {
             UiRequest::Notify { text, level } => self.widgets.notify(text, level, now),
             UiRequest::CacheBust { text } | UiRequest::Notice { text } => self.warning_notice(&text, now),
@@ -351,6 +355,7 @@ impl App {
                 };
                 self.editor.set_text(&draft);
             }
+            UiRequest::ReturnPrompt(text) => self.put_back(&[text]),
             UiRequest::Dequeued(texts) => self.restore_queued(&texts, now),
             UiRequest::Stop => self.quit = true,
             UiRequest::SetRecent(recent) => self.first_frame.set_recent(*recent),

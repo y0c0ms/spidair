@@ -193,9 +193,10 @@ impl Block {
             Kind::Thinking(r) => hidden_thinking(r, ctx, inner, thinking),
             Kind::Tool(tool) => tool.layout(ctx),
             // An error is never cut: its reason is often at the end of the provider's message.
-            Kind::Label(text, Token::Error) => {
+            // A warning is read whole too: it says what was done and what it cost.
+            Kind::Label(text, token @ (Token::Error | Token::Warning)) => {
                 let rows: Vec<String> = text.lines().map(str::to_owned).collect();
-                notice(&rows, Token::Error, inner, theme, ctx.thinking_style.icons)
+                notice(&rows, *token, inner, theme, ctx.thinking_style.icons)
             }
             Kind::Label(text, token) => vec![label(text, *token, inner, theme, ctx.thinking_style.icons)],
             Kind::Notice(lines, token) => notice(lines, *token, inner, theme, ctx.thinking_style.icons),

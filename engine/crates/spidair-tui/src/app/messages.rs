@@ -37,6 +37,9 @@ pub enum AppCommand {
     Steer(String),
     /// Alt+Enter while the agent runs: queue for after the run.
     FollowUp(String),
+    /// A message of a program (`spidair send`, or a line one typed into the pane): it reaches the agent as a prompt or a
+    /// steer does, but it is not the operator's, so it does not end away mode.
+    FromProgram(String),
     /// Alt+Up: the queued messages leave the queue and come back into the editor (the host answers with
     /// [`UiRequest::Dequeued`]).
     Dequeue,
@@ -528,6 +531,8 @@ pub enum UiRequest {
     OlderHistory(Box<dyn crate::transcript::OlderHistory>),
     /// Puts `text` in the editor (Pi's editor text after a tree navigation), ahead of what was typed since.
     PrefillEditor(String),
+    /// A prompt that was not sent (a question about it was cancelled): back into the editor, before what was typed since.
+    ReturnPrompt(String),
     /// The texts taken back from the queue (see [`AppCommand::Dequeue`]): they go into the editor, ahead of its text.
     Dequeued(Vec<String>),
     /// The process was asked to stop (SIGTERM or SIGHUP). The UI ends as Ctrl+C's quit does, so the terminal is restored

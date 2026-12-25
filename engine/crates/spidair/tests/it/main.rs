@@ -135,6 +135,7 @@ mod system_turn_order;
 mod tools_e2e;
 mod tty_input_pty;
 mod ui_tabs_e2e;
+mod unattended_pty;
 mod update_cmd;
 mod usage_limit_pty;
 mod usage_pty;

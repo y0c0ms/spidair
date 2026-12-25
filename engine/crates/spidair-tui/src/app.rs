@@ -39,6 +39,9 @@ mod overlay;
 mod paste;
 mod plan;
 mod plan_tab;
+mod presence;
+#[cfg(test)]
+mod presence_tests;
 mod prompt;
 mod queue;
 #[cfg(test)]
@@ -73,7 +76,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 use spidair_anim::FRAME_CAP;
@@ -91,6 +94,7 @@ pub use self::opening::{LoadStep, Look, Opening, StepTimes, animates, follow_mar
 use self::plan::PlanRequest;
 pub use self::plan::{PlanLink, plan_link};
 use self::plan_tab::PlanView;
+pub use self::presence::{Presence, is_program_notice};
 use self::prompt::Stats;
 use self::side::SideMouse;
 pub use self::term::{GiveBackOnPanic, set_panic_log, terminal_taken};
@@ -187,6 +191,8 @@ pub struct App {
     last_escape: Option<(Instant, bool)>,
     /// When the last key went into the prompt's text; `None` once it was sent (see [`App::typed_ahead`]).
     last_typed: Option<Instant>,
+    /// When the operator was last seen at this terminal, shared with the host (see [`App::with_presence`]).
+    presence: Presence,
     /// A `/` the side column holds while the word after it decides between its filter and the prompt (see [`slash`]).
     slash: Option<slash::SlashWord>,
     /// Width of the last drawn prompt frame (0 before the first draw): decides where the quit hint goes.
@@ -311,6 +317,7 @@ impl App {
             busy: Duration::ZERO,
             last_escape: None,
             last_typed: None,
+            presence: Presence::default(),
             slash: None,
             frame_width: 0,
             queue: queue::QueueView::default(),
@@ -355,6 +362,13 @@ impl App {
             input_pause: None,
             restart_draft: None,
         }
+    }
+
+    /// Keeps the time of the operator's last input in `presence`, which the host reads.
+    #[must_use]
+    pub fn with_presence(mut self, presence: Presence) -> Self {
+        self.presence = presence;
+        self
     }
 
     /// Mounts the browser view feed: a stream's `hello` opens the Browser tab in the side panel (see [`BrowserFeed::connect`]).
@@ -729,17 +743,35 @@ impl App {
     }
 
     /// A paste for the dialog in front, else the prompt (a big one is offered as a file before it is inserted).
-    fn paste_text(&mut self, text: &str, now: Instant) {
+    fn paste_text(&mut self, text: &str, now: Instant) -> Option<AppCommand> {
         match self.dialogs.front_mut() {
             Some((dialog, _)) if !dialog.uses_editor() => {
                 dialog.handle_paste(text);
+                return self.line_from_dialog();
             }
             _ => self.paste_into_prompt(text, now),
         }
+        None
+    }
+
+    /// Notes `ev` as the operator's when it is something they did (a key, a paste, a press or the wheel).
+    fn note_presence(&self, ev: &Event, now: Instant) {
+        let enter = match ev {
+            Event::Key(key) if key.kind != KeyEventKind::Release => key.code == KeyCode::Enter,
+            Event::Paste(_) => false,
+            Event::Mouse(m) if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) => false,
+            _ => return,
+        };
+        let starts_line = match self.dialogs.front() {
+            Some((Dialog::Select(select), _)) => select.filter().is_empty(),
+            _ => self.editor.is_empty(),
+        };
+        self.presence.input(now, starts_line, enter);
     }
 
     /// Applies a terminal event at `now`; returns what to send to the agent, if anything.
     pub fn handle_terminal(&mut self, ev: Event, now: Instant) -> Option<AppCommand> {
+        self.note_presence(&ev, now);
         let out = match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.dirty = true;
