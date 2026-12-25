@@ -919,3 +919,59 @@ fn new_note_opens_the_input_row_once_and_needs_a_folder() {
     assert!(!empty.new_note(), "no folder: nothing to write a note into");
     assert!(empty.input.is_none());
 }
+
+#[test]
+fn a_note_that_was_created_or_renamed_is_the_selected_one() {
+    let (_dir, mut view, folder) = loaded(&[("one.md", "# One\n"), ("two.md", "# Two\n")]);
+    let selected = |view: &NotesView| view.selected_note().map(|n| n.title.clone()).unwrap_or_default();
+    assert!(view.on_key(key(KeyCode::Char('n'))));
+    type_text(&mut view, "Buy Milk");
+    assert!(view.on_key(key(KeyCode::Enter)));
+    // The app's tick right after the key, before the worker has answered: `d d` meanwhile would be the old note's.
+    view.reconcile();
+    settle(&mut view);
+    assert_eq!(selected(&view), "Buy Milk", "`d d` deletes the note that was just made");
+
+    // Rename the one at the end of the list: its file changes its name and its place.
+    let oldest = folder.join("one.md");
+    let old = SystemTime::now() - EIGHT_DAYS;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&oldest)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    view.store.load();
+    settle(&mut view);
+    view.on_key(key(KeyCode::Char('G')));
+    assert_eq!(selected(&view), "One");
+    view.on_key(key(KeyCode::Char('r')));
+    type_text(&mut view, "My ");
+    view.on_key(key(KeyCode::Enter));
+    view.reconcile();
+    settle(&mut view);
+    assert_eq!(selected(&view), "My One");
+    // It is selected once: a move after that stays.
+    view.on_key(key(KeyCode::Char('G')));
+    let moved = selected(&view);
+    view.reconcile();
+    assert_eq!(selected(&view), moved);
+    assert_ne!(moved, "My One");
+}
+
+#[test]
+fn the_note_written_in_the_folder_before_is_not_looked_for_in_the_next_one() {
+    let (_dir, mut view, _folder) = loaded(&[("one.md", "# One\n")]);
+    assert!(view.store.create("New"));
+    while view
+        .store
+        .next_deadline(Instant::now(), true)
+        .is_some_and(|at| at < Instant::now() + Duration::from_millis(150))
+    {
+        view.store.tick(Instant::now(), true);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let other = tempfile::tempdir().expect("tempdir");
+    view.set_cwd(other.path().to_path_buf());
+    assert_eq!(view.store.take_written(), None);
+}

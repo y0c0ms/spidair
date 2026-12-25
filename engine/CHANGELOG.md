@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- todo: `/new` and `/resume` take the questions of the session before out of the tab, where Enter answered them into the new one, and a key for a question that is scrolled away shows it first; notes: a note just created or renamed is the selected one, so `d d` no longer deletes another; tabs: on a narrow screen the tab on show keeps its place and its `×`, and a short file name is shown (engine/rescue-tabs)
 - edit: a match with plain quotes or dashes changes only the text it matched (it rewrote the whole line, `r²` became `r2`), and `"foo "` no longer matches inside `foobar` (engine/tools-exact)
 - approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
 - tools: the mutation check of a branch builds the browser search code and its tests (the `gemini` feature); before, every changed line there counted as untested (engine/mutants-gemini)

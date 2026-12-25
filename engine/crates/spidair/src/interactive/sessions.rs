@@ -67,6 +67,9 @@ impl Controls {
         self.todo.replace(state.clone());
         // The tab follows the tool's results, and a session without one would leave the list of the session before in it.
         self.ui.send(UiRequest::SetTodo(Box::new(state))).ok();
+        // So do the questions: one of the session before would be answered into this one. A list that cannot be read is empty.
+        let questions = self.session.as_ref().and_then(|s| lock(s).inbox_items(None).ok());
+        self.ui.send(UiRequest::SetInbox(questions.unwrap_or_default())).ok();
         self.ext.session_switched(&self.agent, self.session.as_ref());
         self.mail.follow(self);
         // The Jobs tab's shell ran in the session before this one: it ends.

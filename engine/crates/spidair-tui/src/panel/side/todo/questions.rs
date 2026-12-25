@@ -79,6 +79,28 @@ impl Questions {
         self.request.take()
     }
 
+    /// Whether `key` is for the first question: it would pick, answer or dismiss.
+    pub(super) fn takes(&self, key: KeyEvent) -> bool {
+        let Some(first) = self.items.first() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Left | KeyCode::Right => !first.options.is_empty(),
+            KeyCode::Enter => true,
+            KeyCode::Char('e' | 'd') => key.modifiers.is_empty(),
+            // A typed answer takes every key.
+            _ => self.typing(),
+        }
+    }
+
+    /// The rows from the top of [`Self::lines`] to the last one of the first question; 0 without questions.
+    pub(super) fn first_rows(&self, theme: &Theme, width: usize, icons: IconMode) -> usize {
+        // The head of the section stands above the block, and the blank line that ends the block does not count.
+        self.items
+            .first()
+            .map_or(0, |q| self.block(q, true, theme, width.max(8), icons).len())
+    }
+
     /// The keys of the first question. Returns whether the key was used; without questions no key is.
     pub(super) fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.typing.is_some() {

@@ -102,12 +102,14 @@ pub(crate) fn same_shown(old: &[Note], new: &[Note]) -> bool {
 /// What a background job answers, with the id of the job that asked.
 #[derive(Debug)]
 enum Reply {
-    /// The folder as it is now, with whether a legacy file was just imported and whether this scan followed a change.
+    /// The folder as it is now, with whether a legacy file was just imported, whether this scan followed a change, and the
+    /// note that change wrote.
     Scanned {
         job: u64,
         notes: Vec<Note>,
         imported: bool,
         changed: bool,
+        written: Option<PathBuf>,
     },
     /// The folder could not be read or the operation failed; `changed` says which.
     Failed { job: u64, changed: bool, error: String },
@@ -139,6 +141,8 @@ pub struct Store {
     busy: bool,
     /// The last change failed and its error is still to be read.
     op_failed: bool,
+    /// The note the last create or rename wrote, until the view has taken it.
+    written: Option<PathBuf>,
     /// A legacy file was imported and the view has not said so yet.
     notice: Option<String>,
     /// The last error, for the view to show. A failed read is cleared by the next good scan; a failed change stays
@@ -169,6 +173,7 @@ impl Store {
             notes: Vec::new(),
             job: 0,
             busy: false,
+            written: None,
             notice: None,
             error: None,
             op_failed: false,
@@ -188,6 +193,7 @@ impl Store {
         self.dir = Some(dir);
         self.notes.clear();
         self.busy = false;
+        self.written = None;
         self.notice = None;
         self.error = None;
         self.op_failed = false;
@@ -224,6 +230,11 @@ impl Store {
     /// Reads the folder on a background thread ([`Store::tick`] applies the answer).
     pub fn load(&mut self) {
         self.start(None);
+    }
+
+    /// The note the last create or rename wrote, once: the view selects it.
+    pub fn take_written(&mut self) -> Option<PathBuf> {
+        self.written.take()
     }
 
     /// Creates a note whose heading is `title`; false when there is nothing to write, no folder, or a job is in
@@ -295,15 +306,16 @@ impl Store {
         self.busy = true;
         let spawned = std::thread::Builder::new().name("notes-job".to_owned()).spawn(move || {
             let outcome = match op {
-                Some(op) => perform(&dir, op).and_then(|()| scan(&dir, &legacy)),
-                None => scan(&dir, &legacy),
+                Some(op) => perform(&dir, op).and_then(|written| Ok((scan(&dir, &legacy)?, written))),
+                None => scan(&dir, &legacy).map(|scanned| (scanned, None)),
             };
             let reply = match outcome {
-                Ok((notes, imported)) => Reply::Scanned {
+                Ok(((notes, imported), written)) => Reply::Scanned {
                     job,
                     notes,
                     imported,
                     changed,
+                    written,
                 },
                 Err(error) => Reply::Failed {
                     job,
@@ -332,7 +344,9 @@ impl Store {
                     notes,
                     imported,
                     changed,
+                    written,
                 } if job == self.job => {
+                    self.written = written.or(self.written.take());
                     redraw |= self.apply_scan(notes, imported, changed);
                 }
                 Reply::Failed { job, changed, error } if job == self.job => {
@@ -434,13 +448,14 @@ fn import(dir: &Path, legacy: &Path) -> io::Result<()> {
     write_atomic(&path, &body)
 }
 
-/// Does one change to the folder. Every branch leaves a readable file behind or fails whole.
-fn perform(dir: &Path, op: Op) -> io::Result<()> {
+/// Does one change to the folder. Every branch leaves a readable file behind or fails whole. Returns the note it wrote.
+fn perform(dir: &Path, op: Op) -> io::Result<Option<PathBuf>> {
     match op {
         Op::Create(title) => {
             fs::create_dir_all(dir)?;
             let path = unique_path(dir, &format::slug(&title), None)?;
-            write_atomic(&path, &format::heading(&title))
+            write_atomic(&path, &format::heading(&title))?;
+            Ok(Some(path))
         }
         Op::Rename(path, title) => {
             // A note that is not UTF-8 (or is gone) is not a note to write over: the read fails and the rename fails
@@ -451,7 +466,8 @@ fn perform(dir: &Path, op: Op) -> io::Result<()> {
             if target != path {
                 fs::rename(&path, &target)?;
             }
-            write_atomic(&target, &text)
+            write_atomic(&target, &text)?;
+            Ok(Some(target))
         }
         Op::Delete(path) => {
             let trash = dir.join(TRASH);
@@ -460,7 +476,8 @@ fn perform(dir: &Path, op: Op) -> io::Result<()> {
                 .file_name()
                 .map_or_else(|| "note.md".to_owned(), |name| name.to_string_lossy().into_owned());
             let target = unique_named(&trash, &name)?;
-            fs::rename(&path, target)
+            fs::rename(&path, target)?;
+            Ok(None)
         }
     }
 }

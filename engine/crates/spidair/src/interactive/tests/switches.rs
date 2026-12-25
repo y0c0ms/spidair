@@ -226,6 +226,27 @@ async fn a_new_session_empties_the_todo_tab() {
     assert_eq!(tab_lists(&mut ui).last(), Some(&list));
 }
 
+/// The Todo tab's questions are the session's. The one of the session before stayed in it, and its answer went into this one.
+#[tokio::test]
+async fn the_questions_of_the_session_before_leave_the_todo_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _) = with_a_list(dir.path());
+    session.record_question("delete the old branch?".into()).unwrap();
+    let path = session.path().to_owned();
+    let (controls, mut ui, _tx, _commands) = session_controls(dir.path(), Some(session));
+    let questions = |ui: &mut UnboundedReceiver<UiRequest>| {
+        let lists = drain(ui).into_iter().filter_map(|request| match request {
+            UiRequest::SetInbox(items) => Some(items.len()),
+            _ => None,
+        });
+        lists.last()
+    };
+    assert!(apply(&controls, AppCommand::NewSession).await);
+    assert_eq!(questions(&mut ui), Some(0));
+    controls.switch_to(&path).await;
+    assert_eq!(questions(&mut ui), Some(1));
+}
+
 /// `/todo clear`, then a resume: the newest result still has the list that was cleared after it.
 #[tokio::test]
 async fn a_list_cleared_after_its_last_result_does_not_come_back_to_the_tab() {

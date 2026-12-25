@@ -57,6 +57,9 @@ pub struct TodoView {
     /// The lines built at a width, which depend on the state, the questions and the width only (the theme is fixed for
     /// the session): `None` until the first render, and again after `set_state` or `set_questions`.
     rows: Option<(u16, IconMode, Vec<Line<'static>>)>,
+    /// The rows of the first question of `rows`, with the section's head: once they are scrolled away, a key for the question
+    /// shows it first.
+    question_rows: usize,
     /// How many times the rows were built: the tests count them.
     #[cfg(test)]
     builds: usize,
@@ -187,6 +190,7 @@ impl SideView for TodoView {
             .is_none_or(|(width, icons, _)| (*width, *icons) != (area.width, cx.icons))
         {
             let rows = self.body(cx.theme, area.width, cx.icons);
+            self.question_rows = self.questions.first_rows(cx.theme, usize::from(area.width), cx.icons);
             self.rows = Some((area.width, cx.icons, rows));
             #[cfg(test)]
             {
@@ -211,6 +215,14 @@ impl SideView for TodoView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> bool {
+        if self.offset > 0 && self.offset >= self.question_rows && self.questions.takes(key) {
+            // The question the key is for is scrolled out of sight: it is shown, and nothing is answered unseen. Text for an
+            // answer that is being written goes on into it.
+            self.offset = 0;
+            if !self.questions.typing() || key.code == KeyCode::Enter {
+                return true;
+            }
+        }
         if self.questions.on_key(key) {
             // The mark or the typed answer changed: what is shown must be what Enter sends.
             self.rows = None;

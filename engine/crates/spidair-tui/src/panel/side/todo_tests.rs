@@ -510,3 +510,110 @@ fn an_answer_key_redraws_the_answer() {
     let typed = text(&mut p);
     assert!(typed.contains("myw"), "the typed answer is shown:\n{typed}");
 }
+
+/// A question above forty items, in a panel that shows ten rows, scrolled `down` rows.
+fn scrolled_away(down: usize) -> SidePanel {
+    let mut p = panel(Some(pending(40)));
+    p.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("q", &["yes", "skip"], Some("skip"))]);
+    render(&mut p, 36, 10);
+    for _ in 0..down {
+        p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Down));
+        render(&mut p, 36, 10);
+    }
+    p
+}
+
+#[test]
+fn a_key_for_a_question_out_of_sight_shows_it_and_answers_nothing() {
+    for code in [KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char('e'), KeyCode::Right] {
+        let mut p = scrolled_away(20);
+        assert!(!screen(&mut p, 36, 10).contains("Needs you"));
+        let view = p.view_mut::<TodoView>().unwrap();
+        assert!(view.on_key(key(code)), "{code:?} is used");
+        assert!(
+            view.take_request().is_none() && !view.takes_text(),
+            "{code:?} did nothing unseen"
+        );
+        let shown = screen(&mut p, 36, 10);
+        assert!(shown.contains("Needs you") && shown.contains("skip"), "{shown}");
+        // Now that it is on the screen, the key is the question's.
+        let view = p.view_mut::<TodoView>().unwrap();
+        view.on_key(key(KeyCode::Enter));
+        assert!(view.take_request().is_some());
+    }
+}
+
+#[test]
+fn a_question_is_answered_as_long_as_one_of_its_rows_shows() {
+    // The head, the question and its two options are the rows 0 to 3; row 4 is the blank after them.
+    let mut p = scrolled_away(3);
+    assert!(screen(&mut p, 36, 10).contains("skip"));
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_some(), "its last option is on the screen");
+    let mut p = scrolled_away(4);
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_none());
+}
+
+#[test]
+fn text_for_an_answer_that_was_scrolled_away_goes_on_into_it() {
+    let mut p = scrolled_away(0);
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Char('e')));
+    view.on_key(key(KeyCode::Char('n')));
+    render(&mut p, 36, 10);
+    for _ in 0..20 {
+        p.view_mut::<TodoView>().unwrap().on_mouse(
+            wheel(MouseEventKind::ScrollDown),
+            Rect::new(0, 0, 36, 10),
+            Wheel::default(),
+        );
+        render(&mut p, 36, 10);
+    }
+    assert!(!screen(&mut p, 36, 10).contains("Needs you"));
+    p.view_mut::<TodoView>().unwrap().on_key(key(KeyCode::Char('o')));
+    assert!(
+        screen(&mut p, 36, 10).contains("no"),
+        "both letters are in the answer, on the screen"
+    );
+    // Scrolled away again, Enter shows the answer before it sends it.
+    for _ in 0..20 {
+        p.view_mut::<TodoView>().unwrap().on_mouse(
+            wheel(MouseEventKind::ScrollDown),
+            Rect::new(0, 0, 36, 10),
+            Wheel::default(),
+        );
+        render(&mut p, 36, 10);
+    }
+    let view = p.view_mut::<TodoView>().unwrap();
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_none());
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.take_request().is_some());
+}
+
+#[test]
+fn keys_that_are_not_the_questions_scroll_the_list_as_before() {
+    let mut p = scrolled_away(20);
+    let before = p.view_mut::<TodoView>().unwrap().offset;
+    let view = p.view_mut::<TodoView>().unwrap();
+    assert!(!view.on_key(key(KeyCode::Char('x'))));
+    assert!(view.on_key(key(KeyCode::Up)));
+    assert_eq!(view.offset, before - 1);
+    let mut free = panel(Some(pending(40)));
+    free.view_mut::<TodoView>()
+        .unwrap()
+        .set_questions(&[question("free", &[], None)]);
+    render(&mut free, 36, 10);
+    let view = free.view_mut::<TodoView>().unwrap();
+    view.offset = 20;
+    assert!(
+        !view.on_key(key(KeyCode::Left)),
+        "a question without options has nothing to pick"
+    );
+    assert_eq!(view.offset, 20);
+}
