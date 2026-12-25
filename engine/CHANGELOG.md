@@ -10,6 +10,7 @@ a line. The commit log keeps the detail; this file is the summary someone reads 
 
 ## 2026-12-25
 - approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
+- Subagents: an interrupted or stopped run stays stopped (also with a steer behind it, a job that ends, or a reply waiting for a slot), the report of a child that waits for its job is kept and shown, background workers' tokens count, and two replies cannot take the same budget (engine/subagent-reports).
 - side panel: on a terminal under 80 columns a file or run opened from a side tab is shown; it opened behind the panel with the keys, so `x` and `y` could discard a change nobody saw (engine/narrow-shows-the-file)
 - compaction: the summary says how a background command ended (it said `exit 0` for all of them), and the receipt of a question is no longer kept as its answer (engine/compact-tells-true)
 - guard: passwords in escaped JSON, in quotes and from `.netrc` or `.git-credentials` are hidden from the model, and text that prints `[REDACTED:` no longer switches that off; macros and format slots stay as written (engine/redact-code-and-secrets)

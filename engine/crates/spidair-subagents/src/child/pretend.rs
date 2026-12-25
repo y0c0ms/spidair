@@ -93,7 +93,7 @@ pub(super) fn child(
         exit,
         tree: Arc::new(Mutex::new(ProcessTree::assign(None))),
         _kill: kill,
-        held: Arc::default(),
+        turn: Arc::default(),
         interrupt: mpsc::unbounded_channel().0,
     };
     (child, rx)

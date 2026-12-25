@@ -566,6 +566,90 @@ fn an_end_that_lives_in_its_call_is_found_by_exploration() {
     race::find(|| a_dropped_end(suspend_within_the_call));
 }
 
+// A stop of a finished run that a reply revives.
+
+/// The run is shown `queued` when it is stopped: it does not work afterwards, whether the stop came while the reply waited,
+/// as it was given its slot, or once it had taken the run.
+async fn stopped_while_queued(reply: Reply) {
+    let rig = Rig::new(1);
+    let id = rig.launch("work");
+    rig.segment(&id).await;
+    let target = id.clone();
+    let reply = rig.beside(|runner| reply(runner, target, HANG));
+    let target = id.clone();
+    let stop = rig.beside(|runner| async move {
+        let queued = runner.registry.get(&target).expect("the run").status == RunStatus::Queued;
+        runner.stop(&target).await.expect("stopped");
+        queued
+    });
+    let queued = stop.await.expect("a stop");
+    let _ = reply.await.expect("a reply");
+    race::quiet().await;
+    if queued {
+        assert!(
+            children_of(&id).iter().all(|child| !child.alive()),
+            "a run works after its stop"
+        );
+    }
+    rig.quit(1).await;
+}
+
+#[test]
+fn a_run_stopped_while_its_revival_is_queued_does_not_work() {
+    race::explore(|| stopped_while_queued(reply));
+}
+
+/// The wait as it was: the run is shown `queued`, and a stop of it finds nothing to tell.
+fn reply_that_no_stop_reaches(runner: Arc<Runner>, id: RunId, text: &'static str) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        runner.registry.set_status(&id, RunStatus::Queued)?;
+        race::pause().await;
+        runner.reply(&id, text).await
+    })
+}
+
+#[test]
+#[should_panic(expected = "a run works after its stop")]
+fn a_wait_that_no_stop_reaches_is_found_by_exploration() {
+    race::find(|| stopped_while_queued(reply_that_no_stop_reaches));
+}
+
+/// An interrupted run is stopped, and while its child is being stopped a reply comes: it waits for that end, and is
+/// refused.
+async fn replied_to_while_it_is_stopped(reply: Reply) {
+    let rig = Rig::new(1);
+    let id = rig.launch(HANG);
+    race::quiet().await;
+    rig.runner.interrupt(&id).await.expect("interrupted");
+    rig.segment(&id).await;
+    let target = id.clone();
+    let stop = rig.beside(|runner| async move { runner.stop(&target).await });
+    let target = id.clone();
+    let reply = rig.beside(|runner| reply(runner, target, HANG));
+    let _ = reply.await.expect("a reply");
+    stop.await.expect("a stop").expect("stopped");
+    race::quiet().await;
+    one_child_at_a_time(&id);
+    let works = rig.runner.run(&id).expect("the run").segment.borrow().is_none();
+    assert_eq!(
+        works,
+        children_of(&id).iter().any(|child| child.alive()),
+        "a run without a child is shown as working, or the reverse"
+    );
+    rig.quit(1).await;
+}
+
+#[test]
+fn a_reply_to_a_run_that_is_being_stopped_waits_for_its_child() {
+    race::explore(|| replied_to_while_it_is_stopped(reply));
+}
+
+#[test]
+#[should_panic(expected = "a second child was started")]
+fn a_revival_of_a_run_being_stopped_is_found_by_exploration() {
+    race::find(|| replied_to_while_it_is_stopped(revive_what_is_shown_interrupted));
+}
+
 // Anything at once.
 
 /// A reply, a stop, a suspend and an interrupt reach one run together, and the engine quits.

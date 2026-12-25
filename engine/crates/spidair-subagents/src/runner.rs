@@ -110,6 +110,9 @@ struct Run {
     segment: watch::Sender<Option<Segment>>,
     /// How many rounds of the run (see [`Live::round`]) are over: their process has exited and their end is published.
     over: watch::Sender<u64>,
+    /// Told of each end ordered from outside (a stop, the engine's exit). A reply that waits to revive the finished run has
+    /// no child yet that such an end could stop: it sees the change and gives up. Told under the run's lock.
+    called_off: watch::Sender<()>,
     /// The run's only place for a process on its session file. A start takes it, and it is free again when that process has
     /// exited (see [`Child::spawn_in`]): two processes that write one session file would damage the conversation.
     place: Arc<Semaphore>,
@@ -138,6 +141,7 @@ impl Run {
             live: Mutex::default(),
             segment: watch::channel(end).0,
             over: watch::channel(0).0,
+            called_off: watch::channel(()).0,
             place: Arc::new(Semaphore::new(1)),
         }
     }
@@ -183,6 +187,11 @@ impl Run {
             place = self.place() => place,
         };
         (!self.live().is_over(round)).then_some(place)
+    }
+
+    /// See [`Run::called_off`].
+    fn call_off(&self) {
+        self.called_off.send_replace(());
     }
 
     fn live(&self) -> MutexGuard<'_, Live> {
@@ -741,7 +750,20 @@ impl Runner {
     /// # Errors
     /// As [`Runner::reply`].
     pub async fn reply_or_steer(self: &Arc<Self>, id: &str, text: &str) -> Result<bool> {
+        self.reply_admitted(id, text, &|| Ok(())).await
+    }
+
+    /// [`Runner::reply_or_steer`] with `admit`, which says whether the parent has what a revival takes back from it. It is
+    /// asked where the run is taken, so two replies are not both given the same rest.
+    pub(crate) async fn reply_admitted(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> std::result::Result<(), String> + Sync),
+    ) -> Result<bool> {
         let run = self.run(id)?;
+        // From here on: a stop that comes while this reply waits for a slot ends the wait.
+        let called_off = run.called_off.subscribe();
         loop {
             let found = run.found(&run.live());
             let taken = match found {
@@ -754,7 +776,7 @@ impl Runner {
                         "run {id} was stopped and cannot be resumed; start a new run instead"
                     )));
                 }
-                Found::Finished(_) => self.revive(&run, id, text).await?,
+                Found::Finished(_) => self.revive(&run, id, text, admit, called_off.clone()).await?,
                 Found::Paused => self.resume(&run, id, text).await?,
                 Found::Working => return self.steer(id, text).await.map(|()| false),
             };
@@ -807,8 +829,16 @@ impl Runner {
     ///
     /// # Errors
     /// [`Error::Child`] when the run's session file was never written and it has no task to start from, or its working
-    /// directory is gone (the run cannot be resumed), or when the child cannot be started; the run stays as it was then.
-    async fn revive(self: &Arc<Self>, run: &Arc<Run>, id: &str, text: &str) -> Result<bool> {
+    /// directory is gone (the run cannot be resumed), or when the child cannot be started, or the run is stopped while
+    /// this waits; [`Error::Budget`] when `admit` refuses. The run stays as it was then.
+    async fn revive(
+        self: &Arc<Self>,
+        run: &Arc<Run>,
+        id: &str,
+        text: &str,
+        admit: &(dyn Fn() -> std::result::Result<(), String> + Sync),
+        mut called_off: watch::Receiver<()>,
+    ) -> Result<bool> {
         let node = self.registry.get(id).ok_or_else(|| Error::UnknownRun(id.into()))?;
         let (prompt, fresh) = self.revival_prompt(id, &node, text)?;
         let cwd = node
@@ -823,10 +853,17 @@ impl Runner {
         }
         // The slot first, as in `reply`: a revival that stops waiting for it leaves the finished run as it was.
         let mut segment = run.segment.subscribe();
-        let _queued = SlotWait::begin(&self.registry, run, id)?;
+        // Shown `Queued`, the run is charged its whole allocation again: checked and taken in one step (see `granting`).
+        let _queued = {
+            let _granting = self.granting();
+            admit().map_err(Error::Budget)?;
+            SlotWait::begin(&self.registry, run, id)?
+        };
+        let stopped = || Error::Child(format!("run {id} has ended"));
         // Another reply may revive the run while this one waits, for the slot that run then holds: this one steers it.
         let slot = tokio::select! {
             biased;
+            _ = called_off.changed() => return Err(stopped()),
             _ = segment.wait_for(Option::is_none) => None,
             slot = self.budget.slot() => Some(slot),
         };
@@ -840,6 +877,10 @@ impl Runner {
             let Found::Finished(prev) = run.found(&live) else {
                 return Ok(false);
             };
+            // Stopped between the slot and here.
+            if called_off.has_changed().unwrap_or(true) {
+                return Err(stopped());
+            }
             live.ended = false;
             live.slot = Some(slot);
             live.round += 1;
@@ -976,6 +1017,11 @@ impl Runner {
         child.abort().await
     }
 
+    /// What the child of run `id` said last, while it waits for its own job: the report nobody has been given yet.
+    pub(crate) fn held_reply(&self, id: &str) -> Option<String> {
+        Self::live_child(&*self.run(id).ok()?)?.held_reply()
+    }
+
     /// Stops a run for good: stops its child and ends it `Stopped` with its last activity. A no-op for ended runs.
     ///
     /// # Errors
@@ -991,6 +1037,10 @@ impl Runner {
     /// returns.
     pub async fn stop_all(self: &Arc<Self>) {
         loop {
+            // Before any slot is freed: a reply that waits to revive a finished run must not get one.
+            for run in self.lock().values() {
+                run.call_off();
+            }
             let mut left: Vec<(RunId, Arc<Run>)> = self
                 .lock()
                 .iter()
@@ -1252,6 +1302,10 @@ impl Runner {
 
     /// Ends the segment for an idle child: question, interruption, error or final report.
     async fn idle(&self, run: &Arc<Run>, id: &str, round: u64, text: String, is_error: bool) {
+        // The segment has ended: only a reply makes the run work again, not a paused child that goes on by itself.
+        if run.segment.borrow().is_some() {
+            return;
+        }
         let interrupted = std::mem::take(&mut run.live().interrupted);
         if let Some(question) = self.registry.get(id).and_then(|n| n.question) {
             let text = format!("{} ({id}) asks: {question}", run.def.name);
@@ -1297,6 +1351,10 @@ impl Runner {
             if of.is_some_and(|round| round != live.round) {
                 return;
             }
+            // An end from outside, not one of the run's own.
+            if of.is_none() {
+                run.call_off();
+            }
             let taken = if live.ended {
                 None
             } else {
@@ -1307,6 +1365,11 @@ impl Runner {
         };
         let Some((child, slot, guard)) = taken else {
             return run.round_over(round).await;
+        };
+        // A child that waits for its job has a report that no event has carried yet.
+        let text = match child.as_ref().and_then(|child| child.held_reply()) {
+            Some(reply) => format!("{text}\n\nIts last reply was:\n{reply}"),
+            None => text,
         };
         let (registry, run, id) = (Arc::clone(&self.registry), Arc::clone(run), id.to_owned());
         let ending = spawn(async move {
@@ -2079,6 +2142,52 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("has ended"), "{err}");
         assert_eq!(status(&r, &a), RunStatus::Stopped);
+    }
+
+    /// A finished run whose reply waits for a slot held by another run: the runner, the finished run, the holder and the
+    /// reply.
+    async fn a_reply_that_waits_to_revive(
+        dir: &Path,
+    ) -> (Arc<Runner>, RunId, RunId, tokio::task::JoinHandle<Result<()>>) {
+        let r = runner(dir, 1, None);
+        let done = r.launch(req("hello", dir)).unwrap();
+        assert_eq!(wait(&r, &done).await.status, RunStatus::Done);
+        let busy = r.launch(req("slow", dir)).unwrap();
+        until_status(&r, &busy, RunStatus::Running).await;
+        let replying = tokio::spawn(reply_to(Arc::clone(&r), done.clone(), "work that was stopped"));
+        until_status(&r, &done, RunStatus::Queued).await;
+        (r, done, busy, replying)
+    }
+
+    async fn refused_as_ended(replying: tokio::task::JoinHandle<Result<()>>) {
+        let reply = tokio::time::timeout(LONG, replying).await.unwrap().unwrap();
+        let err = reply.unwrap_err().to_string();
+        assert!(err.contains("has ended"), "{err}");
+    }
+
+    /// A finished run whose reply waits for a slot is shown `queued`, with a stop in the Jobs tab. The stop found no child and
+    /// said it had worked, and the work started when a slot was free.
+    #[tokio::test]
+    async fn a_stop_reaches_a_reply_that_waits_to_revive_a_finished_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, done, busy, replying) = a_reply_that_waits_to_revive(dir.path()).await;
+        r.stop(&done).await.unwrap();
+        refused_as_ended(replying).await;
+        assert_eq!(status(&r, &done), RunStatus::Done);
+        // A reply made after the stop is a new one: it revives the run.
+        r.stop(&busy).await.unwrap();
+        r.reply(&done, "after all").await.unwrap();
+        assert!(wait(&r, &done).await.text.starts_with("done: after all"));
+    }
+
+    /// The engine's exit frees the slots, and such a reply took one of them.
+    #[tokio::test]
+    async fn an_exit_reaches_a_reply_that_waits_to_revive_a_finished_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, done, _, replying) = a_reply_that_waits_to_revive(dir.path()).await;
+        r.stop_all().await;
+        refused_as_ended(replying).await;
+        assert_eq!(status(&r, &done), RunStatus::Done);
     }
 
     #[tokio::test]

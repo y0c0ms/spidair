@@ -8,8 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize as _;
@@ -136,10 +135,48 @@ pub struct Child {
     tree: Arc<Mutex<ProcessTree>>,
     /// Dropped with the `Child`: tells the wait task to kill the group.
     _kill: oneshot::Sender<()>,
-    /// Set by the reader while the child ended its reply and waits for its jobs: its agent is idle then.
-    held: Arc<AtomicBool>,
-    /// Tells the reader to give that wait up (see [`Child::abort`]).
+    /// Shared with the reader (see [`Turn`]).
+    turn: Arc<Mutex<Turn>>,
+    /// Tells the reader to give up the wait for the child's jobs (see [`Child::abort`]).
     interrupt: mpsc::UnboundedSender<()>,
+}
+
+/// What a [`Child`] and its reader both decide by. A line to the child that depends on it is queued while it is locked, so
+/// the child reads the lines in the order they were decided.
+#[derive(Debug, Default)]
+struct Turn {
+    /// Set while the child ended its reply and waits for its jobs: its agent is idle then.
+    held: Option<Held>,
+    /// What became of the last interrupt.
+    interrupt: Interrupt,
+}
+
+/// What became of an interrupt of the child. An abort does not end the child's background jobs, and the result of one
+/// starts a run in an idle child: after an interrupt, nobody asked for that run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    /// None since the last reply: the runs the child starts are its work.
+    #[default]
+    None,
+    /// The child was told to abort, and the end of its turn is still to come.
+    Asked,
+    /// That end was reported: a run the child starts from here on is aborted, and its end says nothing.
+    Reported,
+}
+
+/// A settled child that waits for its jobs.
+#[derive(Debug)]
+struct Held {
+    /// The last message of its reply: its report, if no run follows.
+    last: Option<Value>,
+    /// When the wait is given up, unless the child says something before.
+    until: Instant,
+    /// A steer went to the child as a prompt, and no run of it has started yet: `last` no longer answers an interrupt.
+    steered: bool,
+}
+
+fn lock(turn: &Mutex<Turn>) -> MutexGuard<'_, Turn> {
+    turn.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Child {
@@ -218,7 +255,7 @@ impl Child {
         let (tail_tx, tail) = watch::channel(Vec::new());
         tokio::spawn(stderr_tail(stderr, tail_tx));
         let (tx, rx) = mpsc::unbounded_channel();
-        let held = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(Mutex::default());
         let (interrupt, interrupts) = mpsc::unbounded_channel();
         let reader = Reader {
             replies: commands.downgrade(),
@@ -227,8 +264,8 @@ impl Child {
             last: None,
             jobs: BTreeSet::new(),
             asked: false,
-            held: None,
-            holding: Arc::clone(&held),
+            turn: Arc::clone(&turn),
+            unasked: false,
             interrupts,
             heard: Instant::now(),
         };
@@ -239,7 +276,7 @@ impl Child {
             exit,
             tree,
             _kill: kill,
-            held,
+            turn,
             interrupt,
         };
         Ok((child, rx))
@@ -296,27 +333,45 @@ impl Child {
     /// Sends a steering message for the running turn. A child that waits for its jobs is idle and a `steer` would stay in
     /// its queue until one ends: it gets a prompt, which starts a run (and is a steer when a job's end just has).
     pub async fn steer(&self, text: &str) -> Result<()> {
-        if self.held.load(Ordering::Acquire) {
+        let mut turn = lock(&self.turn);
+        if let Some(held) = &mut turn.held {
+            held.steered = true;
             return self
                 .send(&json!({"type": "prompt", "id": STEER_ID, "message": text, "streamingBehavior": "steer"}));
         }
         self.send(&json!({"type": "steer", "message": text}))
     }
 
-    /// Resumes a paused child: the run limits its allocation leaves now, then the prompt. Never waits, so the caller may
-    /// hold a lock over it.
+    /// Resumes a paused child: the run limits its allocation leaves now, then the prompt. A paused child can be at work (a
+    /// job of its own ended after it asked, say): the prompt is a steer then, and it starts a run in an idle one. Never
+    /// waits, so the caller may hold a lock over it.
     pub(crate) fn resume(&self, left: &Limits, text: &str) -> Result<()> {
         self.budget(left)?;
-        self.send(&prompt_command(text))
+        let mut turn = lock(&self.turn);
+        turn.interrupt = Interrupt::None;
+        self.send(&json!({"type": "prompt", "message": text, "streamingBehavior": "steer"}))
     }
 
     /// Aborts the running turn; the child stays alive. A child that waits for its jobs has no turn to abort: the reader
     /// ends the wait.
     pub async fn abort(&self) -> Result<()> {
-        if self.held.load(Ordering::Acquire) && self.interrupt.send(()).is_ok() {
+        let held = {
+            let mut turn = lock(&self.turn);
+            turn.interrupt = Interrupt::Asked;
+            turn.held.is_some()
+        };
+        if held && self.interrupt.send(()).is_ok() {
             return Ok(());
         }
         self.send(&json!({"type": "abort"}))
+    }
+
+    /// What a child that waits for its jobs said last. It is in no event yet: an end of the run from outside takes it
+    /// with it (see [`crate::runner`]).
+    pub(crate) fn held_reply(&self) -> Option<String> {
+        let turn = lock(&self.turn);
+        let last = turn.held.as_ref().and_then(|held| held.last.as_ref());
+        last.map(text).filter(|reply| !reply.is_empty())
     }
 
     /// Tells the child a hidden notice: it joins the child's conversation without a turn of its own.
@@ -449,22 +504,14 @@ struct Reader {
     jobs: BTreeSet<String>,
     /// The child asked its supervisor something that is not answered yet.
     asked: bool,
-    /// The child ended its reply while jobs run: their results start its next run, so this is not its report yet. Set
-    /// with [`Reader::hold`].
-    held: Option<Held>,
-    /// Whether `held` is set, for the [`Child`].
-    holding: Arc<AtomicBool>,
+    /// Shared with the [`Child`].
+    turn: Arc<Mutex<Turn>>,
+    /// The child's current run is one nobody asked for (see [`Interrupt::Reported`]): its end says nothing.
+    unasked: bool,
     /// Interrupts of the child while it is held (see [`Child::abort`]).
     interrupts: mpsc::UnboundedReceiver<()>,
     /// When the child was last reported as heard (see [`ChildEvent::Heard`]), at first its start.
     heard: Instant,
-}
-
-/// A settled child that waits for its jobs.
-struct Held {
-    last: Option<Value>,
-    /// When the wait is given up, unless the child says something before.
-    until: Instant,
 }
 
 /// How long a settled child may be silent while its jobs run. A build that waits for a lock prints nothing for a long time;
@@ -509,7 +556,7 @@ impl Reader {
     async fn read(&mut self, stdout: &mut BufReader<ChildStdout>) {
         let mut line = Vec::new();
         loop {
-            let until = self.held.as_ref().map(|held| held.until);
+            let until = lock(&self.turn).held.as_ref().map(|held| held.until);
             tokio::select! {
                 read = stdout.read_until(b'\n', &mut line) => {
                     if !read.is_ok_and(|n| n > 0) {
@@ -529,36 +576,72 @@ impl Reader {
     /// and wait for their results. A question, an abort and an error end the run at once.
     fn settled(&mut self, aborted: bool) {
         let last = self.last.take();
+        if std::mem::take(&mut self.unasked) {
+            return;
+        }
         let failed = last
             .as_ref()
             .is_some_and(|m| m["stopReason"] == "error" || m["stopReason"] == "aborted");
         if self.jobs.is_empty() || self.asked || aborted || failed {
-            return self.emit(idle(last));
+            return self.end_segment(last);
         }
-        let until = Instant::now() + JOBS_SILENT;
-        self.hold(Some(Held { last, until }));
+        lock(&self.turn).held = Some(Held {
+            last,
+            until: Instant::now() + JOBS_SILENT,
+            steered: false,
+        });
         self.emit(ChildEvent::Activity(format!("waiting for {}", self.job_names())));
     }
 
-    /// Sets or ends the wait for the child's jobs; returns the wait there was.
-    fn hold(&mut self, held: Option<Held>) -> Option<Held> {
-        self.holding.store(held.is_some(), Ordering::Release);
-        std::mem::replace(&mut self.held, held)
+    /// Reports the end of the child's turn, with `last` as what it said.
+    fn end_segment(&self, last: Option<Value>) {
+        self.report_end(idle(last));
     }
 
-    /// An interrupt of a held child: what it said last ends the segment, and its jobs go on. When a job's end has started a
-    /// run meanwhile, that run is aborted as any other.
-    fn interrupted(&mut self) {
-        if let Some(held) = self.hold(None) {
-            self.emit(idle(held.last));
-        } else if let Some(replies) = self.replies.upgrade() {
+    fn report_end(&self, end: ChildEvent) {
+        let mut turn = lock(&self.turn);
+        if turn.interrupt == Interrupt::Asked {
+            turn.interrupt = Interrupt::Reported;
+        }
+        drop(turn);
+        self.emit(end);
+    }
+
+    fn send_abort(&self) {
+        if let Some(replies) = self.replies.upgrade() {
             let _ = replies.send(line(&json!({"type": "abort"})));
+        }
+    }
+
+    /// An interrupt of a held child: what it said last ends the segment, and its jobs go on. When a job's end or a steer
+    /// has started a run meanwhile, that run is aborted as any other.
+    fn interrupted(&mut self) {
+        let waiting = lock(&self.turn).held.take_if(|held| !held.steered);
+        match waiting {
+            Some(held) => self.end_segment(held.last),
+            None => self.send_abort(),
+        }
+    }
+
+    /// A steer of the held child that starts no run (refused, or handled at once): the wait goes on as before it, and an
+    /// interrupt that came behind the steer ends it.
+    fn steer_dropped(&mut self) {
+        let mut turn = lock(&self.turn);
+        if let Some(held) = &mut turn.held {
+            held.steered = false;
+        }
+        let interrupted = turn.interrupt == Interrupt::Asked;
+        drop(turn);
+        if interrupted {
+            self.interrupted();
         }
     }
 
     /// Ends the wait for the child's jobs: what it said last is its report, with a word about the jobs that end with it.
     fn release_held(&mut self) {
-        let Some(held) = self.hold(None) else { return };
+        let Some(held) = lock(&self.turn).held.take() else {
+            return;
+        };
         let mut event = idle(held.last);
         if let ChildEvent::Idle { text, .. } = &mut event
             && !self.jobs.is_empty()
@@ -570,7 +653,18 @@ impl Reader {
                 self.job_names()
             );
         }
-        self.emit(event);
+        self.report_end(event);
+    }
+
+    /// A run of the child begins: there is no wait any more. One that nobody asked for is aborted.
+    fn run_began(&mut self) {
+        let mut turn = lock(&self.turn);
+        turn.held = None;
+        if turn.interrupt != Interrupt::None {
+            // A run that goes straight into another, with no settle between, is still the one that was asked to end.
+            self.unasked = turn.interrupt == Interrupt::Reported;
+            self.send_abort();
+        }
     }
 
     fn job_names(&self) -> String {
@@ -585,11 +679,11 @@ impl Reader {
             Some("job_started") => drop(self.jobs.insert(id())),
             Some("job_finished") => drop(self.jobs.remove(&id())),
             // The result of a job (or a steer) goes on with the conversation: a new report comes.
-            Some("agent_start") => drop(self.hold(None)),
+            Some("agent_start") => self.run_began(),
             _ => {}
         }
         let silence = if self.jobs.is_empty() { NEXT_RUN } else { JOBS_SILENT };
-        if let Some(held) = &mut self.held {
+        if let Some(held) = &mut lock(&self.turn).held {
             held.until = Instant::now() + silence;
         }
     }
@@ -623,6 +717,8 @@ impl Reader {
             "tool_execution_start" => self.tool_start(v["toolName"].as_str().unwrap_or_default(), &v["args"]),
             "tool_execution_update" if v["toolName"] == "subagent" => self.subtree(&v["partialResult"]),
             "tool_execution_end" if v["toolName"] == "subagent" => self.subtree(&v["result"]),
+            // Runs started in the background are reported by their job's result only (a receipt names none).
+            "job_finished" => self.subtree(&v["result"]),
             "message_end" if v["message"]["role"] == "assistant" => {
                 // This message's tokens: the tree adds them up (a running total here was added again there). The cost
                 // is output, fresh input and cache writes; cache reads are counted apart.
@@ -658,27 +754,38 @@ impl Reader {
             // One prompt can end several agent runs (auto-retry, compaction, queued messages); the last one counts.
             "agent_end" if v["willRetry"] != true => self.last = last_assistant(&v["messages"]),
             "agent_settled" => self.settled(v["aborted"] == true),
-            "response" if v["success"] == false => {
-                let error = v["error"].as_str().unwrap_or_default();
-                match v["command"].as_str() {
-                    Some("prompt") if v["id"] != STEER_ID => self.emit(ChildEvent::Idle {
-                        text: error.to_owned(),
-                        is_error: true,
-                    }),
-                    Some("prompt" | "steer") => self.emit(ChildEvent::Activity(format!("steer rejected: {error}"))),
-                    _ => {}
-                }
-            }
-            // A prompt handled at once (e.g. an extension command) starts no run, so no agent_settled follows.
-            "response" if v["command"] == "prompt" && v["id"] != STEER_ID && v["data"]["disposition"] == "handled" => {
-                self.emit(idle(None));
-            }
+            "response" => self.response(v),
             "extension_ui_request" if DIALOGS.contains(&v["method"].as_str().unwrap_or_default()) => {
                 return Some(json!({"type": "extension_ui_response", "id": v["id"], "cancelled": true}));
             }
             _ => {}
         }
         None
+    }
+
+    /// The answer to a command: a prompt that was refused, or handled without a run, ends the turn it was to start.
+    fn response(&mut self, v: &Value) {
+        if v["success"] == false {
+            let error = v["error"].as_str().unwrap_or_default();
+            match v["command"].as_str() {
+                Some("prompt") if v["id"] != STEER_ID => self.emit(ChildEvent::Idle {
+                    text: error.to_owned(),
+                    is_error: true,
+                }),
+                Some("prompt" | "steer") => {
+                    self.emit(ChildEvent::Activity(format!("steer rejected: {error}")));
+                    self.steer_dropped();
+                }
+                _ => {}
+            }
+        } else if v["command"] == "prompt" && v["data"]["disposition"] == "handled" {
+            // A prompt handled at once (e.g. an extension command) starts no run, so no agent_settled follows.
+            if v["id"] == STEER_ID {
+                self.steer_dropped();
+            } else {
+                self.end_segment(None);
+            }
+        }
     }
 
     /// Emits the run tree in the `details.runs` of a `subagent` tool result, if any.
@@ -964,8 +1071,8 @@ pub(crate) mod tests {
             last: None,
             jobs: BTreeSet::new(),
             asked: false,
-            held: None,
-            holding: Arc::default(),
+            turn: Arc::default(),
+            unasked: false,
             interrupts: mpsc::unbounded_channel().1,
             heard: tokio::time::Instant::now(),
         };
@@ -1124,7 +1231,7 @@ pub(crate) mod tests {
         r.handle(&json!({"type": "agent_end", "messages": [assistant("the server is up", "stop", 0)]}));
         r.handle(&json!({"type": "agent_settled", "aborted": false}));
         assert!(matches!(rx.try_recv(), Ok(ChildEvent::Activity(a)) if a == "waiting for background job job-1"));
-        let held = r.held.as_ref().unwrap().until;
+        let held = lock(&r.turn).held.as_ref().unwrap().until;
         assert_eq!(held.duration_since(tokio::time::Instant::now()), JOBS_SILENT);
         give_up(Some(held)).await;
         r.release_held();
@@ -1139,7 +1246,8 @@ pub(crate) mod tests {
         r.handle(&json!({"type": "agent_settled", "aborted": false}));
         r.handle(&json!({"type": "job_finished", "jobId": "job-1"}));
         assert_eq!(
-            r.held
+            lock(&r.turn)
+                .held
                 .as_ref()
                 .unwrap()
                 .until
@@ -1464,6 +1572,8 @@ pub(crate) mod tests {
 
     /// The prompt on which the fake child starts a background job and ends its reply.
     pub(crate) const WAIT_FOR_JOB: &str = "wait for a job";
+    /// The prompt on which it starts a job and works until aborted; the job's end then starts a run of its own.
+    pub(crate) const LEAVE_A_JOB: &str = "leave a job";
 
     fn job_ended() {
         out(&json!({"type": "job_finished", "jobId": "job-1"}));
@@ -1550,6 +1660,37 @@ pub(crate) mod tests {
                 out(&json!({"type": "job_started", "jobId": "job-1"}));
                 agent_end("I will report when it ends.", "stop");
             }
+            "die while waiting for a job" => {
+                out(&json!({"type": "job_started", "jobId": "job-1"}));
+                agent_end("The report before the crash.", "stop");
+                std::process::exit(3);
+            }
+            // asks, ends its turn, and settles once more
+            "ask and settle again" => {
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "need_decision", "message": "which one?"}}),
+                );
+                agent_end("asking", "stop");
+                agent_end("asking again", "stop");
+                out(&json!({"type": "message_end", "message": assistant("read it all", "stop", 0)}));
+            }
+            // works until it is aborted; its job ends after that
+            LEAVE_A_JOB => {
+                out(&json!({"type": "job_started", "jobId": "job-1"}));
+                out(&json!({"type": "message_end", "message": assistant("working beside a job", "toolUse", 7)}));
+            }
+            // asks, ends its turn, and works on by itself when its job ends
+            "ask beside a job" => {
+                out(&json!({"type": "job_started", "jobId": "job-1"}));
+                out(
+                    &json!({"type": "tool_execution_start", "toolName": "contact_supervisor",
+                            "args": {"reason": "need_decision", "message": "which one?"}}),
+                );
+                agent_end("asking", "stop");
+                job_ended();
+                out(&json!({"type": "agent_start"}));
+            }
             // reports the spawn depth it was given and the prompt its parent appended
             "level" => {
                 let args: Vec<String> = std::env::args().collect();
@@ -1626,6 +1767,10 @@ pub(crate) mod tests {
     /// by their text. `deaf` answers them too, but ignores an abort and EOF: a stop takes its whole grace.
     #[test]
     #[ignore = "fake RPC child for the process tests"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fake child's commands are one match, one arm each"
+    )]
     fn fake_child_main() {
         let Some(scenario) = std::env::args().find_map(|a| a.strip_prefix("fake-child=").map(str::to_owned)) else {
             return;
@@ -1658,14 +1803,53 @@ pub(crate) mod tests {
         // Set by the `wait for a job` prompt: the engine's agent is idle then, so a steer only queues and an abort does
         // nothing. A prompt with `streamingBehavior` starts a run.
         let mut waits_for_job = false;
+        // A steer of that kind whose run has not begun: the abort that follows it comes after the run's start.
+        let mut starting = false;
+        let mut leaves_job = false;
+        // The run the job's end started after an abort; it has no end unless another abort comes.
+        let mut went_on = false;
+        let mut at_work = false;
         for line in std::io::stdin().lock().lines() {
             let line = line.unwrap();
             let cmd: Value = serde_json::from_str(&line).unwrap();
             let message = cmd["message"].as_str().unwrap_or_default();
             match cmd["type"].as_str().unwrap() {
                 "steer" | "abort" if waits_for_job => {}
+                "abort" if starting => {
+                    starting = false;
+                    out(&json!({"type": "agent_start"}));
+                    job_ended();
+                    agent_end("", "aborted");
+                }
+                "prompt" if waits_for_job && message == "slow to start" => {
+                    waits_for_job = false;
+                    starting = true;
+                }
+                "abort" if leaves_job => {
+                    leaves_job = false;
+                    went_on = true;
+                    agent_end("", "aborted");
+                    job_ended();
+                    out(&json!({"type": "agent_start"}));
+                    agent_end("worked on by itself", "stop");
+                }
+                // Only a sign that the abort came: the run it was for has settled above, and an idle agent says no more.
+                "abort" if went_on => {
+                    went_on = false;
+                    out(&json!({"type": "message_end", "message": assistant("aborted again", "aborted", 0)}));
+                }
+                // A busy agent refuses a prompt that does not say what to do with it.
+                "prompt" if at_work && cmd["streamingBehavior"].is_null() => out(
+                    &json!({"type": "response", "command": "prompt", "success": false, "error": "already processing"}),
+                ),
+                "prompt" if at_work => {
+                    at_work = false;
+                    out(&json!({"type": "response", "command": "prompt", "success": true}));
+                    out(&json!({"type": "message_end", "message": {"role": "user", "content": message}}));
+                    agent_end(&format!("answered: {message}"), "stop");
+                }
                 // The run a steer starts stops the job (its end is told) and reports.
-                "prompt" if waits_for_job && cmd["streamingBehavior"] == "steer" => {
+                "prompt" if waits_for_job && cmd["id"] == "steer" && cmd["streamingBehavior"] == "steer" => {
                     waits_for_job = false;
                     out(&json!({"type": "agent_start"}));
                     job_ended();
@@ -1676,6 +1860,8 @@ pub(crate) mod tests {
                     // A later prompt finds the job ended.
                     waits_for_job.then(job_ended);
                     waits_for_job = message == WAIT_FOR_JOB;
+                    leaves_job = message == LEAVE_A_JOB;
+                    at_work = message == "ask beside a job";
                     fake_prompt(message);
                 }
                 "steer" => {
@@ -1893,7 +2079,7 @@ pub(crate) mod tests {
         ] {
             r.handle(&line);
         }
-        let until = r.held.as_ref().map(|held| held.until);
+        let until = lock(&r.turn).held.as_ref().map(|held| held.until);
         let given_up = tokio::time::timeout(Duration::from_hours(1), give_up(until)).await;
         assert!(given_up.is_err(), "the old report ended a working run");
     }
