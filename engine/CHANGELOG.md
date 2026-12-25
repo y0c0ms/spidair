@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-25
+- paste (Windows): a paste that the console hands over late or in pieces keeps one line break per line end, and a late piece of it is no longer sent as a prompt (engine/fix-paste-crlf-spidair)
+
 ## 2026-12-24
 - extensions: `spidair ext port` works again (it refused every extension since 6 Dec), and a tool guard it cannot translate always blocks and is listed as a safety item (engine/ext-port-guards)
 - browser: a check of the browser view that is interrupted leaves no copy of the profile and no browser behind (engine/browser-agent-cleanup)

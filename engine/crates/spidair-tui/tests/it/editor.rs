@@ -236,6 +236,10 @@ fn paste_normalises_and_collapses() {
     e.handle_paste("x\r\ny\rz\t\u{7}");
     assert_eq!(e.text(), "x\ny\nz    ");
     ctrl(&mut e, 'c');
+    // Two line ends in a row are two, whatever their bytes.
+    e.handle_paste("a\r\n\r\nb\r\rc\n\nd");
+    assert_eq!(e.text(), "a\n\nb\n\nc\n\nd");
+    ctrl(&mut e, 'c');
     let big: Vec<String> = (1..=42).map(|i| format!("line {i}")).collect();
     let big = format!("{}\n", big.join("\n"));
     typed(&mut e, "see ");

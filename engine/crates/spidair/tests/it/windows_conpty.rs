@@ -41,6 +41,9 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// The gap between the pieces of a herdr `send-text` paste (a line sent, then the next one): longer than a burst's gap, so
 /// each piece is read apart.
 const HERDR_PIECE_GAP: Duration = Duration::from_millis(50);
+/// The gap between the pieces of a paste that a loaded machine hands over late: past the reader's 100 ms paste window. GitHub
+/// run 51625163989 had 123 ms between a CR and its LF.
+const LATE_PIECE_GAP: Duration = Duration::from_millis(150);
 /// The gap the split test writes its two halves with: a split inside a line, or between two lines, as a slow pipe gives.
 const SPLIT_GAP: Duration = Duration::from_millis(30);
 /// How long the split test waits after its paste before it checks that nothing was sent (a submit would show by then).
@@ -306,6 +309,20 @@ fn a_herdr_send_text_paste_in_pieces_is_one_editor_buffer() {
             b"line three".as_slice(),
         ],
         HERDR_PIECE_GAP,
+    );
+}
+
+/// A CRLF paste in late pieces, cut between a CR and its LF and inside a line: each CRLF is one line break, and the piece with
+/// two characters before its line end does not submit.
+#[test]
+fn a_crlf_paste_in_late_pieces_is_one_editor_buffer() {
+    assert_pieces_are_one_editor_buffer(
+        &[
+            b"line one\r".as_slice(),
+            b"\nline tw".as_slice(),
+            b"o\r\nline three".as_slice(),
+        ],
+        LATE_PIECE_GAP,
     );
 }
 
