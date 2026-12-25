@@ -964,6 +964,16 @@ impl SidePanel {
         self.after_shape(was);
     }
 
+    /// Gives the body back to what the operator just opened in it: a column that has taken it over goes back to its rail.
+    /// Without this the opened file had the keys behind a column that covered it (`x`, `y` in the marked view discarded a
+    /// change nobody saw). A column beside the main view stays.
+    pub fn step_aside(&mut self) {
+        if self.takes_over() {
+            self.shape.asked = Asked::Restored;
+            self.after_shape(false);
+        }
+    }
+
     /// Whether the rail shows instead of the panel: collapsed by the user, or the screen is too narrow and the column
     /// is not taken over.
     #[must_use]

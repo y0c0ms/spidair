@@ -33,6 +33,8 @@ mod main_views;
 #[cfg(test)]
 mod mcp_tests;
 mod messages;
+#[cfg(test)]
+mod narrow_open_tests;
 mod notes;
 mod opening;
 mod overlay;

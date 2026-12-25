@@ -59,6 +59,9 @@ impl App {
         if self.main_view() != &view {
             self.close_find();
         }
+        if matches!(view, Current::File(_) | Current::Run(_)) {
+            self.side.step_aside();
+        }
         self.tabs.set_current(view);
         self.dirty = true;
     }

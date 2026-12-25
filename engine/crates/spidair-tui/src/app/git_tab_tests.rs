@@ -38,7 +38,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// A clean repository on `main` with one commit.
-fn clean_repo(dir: &Path) {
+pub(super) fn clean_repo(dir: &Path) {
     git(dir, &["init", "-q", "-b", "main"]);
     std::fs::write(dir.join("a.txt"), "a\n").expect("write");
     git(dir, &["add", "-A"]);
@@ -46,7 +46,7 @@ fn clean_repo(dir: &Path) {
 }
 
 /// A conversation is open, so `alt+1`..`alt+4` are the side tabs' keys (as the operator has them).
-fn leave_welcome(app: &mut App) {
+pub(super) fn leave_welcome(app: &mut App) {
     app.handle_ui(
         UiRequest::ReplaceTranscript(vec![AgentEvent::MessageEnd {
             message: Box::new(Message::User(UserMessage::new("hello".to_owned()))),
@@ -56,7 +56,7 @@ fn leave_welcome(app: &mut App) {
 }
 
 /// Draws the app once into a `width` x `height` screen and returns its text.
-fn screen(app: &mut App, width: u16, height: u16) -> String {
+pub(super) fn screen(app: &mut App, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     term.draw(|frame| app.draw(frame)).expect("draw");
     let buffer = term.backend().buffer();
