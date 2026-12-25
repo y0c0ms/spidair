@@ -11,6 +11,7 @@ pub mod barge;
 pub mod config;
 pub mod echo;
 pub mod endpoint;
+mod fold;
 pub mod helper_gate;
 pub mod log;
 pub mod metrics;

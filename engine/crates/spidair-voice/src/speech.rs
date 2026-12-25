@@ -46,7 +46,7 @@ const SCALES: [&str; 6] = ["", "thousand", "million", "billion", "trillion", "qu
 /// The pass: rules 1 to 8 on a text. The output is plain spoken words, with no forbidden shape (docs/VOICE.md).
 #[must_use]
 pub fn pass(text: &str) -> String {
-    let blocks = block_lines(text);
+    let blocks = block_lines(&crate::fold::fold(text));
     let inline_done = inline(&blocks);
     let tokens: Vec<String> = inline_done
         .split_whitespace()
@@ -355,12 +355,16 @@ fn inline(text: &str) -> String {
                 i = skip_parens(&chars, i);
                 continue;
             }
+            // A mark right after a closing bracket stays with the word before it.
+            ')' if chars.get(i + 1).is_some_and(|c| matches!(c, '.' | ',' | '!' | '?')) => {}
             '(' | ')' => out.push(' '),
             _ if starts_url(&chars, i) => {
                 let end = (i..chars.len())
                     .find(|&j| chars.get(j).is_some_and(|c| c.is_whitespace()))
                     .unwrap_or(chars.len());
-                out.push_str(" a link ");
+                out.push_str(" a link");
+                // The mark after the address is the sentence's; the rest of it is not read again.
+                out.extend(sentence_mark(&chars[i..end].iter().collect::<String>()));
                 i = end;
                 continue;
             }
@@ -434,6 +438,19 @@ fn code_words(content: &str) -> String {
     t.to_owned()
 }
 
+/// A sentence mark, or what closes a quote, a bracket or an emphasis around it.
+fn ends_text(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?') || matches!(c, '"' | '\'' | '”' | '»' | ')' | ']' | '}' | '*' | '_' | '~' | '`')
+}
+
+/// The sentence mark at the end of a token, also inside a closing quote or emphasis (`passed.**`, `works."`).
+fn sentence_mark(raw: &str) -> Option<char> {
+    raw.chars()
+        .rev()
+        .take_while(|c| ends_text(*c))
+        .find(|c| matches!(c, '.' | ',' | '!' | '?'))
+}
+
 /// Rules 3 to 7 on one whitespace token: a URL, a path, a file name, a version, a time, an address, a number, an id.
 fn token(raw: &str) -> String {
     let pct = raw
@@ -443,19 +460,43 @@ fn token(raw: &str) -> String {
     if body.is_empty() {
         return String::new();
     }
-    let trail = match raw.chars().last() {
-        Some(c @ ('.' | ',' | '!' | '?')) => c.to_string(),
-        _ => String::new(),
+    // What stands right before the body and belongs to it: a sign, a currency, a decimal point, the root of a path.
+    let before = raw.split(body).next().unwrap_or_default();
+    let mut out = if is_number(body) {
+        signed_number(before, body)
+    } else {
+        classify(body, before.ends_with(['/', '\\', '~', '.']))
     };
-    let mut out = classify(body);
     if pct && body.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b',') {
         out.push_str(" percent");
     }
-    out.push_str(&trail);
+    out.extend(sentence_mark(raw));
     out
 }
 
-fn classify(core: &str) -> String {
+/// A number with the marks in front of it: "-5" is "minus five", ".5" is "zero point five", "$12" is "twelve dollars".
+fn signed_number(before: &str, body: &str) -> String {
+    let point = before.ends_with('.') && !before.ends_with("..") && !body.contains('.');
+    let before = before.trim_end_matches('.');
+    let dollars = before.ends_with('$');
+    let before = before.trim_end_matches('$');
+    let mut out = String::new();
+    if before.ends_with(['-', '−']) {
+        out.push_str("minus ");
+    }
+    if point {
+        out.push_str(&number_text(&format!("0.{body}")));
+    } else {
+        out.push_str(&number_text(body));
+    }
+    if dollars {
+        out.push_str(if body == "1" && !point { " dollar" } else { " dollars" });
+    }
+    out
+}
+
+/// `rooted`: the token began as a path does (`/etc/hosts`, `~/notes`, `./run`).
+fn classify(core: &str, rooted: bool) -> String {
     let lower = core.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
         return LINK_TEXT.into();
@@ -469,10 +510,7 @@ fn classify(core: &str) -> String {
     if is_version(core) {
         return core.split('.').map(digits_to_words).collect::<Vec<_>>().join(" point ");
     }
-    if is_number(core) {
-        return number_text(core);
-    }
-    if let Some(path) = path_text(core) {
+    if let Some(path) = path_text(core, rooted) {
         return path;
     }
     if is_dotted_name(core) {
@@ -535,7 +573,20 @@ fn is_number(core: &str) -> bool {
         && core.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
 }
 
+/// Whether the commas of a number group its thousands ("1,250"); in "1,2" they part two numbers.
+fn commas_group(core: &str) -> bool {
+    let (int_part, dec_part) = core.split_once('.').unwrap_or((core, ""));
+    let mut groups = int_part.split(',');
+    groups.next().is_some_and(|first| first.len() <= 3)
+        && groups.all(|group| group.len() == 3)
+        && !dec_part.contains(',')
+}
+
 fn number_text(core: &str) -> String {
+    if core.contains(',') && !commas_group(core) {
+        let numbers = core.split(',').filter(|n| !n.is_empty());
+        return numbers.map(number_text).collect::<Vec<_>>().join(", ");
+    }
     let (int_part, dec_part) = core.split_once('.').unwrap_or((core, ""));
     let digits: String = int_part.chars().filter(char::is_ascii_digit).collect();
     if digits.len() > 12 {
@@ -563,19 +614,43 @@ fn digits_to_words(digits: &str) -> String {
     digits.parse::<u64>().map_or_else(|_| LONG_NUMBER.into(), number_words)
 }
 
-/// A path (with a separator): its base name, as "the file ...". A bare word with a slash, such as "and/or", is not one.
-fn path_text(core: &str) -> Option<String> {
-    if !core.contains(['/', '\\']) {
+/// A token with a slash or backslash: a path is its base name, as "the file ...". Two words with a slash between them are
+/// a path only when something says so (a root, a drive, a dot in the last one): "and/or" and "TCP/IP" are two words, and
+/// "10/12" is "ten of twelve".
+fn path_text(core: &str, rooted: bool) -> Option<String> {
+    const SLASHES: [char; 2] = ['/', '\\'];
+    if !core.contains(SLASHES) {
         return None;
     }
-    let path = core.split(':').next().unwrap_or(core);
-    let segments: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    // A drive or a host before the path (`C:\notes`, `nas:/etc/hosts`), not the scheme of an address (`redis://nas`).
+    let (path, rooted) = match core.split_once(':') {
+        Some((_, rest)) if rest.starts_with(SLASHES) && !rest.starts_with("//") => (rest, true),
+        _ => (core, rooted),
+    };
+    // What follows a path's colon is a line number. With no path before the colon the words are read as they are.
+    let path = path.split(':').next().unwrap_or(path);
+    if !path.contains(SLASHES) {
+        return None;
+    }
+    let segments: Vec<&str> = path.split(SLASHES).filter(|s| !s.is_empty()).collect();
     let base = *segments.last()?;
-    let looks_like_path = base.contains('.') || segments.len() >= 2 || path.starts_with(['/', '\\', '~']);
-    if !looks_like_path {
-        return None;
+    if !rooted && segments.iter().all(|s| is_number(s)) {
+        return Some(counts(&segments));
     }
-    Some(format!("the file {}", file_words(base)))
+    if rooted || segments.len() >= 3 || base.contains('.') {
+        return Some(format!("the file {}", file_words(base)));
+    }
+    Some(segments.join(" "))
+}
+
+/// Numbers with slashes: a part of a whole ("10/12") is "ten of twelve", others are read one after the other ("24/7").
+fn counts(numbers: &[&str]) -> String {
+    let part_of_whole = match numbers {
+        [part, whole] => matches!((part.parse::<f64>(), whole.parse::<f64>()), (Ok(p), Ok(w)) if p <= w),
+        _ => false,
+    };
+    let words: Vec<String> = numbers.iter().map(|n| number_text(n)).collect();
+    words.join(if part_of_whole { " of " } else { " " })
 }
 
 fn is_dotted_name(core: &str) -> bool {
