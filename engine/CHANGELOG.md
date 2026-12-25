@@ -8,6 +8,9 @@ What changed in the Rust engine (`engine/`), newest first. One section per day, 
 a user of the engine sees, not how the code does it, and name the branch. Docs-only and Node-only merges do not need
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
+## 2026-12-25
+- todo: an answer in the Todo tab asks before its request re-writes a cached prompt, and one given while the engine stops for a restart leaves the question open instead of being lost (engine/todo-answer-asks-first)
+
 ## 2026-12-24
 - tests: two tests that open thousands of session files have seven minutes on Windows, so a slow GitHub machine no longer turns other branches red (engine/windows-slow-file-tests)
 - tests: the terminal benchmark, its quiet round and the Windows test run report a number or a pass only for what they measured: the editor, a reply that streamed, the binary just built, a commit (engine/bench-measures)

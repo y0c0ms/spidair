@@ -7,8 +7,8 @@ use spidair_tui::widgets::Level;
 use spidair_types::AgentEvent;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::Controls;
 use super::jobs_host::reply_run;
+use super::{Controls, cache_idle};
 use crate::compact_host::{SharedSession, lock};
 
 /// Sends the UI the session's inbox items.
@@ -37,7 +37,7 @@ pub(super) fn start(controls: &Controls) {
 
 /// A Todo tab answer or dismissal the app sent: the session records it, the agent gets the operator's message where there is one,
 /// and the UI gets the next snapshot.
-pub(super) fn command(controls: &Controls, command: AppCommand) {
+pub(super) async fn command(controls: &Controls, command: AppCommand) {
     match command {
         AppCommand::AnswerQuestion { id, answer } => match question_run(controls, &id) {
             // A question a subagent run asked: the run gets the answer as its reply, in a task of its own (a reply can
@@ -48,23 +48,37 @@ pub(super) fn command(controls: &Controls, command: AppCommand) {
                     tokio::spawn(async move { reply_run(&controls, &run, &answer).await });
                 }
             }
-            None => {
-                if let Some(text) = answer_question(controls, &id, &answer) {
-                    // The same routing as a typed message: a steer while a run is in progress, so the agent reads it during
-                    // the run; a run starts when idle.
-                    if controls.agent.is_idle() {
-                        controls.agent.start(controls.prompt_message(&text, true));
-                    } else {
-                        // The run may end meanwhile: the answer then starts one.
-                        controls.agent.steer_or_start(controls.prompt_message(&text, false));
-                    }
-                }
-            }
+            None => answer_agent(controls, &id, &answer).await,
         },
         AppCommand::InboxDone(id) => mark_done(controls, &id),
         _ => return,
     }
     send_snapshot(controls.session.as_ref(), &controls.ui);
+}
+
+/// The operator's `answer` to question `id` of the agent. What can keep it from the agent is looked at before it is recorded,
+/// so the question stays open then: its request may re-write the cached prompt, which is asked as for a typed prompt, and an
+/// engine that stops for a restart takes no message.
+async fn answer_agent(controls: &Controls, id: &str, answer: &str) {
+    if controls.agent.is_stopped() {
+        let text = "not sent, the engine is stopping for a restart: the question stays open";
+        return controls.notify(text.to_owned(), Level::Warning);
+    }
+    if controls.agent.is_idle() && !cache_idle::before_prompt(controls, answer).await {
+        return controls.notify("Not answered: the question stays open.".to_owned(), Level::Info);
+    }
+    let Some(text) = answer_question(controls, id, answer) else {
+        return;
+    };
+    // The same routing as a typed message: a steer while a run is in progress, so the agent reads it during the run; a run
+    // starts when idle.
+    let taken = if controls.agent.is_idle() {
+        controls.agent.start(controls.prompt_message(&text, true))
+    } else {
+        // The run may end meanwhile: the answer then starts one.
+        controls.agent.steer_or_start(controls.prompt_message(&text, false))
+    };
+    controls.say_if_not_sent(taken, text);
 }
 
 /// The id of the subagent run question `id` came from, when it came from one.

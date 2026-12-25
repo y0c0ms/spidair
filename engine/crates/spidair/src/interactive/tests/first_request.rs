@@ -15,11 +15,8 @@ fn changed_model() -> Model {
     }
 }
 
-/// `/loop` as the first message of a session resumed after an update re-wrote the whole cached prompt without the question a
-/// typed prompt gets.
-#[tokio::test]
-async fn a_loop_asks_before_its_first_request_rewrites_the_prompt() {
-    let model = changed_model();
+/// A conversation whose last request, to `model`, had other fixed settings and 50,000 cached tokens.
+fn costly_conversation(model: &Model) -> Vec<Message> {
     let answer = AssistantMessage {
         provider: model.provider.clone(),
         model: model.id.clone(),
@@ -31,11 +28,19 @@ async fn a_loop_asks_before_its_first_request_rewrites_the_prompt() {
         request_settings: Some("mid-convo-effort-1/0000000000000000".into()),
         ..AssistantMessage::default()
     };
+    vec![UserMessage::new("hi").into(), Message::Assistant(answer)]
+}
+
+/// `/loop` as the first message of a session resumed after an update re-wrote the whole cached prompt without the question a
+/// typed prompt gets.
+#[tokio::test]
+async fn a_loop_asks_before_its_first_request_rewrites_the_prompt() {
+    let model = changed_model();
     for (choice, sent) in [(Some(0), 1), (None, 0)] {
         let gate = Arc::new(Semaphore::new(0));
         let (started, mut requests) = unbounded_channel();
         let agent = Agent::new(AgentConfig::new(Arc::new(Gated { gate, started }), model.clone()));
-        agent.replace_messages(vec![UserMessage::new("hi").into(), Message::Assistant(answer.clone())]);
+        agent.replace_messages(costly_conversation(&model));
         let (controls, mut ui) = controls(agent, Vec::new());
         let looping = controls.clone();
         let command = tokio::spawn(async move { apply(&controls, AppCommand::Loop("say hi".into())).await });
@@ -59,6 +64,62 @@ async fn a_loop_asks_before_its_first_request_rewrites_the_prompt() {
         }
         drop(looping);
     }
+}
+
+/// Whether question `id` of `session` has no answer yet.
+fn is_open(session: &SharedSession, id: &str) -> bool {
+    // A question that has its answer refuses another one.
+    lock(session).answer_question(id, "a second answer").is_ok()
+}
+
+/// An answer in the Todo tab as the first message of a session resumed after an update re-wrote the cached prompt without the
+/// question a typed prompt gets. Not now leaves the agent's question open.
+#[tokio::test]
+async fn an_answer_in_the_todo_tab_asks_before_its_request_rewrites_the_prompt() {
+    let model = changed_model();
+    for (choice, sent) in [(Some(0), 1), (None, 0)] {
+        let gate = Arc::new(Semaphore::new(0));
+        let (started, mut requests) = unbounded_channel();
+        let agent = Agent::new(AgentConfig::new(Arc::new(Gated { gate, started }), model.clone()));
+        agent.replace_messages(costly_conversation(&model));
+        let (mut controls, mut ui) = controls(agent, Vec::new());
+        let (session, id) = session_with_question(&format!("spidair-answer-cost-{sent}"));
+        controls.session = Some(Arc::clone(&session));
+        let answer = AppCommand::AnswerQuestion {
+            id: id.clone(),
+            answer: "yes".into(),
+        };
+        let command = tokio::spawn(async move { apply(&controls, answer).await });
+        let (title, reply) = question(&mut ui).await;
+        assert!(title.contains("re-writes about 50000 tokens"), "{title}");
+        assert!(requests.try_recv().is_err(), "nothing is sent before the answer");
+        reply.send(choice).unwrap();
+        assert!(command.await.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            std::iter::from_fn(|| requests.try_recv().ok()).count(),
+            sent,
+            "{choice:?}"
+        );
+        assert_eq!(is_open(&session, &id), sent == 0, "{choice:?}");
+    }
+}
+
+/// While the engine stops for a restart, an answer was recorded as given and reached nobody.
+#[tokio::test]
+async fn an_answer_given_while_the_engine_stops_leaves_the_question_open() {
+    let (mut controls, mut ui) = controls(idle_agent(Model::default()), Vec::new());
+    let (session, id) = session_with_question("spidair-answer-stopping");
+    controls.session = Some(Arc::clone(&session));
+    let _taken = controls.agent.take_for_hand_over();
+    let answer = AppCommand::AnswerQuestion {
+        id: id.clone(),
+        answer: "yes".into(),
+    };
+    assert!(apply(&controls, answer).await);
+    assert!(is_open(&session, &id));
+    let said = notices(&drain(&mut ui));
+    assert!(said[0].0.contains("the question stays open"), "{said:?}");
 }
 
 /// Keeps the models the host names.

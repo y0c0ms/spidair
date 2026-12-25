@@ -1573,7 +1573,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
             let controls = controls.clone();
             tokio::spawn(async move { reply_run(&controls, &id, &text).await });
         }
-        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) => inbox_host::command(controls, command),
+        AppCommand::AnswerQuestion { .. } | AppCommand::InboxDone(_) => inbox_host::command(controls, command).await,
         AppCommand::Reload => cmd_session::reload(&controls.ui),
         AppCommand::SessionInfo => cmd_session::session_info(&controls.ui, controls.session.as_ref()),
         AppCommand::Login(provider) => cmd_login::login(&controls.ui, &provider, controls.on_login()),
