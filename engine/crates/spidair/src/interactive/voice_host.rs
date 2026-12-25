@@ -26,12 +26,14 @@ use spidair_tui::voice::status::{
     HELPER_STOPPED, MIC_STOPPED, TRANSCRIPTION_DOWN, TRANSCRIPTION_LOST, TRANSCRIPTION_WAITS,
 };
 use spidair_tui::voice::strip::SpeechEvent;
-use spidair_types::{AgentEvent, AssistantEvent, Message, StopReason, VOICE_NOTE, WaitReason, without_voice_note};
+use spidair_types::{
+    AgentEvent, AssistantEvent, AssistantMessage, Message, StopReason, VOICE_NOTE, WaitReason, without_voice_note,
+};
 use spidair_voice::ack::all_phrases;
 use spidair_voice::config::{ModeSetting, VoiceConfig};
 use spidair_voice::owner::{Claim, Owner, OwnerFile, pid_alive};
 use spidair_voice::protocol::{Command, Event, Open, command_line, decode_event};
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
 
 use self::talk::{Act, Manners, Talk, voice_prompt};
 use super::Controls;
@@ -220,6 +222,9 @@ pub(crate) struct Voice {
     next_id: AtomicU64,
     /// The mic is muted. It outlives a helper: a new one listens until it is told, and the panel goes on saying "Muted".
     muted: AtomicBool,
+    /// Voice was turned off after it was last turned on, and that "on" may still wait in the command queue: it then starts
+    /// nothing (see [`ahead_of_the_queue`]).
+    off_again: AtomicBool,
     /// The helper to start instead of the installed one.
     helper: Option<PathBuf>,
 }
@@ -253,6 +258,21 @@ impl Voice {
 
     fn lock(&self) -> MutexGuard<'_, Option<Live>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes `live`, whose helper was told `muted`, the session in place, and ends the one before.
+    fn put_in_place(&self, mut live: Live, muted: bool) {
+        let mut place = self.lock();
+        // A mute pressed since then found no session to tell.
+        let now_muted = self.muted.load(Ordering::SeqCst);
+        if now_muted != muted {
+            live.helper.send(&Command::Mute { on: now_muted });
+        }
+        let previous = place.replace(live);
+        drop(place);
+        if let Some(previous) = previous {
+            previous.close();
+        }
     }
 
     /// Starts the helper with `config` (voice on). A helper that cannot start turns the strip off with a notice.
@@ -311,6 +331,7 @@ impl Voice {
             helper.send(&Command::Mute { on: true });
         }
         link.show(SpeechEvent::Muted(muted));
+        link.show(SpeechEvent::Speed(panel_speed(config.speed.get())));
         let mut live = Live {
             id,
             helper,
@@ -327,11 +348,8 @@ impl Voice {
             hold: Arc::clone(&hold),
         };
         live.prepare_phrases();
-        let previous = self.lock().replace(live);
+        self.put_in_place(live, muted);
         self.keep(id, &hold);
-        if let Some(previous) = previous {
-            previous.close();
-        }
         let voice = Arc::clone(self);
         std::thread::spawn(move || read_events(stdout, id, &voice));
         let voice = Arc::clone(self);
@@ -367,6 +385,29 @@ impl Voice {
         if let Some(live) = live {
             live.close();
         }
+    }
+
+    /// What the panel asks is done as it is pressed, not after what the command queue still has to do (a `/compact` takes
+    /// minutes, and the room is heard meanwhile). Only an "on" is returned, to take its turn: it reads the settings, which a
+    /// command before it may be saving.
+    fn at_once(&self, command: VoiceCommand) -> Option<VoiceCommand> {
+        match command {
+            VoiceCommand::On => {
+                self.off_again.store(false, Ordering::SeqCst);
+                return Some(command);
+            }
+            VoiceCommand::Off => {
+                self.off_again.store(true, Ordering::SeqCst);
+                self.stop();
+            }
+            other => self.command(other),
+        }
+        None
+    }
+
+    /// The run was stopped (Esc): so is the rest of what it said.
+    pub(super) fn run_aborted(&self) {
+        self.command(VoiceCommand::Stop);
     }
 
     /// A command of the panel while voice is on.
@@ -652,9 +693,7 @@ impl Live {
             } => self.talk.reply_delta(delta, now, &mut acts),
             AgentEvent::MessageEnd { message } => {
                 if let Message::Assistant(assistant) = &**message {
-                    let whole = text_of(&assistant.content);
-                    log(&format!("answer ended ({} chars)", whole.chars().count()));
-                    self.talk.reply_end(&whole, now, &mut acts);
+                    self.answer_ended(assistant, now, &mut acts);
                 }
             }
             AgentEvent::ToolExecutionStart { tool_name, .. } => self.talk.tool_start(tool_name, now, &mut acts),
@@ -669,6 +708,20 @@ impl Live {
             _ => {}
         }
         self.run(acts);
+    }
+
+    /// The agent's message ended, or broke off.
+    fn answer_ended(&mut self, answer: &AssistantMessage, now: Instant, acts: &mut Vec<Act>) {
+        let whole = text_of(&answer.content);
+        log(&format!("answer ended ({} chars)", whole.chars().count()));
+        match answer.stop_reason {
+            // What was said of it so far, and its half sentence, are no answer any more.
+            StopReason::Aborted => self.talk.stop_speech(now, acts),
+            // The request may be sent again, and the text comes once more, as a new reply: the half sentence at the end of
+            // this one is never spoken.
+            StopReason::Error => {}
+            _ => self.talk.reply_end(&whole, now, acts),
+        }
     }
 
     /// Stops the speech: every sentence still queued is dropped, and nothing more is said of this turn.
@@ -715,10 +768,53 @@ fn reap(mut child: Child, kill_after: bool) {
 /// The host's voice command (the panel's `AppCommand::Voice`).
 pub(super) fn command(controls: &Controls, command: VoiceCommand) {
     match command {
-        VoiceCommand::On => start(controls),
+        VoiceCommand::On => {
+            let off_again = || controls.voice.off_again.load(Ordering::SeqCst);
+            if !off_again() {
+                start(controls);
+            }
+            // Off was pressed while the helper started.
+            if off_again() {
+                controls.voice.stop();
+            }
+        }
         VoiceCommand::Off => controls.voice.stop(),
         other => controls.voice.command(other),
     }
+}
+
+/// The app's commands, with the voice ones taken out and done at once (see [`Voice::at_once`]): the loop that applies
+/// the others waits for each to end. The task ends with either end of the channel.
+pub(super) fn ahead_of_the_queue(
+    voice: Arc<Voice>,
+    mut commands: UnboundedReceiver<AppCommand>,
+) -> UnboundedReceiver<AppCommand> {
+    let (tx, rest) = unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let command = tokio::select! {
+                () = tx.closed() => return,
+                command = commands.recv() => command,
+            };
+            let next = match command {
+                None => return,
+                Some(AppCommand::Voice(command)) => voice.at_once(command).map(AppCommand::Voice),
+                other => other,
+            };
+            if let Some(command) = next {
+                tx.send(command).ok();
+            }
+        }
+    });
+    rest
+}
+
+/// `speed` (`voice.speed`) as the panel shows it.
+fn panel_speed(speed: f64) -> spidair_tui::voice::Speed {
+    // The settings keep it within 0.75 and 2.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "75 to 200")]
+    let hundredths = (speed * 100.0).round() as u16;
+    spidair_tui::voice::Speed::spoken(hundredths)
 }
 
 /// Voice on from the panel, the round button or the start setting: reads the settings, then starts the helper.
@@ -770,8 +866,8 @@ pub(super) fn agent_event(controls: &Controls, event: &AgentEvent) {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    use spidair_types::ContentBlock;
     use spidair_types::Model;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
 
@@ -970,6 +1066,187 @@ mod tests {
                 .unwrap()
                 .contains("http://127.0.0.1:1/stt")
         );
+    }
+
+    /// `/compact` holds the command loop for minutes: a mute pressed meanwhile waited behind it, and the room was heard.
+    #[tokio::test]
+    async fn a_mute_and_an_off_do_not_wait_for_the_commands_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        let config = with_services(ModeSetting::Auto);
+        voice.start(test_link().0, &config, dir.path(), "a".into());
+        let (press, pressed) = unbounded_channel();
+        // Nobody takes a command from the queue: the loop is at its compaction.
+        let mut queue = ahead_of_the_queue(Arc::clone(&voice), pressed);
+        press.send(AppCommand::Compact).unwrap();
+        press.send(AppCommand::Voice(VoiceCommand::Mute(true))).unwrap();
+        press.send(AppCommand::Voice(VoiceCommand::Off)).unwrap();
+        let told = tokio::task::spawn_blocking({
+            let got = got.clone();
+            move || commands(&got, 3)
+        });
+        let told = told.await.unwrap();
+        assert!(told[1].contains("mute") && told[2].contains("close"), "{told:?}");
+        assert!(voice.lock().is_none(), "voice is off");
+        drop(press);
+        assert_eq!(queue.recv().await, Some(AppCommand::Compact));
+        assert_eq!(queue.recv().await, None, "the voice commands were taken out");
+    }
+
+    /// Presses `presses` one after the other, then applies what is left of them in the queue, as the command loop does.
+    async fn turn(
+        presses: &[VoiceCommand],
+        press: &UnboundedSender<AppCommand>,
+        queue: &mut UnboundedReceiver<AppCommand>,
+        controls: &Controls,
+    ) {
+        let all = presses.iter().map(|pressed| AppCommand::Voice(*pressed));
+        // The one after them has passed them all.
+        for pressed in all.chain([AppCommand::Quit]) {
+            press.send(pressed).unwrap();
+        }
+        while let Some(AppCommand::Voice(taken)) = queue.recv().await {
+            assert_eq!(taken, VoiceCommand::On, "only an on takes its turn");
+            command(controls, taken);
+        }
+    }
+
+    /// The helper was told of the mute before a key changed it, and no session was in place to pass that on.
+    #[tokio::test]
+    async fn a_mute_pressed_while_the_helper_starts_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        for (told, sent) in [(true, 2), (true, 3), (false, 3)] {
+            let live = voice.lock().take().unwrap();
+            voice.put_in_place(live, told);
+            // Not muted: a helper told so is told again, one that was not is left alone.
+            assert_eq!(commands(&got, sent).len(), sent);
+        }
+        voice.stop();
+        assert_eq!(commands(&got, 4).len(), 4);
+    }
+
+    /// Voice on waits its turn, since it reads the settings a command before it may save. An off pressed after it is done
+    /// first, and the on must not undo it.
+    #[tokio::test]
+    async fn an_on_that_was_turned_off_again_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let settings = r#"{"voice":{"sttUrl":"http://127.0.0.1:1/stt","ttsUrl":"http://127.0.0.1:1/tts"}}"#;
+        std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+        let (mut controls, _shown) = crate::interactive::tests::controls(test_link().0.agent, Vec::new());
+        controls.agent_dir = dir.path().to_path_buf();
+        controls.voice = fake_helper(dir.path(), &got);
+        let (press, pressed) = unbounded_channel();
+        let mut queue = ahead_of_the_queue(Arc::clone(&controls.voice), pressed);
+        turn(&[VoiceCommand::On, VoiceCommand::Off], &press, &mut queue, &controls).await;
+        assert!(
+            controls.voice.lock().is_none() && !got.exists(),
+            "no helper was started"
+        );
+        turn(&[VoiceCommand::On], &press, &mut queue, &controls).await;
+        assert!(controls.voice.lock().is_some(), "an on after that starts it");
+        controls.voice.stop();
+    }
+
+    /// The task between the app and the command loop ends with the loop.
+    #[tokio::test]
+    async fn the_channel_of_the_app_closes_when_the_loop_has_ended() {
+        let (press, pressed) = unbounded_channel::<AppCommand>();
+        let queue = ahead_of_the_queue(Arc::default(), pressed);
+        drop(queue);
+        tokio::time::timeout(Duration::from_secs(5), press.closed())
+            .await
+            .unwrap();
+    }
+
+    /// The panel showed 1x whatever the setting was, until a speed was picked in it.
+    #[tokio::test]
+    async fn the_panel_is_told_the_speed_of_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = fake_helper(dir.path(), &dir.path().join("got"));
+        let config = VoiceConfig {
+            speed: spidair_voice::Speed::new(1.15).unwrap(),
+            ..with_services(ModeSetting::Auto)
+        };
+        let (link, mut shown) = test_link();
+        voice.start(link, &config, dir.path(), "a".into());
+        assert!(texts(&mut shown).contains("Speed(Speed(115))"));
+        voice.stop();
+    }
+
+    /// The spoken question's answer as far as it came: a whole sentence, and the start of the next.
+    fn half_an_answer(voice: &Voice) {
+        let user = Message::User(spidair_types::UserMessage::new("[voice] what is it?"));
+        voice.agent_event(&AgentEvent::MessageStart {
+            message: Box::new(user),
+        });
+        voice.agent_event(&AgentEvent::AgentStart);
+        voice.agent_event(&AgentEvent::MessageStart {
+            message: Box::new(Message::Assistant(AssistantMessage::default())),
+        });
+        voice.agent_event(&AgentEvent::MessageUpdate {
+            assistant_message_event: AssistantEvent::TextDelta {
+                content_index: 0,
+                delta: "This is the first sentence. And this one is cut".into(),
+            },
+        });
+    }
+
+    fn ends(voice: &Voice, stop_reason: StopReason) {
+        voice.agent_event(&AgentEvent::MessageEnd {
+            message: Box::new(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("This is the first sentence. And this one is cut")],
+                stop_reason,
+                ..AssistantMessage::default()
+            })),
+        });
+    }
+
+    /// What the helper was told of an answer that ended for `stop_reason`, as `speak` and `stop` and what is spoken.
+    fn told_of_an_answer(stop_reason: Option<StopReason>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let voice = fake_helper(dir.path(), &got);
+        voice.start(test_link().0, &with_services(ModeSetting::Auto), dir.path(), "a".into());
+        half_an_answer(&voice);
+        match stop_reason {
+            Some(reason) => ends(&voice, reason),
+            None => voice.run_aborted(),
+        }
+        voice.stop();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !commands(&got, 1).last().is_some_and(|l| l.contains("close")) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let told = commands(&got, 1).into_iter().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+            format!(
+                "{} {}",
+                line["cmd"].as_str().unwrap(),
+                line["text"].as_str().unwrap_or("")
+            )
+        });
+        told.filter(|l| l.starts_with("speak") || l.starts_with("stop"))
+            .collect()
+    }
+
+    /// After Esc the voice read on: the sentences that waited, and the half one at the cut.
+    #[tokio::test]
+    async fn a_stopped_run_stops_the_voice_and_a_failed_one_says_no_half_sentence() {
+        let first = "speak This is the first sentence.".to_owned();
+        let half = "speak And this one is cut".to_owned();
+        let whole = told_of_an_answer(Some(StopReason::Stop));
+        assert_eq!(whole, [first.clone(), half], "a message that ended is said to its end");
+        for stopped in [Some(StopReason::Aborted), None] {
+            let told = told_of_an_answer(stopped);
+            assert_eq!(told[0], first, "{told:?}");
+            assert!(told.len() == 2 && told[1].starts_with("stop"), "{told:?}");
+        }
+        assert_eq!(told_of_an_answer(Some(StopReason::Error)), [first]);
     }
 
     /// The hold is renewed: a session that listens for longer than the 20 s of a heartbeat keeps the microphone.

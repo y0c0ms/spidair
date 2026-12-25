@@ -64,6 +64,11 @@ impl Controls {
         self.speed
     }
 
+    /// The speed the host speaks at, which nobody picked here: the setting's.
+    pub fn show_speed(&mut self, speed: Speed) {
+        self.speed = speed;
+    }
+
     /// Whether the picker is open.
     #[must_use]
     pub fn picker_open(&self) -> bool {

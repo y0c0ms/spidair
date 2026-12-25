@@ -71,6 +71,9 @@ impl App {
 
     /// A voice event (from the helper, or a test) at `now`.
     pub fn voice_event(&mut self, event: SpeechEvent, now: Instant) {
+        if let SpeechEvent::Speed(speed) = event {
+            self.voice.controls.show_speed(speed);
+        }
         self.voice.strip.apply(event, now);
         self.dirty = true;
         if !self.voice.strip.is_on() {
@@ -394,6 +397,16 @@ mod tests {
         assert_eq!(app.voice().live_line(t0).as_deref(), Some("Hello."));
         app.voice_event(SpeechEvent::Thinking, t0);
         assert_eq!(app.voice().live_line(t0), None, "said once");
+    }
+
+    #[test]
+    fn the_speed_control_shows_the_speed_the_host_speaks_at() {
+        let t0 = Instant::now();
+        let mut app = App::new(Theme::default());
+        app.voice_event(SpeechEvent::Power(true), t0);
+        app.voice_event(SpeechEvent::Speed(Speed::spoken(115)), t0);
+        let screen = screen_text(&mut app, 100, 30);
+        assert!(screen.contains("[1.15x]"), "{screen}");
     }
 
     /// Enter picked a speed in a picker nobody saw, and the prompt was not sent.

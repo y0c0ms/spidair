@@ -301,34 +301,34 @@ fn device_wake_and_privacy_rows(saved: &Map<String, Value>, canceller: &Cancelle
             None,
         ),
         // Wake word (VM-16, VM-17, VM-148).
-        toggle_row(
-            saved,
+        info_row(
             "voice.wakeWord",
             "Wake word",
-            |c| c.wake_word,
-            "Off by default. When on, \"Hey spidair\" starts voice as the round button does.",
+            "not available yet".to_owned(),
+            "Not available: nothing listens for \"Hey spidair\" yet. The round button or Alt+V starts voice.",
+            None,
         ),
         info_row(
             "voice.wakePhrase",
             "Wake phrase",
             "Hey spidair".to_owned(),
-            "The phrase the wake word listens for.",
+            "The phrase the wake word is to listen for.",
             None,
         ),
         info_row(
             "voice.enrol",
             "Enrol your voice",
             "not available yet".to_owned(),
-            "Not available: enrolment of about 20 takes is planned later. The wake word works without it.",
+            "Not available: enrolment of about 20 takes is planned with the wake word.",
             None,
         ),
         // Privacy (VM-113, VM-149, VM-160).
-        toggle_row(
-            saved,
+        info_row(
             "voice.debugClips",
             "Keep clips for debugging",
-            |c| c.debug_clips,
-            "Keeps audio clips on disk for 24 hours. Off by default.",
+            "not available yet".to_owned(),
+            "Not available: no audio clip is kept on disk.",
+            None,
         ),
         info_row(
             "voice.privacy.logged",
@@ -1189,8 +1189,8 @@ mod tests {
         );
         assert_eq!(
             find_row(&rows, "voice.wakeWord").value,
-            json!(false),
-            "the wake word is off (VM-16)"
+            json!("not available yet"),
+            "nothing listens for the wake word (VM-16)"
         );
         assert!(
             (num(find_row(&rows, "voice.speed")) - 1.0).abs() < f64::EPSILON,
@@ -1286,9 +1286,15 @@ mod tests {
 
     #[test]
     fn vm140_a_toggle_saved_on_shows_on() {
-        let rows = defaults_with(&json!({"voice": {"wakeWord": true}}));
-        assert_eq!(find_row(&rows, "voice.wakeWord").value, json!(true));
-        assert!(find_row(&rows, "voice.wakeWord").warn.is_none());
+        let rows = defaults_with(&json!({"voice": {"startWithVoice": true, "wakeWord": true, "debugClips": true}}));
+        assert_eq!(find_row(&rows, "voice.startWithVoice").value, json!(true));
+        assert!(find_row(&rows, "voice.startWithVoice").warn.is_none());
+        // Two settings nothing reads: they are not shown as working, whatever is saved.
+        for id in ["voice.wakeWord", "voice.debugClips"] {
+            let row = find_row(&rows, id);
+            assert_eq!(row.value, json!("not available yet"), "{id}");
+            assert!(row.help.starts_with("Not available"), "{id}");
+        }
     }
 
     fn defaults_with(settings: &Value) -> Vec<SettingRow> {
@@ -1550,7 +1556,7 @@ mod tests {
     #[test]
     fn vm148_the_wake_word_is_off_with_its_phrase_and_a_disabled_enrol_row() {
         let rows = defaults();
-        assert_eq!(find_row(&rows, "voice.wakeWord").value, json!(false));
+        assert_eq!(find_row(&rows, "voice.wakeWord").value, json!("not available yet"));
         assert_eq!(find_row(&rows, "voice.wakePhrase").value, json!("Hey spidair"));
         let enrol = find_row(&rows, "voice.enrol");
         assert_eq!(enrol.value, json!("not available yet"));

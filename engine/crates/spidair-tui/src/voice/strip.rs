@@ -13,6 +13,8 @@ pub enum SpeechEvent {
     Power(bool),
     /// The mic was muted (`true`) or unmuted.
     Muted(bool),
+    /// The speed the host speaks at: the panel's speed control shows it (see [`super::controls::Controls::show_speed`]).
+    Speed(super::Speed),
     /// A partial transcript while the user speaks (the live line).
     Partial(String),
     /// The final transcript: "Heard: \<words\>", before the prompt is sent.
@@ -201,6 +203,8 @@ impl VoiceStrip {
         match event {
             SpeechEvent::Power(on) => self.power(on, now),
             SpeechEvent::Muted(muted) => self.muted = muted,
+            // The controls' (see `App::voice_event`).
+            SpeechEvent::Speed(_) => {}
             // An utterance is the next thing the call says: a failure notice (F13) and the note give way to it.
             SpeechEvent::Partial(text) => {
                 self.notice = None;

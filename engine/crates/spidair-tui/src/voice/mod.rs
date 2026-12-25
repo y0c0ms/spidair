@@ -50,7 +50,8 @@ pub enum VoiceState {
     Interrupted,
 }
 
-/// A speaking speed in hundredths (0.75 is 75). Only the five values the panel's picker offers are speeds (VM-94).
+/// A speaking speed in hundredths (0.75 is 75). The panel's picker offers five (VM-94); the
+/// setting takes any from 0.75 to 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Speed(u16);
 
@@ -64,6 +65,12 @@ impl Speed {
     #[must_use]
     pub fn from_hundredths(hundredths: u16) -> Option<Speed> {
         Self::PICKER.into_iter().find(|s| s.0 == hundredths)
+    }
+
+    /// The speed the host speaks at, which need not be one of the picker's values.
+    #[must_use]
+    pub fn spoken(hundredths: u16) -> Speed {
+        Speed(hundredths)
     }
 
     /// The speed in hundredths.

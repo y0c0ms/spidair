@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-25
+- voice: mute, voice off and stop work at once while `/compact` runs (what the room said meanwhile reached the model), Esc also stops the rest of the spoken answer, an answer that failed is not read to its half sentence, the panel shows the speed voice really speaks at, and the settings say that the wake word and the kept clips are not available yet (engine/rescue-voice)
 - edit: a match with plain quotes or dashes changes only the text it matched (it rewrote the whole line, `r²` became `r2`), and `"foo "` no longer matches inside `foobar` (engine/tools-exact)
 - approval: the question shows the whole command, page by page; it was cut after 24 lines and the rest was approved unseen (engine/approve-whole-command)
 - tools: the mutation check of a branch builds the browser search code and its tests (the `gemini` feature); before, every changed line there counted as untested (engine/mutants-gemini)

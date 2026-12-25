@@ -1557,6 +1557,7 @@ async fn apply(controls: &Controls, command: AppCommand) -> bool {
         AppCommand::Abort => {
             // esc suspends a running loop before the run is aborted: the abort is the loop's yield, not its end.
             loop_host::pause(controls);
+            controls.voice.run_aborted();
             controls.abort_and_send_queued();
         }
         // The wait may have ended while the key was on its way: then the turn goes on, and this Esc does nothing.
@@ -1732,7 +1733,8 @@ fn announce(controls: &Controls, command: &AppCommand) {
 /// follow-up, queued and delivered later: the same message, so it is dispatched once, here). A queued steer
 /// also reaches the running tool calls (see `Agent::preempt_flag`). It returns the session the run ended in: a `/new` or
 /// `/resume` may have replaced the one it started with.
-async fn apply_commands(controls: Controls, mut commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
+async fn apply_commands(controls: Controls, commands: UnboundedReceiver<AppCommand>) -> Option<SharedSession> {
+    let mut commands = voice_host::ahead_of_the_queue(Arc::clone(&controls.voice), commands);
     while let Some(command) = next_command(&controls, &mut commands).await {
         if let Some(late) = &controls.late {
             late.before(&command).await;
