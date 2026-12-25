@@ -1,0 +1,6 @@
+id = "fixture-ext"
+name = "Fixture"
+version = "0.1.0"
+api = "^1"
+default_on = true
+description = "Test fixture: handles no events."

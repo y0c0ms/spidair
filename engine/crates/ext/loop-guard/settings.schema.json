@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": { "type": "boolean", "default": true },
+    "observeAt": { "type": "integer", "minimum": 1 },
+    "steerAt": { "type": "integer", "minimum": 1 },
+    "blockAt": { "type": "integer", "minimum": 1 },
+    "stopAt": { "type": "integer", "minimum": 1 },
+    "brokenSteerAt": { "type": "integer", "minimum": 1 },
+    "brokenBlockAt": { "type": "integer", "minimum": 1 },
+    "pollSteerAt": { "type": "integer", "minimum": 1 },
+    "textLoop": { "type": "boolean", "default": true },
+    "textChunkAt": { "type": "integer", "minimum": 1 },
+    "textSentenceAt": { "type": "integer", "minimum": 1 },
+    "textAbortAt": { "type": "integer", "minimum": 1 }
+  }
+}

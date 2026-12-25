@@ -1,0 +1,48 @@
+---
+source: crates/spidair-tui/src/panel/browser/urlbar_tests.rs
+expression: "states(60, IconMode::Nerd)"
+---
+placeholder (no stream)
+| 󰁍  󰁔  󰑐  ⌖   Search or type a URL                          |
+|DDDDDDDDDDDD.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+long url, no history
+| 󰁍  󰁔  󰑐  ⌖   https://shop.example.te…ing?size=44&colour=red|
+|DDDDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+back only
+| 󰁍  󰁔  󰑐  ⌖   https://shop.example.te…ing?size=44&colour=red|
+|bbbDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+history both
+| 󰁍  󰁔  󰑐  ⌖   https://a.test/                               |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+hover back
+| 󰁍  󰁔  󰑐  ⌖   https://a.test/                               |
+|HHHbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+hover field
+| 󰁍  󰁔  󰑐  ⌖   https://a.test/                               |
+|bbbbbbbbbbbb.HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+picking
+| 󰁍  󰁔  󰑐  ⌖   https://a.test/                               |
+|bbbbbbbbbRRR.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+loading, frame 0
+| 󰁍  󰁔  ⠋  ⌖   https://a.test/                               |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+loading, frame 3
+| 󰁍  󰁔  ⠸  ⌖   https://a.test/                               |
+|bbbbbbbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |
+editing the long url
+| 󰁍  󰁔  󰑐  ⌖   est/products/shoes/running?size=44&colour=red |
+|bbbDDDbbbbbb.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbR|
+|enter go · esc cancel                                       |
+opening (no stream, pending url)
+| 󰁍  󰁔  ⠋  ⌖   https://example.com                           |
+|DDDDDDbbbDDD.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+|p/F6 url · ctrl+l in page · ctrl+r reload · alt+←/→ history |

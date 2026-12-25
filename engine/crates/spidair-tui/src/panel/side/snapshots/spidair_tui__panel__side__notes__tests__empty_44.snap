@@ -1,0 +1,16 @@
+---
+source: crates/spidair-tui/src/panel/side/notes_tests.rs
+expression: "screen(&render(&mut view, 44, 12))"
+---
+/home/op/projects/spidair-dev/.spidair/notes
+────────────────────────────────────────────
++ new note
+
+no notes yet — n starts one
+
+
+
+
+
+n new · enter open · d delete · r rename
+/ filter · j/k move · g/G ends
