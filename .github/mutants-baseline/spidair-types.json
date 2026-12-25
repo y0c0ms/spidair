@@ -1,0 +1,10 @@
+{
+  "crate": "spidair-types",
+  "score": 96.9,
+  "caught": 445,
+  "missed": 14,
+  "timeout": 2,
+  "unviable": 26,
+  "run": "50601869531",
+  "tree": "610334eef4be"
+}
