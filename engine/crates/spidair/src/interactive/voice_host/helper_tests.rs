@@ -1,0 +1,177 @@
+//! What the host shows for the helper's events, and which of them turn voice off.
+
+use super::talk::{Manners, Talk};
+use super::*;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+/// A voice session whose helper takes every command and says nothing; what it shows comes out of the receiver.
+fn session() -> (Live, UnboundedReceiver<UiRequest>) {
+    struct Never;
+    impl spidair_types::Provider for Never {
+        fn stream(
+            &self,
+            _req: spidair_types::StreamRequest,
+            _cancel: spidair_types::CancelToken,
+        ) -> tokio::sync::mpsc::Receiver<AssistantEvent> {
+            tokio::sync::mpsc::channel(1).1
+        }
+    }
+    let mut child = Process::new("sh")
+        .args(["-c", "cat > /dev/null"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let (ui, shown) = unbounded_channel();
+    // The hold on the microphone, in a folder of its own that nothing renews.
+    let dir = tempfile::tempdir().unwrap();
+    let live = Live {
+        id: 1,
+        helper: Helper { child, stdin },
+        link: Link {
+            ui,
+            agent: Agent::new(spidair_agent::AgentConfig::new(
+                Arc::new(Never),
+                spidair_types::Model::default(),
+            )),
+            commands: unbounded_channel().0.downgrade(),
+        },
+        voice: "v".into(),
+        speed: 1.0,
+        talk: Talk::new(Manners {
+            acknowledge: false,
+            progress_every: Duration::from_secs(30),
+        }),
+        speech_end: None,
+        note_queued: false,
+        acknowledge: false,
+        hold: Arc::new(Hold::take(dir.path(), "test".into(), 1).unwrap()),
+    };
+    (live, shown)
+}
+
+/// The events shown since the last call.
+fn shown(from: &mut UnboundedReceiver<UiRequest>) -> Vec<SpeechEvent> {
+    std::iter::from_fn(|| from.try_recv().ok())
+        .filter_map(|request| match request {
+            UiRequest::Voice(event) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fault(kind: &str) -> Event {
+    Event::Error {
+        kind: kind.into(),
+        detail: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn each_fault_of_the_helper_is_said_in_its_own_words_and_voice_goes_on() {
+    let (mut live, mut ui) = session();
+    let notice = |text: &str| SpeechEvent::Notice(text.to_owned());
+    for (kind, said) in [
+        ("stt_down", notice(TRANSCRIPTION_DOWN)),
+        ("stt_lost", notice(TRANSCRIPTION_LOST)),
+        ("tts_down", notice(SPEECH_DOWN)),
+        ("no_output", notice(NO_SPEAKER)),
+        ("source_stalled", SpeechEvent::NotHearing(MIC_STOPPED.to_owned())),
+        ("something_new", notice(HELPER_ERROR)),
+    ] {
+        assert!(!live.apply(fault(kind)), "{kind}: voice stays on");
+        assert_eq!(shown(&mut ui), [said], "{kind}");
+    }
+    live.close();
+}
+
+/// Before anything was said the mic goes on; a refused recording means that nothing new is heard.
+#[tokio::test]
+async fn a_refused_recording_is_said_as_not_hearing_until_the_service_or_the_mic_is_back() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::SpeechEnd {
+        t_ms: 3000,
+        voiced_ms: 2000,
+        audio_ms: 2500,
+    });
+    shown(&mut ui);
+    assert!(!live.apply(fault("stt_down")));
+    assert_eq!(
+        shown(&mut ui),
+        [SpeechEvent::NotHearing(TRANSCRIPTION_WAITS.to_owned())]
+    );
+    for kind in ["stt_up", "mic_back"] {
+        let back = Event::Notice {
+            kind: kind.into(),
+            detail: String::new(),
+        };
+        assert!(!live.apply(back));
+        assert_eq!(shown(&mut ui), [SpeechEvent::Recovered], "{kind}");
+    }
+    live.close();
+}
+
+#[tokio::test]
+async fn with_no_microphone_or_no_speech_detector_voice_turns_off_and_says_why() {
+    for (kind, why) in [("no_input", NO_MIC), ("vad_unavailable", DETECTOR_DOWN)] {
+        let (mut live, mut ui) = session();
+        assert!(live.apply(fault(kind)), "{kind}: voice is off");
+        assert_eq!(
+            shown(&mut ui),
+            [SpeechEvent::Power(false), SpeechEvent::Notice(why.to_owned())]
+        );
+        live.close();
+    }
+}
+
+/// The length of the text's own utterance counts, not that of a cough that ended before the text came.
+#[tokio::test]
+async fn a_final_is_judged_by_the_length_that_comes_with_it() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::SpeechEnd {
+        t_ms: 5000,
+        voiced_ms: 150,
+        audio_ms: 160,
+    });
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords], "the cough");
+    let transcript = |kind: &str, text: &str, voiced_ms| Event::Transcript {
+        kind: kind.into(),
+        text: text.into(),
+        voiced_ms,
+    };
+    live.apply(transcript("final", "Run the tests again.", Some(3000)));
+    let heard = SpeechEvent::Heard("Run the tests again.".into());
+    assert_eq!(shown(&mut ui), [heard.clone(), SpeechEvent::Thinking]);
+    live.apply(transcript("final", "Run the tests again.", Some(150)));
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords], "too short for that text");
+    live.apply(transcript("final", "Run the tests again.", None));
+    assert_eq!(
+        shown(&mut ui),
+        [heard, SpeechEvent::Thinking],
+        "a length that is not known is not held against it"
+    );
+    live.apply(transcript("partial", "and then", None));
+    assert_eq!(shown(&mut ui), [SpeechEvent::Partial("and then".into())]);
+    live.apply(Event::Notice {
+        kind: "not_words".into(),
+        detail: String::new(),
+    });
+    assert_eq!(shown(&mut ui), [SpeechEvent::NotWords]);
+    live.close();
+}
+
+#[tokio::test]
+async fn the_panel_follows_the_start_and_the_end_of_a_run() {
+    let (mut live, mut ui) = session();
+    live.apply(Event::Transcript {
+        kind: "final".into(),
+        text: "Check the pods.".into(),
+        voiced_ms: Some(2000),
+    });
+    shown(&mut ui);
+    live.agent_event(&AgentEvent::AgentStart);
+    assert_eq!(shown(&mut ui), [SpeechEvent::Thinking]);
+    live.agent_event(&AgentEvent::AgentEnd { messages: Vec::new() });
+    assert_eq!(shown(&mut ui), [SpeechEvent::AgentIdle]);
+    live.close();
+}
