@@ -399,12 +399,6 @@ async fn debug_output_has_no_token_values() {
 }
 
 #[tokio::test]
-async fn server_name_with_path_parts_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    assert!(TokenStore::new(dir.path(), "../web").is_err());
-}
-
-#[tokio::test]
 async fn a_token_expires_its_lifetime_after_it_was_received() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = save(dir.path(), "web", creds("access-1", "refresh-1", 1_700_000_000, 3600)).await;

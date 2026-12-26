@@ -1,6 +1,6 @@
 //! The line protocol: parse errors, unknown commands, ignored lines, and the echoed `id`.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::harness::{hang_rig, mock_rig};
 
@@ -70,10 +70,44 @@ async fn blank_lines_and_extension_ui_responses_produce_no_output() {
 #[tokio::test]
 async fn every_command_answer_echoes_its_id_and_carries_no_id_without_one() {
     let (mut rig, _mock) = mock_rig(Vec::new()).await;
-    let with = rig.client.call(r#"{"id":"42","type":"abort_retry"}"#).await;
-    assert_eq!(with["id"], "42");
-    let without = rig.client.call(r#"{"type":"abort_retry"}"#).await;
-    assert!(without.get("id").is_none());
+    let commands = [
+        r#""type":"prompt","message":"hi""#,
+        r#""type":"steer","message":"hi""#,
+        r#""type":"follow_up","message":"hi""#,
+        r#""type":"abort""#,
+        r#""type":"get_state""#,
+        r#""type":"get_messages""#,
+        r#""type":"set_model","provider":"p","modelId":"m""#,
+        r#""type":"get_available_models""#,
+        r#""type":"set_thinking_level","level":"high""#,
+        r#""type":"cycle_thinking_level""#,
+        r#""type":"get_available_thinking_levels""#,
+        r#""type":"get_session_stats""#,
+        r#""type":"get_last_assistant_text""#,
+        r#""type":"abort_retry""#,
+        r#""type":"set_auto_retry","enabled":true"#,
+        r#""type":"set_auto_compaction","enabled":false"#,
+        r#""type":"compact""#,
+        r#""type":"clear_queue""#,
+        r#""type":"set_steering_mode","mode":"all""#,
+        r#""type":"set_follow_up_mode","mode":"all""#,
+        r#""type":"new_session""#,
+        r#""type":"set_session_name","name":"n""#,
+        r#""type":"get_commands""#,
+        r#""type":"usage""#,
+        r#""type":"notice","message":"hi""#,
+        r#""type":"budget","maxTokens":500"#,
+    ];
+    for fields in commands {
+        let name = fields.split('"').nth(3).expect("the type");
+        let answers = |v: &Value| v["type"] == "response" && v["command"] == name;
+        rig.client.send(&format!(r#"{{"id":"42",{fields}}}"#)).await;
+        let with = rig.client.read_until(answers).await.pop().expect("answer");
+        assert_eq!(with["id"], "42", "{name}: {with}");
+        rig.client.send(&format!("{{{fields}}}")).await;
+        let without = rig.client.read_until(answers).await.pop().expect("answer");
+        assert!(without.get("id").is_none(), "{name}: {without}");
+    }
 }
 
 #[tokio::test]

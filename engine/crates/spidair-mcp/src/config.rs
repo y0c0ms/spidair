@@ -385,10 +385,10 @@ mod tests {
             r#"{"mcpServers": {"fs": {"command": "x", "env": {"TOKEN": "v"}}}}"#,
         )
         .expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         super::set_disabled(&path, "fs", true).expect("disable");
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "a file that holds credentials stays private");
+        assert_eq!(mode, 0o640, "the old mode, not the one the temp file is created with");
     }
 
     #[test]

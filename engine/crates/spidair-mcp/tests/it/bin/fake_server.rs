@@ -9,6 +9,7 @@
 //! - `image {}`: one 1x1 PNG image block.
 //!
 //! With `FAKE_MCP_SILENT_LIST` set, `tools/list` is never answered.
+//! With `FAKE_MCP_SLOW_FILE` set, `slow` writes `started` there, then `cancelled` when the client cancels.
 //!
 //! Any other tool name is a JSON-RPC error (invalid params).
 
@@ -100,10 +101,21 @@ fn ms_arg(args: &JsonObject) -> Result<u64, ErrorData> {
         .ok_or_else(|| ErrorData::invalid_params("argument `ms` must be a non-negative integer", None))
 }
 
+/// Writes where `slow` is to the file named by `FAKE_MCP_SLOW_FILE`, when set: a test cannot see it otherwise.
+fn note_slow(state: &str) {
+    if let Some(path) = std::env::var_os("FAKE_MCP_SLOW_FILE") {
+        let _ = std::fs::write(path, state);
+    }
+}
+
 /// Sleep for `ms`, unless the client cancels first. A cancelled call sends no result (rmcp drops it).
 async fn slow(ms: u64, cancelled: impl Future<Output = ()>) -> Result<CallToolResponse, ErrorData> {
+    note_slow("started");
     tokio::select! {
-        () = cancelled => Err(ErrorData::internal_error("cancelled", None)),
+        () = cancelled => {
+            note_slow("cancelled");
+            Err(ErrorData::internal_error("cancelled", None))
+        }
         () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(text_result(format!("slept {ms}"))),
     }
 }

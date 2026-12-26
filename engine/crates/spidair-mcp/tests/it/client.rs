@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spidair_mcp::McpError;
-use spidair_mcp::client::{CONNECT_TIMEOUT, McpServer};
+use spidair_mcp::client::McpServer;
 use spidair_mcp::config::{McpConfig, ServerSpec};
 use spidair_types::{CancelToken, ContentBlock};
 
@@ -164,7 +164,7 @@ async fn non_object_arguments_are_rejected_before_sending() {
         .await
         .expect_err("array arguments");
     assert!(
-        matches!(err, McpError::Call { ref tool, .. } if tool == "echo"),
+        matches!(err, McpError::Call { ref tool, ref message } if tool == "echo" && message == "arguments must be a JSON object"),
         "{err:?}"
     );
 }
@@ -244,9 +244,26 @@ async fn stdio_server_that_exits_at_once_is_an_error_not_a_hang() {
     );
 }
 
-#[test]
-fn connect_timeout_is_thirty_seconds() {
-    assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
+/// `sleep` reads nothing and writes nothing: `initialize` is never answered. The clock is paused, so it runs ahead to
+/// the next deadline.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_initialize_is_given_up_after_30_seconds() {
+    let server = McpServer::new(
+        "mute",
+        ServerSpec::Stdio {
+            command: "sleep".into(),
+            args: vec!["60".into()],
+            env: BTreeMap::new(),
+        },
+    );
+    let listed = tokio::time::timeout(Duration::from_secs(31), server.list_tools())
+        .await
+        .expect("still waiting after 31 s");
+    let Err(McpError::Connect { server: name, message }) = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!((name.as_str(), message.as_str()), ("mute", "no answer within 30 s"));
 }
 
 #[tokio::test]

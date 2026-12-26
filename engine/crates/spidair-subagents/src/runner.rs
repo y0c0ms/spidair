@@ -1763,6 +1763,36 @@ mod tests {
         );
     }
 
+    /// The note is part of the prompt the child process is started with.
+    #[tokio::test]
+    async fn a_child_started_at_the_depth_limit_reads_in_its_prompt_that_subagent_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            max_depth: 1,
+            ..settings(4)
+        };
+        // No tool list: the default set, which has `subagent`.
+        let worker = AgentDef {
+            name: "worker".into(),
+            ..AgentDef::default()
+        };
+        let r = Runner::with_timeout(
+            settings,
+            vec![worker],
+            dir.path().join("runs"),
+            dir.path().into(),
+            0,
+            None,
+            None,
+            None,
+        );
+        let mut q = req("system prompt", dir.path());
+        q.agent = Some("worker".into());
+        let id = r.launch(q).unwrap();
+        let seg = wait(&r, &id).await;
+        assert!(seg.text.contains("depth limit 1 of the swarm"), "{}", seg.text);
+    }
+
     #[test]
     fn spawn_env_pins_the_child_cache_to_five_minutes() {
         for (long_cache, retention) in [(false, "short"), (true, "long")] {
@@ -1805,6 +1835,17 @@ mod tests {
             ..Limits::NONE
         };
         assert_eq!(spent_axis(&cost), Some("cost"));
+        // With several spent, the first of turns, tokens, cost is named.
+        let tokens = Limits {
+            max_tokens: Some(0),
+            ..cost
+        };
+        assert_eq!(spent_axis(&tokens), Some("tokens"));
+        let all = Limits {
+            max_turns: Some(0),
+            ..tokens
+        };
+        assert_eq!(spent_axis(&all), Some("turns"));
     }
 
     #[tokio::test]
@@ -2250,7 +2291,9 @@ mod tests {
             &session,
         )
         .unwrap();
-        let (child, rx) = Child::spawn(cmd, None).await.unwrap();
+        let (child, _events) = Child::spawn(cmd, None).await.unwrap();
+        // A channel that stays open and silent: only the end of the run can tell the pump to return.
+        let (_silent, rx) = mpsc::unbounded_channel();
         let child = Arc::new(child);
         let run = Arc::new(Run {
             live: Mutex::new(Live {

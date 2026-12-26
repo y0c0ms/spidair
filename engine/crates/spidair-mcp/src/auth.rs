@@ -342,29 +342,20 @@ mod tests {
         assert_eq!(store.expires_at().expect("reads"), None);
     }
 
-    /// One read of the token file while writers replace it; a miss waits a millisecond.
-    fn read_or_wait(store: &TokenStore) -> Option<StoredCredentials> {
-        let got = store.read().ok().flatten();
-        if got.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        got
-    }
-
     #[test]
     fn concurrent_token_writes_all_land() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path(), "srv").unwrap();
         let creds: StoredCredentials =
             serde_json::from_value(serde_json::json!({"client_id": "c", "token_response": null})).unwrap();
+        // There is a file from the start and a write replaces it whole, so every read finds a token file.
+        store.write(&creds).expect("the first write");
         let write = |_: usize, _: usize| {
             store.write(&creds).expect("a concurrent write");
         };
         let read = || {
-            let back = (0..1000)
-                .find_map(|_| read_or_wait(&store))
-                .expect("the token file never read back");
-            assert_eq!(back.client_id, "c", "a whole token file");
+            let back = store.read().expect("a whole token file").expect("never absent");
+            assert_eq!(back.client_id, "c");
         };
         std::thread::scope(|s| {
             let write = &write;

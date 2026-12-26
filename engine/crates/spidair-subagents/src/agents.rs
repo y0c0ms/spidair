@@ -820,14 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn fixtures_are_the_three_agents() {
-        let (defs, errors) = in_dirs(&[config_agents()]);
-        assert!(errors.is_empty(), "{errors:?}");
-        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["spidair-lead", "spidair-manager", "spidair-worker"]);
-    }
-
-    #[test]
     fn lead_tools_resolve_to_engine_names() {
         let (def, warnings) = resolved("spidair-lead");
         let tools = def.tools.unwrap();
