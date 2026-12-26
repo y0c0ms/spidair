@@ -58,6 +58,11 @@ fn read_only_commands() {
         "git show HEAD@{1}",
         "git log -C --stat",
         "file -b a",
+        // An operator in quotes is text.
+        "grep 'a|b;c' x",
+        "grep -rn 'x -> y' src | head",
+        "ls # it's here",
+        "echo $'a\\tb'",
     ] {
         assert!(is_read_only(cmd), "should be read-only: {cmd}");
     }
@@ -100,6 +105,12 @@ fn commands_that_write_by_a_less_known_spelling() {
         "find v -name victim -{print,delete}",
         "find v $'-delete'",
         "find v ${X:--delete}",
+        "echo a\\ #; rm x",
+        "ls | cat\necho\nrm x",
+        "(rm x)",
+        "ls; { rm x; }",
+        "f() { rm x; }; f",
+        "find v $_",
     ] {
         assert!(!is_read_only(cmd), "should be mutating: {cmd}");
     }

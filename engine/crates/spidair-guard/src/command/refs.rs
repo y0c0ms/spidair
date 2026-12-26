@@ -91,11 +91,18 @@ impl Found<'_> {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(line) = split::parse(src) else {
-            return self.tokens(src, cur);
-        };
+        match split::parse(src) {
+            Ok(line) => self.stages(&line, cur, depth),
+            Err(_) => self.tokens(src, cur),
+        }
+    }
+
+    fn stages(&mut self, line: &split::Line, cur: &Path, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
         let mut cur = cur.to_path_buf();
-        for stage in line.pipelines.iter().flatten() {
+        for stage in line.stages() {
             if let Some(cmd) = Cmd::of(&stage.words) {
                 self.command_dirs(&cmd, &mut cur);
             }
@@ -103,7 +110,7 @@ impl Found<'_> {
                 self.word(word, &cur, depth);
             }
             for sub in &stage.subs {
-                self.line(sub, &cur, depth + 1);
+                self.stages(sub, &cur, depth + 1);
             }
         }
     }

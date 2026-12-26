@@ -20,6 +20,7 @@ spidair-agent = { path = "crates/spidair-agent" }
 spidair-tools = { path = "crates/spidair-tools" }
 spidair-anim = { path = "crates/spidair-anim" }
 spidair-text = { path = "crates/spidair-text" }
+spidair-bash = { path = "crates/spidair-bash" }
 spidair-subagents = { path = "crates/spidair-subagents" }
 spidair-rpc = { path = "crates/spidair-rpc" }
 spidair-search = { path = "crates/spidair-search" }
@@ -97,7 +98,7 @@ tokio-tungstenite = { version = "0.28.0", default-features = false }
 mermaid-text = "=0.58.0"
 unicode-segmentation = "1.13.3"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-# Code block highlighting (spidair-tui): tree-sitter runtime and the fixed grammar set (all MIT). Queries are the
+# Code block highlighting (spidair-tui), and the reader of bash commands (spidair-bash: tree-sitter and its bash grammar): tree-sitter runtime and the fixed grammar set (all MIT). Queries are the
 # grammars' own highlights.scm; no regex engine, no bincode.
 tree-sitter = "0.26.13"
 tree-sitter-rust = "0.24.2"

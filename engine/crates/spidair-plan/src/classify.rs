@@ -1,6 +1,8 @@
 //! Conservative bash classifier for plan mode: a command is read-only only when every simple command in it is on the
 //! read-only list with read-only arguments. Anything unknown is mutating.
 
+use spidair_bash::{Kind, Piece, Redirect, Script, Stage, SubstitutionKind, Target, Word};
+
 /// Whether a bash command may change files or state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -30,8 +32,8 @@ const KNOWN_MUTATING: &[&str] = &[
 /// text, so that none is such an option only once bash has made it.
 const HAVE_WRITING_OPTIONS: &[&str] = &["find", "sort", "uniq", "git", "curl", "rg", "date", "file"];
 
-/// Stands in a [`Scan`]'s piece for text that bash makes at run time: a variable, a substitution, a brace list, or a file
-/// pattern at the start of a word (a file may be named `-delete`).
+/// Stands in a word for text that bash makes at run time: a variable, a substitution, a brace list, or a file pattern at the
+/// start of a word (a file may be named `-delete`).
 const RUNTIME: char = '\u{E000}';
 
 /// Variables that hold a folder, whatever the command did before: they are kept as they are written.
@@ -81,11 +83,9 @@ const GIT_BRANCH_WRITE: &[&str] = &[
     "--edit-description",
 ];
 
-/// Classifies a bash command line. Splits on `;`, `&`, `|`, `(`, `)` and newlines outside quotes, checks each piece and
-/// each `$(..)`, `<(..)` or backtick substitution as a command of its own. Any `>` outside quotes is a write, except
-/// the descriptor duplications and `/dev/null` targets that [`harmless_redirect`] accepts. A comment is skipped as bash skips
-/// it. What the scan does not model (`$'..'`, a here-document, `${..}` with an operator, an assignment) is refused: read
-/// otherwise than bash reads it, it would hide the command behind it.
+/// Classifies a bash command line, read by `spidair-bash`: each simple command in it, also in groups and substitutions. A
+/// redirection to a file is a write, `/dev/null` aside. What the reader is not sure about, a loop, a condition, a function, an
+/// assignment and `${..}` with an operator are refused.
 ///
 /// ```
 /// use spidair_plan::{Verdict, classify_bash};
@@ -93,303 +93,103 @@ const GIT_BRANCH_WRITE: &[&str] = &[
 /// assert!(matches!(classify_bash("ls; rm x"), Verdict::Mutating(_)));
 /// ```
 pub fn classify_bash(command: &str) -> Verdict {
-    let scan = scan(command);
-    if let Some(what) = scan.unmodelled {
-        return Verdict::Mutating(format!("{what} cannot be checked: write the command without it"));
-    }
-    if scan.redirect {
-        return Verdict::Mutating("output redirection (>) writes a file".into());
-    }
-    for nested in &scan.nested {
-        if let Verdict::Mutating(reason) = classify_bash(nested) {
-            return Verdict::Mutating(format!("command substitution: {reason}"));
-        }
-    }
-    for piece in &scan.pieces {
-        if let Verdict::Mutating(reason) = classify_piece(piece) {
-            return Verdict::Mutating(reason);
-        }
-    }
-    Verdict::ReadOnly
-}
-
-/// What [`scan`] found: simple-command pieces, substitution bodies, and whether a `>` appeared.
-#[derive(Debug, Default)]
-struct Scan {
-    pieces: Vec<String>,
-    nested: Vec<String>,
-    redirect: bool,
-    /// A construct the scan does not read as bash does.
-    unmodelled: Option<&'static str>,
-}
-
-/// What a `$` at the cursor is, and the index after it.
-enum Dollar {
-    /// Text: a lone `$`, or a variable of [`FOLDER_VARS`].
-    Text(usize),
-    /// A value known at run time only.
-    Runtime(usize),
-    /// Not modelled.
-    Refused(&'static str),
-}
-
-/// Reads the `$` at `at` (not one of `$(`, which the scan takes itself).
-fn dollar(chars: &[char], at: usize, in_double: bool) -> Dollar {
-    let name_end = |from: usize| {
-        let len = chars[from..]
-            .iter()
-            .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
-            .count();
-        from + len
-    };
-    let variable = |from: usize, end: usize| {
-        let name: String = chars[from..end].iter().collect();
-        if FOLDER_VARS.contains(&name.as_str()) {
-            Dollar::Text(end)
-        } else {
-            Dollar::Runtime(end)
-        }
-    };
-    match chars.get(at + 1) {
-        Some('\'' | '"') if !in_double => Dollar::Refused("$'..' quoting"),
-        Some('[') => Dollar::Refused("$[..] arithmetic"),
-        Some('{') => {
-            // The closing brace is left to the scan, as text of the same word.
-            let end = name_end(at + 2);
-            if chars.get(end) == Some(&'}') {
-                variable(at + 2, end)
-            } else {
-                Dollar::Refused("${..} with an operator")
-            }
-        }
-        Some(c) if c.is_ascii_digit() || "?$!#@*-".contains(*c) => Dollar::Runtime(at + 2),
-        Some(c) if c.is_ascii_alphabetic() || *c == '_' => variable(at + 1, name_end(at + 1)),
-        _ => Dollar::Text(at + 1),
+    match spidair_bash::parse(command) {
+        Ok(script) => match classify_script(&script) {
+            Ok(()) => Verdict::ReadOnly,
+            Err(reason) => Verdict::Mutating(reason),
+        },
+        Err(unread) => Verdict::Mutating(format!(
+            "it holds {unread}, so it cannot be checked: write it in a simpler way"
+        )),
     }
 }
 
-/// `{}` and `@{1}` are text; any other brace may be a list, which bash turns into words.
-fn is_literal_brace(chars: &[char], at: usize) -> bool {
-    let word = |c: &&char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let end = at + 1 + chars[at + 1..].iter().take_while(word).count();
-    chars.get(end) == Some(&'}')
+/// `Err`: why the script is not read-only.
+fn classify_script(script: &Script) -> Result<(), String> {
+    let mut stages = script.pipelines.iter().flat_map(|pipeline| &pipeline.stages);
+    stages.try_for_each(classify_stage)
 }
 
-/// Splits a command line into simple-command pieces (quotes kept for `shlex`) and substitution bodies.
-fn scan(cmd: &str) -> Scan {
-    let mut scanner = Scanner {
-        chars: cmd.chars().collect(),
-        at: 0,
-        in_double: false,
-        word_start: true,
-        cur: String::new(),
-        out: Scan::default(),
-    };
-    while scanner.at < scanner.chars.len() && scanner.out.unmodelled.is_none() {
-        scanner.step();
+fn classify_stage(stage: &Stage) -> Result<(), String> {
+    match stage.kind {
+        // The commands of a group stand in the script by themselves.
+        Kind::Command | Kind::Compound("(" | "{") => {}
+        // `ls() { rm x; }; ls` runs the function.
+        Kind::Compound("function") => return Err("a function can change what a command runs".into()),
+        Kind::Compound(name) => return Err(format!("`{name}` is not on the read-only list")),
+        Kind::Test => return Err("`[[` is not on the read-only list".into()),
+        Kind::Arithmetic => return Err("`((` can set a variable".into()),
     }
-    scanner.end_piece();
-    scanner.out
-}
-
-/// The scan behind [`scan`].
-struct Scanner {
-    chars: Vec<char>,
-    at: usize,
-    in_double: bool,
-    /// The next character starts a word (bash then reads a `#` as a comment).
-    word_start: bool,
-    /// The piece so far.
-    cur: String,
-    out: Scan,
-}
-
-impl Scanner {
-    fn next(&self) -> Option<char> {
-        self.chars.get(self.at + 1).copied()
+    if !stage.redirects.iter().all(is_harmless) {
+        return Err("output redirection (>) writes a file".into());
     }
-
-    fn end_piece(&mut self) {
-        self.out.pieces.push(std::mem::take(&mut self.cur));
+    for substitution in stage.substitutions() {
+        if substitution.kind == SubstitutionKind::Output {
+            return Err("output redirection (>) writes a file".into());
+        }
+        classify_script(&substitution.script).map_err(|reason| format!("command substitution: {reason}"))?;
     }
-
-    /// Takes `text` into the piece and goes on at `end`.
-    fn take(&mut self, text: char, end: usize) {
-        self.cur.push(text);
-        self.at = end;
-    }
-
-    /// Reads what is at the cursor.
-    fn step(&mut self) {
-        let c = self.chars[self.at];
-        let starts_word = std::mem::replace(&mut self.word_start, false);
-        // Quotes, escapes and what bash makes of a `$` come first: they mean the same in double quotes.
-        if self.escape(c, starts_word) || self.substitution(c) || self.variable(c) {
-            return;
-        }
-        if self.in_double {
-            // A `>` inside double quotes is text, as `;` and `|` are: `rg "->" src` writes nothing.
-            self.in_double = c != '"';
-            return self.take(c, self.at + 1);
-        }
-        match c {
-            '\'' => self.single_quoted(),
-            '#' if starts_word => {
-                let comment = self.chars[self.at..].iter().take_while(|c| **c != '\n');
-                self.at += comment.count();
-                self.word_start = true;
-            }
-            '<' if self.next() == Some('<') => self.here_string(),
-            '>' => self.redirect(),
-            ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => {
-                self.word_start = true;
-                self.end_piece();
-                self.at += 1;
-            }
-            '{' if !is_literal_brace(&self.chars, self.at) => self.take(RUNTIME, self.at + 1),
-            _ => {
-                if starts_word && matches!(c, '*' | '?' | '[') {
-                    self.cur.push(RUNTIME);
-                }
-                self.in_double = c == '"';
-                self.word_start = matches!(c, ' ' | '\t');
-                self.take(c, self.at + 1);
-            }
-        }
-    }
-
-    /// A backslash and the character it keeps from bash. At a line's end it joins the lines: the word goes on.
-    fn escape(&mut self, c: char, starts_word: bool) -> bool {
-        if c != '\\' {
-            return false;
-        }
-        match self.next() {
-            Some('\n') => self.word_start = starts_word,
-            next => self.cur.extend([Some(c), next].into_iter().flatten()),
-        }
-        self.at += 2;
-        true
-    }
-
-    /// `$(..)`, `<(..)`, `>(..)` and backticks. `$(` is a substitution inside double quotes too; `<(` and `>(` are text there.
-    fn substitution(&mut self, c: char) -> bool {
-        let opens = self.next() == Some('(') && (c == '$' || (!self.in_double && matches!(c, '<' | '>')));
-        let (inner, end) = match c {
-            '`' => backtick_body(&self.chars, self.at + 1),
-            _ if opens => paren_body(&self.chars, self.at + 2),
-            _ => return false,
-        };
-        self.out.redirect |= c == '>';
-        self.out.nested.push(inner);
-        // A process substitution is a path (`/dev/fd/63`), whatever the command in it prints.
-        self.take(if matches!(c, '<' | '>') { '_' } else { RUNTIME }, end);
-        true
-    }
-
-    fn variable(&mut self, c: char) -> bool {
-        if c != '$' {
-            return false;
-        }
-        match dollar(&self.chars, self.at, self.in_double) {
-            Dollar::Text(end) => {
-                self.cur.extend(&self.chars[self.at..end]);
-                self.at = end;
-            }
-            Dollar::Runtime(end) => self.take(RUNTIME, end),
-            Dollar::Refused(what) => self.out.unmodelled = Some(what),
-        }
-        true
-    }
-
-    /// To the closing quote, or to the end: `shlex` then refuses the piece.
-    fn single_quoted(&mut self) {
-        let body = self.chars[self.at + 1..].iter().take_while(|c| **c != '\'').count();
-        let end = (self.at + body + 2).min(self.chars.len());
-        self.cur.extend(&self.chars[self.at..end]);
-        self.at = end;
-    }
-
-    /// `<<<` is text for the command; the body of a `<<` is not read here.
-    fn here_string(&mut self) {
-        if self.chars.get(self.at + 2) == Some(&'<') {
-            self.cur.push_str("<<<");
-            self.at += 3;
-        } else {
-            self.out.unmodelled = Some("a here-document");
-        }
-    }
-
-    fn redirect(&mut self) {
-        if let Some(end) = harmless_redirect(&self.chars, self.at) {
-            self.at = end;
-        } else {
-            self.out.redirect = true;
-            self.take('>', self.at + 1);
-        }
-    }
-}
-
-/// The index after a `>` at `at` when the redirection only duplicates a file descriptor (`>&2`, `2>&1`) or discards
-/// its output to `/dev/null` (`>/dev/null`, `2>/dev/null`). `None` for any other target, `>>` included.
-fn harmless_redirect(chars: &[char], at: usize) -> Option<usize> {
-    let mut j = at + 1;
-    let target_end = if chars.get(j) == Some(&'&') {
-        j += 1;
-        let digits = chars[j..].iter().take_while(|c| c.is_ascii_digit()).count();
-        (digits > 0).then_some(j + digits)?
-    } else {
-        while matches!(chars.get(j), Some(' ' | '\t')) {
-            j += 1;
-        }
-        let dev_null: Vec<char> = "/dev/null".chars().collect();
-        (chars.get(j..j + dev_null.len()) == Some(dev_null.as_slice())).then_some(j + dev_null.len())?
-    };
-    let ends_word = chars
-        .get(target_end)
-        .is_none_or(|c| c.is_whitespace() || ";&|()<>".contains(*c));
-    ends_word.then_some(target_end)
-}
-
-/// The text from `start`, which is inside a `(`, to the matching `)`, and the index after that. Unclosed: to the end.
-fn paren_body(chars: &[char], start: usize) -> (String, usize) {
-    let mut depth = 1usize;
-    for (j, &ch) in chars.iter().enumerate().skip(start) {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 {
-            return (chars[start..j].iter().collect(), j + 1);
-        }
-    }
-    (chars[start..].iter().collect(), chars.len())
-}
-
-/// The text of a backtick substitution starting after the opening backtick at `start`, and the index after the closing
-/// one. Unclosed: to the end.
-fn backtick_body(chars: &[char], start: usize) -> (String, usize) {
-    for (j, &ch) in chars.iter().enumerate().skip(start) {
-        if ch == '`' {
-            return (chars[start..j].iter().collect(), j + 1);
-        }
-    }
-    (chars[start..].iter().collect(), chars.len())
-}
-
-/// Classifies one simple command (no operators left in it).
-fn classify_piece(piece: &str) -> Verdict {
-    let Some(words) = shlex::split(piece) else {
-        return Verdict::Mutating("unbalanced quotes: cannot check the command".into());
-    };
-    match words.first() {
-        None => Verdict::ReadOnly,
+    let argv = stage.words.iter().map(text).collect::<Result<Vec<String>, String>>()?;
+    match argv.first() {
+        None => Ok(()),
         // It changes what the commands after it do (`PATH=.; ls`, `GIT_EXTERNAL_DIFF=x git diff`).
         Some(word) if is_assignment(word) => {
-            Verdict::Mutating("an assignment can change what a command runs: write the value where it is used".into())
+            Err("an assignment can change what a command runs: write the value where it is used".into())
         }
-        Some(_) => classify_argv(&words),
+        Some(_) => match classify_argv(&argv) {
+            Verdict::ReadOnly => Ok(()),
+            Verdict::Mutating(reason) => Err(reason),
+        },
     }
+}
+
+/// Whether a redirection writes nothing: it reads, joins two descriptors (`2>&1`), or throws the output away.
+fn is_harmless(redirect: &Redirect) -> bool {
+    let word = match &redirect.target {
+        Target::Text(_) | Target::Heredoc { .. } => return true,
+        Target::Closed => return false,
+        Target::Word(word) => word,
+    };
+    let [Piece::Text { text, quoted: false }] = &word.pieces[..] else {
+        // Of what is made at run time only an input is harmless.
+        return redirect.operator == "<";
+    };
+    match redirect.operator.as_str() {
+        "<" => true,
+        ">&" | "<&" => !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()),
+        ">" => text == "/dev/null",
+        _ => false,
+    }
+}
+
+/// A word as the command gets it, with [`RUNTIME`] for what bash makes of it at run time.
+fn text(word: &Word) -> Result<String, String> {
+    let mut out = String::new();
+    for (at, piece) in word.pieces.iter().enumerate() {
+        match piece {
+            Piece::Text { text, quoted } => {
+                if at == 0 && !quoted && text.starts_with(['*', '?', '[']) {
+                    out.push(RUNTIME);
+                }
+                out.push_str(text);
+            }
+            Piece::Variable { name, source, .. } if FOLDER_VARS.contains(&name.as_str()) => out.push_str(source),
+            // The name of a pipe, whatever is written to it.
+            Piece::Substitution(substitution) if substitution.kind == SubstitutionKind::Input => out.push('_'),
+            Piece::Variable { .. } | Piece::Array(_) | Piece::Substitution(_) => out.push(RUNTIME),
+            // `${x:=y}` sets a variable, and `${x@P}` runs what the variable holds.
+            Piece::Expansion { .. } => {
+                return Err("${..} with an operator cannot be checked: write the command without it".into());
+            }
+            Piece::Arithmetic { .. } => {
+                return Err("$((..)) arithmetic cannot be checked: write the number".into());
+            }
+        }
+    }
+    if word.has_brace_list() {
+        out.push(RUNTIME);
+    }
+    Ok(out)
 }
 
 /// `NAME=value` (a shell assignment before the command).
@@ -489,7 +289,8 @@ fn classify_git(args: &[String]) -> Verdict {
     };
     let opts: Vec<&str> = rest.map(String::as_str).collect();
     let read_only = match sub {
-        s if GIT_READ_ONLY.contains(&s) => !opts.iter().any(|a| a.starts_with("--output")),
+        // `--ext-diff` runs the program that the repository's own config names.
+        s if GIT_READ_ONLY.contains(&s) => !opts.iter().any(|a| is_long(a, "--output") || is_long(a, "--ext-diff")),
         "branch" => branch_is_listing(&opts),
         _ => false,
     };

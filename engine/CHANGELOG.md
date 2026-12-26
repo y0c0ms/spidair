@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- guard: one real bash parser reads commands for the command guard, plan mode, leads and managers, and approvals. A command it cannot read is asked about instead of refused; a `|` or `>` in quotes no longer counts as one; `bash <(curl ..)`, programs in here-documents, `subprocess.run([..])`, `pkill -u`, `cat .env*` and `env | grep .` are seen now; `chmod 600 <key>` and `git rm --cached .env` pass (engine/bash-parser).
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - resume: a session whose header has spaces after the colons (written by another tool) is listed again by `/resume` and sesync (engine/rescue-resume-header)

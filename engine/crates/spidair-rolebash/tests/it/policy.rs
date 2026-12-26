@@ -260,6 +260,7 @@ fn git_branch_deleting_renaming_or_forcing_main_or_master_is_refused() {
 fn git_output_writes_only_to_tmp_or_dev_null() {
     refused("git diff --output=/home/x/out.patch", "git");
     refused("git diff --output /home/x/out.patch", "git");
+    refused("git diff --outp=/home/x/out.patch", "git");
     allowed("git diff --output=/tmp/out.patch");
     allowed("git diff --output /dev/null");
 }
@@ -437,4 +438,61 @@ fn refusal_text_names_the_role_and_the_rule_and_tells_the_lead_to_delegate_edits
     );
     assert!(text.contains("delegate file edits to a worker"));
     assert!(text.contains("redirect"));
+}
+
+/// Finding 3 of the code read: each of these created or deleted its target when bash ran it.
+#[test]
+fn an_allowed_program_runs_no_other_one() {
+    refused("git rebase --exec 'touch P' HEAD~1", "git");
+    refused("git rebase --exe='touch P' HEAD~1", "git");
+    refused("git rebase -x 'touch P' HEAD~1", "git");
+    refused("git rebase -i HEAD~1", "git");
+    refused("git fetch --upload-pack='touch P;git-upload-pack' ../r HEAD", "git");
+    refused("git fetch --upl='touch P;git-upload-pack' ../r HEAD", "git");
+    refused("git push --exe='touch P;git-receive-pack' ../r feat", "push-option");
+    refused(
+        "git -c trailer.x.cmd='touch P' commit --allow-empty -m m --trailer x=y",
+        "git-config",
+    );
+    refused(
+        "git -c protocol.ext.allow=always fetch 'ext::sh -c touch% P'",
+        "git-config",
+    );
+    refused("git fetch 'ext::sh -c touch% P'", "git");
+    refused("echo -delete; find victim $_", "expansion");
+    refused("echo '$(touch P)'; echo \"${_@P}\"", "expansion");
+    refused("cargo clippy --fix --allow-dirty", "cargo");
+    refused("node --test --test-reporter=/tmp/x.mjs", "node-test");
+    refused("node --test --test-reporter ./x.mjs", "node-test");
+    allowed("git rebase origin/main");
+    allowed("git commit -m 'fix: a::b --exec'");
+    allowed("git fetch --prune origin");
+    allowed("node --test --test-reporter=spec a.test.ts");
+    allowed("node --test --test-reporter tap a.test.ts");
+    refused("find victim ${_}", "expansion");
+    refused("echo ${x:=y}", "expansion");
+    refused("echo ${!x}", "expansion");
+    refused("echo ${x:-${_}}", "expansion");
+    allowed("git -c user.email=\"${EMAIL:-w@x.example}\" commit -m a");
+    allowed("ls $HOME/src \"$PWD\" $TMPDIR/x");
+    allowed("cargo test; echo \"rc=$? ${PIPESTATUS[0]}\"");
+}
+
+/// The line is read by the same parser as the command guard's.
+#[test]
+fn the_line_is_read_as_bash_reads_it() {
+    refused("echo \\ #; rm x", "syntax");
+    refused("echo $'a\\'b'; rm x #'", "program");
+    refused("ls | cat\necho\nrm x 2>/dev/null | cat", "program");
+    refused("for f in a; do rm $f; done", "program");
+    refused("if true; then ls; fi", "program");
+    refused("f() { ls; }", "brace");
+    refused("[[ -f x ]]", "program");
+    refused("((x=1))", "subshell");
+    refused("ls <(rm x)", "substitution");
+    refused("ls $((1+1))", "substitution");
+    refused("a=(b c)", "assignment");
+    allowed("echo $'it\\'s'");
+    allowed("grep 'a|b;c' x");
+    allowed("ls 2>&-");
 }

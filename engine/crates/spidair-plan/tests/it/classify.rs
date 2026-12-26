@@ -90,6 +90,13 @@ const READ_ONLY: &[&str] = &[
     "sort <(ls)",
     "curl --cookie a=b https://example.com",
     "",
+    // Read by a real parser since engine/bash-parser.
+    "grep 'a|b;c' notes.txt",
+    "echo $'it\\'s'",
+    "cat <<'E'\nit's\nE\nls",
+    "(cd src && ls) | wc -l",
+    "{ ls; pwd; }",
+    "ls 2>/dev/null | head\npwd",
 ];
 
 /// Commands that may change files or run code.
@@ -219,6 +226,23 @@ const MUTATING: &[&str] = &[
     "rg --hostname-bin=./h a",
     "git branch --unset-up",
     "date --se='2020-01-01'",
+    "git diff --ext-diff",
+    "git log --ext",
+    // Not surely read, or a form that can hide a command.
+    "echo a\\ #; rm x",
+    "coproc ls",
+    "ls() { rm x; }; ls",
+    "if true; then rm x; fi",
+    "[[ -n $(rm x) ]]",
+    "((x=1))",
+    "cat <<E\n$(rm x)\nE",
+    "(ls; rm x)",
+    "{ ls; rm x; }",
+    "ls | cat\necho\nrm x 2>/dev/null | cat",
+    "a=(b)",
+    "echo $((x=1))",
+    "ls 3<>x",
+    "ls >$HOME/x",
 ];
 
 #[test]

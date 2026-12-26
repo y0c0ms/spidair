@@ -17,6 +17,7 @@
 //! redactor (`spidair_guard::Redactor`, `LearnedSecrets`) is the backstop for what a command shows the model; egress
 //! is covered only for the listed upload commands.
 
+use super::fs::glob_matches;
 use super::split;
 use super::split::Stage;
 use super::{Check, Cmd, Context, expand_home, is_assign, long, normalize, short, when};
@@ -34,6 +35,8 @@ const COUNTERS: [&str; 4] = ["wc", "sha256sum", "md5sum", "true"];
 const PRINTERS: [&str; 3] = ["echo", "printf", "print"];
 /// Options whose value is a message, not a path: `git commit -m "..."`.
 const MESSAGES: [&str; 3] = ["-m", "--message", "--body"];
+/// Commands that take a message with one of them.
+const MESSENGERS: [&str; 6] = ["git", "gh", "glab", "hg", "svn", "jj"];
 const SECRET_WORDS: [&str; 7] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"];
 /// Under the home directory; a trailing `/` means everything inside.
 const HOME_SECRETS: &str = ".ssh/ .aws/ .config/gcloud/ .kube/config .docker/config.json .config/gh/hosts.yml \
@@ -87,9 +90,6 @@ const SEARCH_VALUES: [&str; 23] = [
     "max-filesize",
     "sort",
 ];
-/// Words of a command line that hold other commands: what comes out of them may be read further on.
-const COMPOUND: [&str; 6] = ["{", "}", "do", "then", "esac", "exec"];
-
 /// The files the secret rules evaluated and found to be secret (see [`super::check_noting`]).
 pub(super) type Seen = RefCell<Vec<PathBuf>>;
 
@@ -107,9 +107,35 @@ fn secret_file(word: &str, cwd: &Path, home: &Path) -> Option<PathBuf> {
         let env = dotenv && !TEMPLATES.contains(&name.as_str());
         let proc = abs.starts_with("/proc") && name == "environ";
         let listed = BASENAMES.split(' ').any(|b| b == name) || HOME_SECRETS.split_whitespace().any(home_hit);
+        let listed = listed || may_be_secret(&name);
         (!raw.is_empty() && (listed || key || env || proc)).then_some(abs)
     };
     one(word).or_else(|| word.split_once('=').and_then(|(_, v)| one(v)))
+}
+
+/// Whether the glob `name` names a secret file for sure when one is there: `.env*`, `.en?`, `id_*`. A wider one (`*`) is not
+/// judged: the shell leaves out the names with a dot in front.
+fn may_be_secret(name: &str) -> bool {
+    let glob: Vec<char> = name.chars().collect();
+    let names = [".env", ".env.local", ".npmrc", ".pypirc", ".netrc"];
+    let hits = |names: &[&str]| {
+        names
+            .iter()
+            .any(|secret| glob_matches(&glob, &secret.chars().collect::<Vec<_>>()))
+    };
+    // `.g*` is not written with a secret in mind.
+    let written = name.find(['*', '?', '[']).is_some_and(|at| at > 2);
+    written && (hits(&names) || (name.starts_with("id_") && hits(&KEY_PREFIXES)))
+}
+
+/// `chmod` and `chown` show nothing, unless they let others read the file.
+fn only_changes_who_reads(cmd: &Cmd<'_>) -> bool {
+    let mode = cmd.args.iter().find(|a| !a.starts_with('-')).map_or("", String::as_str);
+    let private = mode.len() >= 3 && mode.ends_with("00") && mode.chars().all(|c| c.is_ascii_digit());
+    let takes = ["go-", "og-", "g-", "o-", "u+", "u-", "u="]
+        .iter()
+        .any(|who| mode.starts_with(who));
+    cmd.head == "chmod" && (private || (takes && !mode.contains(',')))
 }
 
 /// [`secret_file`] as a check: true for a secret path, which is noted in `seen` even when the call is then blocked, so the
@@ -132,28 +158,73 @@ pub(super) fn tool_path(path: &str, cx: &Context, reads: bool, seen: &Seen) -> C
     when(hit || secret_hit(path, &cx.cwd, &cx.home, seen), "secret.file")
 }
 
-/// Simple `NAME=value` assignments of one command line, so `F=~/x/cloudflare.env; cat $F` is caught.
-pub(super) type Vars = BTreeMap<String, String>;
+/// The variables whose value at their use is known for certain (see [`super::fs::certain`]).
+pub(super) type Known = BTreeMap<String, String>;
+/// The values each variable may have where a command stands, so `F=~/x/cloudflare.env; cat $F` is caught.
+pub(super) type Vars = BTreeMap<String, Vec<String>>;
+/// Values followed for one variable, and words one word may stand for, at most.
+const MAX_VALUES: usize = 16;
 
-/// The simple assignments of a command line: `F=~/x/a.env` makes `$F` and `${F}` stand for that value. A later
-/// assignment wins, and a value that holds a substitution stays as it was written (it is only known at run time).
-pub(super) fn assignments(line: &split::Line) -> Vars {
-    let mut vars = Vars::new();
-    for stage in line.pipelines.iter().flatten() {
-        for word in &stage.words {
-            if let Some((name, value)) = word.split_once('=')
-                && is_assign(word)
-                && value.len() <= 4096
-            {
-                vars.insert(name.to_owned(), value.to_owned());
-            }
+/// Notes the simple assignments of a pipeline: `F=~/x/a.env` makes `$F` and `${F}` stand for that value. `surely`: it runs for
+/// certain, so the value before is gone. A value that holds a substitution stays as it was written.
+pub(super) fn assign(pipe: &[Stage], surely: bool, vars: &mut Vars) {
+    for word in pipe.iter().flat_map(|stage| &stage.words) {
+        let Some((name, value)) = word
+            .split_once('=')
+            .filter(|(_, value)| is_assign(word) && value.len() <= 4096)
+        else {
+            continue;
+        };
+        let values = vars.entry(name.to_owned()).or_default();
+        if surely {
+            values.clear();
+        }
+        if values.len() < MAX_VALUES && values.iter().all(|v| v != value) {
+            values.push(value.to_owned());
         }
     }
-    vars
+}
+
+/// Notes what the loops, conditions and functions of a line set: a command in front of the assignment has it the next time.
+pub(super) fn assign_in_loops(line: &split::Line, vars: &mut Vars) {
+    for (pipe, place) in line.pipelines.iter().zip(&line.places) {
+        if place.again {
+            assign(pipe, false, vars);
+        }
+    }
+}
+
+/// The words `word` may be, with each value its variables may have.
+fn expand_all(word: &str, vars: &Vars) -> Vec<String> {
+    let mut known = vec![Known::new()];
+    for (name, values) in vars
+        .iter()
+        .filter(|(name, _)| word.contains('$') && word.contains(name.as_str()))
+    {
+        let with = |value: &String| {
+            let mut all = known.clone();
+            for one in &mut all {
+                one.insert(name.clone(), value.clone());
+            }
+            all
+        };
+        if known.len() * values.len() <= MAX_VALUES {
+            known = values.iter().flat_map(with).collect();
+        }
+    }
+    known.iter().map(|known| expand(word, known)).collect()
+}
+
+/// The files that a program opens (see [`super::code`]).
+pub(super) fn opened(files: &[String], cwd: &Path, home: &Path, seen: &Seen) -> Check {
+    when(
+        files.iter().any(|file| secret_hit(file, cwd, home, seen)),
+        "secret.file",
+    )
 }
 
 /// `$NAME` and `${NAME}` replaced by the value of a simple assignment on the same command line.
-pub(super) fn expand(word: &str, vars: &Vars) -> String {
+pub(super) fn expand(word: &str, vars: &Known) -> String {
     if vars.is_empty() || !word.contains('$') {
         return word.to_owned();
     }
@@ -203,11 +274,8 @@ fn only_reads(cmd: &Cmd<'_>) -> bool {
 pub(super) fn names_are_shown(pipe: &[Stage], line: &split::Line) -> bool {
     let holds = line.places.iter().any(|place| !place.groups.is_empty())
         || line
-            .pipelines
-            .iter()
-            .flatten()
-            .flat_map(|stage| &stage.words)
-            .any(|word| COMPOUND.contains(&word.as_str()));
+            .stages()
+            .any(|stage| stage.compound || stage.words.iter().any(|word| word == "exec"));
     let shown = |stage: &Stage| stage.outputs.iter().all(|out| out == "/dev/null");
     let lists = |stage: &Stage| {
         // `sort -o` writes the names to a file, and `sort --files0-from=-` reads the files they name.
@@ -220,7 +288,7 @@ pub(super) fn names_are_shown(pipe: &[Stage], line: &split::Line) -> bool {
 
 /// The arguments of `cmd` that name no file it reads: a pattern, a message, a test filter, the destination a template is
 /// copied to. `shown`: see [`names_are_shown`]. `folders`: where the command runs, when known.
-pub(super) fn not_files(cmd: &Cmd<'_>, shown: bool, folders: Option<&[PathBuf]>, vars: &Vars) -> Vec<usize> {
+pub(super) fn not_files(cmd: &Cmd<'_>, shown: bool, folders: Option<&[PathBuf]>, vars: &Known) -> Vec<usize> {
     let args = cmd.args;
     let all = || args.iter().enumerate();
     match cmd.head {
@@ -229,6 +297,9 @@ pub(super) fn not_files(cmd: &Cmd<'_>, shown: bool, folders: Option<&[PathBuf]>,
             let sub = super::git::subcommand(args);
             match args.get(sub).map(String::as_str) {
                 Some("grep") => searched(args, sub + 1, "grep"),
+                // They read the name only.
+                Some("check-ignore") => all().map(|(at, _)| at).collect(),
+                Some("rm") if args.iter().any(|a| a == "--cached") => all().map(|(at, _)| at).collect(),
                 Some("commit") => all()
                     .skip(sub)
                     .take_while(|&(_, a)| a != "--")
@@ -376,7 +447,7 @@ fn jq_filter(args: &[String]) -> Option<usize> {
 
 /// The destination of `cp TEMPLATE ENV-FILE` when nothing is lost by it: the file is not there, or `cp` may not replace
 /// it. Only an environment file: a template copied to a new `~/.ssh/authorized_keys` would be a way in.
-fn template_destination(args: &[String], folders: Option<&[PathBuf]>, vars: &Vars) -> Option<usize> {
+fn template_destination(args: &[String], folders: Option<&[PathBuf]>, vars: &Known) -> Option<usize> {
     let keeps = |a: &str| a == "-n" || a == "--no-clobber";
     let operands: Vec<(usize, String)> = args
         .iter()
@@ -406,40 +477,38 @@ fn template_destination(args: &[String], folders: Option<&[PathBuf]>, vars: &Var
 /// never a word of the stage that started it (the splitter cuts it out).
 fn file_words(st: &Stage, cmd: Option<&Cmd<'_>>, skip: &[usize], vars: &Vars) -> Vec<String> {
     let head = cmd.map_or("", |c| c.head);
-    let mut out: Vec<String> = st.inputs.iter().map(|w| expand(w, vars)).collect();
-    if METADATA.contains(&head) || PRINTERS.contains(&head) {
+    let mut out: Vec<String> = st.inputs.iter().flat_map(|w| expand_all(w, vars)).collect();
+    if METADATA.contains(&head) || PRINTERS.contains(&head) || cmd.is_some_and(only_changes_who_reads) {
         return out;
     }
     let Some(cmd) = cmd else { return out };
     // The command word itself: `python -c` is checked as the command its quoted code names, and that word is a path
     // there (`.env`), not a program that runs.
     if let Some(word) = super::locate(&st.words).and_then(|found| st.words.get(found.at)) {
-        out.push(expand(word, vars));
+        out.extend(expand_all(word, vars));
     }
     let mut it = cmd.args.iter().enumerate();
     while let Some((at, word)) = it.next() {
-        // For a pager `-m` takes no value: the word after it is a file.
-        if MESSAGES.contains(&word.as_str()) && !matches!(head, "less" | "more") {
+        // For `sort`, a pager and most others `-m` takes no value: the word after it is a file.
+        if MESSAGES.contains(&word.as_str()) && MESSENGERS.contains(&head) {
             it.next();
             continue;
         }
         if !skip.contains(&at) {
-            out.push(expand(word, vars));
+            let words = expand_all(word, vars);
+            // `git show HEAD:.env` shows the file of that commit.
+            let in_commit = words.iter().filter_map(|w| w.split_once(':')).filter(|_| head == "git");
+            let in_commit: Vec<String> = in_commit.map(|(_, path)| path.to_owned()).collect();
+            out.extend(words.into_iter().chain(in_commit));
         }
     }
     out
 }
 
-/// Secret rules for one stage; `next` is the stage its output is piped into. `base`: (cwd, home); `line`: what the
+/// Secret rules for one stage. `base`: (cwd, home); `line`: what the
 /// command line brings to each of its stages (`vars`, the simple assignments; `literal`, this stage is a quoted string
 /// of interpreter code, a value there and not a command the operator wrote, see [`super::Shell::interpreter`]).
-pub(super) fn stage(
-    st: &Stage,
-    cmd: Option<&Cmd<'_>>,
-    next: Option<&Cmd<'_>>,
-    base: (&Path, &Path),
-    line: &super::Line<'_>,
-) -> Check {
+pub(super) fn stage(st: &Stage, cmd: Option<&Cmd<'_>>, base: (&Path, &Path), line: &super::Line<'_>) -> Check {
     let vars = line.vars;
     if let Some(cmd) = cmd {
         sends(st, cmd, vars, base.0, base.1, line.seen)?;
@@ -453,7 +522,7 @@ pub(super) fn stage(
     when(reads, "secret.file")?;
     // A literal in code is a value, not a command: `print('set')` and `print({'env': 1})` print a string and a dict.
     // The environment a one-liner dumps is its own (`os.environ` printed whole, see [`is_dump`]).
-    let dump = !line.literal && cmd.is_some_and(is_dump) && !st.hidden && !next.is_some_and(names_only);
+    let dump = !line.literal && cmd.is_some_and(is_dump) && !st.hidden && !line.names;
     when(dump, "secret.dump-environment")
 }
 
@@ -462,14 +531,27 @@ pub(super) fn stage(
 /// or the contents of a configuration file is not a dump.
 fn is_dump(cmd: &Cmd<'_>) -> bool {
     let a = cmd.args;
-    if super::is_interpreter(cmd.head) {
+    if super::code::language(cmd.head).is_some() {
         return a.iter().any(|code| prints_environment(code));
     }
     let flags = a.iter().all(|x| x.starts_with('-'));
     match cmd.head {
-        "printenv" | "env" => a.iter().all(|x| x.starts_with('-') || is_assign(x)),
+        "printenv" => a.iter().all(|x| x.starts_with('-')),
+        "env" => {
+            // `-u NAME`, `-C DIR`: the next word is the value.
+            let mut words = a.iter();
+            let mut runs = false;
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "-u" | "--unset" | "-C" | "--chdir" => drop(words.next()),
+                    word => runs |= !word.starts_with('-') && !is_assign(word),
+                }
+            }
+            !runs
+        }
         "set" => a.is_empty(),
-        "export" | "declare" | "typeset" => a.is_empty() || (flags && a.iter().any(|x| x == "-p" || x == "-x")),
+        "export" | "declare" | "typeset" => a.is_empty() || (flags && (short(a, 'p') || short(a, 'x'))),
+        "xargs" => super::fs::children(cmd).is_ok_and(|children| children.iter().any(is_dump)),
         _ => false,
     }
 }
@@ -537,8 +619,27 @@ fn prints_whole_environment(printed: &str) -> bool {
     })
 }
 
-/// A stage that keeps secret values out of a dump: `cut -d= -f1`, `grep -v <secret word>`, `grep <other>`, `wc`.
-fn names_only(n: &Cmd<'_>) -> bool {
+/// Names of services in names of secret variables that do not say so (`DATABASE_URL`, `SENTRY_DSN`).
+const SECRET_OWNERS: [&str; 14] = [
+    "AWS",
+    "AZURE",
+    "DATABASE",
+    "DSN",
+    "GITHUB",
+    "GITLAB",
+    "OPENAI",
+    "ANTHROPIC",
+    "STRIPE",
+    "SLACK",
+    "NPM",
+    "CLOUDFLARE",
+    "REDIS",
+    "POSTGRES",
+];
+
+/// A stage that keeps secret values out of a dump: `cut -d= -f1`, `sed 's/=.*//'`, `grep -o '^LC_[A-Z]*'`, `grep -v <secret
+/// word>`, `grep <other>`, `wc`.
+pub(super) fn names_only(n: &Cmd<'_>) -> bool {
     let a = n.args;
     let pattern = a.iter().find(|x| !x.starts_with('-'));
     let pattern = pattern.map_or(String::new(), |p| p.to_ascii_uppercase());
@@ -546,9 +647,49 @@ fn names_only(n: &Cmd<'_>) -> bool {
     let delim = a.iter().any(|x| x == "-d=") || a.windows(2).any(|w| w[0] == "-d" && w[1] == "=");
     match n.head {
         "cut" => delim && a.iter().any(|x| x == "-f1"),
-        "grep" => !pattern.is_empty() && (short(a, 'v') || long(a, "--invert-match")) == secret,
+        "sed" => a.iter().any(|x| x.starts_with("s/=.*/")),
+        "grep" if short(a, 'v') || long(a, "--invert-match") => secret,
+        "grep" if short(a, 'c') || short(a, 'q') => true,
+        // The match alone, and the pattern can match no value.
+        "grep" if short(a, 'o') && pattern.starts_with('^') && !pattern.contains(['.', '=', '\\']) => true,
+        "grep" => !secret && names_harmless(&pattern),
         h => COUNTERS.contains(&h),
     }
+}
+
+/// Whether the variables that the search `pattern` finds are harmless: it says a part of a name, and no variable of a service
+/// with secrets has it, nor a secret one that is set here.
+fn names_harmless(pattern: &str) -> bool {
+    let set: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().to_ascii_uppercase())
+        .filter(|name| SECRET_WORDS.iter().chain(&SECRET_OWNERS).any(|w| name.contains(w)))
+        .collect();
+    let harmless = |name: &str| {
+        let of_service = SECRET_OWNERS.iter().any(|w| name.contains(w) || w.contains(name));
+        !of_service && !set.iter().any(|secret| secret.contains(name))
+    };
+    // Each alternative needs a name: `HOME|.` finds everything.
+    let alternatives = pattern
+        .split('|')
+        .map(|one| literals(one).into_iter().max_by_key(String::len));
+    alternatives
+        .into_iter()
+        .all(|name| name.is_some_and(|name| name.len() > 1 && harmless(&name)))
+}
+
+/// The parts of names in a regular expression, without its classes (`[A-Z_]*`).
+fn literals(regex: &str) -> Vec<String> {
+    let mut text = String::new();
+    let mut class = false;
+    for c in regex.chars() {
+        class = (class || c == '[') && c != ']';
+        text.push(if class || !(c.is_ascii_alphanumeric() || c == '_') {
+            ' '
+        } else {
+            c
+        });
+    }
+    text.split_whitespace().map(str::to_owned).collect()
 }
 
 /// Commands that send a file's bytes over the network. Their file must be a literal path, so the path rules see what
@@ -566,8 +707,8 @@ fn sends(st: &Stage, cmd: &Cmd<'_>, vars: &Vars, cwd: &Path, home: &Path, seen: 
         }
         _ => return Ok(()),
     };
-    for file in &files {
-        let resolved = expand_home(&expand(file, vars), home);
+    for file in files.iter().flat_map(|file| expand_all(file, vars)) {
+        let resolved = expand_home(&file, home);
         when(dynamic(&resolved), "secret.unresolved-upload")?;
         when(secret_hit(&resolved, cwd, home, seen), "secret.file")?;
     }

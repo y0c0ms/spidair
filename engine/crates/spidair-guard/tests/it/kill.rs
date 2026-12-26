@@ -66,6 +66,29 @@ fn an_option_does_not_change_the_pattern_or_the_match() {
     assert!(is_self_match("killall --regexp 'kgnoise-zz9.*'"));
 }
 
+/// Finding 13 of the code read.
+#[test]
+fn a_kill_by_another_way_is_seen() {
+    let rule = |cmd: &str| blocked(cmd).map(|(rule, _)| rule);
+    for cmd in [
+        "pkill -u kgn",
+        "killall -u kgn",
+        "pkill --euid kgn",
+        "pkill --uid=kgn -9",
+        "sudo pkill -U 1000",
+    ] {
+        assert_eq!(rule(cmd), Some("kill.all-processes"), "{cmd}");
+    }
+    // The value of an option is no pattern, and each name of `killall` is one.
+    assert!(is_self_match("pkill --signal KILL -f kgnoise-zz9"));
+    assert!(is_self_match("killall -r '^kgnomatch-zz9$' 'kgnoise-zz9'"));
+    assert!(is_self_match("kill $(pgrep -f kgnoise-zz9)"));
+    assert!(is_self_match("kill -9 `pgrep -f kgnoise-zz9`"));
+    assert_eq!(rule("kill $(pgrep -f '[k]gnoise-zz9')"), None);
+    assert_eq!(rule("echo $(pgrep -f kgnoise-zz9)"), None);
+    assert_eq!(rule("pkill -u kgn '^kgnomatch-zz9$'"), None);
+}
+
 #[test]
 fn plain_kill_and_unmatched_patterns_pass() {
     assert_eq!(blocked("kill 4242"), None);

@@ -4869,6 +4869,7 @@ dependencies = [
  "serde_json",
  "shlex 1.3.0",
  "similar",
+ "spidair-bash",
  "spidair-guard",
  "spidair-tools",
  "spidair-types",
@@ -4885,6 +4886,15 @@ dependencies = [
  "serde_json",
  "spidair-types",
  "tokio",
+]
+
+[[package]]
+name = "spidair-bash"
+version = "0.2.11"
+dependencies = [
+ "proptest",
+ "tree-sitter",
+ "tree-sitter-bash",
 ]
 
 [[package]]
@@ -5021,7 +5031,7 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_json",
- "shlex 1.3.0",
+ "spidair-bash",
  "spidair-types",
  "tempfile",
  "toml",
@@ -5145,8 +5155,8 @@ name = "spidair-plan"
 version = "0.2.11"
 dependencies = [
  "serde_json",
- "shlex 1.3.0",
  "spidair-agent",
+ "spidair-bash",
  "spidair-lazy",
  "spidair-types",
  "tokio",
@@ -5190,6 +5200,7 @@ version = "0.2.11"
 dependencies = [
  "serde_json",
  "spidair-agent",
+ "spidair-bash",
  "spidair-types",
  "tokio",
 ]

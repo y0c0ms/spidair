@@ -1,6 +1,6 @@
 //! Git rules: commands that discard work or delete history (cc-safety-net `git.*`).
 
-use super::{Check, fs, long, secret, short};
+use super::{Check, abbreviated, fs, long, secret, short};
 use std::path::{Path, PathBuf};
 
 /// Global options that take a value (`git -C dir`, `git -c key=value`).
@@ -9,7 +9,7 @@ const VALUED: [&str; 5] = ["-c", "-C", "--git-dir", "--work-tree", "--namespace"
 /// Where `git` runs: the folders it may be in (`None`: one is not known), and the known variables.
 pub(super) struct At<'a> {
     pub(super) bases: Option<&'a [PathBuf]>,
-    pub(super) vars: &'a secret::Vars,
+    pub(super) vars: &'a secret::Known,
 }
 
 /// The index of the subcommand, past the global options.
@@ -116,9 +116,9 @@ impl Opts<'_> {
 fn rule(sub: &str, o: &Opts<'_>) -> Option<&'static str> {
     let force = o.has("--force", 'f');
     let id = match sub {
-        "reset" if long(&o.flags, "--hard") => "git.reset-hard",
-        "reset" if long(&o.flags, "--merge") => "git.reset-merge",
-        "switch" if long(&o.flags, "--discard-changes") => "git.switch-discard-changes",
+        "reset" if abbreviated(&o.flags, "--hard") => "git.reset-hard",
+        "reset" if abbreviated(&o.flags, "--merge") => "git.reset-merge",
+        "switch" if abbreviated(&o.flags, "--discard-changes") => "git.switch-discard-changes",
         "switch" if force => "git.switch-force",
         "restore" if o.has("--worktree", 'W') => "git.restore-worktree",
         "restore" if !o.has("--staged", 'S') => "git.restore-unstaged",
@@ -126,7 +126,7 @@ fn rule(sub: &str, o: &Opts<'_>) -> Option<&'static str> {
         "rm" if force && !long(&o.flags, "--cached") && !o.has("--dry-run", 'n') => "git.rm-force",
         "push" if force || o.pos.iter().any(|p| p.starts_with('+')) => "git.push-force",
         "push" if o.has("--delete", 'd') || o.pos.iter().any(|p| p.starts_with(':')) => "git.push-delete",
-        "push" if long(&o.flags, "--mirror") => "git.push-mirror",
+        "push" if abbreviated(&o.flags, "--mirror") => "git.push-mirror",
         _ => history(sub, o, force)?,
     };
     Some(id)

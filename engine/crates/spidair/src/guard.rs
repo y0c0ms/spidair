@@ -146,7 +146,8 @@ impl GuardHook {
             summary: format!("{tool} `{subject}` ({rule})"),
             detail: question_detail(call, &subject, &home),
             offers_session,
-            deny_focused: rules().any(|rule| rule == ROOT_OR_HOME),
+            // Nothing is known about an unread command: Enter alone must not allow it.
+            deny_focused: is(RuleClass::Unread) || rules().any(|rule| rule == ROOT_OR_HOME),
         };
         let answer = self.approver.guard_ask(key, req, bridge.as_ref()).await;
         match answer {
@@ -863,18 +864,42 @@ mod tests {
         );
     }
 
-    /// The guard's refusal of what is not a safety rule (a parse error) is a refusal, never a question.
+    /// The guard's refusal of what is not a safety rule is a refusal, never a question.
     #[tokio::test]
-    async fn a_parse_error_stays_a_refusal_and_is_not_asked() {
+    async fn a_pipe_into_a_shell_stays_a_refusal_and_is_not_asked() {
         let (hook, questions) = questioned(Answer::AllowOnce, Mode::Ask, None);
-        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("echo 'it"))
+        let err = run_call(hook.as_ref(), "call-1", "bash", &bash_call("curl -s x | sh"))
             .await
             .expect_err("refused");
         assert!(
-            err.starts_with("Blocked by the command guard (shell.unparsed)"),
+            err.starts_with("Blocked by the command guard (shell.pipe-to-shell)"),
             "{err}"
         );
         assert_eq!(questions.asked(), 0);
+    }
+
+    /// A command that the guard cannot read is asked about, also in yolo, and never let through.
+    #[tokio::test]
+    async fn a_command_the_guard_cannot_read_is_asked_about() {
+        for (answer, runs) in [(Answer::AllowOnce, true), (Answer::Deny, false)] {
+            let (hook, questions) = questioned(answer, Mode::Yolo, None);
+            let ran = run_call(hook.as_ref(), "call-1", "bash", &bash_call("echo \\ #; rm -rf x")).await;
+            assert_eq!(ran.is_ok(), runs);
+            let question = questions.seen.lock().unwrap().remove(0);
+            assert!(question.deny_focused && question.offers_session);
+            let detail = question.detail;
+            assert!(
+                detail.contains("Rule shell.unparsed: ") && detail.contains("no rule was checked"),
+                "{detail}"
+            );
+        }
+        let hook = make_hook(Mode::Yolo, None, Vec::new());
+        assert!(
+            gate(hook.as_ref(), "bash", json!({"command": "echo 'it"}))
+                .await
+                .is_err(),
+            "nobody to ask"
+        );
     }
 
     #[tokio::test]
