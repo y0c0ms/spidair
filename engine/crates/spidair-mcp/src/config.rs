@@ -2,12 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
+use spidair_types::settings_file::{self, FileKind};
 
 use crate::McpError;
 
@@ -166,66 +165,23 @@ impl McpConfig {
     }
 }
 
-/// Sets or clears the `"disabled": true` flag of server `name` in the `mcp.json` at `path`. Every other server is kept;
-/// clearing removes the flag. A byte order mark and CRLF line ends are written back as they were. Keys come out in
-/// sorted order (`serde_json`'s map), and numbers in `serde_json`'s form. Callers that write the file at once must
-/// serialise the calls (`McpHost` does).
+/// Sets or clears the `"disabled": true` flag of server `name` in the server file at `path` as it is now. Everything else is
+/// kept; clearing removes the flag.
 pub fn set_disabled(path: &Path, name: &str, disabled: bool) -> Result<(), McpError> {
-    let text = std::fs::read_to_string(path).map_err(|e| McpError::Config(format!("read {}: {e}", path.display())))?;
-    let bom = text.starts_with('\u{feff}');
-    let body = text.trim_start_matches('\u{feff}');
-    let mut root: Value = serde_json::from_str(body).map_err(|e| McpError::Config(format!("invalid JSON: {e}")))?;
-    let entry = root
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .and_then(|servers| servers.get_mut(name))
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| McpError::Config(format!("no server named {name} in {}", path.display())))?;
-    if disabled {
-        entry.insert("disabled".into(), Value::Bool(true));
-    } else {
-        entry.remove("disabled");
-    }
-    let mut out = serde_json::to_string_pretty(&root).map_err(|e| McpError::Config(e.to_string()))?;
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    if eol == "\r\n" {
-        out = out.replace('\n', eol);
-    }
-    out.push_str(eol);
-    if bom {
-        out.insert(0, '\u{feff}');
-    }
-    replace_file(path, out.as_bytes()).map_err(|e| McpError::Config(format!("write {}: {e}", path.display())))
-}
-
-/// Replaces the file at `path` with `bytes`, through a temp file beside it. The temp name is unique to this write (the
-/// process id and a counter), so two writers never share one. The temp file is created private on unix and then takes
-/// the old file's permissions, so a file that holds credentials keeps its mode. A failed write leaves the old file.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let mode = std::fs::metadata(path)?.permissions();
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        WRITES.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = (|| {
-        let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::set_permissions(&tmp, mode)?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    settings_file::change_object(path, FileKind::Settings, |root| {
+        let entry = root
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+            .and_then(|servers| servers.get_mut(name))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| McpError::Config(format!("no server named {name} in {}", path.display())))?;
+        if disabled {
+            entry.insert("disabled".into(), Value::Bool(true));
+        } else {
+            entry.remove("disabled");
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -371,7 +327,7 @@ mod tests {
             .expect("list")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["mcp.json"], "the temp file was renamed away");
+        assert!(!names.iter().any(|name| name.contains(".tmp")), "{names:?}");
     }
 
     #[cfg(unix)]

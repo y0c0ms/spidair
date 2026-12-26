@@ -11,10 +11,14 @@
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use spidair_testkit::mock_anthropic::Reply;
 use spidair_tui::panel::side::ViewIcon;
 use spidair_tui::panel::side::icons;
 use spidair_tui::prompt_frame::icons::IconMode;
 
+#[cfg(unix)]
+use crate::interactive_pty::{ENTER, Harness, MODEL};
 #[cfg(unix)]
 use crate::side_focus_pty::{click, session_at, tab_cell};
 use crate::side_focus_pty::{divider, ruler};
@@ -181,5 +185,39 @@ fn esc_from_agents_and_git_returns_the_keys_and_typing_lands_in_the_prompt() {
             term.screen()
         );
         term.quit();
+    }
+}
+
+/// A PDF of the Files tab opens in the PDF view when its pack is on in the settings (`spidair ext install pdf`); without it the
+/// notice says how to get it.
+#[cfg(unix)]
+#[test]
+fn a_pdf_opens_only_with_its_pack_on() {
+    const MISSING: &str = "PDF support is an extension";
+    /// The marking tools of the PDF view.
+    const TOOLBAR: &str = "Highlight│Pen";
+    for on in [true, false] {
+        let h = Harness::new(vec![Reply::Text("ready".to_owned())]);
+        let mut settings = serde_json::json!({"defaultProvider": "anthropic", "defaultModel": MODEL});
+        if on {
+            settings["packs"] = serde_json::json!(["pdf"]);
+        }
+        std::fs::write(h.agent.join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(h.cwd.join("report.pdf"), "%PDF-1.4\n").unwrap();
+        let mut term = h.spawn_sized(&[], &[], 200, 36);
+        term.wait_for(MODEL);
+        term.send(b"hello");
+        term.send(ENTER);
+        term.wait_for("ready");
+        term.send(b"\x1b3");
+        term.wait_for("report.pdf");
+        term.send(b"/report");
+        term.wait_settled(Duration::from_millis(400));
+        term.send(ENTER);
+        term.wait_settled(Duration::from_millis(400));
+        let (shown, other) = if on { (TOOLBAR, MISSING) } else { (MISSING, TOOLBAR) };
+        term.wait_for(shown);
+        let screen = term.screen();
+        assert!(!screen.contains(other), "pack on: {on}:\n{}", ruler(&screen));
     }
 }

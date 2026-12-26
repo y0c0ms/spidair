@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use spidair_types::settings_file::{self, FileKind};
 
 /// The store's file name in the agent dir (the same file `/trust` writes).
 const FILE: &str = "trust.json";
@@ -43,6 +44,12 @@ impl Store {
                 "{shown} is not a trust store (expected an object of true/false/null)"
             ));
         };
+        self.decisions(entries)
+    }
+
+    /// The entries of the store, each checked to be a decision.
+    fn decisions(&self, entries: Map<String, Value>) -> Result<BTreeMap<String, Option<bool>>, String> {
+        let shown = self.path.display();
         let mut data = BTreeMap::new();
         for (key, value) in entries {
             data.insert(
@@ -62,23 +69,13 @@ impl Store {
         Ok(self.read()?.get(key).copied().flatten())
     }
 
-    /// Saves `decision` for `key`, keeping the other entries (sorted keys, trailing newline, temp file and rename).
+    /// Saves `decision` for `key` in the store as the file is now, keeping the other entries.
     pub(crate) fn set(&self, key: &str, decision: bool) -> Result<(), String> {
-        let mut data = self.read()?;
-        data.insert(key.to_owned(), Some(decision));
-        let mut text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-        text.push('\n');
-        let shown = self.path.display();
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot write {shown}: {e}"))?;
-        }
-        let tmp = self.path.with_extension(format!("json.tmp{}", std::process::id()));
-        std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("cannot write {shown}: {e}")
-            })
+        settings_file::change_object(&self.path, FileKind::Settings, |data| {
+            self.decisions(data.clone())?;
+            data.insert(key.to_owned(), Value::Bool(decision));
+            Ok(())
+        })
     }
 }
 
@@ -123,7 +120,7 @@ mod tests {
         store.set("external-provider:a:[\"x\"]", true).unwrap();
         let text = std::fs::read_to_string(d.path().join("trust.json")).unwrap();
         assert!(text.ends_with("}\n"));
-        let value: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        let value: Map<String, Value> = serde_json::from_str(&text).unwrap();
         let keys: Vec<&String> = value.keys().collect();
         let mut sorted = keys.clone();
         sorted.sort();
@@ -132,7 +129,11 @@ mod tests {
         assert_eq!(value["/work/a"], Value::Null);
         assert_eq!(value["/work/m"], Value::Bool(false));
         assert_eq!(value["external-provider:b:[\"x\"]"], Value::Bool(false));
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no temp file is left");
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            2,
+            "the store and its lock"
+        );
     }
 
     #[test]

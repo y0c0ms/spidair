@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
+use spidair_types::settings_file::{self, FileKind};
 
 /// The state file's name in the agent dir.
 pub const STATE_FILE: &str = "skills-state.json";
@@ -87,20 +88,27 @@ impl Control {
         lock(&self.session).insert(name.to_owned(), on);
     }
 
-    /// Sets the default switch of a skill and writes the state file. The in-memory value changes only when the write
-    /// succeeds. An invalid state file is not written over: its other defaults would be lost, so the write is refused
-    /// until the file is fixed or removed.
+    /// Sets the default switch of a skill in the state file as it is now, so the switches another session set stay (and are
+    /// taken over here). The in-memory value changes only when the write succeeds. An invalid state file is not written over:
+    /// its other defaults would be lost, so the write is refused until the file is fixed or removed.
     ///
     /// # Errors
     /// The state file cannot be written, or it is invalid (the reason is the error).
     pub fn set_default(&self, name: &str, on: bool) -> io::Result<()> {
-        if let Some(why) = &self.state_notice {
-            return Err(io::Error::other(format!("{why}; fix or remove the file first")));
-        }
         let mut defaults = lock(&self.defaults);
-        let mut next = defaults.clone();
-        next.insert(name.to_owned(), on);
-        write_defaults(&self.path, &next)?;
+        let next = settings_file::change_object(&self.path, FileKind::Settings, |state| {
+            let mut next = if state.is_empty() {
+                BTreeMap::new()
+            } else {
+                defaults_of(state)
+                    .map_err(|why| format!("{}: {why}; fix or remove the file first", self.path.display()))?
+            };
+            next.insert(name.to_owned(), on);
+            state.insert("schema".to_owned(), json!(1));
+            state.insert("default".to_owned(), json!(next));
+            Ok::<_, String>(next)
+        })
+        .map_err(io::Error::other)?;
         *defaults = next;
         Ok(())
     }
@@ -139,7 +147,12 @@ fn read_defaults(path: &Path) -> Result<BTreeMap<String, bool>, String> {
         Err(e) => return Err(e.to_string()),
     };
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-    let object = value
+    defaults_of(value.as_object().ok_or("not a JSON object")?)
+}
+
+/// The `default` object of the state file's content.
+fn defaults_of(state: &Map<String, Value>) -> Result<BTreeMap<String, bool>, String> {
+    let object = state
         .get("default")
         .and_then(Value::as_object)
         .ok_or("no \"default\" object")?;
@@ -153,22 +166,40 @@ fn read_defaults(path: &Path) -> Result<BTreeMap<String, bool>, String> {
         .collect()
 }
 
-/// Writes the state file atomically: a temp file in the same folder, then a rename over it.
-fn write_defaults(path: &Path, defaults: &BTreeMap<String, bool>) -> io::Result<()> {
-    let object: Map<String, Value> = defaults.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let text = serde_json::to_string_pretty(&json!({ "schema": 1, "default": object }))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = crate::temp_path(path);
-    fs::write(&tmp, format!("{text}\n"))?;
-    fs::rename(&tmp, path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_that_switch_defaults_keep_each_other_s() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let (one, two) = (Control::open(dir.path()), Control::open(dir.path()));
+        one.set_default("pdf", false).expect("write");
+        two.set_default("docx", false).expect("write");
+        assert_eq!(two.default_switch("pdf"), Some(false), "taken over from the file");
+        let now = Control::open(dir.path());
+        assert_eq!(
+            (now.default_switch("pdf"), now.default_switch("docx")),
+            (Some(false), Some(false))
+        );
+    }
+
+    #[test]
+    fn a_state_file_that_was_repaired_is_written_again() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let file = dir.path().join(STATE_FILE);
+        fs::write(&file, "{\"default\": 3}").expect("write");
+        let control = Control::open(dir.path());
+        let refused = control.set_default("pdf", false).expect_err("refused").to_string();
+        assert!(refused.ends_with("fix or remove the file first"), "{refused}");
+        fs::write(&file, "{\"default\": {\"tdd\": false}, \"note\": \"mine\"}").expect("write");
+        control.set_default("pdf", false).expect("written");
+        let text = fs::read_to_string(&file).expect("file");
+        assert!(
+            text.contains("\"tdd\": false") && text.contains("\"note\": \"mine\""),
+            "{text}"
+        );
+    }
 
     #[test]
     fn effective_is_the_session_switch_then_the_default_then_on() {

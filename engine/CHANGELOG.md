@@ -9,6 +9,7 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).
 - tests: 37 tests of the provider and agent crates that could not fail now fail when the code breaks; the ones that need `node` fail in CI when it is missing instead of passing (engine/test-audit-provider-agent)
 - tests: 27 tests of the guard, tools, approval, compaction and config crates that could not fail now fail when the code breaks (engine/test-audit-guard-config)
 - tests: the usage fetch errors, rate-limit windows and env names, and the labelled lazy-tool trigger set run in Rust (engine/rescue-tests)

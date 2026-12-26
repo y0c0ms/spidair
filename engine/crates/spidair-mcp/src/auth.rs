@@ -5,7 +5,7 @@
 //! two steps of `spidair mcp auth` ([`Login`]). Error text names files and states, never token or code values.
 
 use std::future::Future;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -15,6 +15,8 @@ use reqwest::Url;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
 };
+
+use spidair_types::settings_file::{FileKind, write_whole};
 
 use crate::McpError;
 use crate::platform;
@@ -106,24 +108,15 @@ impl TokenStore {
         })
     }
 
-    /// Writes the file atomically: a private temp file, then a rename over the old one. The temp file is closed before the
-    /// rename (Windows refuses a rename over a file another handle holds), and the write lock of the file is held across it.
+    /// Replaces the file by `creds` in one rename, the owner's alone. The write lock of the file is held across it.
     fn write(&self, creds: &StoredCredentials) -> Result<(), McpError> {
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).map_err(|e| McpError::Auth(format!("create {}: {e}", dir.display())))?;
+        let failed = |e: std::io::Error| McpError::Auth(format!("write {}: {e}", self.path.display()));
         let text = serde_json::to_string(creds).map_err(|_| McpError::Auth("cannot encode the token file".into()))?;
-        let _lock = spidair_types::lock_for_write(&self.path)
-            .map_err(|e| McpError::Auth(format!("lock {}: {e}", self.path.display())))?;
-        let tmp = spidair_types::temp_beside(&self.path);
-        {
-            let mut file =
-                platform::create_private(&tmp).map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
-            file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| McpError::Auth(format!("write {}: {e}", tmp.display())))?;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(failed)?;
         }
-        spidair_types::replace_file(&tmp, &self.path)
-            .map_err(|e| McpError::Auth(format!("replace {}: {e}", self.path.display())))
+        let _lock = spidair_types::lock_for_write(&self.path).map_err(failed)?;
+        write_whole(&self.path, &text, FileKind::Secret).map_err(failed)
     }
 }
 

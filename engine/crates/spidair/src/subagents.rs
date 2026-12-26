@@ -26,6 +26,7 @@ use spidair_subagents::settings::{DEPTH_ENV, LIMIT_ENV, MCP_BROKER_ENV, Settings
 use spidair_subagents::tool::{ContactSupervisorTool, ModelApproval, ModelReader, SubagentTool};
 use spidair_subagents::tree::Registry;
 use spidair_tui::app::UiRequest;
+use spidair_types::settings_file::{self, FileKind};
 use spidair_types::{BoxFuture, Message, Tool};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -85,26 +86,10 @@ pub(crate) fn config_file(env: &Env, exe: Option<&Path>) -> PathBuf {
 /// directory) is created. The runner reads the key for a child whose call and agent name no model; a session that is
 /// already running keeps the tools it was built with, so it takes effect at the next one.
 pub(crate) fn save_default_model(path: &Path, model: &str) -> Result<(), String> {
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", path.display()))?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
-    let object = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{}: not a JSON object", path.display()))?;
-    let subagents = object.entry("subagents").or_insert_with(|| serde_json::json!({}));
-    if !subagents.is_object() {
-        *subagents = serde_json::json!({});
-    }
-    subagents["defaultModel"] = serde_json::Value::from(model);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
+    settings_file::change_object(path, FileKind::Settings, |root| {
+        settings_file::set_path(root, &["subagents", "defaultModel"], serde_json::Value::from(model));
+        Ok(())
+    })
 }
 
 /// The tool names a child can be given with `--tools`: the built-in ones, the web tools this agent dir enables, `todo`,

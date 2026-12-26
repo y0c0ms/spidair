@@ -30,7 +30,7 @@ pub(crate) fn run_cli() -> ExitCode {
 fn build() -> Result<ExitCode, String> {
     let ext_dir = extensions_dir()?;
     let setup = Setup::load(&[])?;
-    let (_, config) = setup.config()?;
+    let config = setup.config()?;
     let root = ext_dir.join(BUILD_DIR);
     let exts = prepare(&setup.entries(&config), &ext_dir, &root, &engine_dir())?;
     let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();

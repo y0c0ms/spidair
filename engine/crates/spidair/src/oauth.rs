@@ -16,6 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use spidair_provider::{BearerToken, Renew};
+use spidair_types::settings_file::{FileKind, write_whole};
 use spidair_types::{BoxFuture, Error, Result, Secret};
 
 /// Anthropic's public OAuth client id (the one Pi and Claude Code use).
@@ -404,23 +405,13 @@ pub fn read_store(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
-/// Writes `map` to `path` atomically (temp file in the same folder, then rename), readable by the owner only.
+/// Replaces `path` by `map` in one rename, readable by the owner only. The caller holds the [`Lock`].
 pub(crate) fn write_store(path: &Path, map: &Map<String, Value>) -> Result<()> {
-    let text = serde_json::to_string_pretty(map).map_err(|e| Error::Config(format!("auth.json: {e}")))?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
-    // On Windows a rename over an auth.json another handle holds open (a scanner, another process reading it) fails
-    // with access denied; `replace_file` retries that rename, as the session index does.
-    spidair_types::replace_file(&tmp.into_temp_path(), path)?;
-    Ok(())
+    Ok(write_whole(
+        path,
+        &format!("{:#}", Value::Object(map.clone())),
+        FileKind::Secret,
+    )?)
 }
 
 /// Changes `auth.json` under the lock: `change` gets the current map (re-read under the lock) and returns its result.

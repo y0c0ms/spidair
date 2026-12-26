@@ -423,12 +423,9 @@ impl App {
     /// A list of pinned folders saved (by the Files tab or the Settings tab) is the Files tab's list at once: its roots
     /// row is drawn from it.
     fn adopt_file_pins(&mut self, save: &SaveKey, value: &Value) {
-        let (SaveKey::Setting { path }, Some(items)) = (save, value.as_array()) else {
+        let (SaveKey::Pins { .. }, Some(items)) = (save, value.as_array()) else {
             return;
         };
-        if !path.iter().map(String::as_str).eq(crate::settings::pins::PINS_KEY) {
-            return;
-        }
         let pins = items.iter().filter_map(Value::as_str).map(PathBuf::from).collect();
         if let Some(files) = self.side.view_mut::<FilesView>() {
             files.set_pins(pins);

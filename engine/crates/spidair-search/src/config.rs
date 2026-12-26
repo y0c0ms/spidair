@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use spidair_types::settings_file::{self, FileKind};
 
 /// How long one `SearXNG` query may take (Node: `SEARCH_TIMEOUT_MS`).
 const DEFAULT_SEARXNG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -376,29 +377,6 @@ fn want_providers(v: Option<&Value>) -> Vec<Provider> {
     providers
 }
 
-/// Replaces `file` (which may hold search server tokens) by `text` in one rename. A symlink keeps pointing at the file
-/// that is written; an existing file keeps its permissions, a new one is the owner's alone.
-fn replace_private(file: &Path, text: &str) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let tmp = spidair_types::temp_beside(&target);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&tmp).and_then(|mut out| {
-        std::io::Write::write_all(&mut out, text.as_bytes())?;
-        if let Ok(meta) = std::fs::metadata(&target) {
-            out.set_permissions(meta.permissions())?;
-        }
-        drop(out);
-        spidair_types::replace_file(&tmp, &target)
-    });
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
 /// Turns `id` on or off for both engines, in `agent_dir/web-search.json`: `searchRouting.providers` (the chain) and
 /// `webSearch.allowedProviders` (what the Node engine's chain may name) get the same list, the other keys are kept.
 /// A provider turned back on takes the place [`Provider::ALL`] gives it among the enabled ones; ids the Node engine
@@ -406,19 +384,13 @@ fn replace_private(file: &Path, text: &str) -> std::io::Result<()> {
 /// the file is not a JSON object, or turning the provider off would leave no provider at all.
 pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result<Vec<Provider>, String> {
     let id = id.trim().to_ascii_lowercase();
-    let file = agent_dir.join(WEB_SEARCH_FILE);
-    std::fs::create_dir_all(agent_dir).map_err(|e| e.to_string())?;
-    let _lock =
-        spidair_types::lock_for_write(&file).map_err(|e| format!("web-search.json: cannot lock ({:?})", e.kind()))?;
-    let mut config = match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-            .ok()
-            .filter(Value::is_object)
-            .ok_or("web-search.json is not a JSON object; nothing was changed")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(serde_json::Map::new()),
-        Err(e) => return Err(format!("web-search.json: cannot read ({:?})", e.kind())),
-    };
-    let stored = names_at(&config, &PROVIDERS_KEY).unwrap_or_default();
+    settings_file::change_object(&agent_dir.join(WEB_SEARCH_FILE), FileKind::Settings, |config| {
+        switch_provider(config, &id, enabled)
+    })
+}
+
+fn switch_provider(config: &mut Map<String, Value>, id: &str, enabled: bool) -> Result<Vec<Provider>, String> {
+    let stored = names_at(config, PROVIDERS_KEY).unwrap_or_default();
     let mut named: Vec<String> = if stored.iter().any(|name| Provider::from_id(name).is_some()) {
         stored
     } else {
@@ -432,22 +404,19 @@ pub fn set_provider_enabled(agent_dir: &Path, id: &str, enabled: bool) -> Result
     };
     named.retain(|name| *name != id);
     if enabled {
-        let rank = Provider::from_id(&id).map_or(usize::MAX, rank_of);
+        let rank = Provider::from_id(id).map_or(usize::MAX, rank_of);
         let at = named
             .iter()
             .position(|name| Provider::from_id(name).is_some_and(|other| rank != usize::MAX && rank_of(other) > rank))
             .unwrap_or(named.len());
-        named.insert(at, id);
+        named.insert(at, id.to_owned());
     }
     if !named.iter().any(|name| Provider::from_id(name).is_some()) {
         return Err("at least one web search provider must stay on".to_owned());
     }
     let list = Value::Array(named.iter().cloned().map(Value::String).collect());
-    set_path(&mut config, &PROVIDERS_KEY, list.clone());
-    set_path(&mut config, &ALLOWED_KEY, list);
-    let mut text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    text.push('\n');
-    replace_private(&file, &text).map_err(|e| e.to_string())?;
+    settings_file::set_path(config, &PROVIDERS_KEY, list.clone());
+    settings_file::set_path(config, &ALLOWED_KEY, list);
     Ok(named
         .iter()
         .filter_map(|name| Provider::from_id(name))
@@ -459,9 +428,9 @@ fn rank_of(provider: Provider) -> usize {
     Provider::ALL.iter().position(|p| *p == provider).unwrap_or(usize::MAX)
 }
 
-/// The list of names at `path` in `config`, when it is an array of strings.
-fn names_at(config: &Value, path: &[&str]) -> Option<Vec<String>> {
-    let list = path.iter().try_fold(config, |at, key| at.get(*key))?.as_array()?;
+/// The list of names at `section.key` in `config`, when it is an array of strings.
+fn names_at(config: &Map<String, Value>, [section, key]: [&str; 2]) -> Option<Vec<String>> {
+    let list = config.get(section)?.get(key)?.as_array()?;
     Some(
         list.iter()
             .filter_map(Value::as_str)
@@ -469,21 +438,6 @@ fn names_at(config: &Value, path: &[&str]) -> Option<Vec<String>> {
             .filter(|name| !name.is_empty())
             .collect(),
     )
-}
-
-/// Sets `value[path[0]][path[1]]...` to `new`, making the objects on the way (other keys are kept).
-fn set_path(value: &mut Value, path: &[&str], new: Value) {
-    let Some((last, parents)) = path.split_last() else {
-        return;
-    };
-    let mut at = value;
-    for key in parents {
-        if !at.get(*key).is_some_and(Value::is_object) {
-            at[*key] = Value::Object(serde_json::Map::new());
-        }
-        at = &mut at[*key];
-    }
-    at[*last] = new;
 }
 
 /// The agent dir: `SPIDAIR_AGENT_DIR` when set (a leading `~/` means `$HOME`), else `$HOME/.config/spidair/agent`.

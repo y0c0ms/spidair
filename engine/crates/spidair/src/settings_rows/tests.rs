@@ -316,9 +316,9 @@ fn the_choices_are_the_engine_values() {
 fn the_saved_keys_are_the_ones_the_engine_reads() {
     // Each reader is the engine's own: a value saved by a row is what the reader takes.
     let saved = |path: &[&str], value: Value| {
-        let mut settings = json!({});
-        cmd_io::set_path(&mut settings, path, value);
-        settings
+        let mut settings = serde_json::Map::new();
+        spidair_types::settings_file::set_path(&mut settings, path, value);
+        Value::Object(settings)
     };
     let panel = saved(&["panel", "maxWidthPct"], json!(35));
     assert_eq!(
@@ -448,6 +448,10 @@ fn the_notice_says_the_key_the_value_and_when_it_takes_effect() {
         "Saved tui.bootAnimation: false. Takes effect at the next start."
     );
     assert_eq!(saved_notice(&key(&["theme"]), &json!("light")), "Theme light saved.");
+    assert_eq!(
+        saved_notice(&SaveKey::Pins { before: Vec::new() }, &json!(["/work"])),
+        "Pinned folders saved."
+    );
     assert_eq!(
         saved_notice(
             &SaveKey::UserSetting {

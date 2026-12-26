@@ -52,6 +52,12 @@ pub enum McpError {
     Auth(String),
 }
 
+impl From<spidair_types::settings_file::ChangeError> for McpError {
+    fn from(e: spidair_types::settings_file::ChangeError) -> Self {
+        Self::Config(e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::McpError;

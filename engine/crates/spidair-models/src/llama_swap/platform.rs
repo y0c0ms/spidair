@@ -185,15 +185,6 @@ fn split_command_line(line: &str) -> Vec<String> {
     args
 }
 
-/// Creates (or truncates) `path` for writing, readable by the owner only on unix.
-pub(super) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{parse_command_line_listing, split_command_line};

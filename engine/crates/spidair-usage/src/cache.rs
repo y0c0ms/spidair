@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use serde_json::Value;
+use spidair_types::settings_file::{FileKind, write_whole};
 
 use crate::types::Cache;
 
@@ -26,8 +27,5 @@ pub(crate) fn write_cache(path: &Path, cache: &Cache) {
     let Ok(text) = serde_json::to_string_pretty(cache) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, text);
+    let _ = write_whole(path, &text, FileKind::Settings);
 }

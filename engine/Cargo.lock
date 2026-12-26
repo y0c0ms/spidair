@@ -5277,6 +5277,7 @@ name = "spidair-skills"
 version = "0.2.11"
 dependencies = [
  "serde_json",
+ "spidair-types",
  "tempfile",
  "yaml-rust2",
 ]

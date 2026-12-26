@@ -8,19 +8,8 @@
     )
 )]
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::path::Path;
-
-/// Creates or truncates `path` for writing, with mode 0600 on Unix. The mode applies only when the file is created,
-/// so callers remove an old file first.
-pub(crate) fn create_private(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
 
 /// True when no group or other user can access the open file. Always true where file modes do not exist.
 pub(crate) fn is_private(file: &File) -> io::Result<bool> {

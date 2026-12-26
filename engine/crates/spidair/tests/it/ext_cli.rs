@@ -133,6 +133,34 @@ fn disable_then_enable_round_trips_and_keeps_other_keys() {
 }
 
 #[test]
+fn disabling_twice_lists_the_extension_once_and_keeps_the_other_ones() {
+    let sb = Sandbox::new();
+    for id in ["away", "loop-guard", "away", "loop-guard"] {
+        let out = sb.run(&["ext", "disable", id]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).trim(), format!("{id}: disabled"));
+    }
+    assert_eq!(
+        sb.settings()["nativeExtensions"]["disabled"],
+        serde_json::json!(["away", "loop-guard"])
+    );
+}
+
+#[test]
+fn build_with_settings_that_cannot_be_read_fails_and_makes_no_workspace() {
+    let sb = Sandbox::new();
+    ok(fs::write(sb.agent.join("settings.json"), "{ broken"));
+    let out = sb.run(&["ext", "build"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("spidair ext build: ") && err.contains("settings.json"),
+        "{err}"
+    );
+    assert!(!sb.extensions.join("build").exists(), "nothing is built");
+}
+
+#[test]
 fn unknown_id_fails_and_lists_the_known_ids() {
     let sb = Sandbox::new();
     let out = sb.run(&["ext", "disable", "nope"]);

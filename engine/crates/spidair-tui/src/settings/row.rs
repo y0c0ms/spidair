@@ -71,6 +71,12 @@ pub enum SaveKey {
         /// The keys from the root of settings.json.
         path: Vec<String>,
     },
+    /// The pinned folders of the Files tab, `files.pins` of the agent dir's settings. The value is the whole new list.
+    Pins {
+        /// The list as the view had it before the change. Another session may have pinned a folder since: the host saves
+        /// what this view changed, not its list (see [`pins::merged`](super::pins::merged)).
+        before: Vec<String>,
+    },
     /// The value at this path of the user settings file (`SPIDAIR_USER_SETTINGS`, else `~/.config/spidair/user-settings.json`),
     /// the layer the engine's icon mode and Node's config read: `["status-line", "icons"]` for the glyph set.
     UserSetting {
