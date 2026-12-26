@@ -263,7 +263,7 @@ fn listening_speech_and_service_rows(
             "voice.allowRemoteEndpoints",
             "Allow remote endpoints",
             |c| c.allow_remote_endpoints,
-            "Lets the speech endpoints be non-local hosts. Off keeps audio on this machine.",
+            "Lets the speech endpoints be non-local hosts. Your voice and the transcripts then cross the network unencrypted (http only). Off keeps audio on this machine.",
         ),
     ]
 }
@@ -386,13 +386,16 @@ fn saved_text(settings: &Value, key: &str) -> Option<String> {
     settings.get("voice")?.get(key)?.as_str().map(str::to_owned)
 }
 
-/// The core's reading of one key: the saved value of that key alone, checked by `VoiceConfig::from_map`. An absent key
-/// reads as the default; a refused one gives the core's error.
+/// The core's reading of one key: the saved value of that key alone (with the allow of remote endpoints, which says
+/// whether an address is refused), checked by `VoiceConfig::from_map`. An absent key reads as the default; a refused one
+/// gives the core's error.
 fn read(saved: &Map<String, Value>, key: &str) -> Result<VoiceConfig, ConfigError> {
-    let single: Map<String, Value> = saved
-        .get(key)
-        .map(|value| (key.to_owned(), value.clone()))
+    const ALLOW: &str = "voice.allowRemoteEndpoints";
+    // An allow that is no switch is its own row's error, not this one's.
+    let allow = saved.get(ALLOW).filter(|value| value.is_boolean());
+    let single: Map<String, Value> = [(ALLOW, allow), (key, saved.get(key))]
         .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.clone())))
         .collect();
     VoiceConfig::from_map(&single)
 }
@@ -600,6 +603,10 @@ fn endpoint_row(
     let (status, warn) = match (&config, url.as_deref()) {
         (Err(error), _) => ("○ not checked".to_owned(), Some(error.to_string())),
         (Ok(_), None) => ("not set".to_owned(), None),
+        (Ok(config), Some(_)) if spidair_voice::config::https_endpoint(config).is_some() => (
+            "● not usable".to_owned(),
+            Some("https:// does not work yet: use http://".to_owned()),
+        ),
         (Ok(_), Some(url)) if !spidair_voice::is_local_endpoint(url) => ("○ not checked: remote".to_owned(), None),
         (Ok(_), Some(url)) => match reach.status(url) {
             None => ("○ checking".to_owned(), None),
@@ -1250,6 +1257,29 @@ mod tests {
             stt.value.as_str().unwrap_or_default().contains("not checked"),
             "a remote endpoint that the allow refuses is not probed when the tab opens"
         );
+    }
+
+    /// An allowed remote address was shown as refused, on its own row.
+    #[test]
+    fn a_remote_endpoint_with_the_allow_is_not_refused_and_https_is_named_as_not_working() {
+        let row = |url: &str, allow: &Value| {
+            let rows = rows_with(
+                &json!({"voice": {"sttUrl": url, "allowRemoteEndpoints": allow}}),
+                &MustNotProbe,
+                &CancellerCheck::default(),
+            );
+            let row = find_row(&rows, "voice.sttUrl");
+            (row.value.as_str().unwrap_or_default().to_owned(), row.warn.clone())
+        };
+        let (value, warn) = row("http://stt.example.com:9000", &json!(true));
+        assert!(value.contains("not checked: remote"), "{value}");
+        assert_eq!(warn, None);
+        assert!(row("http://stt.example.com:9000", &json!(false)).1.is_some());
+        let (value, warn) = row("https://stt.example.com", &json!(true));
+        assert!(value.contains("not usable"), "{value}");
+        assert!(warn.is_some_and(|w| w.contains("use http://")));
+        // A broken allow is that row's error, not this one's.
+        assert_eq!(row("", &json!("yes")).1, None);
     }
 
     #[test]
