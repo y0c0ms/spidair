@@ -1108,23 +1108,29 @@ mod tests {
     fn a_second_identical_call_in_one_turn_is_one_call() {
         let cfg = cfg();
         let mut st = LoopState::new();
-        start_turn(&mut st);
-        let first = call("read", json!({"path": "q"}));
-        on_tool_call(&mut st, &cfg, &first);
-        let twice = ToolCall {
-            tool_call_id: "second".into(),
-            ..first.clone()
-        };
-        let v = on_tool_call(&mut st, &cfg, &twice);
-        assert!(v.block.is_none());
-        // Its result does not move the streak (only the first call of the turn counts).
-        let r = finish(&mut st, &cfg, &twice, &text("same"), false);
-        assert_eq!(r.steers.len(), 0);
-        assert_eq!(finish(&mut st, &cfg, &first, &text("same"), false).steers.len(), 0);
+        // Each turn issues the same call twice. Counted once a turn, the third turn is the third repeat, whatever the
+        // second copy answers.
+        let mut steers = Vec::new();
+        for turn in 0..3 {
+            start_turn(&mut st);
+            let first = ToolCall {
+                tool_call_id: format!("first{turn}"),
+                ..call("read", json!({"path": "q"}))
+            };
+            on_tool_call(&mut st, &cfg, &first);
+            let twice = ToolCall {
+                tool_call_id: format!("second{turn}"),
+                ..first.clone()
+            };
+            assert!(on_tool_call(&mut st, &cfg, &twice).block.is_none());
+            steers.push(finish(&mut st, &cfg, &first, &text("same"), false).steers.len());
+            steers.push(finish(&mut st, &cfg, &twice, &text("other"), false).steers.len());
+        }
+        assert_eq!(steers, [0, 0, 0, 0, 1, 0]);
         // A result for an unknown id is ignored.
         let unknown = ToolCall {
             tool_call_id: "nope".into(),
-            ..first
+            ..call("read", json!({"path": "q"}))
         };
         assert_eq!(finish(&mut st, &cfg, &unknown, &text("x"), false), Verdict::default());
     }

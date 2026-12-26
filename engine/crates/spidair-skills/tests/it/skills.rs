@@ -159,6 +159,10 @@ fn missing_and_unreadable_dirs_give_no_skills_without_panicking() {
     let missing = dir.path().join("nope");
     assert_eq!(load_skills(&[missing]), Vec::new());
     assert_eq!(load_skills(&[]), Vec::new());
+    // A path that is there and cannot be listed: a file where a folder is expected.
+    let file = dir.path().join("a-file");
+    fs::write(&file, "x").expect("write");
+    assert_eq!(load_skills(&[file]), Vec::new());
 }
 
 #[test]

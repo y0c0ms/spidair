@@ -85,7 +85,42 @@ mod tests {
 
     #[test]
     fn bundled_roots_build_a_client() {
+        if !without_system_roots("tests::bundled_roots_build_a_client") {
+            return;
+        }
         assert!(bundled_client(|builder| builder).is_ok());
+    }
+
+    /// Runs `test` again in its own process with an empty certificate store, where only the bundled roots can build a
+    /// client. True in that process, which then makes the test's assertions.
+    #[cfg(target_os = "linux")]
+    fn without_system_roots(test: &str) -> bool {
+        const CHILD: &str = "SPIDAIR_HTTP_NO_ROOTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let dir = std::env::temp_dir().join(format!("spidair-http-{}-{}", std::process::id(), test.len()));
+        let certs = dir.join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let store = dir.join("roots.pem");
+        std::fs::write(&store, "").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", &store)
+            .env("SSL_CERT_DIR", &certs)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && report.contains("1 passed"), "{report}");
+        false
+    }
+
+    /// Elsewhere the system's store cannot be taken away: the assertions run in this process.
+    #[cfg(not(target_os = "linux"))]
+    fn without_system_roots(_test: &str) -> bool {
+        true
     }
 
     /// The second client does not read the CA files again: the store is moved away between the two.
@@ -143,5 +178,9 @@ mod tests {
     #[test]
     fn client_builds_with_the_platform_or_the_bundled_roots() {
         assert!(client().is_ok());
+        if !without_system_roots("tests::client_builds_with_the_platform_or_the_bundled_roots") {
+            return;
+        }
+        assert!(client().is_ok(), "no system roots: the bundled ones are used");
     }
 }

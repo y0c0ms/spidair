@@ -258,6 +258,9 @@ pub fn rg_args(term: &str) -> Vec<String> {
         "--no-config",
         "--no-require-git",
         "--hidden",
+        // Hidden files are searched, git's own data is not: its messages and logs are no file of the project (#96).
+        "--glob",
+        "!.git",
         "--null",
         "--line-number",
         "--no-heading",
@@ -383,6 +386,8 @@ fn walk(folder: &Path, term: &str, tx: &Sender<Msg>, cancel: &AtomicBool) -> Msg
         // passed only on a machine whose temp dir lies inside a repository).
         .require_git(false)
         .add_custom_ignore_filename(".rgignore")
+        // As `rg` is told above: git's own data is left out, as the name search leaves it out.
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
         // Hits in name order, the same on every filesystem: the raw directory order is hashed on ext4 and tmpfs,
         // so the list (and its test) changed from one machine to another.
         .sort_by_file_name(Ord::cmp)
@@ -784,5 +789,34 @@ mod tests {
         let _stop = start(Path::new("/nonexistent/spidair-files-search"), "x", tx);
         let msgs: Vec<Msg> = rx.iter().collect();
         assert!(msgs.iter().all(|msg| !matches!(msg, Msg::Hit(_))));
+    }
+
+    #[test]
+    fn neither_search_of_contents_lists_what_is_in_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".git/logs")).expect("git");
+        fs::write(dir.path().join(".git/logs/HEAD"), "zebra crossing\n").expect("log");
+        fs::write(dir.path().join("a.txt"), "zebra\n").expect("file");
+        fs::write(dir.path().join(".env.example"), "zebra=1\n").expect("hidden file");
+        let args = rg_args("zebra");
+        let at = args.iter().position(|arg| arg == "--glob").expect("a glob");
+        assert_eq!(args.get(at + 1).map(String::as_str), Some("!.git"));
+        let names = |hits: Vec<Hit>| {
+            let mut names: Vec<String> = hits.into_iter().map(|hit| hit.path).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        let (walked, _) = in_process(dir.path(), "zebra");
+        assert_eq!(names(walked), [".env.example", "a.txt"], "without rg");
+        let started = run(dir.path(), "zebra").into_iter().filter_map(|msg| match msg {
+            Msg::Hit(hit) => Some(hit),
+            _ => None,
+        });
+        assert_eq!(
+            names(started.collect()),
+            [".env.example", "a.txt"],
+            "with rg when it is here"
+        );
     }
 }

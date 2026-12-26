@@ -295,10 +295,16 @@ mod tests {
 
     #[test]
     fn a_click_position_names_the_mode_of_its_segment() {
-        let (_, hits, _) = draw(IconMode::Unicode, Mode::Scroll, 60);
-        let erase = hits.iter().find(|h| h.mode == Mode::Erase).expect("the erase segment");
-        assert!(erase.area.x > 0 && erase.area.width >= 1);
-        assert_eq!(erase.mode, Mode::Erase);
+        let (_, hits, buf) = draw(IconMode::Unicode, Mode::Scroll, 60);
+        assert_eq!(hits.len(), Mode::ALL.len());
+        for hit in &hits {
+            let cells: String = (hit.area.x..hit.area.right()).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(
+                cells.contains(hit.mode.label()),
+                "a click on {cells:?} selects {:?}",
+                hit.mode
+            );
+        }
     }
 
     #[test]

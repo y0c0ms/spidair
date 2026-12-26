@@ -186,7 +186,7 @@ mod tests {
         // An API key under the provider is not the OAuth login the tool asks with.
         std::fs::write(
             dir.path().join("auth.json"),
-            json!({"openai-codex": {"type": "api_key", "key": "k"}}).to_string(),
+            json!({"openai-codex": {"type": "api_key", "access": "a", "refresh": "r", "expires": 0}}).to_string(),
         )
         .unwrap();
         assert!(tool.unavailable().is_some());

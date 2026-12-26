@@ -108,7 +108,9 @@ class CardTest(unittest.TestCase):
 
 class HostTest(unittest.TestCase):
     def test_a_forced_host_is_used(self):
-        with mock.patch.dict(du.os.environ, {"DEP_UPDATE_BUILD_HOST": "local"}):
+        # Unforced, this would answer "node".
+        with mock.patch.dict(du.os.environ, {"DEP_UPDATE_BUILD_HOST": "local"}), \
+                mock.patch.object(du, "operator_present", return_value=True), mock.patch.object(du, "node_up", return_value=True):
             self.assertEqual(du.build_host(), "local")
 
     def test_the_operator_here_and_the_node_down_defers_the_run(self):

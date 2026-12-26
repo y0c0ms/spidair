@@ -231,7 +231,11 @@ mod tests {
 
     #[test]
     fn the_async_runs_folder_is_named_under_the_temp_dir() {
-        assert!(async_runs_root().ends_with("async-subagent-runs"));
+        let root = async_runs_root();
+        assert!(root.ends_with("async-subagent-runs"), "{root:?}");
+        if env::var_os("PI_SUBAGENTS_TEMP_ROOT").is_none() {
+            assert!(root.starts_with(env::temp_dir()), "{root:?}");
+        }
     }
 
     #[test]

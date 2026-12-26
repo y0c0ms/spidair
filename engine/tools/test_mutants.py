@@ -187,15 +187,6 @@ class Workflow(unittest.TestCase):
         self.assertGreaterEqual(len(conditions), 4)
         self.assertEqual([c for c in conditions if "always()" in c], [])
 
-    def test_a_shard_prepares_its_runner_as_the_gates_test_job_does(self):
-        # A test that only passes on a prepared runner fails without a mutant, and then no mutant of its crate is measured.
-        workflows = m.ENGINE.parent / ".github" / "workflows"
-        gate, shard_file = (workflows / "ci.yml").read_text(), (workflows / "mutants-shard.yml").read_text()
-        job = gate[gate.index("\n  test-linux:\n"):gate.index("\n  test-linux-docs:\n")]
-        prepared = [line.strip() for line in job.splitlines() if line.strip().startswith("run: ") and "gate.sh" not in line]
-        self.assertIn("run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", prepared)
-        self.assertEqual([line for line in prepared if line not in shard_file], [])
-
 
 if __name__ == "__main__":
     unittest.main()

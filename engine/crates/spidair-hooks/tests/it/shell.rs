@@ -359,7 +359,9 @@ fn stderr_of_a_block_is_capped() {
     let (h, _) = hooks(dir.path(), &one("PreToolUse", "", &[cmd]));
     let started = Instant::now();
     let reason = h.before("bash", &json!({})).unwrap_err();
-    assert!(reason.len() <= 64 * 1024, "kept {} bytes", reason.len());
+    // The first 64 KiB are kept, not dropped.
+    assert_eq!(reason.len(), 64 * 1024);
+    assert!(reason.bytes().all(|b| b == b'x'));
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 

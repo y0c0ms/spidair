@@ -218,7 +218,9 @@ fn a_command_outside_a_named_session_carries_only_the_socket_it_was_given() {
     let mut rig = Rig::new(&vars, 4242);
     rig.session("s1");
     rig.fire(EventName::SessionStart, json!({}));
-    for env in sent_envs(&mut rig) {
+    let envs = sent_envs(&mut rig);
+    assert!(!envs.is_empty(), "session start reports to herdr");
+    for env in envs {
         assert_eq!(env.len(), 1, "{env:?}");
         assert_eq!(
             env.get("HERDR_SOCKET_PATH").map(String::as_str),
@@ -576,10 +578,13 @@ fn format_agents_aligns_columns_and_reports_an_empty_list() {
 
 #[test]
 fn clock_reads_wall_time_and_the_default_constructor_is_a_no_op_outside_herdr() {
-    // index.ts Date.now default; default env is the process env, and the test process is not inside herdr
+    // index.ts Date.now default; default env is the process env: nothing is subscribed unless that is a herdr pane.
     assert!(wall_clock_ms() > 1_600_000_000_000);
     let ext = PortedExt::default();
     assert_eq!(ext.name(), "herdr");
+    let set = |key| std::env::var(key).is_ok_and(|v| !v.is_empty());
+    let in_pane = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1") && set("HERDR_BIN_PATH") && set("HERDR_PANE_ID");
+    assert_eq!(EventName::ALL.into_iter().any(|name| ext.handles(name)), in_pane);
 }
 
 // ---- outside herdr ----------------------------------------------------------------------------------------------
@@ -1116,6 +1121,19 @@ fn a_session_name_beats_the_first_prompt_and_an_empty_name_does_not() {
     rig.fire(EventName::SessionStart, Value::Null);
     let sent = rig.sent();
     assert!(sent.iter().any(|a| a.contains(&"from prompt".to_string())));
+    // A real name wins over the prompt that came before it.
+    let mut named = Rig::inside();
+    named.ext.set_host(HostInfo {
+        session_id: Some("sess-1".into()),
+        session_name: Some("my name".into()),
+        ..HostInfo::default()
+    });
+    named.fire(EventName::Input, json!({ "text": "from prompt" }));
+    named.set_time(9000);
+    named.fire(EventName::SessionStart, Value::Null);
+    let sent = named.sent();
+    assert!(sent.iter().any(|a| a.contains(&"my name".to_string())), "{sent:?}");
+    assert!(!sent.iter().any(|a| a.contains(&"from prompt".to_string())), "{sent:?}");
 }
 
 #[test]

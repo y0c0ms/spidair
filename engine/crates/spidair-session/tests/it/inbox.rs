@@ -240,18 +240,20 @@ fn an_answer_has_a_thread_only_while_one_is_open() {
 #[test]
 fn the_answer_tool_names_its_thread_by_id_or_takes_the_latest_open_one() {
     let (mut s, _) = fresh("inbox-answer-target");
-    let mut events = vec![
-        run_start(),
-        user("first question", 1),
-        assistant("", vec![]),
-        user("second question", 2),
-        assistant("", vec![]),
-    ];
-    events.extend(run_end());
-    feed(&mut s, &events);
+    // One thread per run: the older one and the newer one, both open.
+    for (first, busy) in [("first", "older question"), ("second", "newer question")] {
+        let mut events = vec![
+            run_start(),
+            user(first, 1),
+            assistant("", vec![]),
+            user(busy, 2),
+            assistant("", vec![]),
+        ];
+        events.extend(run_end());
+        feed(&mut s, &events);
+    }
     let all = threads(&s);
-    assert_eq!(all.len(), 1, "both busy messages of one run share a thread");
-    let thread_id = all[0].id.clone();
+    assert_eq!(all.len(), 2);
     let message_id = all[0].items[0].source.clone().unwrap();
     // Answer by the message id of the first line.
     let answer = vec![
@@ -267,9 +269,19 @@ fn the_answer_tool_names_its_thread_by_id_or_takes_the_latest_open_one() {
         tool_result("x", "answer", "sent", None, false),
     ];
     feed(&mut s, &answer);
-    let t = threads(&s).remove(0);
-    assert_eq!(t.items.last().unwrap().text, "by message");
-    assert_eq!(t.id, thread_id);
+    let t = threads(&s);
+    assert_eq!(t[0].items.last().unwrap().text, "by message");
+    assert_eq!(t[1].items.last().unwrap().text, "newer question");
+    // With no id it is the latest open thread.
+    let answer = vec![
+        run_start(),
+        assistant("", vec![call("y", "answer", json!({"text": "to the latest"}))]),
+        tool_result("y", "answer", "sent", None, false),
+    ];
+    feed(&mut s, &answer);
+    let t = threads(&s);
+    assert_eq!(t[0].items.last().unwrap().text, "by message");
+    assert_eq!(t[1].items.last().unwrap().text, "to the latest");
 }
 
 #[test]

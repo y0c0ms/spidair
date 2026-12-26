@@ -170,6 +170,7 @@ fn ignored_dirs_binaries_and_nul_files_leave_the_tree() {
     assert!(!block.contains("bin.dat"));
     assert!(!block.contains("data.txt"));
     assert!(!block.contains(".venv311"));
+    assert!(!block.contains("out.js") && !block.contains("a.pyc"), "{block}");
 }
 
 #[test]
@@ -613,6 +614,7 @@ fn broken_symlink_is_skipped() {
     std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling")).expect("symlink");
     let block = build_block("", dir.path());
     assert!(block.contains("Tree:\n  a.py (2 B)\n"), "{block}");
+    assert!(!block.contains("dangling"), "{block}");
 }
 
 /// A cloned repository can hold a link to any file of the machine, and the block goes to the model with the first prompt.

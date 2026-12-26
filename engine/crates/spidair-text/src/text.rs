@@ -618,8 +618,17 @@ mod hostile {
 
     #[test]
     fn wrap_with_room_zero_breaks_one_grapheme_per_line() {
-        assert_wrap_fits("\u{4e2d}\u{6587}wordywordy", 0);
-        assert_wrap_fits(" wordywordywordywo", 0);
+        for text in ["\u{4e2d}\u{6587}wordywordy", " wordywordywordywo"] {
+            assert_wrap_fits(text, 0);
+            // Every grapheme but the space at the break gets a line of its own, in order.
+            let lines: Vec<String> = wrap(&Line::raw(text), 0)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let want: Vec<String> = text.chars().filter(|c| *c != ' ').map(String::from).collect();
+            assert_eq!(lines, want, "{text:?}");
+        }
     }
 
     proptest! {

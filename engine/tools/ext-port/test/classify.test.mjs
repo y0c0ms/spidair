@@ -162,9 +162,18 @@ test("lines without a category, or with a mismatched anchor, are not categorized
 });
 
 test("every statement of a multi-line placeholder carries the same category marker", () => {
-  const src = `ctx.ui.custom(\n  (tui) => tui.render(),\n);`;
-  const category = categoryOf(src);
-  assert.equal(category, "ui-components");
+  const events = new Map([["input", "Input"]]);
+  const text = `export default function (pi) {
+  pi.on("input", (event) => {
+    setTimeout(
+      () => {},
+    );
+  });
+}`;
+  const a = analyzeSource(text, { ext: "t", events });
+  const lines = emitLib({ ext: "t", analysis: a, variantOf: (w) => events.get(w) })
+    .split("\n").map((l) => l.trim()).filter((l) => l.startsWith("// TODO(port"));
+  assert.deepEqual(lines, ["setTimeout(", "() => {},", ");"].map((l) => todoMarker("timers", l)));
 });
 
 test("an uncategorized placeholder fails the emitter loudly", () => {

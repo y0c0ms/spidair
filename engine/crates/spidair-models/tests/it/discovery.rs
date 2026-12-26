@@ -303,6 +303,11 @@ async fn a_malformed_auth_file_gives_no_key_without_failing() {
     let d = Arc::new(Discovery::new(dir.path(), providers(&base(&server), &json!({}))));
     d.start().await;
     assert_eq!(ids(&d.models("omniroute")), ["n"]);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests[0].headers.get("authorization").is_none(),
+        "a malformed auth.json sends no key"
+    );
 }
 
 #[tokio::test]

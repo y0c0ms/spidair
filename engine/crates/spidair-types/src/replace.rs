@@ -238,6 +238,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&dst).expect("old file"), "old");
     }
 
+    // Unix renames over an open file whatever the reader asked for.
+    #[cfg(windows)]
     #[test]
     fn a_reader_that_holds_the_target_open_does_not_refuse_the_rename() {
         let dir = tempfile::tempdir().expect("dir");

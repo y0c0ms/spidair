@@ -797,9 +797,10 @@ mod hostile {
         }
     }
 
-    fn paint(d: &WelcomeData, width: u16, height: u16) {
+    fn paint(d: &WelcomeData, width: u16, height: u16) -> Buffer {
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         render(&mut buf, Rect::new(0, 0, width, height), d, &|_, _| {});
+        buf
     }
 
     /// Draws `d` at every width from 0 to 200 and every height from 1 to 60.
@@ -815,6 +816,12 @@ mod hostile {
     /// classes that broke the screen: a variation-selector emoji, guillemets, CJK, fullwidth letters and a path.
     #[test]
     fn every_size_paints_the_hostile_corpus() {
-        paint_every_size(&data("»rename 🎟\u{FE0F} 中文 ｆｕｌｌ a/b", 3));
+        let corpus = data("»rename 🎟\u{FE0F} 中文 ｆｕｌｌ a/b", 3);
+        paint_every_size(&corpus);
+        let painted = paint(&corpus, 200, 60);
+        let wide: String = painted.content.iter().map(ratatui::buffer::Cell::symbol).collect();
+        for part in ["»rename", "中", "ｆ"] {
+            assert!(wide.contains(part), "{part} is not on the screen: {wide}");
+        }
     }
 }

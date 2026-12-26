@@ -37,11 +37,16 @@ mod tests {
     /// One test: the notices are one process-wide list, so the steps of the collection cannot run in parallel tests.
     #[test]
     fn the_notices_are_kept_in_order_once_each_until_taken_then_only_logged() {
+        let lines = crate::log_hook::tests::recorded_lines();
         startup_notice("first notice");
         startup_notice("second notice");
         startup_notice("first notice");
         assert_eq!(take_startup_notices(), ["first notice", "second notice"]);
         startup_notice("after the take");
         assert!(take_startup_notices().is_empty(), "a notice after the take is not kept");
+        assert!(
+            lines.lock().unwrap().iter().any(|l| l == "after the take"),
+            "a notice after the take is logged"
+        );
     }
 }
