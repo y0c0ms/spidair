@@ -9,6 +9,8 @@ a user of the engine sees, not how the code does it, and name the branch. Docs-o
 a line. The commit log keeps the detail; this file is the summary someone reads after a day away.
 
 ## 2026-12-26
+- prompt: a text pasted while a list is open (it goes to the prompt), a recalled prompt and the first line of an attached paste no longer bring invisible control characters into what the model is sent (engine/chaos-refused-spidair)
+- lint: the spelling check leaves downloaded packages (`node_modules`) out, which had turned the nightly gate red (engine/chaos-refused-spidair)
 - prompt: a mouse selection of a wrapped line is drawn where the text is, not shifted to the right over the frame; tests: sixteen crates have a measured mutation score that the weekly run compares (engine/mutation-baselines)
 - lint: the option letters of the command guard are not read as a typo, which had turned main red (engine/rescue-typos)
 - settings: two sessions, or a session and a command, no longer undo each other's settings, pinned folders, starred models, trust decisions or PDF notes; a settings file that is a symlink stays one and keeps its permissions (engine/settings-writer).

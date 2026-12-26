@@ -68,3 +68,30 @@ fn a_big_paste_is_attached_as_a_file_and_the_model_gets_the_reference_line() {
     term.wait_for("The attached text is read.");
     term.quit();
 }
+
+/// Pasted into a list that is open (the attach offer), a text that is none of its choices becomes the prompt's text. It is
+/// sent without the control characters it held, as a paste into the prompt is: the chaos storm's requests held them
+/// (nightly of 2026-12-26), and the mock refuses a request with one.
+#[test]
+fn a_paste_with_control_characters_into_an_open_list_is_sent_without_them() {
+    let h = Harness::new(vec![Reply::Text("Only text arrived.".into())]);
+    let mut term = h.spawn(&[]);
+    term.wait_for(MODEL);
+    let bracketed = |text: &str| format!("\x1b[200~{text}\x1b[201~").into_bytes();
+    term.send(&bracketed(&thirty_lines()));
+    term.wait_for("Pasted 30 lines");
+    term.send(&bracketed("first\nsecond\r\n\x07\x1b[31mred\x1b[0m\x00nul\x7f"));
+    term.wait_for("kept for your prompt");
+    term.send(ESC);
+    term.wait_until_gone("Pasted 30 lines");
+    term.wait_for("[31mred");
+    term.send(ENTER);
+    let requests = wait_for_requests(&h.mock, 1);
+    let texts: Vec<String> = requests.iter().flat_map(user_texts).collect();
+    assert!(
+        texts.iter().any(|t| t == "first\nsecond\n[31mred[0mnul"),
+        "the pasted text without its control characters: {texts:?}"
+    );
+    term.wait_for("Only text arrived.");
+    term.quit();
+}
