@@ -1,0 +1,5 @@
+---
+source: crates/spidair-tui/tests/boot_scene.rs
+expression: "text(60, 20, t)"
+---
+painted rows: 20
