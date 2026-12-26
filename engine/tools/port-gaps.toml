@@ -1,0 +1,60 @@
+# Pi features the Rust engine is checked against, read by engine/tools/port-gaps.py. One [[feature]] per Pi feature:
+#   name    what the row says (a feature, not a file)
+#   pi      regex over the Pi bundle (pi-ai/dist, pi-coding-agent/dist without bundle/): the row's Pi location
+#   rust    regex over the engine's non-test Rust: a match in code means ported (the row is then not listed); a match in
+#           a comment only means not ported, and the comment is the row's file:line; no match means absent
+#   impact  one line. Inferred statements carry "(inferred, confirm)"; the operator confirms them.
+# Pi beta headers (`...-YYYY-MM-DD` strings in pi-ai's api files) that no Rust file contains are listed by the script
+# itself, so a new Pi header appears in the table without a catalog entry.
+
+[[feature]]
+name = "Anthropic message threads (`thread` requests, message-threads beta)"
+pi = "MESSAGE_THREADS_BETA|supportsMessageThreads"
+rust = "message-threads|message threads"
+impact = "(inferred, confirm) Pi continues a server-side thread on api.anthropic.com (compat `supportsMessageThreads`); the engine sends the whole history in each request. Cost effect not measured."
+
+[[feature]]
+name = "Anthropic server-side fallbacks (`fallbacks`, server-side-fallback beta)"
+pi = "SERVER_SIDE_FALLBACK_BETA|allowedFallbackModels"
+rust = "server-side-fallback|server-side fallbacks"
+impact = "(inferred, confirm) For models with `compat.allowedFallbackModels` Pi lets the server fall back to a listed model; the engine sends no `fallbacks`. Other models are unaffected."
+
+[[feature]]
+name = "Anthropic effort messages (mid-conversation effort, `supportsMidConvoEffort`)"
+pi = "MID_CONVERSATION_OUTPUT_CONFIG_BETA|const effortMessages ="
+rust = "MID_CONVERSATION_OUTPUT_CONFIG_BETA"
+impact = "Ported on engine/mid-convo-effort: the request effort stays fixed and each reply carries its level as a system marker with output_config.effort (beta mid-conversation-output-config), so a level change keeps the prompt cache (operator rule 1)."
+
+[[feature]]
+name = "Anthropic strict tools (`strict` tool schemas, `supportsStrictTools`)"
+pi = "supportsStrictTools"
+rust = "StrictOpts|mark_strict_limited"
+
+[[feature]]
+name = "Anthropic inline tools (inline-tools beta, native mid-conversation tool changes)"
+pi = "INLINE_TOOLS_BETA"
+rust = "INLINE_TOOLS_BETA"
+
+[[feature]]
+name = "OpenAI-compatible grammar (custom) tools (`supportsOpenAIGrammarTools`)"
+pi = "compat\\.supportsOpenAIGrammarTools"
+rust = "Not ported: grammar|grammar \\(custom\\)"
+impact = "(inferred, confirm) Pi sends a custom tool's input as a grammar-constrained property when the model sets `supportsOpenAIGrammarTools`; the engine does not, so the server does not constrain those tool inputs."
+
+[[feature]]
+name = "OpenAI-compatible custom thinking budgets (model `thinkingBudgets`)"
+pi = "thinkingBudgets: options\\?\\.thinkingBudgets"
+rust = "custom `thinkingBudgets`"
+impact = "(inferred, confirm) A model's own `thinkingBudgets` are ignored; the default per-level budgets are sent (openai.rs, the thinking budget fields)."
+
+[[feature]]
+name = "OpenRouter provider routing (`openRouterRouting`) and reported cost"
+pi = "model\\.compat\\?\\.openRouterRouting"
+rust = "OpenRouter.s reported cost|routing preferences"
+impact = "(inferred, confirm) Pi sends the model's routing preferences as the request's `provider` field and reads OpenRouter's reported cost; the engine does neither."
+
+[[feature]]
+name = "OpenAI Responses API (`openai-responses` wire API)"
+pi = "Fixed reasoning.effort while configuration_update"
+rust = "openai-responses"
+impact = "In progress on engine/openai-responses (634c40e9, 6726a0d6, 9966433d; not merged): the Responses wire API is not on main. The `openai-responses` strings in main's Rust are test fixtures only."
