@@ -70,7 +70,13 @@ fn shown(root: &Path, now: Instant) -> BoardView {
     let mut board = BoardView::new();
     board.set_cwd(root.to_path_buf());
     board.tick_shown(now, true);
+    board.settle();
     board
+}
+
+/// The scan that is due at `now`, to its end; whether the cards changed.
+fn rescan(board: &mut BoardView, now: Instant) -> bool {
+    board.tick_shown(now, true) | board.settle()
 }
 
 fn titles(board: &BoardView, row: Row) -> Vec<String> {
@@ -128,12 +134,13 @@ fn a_shown_board_rescans_every_five_seconds_and_reports_only_a_change() {
         !board.tick_shown(now + Duration::from_secs(1), true),
         "no scan before the interval"
     );
+    assert!(board.scanning.is_none(), "nor one under way");
     assert!(
-        board.tick_shown(now + SCAN_EVERY, true),
+        rescan(&mut board, now + SCAN_EVERY),
         "the change is seen at the interval"
     );
     assert_eq!(titles(&board, Row::Review), ["2026-12-20-a"]);
-    assert!(!board.tick_shown(now + SCAN_EVERY * 2, true), "no change, no redraw");
+    assert!(!rescan(&mut board, now + SCAN_EVERY * 2), "no change, no redraw");
 }
 
 #[test]
@@ -149,7 +156,7 @@ fn a_card_is_marked_unsaved_while_git_sees_a_change_to_it() {
         card("review", "moved"),
     )
     .expect("write");
-    board.tick_shown(now + SCAN_EVERY, true);
+    rescan(&mut board, now + SCAN_EVERY);
     assert!(board.cards()[0].unsaved, "an uncommitted move is unsaved");
 }
 
@@ -931,6 +938,11 @@ fn an_empty_board_says_why_under_its_rows_when_there_is_a_line_for_it() {
     assert!(!ten.iter().any(|l| l.contains("Drag a card")));
     let nine = draw_at(&mut board, 100, 9);
     assert!(!nine.iter().any(|l| l.contains("No cards here.")), "{nine:?}");
+    // Higher than its seven rows of four lines: under them, wherever the panel ends.
+    for height in 30..60 {
+        let tall = draw_at(&mut board, 100, height);
+        assert!(tall[29].starts_with("No cards here."), "{height}: {tall:?}");
+    }
 }
 
 #[test]
@@ -952,7 +964,7 @@ fn a_row_that_just_fits_has_no_scrollbar_of_its_own() {
 
 #[test]
 fn shifted_arrows_on_an_empty_row_are_still_the_boards() {
-    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let dir = repo(&[]);
     let mut board = shown(dir.path(), Instant::now());
     assert_eq!(board.cursor(), Cursor { row: 0, index: 0 }, "Needs you, empty");
     for code in [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right] {
@@ -968,4 +980,83 @@ fn shifted_arrows_on_an_empty_row_are_still_the_boards() {
 fn the_key_list_names_the_moves() {
     let keys: Vec<&str> = BoardView::new().key_help().iter().map(|k| k.key).collect();
     assert!(keys.contains(&"shift+↑↓") && keys.contains(&"shift+←→"), "{keys:?}");
+}
+
+#[test]
+fn a_shown_board_has_a_card_selected_and_a_rescan_keeps_that_one() {
+    let dir = repo(&[
+        ("2026-12-19-b.md", card("backlog", "b")),
+        ("2026-12-18-c.md", card("backlog", "c")),
+        ("2026-12-17-d.md", card("review", "d")),
+    ]);
+    let now = Instant::now();
+    let mut board = shown(dir.path(), now);
+    let selected = |board: &BoardView| board.selected().map(|i| board.cards()[i].id.clone());
+    assert_eq!(
+        board.selected().map(|i| board.cards()[i].row),
+        Row::ALL.iter().copied().find(|r| !board.row_items(*r).is_empty())
+    );
+    board.select(board.position_of("2026-12-18-c").unwrap());
+    // A new card goes in front of it, and later its row changes on disk.
+    let changes = dir.path().join(CHANGES_DIR);
+    fs::write(changes.join("2026-12-20-a.md"), card("backlog", "a")).unwrap();
+    assert!(rescan(&mut board, now + SCAN_EVERY));
+    assert_eq!(selected(&board).as_deref(), Some("2026-12-18-c"));
+    fs::write(changes.join("2026-12-18-c.md"), card("review", "c moved")).unwrap();
+    rescan(&mut board, now + SCAN_EVERY * 2);
+    assert_eq!(selected(&board).as_deref(), Some("2026-12-18-c"));
+    // Its file goes: a card near it, and with the row empty one of another row.
+    fs::remove_file(changes.join("2026-12-18-c.md")).unwrap();
+    rescan(&mut board, now + SCAN_EVERY * 3);
+    assert_eq!(selected(&board).as_deref(), Some("2026-12-17-d"));
+    fs::remove_file(changes.join("2026-12-17-d.md")).unwrap();
+    rescan(&mut board, now + SCAN_EVERY * 4);
+    assert_eq!(selected(&board).as_deref(), Some("2026-12-20-a"));
+    for name in ["2026-12-19-b.md", "2026-12-20-a.md"] {
+        fs::remove_file(changes.join(name)).unwrap();
+    }
+    rescan(&mut board, now + SCAN_EVERY * 5);
+    assert_eq!((selected(&board), board.cursor().index), (None, 0));
+}
+
+/// Git ran on the thread that draws and reads the keys: on a slow disk every key waited for it.
+#[test]
+fn a_scan_runs_beside_the_screen_and_the_board_says_that_it_reads() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    let now = Instant::now();
+    let mut board = BoardView::new();
+    board.set_cwd(dir.path().to_path_buf());
+    assert!(!board.tick_shown(now, true), "the first tick only starts the scan");
+    assert!(board.cards().is_empty() && board.scanning.is_some());
+    assert!(draw_at(&mut board, 100, 10).join("\n").contains("Reading the cards"));
+    assert_eq!(board.deadline_shown(now, true), Some(now + super::scan::POLL));
+    assert!(board.settle());
+    assert_eq!(board.cards().len(), 1);
+    assert_eq!(board.deadline_shown(now, true), Some(now + SCAN_EVERY));
+    // A folder without cards is told from one that is still being read.
+    let empty = tempfile::tempdir().expect("a temp dir");
+    board.set_cwd(empty.path().to_path_buf());
+    assert!(draw_at(&mut board, 100, 10).join("\n").contains("Reading the cards"));
+    assert!(rescan(&mut board, now), "the note changes");
+    assert!(draw_at(&mut board, 100, 10).join("\n").contains("No cards here"));
+}
+
+#[test]
+fn a_scan_that_began_before_a_move_does_not_bring_the_old_cards_back() {
+    let dir = repo(&[("2026-12-20-a.md", card("backlog", "a"))]);
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "a card"]);
+    let now = Instant::now();
+    let mut board = shown(dir.path(), now);
+    board.tick_shown(now + SCAN_EVERY, true);
+    assert!(board.scanning.is_some());
+    board.move_to("2026-12-20-a", Row::Review.index());
+    assert!(board.scanning.is_none(), "its answer is not taken");
+    assert_eq!(titles(&board, Row::Review), ["2026-12-20-a"]);
+    assert!(
+        board.cards()[0].unsaved,
+        "the move is not committed, without asking git"
+    );
+    rescan(&mut board, now + SCAN_EVERY);
+    assert_eq!(titles(&board, Row::Review), ["2026-12-20-a"]);
 }

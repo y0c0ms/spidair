@@ -633,6 +633,7 @@ fn board_app() -> (tempfile::TempDir, App, (u16, u16), u16) {
     let board = app.side.view_mut::<BoardView>().expect("the Board");
     board.set_cwd(dir.path().to_path_buf());
     board.tick_shown(Instant::now(), true);
+    board.settle();
     app.select_view("board");
     // With the keys, so the welcome screen of a new session does not hold the column back.
     app.side.set_focused(true);

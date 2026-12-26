@@ -21,14 +21,17 @@
 //! - The bottom line says what a drag will do, or what the last move did.
 //!
 //! The view writes only a move and a reorder (see [`mod@write`]). Its cards are read from `docs/engine/changes/` (see
-//! [`card`]) only while the tab is shown: a scan on the first draw, then every [`SCAN_EVERY`]. Hidden, it has no timer
+//! [`card`]) only while the tab is shown: a scan on the first draw, then every [`SCAN_EVERY`], on a thread of its own
+//! ([`mod@scan`]). Hidden, it has no timer
 //! and does no work (`~/works/perf-audit-20261220.md`, R2).
 
 mod card;
 mod render;
+mod scan;
 mod write;
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -37,7 +40,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 pub use card::{CHANGES_DIR, Card, CardStore, Row};
-use card::{repo_root, unsaved_paths};
+use scan::Scanning;
 use write::{WriteError, move_card, rank_card, ranks_for};
 
 use super::{Badge, KeyHelp, RenderCtx, SideView, ViewIcon};
@@ -124,11 +127,18 @@ struct CardDrag {
 pub struct BoardView {
     /// The session's folder; the repository is found from it on the first scan.
     cwd: Option<PathBuf>,
-    /// The folder and the repository top level found for it (`None` outside a repository).
+    /// The folder and the repository top level found for it (`None` outside a repository). `None` until the folder's cards were
+    /// read once: an empty Board says until then that it is reading.
     root: Option<(PathBuf, Option<PathBuf>)>,
     store: CardStore,
+    /// The scan under way, on a thread of its own; it has the `store` meanwhile.
+    scanning: Option<Scanning>,
+    /// The card files git reported as changed at the last scan.
+    unsaved: HashSet<PathBuf>,
     cards: Vec<Card>,
     cursor: Cursor,
+    /// The id of the card at the cursor: a scan that puts another card before it moves the cursor along.
+    selected_id: Option<String>,
     /// The first visible card of each row (its horizontal scroll).
     scroll: [usize; Row::ALL.len()],
     /// The first visible row (the rows scroll up and down when the panel is short).
@@ -174,8 +184,11 @@ impl BoardView {
             cwd: None,
             root: None,
             store: CardStore::default(),
+            scanning: None,
+            unsaved: HashSet::new(),
             cards: Vec::new(),
             cursor: Cursor::default(),
+            selected_id: None,
             scroll: [0; Row::ALL.len()],
             band_top: 0,
             opened: None,
@@ -202,12 +215,14 @@ impl BoardView {
         self.cwd = Some(cwd);
         self.root = None;
         self.store = CardStore::default();
+        // A scan of the folder before is not this one's.
+        self.scanning = None;
         self.cards.clear();
         self.drag = None;
         self.notice = None;
         self.scanned = None;
         self.opened = None;
-        self.clamp_cursor();
+        self.keep_selection();
     }
 
     /// Opens the tab at the full width of its panel (Alt+Shift+B), or back at the user's width.
@@ -225,6 +240,17 @@ impl BoardView {
     #[must_use]
     pub fn cards(&self) -> &[Card] {
         &self.cards
+    }
+
+    /// Waits for the scan under way; whether the cards changed.
+    #[cfg(test)]
+    pub(crate) fn settle(&mut self) -> bool {
+        let mut changed = false;
+        while self.scanning.is_some() {
+            changed |= self.take_scan();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        changed
     }
 
     /// The number of items in Needs you: the cards whose status is `needs-you` (the badge).
@@ -313,7 +339,7 @@ impl BoardView {
         self.notice = Some(Notice { text, refused });
         // A write of the same length within the clock's tick would keep the file's stamp: read every card again.
         self.store = CardStore::default();
-        self.scan(Instant::now());
+        self.reread(id);
         if let Some(at) = self.position_of(id) {
             self.select(at);
         }
@@ -427,52 +453,6 @@ impl BoardView {
         }
     }
 
-    /// The cards are read again, and the tab's state follows them (a card that left a row, a card whose details are
-    /// open that is gone). Returns true when the cards changed.
-    fn scan(&mut self, now: Instant) -> bool {
-        let Some(cwd) = self.cwd.clone() else {
-            return false;
-        };
-        let known = match &self.root {
-            Some((for_cwd, root)) if *for_cwd == cwd => Some(root.clone()),
-            _ => None,
-        };
-        let root = if let Some(root) = known {
-            root
-        } else {
-            let root = repo_root(&cwd);
-            self.root = Some((cwd, root.clone()));
-            root
-        };
-        let cards = match root {
-            Some(root) => {
-                let unsaved = unsaved_paths(&root);
-                self.store.refresh(&root.join(CHANGES_DIR), &unsaved)
-            }
-            None => Vec::new(),
-        };
-        self.scanned = Some(now);
-        let changed = cards != self.cards;
-        self.cards = cards;
-        self.clamp_cursor();
-        if let Some(id) = self.opened.clone()
-            && !self.cards.iter().any(|c| c.id == id)
-        {
-            self.close();
-        }
-        changed
-    }
-
-    /// Keeps the cursor on a card that exists: the row's last card when the row shrank, row 0 when it is empty.
-    fn clamp_cursor(&mut self) {
-        let len = self.row_items(Row::ALL[self.cursor.row]).len();
-        if len == 0 {
-            self.cursor.index = 0;
-        } else if self.cursor.index >= len {
-            self.cursor.index = len - 1;
-        }
-    }
-
     /// The index of the card a cursor points at.
     fn item(&self, cursor: Cursor) -> Option<usize> {
         self.row_items(Row::ALL[cursor.row]).get(cursor.index).copied()
@@ -481,6 +461,7 @@ impl BoardView {
     /// Selects `cursor` and keeps it on screen: the row scrolls sideways to it.
     fn select(&mut self, cursor: Cursor) {
         self.cursor = cursor;
+        self.remember_selection();
         self.follow = true;
         self.active_row = cursor.row;
         let row = cursor.row;
@@ -751,13 +732,20 @@ impl SideView for BoardView {
         if !shown {
             return false;
         }
+        let changed = self.take_scan();
         let due = !was_shown || self.scanned.is_none_or(|at| now.duration_since(at) >= SCAN_EVERY);
-        due && self.scan(now)
+        if due && self.scanning.is_none() {
+            self.scan(now);
+        }
+        changed
     }
 
     fn deadline_shown(&self, now: Instant, shown: bool) -> Option<Instant> {
         if !shown {
             return None;
+        }
+        if self.scanning.is_some() {
+            return Some(now + scan::POLL);
         }
         Some(self.scanned.map_or(now, |at| at + SCAN_EVERY))
     }

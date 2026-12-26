@@ -52,6 +52,11 @@ fn at(screen: &str, text: &str) -> (u16, u16) {
     panic!("`{text}` is on the screen:\n{}", ruler(screen));
 }
 
+/// Waits until the Board stands still: it reads its cards beside the screen, so they can show while the tab slides in.
+fn settled(term: &Term) {
+    term.wait_settled(Duration::from_millis(300));
+}
+
 #[test]
 fn alt_eight_shows_the_board_with_the_repository_cards_in_their_rows() {
     let (h, mut term) = session_at(Some(200));
@@ -71,6 +76,7 @@ fn alt_eight_shows_the_board_with_the_repository_cards_in_their_rows() {
     );
     term.send(&[0x1b, b'8']);
     term.wait_for("Update shlex");
+    settled(&term);
     let screen = term.screen();
     assert!(
         screen.contains("Alpha review"),
@@ -102,6 +108,7 @@ fn a_click_selects_a_card_and_enter_opens_its_details_until_esc() {
     );
     term.send(&[0x1b, b'8']);
     term.wait_for("Alpha review");
+    settled(&term);
     let screen = term.screen();
     let (column, row) = at(&screen, "Alpha review");
     click(&mut term, column, row);
@@ -134,6 +141,7 @@ fn alt_b_shows_the_board_at_full_width() {
     );
     term.send(&[0x1b, b'8']);
     term.wait_for("Update shlex");
+    settled(&term);
     let before = divider(&term.screen()).1;
     term.send(&[0x1b, b'B']); // Alt+Shift+B: ESC and an uppercase B
     term.wait_settled(Duration::from_millis(400));
@@ -169,8 +177,7 @@ fn shift_down_moves_the_selected_card_one_row_and_writes_its_status() {
     write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
     term.send(&[0x1b, b'8']);
     term.wait_for("Alpha card");
-    let (column, row) = at(&term.screen(), "Alpha card");
-    click(&mut term, column, row);
+    // The Board's only card is selected as it shows: a click would open it.
     term.wait_settled(Duration::from_millis(300));
     term.send(b"\x1b[1;2B");
     term.wait_for("Moved to Proposed");
@@ -186,6 +193,7 @@ fn a_card_dragged_to_another_row_moves_there() {
     write_card(&h.cwd, "2026-12-20-alpha", "backlog", "Alpha card", "moves");
     term.send(&[0x1b, b'8']);
     term.wait_for("Alpha card");
+    settled(&term);
     let screen = term.screen();
     let (column, row) = at(&screen, "Alpha card");
     let (_, review_row) = at(&screen, "Review");

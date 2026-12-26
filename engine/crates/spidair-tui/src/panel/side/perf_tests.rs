@@ -293,6 +293,7 @@ fn board_fixture(now: Instant) -> BoardView {
     let mut view = BoardView::new();
     view.set_cwd(root);
     view.tick_shown(now, true);
+    view.settle();
     view
 }
 

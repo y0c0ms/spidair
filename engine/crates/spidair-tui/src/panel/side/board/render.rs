@@ -114,9 +114,14 @@ fn draw_rows(view: &mut BoardView, area: Rect, buf: &mut Buffer, cx: &RenderCtx<
         draw_status(view, area, buf, cx);
     }
     // An empty Board says why, under the rows: it reads the project's change records, and this folder may have none.
-    let used = u16::try_from(bands).unwrap_or(0) * CARD_H;
+    // A tall panel has room for more bands than there are rows.
+    let used = u16::try_from(bands.min(Row::ALL.len())).unwrap_or(0) * CARD_H;
     if empty && used + 1 < area.height {
-        let note = "No cards here. The Board reads docs/engine/changes/*.md of the folder this session runs in.";
+        let note = if view.root.is_some() {
+            "No cards here. The Board reads docs/engine/changes/*.md of the folder this session runs in."
+        } else {
+            "Reading the cards..."
+        };
         buf.set_stringn(
             area.x,
             area.y + used + 1,
