@@ -505,6 +505,8 @@ fn a_level_change_keeps_the_earlier_items_byte_identical() {
 #[test]
 fn no_two_configuration_updates_are_adjacent() {
     let mut history = fixture_history();
+    // An empty reply sends no items, so it must send no update either: the next turn's would follow it directly.
+    history.push(Message::Assistant(turn("gpt-6-luna", Some("high"), Vec::new())));
     history.push(Message::Assistant(turn(
         "gpt-6-luna",
         Some("high"),

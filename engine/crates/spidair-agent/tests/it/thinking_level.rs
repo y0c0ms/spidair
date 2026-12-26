@@ -158,6 +158,15 @@ async fn a_reply_records_the_request_settings_only_on_a_mid_convo_model() {
         spidair_provider::request_settings(&mid_convo, "", &agent.next_request_tools()).as_deref(),
         "the reply names the settings its request was sent with"
     );
+    let recorded = settings(agent.messages()).expect("a mid-convo reply records its settings");
+    let digests: Vec<&str> = recorded.split('/').skip(1).collect();
+    assert_eq!(digests.len(), 2, "a version, the system prompt, the tools: {recorded}");
+    for digest in digests {
+        assert!(
+            digest.len() == 16 && digest.chars().all(|c| c.is_ascii_hexdigit()),
+            "{recorded}"
+        );
+    }
     let plain = Agent::new(AgentConfig::new(Mock::new(vec![text("one")]), Model::default()));
     plain.prompt(UserMessage::new("first")).await;
     assert_eq!(

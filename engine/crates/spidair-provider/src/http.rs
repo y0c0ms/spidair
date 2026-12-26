@@ -1124,7 +1124,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_after_of_exactly_the_maximum_is_waited_for_not_refused() {
-        let (url, _) = answering(
+        let (url, count) = answering(
             "HTTP/1.1 429 Too Many Requests\r\nretry-after: 60\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno",
         )
         .await;
@@ -1144,12 +1144,16 @@ mod tests {
             tx,
             limits,
         );
-        // The server asks for the longest delay the client takes: the request waits it out (the wait outlasts this bound).
+        // The server asks for the longest delay the client takes: the request waits it out. The bound outlasts the first
+        // backoff (0.5 s at most), so a request that did not wait for the server's delay is sent again inside it.
         assert!(
-            tokio::time::timeout(Duration::from_millis(500), run_once)
-                .await
-                .is_err(),
+            tokio::time::timeout(Duration::from_secs(2), run_once).await.is_err(),
             "a request is not ended at once by a delay of exactly the maximum"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "nothing is sent again inside the delay"
         );
     }
 
@@ -1244,6 +1248,8 @@ mod tests {
 
 #[cfg(test)]
 mod stall_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -1294,16 +1300,19 @@ mod stall_tests {
         tokio::time::sleep(hold).await;
     }
 
-    /// A local server that reads each request and never answers it.
-    async fn silent_server() -> String {
+    /// A local server that reads each request and never answers it, and counts the requests.
+    async fn silent_server() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}/v1/messages", listener.local_addr().expect("address"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&count);
         tokio::spawn(async move {
             while let Ok((sock, _)) = listener.accept().await {
+                served.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(hold_silently(sock));
             }
         });
-        url
+        (url, count)
     }
 
     async fn hold_silently(mut sock: TcpStream) {
@@ -1398,7 +1407,7 @@ mod stall_tests {
 
     #[tokio::test]
     async fn a_request_with_no_response_is_retried_then_ends_as_a_stall() {
-        let url = silent_server().await;
+        let (url, count) = silent_server().await;
         let events = run_to_end(url, both(Duration::from_millis(100))).await;
         match events.last() {
             Some(AssistantEvent::Error { message, retryable, .. }) => {
@@ -1408,6 +1417,7 @@ mod stall_tests {
             }
             other => panic!("expected an error after the retries, got {other:?}"),
         }
+        assert_eq!(count.load(Ordering::SeqCst), 4, "the first request and three retries");
     }
 
     /// A model of `api` with the `compat` switches given (provider-level `compat` is what a models.json entry sets).
@@ -1544,7 +1554,7 @@ mod stall_tests {
 
     #[tokio::test]
     async fn the_response_head_wait_has_its_own_limit_apart_from_the_body_idle_limit() {
-        let url = silent_server().await;
+        let (url, _) = silent_server().await;
         let limits = StreamLimits {
             head: Duration::from_millis(100),
             idle: Duration::from_mins(10),

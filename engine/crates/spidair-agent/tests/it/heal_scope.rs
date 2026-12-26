@@ -2,11 +2,13 @@
 //! 400 can be about the account, a header or the size of the request: a history that is fine must survive all of them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
 use spidair_agent::{Agent, AgentConfig, AgentEvents, CompactOutcome, Compaction};
 use spidair_types::{AgentEvent, BoxFuture, CancelToken, Error, LOCAL_SUMMARY, Message, Model, Result, UserMessage};
+use tokio::sync::Notify;
 
 use crate::common::{self, Mock, Reply, call, calls, text};
 
@@ -118,15 +120,21 @@ async fn a_repair_that_helped_is_recorded_once_it_is_accepted() {
     );
 }
 
-/// A compaction that waits for its cancel.
-struct Waits;
+/// A compaction that waits for its cancel, and tells when it was entered and when the cancel ended it.
+#[derive(Default)]
+struct Waits {
+    entered: Notify,
+    aborted: AtomicBool,
+}
 impl Compaction for Waits {
     fn threshold(&self, _model: &Model) -> Option<u64> {
         None
     }
     fn compact<'a>(&'a self, _: &'a [Message], cancel: CancelToken) -> BoxFuture<'a, Result<CompactOutcome>> {
         Box::pin(async move {
+            self.entered.notify_one();
             cancel.cancelled().await;
+            self.aborted.store(true, Ordering::SeqCst);
             Err(Error::Aborted)
         })
     }
@@ -141,18 +149,25 @@ async fn an_esc_during_the_overflow_compaction_repairs_nothing() {
         text("never sent"),
     ]);
     let mut cfg = AgentConfig::new(mock.clone(), common::model());
-    cfg.compaction = Some(Arc::new(Waits));
+    let compaction = Arc::new(Waits::default());
+    cfg.compaction = Some(compaction.clone());
     let agent = Agent::new(cfg);
     agent.prompt(UserMessage::new("first question")).await;
     agent.prompt(UserMessage::new("second question")).await;
     let run = agent.clone();
     let run = tokio::spawn(async move { run.prompt(UserMessage::new("third question")).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), compaction.entered.notified())
+        .await
+        .expect("the overflow is compacted");
     agent.abort();
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        compaction.aborted.load(Ordering::SeqCst),
+        "the Esc ended the compaction"
+    );
     assert_eq!(mock.count(), 3);
     assert_history_is_whole(&agent);
 }

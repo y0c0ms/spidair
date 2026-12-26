@@ -369,6 +369,20 @@ async fn rate_limit_is_retried_with_retry_after() {
     assert_eq!(last(&events).0.text(), "after retry");
     assert_eq!(mock.seen().len(), 3);
     assert_eq!(events.iter().filter(|e| **e == AssistantEvent::Start).count(), 1);
+
+    // the delay of the body's RetryInfo is the one used: a long one ends the request at once, naming it
+    let mock = Mock::start(vec![Reply::Status(
+        503,
+        vec![],
+        r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3600s"}]}}"#
+            .into(),
+    )])
+    .await;
+    let m = gemini(&mock.url, "gemini-2.5-flash");
+    let events = collect(provider(&m).as_ref(), request(&m)).await;
+    let text = last(&events).0.error_message.clone().unwrap_or_default();
+    assert!(text.starts_with("Server requested 3600s retry delay"), "{text}");
+    assert_eq!(mock.seen().len(), 1);
 }
 
 #[tokio::test]

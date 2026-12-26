@@ -169,16 +169,31 @@ async fn a_notice_never_causes_a_request_and_rides_on_the_next_one() {
 /// make a run that would end take another turn.
 #[tokio::test]
 async fn a_notice_during_a_run_joins_its_next_turn_only_when_there_is_one() {
-    let mock = Mock::new(vec![calls(vec![call("c1", "echo", json!({"text": "x"}))])]);
+    let mock = Mock::new(vec![calls(vec![call("c1", "gated", json!({}))])]);
     mock.push_fn(|_| Reply::Text("done".into()));
-    let agent = agent(&mock);
+    let (gate, entered) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut cfg = AgentConfig::new(Arc::clone(&mock) as Arc<dyn Provider>, spidair_types::Model::default());
+    cfg.system_prompt = "You are a test.".into();
+    cfg.tools = vec![Arc::new(Gated {
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+    })];
+    let agent = Agent::new(cfg);
     agent.notice(UserMessage::new("NOTICE-2"));
     agent.start(UserMessage::new("go"));
+    entered.notified().await;
+    agent.notice(UserMessage::new("NOTICE-DURING"));
+    gate.notify_one();
     agent.wait_idle().await;
     assert_eq!(mock.count(), 2, "the tool turn and its answer, nothing more");
     assert!(
         carries(&mock.request(0), "NOTICE-2"),
         "a queued notice rides on the run's first request"
+    );
+    assert!(!carries(&mock.request(0), "NOTICE-DURING"));
+    assert!(
+        carries(&mock.request(1), "NOTICE-DURING"),
+        "a notice during a tool call joins the run's next turn"
     );
     agent.notice(UserMessage::new("NOTICE-3"));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -14,7 +14,8 @@ use spidair_types::{BoxFuture, Message, UserMessage, ids};
 use tokio::sync::Notify;
 
 const RATE_LIMIT: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
-const OVERFLOW: &str = "prompt is too long: 213462 tokens > 200000 maximum";
+/// An overflow that reads like a limit too.
+const OVERFLOW: &str = "429 prompt is too long: 213462 tokens > 200000 maximum";
 const MIN: Duration = Duration::from_mins(1);
 const HOUR: Duration = Duration::from_hours(1);
 /// The slack the wall clock needs against the paused tokio clock.

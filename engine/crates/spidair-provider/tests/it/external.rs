@@ -27,6 +27,8 @@ fn node_available() -> bool {
 macro_rules! need_node {
     () => {
         if !node_available() {
+            // Without node these tests check nothing: fine on a bare machine, not in CI, which installs it.
+            assert!(std::env::var_os("CI").is_none(), "CI without node on PATH");
             eprintln!("skipped: node is not on PATH");
             return;
         }

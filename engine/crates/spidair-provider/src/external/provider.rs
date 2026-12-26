@@ -370,8 +370,8 @@ mod tests {
     use crate::recorded;
 
     #[test]
-    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
-        // The external provider sends the effort as `options.reasoning` in every request: the fixed one, so it is the same.
+    fn a_level_change_moves_only_options_reasoning() {
+        // No cache-safe switch here: the program is sent the request's level as `options.reasoning`, and nothing else moves.
         let model = spidair_types::Model {
             id: "agent".into(),
             api: super::super::EXTERNAL_API.into(),
@@ -396,10 +396,14 @@ mod tests {
             }
             body
         };
-        let previous = flat(stream_request(&req, "stream-1"));
+        let mut previous = flat(stream_request(&req, "stream-1"));
         req.messages.push(recorded::answer(&model, "six"));
         req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        req.thinking = spidair_types::ThinkingLevel::Low;
         let next = flat(stream_request(&req, "stream-1"));
+        assert_eq!(previous["options"]["reasoning"], "high");
+        assert_eq!(next["options"]["reasoning"], "low");
+        previous["options"]["reasoning"] = "low".into();
         recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
     }
 
@@ -423,10 +427,10 @@ mod tests {
             !message.contains("crashed"),
             "{MAX_RESTARTS} crashes allow a restart: {message}"
         );
-        crashes_at(MAX_RESTARTS + 2);
+        crashes_at(MAX_RESTARTS + 1);
         let message = provider.live().await.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(
-            message.contains(&format!("crashed {} times in 60 s", MAX_RESTARTS + 2)),
+            message.contains(&format!("crashed {} times in 60 s", MAX_RESTARTS + 1)),
             "{message}"
         );
     }

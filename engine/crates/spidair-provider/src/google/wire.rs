@@ -657,7 +657,8 @@ mod tests {
     use crate::recorded;
 
     #[test]
-    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
+    fn a_level_change_moves_only_the_thinking_budget() {
+        // No cache-safe switch here: a level that reaches the wire is another thinking budget, and nothing else moves.
         let model = Model {
             id: "gemini-2.5-pro".into(),
             api: "google-generative-ai".into(),
@@ -672,10 +673,15 @@ mod tests {
         req.system_prompt = "be brief".into();
         req.thinking = ThinkingLevel::High;
         req.messages = recorded::thinking_history(&model);
-        let previous = request_body(&req, &model).expect("a request body");
+        let mut previous = request_body(&req, &model).expect("a request body");
         req.messages.push(recorded::answer(&model, "six"));
         req.messages.push(recorded::changed_turn("then 4 + 4?"));
+        req.thinking = ThinkingLevel::Low;
         let next = request_body(&req, &model).expect("a request body");
+        let budget = "/generationConfig/thinkingConfig/thinkingBudget";
+        assert_eq!(previous.pointer(budget), Some(&json!(32768)));
+        assert_eq!(next.pointer(budget), Some(&json!(2048)));
+        *previous.pointer_mut(budget).expect("a budget") = json!(2048);
         recorded::assert_bytes_before_new_message_identical(&previous, &next, "contents");
     }
 
@@ -700,12 +706,6 @@ mod tests {
         }
         assert_eq!(budget("gemini-2.5-pro", ThinkingLevel::High), 32768);
         assert_eq!(budget("gemini-2.0-flash", ThinkingLevel::High), -1);
-    }
-
-    #[test]
-    fn signatures_must_be_base64() {
-        assert!(is_base64("QUJD") && is_base64("QUI=") && is_base64("QQ=="));
-        assert!(!is_base64("") && !is_base64("QUJ") && !is_base64("QU!D") && !is_base64("Q==="));
     }
 
     #[test]

@@ -477,7 +477,48 @@ fn options(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidair_types::{ToolCall, ToolResultMessage, UserMessage};
+    use crate::config::AgentConfig;
+    use spidair_types::{AssistantEvent, Model, Provider, StreamRequest, ToolCall, ToolResultMessage, UserMessage};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    /// The provider of an agent that sends no request.
+    struct NoRequests;
+
+    impl Provider for NoRequests {
+        fn stream(&self, _: StreamRequest, _: CancelToken) -> mpsc::Receiver<AssistantEvent> {
+            mpsc::channel(1).1
+        }
+    }
+
+    /// An Esc can land between a refused response and its repair: the conversation is then left as it is.
+    #[test]
+    fn a_cancelled_run_repairs_no_content_refusal() {
+        let refused = AssistantMessage {
+            stop_reason: StopReason::Error,
+            error_message: Some(r#"400 {"type":"error","error":{"message":"Could not process the request"}}"#.into()),
+            ..AssistantMessage::default()
+        };
+        let agent = Agent::new(AgentConfig::new(Arc::new(NoRequests), Model::default()));
+        let history: Vec<Message> = vec![
+            UserMessage::new("first question").into(),
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::text("first answer")],
+                ..AssistantMessage::default()
+            }),
+            UserMessage::new("second question").into(),
+            Message::Assistant(refused.clone()),
+        ];
+        agent.replace_messages(history.clone());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let next = after_refusal(&agent, refused.clone(), &mut Healing::default(), &cancel);
+        assert!(matches!(next, Next::Stop(_)));
+        assert_eq!(agent.messages(), history);
+        // The same refusal without the Esc is repaired.
+        let next = after_refusal(&agent, refused, &mut Healing::default(), &CancelToken::new());
+        assert!(matches!(next, Next::Retry(_)));
+    }
 
     #[test]
     fn the_reason_is_the_api_message_and_is_shortened() {

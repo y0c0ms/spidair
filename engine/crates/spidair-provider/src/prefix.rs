@@ -574,6 +574,13 @@ mod tests {
         let a = fingerprint(&json!({"model": "m", "system": SYSTEM}));
         assert_eq!(a.components[2].kind, Kind::System);
         assert_eq!(a.components[2].text, "\"s\"");
+        let b = fingerprint(&json!({"model": "m", "system": [{"type": "text", "text": SYSTEM}]}));
+        assert_eq!(b.components[2].kind, Kind::System);
+        assert_ne!(b.components[2].text, a.components[2].text);
+        assert_eq!(
+            b.settings, a.settings,
+            "the system prompt is not a setting in either form"
+        );
     }
 
     #[test]

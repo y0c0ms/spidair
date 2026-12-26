@@ -265,14 +265,26 @@ mod tests {
             content: vec![ContentBlock::text("late")],
             ..ToolResultMessage::default()
         });
+        let call = Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall::new(
+                "c1",
+                "read",
+                serde_json::json!({}),
+            ))],
+            ..AssistantMessage::default()
+        });
         let huge = Message::ToolResult(ToolResultMessage {
-            tool_call_id: "nobody".into(),
+            tool_call_id: "c1".into(),
             tool_name: "read".into(),
             content: vec![ContentBlock::text(big)],
             ..ToolResultMessage::default()
         });
-        let plan = repairs(&[orphan, huge], None);
-        assert_eq!(plan.len(), 2);
+        let plan = repairs(&[orphan, call, huge], None);
+        let reasons: Vec<(usize, &str)> = plan.iter().map(|r| (r.index, r.reason.as_str())).collect();
+        assert_eq!(
+            reasons,
+            [(0, "tool output without a call"), (2, "tool output too large")]
+        );
         assert!(plan.iter().all(|r| r.block.is_none()));
     }
 

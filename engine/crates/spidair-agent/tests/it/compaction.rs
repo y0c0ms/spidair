@@ -693,11 +693,21 @@ async fn manual_compact_waits_for_a_polling_subscriber_which_saw_every_earlier_e
     let compaction = Recording::new(None);
     let agent = agent_with(provider.clone(), Some(compaction.clone()));
     let message_ends = Arc::new(AtomicUsize::new(0));
-    let collector = tokio::spawn(count_message_ends(agent.subscribe(), message_ends.clone()));
+    let events = agent.subscribe();
     agent.prompt(user("hi")).await;
-    let outcome = tokio::time::timeout(Duration::from_secs(5), agent.compact())
+    let run = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.compact().await }
+    });
+    // The subscriber has not polled anything: the compaction is held at the barrier.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(compaction.calls(), 0, "compaction waits for the subscriber");
+    assert!(!run.is_finished(), "compact() is held at the barrier");
+    let collector = tokio::spawn(count_message_ends(events, message_ends.clone()));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .expect("compaction completes with a polling subscriber")
+        .unwrap()
         .unwrap();
     assert_eq!(outcome.summary, "sum");
     assert_eq!(

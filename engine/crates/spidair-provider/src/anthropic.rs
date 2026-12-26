@@ -1223,9 +1223,13 @@ mod tests {
     }
 
     #[test]
-    fn a_level_change_keeps_the_recorded_request_before_the_new_message() {
-        // Budget and adaptive thinking: the request effort is fixed for the session, so both keep the fields they sent.
-        for adaptive in [false, true] {
+    fn a_level_change_without_mid_convo_effort_moves_only_the_level_field() {
+        // Budget and adaptive thinking have no cache-safe switch: a level that reaches the wire moves the one field that
+        // carries it, and nothing else.
+        for (adaptive, field, high, low) in [
+            (false, "/thinking/budget_tokens", json!(16384), json!(2048)),
+            (true, "/output_config/effort", json!("high"), json!("low")),
+        ] {
             let mut req = StreamRequest::new(model());
             if adaptive {
                 req.model.compat = Some(json!({"forceAdaptiveThinking": true}));
@@ -1234,10 +1238,14 @@ mod tests {
             req.thinking = ThinkingLevel::High;
             req.messages = recorded::thinking_history(&req.model);
             let auth = Auth::ApiKey(Secret("k".into()));
-            let (previous, _) = body(&req, &auth);
+            let (mut previous, _) = body(&req, &auth);
             req.messages.push(recorded::answer(&req.model, "six"));
             req.messages.push(recorded::changed_turn("then 4 + 4?"));
+            req.thinking = ThinkingLevel::Low;
             let (next, _) = body(&req, &auth);
+            assert_eq!(previous.pointer(field), Some(&high));
+            assert_eq!(next.pointer(field), Some(&low));
+            *previous.pointer_mut(field).expect("the level field") = low;
             recorded::assert_bytes_before_new_message_identical(&previous, &next, "messages");
         }
     }
@@ -1602,6 +1610,7 @@ mod tests {
         req.model.compat = Some(json!({"supportsLongCacheRetention": false}));
         req.model.max_tokens = 2000;
         req.thinking = ThinkingLevel::High;
+        req.system_prompt = "be brief".into();
         let (http, _, _) = build(
             &req,
             &Auth::ApiKey(Secret("k".into())),
@@ -1612,6 +1621,11 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&http.body).unwrap();
+        assert_eq!(
+            v["system"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "no 1h ttl on a model without long retention"
+        );
         assert_eq!(v["thinking"]["budget_tokens"], 1024);
         assert_eq!(v["max_tokens"], 2000);
         req.model.compat = None;

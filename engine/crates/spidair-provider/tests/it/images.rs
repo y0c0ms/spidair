@@ -87,6 +87,7 @@ async fn a_request_with_21_images_is_accepted_with_only_the_large_one_scaled() {
         (2000, 640),
         "the 2500 px image is scaled to 2000 px wide"
     );
+    assert_eq!(sent.len(), 21, "every image is sent");
     for (i, (was, now)) in images.iter().zip(&sent).enumerate() {
         if i != 5 {
             assert_eq!(was, now, "image {i} is within the limits: sent byte for byte");

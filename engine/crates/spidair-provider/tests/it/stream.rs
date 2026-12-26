@@ -13,6 +13,7 @@ use spidair_types::{
     AssistantEvent, AssistantMessage, CancelToken, ContentBlock, Secret, StopReason, StreamRequest, ThinkingContent,
     ThinkingLevel, ToolCall, ToolDef, ToolResultMessage, UserMessage,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ANTHROPIC: &str = "anthropic-messages";
 const OPENAI: &str = "openai-completions";
@@ -286,15 +287,20 @@ async fn retries_429_with_retry_after_then_succeeds() {
     let mock = Mock::start(vec![
         Reply::Status(
             429,
-            vec![("retry-after", "0")],
+            vec![("retry-after", "1")],
             r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#.into(),
         ),
-        Reply::Status(529, vec![("retry-after-ms", "1")], "overloaded".into()),
+        Reply::Status(529, vec![("retry-after-ms", "1500")], "overloaded".into()),
         Reply::Sse(text_stream("after retry")),
     ])
     .await;
     let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
+    let started = std::time::Instant::now();
     let events = collect(provider.as_ref(), request(ANTHROPIC, &mock.url)).await;
+    // The server's delays are 1 s and 1.5 s. The client's own backoff is at most 0.5 s and 1 s, so a run that ignored
+    // either header ends in 2 s or less.
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(2500), "{waited:?}");
     assert_eq!(last(&events).0.text(), "after retry");
     assert_eq!(mock.seen().len(), 3);
     assert_eq!(events.iter().filter(|e| **e == AssistantEvent::Start).count(), 1);
@@ -453,11 +459,41 @@ async fn cancel_ends_with_aborted() {
     assert!(!retryable);
 }
 
+/// Reads from `sock` until the client closes the connection.
+async fn until_closed(sock: &mut tokio::net::TcpStream) {
+    let mut buf = [0u8; 8192];
+    while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+}
+
 #[tokio::test]
 async fn dropped_receiver_and_bad_config() {
-    let mock = Mock::start(vec![Reply::Sse(text_stream("ignored"))]).await;
+    // A panic in the stream's task fails no test by itself: count the ones on this (current-thread) runtime.
+    let panics = Arc::new(AtomicUsize::new(0));
+    let (seen, thread, report) = (panics.clone(), std::thread::current().id(), std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == thread {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        report(info);
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = provider_for(&model(ANTHROPIC, &url), key()).unwrap();
+    drop(provider.stream(request(ANTHROPIC, &url), CancelToken::new()));
+    let server = async {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // The answer stays open: only the client can end the connection.
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        until_closed(&mut sock).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("a stream nobody reads is ended");
+    assert_eq!(panics.load(Ordering::SeqCst), 0, "the stream task ends without a panic");
+
+    let mock = Mock::start(Vec::new()).await;
     let provider = provider_for(&model(ANTHROPIC, &mock.url), key()).unwrap();
-    drop(provider.stream(request(ANTHROPIC, &mock.url), CancelToken::new()));
     let mut req = request(ANTHROPIC, &mock.url);
     req.headers.insert("bad header".into(), "x".into());
     let events = collect(provider.as_ref(), req).await;

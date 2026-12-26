@@ -292,6 +292,8 @@ mod tests {
         }
         for text in [
             "prompt is too long: 213462 tokens > 200000 maximum",
+            // A limit's status does not make an overflow a limit: waiting would not shorten the prompt.
+            "429 prompt is too long: 213462 tokens > 200000 maximum",
             "Your input exceeds the context window of this model",
             "529 overloaded_error: Overloaded",
             "connection reset",
@@ -328,7 +330,7 @@ mod tests {
             UsageWindow {
                 label: "Quota".into(),
                 utilization_pct: 10.0,
-                resets_at: Some("2026-11-26T20:00:00Z".into()),
+                resets_at: Some("2026-11-28T20:00:00Z".into()),
                 detail: Some("rate-limited".into()),
             },
             UsageWindow {
@@ -338,18 +340,12 @@ mod tests {
                 detail: None,
             },
         ];
-        let at = parse_iso_ms("2026-11-27T09:00:00Z").unwrap();
-        assert_eq!(
-            exhausted_reset_at(&windows),
-            Some(at.max(parse_iso_ms("2026-11-26T20:00:00Z").unwrap()))
-        );
+        let at = parse_iso_ms("2026-11-28T20:00:00Z").unwrap();
+        assert_eq!(exhausted_reset_at(&windows), Some(at));
         assert_eq!(
             plan_resume(&windows, "", NOW, 0),
             ResumePlan {
-                at: parse_iso_ms("2026-11-27T09:00:00Z")
-                    .unwrap()
-                    .max(parse_iso_ms("2026-11-26T20:00:00Z").unwrap())
-                    + RESET_MARGIN_MS,
+                at: at + RESET_MARGIN_MS,
                 source: ResumeSource::UsageWindow,
             }
         );
@@ -490,12 +486,23 @@ mod tests {
         assert_eq!(parse_iso_ms("2026-11-25T18:30:00.250Z"), Some(whole + 250));
     }
 
+    #[cfg(unix)]
     #[test]
     fn clock_time_is_the_local_hour_and_minute() {
-        let at = parse_iso_ms("2026-11-25T18:30:00Z").unwrap();
-        let utc = OffsetDateTime::from_unix_timestamp(at / 1_000).unwrap();
-        let local = utc.to_offset(local_offset(utc).unwrap());
-        assert_eq!(clock_time(at), format!("{:02}:{:02}", local.hour(), local.minute()));
+        // POSIX: a zone five and a half hours east of UTC.
+        const ZONE: &str = "XYZ-05:30";
+        if std::env::var("TZ").is_ok_and(|tz| tz == ZONE) {
+            assert_eq!(clock_time(parse_iso_ms("2026-11-25T18:35:00Z").unwrap()), "00:05");
+            return;
+        }
+        // The zone is the process's, so this test runs again in a process of its own.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "usage_limit::tests::clock_time_is_the_local_hour_and_minute"])
+            .env("TZ", ZONE)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && report.contains("1 passed"), "{report}");
     }
 
     /// A zone whose UTC offset is `before` until the instant `at` (epoch seconds) and `after` from it on.

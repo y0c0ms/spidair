@@ -752,6 +752,23 @@ fn assert_no_voice_bust(replay: &Replay, seen: usize) {
     assert_eq!(replay.busts.lock().unwrap().len(), seen, "no bust beyond the expected");
 }
 
+/// How many copies of the contract and of the off line each request carried, in order.
+fn voice_notices(replay: &Replay) -> Vec<(usize, usize)> {
+    replay
+        .mock
+        .requests()
+        .iter()
+        .map(|body| {
+            let text = body.to_string();
+            let copies = |notice: &str| text.matches(notice).count();
+            (
+                copies(ext_voice::notice::CONTRACT),
+                copies(ext_voice::notice::VOICE_OFF),
+            )
+        })
+        .collect()
+}
+
 /// Voice on: one hidden notice carries the contract; turns before and after keep the prefix (VM-06, VM-100, VM-101).
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_on_then_turns() {
@@ -767,6 +784,7 @@ async fn voice_on_then_turns() {
     seen = voice_turn(&mut replay, seen, "voice turn", "two", "two").await;
     seen = voice_turn(&mut replay, seen, "voice turn", "three", "three").await;
     assert_no_voice_bust(&replay, seen);
+    assert_eq!(voice_notices(&replay), [(0, 0), (0, 0), (1, 0), (1, 0), (1, 0)]);
 }
 
 /// Voice off in the middle: the off line is one notice; the turns before and after carry no bust (VM-06, VM-100).
@@ -786,26 +804,7 @@ async fn voice_off_mid_session() {
     seen = voice_turn(&mut replay, seen, "plain turn", "two", "two").await;
     seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
     assert_no_voice_bust(&replay, seen);
-}
-
-/// A speed change and a voice change: helper and TTS settings only, so the agent's config and the prefix stay (VM-37, VM-100).
-#[tokio::test(flavor = "multi_thread")]
-async fn voice_speed_and_voice_change() {
-    let mut replay = Replay::start().await;
-    let mut seen = 0;
-    seen = voice_turn(&mut replay, seen, "plain turn", "hello", "hi").await;
-    let before = replay.agent.config().model.id.clone();
-    let mut speaker = spidair_voice::tts::Speaker::new();
-    speaker.set_speed(spidair_voice::tts::stepped(speaker.speed(), true));
-    let _ = spidair_voice::tts::voice_for(Some("af_bella"));
-    assert_eq!(
-        replay.agent.config().model.id,
-        before,
-        "a speed or voice change does not touch the model"
-    );
-    seen = voice_turn(&mut replay, seen, "plain turn", "again", "again").await;
-    seen = voice_turn(&mut replay, seen, "plain turn", "three", "three").await;
-    assert_no_voice_bust(&replay, seen);
+    assert_eq!(voice_notices(&replay), [(0, 0), (1, 0), (1, 1), (1, 1)]);
 }
 
 /// A tool that waits for the test to release it, so a steer can arrive during the run.

@@ -125,6 +125,16 @@ async fn settled(agent: &Agent) {
     assert_eq!(waiting, 0, "a message was left on an idle agent");
 }
 
+/// The message with `text` is in the conversation, and an answer follows it.
+fn assert_answered(agent: &Agent, text: &str) {
+    let messages = agent.messages();
+    let answered = messages
+        .iter()
+        .skip_while(|m| !format!("{m:?}").contains(text))
+        .any(|m| matches!(m, Message::Assistant(_)));
+    assert!(answered, "{text:?} got no answer: {messages:?}");
+}
+
 // A message that is sent while a run ends.
 
 /// A run is under way while `send` sends another message: whichever comes first, the message gets its answer.
@@ -134,6 +144,7 @@ async fn sent_as_the_run_ends(send: fn(&Agent, Message)) {
     let sender = beside(&agent, move |agent| send(agent, UserMessage::new("second").into()));
     sender.await.expect("the sender");
     settled(&agent).await;
+    assert_answered(&agent, "second");
 }
 
 #[test]
@@ -170,12 +181,14 @@ where
         agent.steer_or_start(UserMessage::new("go on"));
     });
     let job = beside(&agent, |agent| {
-        agent.deliver(jobs::recovered_result("job-1", "bash", &ToolOutput::text("done")));
+        agent.deliver(jobs::recovered_result("job-1", "bash", &ToolOutput::text(RESULT)));
     });
     for task in [compaction, prompt, job] {
         task.await.expect("a task");
     }
     settled(&agent).await;
+    assert_answered(&agent, "go on");
+    assert_answered(&agent, RESULT);
 }
 
 #[test]
@@ -250,6 +263,8 @@ async fn esc_as_the_steers_are_taken(take: fn(&Agent, &CancelToken) -> Vec<Messa
         waiting == 0 || taken.is_empty(),
         "a steer was taken into the aborted run"
     );
+    let left = agent.with(|st| st.waiting());
+    assert_eq!(left + taken.len(), 1, "the steer is lost");
 }
 
 #[test]
@@ -291,6 +306,14 @@ async fn prompt_after_a_usage_limit(run: fn(&Agent)) {
 
 #[test]
 fn a_prompt_after_a_usage_limit_cancels_the_resume() {
+    // With no prompt after it, the run is to be resumed: there is something to cancel.
+    race::explore(|| async {
+        let agent = agent_on(Answers::usage_limit());
+        agent.start(UserMessage::new("the task"));
+        agent.wait_idle().await;
+        race::quiet().await;
+        assert!(agent.pending_resume().is_some(), "no resume was scheduled");
+    });
     race::explore(|| prompt_after_a_usage_limit(|agent| assert!(agent.start(UserMessage::new("the task")))));
 }
 
@@ -410,31 +433,42 @@ fn a_registration_that_does_not_see_the_stop_is_found_by_exploration() {
 /// as it ends.
 #[test]
 fn a_jobs_result_reaches_the_model_exactly_once() {
-    race::explore(|| async {
-        let agent = agent_on(Answers::done());
-        let (job, tool) = Job::new("a build");
-        let id = job.id.clone();
-        jobs::register(&agent, job, &call());
-        // The agent is in a turn, whose `job` calls these are.
-        let turn = CancelToken::new();
-        agent.with(|st| st.run = Some(turn.clone()));
-        race::spawn(async move {
-            race::some_time(10).await;
-            tool.complete(ToolOutput::text(RESULT));
-        });
-        let asks = ["wait", "status"].map(|action| {
+    race::explore(|| a_job_ends_while_the_model(&["wait", "status"]));
+    race::explore(|| a_job_ends_while_the_model(&["status"]));
+    race::explore(|| a_job_ends_while_the_model(&[]));
+}
+
+/// A job ends in a turn in which the model makes the `job` calls `actions`.
+async fn a_job_ends_while_the_model(actions: &'static [&'static str]) {
+    let agent = agent_on(Answers::done());
+    let (job, tool) = Job::new("a build");
+    let id = job.id.clone();
+    jobs::register(&agent, job, &call());
+    // The agent is in a turn, whose `job` calls these are.
+    let turn = CancelToken::new();
+    agent.with(|st| st.run = Some(turn.clone()));
+    let ends = race::spawn(async move {
+        race::some_time(10).await;
+        tool.complete(ToolOutput::text(RESULT));
+    });
+    let asks: Vec<_> = actions
+        .iter()
+        .map(|action| {
             let (job_tool, id) = (jobs::JobTool(agent.downgrade()), id.clone());
             race::spawn(async move { usize::from(ask(&job_tool, action, &id).await.contains(RESULT)) })
-        });
-        let mut seen = 0;
-        for ask in asks {
-            seen += ask.await.expect("a call");
-        }
-        // What waits is sent with the next request, so it counts as told.
-        let queued = agent.with(|st| st.deliveries.len());
-        assert!(seen + queued >= 1, "the result reached nobody");
-        assert!(queued == 0 || seen == 0, "the result is told again");
-    });
+        })
+        .collect();
+    let mut seen = 0;
+    for ask in asks {
+        seen += ask.await.expect("a call");
+    }
+    ends.await.expect("the job");
+    race::quiet().await;
+    // What waits is sent with the next request, so it counts as told.
+    let queued = agent.with(|st| st.deliveries.len());
+    assert!(seen + queued >= 1, "the result reached nobody");
+    assert!(queued == 0 || seen == 0, "the result is told again");
+    assert!(queued <= 1, "the result is queued {queued} times");
 }
 
 /// What the model reads after a `job` call.
@@ -467,7 +501,9 @@ impl Provider for Sessions {
 }
 
 /// `/new` while a background job of session `a` ends. The new session never hears of it, and `a` does when it is back.
-async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H) {
+///
+/// Returns whether `a` has the result at the end.
+async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H) -> bool {
     let provider = Arc::new(Sessions(Mutex::default()));
     let mut cfg = AgentConfig::new(Arc::clone(&provider) as Arc<dyn Provider>, Model::default());
     cfg.session_id = Some("a".into());
@@ -501,20 +537,25 @@ async fn a_switch_while_a_job_ends<H: 'static>(settle: impl AsyncFn(&Agent) -> H
         told.iter().all(|session| session.as_deref() == Some("a")),
         "a run went on in the other session"
     );
+    format!("{:?}", agent.messages()).contains(RESULT)
 }
 
 #[test]
 fn a_job_that_ends_during_a_switch_stays_with_its_session() {
-    race::explore(|| a_switch_while_a_job_ends(Agent::take_over));
+    race::explore(|| async {
+        let told = a_switch_while_a_job_ends(Agent::take_over).await;
+        assert!(told, "the result never came back to its own session");
+    });
 }
 
 #[test]
 #[should_panic(expected = "the other session")]
 fn an_idle_agent_that_nobody_holds_is_found_by_exploration() {
-    race::find(|| {
+    race::find(|| async {
         a_switch_while_a_job_ends(async |agent: &Agent| {
             agent.abort();
             agent.wait_idle().await;
         })
+        .await;
     });
 }
